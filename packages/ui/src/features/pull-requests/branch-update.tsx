@@ -1,5 +1,5 @@
 import { ChevronDownIcon, SyncIcon } from "@primer/octicons-react";
-import { useRef, useState } from "react";
+import { useReducer, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,6 +17,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
+import type { BranchRetarget } from "@/features/repository/refs";
 import { short } from "@/lib/format";
 import type { PullRequest } from "./model";
 import { branch } from "./presentation";
@@ -31,33 +32,105 @@ export interface UpdateInput {
 
 type Submission = UpdateInput & { method?: "rebase" };
 
+type ConflictCheck = "checking" | "conflict" | "changed" | "unknown";
+
+// Share one read with the update controls. A conflict preview builds the
+// three-way comparison, so only request it for an actionable merge.
+export function useBranchPreview(repo: Repository, pull?: PullRequest) {
+  const head = pull?.head_repository ?? repo;
+  const scope = pull?.head_repository ? "upstream-pulls" : "pulls";
+  const action = `${scope}/${pull?.number}/update-branch`;
+  const url = endpoint(head, action);
+  const previewUrl = endpoint(head, action, { conflicts: "true" });
+  const check =
+    pull?.can_update_branch &&
+    (pull.can_merge || !!pull.merge_requirements.bypass_options?.length);
+  const revision = pull && `${pull.version}:${pull.base_oid}:${pull.head_oid}`;
+  const preview = useRequest<{
+    update: UpdateInput | null;
+    rebase_blocked?: boolean;
+    conflicts?: { path: string }[];
+  }>(
+    pull?.can_update_branch ? (check ? previewUrl : url) : null,
+    head.id,
+    undefined,
+    { revision },
+  );
+  // useRequest retains the last response during a revision refresh, including
+  // clean comparisons with no update object to identify the old tips.
+  const current = preview.revision === revision;
+  const update = current ? preview.data?.update : undefined;
+  const changed =
+    !!update &&
+    (update.base_oid !== pull?.base_oid ||
+      update.head_oid !== pull.head_oid ||
+      update.version !== pull.version);
+  let conflict: ConflictCheck | undefined;
+  if (check) {
+    if (!current || preview.loading) conflict = "checking";
+    else if (changed) conflict = "changed";
+    else if (
+      preview.code === "branch_update_conflict" ||
+      preview.data?.conflicts?.length
+    )
+      conflict = "conflict";
+    else if (preview.error) conflict = "unknown";
+  }
+
+  // A parent can merge without changing either tip on its child. Recheck
+  // the exact branch and commit when opening the confirmation form.
+  const [attempt, checkBase] = useReducer((n: number) => n + 1, 0);
+  const destination = useRequest<{ retarget: BranchRetarget | null }>(
+    check
+      ? endpoint(repo, "branches/deletion", {
+          name: branch(pull.base_ref),
+          expected_oid: pull.base_oid,
+        })
+      : null,
+    repo.id,
+    undefined,
+    { revision: attempt },
+  );
+  const target = destination.data?.retarget;
+  const parent =
+    pull && target?.pulls.includes(pull.number) ? target : undefined;
+  return {
+    url,
+    previewUrl,
+    preview,
+    update,
+    changed,
+    conflict,
+    parent,
+    checkBase,
+    checkingBase: check && destination.revision !== attempt,
+    baseError: destination.error,
+  };
+}
+
+export type BranchPreview = ReturnType<typeof useBranchPreview>;
+
 export function BranchUpdate({
   repo,
   pull,
   csrf,
-  active,
+  comparison,
   refresh,
 }: {
   repo: Repository;
   pull: PullRequest;
   csrf: string;
-  active: boolean;
+  comparison: BranchPreview;
   refresh: () => void;
 }) {
   const head = pull.head_repository ?? repo;
-  const scope = pull.head_repository ? "upstream-pulls" : "pulls";
   const baseName = pull.head_repository
     ? `${repo.name}:${branch(pull.base_ref)}`
     : branch(pull.base_ref);
   const headName = pull.head_repository
     ? `${head.name}:${branch(pull.head_ref)}`
     : branch(pull.head_ref);
-  const action = `${scope}/${pull.number}/update-branch`;
-  const url = endpoint(head, action);
-  const preview = useRequest<{
-    update: UpdateInput | null;
-    rebase_blocked?: boolean;
-  }>(active ? url : null);
+  const { url, previewUrl, preview, update, changed, conflict } = comparison;
   const mutation = useMutation(csrf, head);
   const [missingReply, setMissingReply] = useState(false);
   const [attempt, setAttempt] = useState<Submission>();
@@ -72,14 +145,10 @@ export function BranchUpdate({
     mutation.error ??
     (missingReply
       ? "The response was lost. Retry this update to recover a possible completed write."
-      : preview.error);
-  const update = preview.data?.update;
+      : conflict === "conflict"
+        ? undefined
+        : preview.error);
   const rebaseBlocked = preview.data?.rebase_blocked === true;
-  const changed =
-    update &&
-    (update.base_oid !== pull.base_oid ||
-      update.head_oid !== pull.head_oid ||
-      update.version !== pull.version);
   if (!update && !failure && !retry) return null;
 
   function refreshed() {
@@ -130,10 +199,13 @@ export function BranchUpdate({
         )}
       </div>
       <div className="flex flex-wrap gap-2">
-        {update && !changed && mutation.code === "branch_update_conflict" ? (
+        {update &&
+        !changed &&
+        (conflict === "conflict" ||
+          mutation.code === "branch_update_conflict") ? (
           <ResolveConflicts
             url={url}
-            previewUrl={endpoint(head, action, { conflicts: "true" })}
+            previewUrl={previewUrl}
             head={head}
             suggestedBranch={`resolve-pr-${pull.number}`}
             csrf={csrf}

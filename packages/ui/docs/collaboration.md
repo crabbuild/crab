@@ -99,6 +99,36 @@ from moderation to the menu or hidden-comment disclosure.
 
 ## Review a pull request
 
+### Follow a stack
+
+To stack two pull requests, open the first from `docs` into `main`. Open the
+second from `guide` into `docs`. The second PR now builds on the first.
+
+1. Open **Pull requests**. **Stacked pull requests** groups open PRs on the
+   current results page. Expand or collapse the tree without changing the list.
+2. Select a tree row, or choose **View stack** on an open PR. **Current**
+   marks the PR you are reviewing. Each row shows its source and target.
+3. Follow a child to review the next change, or its parent to review the base.
+
+The [tree](../src/features/pull-requests/stack-tree.tsx) matches target
+branches to unique local source branches. Forks can be children. Cycles
+and ambiguous parent links are omitted. PR details search beyond the list
+page in up to four batches of 50 results. A partial stack means the search
+hit a limit. See the [navigation tests](../tests/browser/pulls/stack.e2e.ts).
+
+### Merge a stack
+
+1. Merge `docs` into `main`. Choose **Delete branch** and confirm that
+   `guide` will move to `main`, or wait for automatic branch deletion.
+2. If you keep `docs`, use **Change base** on the child PR to select `main`.
+   **Merge into docs anyway** updates only `docs`.
+3. Check the target on the child PR. If the merge panel lists conflicting
+   files, choose **Resolve conflicts** or resolve them in Git and push the
+   updated branch. Binary and structural conflicts require Git.
+4. Merge the child and verify its changes on `main`.
+
+### Review changes
+
 - Choose eligible people or teams in **Reviewers**. Team rows show pending
   requests or link to reviews. Both kinds use the same inbox.
 - Enable owner approval under **Settings → Branches**. Ready pull requests

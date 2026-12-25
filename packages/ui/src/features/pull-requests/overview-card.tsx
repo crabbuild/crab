@@ -12,7 +12,7 @@ import {
   GitPullRequestDraftIcon,
   ShieldLockIcon,
 } from "@primer/octicons-react";
-import { mergeStatusSummary, type MergeStatusIcon } from "./merge";
+import type { MergeStatus, MergeStatusIcon } from "./merge";
 import { mergeMethod } from "./merge-methods";
 import type { PullRequest } from "./model";
 import { branch } from "./presentation";
@@ -34,15 +34,16 @@ function metricFill(percent: number) {
 }
 
 export function PullOverviewCard({
+  status,
   repo,
   pull,
   onJumpToMerge,
 }: {
+  status: MergeStatus;
   repo: Repository;
   pull: PullRequest;
   onJumpToMerge?: () => void;
 }) {
-  const status = mergeStatusSummary(pull, repo);
   const Icon = summaryIcons[status.icon];
   const req = pull.merge_requirements;
 

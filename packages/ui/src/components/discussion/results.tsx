@@ -8,6 +8,7 @@ import {
   EmptyDescription,
 } from "@/components/ui/empty";
 import { Link } from "@/components/navigation/link";
+import { PageStacks } from "@/features/pull-requests/stack-tree";
 import { Result, RequestWidget } from "@/components/request/result";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
@@ -108,6 +109,12 @@ export function DiscussionResults({
           <Result state={{ ...page, timing: undefined }}>
             {(data) => (
               <>
+                {view === "pulls" && (
+                  <PageStacks
+                    repo={repo}
+                    pulls={data.items.filter((item) => item.kind === "pull")}
+                  />
+                )}
                 {data.items.length ? (
                   <ul className="issue-list" data-density={density}>
                     {data.items.map((item) => (

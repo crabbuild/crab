@@ -12,13 +12,15 @@ import { timestamp } from "@/components/discussion/time";
 import { Button } from "@/components/ui/button";
 import { type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
-import { MergePanel } from "../merge";
-import { BranchUpdate } from "../branch-update";
+import { MergePanel, type MergeStatus } from "../merge";
+import { BranchUpdate, type BranchPreview } from "../branch-update";
 import type { PullRequest } from "../model";
 import { PullOverviewCard } from "../overview-card";
 import type { SuggestionBatch } from "../reviews/suggestion";
 import { PullConversationThreads } from "./threads";
 export function PullConversation({
+  comparison,
+  mergeStatus,
   repo,
   pull,
   csrf,
@@ -32,6 +34,8 @@ export function PullConversation({
   mergeJumpTick,
   onJumpToMerge,
 }: {
+  comparison: BranchPreview;
+  mergeStatus: MergeStatus;
   repo: Repository;
   pull: PullRequest;
   csrf: string;
@@ -55,6 +59,7 @@ export function PullConversation({
     <div className="pull-conversation">
       {!repo.public_read_only && (
         <PullOverviewCard
+          status={mergeStatus}
           repo={repo}
           pull={pull}
           onJumpToMerge={onJumpToMerge}
@@ -103,6 +108,7 @@ export function PullConversation({
             )}
             {!repo.public_read_only && (
               <MergePanel
+                comparison={comparison}
                 repo={repo}
                 pull={pull}
                 csrf={csrf}
@@ -114,10 +120,10 @@ export function PullConversation({
             {pull.can_update_branch && (
               <BranchUpdate
                 key={`${pull.version}:${pull.base_oid}:${pull.head_oid}`}
+                comparison={comparison}
                 repo={repo}
                 pull={pull}
                 csrf={csrf}
-                active={active}
                 refresh={refresh}
               />
             )}

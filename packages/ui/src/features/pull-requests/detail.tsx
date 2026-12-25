@@ -14,6 +14,7 @@ import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { PullChecks } from "./candidate-checks";
 import { waitingForChecks } from "./required-checks";
 import { ChangeBase } from "./change-base";
+import { useBranchPreview } from "./branch-update";
 import { EditPullRequest } from "./edit";
 import type { CodeThemes } from "@/lib/code-theme";
 import { DiscussionMetadata } from "@/components/discussion/metadata";
@@ -45,7 +46,8 @@ import {
   LinkIcon,
   ShieldLockIcon,
 } from "@primer/octicons-react";
-import { PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
+import { Layers, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
+import { PullStack } from "./stack-tree";
 
 import { mergeStatusSummary, type MergeStatusIcon } from "./merge";
 
@@ -152,6 +154,12 @@ export function PullDetail({
   const [showDescriptionPanel, setShowDescriptionPanel] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedBranch, setCopiedBranch] = useState(false);
+  const stackLink = url.searchParams.get("stack") === "1";
+  const [showStack, setShowStack] = useState(stackLink);
+  // A stack link can return to a PR whose editor is still mounted.
+  useEffect(() => {
+    if (stackLink) setShowStack(true);
+  }, [stackLink]);
   const reviewSubmission = useSubmission();
   useEffect(() => {
     setFilesCount(undefined);
@@ -207,6 +215,7 @@ export function PullDetail({
     setEpoch((value) => value + 1);
   }
   const data = pull.unavailable ? undefined : (current ?? pull.data);
+  const comparison = useBranchPreview(repo, publicReader ? undefined : data);
   useItemTitle(data?.title);
   const suggestions = useSuggestionBatch(repo, number, data, csrf, account);
   const thread = Number(url.searchParams.get("thread"));
@@ -246,7 +255,8 @@ export function PullDetail({
       </section>
     );
   const reviewRevision = `${data.version}:${data.head_oid}`;
-  const mergeStatus = mergeStatusSummary(data, repo);
+  const canShowStack = data.state === "open" && !!data.head_ref;
+  const mergeStatus = mergeStatusSummary(data, repo, comparison);
   const MergeJumpIcon = mergeJumpIcons[mergeStatus.icon];
   const checksCount = data.merge_requirements.checks.length;
   const canShowDescriptionDrawer =
@@ -473,7 +483,21 @@ export function PullDetail({
                     refresh={refresh}
                   />
                 )}
+                {canShowStack && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-expanded={showStack}
+                    onClick={() => setShowStack(!showStack)}
+                  >
+                    <Layers data-icon="inline-start" />
+                    {showStack ? "Hide stack" : "View stack"}
+                  </Button>
+                )}
               </div>
+              {canShowStack && showStack && (
+                <PullStack repo={repo} pull={data} />
+              )}
             </header>
             <ConversationLockStatus />
             <nav className="pull-tabs" aria-label="Pull request">
@@ -661,6 +685,8 @@ export function PullDetail({
               <div hidden={tab !== "conversation"}>
                 <div className="discussion-detail-layout">
                   <PullConversation
+                    comparison={comparison}
+                    mergeStatus={mergeStatus}
                     comment={comment}
                     active={tab === "conversation"}
                     refreshing={pull.loading || Boolean(pull.error)}
