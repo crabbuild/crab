@@ -16,7 +16,10 @@ The CLI and repository HTTP server have separate release workflows.
   anonymously from an empty directory. Only the newest numbered alpha can
   advance `:playground` after this check passes. The rolling tag points to
   the same Compose manifest as `:playground-<version>`. Beta, RC and older
-  alpha rebuilds leave it unchanged. Keep checkout-only mounts out of the package.
+  alpha rebuilds leave it unchanged. The same gates apply to
+  \`:playground-team-<version>\` and \`:playground-team\`. The team package embeds
+  only the reviewed local realm and theme files. Both rolling tags wait for
+  anonymous startup and the team browser and Git checks across a restart.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
   Qualified server releases are disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
   For isolated runner trials, [package and authenticate offline Actions media](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).

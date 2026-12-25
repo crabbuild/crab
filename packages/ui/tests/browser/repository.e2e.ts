@@ -7683,6 +7683,7 @@ test("blame and source panes resize with pointer and keyboard controls", async (
 test("file tree controls align the branch picker and place collapse after search", async ({
   page,
 }) => {
+  await page.clock.install();
   await page.goto(`/team/project/blob/main/README.md`);
   const sidebar = page.locator(".tree-sidebar");
   await expect(sidebar.getByText("Files", { exact: true })).toHaveCount(0);
@@ -7719,8 +7720,15 @@ test("file tree controls align the branch picker and place collapse after search
     (await branch.boundingBox())!.x,
     0,
   );
+  // Move focus after unmount, before Radix restores the branch trigger.
+  await page.clock.pauseAt(
+    await page.evaluate(() => new Date(Date.now() + 100).toISOString()),
+  );
   await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
   await search.click();
+  await expect(page.locator("#repository-tree-search")).toBeFocused();
+  await page.clock.runFor(1);
   await expect(page.locator("#repository-tree-search")).toBeFocused();
 });
 

@@ -9,7 +9,6 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
-import { preserveOutsideFocus } from "@/components/ui/use-overlay-state";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 
 const statusText = {
@@ -99,11 +98,7 @@ export function ForkSync({
           <SyncIcon data-icon="inline-start" /> Sync fork
         </Button>
       </PopoverTrigger>
-      <PopoverContent
-        align="end"
-        aria-label="Sync fork"
-        onCloseAutoFocus={preserveOutsideFocus}
-      >
+      <PopoverContent align="end" aria-label="Sync fork">
         <PopoverTitle className="break-all">
           {branch.slice("refs/heads/".length)}
         </PopoverTitle>

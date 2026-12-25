@@ -1,7 +1,7 @@
 import { desktopApp } from "./native-app";
 import { test, expect } from "@playwright/test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, openSync, ftruncateSync, closeSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, writeSync, readFileSync, rmSync, openSync, ftruncateSync, closeSync } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { call, packagedExecutable } from "./packaged-app";
@@ -21,15 +21,41 @@ function sparseWebm(file: string) {
   const bytes = readFileSync(path.resolve(__dirname, "../fixtures/media/seek.webm"));
   const segment = bytes.indexOf(Buffer.from([0x18, 0x53, 0x80, 0x67]));
   expect(segment).toBeGreaterThan(0);
-  expect(bytes[segment + 4]).toBe(1); // ffmpeg writes the Segment length as an eight-byte VINT.
+  expect(bytes[segment + 4]).toBe(1); // Eight-byte Segment length.
+  const body = segment + 12;
+  const cluster = bytes.indexOf(Buffer.from("1f43b675", "hex"), body);
+  const cues = bytes.lastIndexOf(Buffer.from("1c53bb6b", "hex"));
+  const seek = Buffer.from("1c53bb6b53ac82", "hex"); // Cues ID and two-byte SeekPosition.
+  const pointer = bytes.indexOf(seek, body) + seek.length;
+  const reserved = pointer + 2;
+  expect(cluster).toBeGreaterThan(reserved);
+  expect(bytes.readUInt16BE(pointer)).toBe(cues - body);
+  expect(bytes[reserved]).toBe(0xec);
+
+  // Keep the index in ffmpeg's reserved Void, ahead of the sparse gap.
+  // WebKit can then find the frames without scanning 240 MiB of padding.
   const padding = 240 * 1024 ** 2;
-  bytes.writeBigUInt64BE((1n << 56n) | BigInt(bytes.length - segment - 12 + padding), segment + 4);
-  const voidHeader = Buffer.alloc(9);
-  voidHeader[0] = 0xec;
-  voidHeader.writeBigUInt64BE((1n << 56n) | BigInt(padding - 9), 1);
-  writeFileSync(file, Buffer.concat([bytes, voidHeader]));
+  const vint = 1n << 56n;
+  const available = Number(bytes.readBigUInt64BE(reserved + 1) - vint);
+  // One cue at time zero for track 1. Widen CueClusterPosition to four
+  // bytes to address the relocated cluster, retaining its block offset.
+  const index = Buffer.from("1c53bb6b93bb91b38100b78cf78101f18400000000f08103", "hex");
+  index.writeUInt32BE(cluster + padding - body, 17);
+  bytes.writeUInt16BE(reserved - body, pointer);
+  index.copy(bytes, reserved);
+  bytes[reserved + index.length] = 0xec;
+  bytes.writeBigUInt64BE(vint + BigInt(available - index.length), reserved + index.length + 1);
+  bytes.writeBigUInt64BE(vint + BigInt(cues + padding - body), segment + 4);
+
+  const gap = Buffer.alloc(9);
+  gap[0] = 0xec;
+  gap.writeBigUInt64BE(vint + BigInt(padding - gap.length), 1);
+  writeFileSync(file, Buffer.concat([bytes.subarray(0, cluster), gap]));
   const descriptor = openSync(file, "r+");
-  try { ftruncateSync(descriptor, bytes.length + padding); } finally { closeSync(descriptor); }
+  try {
+    const length = cues - cluster;
+    expect(writeSync(descriptor, bytes, cluster, length, cluster + padding)).toBe(length);
+  } finally { closeSync(descriptor); }
 }
 
 test("packaged media seeks large Crab and LFS files through retained byte ranges", async () => {
@@ -99,17 +125,26 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
       await page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();
       const element = page.locator(file.endsWith("webm") ? "video" : "audio");
       await expect(element).toBeVisible();
-      await expect(element).toHaveAttribute("src", /^crab-content:\/\/media\/[0-9a-f-]+$/);
+      await expect(element).toHaveAttribute("src", /^\/media\/[0-9a-f-]+$/);
       if (previous) await expect(element).not.toHaveAttribute("src", previous);
       const url = await element.getAttribute("src");
       if (previous) await expect.poll(() => page.evaluate(async url => (await fetch(url, { method: "HEAD" })).status, previous!)).toBe(410);
       previous = url;
+      // WebKit's metadata preload can stop in the sparse gap. Start
+      // decoding a frame before seeking into the video.
+      if (file.endsWith("webm")) await element.evaluate(async (node: HTMLVideoElement) => {
+        node.muted = true;
+        await node.play();
+        await new Promise<void>(resolve => node.addEventListener("timeupdate", () => resolve(), { once: true }));
+        node.pause();
+      });
+      // The first read can verify the entire 320 MiB LFS object.
       await expect.poll(() => element.evaluate((node: HTMLMediaElement) => {
         if (!Number.isFinite(node.duration) || node.duration <= 0) return false;
         node.muted = true;
         node.currentTime = node.duration * 0.8;
         return true;
-      })).toBe(true);
+      }), { timeout: 30_000 }).toBe(true);
       await expect.poll(() => element.evaluate((node: HTMLMediaElement) => !node.seeking && Math.abs(node.currentTime - node.duration * 0.8) < 0.1)).toBe(true);
       await element.evaluate((node: HTMLMediaElement) => node.play());
       await expect.poll(() => element.evaluate((node: HTMLMediaElement) => node.currentTime > node.duration * 0.8 + 0.1)).toBe(true);
@@ -135,11 +170,14 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
     await expect(page.getByRole("alert").filter({ hasText: /native content read failed/i })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("media-integrity-error.png") });
     await call(page, "close", { repo_id: "media" });
-    const evidence = await application.evaluate(() => (globalThis as typeof globalThis & { mediaEvidence: { method: string; file_id?: string; offset?: number; length?: number }[] }).mediaEvidence);
+    const evidence = await application.evaluate(() => (globalThis as typeof globalThis & { mediaEvidence: { method: string; path?: string; file_id?: string; offset?: number; length?: number }[] }).mediaEvidence);
     const ranges = evidence.filter(entry => entry.method === "read_range");
     expect(ranges.length).toBeGreaterThan(4);
     expect(ranges.every(entry => entry.length! <= 1024 ** 2)).toBe(true);
-    expect(ranges.some(entry => entry.offset! > 200 * 1024 ** 2)).toBe(true);
+    for (const file of pointers.keys()) {
+      const capture = evidence.find(entry => entry.method === "file_open" && entry.path === file);
+      expect(ranges.some(entry => entry.file_id === capture?.file_id && entry.offset! > 200 * 1024 ** 2), file).toBe(true);
+    }
     expect(evidence.filter(entry => entry.method === "read_bytes")).toHaveLength(0);
     const captures = evidence.filter(entry => entry.method === "file_open").map(entry => entry.file_id).sort();
     const closed = evidence.filter(entry => entry.method === "file_close").map(entry => entry.file_id).sort();

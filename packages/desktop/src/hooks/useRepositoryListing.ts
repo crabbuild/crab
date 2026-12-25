@@ -71,6 +71,9 @@ export function useRepositoryListing(repo: OpenRepo, rev: string | null, enabled
     entries: current?.entries ?? null,
     error: current?.error ?? null,
     loading: enabled && !!selection.sessionId && !current,
+    // A replacement native session needs fresh paths, but the same
+    // repository's dashboard must stay mounted while they load.
+    initial: listing?.selection.repoId !== selection.repoId,
     refresh,
-  }), [current, enabled, selection, refresh]);
+  }), [current, enabled, selection, listing, refresh]);
 }

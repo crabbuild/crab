@@ -1009,7 +1009,7 @@ export function RepoDetail({ repo, restoreEntry, onNavigate, onStatus, obscured 
                 head={crossRepoCompare.head}
                 onClose={() => setCrossRepoCompare(null)}
               />
-            ) : showDashboardFallback && opening ? (
+            ) : showDashboardFallback && opening && listing.initial ? (
               <div role="status" className="p-6 text-sm text-muted-foreground">Opening {repo.label}…</div>
             ) : showDashboardFallback ? (
               <DashboardView

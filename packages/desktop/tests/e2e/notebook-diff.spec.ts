@@ -123,28 +123,28 @@ test("packaged notebooks compare captured versions, page content and expose fail
     await expect(comparison.getByRole("article")).toHaveCount(25);
     await expect(comparison.getByRole("article").last()).toHaveAttribute("aria-label", "unchanged cell 40000");
     await page.screenshot({ path: test.info().outputPath("notebook-40000-cells-last-page.png") });
-    const debuggerSession = await page.context().newCDPSession(page);
-    let notebookWorker: string | undefined;
-    const detachedWorkers = new Set<string>();
-    debuggerSession.on("Target.attachedToTarget", event => {
-      if (event.targetInfo.type === "worker" && event.targetInfo.url.includes("notebook-diff.worker")) notebookWorker = event.sessionId;
+    // Hold the comparison request in the renderer so the real worker stays
+    // alive until cancellation, including on WebKit without a CDP debugger.
+    await page.evaluate(() => {
+      const NativeWorker = window.Worker;
+      window.Worker = class extends NativeWorker {
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options);
+          if (!String(url).includes("notebook-diff.worker")) return;
+          window.Worker = NativeWorker;
+          this.postMessage = () => performance.mark("notebook-request");
+        }
+      };
     });
-    debuggerSession.on("Target.detachedFromTarget", event => detachedWorkers.add(event.sessionId));
-    try {
-      // Pause the real worker at startup so cancellation is deterministic even
-      // on fast CI hosts. The UI must terminate it, not just hide its result.
-      await debuggerSession.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: "worker", exclude: false }] });
-      await chooseSelect(selector, "staged");
-      await expect(page.getByRole("button", { name: "Cancel notebook comparison", exact: true })).toBeVisible();
-      await expect.poll(() => notebookWorker).toBeTruthy();
-      await page.getByRole("button", { name: "Cancel notebook comparison", exact: true }).click();
-      await expect(page.getByRole("alert")).toContainText("Notebook comparison cancelled.");
-      await expect.poll(() => detachedWorkers.has(notebookWorker!)).toBe(true);
-      await page.screenshot({ path: test.info().outputPath("notebook-cancelled-worker.png") });
-    } finally {
-      await debuggerSession.send("Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
-      await debuggerSession.detach();
-    }
+    const started = page.waitForEvent("worker", worker => worker.url().includes("notebook-diff.worker"));
+    await chooseSelect(selector, "staged");
+    const worker = await started;
+    await expect.poll(() => page.evaluate(() => performance.getEntriesByName("notebook-request").length)).toBe(1);
+    const stopped = worker.waitForEvent("close");
+    await page.getByRole("button", { name: "Cancel notebook comparison", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("Notebook comparison cancelled.");
+    await stopped;
+    await page.screenshot({ path: test.info().outputPath("notebook-cancelled-worker.png") });
     await page.getByRole("button", { name: "Retry notebook comparison", exact: true }).click();
     await expect(comparison.getByText("0 changed cells", { exact: true })).toBeVisible();
     await openDiff("removed.ipynb");

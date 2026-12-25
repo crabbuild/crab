@@ -83,6 +83,11 @@ test("Crab Server clones into Files and syncs the local checkout from Git", asyn
     writeFileSync(join(checkout, "note.txt"), "local");
     git(checkout, "commit", "-am", "Local edit");
     await sync("Git: Push");
+    const preview = page.getByRole("alertdialog", { name: "Push to origin/main?" });
+    await expect(preview).toContainText("Local edit");
+    await expect(preview).toContainText("note.txt");
+    expect(git(bare, "rev-parse", "main")).toBe(git(source, "rev-parse", "HEAD"));
+    await preview.getByRole("button", { name: "Confirm" }).click();
     await expect.poll(() => git(bare, "rev-parse", "main")).toBe(git(checkout, "rev-parse", "HEAD"));
     expect(app.windows()).toHaveLength(1);
 
