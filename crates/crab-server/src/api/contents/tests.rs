@@ -784,3 +784,56 @@ async fn missing_lfs_content_prevents_the_entire_folder_commit() {
     assert_eq!(repo.ref_oid(EDIT_REF).await.unwrap().unwrap(), head);
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_browser_commit_requires_unborn_default_branch_and_replays_after_publication() {
+    use crate::tests::http::Harness;
+    use reqwest::Method;
+    use serde_json::{Value, json};
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let path = "/api/repos/team/private/contents";
+    let mut body = json!({
+        "request_id": uuid::Uuid::new_v4(),
+        "branch": "refs/heads/other",
+        "expected_head": "0".repeat(40),
+        "path_hex": "524541444d452e6d64",
+        "content": "# First commit",
+        "message": "Initialize repository",
+    });
+    assert_eq!(
+        h.write(Method::POST, path, &cookie, body.clone())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    body["branch"] = json!("refs/heads/main");
+    body["request_id"] = json!(uuid::Uuid::new_v4());
+    let saved: Value = h
+        .write(Method::POST, path, &cookie, body.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let replay: Value = h
+        .write(Method::POST, path, &cookie, body.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved, replay);
+    body["request_id"] = json!(uuid::Uuid::new_v4());
+    assert_eq!(
+        h.write(Method::POST, path, &cookie, body).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        h.json("/api/repos/team/private/refs", &cookie).await["head"]["oid"],
+        saved["commit"]
+    );
+    h.close().await;
+}

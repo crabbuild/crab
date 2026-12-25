@@ -108,3 +108,23 @@ it("accepts only a receipt for the original UUID, repository, branch and paths",
   ])
     expect(matchesFileResult({ ...result, ...changed }, intent)).toBe(false);
 });
+
+it("recovers a first commit only for direct creation on an absent head", () => {
+  const initial = { ...body, expected_head: "0".repeat(40) };
+  const create = {
+    ...intent,
+    body: initial,
+    prepared: JSON.stringify(initial),
+  };
+  fileJournal.save(create);
+  expect(fileJournal.read(account)).toEqual(create);
+  const proposed = { ...initial, new_branch: "other" };
+  const edit = { ...initial, expected_blob: "a".repeat(40) };
+  for (const invalid of [
+    { ...create, body: proposed, prepared: JSON.stringify(proposed) },
+    { ...create, method: "PATCH", body: edit, prepared: JSON.stringify(edit) },
+  ]) {
+    records.set(key, JSON.stringify({ format: 1, intent: invalid }));
+    expect(() => fileJournal.read(account)).toThrow();
+  }
+});

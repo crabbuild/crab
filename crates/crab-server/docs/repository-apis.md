@@ -2453,7 +2453,14 @@ The Code menu uses this route for **Download ZIP**.
 
 ## Create, edit, and delete files
 
-Use `POST`, `PATCH`, or `DELETE` on `/api/repos/{owner}/{name}/contents`. Every request identifies an existing branch, its exact head, a raw path, and a commit message.
+Use `POST`, `PATCH`, or `DELETE` on `/api/repos/{owner}/{name}/contents`. Identify the branch, its exact head, a raw path, and a commit message.
+
+To initialize an empty repository, use `POST` on `contents` or `uploads`.
+Set `branch` to the full `unborn_head` from the refs response, set
+`expected_head` to forty zeros and omit `new_branch`. The first commit
+has no parent. As with native Git, pull request protection applies once
+a branch exists. Other ref rules still apply. A competing first commit
+causes a conflict. Refresh refs before starting a different change.
 
 ```json
 {

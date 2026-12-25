@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import type { Repository } from "@/lib/api";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
 import {
+  UNBORN_HEAD,
   FileDraftError,
   fileDraftKey,
   fileDraftEvent,
@@ -18,11 +19,15 @@ export function useFileDraft(
   initialContent: string,
 ) {
   const account = useContext(RequestIdentity);
-  const protectedBranch = repo.protected_branches.some(
-    (rule) => `refs/heads/${rule.branch}` === source.branch,
-  );
+  // The first branch has no base for a pull request. Receive enforces
+  // protection once a branch exists, including a concurrent first push.
+  const protectedBranch =
+    source.head !== UNBORN_HEAD &&
+    repo.protected_branches.some(
+      (rule) => `refs/heads/${rule.branch}` === source.branch,
+    );
   const initial: FileDraftData = {
-    name: "",
+    name: source.head === UNBORN_HEAD ? "README.md" : "",
     content: initialContent,
     message: "",
     mode: protectedBranch ? "pull" : "direct",

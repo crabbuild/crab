@@ -46,7 +46,7 @@ pub(super) async fn finish_build(
 
 fn frozen_commit(
     tree: ObjectId,
-    parent: ObjectId,
+    parent: Option<ObjectId>,
     actor: &commands::Author,
     message: &str,
     seconds: u64,
@@ -55,7 +55,7 @@ fn frozen_commit(
         .map_err(|_| BuildError::Identity("timestamp exceeds signed Git seconds"))?;
     commit_bytes_from_signature(
         tree,
-        &[parent],
+        parent.as_slice(),
         crab_remote::objects::Signature {
             name: &actor.name,
             email: &actor.email,
@@ -69,15 +69,20 @@ fn frozen_commit(
 pub(super) async fn build_commit(
     repository: &crab_remote_git::RemoteGitRepository,
     operation: &crab_remote_git::OperationContext,
-    parent: ObjectId,
+    parent: Option<ObjectId>,
     files: &[FileEdit],
     actor: &commands::Author,
     seconds: u64,
     message: &str,
 ) -> Result<BuildOutcome, BuildError> {
-    let snapshot = repository
-        .snapshot(&crab_remote_git::Revision::Commit(parent), operation)
-        .await?;
+    let snapshot = match parent {
+        Some(oid) => Some(
+            repository
+                .snapshot(&crab_remote_git::Revision::Commit(oid), operation)
+                .await?,
+        ),
+        None => None,
+    };
     let mut tracking = BTreeMap::new();
     for file in files.iter().filter(|file| file.track_lfs) {
         track(
@@ -89,12 +94,15 @@ pub(super) async fn build_commit(
     let mut objects = Vec::new();
     let mut edits = TreeEdits::default();
     for file in files {
-        let existing = match snapshot.entry(&file.path, operation).await {
-            Ok(entry) => entry,
-            Err(crab_remote_git::Error::PathComponentNotTree { .. }) => {
-                return Ok(BuildOutcome::NotDirectory);
-            }
-            Err(error) => return Err(error.into()),
+        let existing = match &snapshot {
+            None => None,
+            Some(snapshot) => match snapshot.entry(&file.path, operation).await {
+                Ok(entry) => entry,
+                Err(crab_remote_git::Error::PathComponentNotTree { .. }) => {
+                    return Ok(BuildOutcome::NotDirectory);
+                }
+                Err(error) => return Err(error.into()),
+            },
         };
         match (file.expected, &existing) {
             (None, Some(_)) => return Ok(BuildOutcome::Exists),
@@ -147,25 +155,28 @@ pub(super) async fn build_commit(
     let mut remaining = MAX_UPLOAD_BYTES;
     for (path, lines) in tracking {
         let path = GitPath::new(path)?;
-        let (current, mode) = match snapshot.entry(&path, operation).await? {
-            None => (Vec::new(), tree::EntryKind::Blob),
-            Some(entry) if entry.kind == EntryKind::Blob => {
-                let metadata = snapshot.blob_metadata(&path, operation).await?;
-                if metadata.classification != ContentClassification::OrdinaryGit
-                    || metadata.git_size > remaining.min(MAX_CONTENT_BYTES) as u64
-                {
-                    return Ok(BuildOutcome::Attributes);
-                }
-                let current = snapshot.read_blob(&path, operation).await?.bytes;
-                remaining -= current.len();
-                let mode = if entry.mode == EntryMode::Executable {
-                    tree::EntryKind::BlobExecutable
-                } else {
-                    tree::EntryKind::Blob
-                };
-                (current.to_vec(), mode)
+        let (current, mode) = if let Some(snapshot) = &snapshot
+            && let Some(entry) = snapshot.entry(&path, operation).await?
+        {
+            if entry.kind != EntryKind::Blob {
+                return Ok(BuildOutcome::Attributes);
             }
-            Some(_) => return Ok(BuildOutcome::Attributes),
+            let metadata = snapshot.blob_metadata(&path, operation).await?;
+            if metadata.classification != ContentClassification::OrdinaryGit
+                || metadata.git_size > remaining.min(MAX_CONTENT_BYTES) as u64
+            {
+                return Ok(BuildOutcome::Attributes);
+            }
+            let current = snapshot.read_blob(&path, operation).await?.bytes;
+            remaining -= current.len();
+            let mode = if entry.mode == EntryMode::Executable {
+                tree::EntryKind::BlobExecutable
+            } else {
+                tree::EntryKind::Blob
+            };
+            (current.to_vec(), mode)
+        } else {
+            (Vec::new(), tree::EntryKind::Blob)
         };
         let content = tracked_attributes(current, &lines);
         let oid = object_id(Kind::Blob, &content)?;
@@ -173,9 +184,14 @@ pub(super) async fn build_commit(
         edits.insert(&path, Some((mode.into(), oid)))?;
     }
     // Every precondition is checked against the same parent before publishing.
-    let tree_oid = edits
-        .apply(operation, snapshot.root_tree_oid(), &mut objects)
-        .await?;
+    let tree_oid = match snapshot {
+        Some(snapshot) => {
+            edits
+                .apply(operation, snapshot.root_tree_oid(), &mut objects)
+                .await?
+        }
+        None => edits.apply_to_empty(&mut objects).await?,
+    };
     let commit = frozen_commit(tree_oid, parent, actor, message, seconds)?;
     let oid = object_id(Kind::Commit, &commit)?;
     objects.push((Kind::Commit, commit));

@@ -1,5 +1,8 @@
 import type { FileRepository } from "./journal";
 
+// Git uses a null old object ID to require that the destination ref is absent.
+export const UNBORN_HEAD = "0".repeat(40);
+
 export interface FileDraftSource {
   kind: "create" | "edit";
   branch: string;
@@ -69,7 +72,8 @@ export function parseFileDraft(
     typeof v.source.branch !== "string" ||
     !v.source.branch.startsWith("refs/heads/") ||
     v.source.branch.length > 4096 ||
-    !oid(v.source.head) ||
+    (!oid(v.source.head) &&
+      !(v.source.kind === "create" && v.source.head === UNBORN_HEAD)) ||
     typeof v.source.path_hex !== "string" ||
     !/^(?:[0-9a-f]{2}){0,1024}$/i.test(v.source.path_hex) ||
     (v.source.kind === "edit"
@@ -81,6 +85,7 @@ export function parseFileDraft(
     typeof v.data.content !== "string" ||
     typeof v.data.message !== "string" ||
     !["direct", "pull"].includes(String(v.data.mode)) ||
+    (v.source.head === UNBORN_HEAD && v.data.mode !== "direct") ||
     typeof v.data.new_branch !== "string"
   )
     throw new FileDraftError(

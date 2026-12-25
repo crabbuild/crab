@@ -35,7 +35,7 @@ type CommitTarget = {
 
 export function useCommitTarget(
   repo: Repository,
-  branch: string,
+  branch: string | null,
 ): CommitTarget {
   const protectedBranch = repo.protected_branches.some(
     (rule) => `refs/heads/${rule.branch}` === branch,
@@ -67,6 +67,7 @@ type CommitProps = {
   cancel: () => void;
   branch: string;
   target: CommitTarget;
+  initial?: boolean;
   danger?: boolean;
 };
 
@@ -80,6 +81,7 @@ function CommitFields({
   cancel,
   branch,
   target,
+  initial = false,
   danger = false,
 }: CommitProps) {
   return (
@@ -96,78 +98,82 @@ function CommitFields({
           />
         </Field>
       </FieldGroup>
-      <FieldSet className="commit-target" disabled={saving}>
-        <FieldLegend id="commit-target-heading" variant="label">
-          Choose a branch for your changes
-        </FieldLegend>
-        <FieldGroup
-          className="gap-3"
-          role="radiogroup"
-          aria-labelledby="commit-target-heading"
-        >
-          <Field orientation="horizontal" data-disabled={target.protected}>
-            <Input
-              id="commit-direct"
-              className="mt-0.5 size-4 shrink-0"
-              type="radio"
-              name="commit-target"
-              value="direct"
-              checked={target.mode === "direct"}
-              disabled={target.protected}
-              onChange={() => target.setMode("direct")}
-              aria-describedby={
-                target.protected ? "commit-protected" : undefined
-              }
-            />
-            <FieldContent>
-              <FieldLabel htmlFor="commit-direct">
-                Commit directly to {branch.slice("refs/heads/".length)}
-              </FieldLabel>
-              {target.protected && (
-                <FieldDescription id="commit-protected">
-                  This branch requires changes through a pull request.
-                </FieldDescription>
-              )}
-            </FieldContent>
-          </Field>
-          <Field orientation="horizontal">
-            <Input
-              id="commit-pull"
-              className="mt-0.5 size-4 shrink-0"
-              type="radio"
-              name="commit-target"
-              value="pull"
-              checked={target.mode === "pull"}
-              onChange={() => target.setMode("pull")}
-              aria-describedby="commit-pull-description"
-            />
-            <FieldContent>
-              <FieldLabel htmlFor="commit-pull">
-                Create a new branch for this commit and start a pull request
-              </FieldLabel>
-              <FieldDescription id="commit-pull-description">
-                You can review the diff before opening the pull request.
-              </FieldDescription>
-            </FieldContent>
-          </Field>
-        </FieldGroup>
-        {target.mode === "pull" && (
-          <div className="commit-branch-name">
-            <InputGroup>
-              <InputGroupInput
-                aria-label="New branch name"
-                placeholder="my-change"
-                value={target.newBranch}
-                required
-                onChange={(event) => target.setNewBranch(event.target.value)}
+      {initial ? (
+        <p>First commit on {branch.slice("refs/heads/".length)}</p>
+      ) : (
+        <FieldSet className="commit-target" disabled={saving}>
+          <FieldLegend id="commit-target-heading" variant="label">
+            Choose a branch for your changes
+          </FieldLegend>
+          <FieldGroup
+            className="gap-3"
+            role="radiogroup"
+            aria-labelledby="commit-target-heading"
+          >
+            <Field orientation="horizontal" data-disabled={target.protected}>
+              <Input
+                id="commit-direct"
+                className="mt-0.5 size-4 shrink-0"
+                type="radio"
+                name="commit-target"
+                value="direct"
+                checked={target.mode === "direct"}
+                disabled={target.protected}
+                onChange={() => target.setMode("direct")}
+                aria-describedby={
+                  target.protected ? "commit-protected" : undefined
+                }
               />
-              <InputGroupAddon>
-                <GitBranchIcon aria-hidden="true" />
-              </InputGroupAddon>
-            </InputGroup>
-          </div>
-        )}
-      </FieldSet>
+              <FieldContent>
+                <FieldLabel htmlFor="commit-direct">
+                  Commit directly to {branch.slice("refs/heads/".length)}
+                </FieldLabel>
+                {target.protected && (
+                  <FieldDescription id="commit-protected">
+                    This branch requires changes through a pull request.
+                  </FieldDescription>
+                )}
+              </FieldContent>
+            </Field>
+            <Field orientation="horizontal">
+              <Input
+                id="commit-pull"
+                className="mt-0.5 size-4 shrink-0"
+                type="radio"
+                name="commit-target"
+                value="pull"
+                checked={target.mode === "pull"}
+                onChange={() => target.setMode("pull")}
+                aria-describedby="commit-pull-description"
+              />
+              <FieldContent>
+                <FieldLabel htmlFor="commit-pull">
+                  Create a new branch for this commit and start a pull request
+                </FieldLabel>
+                <FieldDescription id="commit-pull-description">
+                  You can review the diff before opening the pull request.
+                </FieldDescription>
+              </FieldContent>
+            </Field>
+          </FieldGroup>
+          {target.mode === "pull" && (
+            <div className="commit-branch-name">
+              <InputGroup>
+                <InputGroupInput
+                  aria-label="New branch name"
+                  placeholder="my-change"
+                  value={target.newBranch}
+                  required
+                  onChange={(event) => target.setNewBranch(event.target.value)}
+                />
+                <InputGroupAddon>
+                  <GitBranchIcon aria-hidden="true" />
+                </InputGroupAddon>
+              </InputGroup>
+            </div>
+          )}
+        </FieldSet>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}

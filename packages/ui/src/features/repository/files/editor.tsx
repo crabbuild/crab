@@ -1,3 +1,4 @@
+import { UNBORN_HEAD } from "./draft";
 import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -108,7 +109,7 @@ export function CreateFile({
   const draft = useFileDraft(
     repo,
     { kind: "create", branch, head: expectedHead, path_hex: directoryHex },
-    "",
+    expectedHead === UNBORN_HEAD ? "# " + repo.name + "\n" : "",
   );
   const { name, content, message } = draft.data;
   const { setName, setContent, setMessage, target } = draft;
@@ -189,6 +190,7 @@ export function CreateFile({
       filename={name.trim()}
       message={message}
       setMessage={setMessage}
+      initial={expectedHead === UNBORN_HEAD}
       placeholder="Create a new file"
       saving={saving}
       locked={commands.locked}
@@ -306,7 +308,10 @@ export function UploadFiles({
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string>();
   const commands = useFileCommands();
-  const target = useCommitTarget(repo, branch);
+  const target = useCommitTarget(
+    repo,
+    expectedHead === UNBORN_HEAD ? null : branch,
+  );
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
     route: true,
@@ -481,6 +486,7 @@ export function UploadFiles({
       <CommitPanel
         message={message}
         setMessage={setMessage}
+        initial={expectedHead === UNBORN_HEAD}
         placeholder="Upload files"
         saving={saving || reading}
         locked={commands.locked}

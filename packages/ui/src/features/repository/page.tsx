@@ -56,6 +56,8 @@ import {
   type CSSProperties,
   type MouseEvent,
 } from "react";
+import { EmptyRepository } from "./empty";
+import { UNBORN_HEAD } from "./files/draft";
 import { CreateFile, DeleteFile, EditFile, UploadFiles } from "./files/editor";
 import { FileNavigation, FileTreePane } from "./files/navigation";
 import { ItemPane, ItemTitle, useOpenItems } from "./open-items";
@@ -1086,11 +1088,38 @@ function RepositoryPane({
                   />
                 </Suspense>
               ) : !data.refs.length ? (
-                <div className="notice">
-                  <h2>This repository is empty</h2>
-                  <p>Push an initial commit with Crab to start browsing.</p>
-                  {overview && <TopicLinks names={repo.topics} />}
-                </div>
+                canWrite &&
+                data.unborn_head &&
+                (view === "create" || view === "upload") &&
+                !path &&
+                revision === data.unborn_head.slice("refs/heads/".length) ? (
+                  view === "create" ? (
+                    <CreateFile
+                      repo={repo}
+                      branch={data.unborn_head}
+                      expectedHead={UNBORN_HEAD}
+                      directoryHex=""
+                      theme={theme}
+                      codeThemes={codeThemes}
+                    />
+                  ) : (
+                    <UploadFiles
+                      repo={repo}
+                      branch={data.unborn_head}
+                      expectedHead={UNBORN_HEAD}
+                      directoryHex=""
+                    />
+                  )
+                ) : (
+                  <>
+                    <EmptyRepository
+                      repo={repo}
+                      branch={data.unborn_head}
+                      canWrite={canWrite}
+                    />
+                    {overview && <TopicLinks names={repo.topics} />}
+                  </>
+                )
               ) : rev ? (
                 <>
                   <Suspense
