@@ -86,12 +86,22 @@ showed overlapping times. These samples include idle traffic and polling.
 
 ### Integration after the Repository Cell publication change
 
-Integrate separately after [#1027](https://github.com/crabbuild/crab/pull/1027)
-lands. Carry eligible branch events in the same `Append` as the ref update.
-Keep publications needing a private root on the direct path. Preserve the
-event's receipt, queue reservation and loaded Repository Cell through
-publication. Repeat mixed branch and tag pushes, deletion before planning,
-lost replies, recovery under load and request-count checks on both paths.
+[#1027](https://github.com/crabbuild/crab/pull/1027) landed at
+`0037a9ef3e8`. A trial merge of `d775364b369` with `main` at
+`afbe3b18ae0` reported 50 conflicting files. Integrate in a separate
+change. The measurements above use the publication path before #1027.
+
+1. Reconcile Cellar 0.4.0 and Git receive contracts. In
+   `git/receive/publish.rs`, send updates needing a private root through
+   direct publication. Retain annotated tags with their peeled targets.
+2. Carry eligible events through `git/receive/push_log/` to the Repository
+   Cell's `git_log::Append`. Reserve queue space and record the event
+   atomically with each accepted push. Refused members must leave neither
+   event nor reservation. Keep the Repository Cell loaded until completion.
+3. Verify recovery after a lost append reply and before log settlement.
+   Require one run per approved workflow and event. Repeat mixed branch
+   and tag pushes, deletion before planning, merge gates, recovery under
+   load and request-count tests on both paths.
 
 The sections below keep earlier decisions and measurements with their dates.
 
