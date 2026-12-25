@@ -87,7 +87,7 @@ export function HeadBranch({
   if (!available && !confirm && !saved) return null;
 
   return (
-    <div className="mt-3 space-y-2">
+    <div className="mt-4 space-y-2">
       {cleanupPending && (
         <p className="text-sm text-muted-foreground" role="status">
           Automatic deletion of <code>{name}</code> is pending.
