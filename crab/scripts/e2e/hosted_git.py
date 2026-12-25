@@ -149,6 +149,22 @@ class Browser:
                 raise ValueError(method, path.split("?")[0], response.status)
             return json.loads(data) if data else None
 
+    def allow_rewrites(self, repo, patterns):
+        # A replica may see the new repository only after its next catalog refresh.
+        deadline = time.monotonic() + 60
+        while not (identity := next((r["id"] for r in self.request("/api/repos")["repositories"]
+                                     if f'{r["owner"]}/{r["name"]}' == repo), None)):
+            if time.monotonic() > deadline:
+                raise RuntimeError("The new repository is missing from the catalog")
+            time.sleep(0.2)
+        rule = dict(id=str(uuid.uuid4()), name="Disposable branches", target="branch",
+                    enforcement="active", include=patterns, exclude=[], force_pushes="allow",
+                    restrict_creations=False, restrict_deletions=False, require_pull_request=False,
+                    required_approvals=0, required_code_owner_reviews=False, required_checks=[],
+                    required_integrations=[])
+        self.request(f"/api/repos/{repo}/rulesets", dict(expected_version=0, rulesets=[rule]),
+                     "PUT", repository=identity)
+
     def sign_in(self, issuer, origin, actor="alice"):
         target = self.request("/auth/login?return_to=%2F")
         assert target.startswith(issuer + "/authorize?")
@@ -454,8 +470,11 @@ state_key_file = "{root}/state"
                 nonlocal app, fleet
                 for node in (app, *fleet):
                     node.terminate()
-                for node in (app, *fleet):
-                    node.wait(timeout=120)
+                # A fresh process can recover even when its predecessor failed
+                # to drain. Check every shutdown before accepting a restart.
+                exits = [node.wait(timeout=120) for node in (app, *fleet)]
+                if any(exits):
+                    raise RuntimeError(f"Crab Server shutdown failed before restart: {exits}")
                 started = time.perf_counter()
                 app = serve(executable)
                 fleet = [join(*peer, executable) for peer in peers]

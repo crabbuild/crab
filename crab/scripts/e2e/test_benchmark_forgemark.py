@@ -1,11 +1,87 @@
 """Count completed origin calls once and attribute batch participation by writer level."""
 
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from benchmark_forgemark import accepted_groups, push_costs
+import qualify_forgemark
+from benchmark_forgemark import (
+    accepted_groups, backend, benchmark, failure_counts, push_costs, push_stock_branches, read_level,
+    server_events, stock_sessions, successful_level, verify_branch_progress,
+)
+from benchmark_hosted_git import Traffic
+from hosted_git import port
+from qualify_forgemark import CONTROLS, evaluate, evaluate_sweep
 
 
 class PushCostsTest(unittest.TestCase):
+    def test_stock_bursts_keep_the_tips_of_earlier_writers(self):
+        heads = {b"refs/heads/main": b"seed"}
+
+        def git(*args):
+            if args[2] == "rev-parse":
+                return b"seed"
+            if args[2] == "commit-tree":
+                return args[-1].split("/")[-1].encode()
+            if args[2] == "push":
+                for update in args[4:]:
+                    oid, ref = update.encode().split(b":")
+                    heads[ref] = oid
+            else:
+                self.assertEqual(args[2], "ls-remote")
+                return b"\n".join(oid + b"\t" + ref for ref, oid in heads.items())
+
+        verified = push_stock_branches(git, "test", [2, 2], refs_per_push=257)
+        self.assertEqual(len(set(verified)), 1 + 4 * 257)
+
+    def test_git_failures_distinguish_advertisement_and_receive_without_logging_paths(self):
+        traffic = Traffic()
+        events = [(503, "info/refs?service=git-receive-pack"), (503, "git-receive-pack"),
+                  (401, "info/refs"), (500, "other")]
+        traffic.observe([json.dumps(dict(request=dict(uri=f"/private/{path}"), status=status,
+                                         duration=0.02, ts=1)) for status, path in events])
+        traffic.thread.join()
+        self.assertEqual(traffic.git_server_errors, {"refs 503": 1, "git-receive-pack 503": 1})
+
+    def test_failed_runs_keep_only_known_diagnostics(self):
+        lines = [b"repository=private Git receive failed error=secret",
+                 b'event="cell_overload_refused" scope=private',
+                 b"Repository owner could not be confirmed repository=private",
+                 b"unrelated error=secret"]
+        self.assertEqual(failure_counts(lines),
+                         {"Git receive failed": 1, "Repository owner could not be confirmed": 1,
+                          "cell_overload_refused": 1})
+        self.assertEqual(server_events(lines)["cell_saturation_events"], 1)
+
+    def test_session_clone_failure_fails_an_otherwise_successful_level(self):
+        level = dict(ok=8, pushes=8, cancelled=0)
+        self.assertTrue(successful_level(level))
+        self.assertFalse(successful_level(dict(level, clone_errors=1)))
+
+    def test_skipped_queue_members_are_not_committed_appends(self):
+        events = server_events([
+            b"Git push grants expired in queue count=3",
+            b"Git push grants expired in queue count=2",
+            b"Git push log append committed count=5",
+        ])
+        self.assertEqual((events["queue_expirations"], events["skipped_append_pushes"]), (2, 5))
+        self.assertEqual(events["log_appends"], {5: 1})
+
+    def test_log_appends_are_distinct_from_direct_groups_and_storage_batches(self):
+        events = server_events([
+            b"Git push log append committed count=1",
+            b"Git push log append committed count=3",
+            b"Git push log append committed count=3",
+            b"Git publication group decision count=2 accepted=true",
+            b"accepted Git pushes reached the origin entries=7 elapsed_ms=4",
+        ])
+        self.assertEqual(events["log_appends"], {1: 1, 3: 2})
+
     def test_counts_retries_ranges_and_late_cleanup_without_double_counting_verbs(self):
         counts = dict(path_refs=1, path_ref_lock=1, path_transactions=1, path_pins=1,
                       PUT=2, RANGE=1, POST=1, preconditions=1, puts_refs=1, puts_ref_lock=1,
@@ -25,3 +101,222 @@ class PushCostsTest(unittest.TestCase):
         self.assertEqual(push_costs({}, groups),
                          dict(active_requests=0, total_requests=0, total_puts=0,
                               grouped_receives=7, group_commits=3))
+
+
+class BranchProgressTest(unittest.TestCase):
+    def setUp(self):
+        self.subjects = {"refs/heads/load2/fm1-c2-a0": "agent 0 commit 128",
+                         "refs/heads/load2/fm1-c2-a1": "agent 1 commit 1"}
+
+    def test_commit_numbers_span_orphan_resets_and_warmup(self):
+        verify_branch_progress(self.subjects, [(2, "fm1", 100, 131)])
+
+    def test_one_missing_tip_update_can_hide_behind_warmup(self):
+        self.subjects["refs/heads/load2/fm1-c2-a0"] = "agent 0 commit 127"
+        with self.assertRaisesRegex(AssertionError, "130 attempts"):
+            verify_branch_progress(self.subjects, [(2, "fm1", 100, 131)])
+
+    def test_control_without_proxy_counts_must_cover_timed_pushes(self):
+        with self.assertRaisesRegex(AssertionError, "132 timed successes"):
+            verify_branch_progress(self.subjects, [(2, "fm1", 132, None)])
+
+    def test_correct_count_with_wrong_ref_or_agent_fails(self):
+        with self.assertRaisesRegex(AssertionError, "writer tip"):
+            verify_branch_progress(self.subjects, [(2, "fm2", 100, 131)])
+        self.subjects["refs/heads/load2/fm1-c2-a1"] = "agent 0 commit 1"
+        with self.assertRaisesRegex(AssertionError, "writer tip"):
+            verify_branch_progress(self.subjects, [(2, "fm1", 100, 131)])
+
+
+class GitControlTest(unittest.TestCase):
+    def test_cgi_accepts_a_seed_larger_than_the_default_git_post_buffer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env = dict(HOME=directory, PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
+                       GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.test",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.test")
+
+            def run(*args):
+                subprocess.run(args, cwd=home, env=env, capture_output=True, check=True, timeout=30)
+
+            address = port()
+            args = SimpleNamespace(strategy="stock", seed_files=256, seed_bytes=4096, writers=[1], refs_per_push=1)
+            with backend("git", home, env, address, run):
+                benchmark(args, "git", home, env, f"http://127.0.0.1:{address}/alice/perf.git")
+
+
+class ReadLevelTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        home = Path(directory)
+        env = dict(HOME=directory, PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.test",
+                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.test")
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=home, env=env, capture_output=True,
+                                  check=True, timeout=30).stdout
+
+        git("init", "--bare", "-b", "main", "origin")
+        git("init", "-b", "main", "seed")
+        git("-C", "seed", "commit", "--allow-empty", "-m", "seed")
+        url = (home / "origin").as_uri()
+        git("-C", "seed", "push", url, "main")
+        self.git, self.home, self.url = git, home, url
+
+    def test_each_reader_observes_each_change_after_warmup(self):
+        for readers, strategy in enumerate(("fetch", "pull"), 2):
+            with self.subTest(strategy=strategy):
+                row = read_level(self.git, self.home, self.url, strategy, readers, 2)
+                self.assertEqual((row["reads"], row["ok"]), (2 * readers, 2 * readers))
+        self.assertEqual(self.git("-C", "seed", "rev-list", "--count", "HEAD").strip(), b"7")
+
+    def test_sessions_delete_only_after_verifying_every_push(self):
+        stock_sessions(self.git, self.home, self.url, 2)
+        for index in range(2):
+            peer = f"session-2-{1-index}"
+            head = self.git("-C", f"session-2-{index}", "rev-parse", "HEAD")
+            self.assertEqual(self.git("-C", peer, "rev-parse", "FETCH_HEAD"), head)
+
+    def test_single_session_fetches_into_a_separate_repository(self):
+        stock_sessions(self.git, self.home, self.url, 1)
+        self.assertEqual(self.git("-C", "seed", "rev-parse", "FETCH_HEAD"),
+                         self.git("-C", "session-1-0", "rev-parse", "HEAD"))
+
+    def test_session_rejects_incorrect_bytes_before_cleanup(self):
+        def corrupt(*args):
+            return b"wrong" if args[-1] == "FETCH_HEAD:delta" else self.git(*args)
+
+        with self.assertRaisesRegex(AssertionError, "acknowledged push"):
+            stock_sessions(corrupt, self.home, self.url, 2)
+        tips = self.git("-C", "seed", "ls-remote", "--heads", self.url)
+        self.assertEqual(len(tips.splitlines()), 3)
+
+
+class QualificationTest(unittest.TestCase):
+    def test_clean_mirror_cannot_hide_unverified_session_pushes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "crab-server").write_bytes(b"test")
+            report = root / "report.json"
+            argv = ["qualify", "--bin", directory, "--out", str(report), "--strategy", "session"]
+            stock = dict(status=0, results=[dict(verified_branches=406)])
+            session = dict(status=0, results=[dict(clients=n, verified_pushes=5 * n, deleted=n)
+                                              for n in (64, 1, 4, 16)] + [dict(verified_branches=1)])
+            incomplete = dict(status=0, results=session["results"][1:])
+            with patch("sys.argv", argv), patch("platform.system", return_value="Linux"), \
+                    patch("qualify_forgemark.measure", side_effect=[stock, incomplete] + [session] * 4) as run:
+                self.assertEqual(qualify_forgemark.main(), 1)
+            result = json.loads(report.read_text())
+            self.assertEqual([call.args[2] for call in run.call_args_list[1:]], [[64, 1, 4, 16]] * 5)
+            self.assertEqual(result["failures"], ["git failed session verification"])
+            self.assertEqual(result["comparison"], [])
+
+    def test_linux_does_not_time_a_build_that_loses_tips_or_returns_503(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "crab-server").write_bytes(b"test")
+            report = root / "report.json"
+            argv = ["qualify", "--bin", directory, "--out", str(report)]
+            for status, branches in [(0, 405), (1, 406)]:
+                check = dict(status=status, results=[dict(verified_branches=branches)])
+                with patch("sys.argv", argv), patch("platform.system", return_value="Linux"), \
+                        patch("qualify_forgemark.measure", return_value=check) as run:
+                    self.assertEqual(qualify_forgemark.main(), 1)
+                run.assert_called_once_with(root, "crab", [1, 4, 16] + [64] * 6, None, 0)
+                result = json.loads(report.read_text())
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["comparison"], [])
+
+    def setUp(self):
+        self.runs = []
+        for target in (*CONTROLS, "crab"):
+            metrics = dict(concurrency=1, ok=10, pushes=10, cancelled=0,
+                           ops_per_sec=10, p50_ms=10, p95_ms=20, p99_ms=30)
+            self.runs.append(dict(target=target, writers=[1], status=0,
+                                  results=[metrics, dict(verified_branches=2)]))
+        self.crab = self.runs[-1]["results"][0]
+        self.crab.update(ops_per_sec=11, p50_ms=9, p95_ms=19, p99_ms=29)
+
+    def test_each_latency_and_throughput_must_win_against_every_control(self):
+        self.assertEqual(evaluate(self.runs, [1], stress=False), [])
+        for run in self.runs[:-1]:
+            control = run["results"][0]
+            for key in ("ops_per_sec", "p50_ms", "p95_ms", "p99_ms"):
+                with self.subTest(target=run["target"], key=key):
+                    old = control[key]
+                    control[key] = self.crab[key]
+                    self.assertEqual(evaluate(self.runs, [1], stress=False), [f'1 writer(s) vs {run["target"]} missed {key}'])
+                    control[key] = old
+
+    def test_incomplete_or_duplicate_comparisons_cannot_pass(self):
+        for runs in ([], self.runs[1:], self.runs[:-1], self.runs + self.runs):
+            self.assertTrue(evaluate(runs, [1], stress=False))
+        self.assertTrue(evaluate(self.runs, [1, 4], stress=False))
+        self.assertTrue(evaluate(self.runs, [1], stress=True))
+
+    def test_nonfinite_latency_cannot_win(self):
+        self.crab["p95_ms"] = float("nan")
+        self.assertTrue(evaluate(self.runs, [1], stress=False))
+
+    def test_read_runs_require_all_bursts_and_a_single_verified_branch(self):
+        for run in self.runs:
+            row, mirror = run["results"]
+            row.update(strategy="fetch", reads=100, ok=100)
+            mirror["verified_branches"] = 1
+        self.assertEqual(evaluate(self.runs, [1], stress=False, strategy="fetch"), [])
+        self.assertTrue(evaluate(self.runs, [1], stress=False, strategy="pull"))
+        self.crab.update(ok=99, reads=99)
+        self.assertTrue(evaluate(self.runs, [1], stress=False, strategy="fetch"))
+
+    def test_fast_session_pushes_cannot_hide_slow_or_missing_clones(self):
+        for run in self.runs:
+            row, mirror = run["results"]
+            mirror["verified_branches"] = 1
+            row.update(strategy="session", clones=2, clone_ok=2, clones_per_sec=row["ops_per_sec"] / 5,
+                       clone_p50_ms=row["p50_ms"], clone_p95_ms=row["p95_ms"], clone_p99_ms=row["p99_ms"])
+        self.assertEqual(evaluate(self.runs, [1], stress=False, strategy="session"), [])
+        for key, value in (("clone_ok", 1), ("clone_p99_ms", 30), ("clones_per_sec", 2)):
+            with self.subTest(key=key), patch.dict(self.crab, {key: value}):
+                self.assertTrue(evaluate(self.runs, [1], stress=False, strategy="session"))
+
+    def test_failed_push_cannot_win_on_rate(self):
+        self.crab["pushes"] += 1
+        self.assertTrue(evaluate(self.runs, [1], stress=False))
+
+    def test_failure_after_timing_invalidates_the_run(self):
+        self.runs[0]["status"] = 1
+        self.assertTrue(evaluate(self.runs, [1], stress=False))
+
+    def test_missing_mirror_or_level_cannot_pass(self):
+        for index in (0, 1):
+            with self.subTest(index=index):
+                rows = self.runs[-1]["results"]
+                removed = rows.pop(index)
+                self.assertTrue(evaluate(self.runs, [1], stress=False))
+                rows.insert(index, removed)
+
+
+class AppendSweepTest(unittest.TestCase):
+    def setUp(self):
+        self.runs = []
+        for number, limits in enumerate(((1, 2, 4, 8), (8, 4, 2, 1), (1, 2, 4, 8)), start=1):
+            for limit in limits:
+                writers = [1, 4, 16, 64]
+                results = [dict(concurrency=n, ok=10, pushes=10, cancelled=0,
+                                ops_per_sec=20 - limit, p50_ms=limit, p95_ms=2 * limit, p99_ms=3 * limit)
+                           for n in writers]
+                results.append(dict(verified_branches=86))
+                self.runs.append(dict(round=number, target="crab", writers=writers,
+                                      append_requests=limit, results=results, status=0))
+
+    def test_one_tail_regression_in_reverse_order_disqualifies_a_limit(self):
+        self.assertEqual(evaluate_sweep(self.runs)[0], [1, 2])
+        self.runs[6]["results"][3]["p99_ms"] = 13
+        self.assertEqual(evaluate_sweep(self.runs)[0], [1])
+
+    def test_missing_round_wrong_order_or_failed_mirror_invalidates_sweep(self):
+        self.assertEqual(evaluate_sweep(self.runs[:-4])[0], [])
+        self.assertEqual(evaluate_sweep(self.runs[::-1])[0], [])
+        self.runs[-1]["results"].pop()
+        self.assertEqual(evaluate_sweep(self.runs)[0], [])
