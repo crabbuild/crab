@@ -947,10 +947,22 @@ ready matrix ranges and their digest changes with that representation.
   do not trigger replay.
 - The Actions repository run lookup and ActionRun inspection may each
   repeat one identical read after a one-second delay. This applies only
-  to HTTP 503 without `x-cellar-overload` or `Retry-After`. Admission
+  to HTTP 500 or 503 without `x-cellar-overload` or `Retry-After`. Admission
   must remain open. Both attempts share the original 30-second budget
   and the same minimum revision. A second refusal reaches the caller.
-  Other reads keep Cellar's native routing policy.
+- Cellar 0.4.0 marks a pre-dispatch Cell refusal with HTTP 503 and
+  `x-cellar-overload: cell`. Except for the two Actions reads above, the
+  client waits one second before one identical retry within the original
+  deadline. This consumes the same retry allowance for mutations. Other
+  reads fail on ambiguous overload.
+- Each node admits 128 local calls. Worker and per-Cell request limits match
+  that bound so a burst of owner lookups can overlap outstanding durability
+  waits. Peer calls can still fill a Cell. The SDK byte limits still apply.
+- For ordinary catalog view reads, each client runs one read per partition
+  at a time. Waiters share the next read. Enrollment closes before sending
+  it so later readers observe completed revocations. Waiting consumes the
+  request budget. Minimum revisions, push grants and mutations bypass this
+  queue.
 - For an unavailable reply, `cell_ingress_unavailable` identifies the
   Cell class, operation, HTTP status, elapsed time, overload and retry
   headers, and whether this was a replay. It omits request and response

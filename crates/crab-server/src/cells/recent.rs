@@ -1,4 +1,4 @@
-//! Cell answers that the pushes of this process share for a moment.
+//! Shared Cell reads for push authorization and concurrent catalog lookups.
 //!
 //! A push relies on access and organization policy that it read within the last
 //! [`Authority`]. Several pushes can rely on one read, because every change that can
@@ -6,14 +6,16 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError},
 };
 
 use bytes::Bytes;
 use tokio::sync::OnceCell;
 
-use super::{Error, Result, application::Reply, repository::git_log::Authority};
+use super::{
+    Error, Result, application::Reply, catalog::Partition, repository::git_log::Authority,
+};
 
 tokio::task_local! {
     /// How long a push may rely on what this task has read so far.
@@ -47,14 +49,61 @@ impl Answer {
 
 type Slot = Arc<OnceCell<Answer>>;
 
-/// Latest answers by request.
 #[derive(Default)]
-pub(super) struct Recent(Mutex<HashMap<Bytes, Slot>>);
+struct CatalogReads {
+    active: tokio::sync::Mutex<()>,
+    waiting: Mutex<Arc<OnceCell<Reply>>>,
+}
+
+impl CatalogReads {
+    async fn read(&self, ask: impl Future<Output = Result<Reply>>) -> Result<Reply> {
+        let waiting = || self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let batch = Arc::clone(&waiting());
+        let read = async {
+            let _active = self.active.lock().await;
+            {
+                // Close enrollment before dispatch. A later reader must see any
+                // completed revocation. A cancelled leader can leave a detached
+                // batch whose replacement must not displace the next batch.
+                let mut next = waiting();
+                if Arc::ptr_eq(&batch, &next) {
+                    *next = Arc::default();
+                }
+            }
+            ask.await
+        };
+        batch.get_or_try_init(|| read).await.cloned()
+    }
+}
+
+/// Push answers by request and pending catalog reads by partition.
+#[derive(Default)]
+pub(super) struct Recent {
+    pushes: Mutex<HashMap<Bytes, Slot>>,
+    views: Mutex<BTreeMap<Partition, Arc<CatalogReads>>>,
+}
 
 impl Recent {
     /// Whether the current reads authorize a push and may share their answers.
     pub(super) fn applies() -> bool {
         UNTIL.try_with(|_| ()).is_ok()
+    }
+
+    /// Only ReadView has no input beyond its partition. Never share push
+    /// grants, minimum-revision reads or catalog mutations with these readers.
+    pub(super) async fn catalog_view(
+        &self,
+        partition: Partition,
+        ask: impl Future<Output = Result<Reply>>,
+    ) -> Result<Reply> {
+        let reads = self
+            .views
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(partition)
+            .or_default()
+            .clone();
+        reads.read(ask).await
     }
 
     /// Answer a read from memory, or `ask` once for every push that waits for it.
@@ -82,7 +131,7 @@ impl Recent {
     }
 
     fn slot(&self, request: Bytes) -> Slot {
-        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = slots.get(&request)
             && slot.get().is_none_or(Answer::is_usable)
         {
@@ -209,6 +258,6 @@ mod tests {
             // An abandoned read leaves a slot without an answer.
             drop(recent.slot(Bytes::from(number.to_string())));
         }
-        assert!(recent.0.lock().unwrap().len() < 10);
+        assert!(recent.pushes.lock().unwrap().len() < 10);
     }
 }

@@ -25,6 +25,7 @@ use super::{
 use crate::{CellDurabilityMode, Config};
 
 pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
+const INGRESS_CAPACITY: usize = 128;
 
 pub(crate) struct RunningCells {
     pub executor: Option<Arc<super::enrollment::Enrollment>>,
@@ -266,6 +267,11 @@ pub(crate) async fn start_with_buckets(
         actor,
         config.cells.data_dir.join("cellar"),
     );
+    // A push can still hold a Cell slot for durability as the next owner
+    // lookup arrives. A smaller worker pool rejects admitted calls with
+    // an ambiguous 503 before they reach the Cell.
+    node_config.runtime.max_stateless_requests = Some(INGRESS_CAPACITY);
+    node_config.runtime.max_cell_requests = INGRESS_CAPACITY;
     // Large Cells publish handoff snapshots before releasing ownership. Keep
     // the SDK's no-progress bound, with time inside the 110-second server drain.
     node_config.shutdown.total_ms = 90_000;
@@ -295,7 +301,7 @@ pub(crate) async fn start_with_buckets(
         host_executor: tokio::runtime::Handle::current(),
         core_executor: core_executor()?,
         public_address,
-        ingress_capacity: 128,
+        ingress_capacity: INGRESS_CAPACITY,
         internal_listener,
         peer_http,
         peer_auth,
