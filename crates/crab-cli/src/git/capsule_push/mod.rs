@@ -1544,6 +1544,7 @@ fn prepare_visibility_delta(
                 replaces: true,
                 added,
                 removed: crab_metadata::git_visibility::GitVisibilityObjects::default(),
+                borrows: false,
             }
         } else if let Some(pack_objects) = fast_forward_pack_objects
             && edits.len() == 1

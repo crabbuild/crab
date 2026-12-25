@@ -98,6 +98,9 @@ async fn open(
         return Ok(None);
     }
     // A tag means what it means now, also if another server has just moved it.
+    if shared.id != repo.id {
+        server.catch_up(&shared).await?;
+    }
     let git = shared.revalidate(server, cancel).await?.git;
     Ok(Some((shared.id, git)))
 }

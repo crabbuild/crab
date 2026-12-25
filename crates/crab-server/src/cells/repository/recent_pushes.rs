@@ -10,21 +10,25 @@ const WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_PUSHES: usize = 4;
 pub(crate) const MAX_BRANCHES: usize = 8;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Branch {
     pub name: String,
     pub oid: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Intent {
     pub plan: String,
     pub branches: Vec<Branch>,
+    /// Transaction that committed with this record. Without it, a reader has
+    /// to prove the plan from its receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordInput {
     pub actor: IdentityKey,

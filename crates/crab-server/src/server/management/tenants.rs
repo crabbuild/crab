@@ -19,6 +19,7 @@ use crate::{
             self, Account, AccountChange, AccountKey, AuditPage, AuditQuery, Caller, Change, Tenant,
         },
     },
+    repository::settings::Authority,
     server::Server,
 };
 
@@ -68,7 +69,7 @@ async fn set_sso(
             .command::<tenant::sso::Update>(Address::Tenant(id), app::mutation_identity()?, input)
             .await,
     )?;
-    Ok(Json(json!({"revision":changed(result)?})))
+    Ok(Json(json!({"revision":settled(result).await?})))
 }
 
 async fn set_approval(
@@ -87,7 +88,7 @@ async fn set_approval(
             )
             .await,
     )?;
-    Ok(Json(changed(outcome)?))
+    Ok(Json(settled(outcome).await?))
 }
 
 async fn set_availability(
@@ -106,7 +107,7 @@ async fn set_availability(
             )
             .await,
     )?;
-    Ok(Json(changed(result)?))
+    Ok(Json(settled(result).await?))
 }
 
 async fn organization_binding(
@@ -161,7 +162,11 @@ async fn bind_organization(
             .await,
     )?;
     match result {
-        organization::ChangeOutcome::Applied(binding) => Ok(Json(binding)),
+        organization::ChangeOutcome::Applied(binding) => {
+            // Pushes to its repositories now also need an active tenant account.
+            Authority::settled().await;
+            Ok(Json(binding))
+        }
         organization::ChangeOutcome::Conflict => Err(Error::Conflict),
         _ => Err(Error::CellContract(
             "Organization tenant binding returned an invalid outcome",
@@ -309,7 +314,14 @@ async fn set_account(
             )
             .await,
     )?;
-    Ok(Json(changed(result)?))
+    Ok(Json(settled(result).await?))
+}
+
+/// Report a tenant change once no push can still commit without it.
+async fn settled<T>(result: Change<T>) -> Result<T> {
+    let value = changed(result)?;
+    Authority::settled().await;
+    Ok(value)
 }
 
 fn changed<T>(result: Change<T>) -> Result<T> {

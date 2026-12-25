@@ -6,6 +6,7 @@ use crate::catalog::{
     audit::Position,
     outside_removal::{Confirmed, Impact, MAX_COLLABORATORS},
 };
+use crate::repository::settings::Authority;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,5 +212,6 @@ pub(super) async fn remove(
             .map_err(app::repository_access_error)
     })
     .await?;
+    Authority::settled().await;
     Ok(Json(result))
 }

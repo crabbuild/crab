@@ -631,6 +631,9 @@ async fn concurrent_pat_checks_share_fresh_reads_but_never_share_credentials() {
         auth.verify_personal_token(&issued.secret),
     );
     assert!(valid.is_some() && denied.is_none() && sibling.is_some());
+    // A later request relies on the same check but still has to prove its secret.
+    assert!(auth.verify_personal_token(&issued.secret).await.is_some());
+    assert!(auth.verify_personal_token(&wrong).await.is_none());
     // Preparation, primary, inventory, account and material exactly once.
     assert_eq!(count.load(Ordering::Relaxed), 5);
     auth.delete_credential(&session.identity, &session, Family::PersonalToken, id)

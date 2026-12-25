@@ -4,10 +4,12 @@ mod budget;
 mod cache;
 mod commit_graph;
 mod error;
+mod inventory;
 mod metrics;
 mod objects;
 mod operation;
 mod pack;
+mod pack_space;
 mod path;
 mod path_state;
 mod reader;
@@ -29,6 +31,7 @@ pub use error::{
     InflatedEntryError, PathError, RepositoryDiagnostic, RepositoryStateError, Result,
     RevisionError,
 };
+pub use inventory::PackInventory;
 pub use metrics::{
     CacheAccess, CacheOutcome, MetricKind, MetricObservation, MetricOutcome, NoopMetrics,
     RemoteGitMetrics,
@@ -44,13 +47,14 @@ pub use pack::{
     GeneratedPackLeaseProvider, GeneratedPackRequestCacheError, GeneratedPackRequestCacheKey,
     PackDownloadProgress,
 };
+pub use pack_space::PackSpace;
 pub use path::GitPath;
 pub use reader::{
     RemoteGitObject, RemoteGitObjectMetadata, RemoteGitPackSource, RemoteGitSidecarRange,
     SnapshotLookupSources,
 };
 pub use refs::{HeadReference, RepositoryRef, RepositoryRefs};
-pub use repository::RemoteGitRepository;
+pub use repository::{CapturedRepository, RemoteGitRepository};
 pub use repository::{ObjectLimits, OperationLimits, RepositoryIdentity, RepositoryOptions};
 pub use resident::ReadReservation;
 pub use revision::{ResolvedRevision, Revision};

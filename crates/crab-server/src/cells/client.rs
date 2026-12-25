@@ -12,9 +12,11 @@ use super::{
     Address, Error, Result,
     application::{self, Mutation, MutationIdentity, Read},
     loaded::{Publications, Publishing},
+    recent::Recent,
     timing::{self, CommandTiming},
 };
 pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(30);
+const OWNER_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct CellClient {
@@ -22,8 +24,19 @@ pub(crate) struct CellClient {
     // HTTP handlers only need its bounded admission and cancellation contract.
     ingress: Arc<dyn Ingress>,
     publications: Arc<Publications>,
+    owner: Arc<application::LocalOwner>,
+    recent: Arc<Recent>,
     #[cfg(test)]
-    commands: Arc<std::sync::atomic::AtomicUsize>,
+    sent: Arc<std::sync::Mutex<Vec<Sent>>>,
+}
+
+/// One request that a [`CellClient`] sent. An answer from memory sends none.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub target: Address,
+    pub operation: u32,
+    pub is_mutation: bool,
 }
 
 trait Ingress: Send + Sync {
@@ -83,12 +96,18 @@ enum Delivery {
 }
 
 impl CellClient {
-    pub(crate) fn new(ingress: IngressHandle, publications: Arc<Publications>) -> Self {
+    pub(crate) fn new(
+        ingress: IngressHandle,
+        owner: Arc<application::LocalOwner>,
+        publications: Arc<Publications>,
+    ) -> Self {
         Self {
             ingress: Arc::new(ingress),
             publications,
+            owner,
+            recent: Arc::default(),
             #[cfg(test)]
-            commands: Arc::default(),
+            sent: Arc::default(),
         }
     }
 
@@ -108,23 +127,38 @@ impl CellClient {
         self.publications.enter(repository)
     }
 
-    pub(crate) async fn verify_repositories(&self, repositories: Vec<Uuid>) -> crate::Result<()> {
+    /// Prove that this node can reach the Cell of every repository.
+    ///
+    /// A stopped node keeps its repositories until its lease expires. `patience`
+    /// bounds the wait for a repository whose owner cannot be reached.
+    pub(crate) async fn verify_repositories(
+        &self,
+        repositories: Vec<Uuid>,
+        patience: Duration,
+    ) -> crate::Result<()> {
         let total = repositories.len();
         for (index, repository) in repositories.into_iter().enumerate() {
             let started = std::time::Instant::now();
             tracing::info!(event = "cell_verification", %repository, completed = index, total, phase = "checking", "verifying repository Cell");
-            // Cellar restore is a sequence of bounded store requests whose total
-            // scales with the replica. Startup must allow its native recovery
-            // budget rather than cancel a healthy cold restore as a UI request.
-            match self
-                .query_with_budget::<super::repository::GetRepositoryLifecycle>(
-                    Address::Repository(repository),
-                    None,
-                    (),
-                    cellar::sdk::RuntimePolicy::default().handler_budget,
-                )
-                .await
-            {
+            let state = loop {
+                // Cellar restore is a sequence of bounded store requests whose total
+                // scales with the replica. Startup must allow its native recovery
+                // budget rather than cancel a healthy cold restore as a UI request.
+                let state = self
+                    .query_with_budget::<super::repository::GetRepositoryLifecycle>(
+                        Address::Repository(repository),
+                        None,
+                        (),
+                        cellar::sdk::RuntimePolicy::default().handler_budget,
+                    )
+                    .await;
+                if !matches!(state, Err(Error::Unavailable)) || started.elapsed() >= patience {
+                    break state;
+                }
+                tracing::info!(event = "cell_verification", %repository, completed = index, total, phase = "waiting", "repository Cell has no reachable owner yet");
+                tokio::time::sleep(OWNER_POLL).await;
+            };
+            match state {
                 Ok(state) => {
                     tracing::info!(event = "cell_verification", %repository, completed = index + 1, total, elapsed_ms = started.elapsed().as_millis(), revision = state.receipt.revision, phase = "verified", "repository Cell verified")
                 }
@@ -158,23 +192,31 @@ impl CellClient {
         Ok(())
     }
 
+    /// Prove which node owns a repository now.
+    ///
+    /// An owner in this process answers at once. The answer of another node
+    /// also waits until the newest commit of the repository's Cell is durable.
     pub(crate) async fn repository_owner(&self, id: Uuid) -> Result<application::OwnerProof> {
-        let (reply, _) = self
-            .call(
-                Address::Repository(id),
-                application::REPOSITORY_OWNER,
-                Delivery::Once,
-                (),
-                None,
-                REQUEST_BUDGET,
-            )
-            .await?;
-        Ok(serde_json::from_value(reply.output)?)
+        let mut lookup = self.owner.lookup();
+        let reply = self.call(
+            Address::Repository(id),
+            application::REPOSITORY_OWNER,
+            Delivery::Once,
+            lookup.id,
+            None,
+            REQUEST_BUDGET,
+        );
+        tokio::select! {
+            biased;
+            Ok(proof) = &mut lookup.proof => Ok(proof),
+            reply = reply => Ok(serde_json::from_value(reply?.0.output)?),
+        }
     }
 
+    /// Requests that this client has sent so far.
     #[cfg(test)]
-    pub(crate) fn command_count(&self) -> usize {
-        self.commands.load(std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        self.sent.lock().unwrap().clone()
     }
 
     pub(crate) async fn command<C: Mutation>(
@@ -196,9 +238,6 @@ impl CellClient {
         if target.class() != C::CLASS {
             return Err(Error::Invalid("command belongs to another Cell authority"));
         }
-        #[cfg(test)]
-        self.commands
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (reply, timing) = self
             .call(
                 target,
@@ -278,6 +317,7 @@ impl CellClient {
         minimum: Option<u64>,
         budget: Duration,
     ) -> Result<(application::Reply, CommandTiming)> {
+        let snapshot = matches!(delivery, Delivery::Snapshot);
         let mutation = match delivery {
             Delivery::Mutation(identity) => Some(identity),
             _ => None,
@@ -293,6 +333,53 @@ impl CellClient {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(Error::Invalid("Cell request exceeds its byte limit"));
         }
+        let is_mutation = request.mutation.is_some();
+        // Every future that awaits a Cell would otherwise embed several copies.
+        let send = Box::pin(async {
+            #[cfg(test)]
+            self.sent.lock().unwrap().push(Sent {
+                target,
+                operation,
+                is_mutation,
+            });
+            let started = std::time::Instant::now();
+            let result = self
+                .send(
+                    target,
+                    bytes.clone(),
+                    is_mutation,
+                    snapshot,
+                    operation,
+                    budget,
+                )
+                .await;
+            tracing::debug!(
+                class = ?target.class(),
+                operation,
+                is_mutation,
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                failed = result.is_err(),
+                "Cell request completed"
+            );
+            result
+        });
+        if is_mutation || minimum.is_some() || !Recent::applies() {
+            return send.await;
+        }
+        let ask = async { Ok(send.await?.0) };
+        let reply = self.recent.answer(bytes.clone(), ask).await?;
+        Ok((reply, CommandTiming::default()))
+    }
+
+    async fn send(
+        &self,
+        target: Address,
+        bytes: bytes::Bytes,
+        is_mutation: bool,
+        snapshot: bool,
+        operation: u32,
+        budget: Duration,
+    ) -> Result<(application::Reply, CommandTiming)> {
         let result = tokio::time::timeout(budget, async {
             let mut first = true;
             loop {
@@ -344,14 +431,14 @@ impl CellClient {
                 {
                     return result;
                 }
-                match delivery {
+                match (is_mutation, snapshot) {
                     // The atomic receipt protects a mutation whose reply was lost.
-                    Delivery::Mutation(_) => {}
+                    (true, _) => {}
                     // Let a recovering owner settle. A 500 comes from work that
                     // Cellar does before the handler: a checkpoint can hold the
                     // database lock then. Explicit admission refusals must reach
                     // the caller without adding load to a saturated node.
-                    Delivery::Snapshot
+                    (_, true)
                         if matches!(
                             status,
                             StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
@@ -383,10 +470,10 @@ impl CellClient {
                 | Error::IndexUnavailable
                 | Error::StaleSearch),
             )) => Err(error),
-            Ok(Err(source)) if mutation.is_some() => Err(Error::Pending {
+            Ok(Err(source)) if is_mutation => Err(Error::Pending {
                 source: Box::new(source),
             }),
-            Err(source) if mutation.is_some() => Err(Error::Pending {
+            Err(source) if is_mutation => Err(Error::Pending {
                 source: Box::new(source),
             }),
             Ok(Err(error)) => Err(error),

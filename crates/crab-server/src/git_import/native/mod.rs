@@ -595,6 +595,7 @@ pub(super) fn visibility(
             replaces: true,
             added,
             removed: GitVisibilityObjects::default(),
+            borrows: false,
         };
         evidence.insert(edit.ref_name().to_owned(), edit_evidence);
     }
@@ -1081,6 +1082,7 @@ pub(super) async fn publish_updates(
                     subtree: Some(crate::iceberg::publication_observer(server, repository)),
                     watched_directory: None,
                     retained_tips: BTreeMap::new(),
+                    borrow_closures: false,
                 },
             )
             .await

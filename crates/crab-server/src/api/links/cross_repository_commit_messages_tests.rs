@@ -134,6 +134,26 @@ async fn qualified_git_commit_closures_use_opt_in_default_ref_and_live_grants() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_that_names_too_many_issues_closes_those_in_its_newest_commits() {
+    let (h, alice, _, issue, _) = setup().await;
+    let remote = remote(&h, &alice, &issue, json!({"access":"write"})).await;
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path();
+    git::push_review_branches(path, remote.as_str()).await;
+    for first in [121, 91, 61, 31, 1] {
+        let named = (first..first + 30).map(|number| format!("Fixes #{number}"));
+        let message = named.collect::<Vec<_>>().join("\n");
+        git::success(path, &["commit", "--allow-empty", "-m", &message]).await;
+    }
+    git::success(path, &["push", remote.as_str(), "HEAD:refs/heads/main"]).await;
+    assert_eq!(
+        h.json(&issue.api("/issues/1"), &alice).await["state"],
+        "closed"
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn squash_message_closure_recovers_the_published_commit_without_creating_a_pull_link() {
     let (store, disconnect) = crate::git::receive::fault_plan_receipt();
     let (h, alice, _, issue, source) = setup_on(store).await;
@@ -145,6 +165,8 @@ async fn squash_message_closure_recovers_the_published_commit_without_creating_a
         "base_oid":pull["base_oid"],"head_oid":pull["head_oid"],
         "message":format!("Ship the service\n\nFixes {}#1", &issue.path()[1..])
     });
+    // The write that the last push left must not hit the fault.
+    repository.push_log.flushed().await;
     disconnect(true);
     let _reply = source
         .write(&h, Method::POST, "/pulls/1/merge", &alice, merge.clone())

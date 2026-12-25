@@ -184,6 +184,9 @@ impl Source {
         cancel: &CancellationToken,
     ) -> Result<Checkout> {
         let repo = self.repository(server, private).await?;
+        if self.owner_epoch.is_none() {
+            server.catch_up(&repo).await.map_err(Error::sdk)?;
+        }
         let commit = ObjectId::from_hex(self.commit.as_bytes()).map_err(Error::sdk)?;
         // These bound the work of the server. The disk of a job can be smaller.
         let limits = OperationLimits {

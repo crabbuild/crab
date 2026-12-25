@@ -618,7 +618,7 @@ fn install_thin_pack_repairs_only_with_a_present_external_base() {
         .expect("prepared pack");
     assert_eq!(prepared.external_delta_count(), 1);
     let thin_path = dir.path().join("thin.pack");
-    std::fs::copy(prepared.pack_path(), &thin_path).expect("copy thin pack");
+    std::fs::write(&thin_path, prepared.body().read().unwrap()).expect("write thin pack");
 
     let destination_git = dir.path().join("destination.git");
     git(

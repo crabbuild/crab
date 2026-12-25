@@ -178,6 +178,9 @@ pub(in crate::cells::repository) fn reserve(
 pub(crate) struct Pending {
     pub push: Push,
     pub transaction: String,
+    /// Append checked the transaction itself and committed the event with it.
+    #[serde(default)]
+    pub logged: bool,
     /// The identities of the workflows that the commit still has.
     pub workflows: BTreeMap<String, Uuid>,
     // What keeps the commits that planning reads. Each run holds them too.
@@ -192,6 +195,7 @@ pub(in crate::cells::repository) fn published(
     ctx: &mut Transaction<'_>,
     push: Push,
     transaction: String,
+    logged: bool,
     closed: &BTreeMap<String, Uuid>,
 ) -> Result<()> {
     let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
@@ -224,6 +228,7 @@ pub(in crate::cells::repository) fn published(
             push,
             transaction,
             workflows,
+            logged,
             lines,
             published_ms: at,
             at,
@@ -239,6 +244,8 @@ pub(super) struct Unapproved {
     // Only the workflows that got no run.
     push: Push,
     transaction: String,
+    #[serde(default)]
+    logged: bool,
     /// The approvals that did not cover it.
     pub approvals: Option<String>,
 }
@@ -266,7 +273,7 @@ pub(super) fn approved(ctx: &mut Transaction<'_>, policy: &Policy) -> Result<()>
     ledger.queued += push.workflows.len();
     ctx.put_document(STATE, &ledger)?;
     skips::retract(ctx, push.binding.submission)?;
-    published(ctx, push, last.transaction, &BTreeMap::new())
+    published(ctx, push, last.transaction, last.logged, &BTreeMap::new())
 }
 
 pub(super) fn next(ctx: &Transaction<'_>) -> Result<Option<(i64, Uuid)>> {
@@ -368,6 +375,7 @@ impl Mutation for Resolve {
                     ..push.clone()
                 },
                 transaction: pending.transaction.clone(),
+                logged: pending.logged,
                 approvals: policy.and_then(|p| p.names(ctx.now_ms()).pushes),
             };
             ctx.put_document(UNAPPROVED, &unapproved)?;

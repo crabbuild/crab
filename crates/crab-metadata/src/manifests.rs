@@ -79,6 +79,28 @@ impl Manifest {
         manifest
     }
 
+    /// Seal the manifest of one captured Git state.
+    ///
+    /// Indexes derived from the state name these hashes, so every reader must
+    /// arrive at the same ones. `packs` lists each pack once, ordered by ID.
+    pub fn for_git_state(
+        head: &str,
+        generation: u64,
+        refs: BTreeMap<String, String>,
+        peeled_refs: BTreeMap<String, String>,
+        packs: &[PackManifestEntry],
+    ) -> Result<Self> {
+        let mut manifest = Self::default_for_repo(head);
+        manifest.generation = generation;
+        manifest.refs = refs;
+        manifest.peeled_refs = peeled_refs;
+        if !packs.is_empty() {
+            manifest.pack_index_hash = compact_pack_index(generation, packs)?.0;
+        }
+        manifest.seal_git_validation();
+        Ok(manifest)
+    }
+
     /// Seal the current Git state after its publication owner validates it.
     pub fn seal_git_validation(&mut self) {
         self.git_validation_digest = self.expected_git_validation_digest();

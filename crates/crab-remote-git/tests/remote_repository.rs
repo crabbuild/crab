@@ -24,8 +24,9 @@ use crab_remote_git::{
     BlameUnsupportedReason, ChangeKind, ContentClassification, CursorError, DiffClassification,
     DirectoryMetadata, EntryKind, EntryMode, Error, GeneratedPackLease, GeneratedPackLeaseAttempt,
     GeneratedPackLeaseError, GeneratedPackLeaseProvider, GitPath, HistoryTraversal, ObjectLimits,
-    OperationKind, OperationLimits, PageCursor, PageRequest, RemoteGitRepository, RemoteGitRuntime,
-    RepositoryOptions, Revision, RuntimeOptions, TreeListingItem, TreeListingRequest,
+    OperationKind, OperationLimits, PackSpace, PageCursor, PageRequest, RemoteGitRepository,
+    RemoteGitRuntime, RepositoryOptions, Revision, RuntimeOptions, TreeListingItem,
+    TreeListingRequest,
 };
 use crab_storage::{Store, StoreLayout};
 use crab_xet::hash::MerkleHash;
@@ -1016,13 +1017,14 @@ async fn capture_fixture_repository(
 async fn reopen_fixture(
     fixture: &PublishedFixture,
 ) -> (RemoteGitRepository, Arc<RemoteGitRuntime>) {
-    let runtime = Arc::new(
-        RemoteGitRuntime::new(
-            RuntimeOptions::default(),
-            Arc::new(crab_remote_git::NoopMetrics),
-        )
-        .expect("runtime"),
-    );
+    reopen_fixture_with(fixture, RemoteGitRuntime::default()).await
+}
+
+async fn reopen_fixture_with(
+    fixture: &PublishedFixture,
+    runtime: RemoteGitRuntime,
+) -> (RemoteGitRepository, Arc<RemoteGitRuntime>) {
+    let runtime = Arc::new(runtime);
     let repository = capture_fixture_repository(
         fixture.layout.clone(),
         crab_remote_git::RepositoryIdentity::new("memory", "org/repo", 1).expect("identity"),
@@ -1520,6 +1522,180 @@ async fn single_pack_reuse_checks_response_limit_before_pack_download() {
 
     assert!(contains_limit_exceeded(&error, "pack response bytes"));
     assert_eq!(fixture.backend.pack_gets(), 0);
+    fixture.runtime.shutdown().await;
+}
+
+/// Local disk that counts what responses hold.
+struct Disk {
+    directory: tempfile::TempDir,
+    capacity: u64,
+    used: AtomicU64,
+    peak: AtomicU64,
+    refused: Notify,
+}
+
+impl Disk {
+    fn new(capacity: u64) -> Arc<Self> {
+        Arc::new(Self {
+            directory: tempfile::tempdir().expect("response directory"),
+            capacity,
+            used: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            refused: Notify::new(),
+        })
+    }
+
+    fn used(&self) -> u64 {
+        self.used.load(Ordering::SeqCst)
+    }
+
+    fn runtime(self: &Arc<Self>) -> RemoteGitRuntime {
+        RemoteGitRuntime::default().with_pack_space(Arc::clone(self) as Arc<dyn PackSpace>)
+    }
+}
+
+impl PackSpace for Disk {
+    fn directory(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    fn try_acquire(&self, bytes: u64) -> bool {
+        let fits = |used: u64| Some(used + bytes).filter(|used| *used <= self.capacity);
+        let Ok(before) = self
+            .used
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, fits)
+        else {
+            self.refused.notify_one();
+            return false;
+        };
+        self.peak.fetch_max(before + bytes, Ordering::SeqCst);
+        true
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_holds_local_disk_as_long_as_its_files() {
+    let fixture = publish(DeltaKind::Ofs, false, RepositoryOptions::default()).await;
+    let objects = fixture_object_ids(&fixture);
+    let native = NativeFetch {
+        wants: vec![fixture.root_commit],
+        ..NativeFetch::default()
+    };
+    let source = fs::metadata(fixture_pack_path(&fixture, "pack"))
+        .expect("source pack")
+        .len();
+    let cancel = CancellationToken::new();
+    // Git builds a native response beside the packs that it reads.
+    for (kind, least) in [("reused", source), ("assembled", 1), ("native", 2 * source)] {
+        let disk = Disk::new(u64::MAX);
+        let (repository, runtime) = reopen_fixture_with(&fixture, disk.runtime()).await;
+        let pack = match kind {
+            "reused" => repository.generate_pack(&objects, &cancel).await,
+            "assembled" => repository.generate_pack(&objects[1..], &cancel).await,
+            _ => {
+                repository
+                    .generate_native_fetch_pack(&native, &cancel)
+                    .await
+            }
+        }
+        .expect(kind);
+        assert!(disk.peak.load(Ordering::SeqCst) >= least, "{kind}");
+        assert_eq!(disk.used(), pack.size(), "{kind}");
+        assert!(pack.path().starts_with(disk.directory()), "{kind}");
+        let files = fs::read_dir(disk.directory()).expect("response directory");
+        assert_eq!(files.count(), 1, "{kind}");
+        let copy = pack.clone();
+        drop(pack);
+        assert_eq!(disk.used(), copy.size(), "{kind}");
+        drop(copy);
+        assert_eq!(disk.used(), 0, "{kind}");
+        runtime.shutdown().await;
+    }
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_waits_for_local_disk_before_it_reads_a_pack() {
+    let fixture = publish(DeltaKind::Ofs, false, RepositoryOptions::default()).await;
+    let objects = fixture_object_ids(&fixture);
+    let source = fs::metadata(fixture_pack_path(&fixture, "pack"))
+        .expect("source pack")
+        .len();
+    let disk = Disk::new(source);
+    let (repository, runtime) = reopen_fixture_with(&fixture, disk.runtime()).await;
+    assert!(disk.try_acquire(1), "another response takes its space");
+    fixture.backend.reset_pack_gets();
+    let waiting = tokio::spawn({
+        let repository = repository.clone();
+        async move {
+            repository
+                .generate_pack(&objects, &CancellationToken::new())
+                .await
+        }
+    });
+    disk.refused.notified().await;
+    assert_eq!(fixture.backend.pack_gets(), 0);
+    disk.release(1);
+    let pack = waiting.await.expect("task").expect("reused pack");
+    assert_eq!(pack.size(), source);
+
+    let native = NativeFetch {
+        wants: vec![fixture.root_commit],
+        ..NativeFetch::default()
+    };
+    let error = repository
+        .generate_native_fetch_pack(&native, &CancellationToken::new())
+        .await
+        .expect_err("sources and response never fit");
+    assert!(contains_limit_exceeded(
+        &error,
+        "local disk space for response packs"
+    ));
+    drop(pack);
+    assert_eq!(disk.used(), 0);
+    runtime.shutdown().await;
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_can_use_other_local_disk_than_its_runtime() {
+    let fixture = publish(DeltaKind::Ofs, false, RepositoryOptions::default()).await;
+    let objects = fixture_object_ids(&fixture);
+    let (shared, own) = (Disk::new(0), Disk::new(u64::MAX));
+    let (repository, runtime) = reopen_fixture_with(&fixture, shared.runtime()).await;
+    assert!(!repository.can_fetch_natively().expect("shared disk"));
+    let repository = repository.with_pack_space(Arc::clone(&own) as Arc<dyn PackSpace>);
+    assert!(repository.can_fetch_natively().expect("own disk"));
+    let cancel = CancellationToken::new();
+    let pack = repository.generate_pack(&objects, &cancel).await;
+    assert_eq!(own.used(), pack.expect("reused pack").size());
+    runtime.shutdown().await;
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_fetch_of_known_history_is_an_empty_pack() {
+    let fixture = publish(DeltaKind::Ofs, false, RepositoryOptions::default()).await;
+    let known = NativeFetch {
+        wants: vec![fixture.root_commit],
+        common_haves: vec![fixture.root_commit],
+        ..NativeFetch::default()
+    };
+    let cancel = CancellationToken::new();
+    let pack = fixture
+        .repository
+        .generate_native_fetch_pack(&known, &cancel)
+        .await
+        .expect("empty pack");
+    assert_eq!(pack.object_count(), 0);
     fixture.runtime.shutdown().await;
 }
 

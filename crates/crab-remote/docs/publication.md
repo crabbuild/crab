@@ -46,6 +46,9 @@ New refs and explicit cross-ref visibility bases publish complete replacement
 closures from the captured proof. Only same-ref updates retain additive evidence;
 a different ref's later deletion must not invalidate an acknowledged branch.
 
+Refs of one publication become visible together, so a new one can build on another
+one's new tip. Many tags along one history then list it once.
+
 A new or rewritten ref whose received commits rest on a proven ref's tip copies
 that ref's captured closure and walks only the received objects. A rewritten ref
 without such a tip keeps its own old tip as the base.

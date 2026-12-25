@@ -1,7 +1,8 @@
 //! Derive private capture edits from an authenticated public branch update.
-use super::{ReceiveError, Result, fence::Fence, publish::Publication};
+use super::{ReceiveError, Result, publish::Publication};
 use crate::{
     auth::Principal,
+    cells::repository::git_publication::Events,
     cells::{
         Error as CellError,
         application::Read,
@@ -44,7 +45,7 @@ pub(super) async fn capture(
     publication: &Publication,
     updates: &[RefUpdate],
     plan: &str,
-    fence: &mut Fence,
+    events: &mut Events,
 ) -> Result<()> {
     let Some(policy) = server.actions_policy(repo.id) else {
         return Ok(());
@@ -75,8 +76,8 @@ pub(super) async fn capture(
             continue;
         };
         // One readiness check covers all events of this publication.
-        if fence.push.is_none()
-            && fence.observed.tags.is_empty()
+        if events.push.is_none()
+            && events.observed.tags.is_empty()
             && ask::<GetState>(server, repo, ()).await? != LifecycleStatus::Ready
         {
             tracing::warn!(repository = %repo.id, reference = %update.name, "Push starts no workflow run until an operator prepares the Actions state");
@@ -111,9 +112,9 @@ pub(super) async fn capture(
             ),
         };
         if update.name == policy.reference {
-            fence.push = Some(Box::new(push));
+            events.push = Some(Box::new(push));
         } else {
-            fence.observed.tags.push(push);
+            events.observed.tags.push(push);
         }
     }
     Ok(())
@@ -131,12 +132,12 @@ async fn ask<R: Read>(server: &Server, repo: &Repository, input: R::Input) -> Re
 
 // The publication decision checks the queue again, but only this refusal can
 // name the reason. It also comes before the upload.
-pub(super) async fn check_queue(server: &Server, repo: &Repository, fence: &Fence) -> Result<()> {
-    let events = fence
+pub(super) async fn check_queue(server: &Server, repo: &Repository, events: &Events) -> Result<()> {
+    let events = events
         .push
         .as_deref()
         .into_iter()
-        .chain(&fence.observed.tags);
+        .chain(&events.observed.tags);
     let count = events
         .filter(|p| p.refusable)
         .map(|p| p.workflows.len())

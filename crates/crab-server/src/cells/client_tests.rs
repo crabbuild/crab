@@ -44,7 +44,13 @@ fn refusing(status: StatusCode, header: Option<&'static str>) -> (CellClient, Ar
         CellClient {
             ingress: ingress.clone(),
             publications: Arc::default(),
-            commands: Arc::default(),
+            sent: Arc::default(),
+            recent: Arc::default(),
+            owner: application::LocalOwner::new(application::OwnerNode {
+                name: "test".into(),
+                advertise: "localhost".into(),
+                generation: "1".into(),
+            }),
         },
         ingress,
     )

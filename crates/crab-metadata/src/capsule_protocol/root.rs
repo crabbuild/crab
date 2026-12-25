@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MetadataError, Result};
 use crate::validation::{validate_content_hash, validate_sha1};
 
-use super::{HistorySegmentPointer, valid_ref_name, valid_ref_namespace};
+use super::{HistorySegmentPointer, shared::Shared, valid_ref_name, valid_ref_namespace};
 
 // A distinct envelope prevents pre-release flat-head writers from opening
 // linked repositories, even before the first ref exists.
@@ -57,10 +57,14 @@ impl GcFence {
     }
 }
 
-/// Root reference to one durable immutable capsule.
+/// Root reference to one durable immutable capsule. Copies share its record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CapsulePointer(Shared<CapsulePointerRecord>);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CapsulePointer {
+struct CapsulePointerRecord {
     hash: String,
     size: u64,
     level: u8,
@@ -86,7 +90,7 @@ impl CapsulePointer {
     ) -> Result<Self> {
         let capsule_count = u32::try_from(transaction_ids.len())
             .map_err(|_| contract_error("root capsule run count cannot be represented"))?;
-        let pointer = Self {
+        let pointer = Self(Shared::new(CapsulePointerRecord {
             hash: hash.into(),
             size,
             level,
@@ -96,7 +100,7 @@ impl CapsulePointer {
             control_offset,
             control_size,
             footer_hash: footer_hash.into(),
-        };
+        }));
         validate_capsule_pointer(&pointer)?;
         Ok(pointer)
     }
@@ -104,55 +108,55 @@ impl CapsulePointer {
     /// Return the capsule's BLAKE3 object identity.
     #[must_use]
     pub fn hash(&self) -> &str {
-        &self.hash
+        &self.0.hash
     }
 
     /// Return the complete capsule size.
     #[must_use]
     pub fn size(&self) -> u64 {
-        self.size
+        self.0.size
     }
 
     /// Return the size class `ceil(log2(capsule_count))`; singleton runs use zero.
     #[must_use]
     pub fn level(&self) -> u8 {
-        self.level
+        self.0.level
     }
 
     /// Return the number of complete capsules in this run.
     #[must_use]
     pub fn capsule_count(&self) -> u32 {
-        self.capsule_count
+        self.0.capsule_count
     }
 
     /// Return transaction identities in publication order.
     #[must_use]
     pub fn transaction_ids(&self) -> &[String] {
-        &self.transaction_ids
+        &self.0.transaction_ids
     }
 
     /// Return the parent root digest extended by the newest capsule.
     #[must_use]
     pub fn newest_base_root_digest(&self) -> &str {
-        &self.newest_base_root_digest
+        &self.0.newest_base_root_digest
     }
 
     /// Return the absolute offset of the authenticated run control suffix.
     #[must_use]
-    pub const fn control_offset(&self) -> u64 {
-        self.control_offset
+    pub fn control_offset(&self) -> u64 {
+        self.0.control_offset
     }
 
     /// Return the size of the authenticated run control suffix.
     #[must_use]
-    pub const fn control_size(&self) -> u64 {
-        self.control_size
+    pub fn control_size(&self) -> u64 {
+        self.0.control_size
     }
 
     /// Return the BLAKE3 identity of the authenticated run footer.
     #[must_use]
     pub fn footer_hash(&self) -> &str {
-        &self.footer_hash
+        &self.0.footer_hash
     }
 }
 
@@ -367,7 +371,7 @@ impl RepositoryRoot {
         )?;
         if capsule_frontier
             .last()
-            .is_none_or(|run| run.newest_base_root_digest != parent_root_digest)
+            .is_none_or(|run| run.newest_base_root_digest() != parent_root_digest)
         {
             return Err(contract_error(
                 "newest capsule run does not extend the parent root",
@@ -376,12 +380,12 @@ impl RepositoryRoot {
         let retained = self
             .capsule_frontier
             .iter()
-            .flat_map(|run| run.transaction_ids.iter())
+            .flat_map(|run| run.transaction_ids())
             .cloned()
             .collect::<BTreeSet<_>>();
         let next = capsule_frontier
             .iter()
-            .flat_map(|run| run.transaction_ids.iter())
+            .flat_map(|run| run.transaction_ids())
             .cloned()
             .collect::<BTreeSet<_>>();
         if retained.contains(transaction_id)
@@ -865,7 +869,7 @@ impl RepositoryRoot {
     pub fn contains_transaction(&self, transaction_id: &str) -> bool {
         self.capsule_frontier
             .iter()
-            .any(|run| run.transaction_ids.iter().any(|id| id == transaction_id))
+            .any(|run| run.transaction_ids().iter().any(|id| id == transaction_id))
     }
 
     fn validate_history_successor(
@@ -1018,6 +1022,7 @@ impl RootRecord {
 }
 
 pub(super) fn validate_capsule_pointer(pointer: &CapsulePointer) -> Result<()> {
+    let CapsulePointer(pointer) = pointer;
     validate_content_hash(&pointer.hash, "root capsule hash", "capsule-protocol root")?;
     validate_content_hash(
         &pointer.newest_base_root_digest,
@@ -1208,19 +1213,19 @@ fn validate_root(root: &RepositoryRoot) -> Result<()> {
     let mut capsule_count = 0_u32;
     for run in &root.capsule_frontier {
         validate_capsule_pointer(run)?;
-        if previous_level.is_some_and(|level| level < run.level) {
+        if previous_level.is_some_and(|level| level < run.level()) {
             return Err(contract_error(
                 "root capsule run levels must be non-increasing",
             ));
         }
-        previous_level = Some(run.level);
+        previous_level = Some(run.level());
         capsule_count = capsule_count
-            .checked_add(run.capsule_count)
+            .checked_add(run.capsule_count())
             .ok_or_else(|| contract_error("root capsule count overflowed"))?;
-        if !capsules.insert(run.hash.as_str()) {
+        if !capsules.insert(run.hash()) {
             return Err(contract_error("root capsule frontier repeats a run"));
         }
-        for transaction_id in &run.transaction_ids {
+        for transaction_id in run.transaction_ids() {
             if !transactions.insert(transaction_id.as_str()) {
                 return Err(contract_error(
                     "root capsule frontier repeats a transaction",
@@ -1238,7 +1243,7 @@ fn validate_root(root: &RepositoryRoot) -> Result<()> {
         root.latest_transaction_base_digest.as_deref(),
     ) {
         (None, None) => {}
-        (Some(run), Some(base)) if run.newest_base_root_digest == base => {
+        (Some(run), Some(base)) if run.newest_base_root_digest() == base => {
             validate_content_hash(
                 base,
                 "latest transaction base digest",

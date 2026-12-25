@@ -349,6 +349,28 @@ async fn unwrapped_reads_keep_signed_acceleration() {
 }
 
 #[tokio::test]
+async fn a_pending_body_replaces_only_its_own_signed_reads() {
+    let signer = Arc::new(SigningProbe::default());
+    let pending = crate::PendingObjects::default();
+    let store = Store::new(Arc::new(InMemory::new()))
+        .with_signer(signer.clone())
+        .with_pending_objects(pending.clone());
+    let path = Path::from("accepted");
+    let body = Bytes::from(vec![0x5a; LARGE_RANGE as usize]);
+    pending.insert(&path, body.clone()).await.unwrap();
+
+    assert_eq!(store.range_get(&path, 0..LARGE_RANGE).await.unwrap(), body);
+    assert_eq!(signer.0.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .range_get(&Path::from("pack"), 0..LARGE_RANGE)
+            .await
+            .is_err()
+    );
+    assert_eq!(signer.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn separate_signed_ranges_preserve_bytes_and_drain_on_sibling_failure() {
     for reject_sidecar in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

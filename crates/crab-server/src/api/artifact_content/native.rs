@@ -430,7 +430,7 @@ pub(super) async fn download(
     server: &Server,
     entry: &Repository,
     capture: Capture,
-    view: CapsuleRepositoryView,
+    view: Arc<CapsuleRepositoryView>,
     pointer: ArtifactPointer,
     request: ContentRequest<'_>,
 ) -> Result<Response, ApiError> {

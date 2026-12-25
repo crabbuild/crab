@@ -238,6 +238,10 @@ Cellar has 90 seconds within that deadline to complete a progressing handoff;
 its 25-second no-progress bound still detects a stalled drain.
 The chart retains its pre-stop routing delay and termination grace period.
 
+A stopped node keeps its repositories until its 10-second lease expires. A node
+that starts meanwhile waits for them before it serves. It exits with an error if
+they are still unavailable after 30 seconds.
+
 For permanent scale-down, keep a successor running and send an authenticated
 mTLS request to the node's private management address:
 

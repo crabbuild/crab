@@ -98,7 +98,9 @@ async fn live_source(server: &Server, repo: &Repository) -> Result<(Option<Strin
         if state.ready_epoch.is_none()
             || state.source_token.as_deref() != Some(source.source_token.as_str())
         {
-            repo.schedule_maintenance(server, crate::repository::MaintenanceTrigger::Poll(&source))
+            // Pushes leave the projection to a shared rebuild. A reader must
+            // not wait for its deadline.
+            repo.schedule_maintenance(server, crate::repository::MaintenanceTrigger::Repair)
                 .await?;
             return Err(app::Error::ReviewIndexPending);
         }

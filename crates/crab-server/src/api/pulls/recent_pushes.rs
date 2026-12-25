@@ -79,17 +79,20 @@ pub(super) async fn list(
         if branches.is_empty() {
             continue;
         }
-        let Some(receipt) = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
-            &repo.store,
-            &repo.layout,
-            &intent.plan,
-        )
-        .await
-        .map_err(metadata)?
-        else {
-            continue;
+        let transaction = match intent.transaction {
+            Some(transaction) => transaction,
+            None => {
+                let receipt = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
+                    &repo.store,
+                    &repo.layout,
+                    &intent.plan,
+                );
+                let Some(receipt) = receipt.await.map_err(metadata)? else {
+                    continue;
+                };
+                receipt.transaction().id().map_err(metadata)?
+            }
         };
-        let transaction = receipt.transaction().id().map_err(metadata)?;
         for branch in branches {
             if snapshot.visible_ref_transactions().get(&branch.name) != Some(&transaction) {
                 continue;

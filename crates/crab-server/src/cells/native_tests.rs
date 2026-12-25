@@ -1185,11 +1185,11 @@ fn watch_opens(
     let host = application::RepositoryHost {
         publications: Default::default(),
         executor: Some(executor),
-        node: application::OwnerNode {
+        local: application::LocalOwner::new(application::OwnerNode {
             name: "runner".into(),
             advertise: "localhost".into(),
             generation: "1".into(),
-        },
+        }),
         source_work,
     };
     let cells = application::compiled(Some(Arc::new(host))).unwrap();

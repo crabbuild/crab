@@ -5,6 +5,7 @@ use gix_object::Kind;
 use tokio_util::sync::CancellationToken;
 
 use crate::objects::{parse_commit, parse_tag, parse_tree_raw};
+use crate::state::ManifestBinding;
 use crate::{
     CorruptionStage, EntryKind, Error, GitVisibilityIndex, OperationContext, OperationKind,
     RemoteGitRepository, Result, RevisionError,
@@ -32,14 +33,14 @@ struct ObjectLinks {
 
 pub(crate) async fn rebuild(
     repository: &RemoteGitRepository,
-    pack_index_hash: String,
     cancellation: &CancellationToken,
 ) -> Result<GitVisibilityIndex> {
+    let manifest = repository.state.manifest()?;
     if repository.refs().is_empty() {
         return GitVisibilityIndex::new(
             repository.generation(),
-            pack_index_hash,
-            repository.git_validation_digest(),
+            manifest.pack_index_hash.as_ref(),
+            manifest.git_validation_digest.as_ref(),
             BTreeMap::new(),
         )
         .map_err(Error::Metadata);
@@ -48,13 +49,13 @@ pub(crate) async fn rebuild(
     let operation = repository
         .operation(OperationKind::Visibility, cancellation)
         .await?;
-    let result = rebuild_with_operation(repository, pack_index_hash, &operation).await;
+    let result = rebuild_with_operation(repository, manifest, &operation).await;
     operation.finish(result).await
 }
 
 async fn rebuild_with_operation(
     repository: &RemoteGitRepository,
-    pack_index_hash: String,
+    manifest: &ManifestBinding,
     operation: &OperationContext,
 ) -> Result<GitVisibilityIndex> {
     let maximum = operation.max_logical_objects();
@@ -135,8 +136,8 @@ async fn rebuild_with_operation(
 
     GitVisibilityIndex::new(
         repository.generation(),
-        pack_index_hash,
-        repository.git_validation_digest(),
+        manifest.pack_index_hash.as_ref(),
+        manifest.git_validation_digest.as_ref(),
         refs,
     )
     .map_err(Error::Metadata)

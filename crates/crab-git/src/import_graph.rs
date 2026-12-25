@@ -97,7 +97,7 @@ impl ImportGraph {
 
     /// Admit one object whose identity was computed from `data`.
     pub fn add(&mut self, oid: ObjectId, kind: Kind, data: &[u8]) -> Result<()> {
-        let structure = crate::object_check::inspect(kind, data, false)
+        let structure = crate::object_check::inspect(kind, data)
             .map_err(|violation| violation_error(oid, violation))?;
         let position = self.admit(oid)?;
         let node = &mut self.nodes[position as usize];

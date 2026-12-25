@@ -273,7 +273,7 @@ impl InternalGit {
 
 pub(crate) struct FetchGrant {
     capture: Arc<(
-        crab_read::capsule_protocol::CapsuleRepositoryView,
+        Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
         crab_remote_git::RemoteGitRepository,
     )>,
     route: String,
@@ -286,10 +286,10 @@ impl FetchGrant {
     pub(crate) fn capture(
         &self,
     ) -> (
-        crab_read::capsule_protocol::CapsuleRepositoryView,
+        Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
         crab_remote_git::RemoteGitRepository,
     ) {
-        (self.capture.0.clone(), self.capture.1.clone())
+        (Arc::clone(&self.capture.0), self.capture.1.clone())
     }
 
     async fn principal(&self, server: &Server) -> Result<Principal, ImportError> {
@@ -314,7 +314,10 @@ fn repository_route(repository: &Repository) -> String {
 }
 
 pub(crate) struct ReceiveGrant {
-    pub(crate) source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
+    pub(crate) source_view: Option<(
+        Uuid,
+        Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
+    )>,
     pub(crate) repository: Arc<Repository>,
     writer: Arc<jobs::Writer>,
     snapshot: jobs::Snapshot,
@@ -330,7 +333,10 @@ impl ReceiveGrant {
         snapshot: jobs::Snapshot,
         organization: Option<OrganizationDestination>,
         fork: Option<Arc<ForkSource>>,
-        source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
+        source_view: Option<(
+            Uuid,
+            Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
+        )>,
     ) -> Self {
         Self {
             route: repository_route(&repository),

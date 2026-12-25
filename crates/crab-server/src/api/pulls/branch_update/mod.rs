@@ -153,6 +153,7 @@ async fn require_active(
 }
 
 async fn capture(
+    server: &Server,
     destination: &Destination,
     pull: &storage::PullRequest,
 ) -> Result<Option<(String, String, bool)>> {
@@ -161,6 +162,7 @@ async fn capture(
         return Ok(None);
     };
     let base_oid = if let Some(upstream) = &destination.upstream {
+        server.catch_up(upstream).await?;
         upstream.ref_oid(&pull.base_ref).await?
     } else {
         head.refs().get(&pull.base_ref).cloned()
@@ -209,20 +211,19 @@ async fn preview_destination(
         return Err(Error::Archived);
     }
     let _read = crate::api::read_admission::acquire_bulk(server).map_err(|_| Error::MergeBusy)?;
-    let ready =
-        capture(&destination, &pull)
-            .await?
-            .and_then(|(base_oid, head_oid, includes_base)| {
-                (!includes_base).then(|| Input {
-                    request_id: Uuid::now_v7(),
-                    version: pull.version,
-                    base_oid,
-                    head_oid,
-                    method: UpdateMethod::MergeCommit,
-                    resolutions: None,
-                    new_branch: None,
-                })
-            });
+    let ready = capture(server, &destination, &pull).await?.and_then(
+        |(base_oid, head_oid, includes_base)| {
+            (!includes_base).then(|| Input {
+                request_id: Uuid::now_v7(),
+                version: pull.version,
+                base_oid,
+                head_oid,
+                method: UpdateMethod::MergeCommit,
+                resolutions: None,
+                new_branch: None,
+            })
+        },
+    );
     let conflicts = if let Some(update) = ready.as_ref().filter(|_| input.conflicts) {
         let git = git_for_update(server, destination.discussion(), &pull).await?;
         let head = crate::api::statuses::parse_oid(&update.head_oid)?;
@@ -358,7 +359,7 @@ async fn update_destination(
         return Err(Error::BranchUpdateDestination);
     }
     let read = crate::api::read_admission::acquire_bulk(&server).map_err(|_| Error::MergeBusy)?;
-    if capture(&destination, &pull)
+    if capture(&server, &destination, &pull)
         .await?
         .as_ref()
         .is_none_or(|(base, head, includes_base)| {

@@ -4,27 +4,30 @@ use bytes::Bytes;
 #[cfg(feature = "hydration")]
 use crab_metadata::capsule_protocol::visibility_object_set_digest;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsuleControl, CapsulePointer, CapsuleRun, CapsuleRunControl, CapturedVisibility,
-    CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange, PackSourceDescriptor,
-    PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache, RefHeadSnapshot,
-    RootRecord, VisibilityReconciliation, apply_transaction_visibility_index,
-    capture_ref_head_snapshot, capture_ref_tips, load_root, resolve_referenced_activations,
-    visibility_is_ready,
+    AcceptedPublication, Capsule, CapsuleControl, CapsulePointer, CapsuleRun, CapsuleRunControl,
+    CapturedVisibility, CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange,
+    PackSourceDescriptor, PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache,
+    RefHeadSnapshot, RootRecord, RootSnapshot, VisibilityReconciliation, VisibleRefHeads,
+    apply_transaction_visibility_index, borrowed_tips, capture_ref_head_snapshot, capture_ref_tips,
+    load_root, resolve_referenced_activations, visibility_is_ready,
 };
 use crab_metadata::capsule_protocol::{
-    apply_control_refs, materialize_visible_ref_heads, order_ref_controls,
-    select_ref_control_frontiers, select_ref_journal_controls,
+    materialize_visible_ref_heads, order_ref_controls, refs_before, select_ref_control_frontiers,
+    select_ref_journal_controls,
 };
-use crab_storage::{Store, StoreLayout};
+use crab_remote_git::PackInventory;
+use crab_storage::{PendingObjects, Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt};
 use gix_hash::ObjectId;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::{ReadError, Result};
 
+mod packs;
+use packs::{objects_by_member, placed_packs, with_later_runs};
 mod payload;
 use payload::{GitPackBody, LayeredPayloadRead, SectionKind, fetch_layered_payload_windows};
 
@@ -56,6 +59,9 @@ const LAYERED_SIDECAR_READ_CONCURRENCY: usize = 8;
 // Buffered futures own their pointers/controls to keep public reads Send.
 const CAPSULE_FRONTIER_READ_CONCURRENCY: usize = 32;
 const REPACK_INLINE_FRONTIER_MAX_BYTES: u64 = 64 * 1024;
+// A view lists what small pushes hold, so lookups read only the indexes they
+// need. Thousands can precede a checkpoint, so bound the objects listed for each.
+const MAX_LISTED_OBJECTS: usize = 1_024;
 
 /// Caller-owned memory admission for one capsule-protocol repository view.
 #[derive(Debug, Clone, Copy)]
@@ -155,7 +161,9 @@ impl CapsuleRepositoryCapture {
         let (pending, transactions, capture) = Self::inspect(layout, root).await?;
         Ok((pending, transactions, async move {
             let capture = capture.await?;
-            capture.control_view(limits, ControlRead::Repack).await
+            capture
+                .control_view(limits, ControlRead::Repack, None)
+                .await
         }))
     }
 
@@ -190,13 +198,7 @@ impl CapsuleRepositoryCapture {
             let state = head.visible(heads.active());
             let checkpoint = base.compacted_ref_transactions().get(head.ref_name());
             if state.transaction_id() != checkpoint.map(String::as_str) {
-                // A linked leaf holds one capsule, but a tagged run can hold several.
-                let inline = state
-                    .frontier()
-                    .iter()
-                    .map(|run| u64::from(run.capsule_count()))
-                    .sum::<u64>();
-                pending = pending.saturating_add(state.linked_leaf_hint().max(inline));
+                pending = pending.saturating_add(state.linked_leaf_hint());
             }
         }
         Ok((pending, tips.transactions, async move {
@@ -237,10 +239,70 @@ impl CapsuleRepositoryCapture {
         })
     }
 
+    /// Show heads that a durable log accepted before this origin holds them.
+    ///
+    /// This capture's store must also serve the accepted leaves. Supply every
+    /// entry the origin may still lack, in log order.
+    pub async fn with_accepted(
+        &self,
+        accepted: impl IntoIterator<Item = &AcceptedPublication>,
+    ) -> Result<Self> {
+        let root = self.root.record().root();
+        let heads = self
+            .heads
+            .with_accepted(root, accepted)
+            .map_err(metadata_control_error)?
+            .resolve_history(&self.layout, root)
+            .await
+            .map_err(metadata_control_error)?;
+        Ok(Self {
+            layout: self.layout.clone(),
+            root: self.root.clone(),
+            heads: Arc::new(heads),
+        })
+    }
+
     /// Return the physical origin retained with this capture.
     #[must_use]
     pub fn layout(&self) -> &StoreLayout<Store> {
         &self.layout
+    }
+
+    /// Read immutable payloads through another layout of the same repository.
+    /// Accepted leaves that this capture names stay readable there.
+    #[must_use]
+    pub fn with_layout(&self, layout: StoreLayout<Store>) -> Self {
+        let layout = match self.layout.store().pending_objects() {
+            Some(pending) => layout.with_pending_objects(pending),
+            None => layout,
+        };
+        Self {
+            layout,
+            root: self.root.clone(),
+            heads: Arc::clone(&self.heads),
+        }
+    }
+
+    /// Return the authoritative root captured with these heads.
+    #[must_use]
+    pub fn root_snapshot(&self) -> &crab_metadata::capsule_protocol::RootSnapshot {
+        &self.root
+    }
+
+    /// Return one captured head with only its verified visible state.
+    /// A ref that exists only in the root has no head.
+    pub fn committed_ref_head(
+        &self,
+        name: &str,
+    ) -> Result<Option<crab_metadata::capsule_protocol::CapsuleRefHead>> {
+        let heads = self.heads.heads();
+        let Ok(index) = heads.binary_search_by(|head| head.ref_name().cmp(name)) else {
+            return Ok(None);
+        };
+        let head = &heads[index];
+        head.commit(head.visible(self.heads.active()).clone())
+            .map(Some)
+            .map_err(metadata_control_error)
     }
 
     /// Return the captured ref heads with only their verified visible state.
@@ -260,15 +322,18 @@ impl CapsuleRepositoryCapture {
         captured_activity(&self.root, &self.heads)
     }
 
-    /// Count distinct uncheckpointed transactions without loading immutable bodies.
-    pub fn capsule_count(&self) -> Result<u64> {
-        Ok(materialize_visible_ref_heads(
+    fn visible(&self) -> Result<VisibleRefHeads> {
+        materialize_visible_ref_heads(
             self.root.record().root(),
             self.heads.heads(),
             self.heads.active(),
         )
-        .map_err(metadata_control_error)?
-        .capsule_count)
+        .map_err(metadata_control_error)
+    }
+
+    /// Count distinct uncheckpointed transactions without loading immutable bodies.
+    pub fn capsule_count(&self) -> Result<u64> {
+        Ok(self.visible()?.capsule_count)
     }
 
     /// Whether this capture may admit a direct layered cold clone.
@@ -287,19 +352,23 @@ impl CapsuleRepositoryCapture {
 
     /// Materialize payload-free refs from the captured heads.
     pub fn ref_view(&self) -> Result<CapsuleRefView> {
-        let visible = materialize_visible_ref_heads(
+        let tips = crab_metadata::capsule_protocol::materialize_ref_tips(
             self.root.record().root(),
             self.heads.heads(),
             self.heads.active(),
         )
         .map_err(metadata_control_error)?;
-        Ok(CapsuleRefView {
-            root: self.root.clone(),
-            refs: visible.refs,
-            peeled_refs: visible.peeled_refs,
-            visible_ref_transactions: visible.transactions,
-            push_ref_head_bases: BTreeMap::new(),
-        })
+        Ok(CapsuleRefView::from_tips(self.root.clone(), tips))
+    }
+
+    /// Materialize only `names`, as [`open_ref_view_from_root_for_refs`] does.
+    pub fn selected_ref_view(&self, names: &BTreeSet<String>) -> Result<CapsuleRefView> {
+        let mut view = self.ref_view()?;
+        view.refs.retain(|name, _| names.contains(name));
+        view.peeled_refs.retain(|name, _| names.contains(name));
+        view.visible_ref_transactions
+            .retain(|name, _| names.contains(name));
+        Ok(view)
     }
 
     /// Open checkpoint footer and run controls without recapturing mutable refs.
@@ -307,7 +376,7 @@ impl CapsuleRepositoryCapture {
         &self,
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::Fetch).await
+        self.control_view(limits, ControlRead::Fetch, None).await
     }
 
     /// Open ordinary wire-fetch controls with object sets deferred until selected.
@@ -318,17 +387,46 @@ impl CapsuleRepositoryCapture {
         &self,
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::TipBoundFetch).await
+        self.control_view(limits, ControlRead::TipBoundFetch, None)
+            .await
     }
 
     /// Open Git visibility controls from these same heads, deferring paged OID reads.
     pub async fn git_view(&self, limits: CapsuleReadLimits) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::Git).await
+        self.control_view(limits, ControlRead::Git, None).await
+    }
+
+    /// Open the Git view of these heads by continuing an earlier Git view.
+    ///
+    /// A checkpoint or run that both views name is not read again. Under the
+    /// same root, only transactions that `previous` lacks are ordered and
+    /// applied. Refs and closures equal those of [`Self::git_view`];
+    /// independent transactions can have another valid order. `previous` must
+    /// read this repository through the same store. A view of another kind or
+    /// repository supplies nothing, and neither does one that keeps other
+    /// accepted leaves than this capture.
+    pub async fn git_view_after(
+        &self,
+        previous: &CapsuleRepositoryView,
+        limits: CapsuleReadLimits,
+    ) -> Result<CapsuleRepositoryView> {
+        let previous = Some(previous).filter(|view| {
+            let layout = view.metadata_layout.as_ref();
+            view.paged_visibility.is_some()
+                && layout.is_some_and(|layout| layout.repo_prefix() == self.layout.repo_prefix())
+                && view.pending.as_ref() == self.layout.store().pending_objects()
+        });
+        if let Some(previous) = previous
+            && let Some(view) = self.extend_git_view(previous, limits).await?
+        {
+            return Ok(view);
+        }
+        self.control_view(limits, ControlRead::Git, previous).await
     }
 
     /// Open complete metadata without Git bodies or a second ref-head capture.
     pub async fn metadata_view(&self, limits: CapsuleReadLimits) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::Complete).await
+        self.control_view(limits, ControlRead::Complete, None).await
     }
 
     /// Open complete metadata for an owned Git visibility transfer.
@@ -340,30 +438,205 @@ impl CapsuleRepositoryCapture {
         &self,
         limits: CapsuleReadLimits,
     ) -> Result<CapsuleRepositoryView> {
-        self.control_view(limits, ControlRead::CompleteForGit).await
+        self.control_view(limits, ControlRead::CompleteForGit, None)
+            .await
     }
 
     async fn control_view(
         &self,
         limits: CapsuleReadLimits,
         read: ControlRead,
+        previous: Option<&CapsuleRepositoryView>,
     ) -> Result<CapsuleRepositoryView> {
         let mut view = assemble_layered_control_view(
             &self.layout,
             self.root.clone(),
             limits,
-            self.heads.heads(),
-            self.heads.active(),
+            self.visible()?,
             read,
+            previous,
         )
         .await?;
-        if matches!(
-            read,
-            ControlRead::Complete | ControlRead::CompleteForGit | ControlRead::Repack
-        ) {
-            view.ref_head_cache = self.checkpoint_cache().await?;
+        match read {
+            ControlRead::Complete | ControlRead::CompleteForGit | ControlRead::Repack => {
+                view.ref_head_cache = self.checkpoint_cache().await?;
+            }
+            ControlRead::Git => view.git_heads = Some(Arc::clone(&self.heads)),
+            ControlRead::Fetch | ControlRead::TipBoundFetch => {}
         }
         Ok(view)
+    }
+
+    /// Continue `previous` when its refs only gained runs, at the cost of those runs.
+    ///
+    /// `None` leaves every other change to the complete assembly, which also
+    /// names what is wrong with a capture.
+    async fn extend_git_view(
+        &self,
+        previous: &CapsuleRepositoryView,
+        limits: CapsuleReadLimits,
+    ) -> Result<Option<CapsuleRepositoryView>> {
+        let root = self.root.record().root();
+        let (Some(shown), Some(closures)) = (&previous.git_heads, &previous.paged_visibility)
+        else {
+            return Ok(None);
+        };
+        if previous.root.record().digest() != self.root.record().digest()
+            || !root.capsule_frontier().is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(moved) = self.heads.extended_since(shown, root) else {
+            return Ok(None);
+        };
+        let mut added = Vec::new();
+        let mut hashes = BTreeMap::new();
+        for pointer in moved.iter().flat_map(|moved| moved.added) {
+            // A push of several refs puts its run behind each of them.
+            match hashes.insert(pointer.hash(), pointer) {
+                None => added.push(pointer.clone()),
+                Some(known) if known == pointer => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        if previous
+            .capsule_run_pointers
+            .iter()
+            .any(|pointer| hashes.contains_key(pointer.hash()))
+        {
+            return Ok(None);
+        }
+        let capsule_run_pointers = appended(&previous.capsule_run_pointers, added.iter().cloned());
+        admit_frontier(&capsule_run_pointers, limits)?;
+        let runs = futures_util::stream::iter(
+            added
+                .into_iter()
+                .map(|pointer| OpenedRun::load_for_git(&self.layout, pointer)),
+        )
+        .buffered(CAPSULE_FRONTIER_READ_CONCURRENCY)
+        .map_ok(Arc::new)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+        let mut required = BTreeSet::new();
+        let mut predecessors = BTreeMap::<_, BTreeSet<_>>::new();
+        for moved in &moved {
+            let ids = moved.transactions().collect::<Vec<_>>();
+            for pair in ids.windows(2) {
+                predecessors
+                    .entry(pair[1].to_owned())
+                    .or_default()
+                    .insert(pair[0].to_owned());
+            }
+            required.extend(ids);
+        }
+        let mut journal = BTreeMap::new();
+        for control in runs.iter().flat_map(|run| &run.capsules) {
+            let id = control.transaction_id();
+            if required.contains(id) && journal.insert(id.to_owned(), control.clone()).is_some() {
+                return Ok(None);
+            }
+        }
+        let mut refs = previous.refs.clone();
+        let mut peeled_refs = previous.peeled_refs.clone();
+        let mut visibility = VisibilityReconciliation::Paged(Arc::clone(closures));
+        let controls = order_ref_controls(
+            &mut refs,
+            &mut peeled_refs,
+            &mut visibility,
+            &predecessors,
+            journal,
+        )
+        .await
+        .map_err(metadata_control_error)?;
+        let VisibilityReconciliation::Paged(closures) = visibility else {
+            return Err(ReadError::internal("paged visibility changed its form"));
+        };
+        // Every ref matched its head before, so only these can differ now.
+        let states = moved
+            .iter()
+            .map(|moved| (moved.name, moved.state))
+            .collect::<BTreeMap<_, _>>();
+        let is_shown = |name: &str| {
+            let (oid, peeled) = match states.get(name) {
+                Some(state) => (state.oid(), state.peeled_oid()),
+                None => (
+                    previous.refs.get(name).map(String::as_str),
+                    previous.peeled_refs.get(name).map(String::as_str),
+                ),
+            };
+            refs.get(name).map(String::as_str) == oid
+                && peeled_refs.get(name).map(String::as_str) == peeled
+        };
+        let edits = controls
+            .iter()
+            .flat_map(|control| control.transaction().edits());
+        if !edits.map(|edit| edit.ref_name()).all(is_shown) || !states.keys().copied().all(is_shown)
+        {
+            return Err(corrupt_path(
+                "capsule-protocol ref heads",
+                "materialized capsules do not match visible ref-head state",
+            ));
+        }
+
+        let mut visible_ref_transactions = previous.visible_ref_transactions.clone();
+        let mut ref_capsule_counts = previous.ref_capsule_counts.clone();
+        let mut ref_frontier_bytes = previous.ref_frontier_bytes.clone();
+        for moved in &moved {
+            let bytes = moved.state.frontier().iter().map(CapsulePointer::size);
+            if let Some(id) = moved.state.transaction_id() {
+                visible_ref_transactions.insert(moved.name.to_owned(), id.to_owned());
+            }
+            ref_capsule_counts.insert(moved.name.to_owned(), moved.pending);
+            ref_frontier_bytes.insert(moved.name.to_owned(), bytes.sum());
+        }
+        let mut catalog_sources = previous.catalog_sources.clone();
+        if let Some(sources) = &mut catalog_sources {
+            for run in &runs {
+                sources.extend(run.control.catalog_source(&self.layout)?);
+            }
+        }
+        let git_packs = match previous.git_packs.get() {
+            Some(known) => with_later_runs(known, &self.layout, &runs)?.map(Arc::new),
+            None => None,
+        };
+        let sources = runs.iter().filter_map(|run| run.source.as_ref());
+        Ok(Some(CapsuleRepositoryView {
+            root: self.root.clone(),
+            ref_head_cache: None,
+            browse_indexes: None,
+            checkpoint: previous.checkpoint.clone(),
+            checkpoint_visibility: previous.checkpoint_visibility.clone(),
+            reconciled_visibility: None,
+            paged_visibility: Some(closures),
+            capsules: Vec::new(),
+            pending_capsule_count: previous.pending_capsule_count + controls.len() as u64,
+            capsule_controls: appended(&previous.capsule_controls, controls),
+            tip_bound_transitions: Arc::clone(&previous.tip_bound_transitions),
+            metadata_layout: Some(self.layout.clone()),
+            pending: self.layout.store().pending_objects().cloned(),
+            git_heads: Some(Arc::clone(&self.heads)),
+            git_packs: git_packs.map_or_else(OnceLock::new, OnceLock::from),
+            refs,
+            peeled_refs,
+            visible_ref_transactions,
+            ref_capsule_counts,
+            ref_frontier_bytes,
+            capsule_run_pointers,
+            capsule_run_sources: appended(
+                &previous.capsule_run_sources,
+                sources.clone().map(|(source, _)| source.clone()),
+            ),
+            catalog_sources,
+            capsule_run_bytes: BTreeMap::new(),
+            capsule_run_indexes: appended(
+                &previous.capsule_run_indexes,
+                sources.map(|(_, indexes)| Arc::clone(indexes)),
+            ),
+            capsule_runs: appended(&previous.capsule_runs, runs.iter().cloned()),
+            capsule_run_member_oids: Arc::clone(&previous.capsule_run_member_oids),
+            frontier_object_admission: Arc::clone(&previous.frontier_object_admission),
+        }))
     }
 
     async fn full_view(
@@ -371,15 +644,9 @@ impl CapsuleRepositoryCapture {
         limits: CapsuleReadLimits,
         load: CheckpointLoad,
     ) -> Result<CapsuleRepositoryView> {
-        let mut view = assemble_view(
-            &self.layout,
-            self.root.clone(),
-            limits,
-            self.heads.heads(),
-            self.heads.active(),
-            load,
-        )
-        .await?;
+        let visible = self.visible()?;
+        let mut view =
+            assemble_view(&self.layout, self.root.clone(), limits, visible, load).await?;
         view.ref_head_cache = self.checkpoint_cache().await?;
         Ok(view)
     }
@@ -397,9 +664,18 @@ impl CapsuleRepositoryCapture {
     }
 }
 
+/// Copy `known` and add to it, with one allocation.
+fn appended<T: Clone>(known: &[T], added: impl IntoIterator<Item = T>) -> Vec<T> {
+    let added = added.into_iter();
+    let mut values = Vec::with_capacity(known.len() + added.size_hint().1.unwrap_or_default());
+    values.extend_from_slice(known);
+    values.extend(added);
+    values
+}
+
 fn may_have_layered_cold_clone_packs(
     root: &crab_metadata::capsule_protocol::RepositoryRoot,
-    heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
+    heads: &[impl std::borrow::Borrow<crab_metadata::capsule_protocol::CapsuleRefHead>],
     active: &BTreeSet<String>,
 ) -> bool {
     if root.checkpoint().is_none() {
@@ -408,7 +684,7 @@ fn may_have_layered_cold_clone_packs(
     // Validated positions bind the newest frontier transaction. A newer
     // visible position leaves a suffix that checkpoint packs cannot cover.
     root.capsule_frontier().is_empty()
-        && heads.iter().all(|head| {
+        && heads.iter().map(std::borrow::Borrow::borrow).all(|head| {
             head.visible(active)
                 .transaction_id()
                 .is_none_or(|transaction| {
@@ -419,22 +695,98 @@ fn may_have_layered_cold_clone_packs(
         })
 }
 
+/// One decoded capsule run of a captured frontier.
+///
+/// Its pointer authenticates everything here, so views of one repository share
+/// it instead of reading and checking the run again.
+struct OpenedRun {
+    pointer: CapsulePointer,
+    control: CapsuleRunControl,
+    capsules: Vec<CapsuleControl>,
+    /// The run's Git packs and the index range to read for each. Ref-only runs have none.
+    source: Option<(PackSourceDescriptor, Arc<[PackRange]>)>,
+    /// Every object of each pack, which Git views keep for small runs.
+    objects: Option<Vec<Vec<[u8; 20]>>>,
+}
+
+impl OpenedRun {
+    fn new(
+        pointer: CapsulePointer,
+        control: CapsuleRunControl,
+        capsules: Vec<CapsuleControl>,
+    ) -> Result<Self> {
+        // Validate the source boundary only when this run contributes Git members.
+        let source = if control.git_packs().is_empty() {
+            None
+        } else {
+            Some((
+                control.source_descriptor()?,
+                control.git_index_ranges()?.into(),
+            ))
+        };
+        Ok(Self {
+            pointer,
+            control,
+            capsules,
+            source,
+            objects: None,
+        })
+    }
+
+    async fn load_for_git(router: &StoreLayout<Store>, pointer: CapsulePointer) -> Result<Self> {
+        let (mut control, mut capsules) =
+            crab_metadata::capsule_protocol::load_capsule_run_fetch_control(router, &pointer)
+                .await
+                .map_err(metadata_control_error)?;
+        // Ordering the pending transactions needs the evidence of each. Runs load at
+        // once, so that pass would otherwise make these requests one after another.
+        if let [capsule] = capsules.as_mut_slice() {
+            capsule.coalesce_transition(&mut pointer.size());
+        }
+        for capsule in &capsules {
+            let headers = capsule.paged_visibility_headers(router.store());
+            headers.await.map_err(metadata_control_error)?;
+        }
+        // Decoded admission takes several times the space of the lists.
+        let admission = control.take_admission();
+        let maximum = capsules.len().saturating_mul(MAX_LISTED_OBJECTS);
+        let objects = admission
+            .filter(|admission| admission.entries().count() <= maximum)
+            .map(|admission| objects_by_member(&admission, control.git_packs().len()))
+            .transpose()?;
+        Ok(Self {
+            objects,
+            ..Self::new(pointer, control, capsules)?
+        })
+    }
+}
+
 /// One authenticated repository root and every post-checkpoint capsule it names.
 #[derive(Clone)]
 pub struct CapsuleRepositoryView {
     root: crab_metadata::capsule_protocol::RootSnapshot,
     ref_head_cache: Option<RefHeadCache>,
     browse_indexes: Option<crab_metadata::capsule_protocol::BrowseIndexes>,
-    checkpoint: Option<LayeredCheckpoint>,
+    checkpoint: Option<Arc<LayeredCheckpoint>>,
     checkpoint_visibility: Option<Arc<crab_metadata::capsule_protocol::LayeredVisibilityReader>>,
     // Complete opening already reconciles every transaction. Keep that immutable
     // result so maintenance does not replay the entire history a second time.
     reconciled_visibility: Option<Arc<crab_metadata::git_visibility::GitVisibilityIndex>>,
+    // Git opening reconciles the same transactions against checkpoint pages.
+    paged_visibility: Option<Arc<CapturedVisibility>>,
     capsules: Vec<Capsule>,
     capsule_controls: Vec<CapsuleControl>,
-    tip_bound_transitions: CapsuleTipBoundTransitions,
+    tip_bound_transitions: Arc<CapsuleTipBoundTransitions>,
     metadata_layout: Option<StoreLayout<Store>>,
-    tip_bound_controls: Vec<CapsuleControl>,
+    /// Accepted leaves that this view names and the origin may lack.
+    pending: Option<PendingObjects>,
+    // The heads that a Git view shows. A later one continues from them.
+    git_heads: Option<Arc<RefHeadSnapshot>>,
+    // Built when a repository is first opened from this view.
+    git_packs: OnceLock<Arc<PackInventory>>,
+    // Decoded runs in frontier order. They supply the transitions that opening
+    // left out, and a later Git view continues from them.
+    capsule_runs: Vec<Arc<OpenedRun>>,
     refs: BTreeMap<String, String>,
     peeled_refs: BTreeMap<String, String>,
     visible_ref_transactions: BTreeMap<String, String>,
@@ -447,7 +799,8 @@ pub struct CapsuleRepositoryView {
     // state from a proven empty suffix so catalog absence cannot hide data.
     catalog_sources: Option<Vec<crab_metadata::capsule_protocol::RunCatalogSource>>,
     capsule_run_bytes: BTreeMap<String, Bytes>,
-    capsule_run_indexes: BTreeMap<String, Vec<PackRange>>,
+    // The index range to read for each member of `capsule_run_sources`.
+    capsule_run_indexes: Vec<Arc<[PackRange]>>,
     // Fetch and integrity callers clone captured views. Share these immutable
     // tables so each clone does not copy the complete team placement inventory.
     capsule_run_member_oids: Arc<BTreeMap<String, Vec<Vec<[u8; 20]>>>>,
@@ -661,7 +1014,7 @@ impl CapsuleRepositoryView {
     /// Return the metadata-only layered checkpoint, when this view names one.
     #[must_use]
     pub fn layered_checkpoint(&self) -> Option<&LayeredCheckpoint> {
-        self.checkpoint.as_ref()
+        self.checkpoint.as_deref()
     }
 
     /// Return every verified post-checkpoint capsule in publication order.
@@ -797,8 +1150,9 @@ impl CapsuleRepositoryView {
         // Keep unrelated histories cold; selected sections still receive their
         // complete hash, edit and object-set validation before supplying hints.
         let selected = self
-            .tip_bound_controls
+            .capsule_runs
             .iter()
+            .flat_map(|run| &run.capsules)
             .filter(|control| {
                 control
                     .transaction()
@@ -1051,45 +1405,13 @@ impl CapsuleRepositoryView {
         crab_metadata::git_object_locator::PagedGitObjectIndexWrite,
         Vec<[u8; 20]>,
     )> {
-        let sources = self
-            .layered_checkpoint()
-            .into_iter()
-            .flat_map(|checkpoint| checkpoint.sources())
-            .chain(self.capsule_run_sources.iter());
-        let mut seen = BTreeMap::new();
-        let mut members = Vec::new();
-        let mut inventory = Vec::new();
-        for source in sources {
-            let source_path = match source.kind() {
-                PackSourceKind::CapsuleRun => layout.capsule_path(source.object_hash()),
-                PackSourceKind::PackLayer => layout.capsule_pack_layer_path(source.object_hash()),
-            };
-            for member in source.members() {
-                let pack_id = crab_xet::hash::MerkleHash::from_hex(member.pack().blake3())
-                    .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
-                if let Some(previous) = seen.insert(pack_id, member.clone()) {
-                    if !previous.has_same_content(member) {
-                        return Err(corrupt_path(
-                            "capsule Git pack",
-                            "sources disagree about one pack identity",
-                        ));
-                    }
-                    continue;
-                }
-                inventory.push(crab_metadata::git_object_locator::GitPackInventoryEntry {
-                    pack_id,
-                    object_count: member.object_count(),
-                    pack_size: member.pack().length(),
-                });
-                members.push(LayeredMemberRead {
-                    source_path: source_path.clone(),
-                    source_size: source.object_size(),
-                    source_bytes: None,
-                    pack_id,
-                    member: member.clone(),
-                });
-            }
-        }
+        let layout = &self.readable(layout);
+        let placed = placed_packs(self.pack_sources())?;
+        let inventory = placed.iter().map(|pack| pack.entry()).collect::<Vec<_>>();
+        let members = placed
+            .iter()
+            .map(|pack| pack.read(layout))
+            .collect::<Vec<_>>();
         let entries = physical_locators_for_members(&members, layout, max_bytes, cancel).await?;
         let snapshot = self.git_snapshot()?;
         let worker_cancel = cancel.clone();
@@ -1181,17 +1503,25 @@ impl CapsuleRepositoryView {
             .unwrap_or_else(|| {
                 crab_metadata::capsule_protocol::PointerCatalogLookup::empty(maximum)
             });
-        let order = self
-            .capsules
-            .iter()
-            .map(|capsule| capsule.hash().to_owned())
-            .chain(
-                self.capsule_controls
-                    .iter()
-                    .map(|capsule| capsule.hash().to_owned()),
-            )
-            .collect::<Vec<_>>();
-        Ok(lookup.with_run_sources(sources.clone(), &order)?)
+        // Without a run catalog there is no row to put in publication order.
+        let order = if sources.is_empty() {
+            Vec::new()
+        } else {
+            let capsules = self.capsules.iter().map(Capsule::hash);
+            let controls = self.capsule_controls.iter().map(CapsuleControl::hash);
+            capsules.chain(controls).map(str::to_owned).collect()
+        };
+        Ok(lookup
+            .with_run_sources(sources.clone(), &order)?
+            .with_pending_objects(self.pending.clone()))
+    }
+
+    /// `layout` with the accepted leaves that this view names and the origin may lack.
+    fn readable(&self, layout: &StoreLayout<Store>) -> StoreLayout<Store> {
+        match &self.pending {
+            Some(pending) => layout.with_pending_objects(pending),
+            None => layout.clone(),
+        }
     }
 
     /// Report authenticated catalog deltas not yet folded into the checkpoint.
@@ -1284,8 +1614,7 @@ impl CapsuleRepositoryView {
             .ok_or_else(|| ReadError::internal("catalog inspection has no captured origin"))?;
         Ok(crab_metadata::capsule_protocol::inspect_pointer_catalog(
             layout,
-            self.checkpoint
-                .as_ref()
+            self.layered_checkpoint()
                 .and_then(LayeredCheckpoint::catalog),
             &self.capsules,
             &self.capsule_controls,
@@ -1426,7 +1755,10 @@ impl CapsuleRepositoryView {
             )?;
         }
 
-        let snapshot = self.git_snapshot()?;
+        let mut packs = PackInventory::default();
+        for pack in placed_packs(self.pack_sources())? {
+            packs.add(pack.entry(), None)?;
+        }
         let mut lookup_sources =
             crab_remote_git::SnapshotLookupSources::default().with_inline_locators(inline_locators);
         if self.catalog_sources.is_some() {
@@ -1449,9 +1781,9 @@ impl CapsuleRepositoryView {
         } else if self.root().root().format() >= 2 {
             lookup_sources = lookup_sources.without_pointer_intent();
         }
-        crab_remote_git::RemoteGitRepository::from_snapshot_with_lookup_sources(
+        crab_remote_git::RemoteGitRepository::from_captured(
             layout,
-            &snapshot,
+            self.captured_repository(Arc::new(packs), None)?,
             identity,
             runtime,
             options,
@@ -1480,7 +1812,7 @@ impl CapsuleRepositoryView {
         if cancellation.is_cancelled() {
             return Err(ReadError::Cancelled);
         }
-        let snapshot = self.git_snapshot()?;
+        let layout = self.readable(&layout);
         // Only this opening's admission may bound startup reads. Captured views
         // can outlive their original request; retaining that token in index
         // origins would cancel later operations on an otherwise valid view.
@@ -1495,12 +1827,18 @@ impl CapsuleRepositoryView {
             ),
             None => layout.clone(),
         };
-        let object_index = match self
+        // Sealing a manifest hashes every ref and pack. Only indexes name it.
+        let snapshot = self
+            .browse_indexes
+            .is_some()
+            .then(|| self.git_snapshot())
+            .transpose()?;
+        let index_hash = self
             .browse_indexes
             .as_ref()
-            .and_then(|indexes| indexes.object_index_hash())
-        {
-            Some(hash) => Some(tokio::select! {
+            .and_then(|indexes| indexes.object_index_hash());
+        let object_index = match snapshot.as_ref().zip(index_hash) {
+            Some((snapshot, hash)) => Some(tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ReadError::Cancelled),
                 result = crab_metadata::git_object_locator::PagedGitObjectIndex::load(
@@ -1517,234 +1855,69 @@ impl CapsuleRepositoryView {
                 maximum: max_input_bytes,
             });
         }
-        let workspace = tempfile::tempdir()?;
-        let mut pack_sources = std::collections::HashMap::new();
-        let mut inline_locators = std::collections::HashMap::new();
-        let mut preferred_pack_indexes = Vec::new();
-        let mut seen_packs = BTreeMap::new();
-        let mut all_members = Vec::new();
-        let mut lookup_indexes = std::collections::HashMap::new();
         // Keep the supplied origin even before the first checkpoint. Derived
         // indexes and placement checks must not switch to a private store.
-        let mut sources = checkpoint.map_or_else(Vec::new, |value| value.sources().to_vec());
-        let mut source_hashes = sources
-            .iter()
-            .map(|source| source.object_hash().to_owned())
-            .collect::<BTreeSet<_>>();
-        for source in &self.capsule_run_sources {
-            if source_hashes.insert(source.object_hash().to_owned()) {
-                sources.push(source.clone());
-            }
-        }
-        // Ordinary fetches deliberately keep the large visibility body cold.
-        // The footer still authenticates source descriptors and frontier
-        // admission, while the complete ordinal join is only available to
-        // maintenance/strict readers that loaded the full checkpoint.
-        // A ready physical index resolves every placement before hint paths run.
-        // Checkpoint visibility decoding already validates source/member bounds.
-        // Only unindexed placement needs the complete admission dictionary here.
-        // Candidate membership is a set; the reader orders selected inventory.
-        // Linear duplicate scans multiply work across overlapping team histories.
-        let mut preferred_object_admission_by_oid =
-            object_index.is_none().then(std::collections::HashMap::new);
-        if let Some(admission_by_oid) = preferred_object_admission_by_oid.as_mut()
-            && let Some(checkpoint) = checkpoint
-            && !checkpoint.is_control_only()
-            && let Some(snapshot) = checkpoint.visibility_ordinal_snapshot()?
-            && let Some(admission) = snapshot.member_admission()
-        {
-            for (oid, member) in snapshot.objects().iter().zip(admission) {
-                let source = sources
-                    .get(usize::from(member.source_index()))
-                    .ok_or_else(|| {
-                        corrupt_path("layered visibility", "source admission is out of bounds")
-                    })?;
-                let pack = source
-                    .members()
-                    .get(usize::from(member.member_index()))
-                    .ok_or_else(|| {
-                        corrupt_path("layered visibility", "member admission is out of bounds")
-                    })?;
-                let pack_id = crab_xet::hash::MerkleHash::from_hex(pack.pack().blake3())
-                    .map_err(|error| corrupt_path("layered visibility", error.to_string()))?;
-                admission_by_oid
-                    .entry(*oid)
-                    .or_insert_with(BTreeSet::new)
-                    .insert(pack_id);
-            }
-        }
-        for (oid, pack_ids) in self.frontier_object_admission() {
-            for pack_id in pack_ids {
-                let pack_id = crab_xet::hash::MerkleHash::from_hex(pack_id)
-                    .map_err(|error| corrupt_path("frontier admission", error.to_string()))?;
-                if let Some(admission) = preferred_object_admission_by_oid.as_mut() {
-                    admission
-                        .entry(*oid)
-                        .or_insert_with(BTreeSet::new)
-                        .insert(pack_id);
-                }
-            }
-        }
-        // Delta dependencies need physical placement even when absent from
-        // visibility additions. These hints neither authorize wants nor prove
-        // client ownership of thin-pack bases.
-        for (pack_id, object_ids) in capsule_run_member_oids_by_pack(self)? {
-            let pack_id = crab_xet::hash::MerkleHash::from_hex(&pack_id)
-                .map_err(|error| corrupt_path("capsule run admission", error.to_string()))?;
-            if let Some(admission) = preferred_object_admission_by_oid.as_mut() {
-                for oid in object_ids {
-                    admission
-                        .entry(oid)
-                        .or_insert_with(BTreeSet::new)
-                        .insert(pack_id);
-                }
-            }
-        }
-        let admitted_pack_ids = preferred_object_admission_by_oid
-            .iter()
-            .flat_map(|admission| admission.values())
-            .flat_map(|pack_ids| pack_ids.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|pack_id| pack_id.to_string())
-            .collect::<BTreeSet<_>>();
-        let frontier_pack_ids = self
-            .capsule_run_sources
-            .iter()
-            .flat_map(|source| source.members())
-            .map(|member| member.pack().blake3().to_owned())
-            .collect::<BTreeSet<_>>();
-        for source in &sources {
-            let source_path = match source.kind() {
-                PackSourceKind::CapsuleRun => layout.capsule_path(source.object_hash()),
-                PackSourceKind::PackLayer => layout.capsule_pack_layer_path(source.object_hash()),
-            };
-            for (member_index, member) in source.members().iter().enumerate() {
-                if cancellation.is_cancelled() {
-                    return Err(ReadError::Cancelled);
-                }
-                let pack_id = crab_xet::hash::MerkleHash::from_hex(member.pack().blake3())
-                    .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
-                let pack_key = pack_id.to_string();
-                if let Some(previous) = seen_packs.insert(pack_key.clone(), member.clone()) {
-                    if !previous.has_same_content(member) {
-                        return Err(corrupt_path(
-                            "capsule Git pack",
-                            "layered sources disagree about one pack identity",
-                        ));
-                    }
-                    continue;
-                }
-                if let Some(indexes) = self.capsule_run_indexes.get(source.object_hash()) {
-                    let index = indexes.get(member_index).ok_or_else(|| {
-                        corrupt_path("capsule Git index", "run index directory is incomplete")
-                    })?;
-                    if index.length() != member.index().length()
-                        || index.blake3() != member.index().blake3()
-                    {
-                        return Err(corrupt_path(
-                            "capsule Git index",
-                            "pooled index disagrees with its member",
-                        ));
-                    }
-                    lookup_indexes.insert(pack_id, index.clone());
-                }
-                let member_read = LayeredMemberRead {
-                    source_path: source_path.clone(),
-                    source_size: source.object_size(),
-                    source_bytes: matches!(source.kind(), PackSourceKind::CapsuleRun)
-                        .then(|| self.capsule_run_bytes.get(source.object_hash()).cloned())
-                        .flatten(),
-                    pack_id,
-                    member: member.clone(),
-                };
-                all_members.push(member_read);
-            }
-        }
+        let mut packs = self.git_packs(&layout)?;
+        let mut inline_locators = HashMap::new();
         if object_index.is_none()
-            && checkpoint.is_some_and(|value| !value.is_control_only())
-            && !frontier_pack_ids.is_empty()
+            && let Some(checkpoint) = checkpoint.filter(|value| !value.is_control_only())
         {
-            // Frontier metadata remains admitted at opening. Historical packs
-            // use checkpoint member admission and lazy verified indexes instead
-            // of reloading the complete sidecar inventory for each base read.
-            let frontier_members = all_members
+            // Ordinary readers keep the large visibility body cold and ask its
+            // pages. Maintenance and strict readers loaded it, and it places
+            // every object that some ref shows in one pack of the checkpoint.
+            if let Some(snapshot) = checkpoint.visibility_ordinal_snapshot()?
+                && let Some(admission) = snapshot.member_admission()
+            {
+                let mut members = Vec::with_capacity(checkpoint.source_count());
+                for source in checkpoint.sources() {
+                    let ids = source.members().iter().map(|member| {
+                        crab_xet::hash::MerkleHash::from_hex(member.pack().blake3())
+                            .map_err(|error| corrupt_path("layered visibility", error.to_string()))
+                    });
+                    members.push(ids.collect::<Result<Vec<_>>>()?);
+                }
+                let mut placements = Vec::with_capacity(admission.len());
+                for (oid, member) in snapshot.objects().iter().zip(admission) {
+                    let pack_id = members
+                        .get(usize::from(member.source_index()))
+                        .and_then(|source| source.get(usize::from(member.member_index())))
+                        .ok_or_else(|| {
+                            corrupt_path("layered visibility", "pack admission is out of bounds")
+                        })?;
+                    placements.push((*oid, *pack_id));
+                }
+                Arc::make_mut(&mut packs).place(placements)?;
+            }
+            // Later runs stay admitted at opening. Older packs use the
+            // placements above and lazy verified indexes instead of reloading
+            // the complete sidecar inventory for each base read.
+            let members = placed_packs(self.run_pack_sources())?
                 .iter()
-                .filter(|member| frontier_pack_ids.contains(&member.pack_id.to_string()))
-                .cloned()
+                .map(|pack| pack.read(&layout))
                 .collect::<Vec<_>>();
-            inline_locators.extend(
-                physical_locators_for_members(
-                    &frontier_members,
+            if !members.is_empty() {
+                let locators = physical_locators_for_members(
+                    &members,
                     &metadata_layout,
                     max_input_bytes,
                     cancellation,
-                )
-                .await?,
-            );
+                );
+                inline_locators.extend(locators.await?);
+            }
         }
         // Complete bounded frontiers reuse authenticated resident bytes;
-        // checkpoint and larger-frontier sources stay lazy. Captured runs may
-        // name pooled index copies, while checkpoint sources keep canonical
-        // ranges. Both paths validate descriptor hashes before use.
-        for member_read in all_members {
-            if cancellation.is_cancelled() {
-                return Err(ReadError::Cancelled);
+        // checkpoint and larger-frontier sources stay lazy.
+        if !self.capsule_run_bytes.is_empty() {
+            let packs = Arc::make_mut(&mut packs);
+            for pack in placed_packs(self.run_pack_sources())? {
+                if let Some(bytes) = self.capsule_run_bytes.get(pack.source.object_hash()) {
+                    packs.bind(&pack.pack_id, pack.resident(bytes)?)?;
+                }
             }
-            let pack_id = member_read.pack_id;
-            let member = &member_read.member;
-            let pack_key = pack_id.to_string();
-            let index = lookup_indexes
-                .get(&pack_id)
-                .unwrap_or_else(|| member.index());
-            let source = if let Some(bytes) = &member_read.source_bytes {
-                crab_remote_git::RemoteGitPackSource::inline(
-                    layered_range_bytes(bytes, 0, member.pack())?,
-                    layered_range_bytes(bytes, 0, index)?,
-                    layered_range_bytes(bytes, 0, member.reverse_index())?,
-                    None,
-                )?
-            } else {
-                crab_remote_git::RemoteGitPackSource::embedded_lazy_index(
-                    member_read.source_path.clone(),
-                    member.pack().offset(),
-                    member.pack().length(),
-                    member_read.source_size,
-                    crab_remote_git::RemoteGitSidecarRange {
-                        offset: index.offset(),
-                        length: index.length(),
-                        blake3: index.blake3().to_owned(),
-                    },
-                    crab_remote_git::RemoteGitSidecarRange {
-                        offset: member.reverse_index().offset(),
-                        length: member.reverse_index().length(),
-                        blake3: member.reverse_index().blake3().to_owned(),
-                    },
-                )?
-                .with_lazy_kinds(crab_remote_git::RemoteGitSidecarRange {
-                    offset: member.locator().offset(),
-                    length: member.locator().length(),
-                    blake3: member.locator().blake3().to_owned(),
-                })?
-            };
-            let preferred_pack_ids = if admitted_pack_ids.is_empty() {
-                &frontier_pack_ids
-            } else {
-                &admitted_pack_ids
-            };
-            if preferred_pack_ids.contains(&pack_key) {
-                preferred_pack_indexes.push(
-                    crab_metadata::git_object_locator::GitPackInventoryEntry {
-                        pack_id,
-                        object_count: member.object_count(),
-                        pack_size: member.pack().length(),
-                    },
-                );
-            }
-            pack_sources.insert(pack_id, source);
         }
         let mut materialized_packs = BTreeSet::new();
         for capsule in &self.capsules {
+            let workspace = tempfile::tempdir()?;
             for descriptor in capsule.git_packs() {
                 let pack = capsule.section_bytes(descriptor.pack_section())?;
                 let pack_size = pack.len() as u64;
@@ -1799,21 +1972,17 @@ impl CapsuleRepositoryView {
                 // A complete capsule already authenticates these bytes. Reuse
                 // them instead of downloading the same source through the
                 // origin retained for metadata and non-materialized packs.
-                pack_sources.insert(
-                    pack_id,
-                    crab_remote_git::RemoteGitPackSource::inline(
-                        pack,
-                        index,
-                        reverse,
-                        Some(locator),
-                    )?,
-                );
+                let source = crab_remote_git::RemoteGitPackSource::inline(
+                    pack,
+                    index,
+                    reverse,
+                    Some(locator),
+                )?;
+                Arc::make_mut(&mut packs).bind(&pack_id, source)?;
             }
         }
-        let mut lookup_sources = crab_remote_git::SnapshotLookupSources::default()
-            .with_inline_locators(inline_locators)
-            .with_pack_sources(pack_sources)
-            .with_preferred_pack_indexes(preferred_pack_indexes);
+        let mut lookup_sources =
+            crab_remote_git::SnapshotLookupSources::default().with_inline_locators(inline_locators);
         if self.catalog_sources.is_some() {
             lookup_sources = lookup_sources
                 .with_pointer_catalog(self.pointer_catalog_lookup(&layout, max_input_bytes)?);
@@ -1826,19 +1995,9 @@ impl CapsuleRepositoryView {
         if let Some(admission) = &self.checkpoint_visibility {
             lookup_sources = lookup_sources.with_checkpoint_admission(Arc::clone(admission));
         }
-        if let Some(admission) = preferred_object_admission_by_oid
-            && !admission.is_empty()
-        {
-            lookup_sources = lookup_sources.with_preferred_object_admission(
-                admission
-                    .into_iter()
-                    .map(|(oid, packs)| (oid, packs.into_iter().collect()))
-                    .collect(),
-            );
-        }
-        crab_remote_git::RemoteGitRepository::from_snapshot_with_lookup_sources(
+        crab_remote_git::RemoteGitRepository::from_captured(
             layout,
-            &snapshot,
+            self.captured_repository(packs, snapshot.as_ref())?,
             identity,
             runtime,
             options,
@@ -1848,6 +2007,45 @@ impl CapsuleRepositoryView {
         )
         .await
         .map_err(Into::into)
+    }
+
+    fn captured_repository<'a>(
+        &self,
+        packs: Arc<PackInventory>,
+        snapshot: Option<&'a crab_metadata::manifest_store::RepositorySnapshot>,
+    ) -> Result<crab_remote_git::CapturedRepository<'a>> {
+        Ok(crab_remote_git::CapturedRepository {
+            digest: self.state_digest(),
+            generation: self.root().root().generation(),
+            refs: crab_remote_git::RepositoryRefs::from_maps(
+                self.head(),
+                &self.refs,
+                &self.peeled_refs,
+            )?,
+            packs,
+            snapshot,
+        })
+    }
+
+    /// Share the closures of this view's refs for membership questions.
+    ///
+    /// A Git view answers from checkpoint pages and its reconciled changes, so
+    /// its cost follows the questions. Other views copy their complete index.
+    pub async fn git_visibility(&self) -> Result<VisibilityReconciliation> {
+        let Some(closures) = &self.paged_visibility else {
+            return self
+                .git_visibility_index()
+                .await
+                .map(VisibilityReconciliation::Complete);
+        };
+        let closures = VisibilityReconciliation::Paged(Arc::clone(closures));
+        if !closures.covers(&self.refs) {
+            return Err(corrupt_path(
+                "capsule Git visibility",
+                "reconciled visibility does not cover the pinned root",
+            ));
+        }
+        Ok(closures)
     }
 
     /// Materialize the complete view-bound Git visibility proof.
@@ -1869,20 +2067,44 @@ impl CapsuleRepositoryView {
                     snapshot.catalog_digest(),
                 )?
             }
-            _ => visibility_index_for_checkpoint(self.checkpoint.as_ref())?,
+            _ => visibility_index_for_checkpoint(self.layered_checkpoint())?,
         };
 
         if self.reconciled_visibility.is_none() {
+            let mut transactions = Vec::new();
+            let mut borrowed = BTreeSet::new();
+            for capsule in &self.capsules {
+                borrowed.extend(borrowed_tips(capsule.visibility_delta()?.as_ref())?);
+                transactions.push(capsule.transaction()?);
+            }
+            let controls = match &self.metadata_layout {
+                // A control keeps the evidence that it read, so reading all of it
+                // before any use holds no more memory.
+                Some(layout) => {
+                    let controls = self.capsule_controls.iter().cloned();
+                    futures_util::stream::iter(controls.map(|control| async move {
+                        control.materialize_visibility(layout.store()).await
+                    }))
+                    .buffered(CAPSULE_FRONTIER_READ_CONCURRENCY)
+                    .try_collect::<Vec<_>>()
+                    .await?
+                }
+                None => self.capsule_controls.clone(),
+            };
+            for control in &controls {
+                borrowed.extend(borrowed_tips(control.visibility_delta()?)?);
+            }
+            let transactions = transactions
+                .iter()
+                .chain(controls.iter().map(CapsuleControl::transaction));
+            index.keep_bases(borrowed, &refs_before(&self.refs, transactions))?;
             for capsule in &self.capsules {
                 apply_capsule_visibility_index(capsule, &mut index)?;
             }
-            for capsule in &self.capsule_controls {
-                let complete = match &self.metadata_layout {
-                    Some(layout) => capsule.materialize_visibility(layout.store()).await?,
-                    None => capsule.clone(),
-                };
-                apply_capsule_control_visibility_index(&complete, &mut index)?;
+            for control in &controls {
+                apply_capsule_control_visibility_index(control, &mut index)?;
             }
+            index.drop_bases();
         }
         self.bind_git_visibility_index(index)
     }
@@ -1942,10 +2164,9 @@ impl CapsuleRepositoryView {
                 .size();
             if let Some(reader) = checkpoint.visibility_reader(layout, maximum)? {
                 self.checkpoint_visibility = Some(Arc::new(reader));
-                self.checkpoint = self
-                    .checkpoint
-                    .take()
-                    .map(LayeredCheckpoint::into_control_only);
+                self.checkpoint = self.checkpoint.take().map(|checkpoint| {
+                    Arc::new(Arc::unwrap_or_clone(checkpoint).into_control_only())
+                });
             }
         }
         Ok(index)
@@ -1957,43 +2178,43 @@ impl CapsuleRepositoryView {
         candidate: &Capsule,
     ) -> Result<BTreeMap<String, Vec<String>>> {
         let mut index = self.git_visibility_index().await?;
-        if !capsule_is_ready(candidate, &self.refs, &index)? {
+        let delta = candidate.visibility_delta()?;
+        self.extend_git_visibility(&mut index, &candidate.transaction()?, delta.as_ref())?;
+        Ok(index.ref_closures())
+    }
+
+    /// Apply a transaction that is not published yet to this view's complete `index`.
+    pub fn extend_git_visibility(
+        &self,
+        index: &mut crab_metadata::git_visibility::GitVisibilityIndex,
+        transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+        delta: Option<&crab_metadata::capsule_protocol::CapsuleVisibilityDelta>,
+    ) -> Result<()> {
+        let borrowed = borrowed_tips(delta)?;
+        index.keep_bases(borrowed.into_iter().collect(), &self.refs)?;
+        let is_ready = visibility_is_ready(transaction, delta, &self.refs, index);
+        if !is_ready.map_err(metadata_control_error)? {
             return Err(corrupt_path(
                 "candidate capsule Git visibility",
                 "candidate does not extend the pinned repository view",
             ));
         }
-        apply_capsule_visibility_index(candidate, &mut index)?;
-        Ok(index.ref_closures())
+        apply_transaction_visibility_index(transaction, delta, index)
+            .map_err(metadata_control_error)?;
+        index.drop_bases();
+        Ok(())
     }
 
     fn git_pack_manifest_entries(
         &self,
     ) -> Result<Vec<crab_metadata::manifests::PackManifestEntry>> {
-        let mut entries = Vec::new();
-        for member in self.source_pack_members() {
-            let pack_id = member.pack().blake3().to_owned();
-            entries.push(crab_metadata::manifests::PackManifestEntry {
-                pack_id: pack_id.clone(),
-                size: member.pack().length(),
-                content_hash: pack_id,
-                ref_tips: Vec::new(),
-                object_count: member.object_count(),
-            });
-        }
-        // A pack can occur in multiple runs. Snapshot and reader identities
-        // must bind the same physical inventory regardless of source order.
+        let mut entries = placed_packs(self.pack_sources())?
+            .iter()
+            .map(|pack| crab_metadata::manifests::PackManifestEntry::from(pack.entry()))
+            .collect::<Vec<_>>();
+        // Snapshot and reader identities must bind the same physical inventory
+        // regardless of source order.
         entries.sort_unstable_by(|left, right| left.pack_id.cmp(&right.pack_id));
-        if entries
-            .windows(2)
-            .any(|pair| pair[0].pack_id == pair[1].pack_id && pair[0] != pair[1])
-        {
-            return Err(corrupt_path(
-                "capsule Git packs",
-                "sources disagree about one pack identity",
-            ));
-        }
-        entries.dedup();
         Ok(entries)
     }
 
@@ -2015,16 +2236,13 @@ impl CapsuleRepositoryView {
         &self,
         packs: &[crab_metadata::manifests::PackManifestEntry],
     ) -> Result<crab_metadata::manifests::Manifest> {
-        let root = self.root().root();
-        let mut manifest = crab_metadata::manifests::Manifest::default_for_repo(self.head());
-        manifest.generation = root.generation();
-        manifest.refs = self.refs.clone();
-        manifest.peeled_refs = self.peeled_refs.clone();
-        if !packs.is_empty() {
-            manifest.pack_index_hash =
-                crab_metadata::manifests::compact_pack_index(manifest.generation, packs)?.0;
-        }
-        manifest.seal_git_validation();
+        let mut manifest = crab_metadata::manifests::Manifest::for_git_state(
+            self.head(),
+            self.root().root().generation(),
+            self.refs.clone(),
+            self.peeled_refs.clone(),
+            packs,
+        )?;
         if let Some(indexes) = &self.browse_indexes {
             manifest.commit_graph_hash = Some(indexes.commit_graph_hash().to_owned());
             manifest.path_state_hash = indexes.path_state_hash().map(str::to_owned);
@@ -2048,12 +2266,10 @@ fn tip_bound_transition_endpoints(
                 "visibility transition has no matching ref edit",
             )
         })?;
-    // Creation may borrow another committed ref's closure. Ordering and
-    // visibility application already authenticate that base; only an
-    // existing ref requires its own expected-old tip here.
-    if transaction_edit
-        .expected_old()
-        .is_some_and(|old| Some(old) != edit.old_oid.as_deref())
+    // Evidence can start at another ref's tip. Ordering and visibility
+    // application already authenticate that base, and a chain of steps joins
+    // only at equal tips.
+    if !edit.extends(transaction_edit.expected_old())
         || transaction_edit.new_oid() != Some(edit.new_oid.as_str())
     {
         return Err(corrupt_path(
@@ -2256,6 +2472,11 @@ async fn install_git_pack_payloads(
                 maximum: max_input_bytes,
             });
         }
+        let payloads = if native_repository {
+            payloads
+        } else {
+            join_resident_payloads(payloads)?
+        };
         // One private directory per batch. Each immutable inode needs a unique
         // name because installed packs can remain hard-linked after staging.
         let staging = tempfile::Builder::new()
@@ -2442,6 +2663,52 @@ async fn install_git_pack_payloads(
     })
     .await
     .map_err(|error| ReadError::Internal(format!("capsule pack install worker failed: {error}")))?
+}
+
+/// Join the packs that are in memory, so that maintenance installs one for all of them.
+///
+/// It would otherwise create, link and remove several files for each push.
+fn join_resident_payloads(payloads: Vec<GitPackPayload>) -> Result<Vec<GitPackPayload>> {
+    let mut join = crab_git::repack::PackJoin::default();
+    let mut separate = Vec::new();
+    for payload in payloads {
+        let joined = match &payload.pack {
+            Some(GitPackBody::Resident(pack)) if payload.external_delta_bases.is_empty() => join
+                .add(&crab_git::repack::JoinSource {
+                    id: &payload.content_hash,
+                    git_checksum: &payload.git_checksum,
+                    object_count: payload.object_count,
+                    pack,
+                    index: &payload.index,
+                    reverse_index: &payload.reverse_index,
+                    kinds: &payload.locator,
+                })
+                .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?,
+            _ => false,
+        };
+        if !joined {
+            separate.push(payload);
+        }
+    }
+    let joined = join
+        .finish()
+        .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
+    separate.extend(joined.map(|joined| {
+        GitPackPayload {
+            pack: Some(GitPackBody::Resident(joined.pack)),
+            index: joined.index,
+            reverse_index: joined.reverse_index,
+            locator: joined.kinds,
+            verified_identity: Some(joined.identity),
+            content_hash: blake3::Hash::from_bytes(joined.identity.content_hash)
+                .to_hex()
+                .to_string(),
+            git_checksum: ObjectId::from(joined.identity.git_sha1).to_string(),
+            object_count: joined.object_count,
+            external_delta_bases: Vec::new(),
+        }
+    }));
+    Ok(separate)
 }
 
 fn order_native_pack_payloads(payloads: Vec<GitPackPayload>) -> Result<Vec<GitPackPayload>> {
@@ -2974,8 +3241,9 @@ pub async fn install_layered_git_packs_from_store_selected(
 /// The source descriptors are already authenticated by the repository view;
 /// callers use this form when a control-only view deliberately omits capsule
 /// bodies but still needs to materialize a bounded consolidation suffix. Sources
-/// outside these slices are never searched for duplicate pack bodies. Each
-/// installed raw pack includes its authenticated kind sidecar at `.kinds`.
+/// outside these slices are never searched for duplicate pack bodies. Packs of
+/// complete objects that are already in memory arrive joined into one. Each
+/// installed pack includes its authenticated kind sidecar at `.kinds`.
 pub async fn install_layered_git_packs_from_store_sources_selected(
     sources: &[PackSourceDescriptor],
     additional_sources: &[PackSourceDescriptor],
@@ -3352,7 +3620,6 @@ async fn install_layered_git_packs_from_store_selected_with_sources(
                 member: LayeredMemberRead {
                     source_path: path.clone(),
                     source_size: source.object_size(),
-                    source_bytes: None,
                     pack_id: crab_xet::hash::MerkleHash::from_hex(&content_hash)
                         .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?,
                     member: member.clone(),
@@ -3804,7 +4071,6 @@ fn git_pack_payload_bytes(payload: &GitPackPayload) -> Result<u64> {
 struct LayeredMemberRead {
     source_path: object_store::path::Path,
     source_size: u64,
-    source_bytes: Option<Bytes>,
     pack_id: crab_xet::hash::MerkleHash,
     member: PackMemberDescriptor,
 }
@@ -4614,13 +4880,15 @@ pub async fn open_view_from_committed_frontier(
         head.resolve_history(router, snapshot.record().root(), &active)
             .await?;
     }
+    let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
+        .map_err(metadata_control_error)?;
     assemble_layered_control_view(
         router,
         snapshot,
         limits,
-        &heads,
-        &active,
+        visible,
         ControlRead::Complete,
+        None,
     )
     .await
 }
@@ -4636,7 +4904,7 @@ pub async fn open_view_from_root_for_repack(
 ) -> Result<CapsuleRepositoryView> {
     CapsuleRepositoryCapture::from_root(router.clone(), snapshot)
         .await?
-        .control_view(limits, ControlRead::Repack)
+        .control_view(limits, ControlRead::Repack, None)
         .await
 }
 
@@ -4725,14 +4993,18 @@ pub fn compacted_view_from_checkpoint(
         ref_head_cache,
         root: snapshot,
         browse_indexes: None,
-        checkpoint: Some(checkpoint),
+        checkpoint: Some(Arc::new(checkpoint)),
         checkpoint_visibility: None,
         reconciled_visibility: Some(Arc::new(visibility)),
+        paged_visibility: None,
         capsules: Vec::new(),
         capsule_controls: Vec::new(),
-        tip_bound_transitions,
+        tip_bound_transitions: Arc::new(tip_bound_transitions),
         metadata_layout: Some(router.clone()),
-        tip_bound_controls: Vec::new(),
+        pending: router.store().pending_objects().cloned(),
+        git_heads: None,
+        git_packs: OnceLock::new(),
+        capsule_runs: Vec::new(),
         visible_ref_transactions: BTreeMap::new(),
         ref_capsule_counts: BTreeMap::new(),
         ref_frontier_bytes: BTreeMap::new(),
@@ -4741,7 +5013,7 @@ pub fn compacted_view_from_checkpoint(
         capsule_run_sources: Vec::new(),
         catalog_sources: Some(Vec::new()),
         capsule_run_bytes: BTreeMap::new(),
-        capsule_run_indexes: BTreeMap::new(),
+        capsule_run_indexes: Vec::new(),
         capsule_run_member_oids: Arc::default(),
         frontier_object_admission: Arc::default(),
     })
@@ -4863,10 +5135,9 @@ enum CheckpointLoad {
 
 async fn assemble_view(
     router: &StoreLayout<Store>,
-    snapshot: crab_metadata::capsule_protocol::RootSnapshot,
+    snapshot: RootSnapshot,
     limits: CapsuleReadLimits,
-    heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
-    active: &BTreeSet<String>,
+    visible: VisibleRefHeads,
     checkpoint_load: CheckpointLoad,
 ) -> Result<CapsuleRepositoryView> {
     if matches!(checkpoint_load, CheckpointLoad::Control)
@@ -4876,16 +5147,14 @@ async fn assemble_view(
             router,
             snapshot,
             limits,
-            heads,
-            active,
+            visible,
             ControlRead::Complete,
+            None,
         )
         .await;
     }
     let mut refs = snapshot.record().root().refs().clone();
     let mut peeled_refs = snapshot.record().root().peeled_refs().clone();
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), heads, active)
-        .map_err(metadata_control_error)?;
     let pending_capsule_count = visible.capsule_count;
     let expected_refs = visible.refs;
     let expected_peeled = visible.peeled_refs;
@@ -4941,7 +5210,7 @@ async fn assemble_view(
             .collect(),
     );
     let mut capsule_run_sources = Vec::new();
-    let mut capsule_run_indexes = BTreeMap::new();
+    let mut capsule_run_indexes = Vec::new();
     let mut capsule_run_member_oids = BTreeMap::new();
     let mut frontier_object_admission = BTreeMap::new();
     let mut source_hashes = BTreeSet::new();
@@ -4969,7 +5238,7 @@ async fn assemble_view(
                 }
             }
             capsule_run_sources.push(source);
-            capsule_run_indexes.insert(pointer.hash().to_owned(), run.git_index_ranges()?);
+            capsule_run_indexes.push(run.git_index_ranges()?.into());
             if let Some(member_oids) = member_oids_for_capsule_run(run) {
                 capsule_run_member_oids.insert(pointer.hash().to_owned(), member_oids);
             }
@@ -5084,14 +5353,18 @@ async fn assemble_view(
         ref_head_cache: None,
         root: snapshot,
         browse_indexes: None,
-        checkpoint,
+        checkpoint: checkpoint.map(Arc::new),
         checkpoint_visibility: None,
         reconciled_visibility: Some(Arc::new(visibility_index)),
+        paged_visibility: None,
         capsules: root_capsules,
         capsule_controls: Vec::new(),
-        tip_bound_transitions,
+        tip_bound_transitions: Arc::new(tip_bound_transitions),
         metadata_layout: Some(router.clone()),
-        tip_bound_controls: Vec::new(),
+        pending: router.store().pending_objects().cloned(),
+        git_heads: None,
+        git_packs: OnceLock::new(),
+        capsule_runs: Vec::new(),
         refs,
         peeled_refs,
         visible_ref_transactions,
@@ -5110,18 +5383,14 @@ async fn assemble_view(
 
 async fn assemble_layered_control_view(
     router: &StoreLayout<Store>,
-    snapshot: crab_metadata::capsule_protocol::RootSnapshot,
+    snapshot: RootSnapshot,
     limits: CapsuleReadLimits,
-    heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
-    active: &BTreeSet<String>,
+    visible: VisibleRefHeads,
     read: ControlRead,
+    previous: Option<&CapsuleRepositoryView>,
 ) -> Result<CapsuleRepositoryView> {
     let started = std::time::Instant::now();
     let footer_only = matches!(read, ControlRead::Fetch | ControlRead::TipBoundFetch);
-    let mut refs = snapshot.record().root().refs().clone();
-    let mut peeled_refs = snapshot.record().root().peeled_refs().clone();
-    let visible = materialize_visible_ref_heads(snapshot.record().root(), heads, active)
-        .map_err(metadata_control_error)?;
     let pending_capsule_count = visible.capsule_count;
     let expected_refs = visible.refs;
     let expected_peeled = visible.peeled_refs;
@@ -5140,8 +5409,14 @@ async fn assemble_layered_control_view(
             )
         })
         .collect();
-    let mut checkpoint = match snapshot.record().root().checkpoint() {
-        Some(pointer) => {
+    // Pointers authenticate what they name. Keep what an earlier Git view of
+    // this repository already read and checked under an equal pointer.
+    let checkpointed = previous.filter(|view| {
+        view.root.record().root().checkpoint() == snapshot.record().root().checkpoint()
+    });
+    let mut checkpoint = match (snapshot.record().root().checkpoint(), checkpointed) {
+        (Some(_), Some(view)) => view.checkpoint.clone(),
+        (Some(pointer), None) => {
             let checkpoint = if !matches!(
                 read,
                 ControlRead::Complete | ControlRead::CompleteForGit | ControlRead::Repack
@@ -5150,9 +5425,9 @@ async fn assemble_layered_control_view(
             } else {
                 load_layered_checkpoint(router, pointer, limits).await?
             };
-            Some(checkpoint)
+            Some(Arc::new(checkpoint))
         }
-        None => None,
+        (None, _) => None,
     };
     tracing::debug!(
         footer_only,
@@ -5171,71 +5446,83 @@ async fn assemble_layered_control_view(
     let headroom = limits.max_frontier_bytes - frontier_bytes;
     let mut remaining = headroom.min(8 << 20);
     let mut placement_bytes = (headroom - remaining).min(4 << 20);
-    let loaded = futures_util::stream::iter(pointers.iter().cloned().zip(inline).map(
-        |(pointer, inline)| {
-            let placement = matches!(read, ControlRead::TipBoundFetch)
-                && expected_refs.len() == 1
-                && pointer.level() == 0
-                && pointer.control_size() <= placement_bytes.min(16 << 10);
-            if placement {
-                placement_bytes -= pointer.control_size();
-            }
-            async move {
-                if inline {
-                    let run = load_run(router, &pointer).await?;
-                    let (control, capsules) = run.verified_controls()?;
-                    Ok::<_, ReadError>((control, capsules, Some(run.bytes().clone())))
+    let known = previous
+        .iter()
+        .flat_map(|view| &view.capsule_runs)
+        .map(|run| (run.pointer.hash(), run))
+        .collect::<HashMap<_, _>>();
+    let mut runs = pointers
+        .iter()
+        .filter_map(|pointer| known.get(pointer.hash()).zip(Some(pointer)))
+        .filter(|(run, pointer)| run.pointer == **pointer)
+        .map(|(run, pointer)| (pointer.hash().to_owned(), Arc::clone(run)))
+        .collect::<BTreeMap<_, _>>();
+    let kept_runs = runs.len();
+    let missing = pointers
+        .iter()
+        .cloned()
+        .zip(inline)
+        .filter(|(pointer, _)| !runs.contains_key(pointer.hash()))
+        .collect::<Vec<_>>();
+    let loaded = futures_util::stream::iter(missing.into_iter().map(|(pointer, inline)| {
+        let placement = matches!(read, ControlRead::TipBoundFetch)
+            && expected_refs.len() == 1
+            && pointer.level() == 0
+            && pointer.control_size() <= placement_bytes.min(16 << 10);
+        if placement {
+            placement_bytes -= pointer.control_size();
+        }
+        async move {
+            if matches!(read, ControlRead::Git) {
+                Ok::<_, ReadError>((OpenedRun::load_for_git(router, pointer).await?, None))
+            } else if inline {
+                let run = load_run(router, &pointer).await?;
+                let (control, capsules) = run.verified_controls()?;
+                let bytes = run.bytes().clone();
+                Ok((OpenedRun::new(pointer, control, capsules)?, Some(bytes)))
+            } else {
+                let (control, capsules) = if placement {
+                    crab_metadata::capsule_protocol::load_capsule_run_fetch_control(
+                        router, &pointer,
+                    )
+                    .await
+                    .map_err(metadata_control_error)?
+                } else if matches!(read, ControlRead::TipBoundFetch) {
+                    crab_metadata::capsule_protocol::load_capsule_run_git_control(router, &pointer)
+                        .await
+                        .map_err(metadata_control_error)?
                 } else {
-                    let (control, capsules) = if placement {
-                        crab_metadata::capsule_protocol::load_capsule_run_fetch_control(
-                            router, &pointer,
-                        )
-                        .await
-                        .map_err(metadata_control_error)?
-                    } else if matches!(read, ControlRead::Git | ControlRead::TipBoundFetch) {
-                        crab_metadata::capsule_protocol::load_capsule_run_git_control(
-                            router, &pointer,
-                        )
-                        .await
-                        .map_err(metadata_control_error)?
-                    } else {
-                        load_run_control(router, &pointer).await?
-                    };
-                    Ok((control, capsules, None))
-                }
+                    load_run_control(router, &pointer).await?
+                };
+                Ok((OpenedRun::new(pointer, control, capsules)?, None))
             }
-        },
-    ))
+        }
+    }))
     .buffered(CAPSULE_FRONTIER_READ_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
-    let mut runs = BTreeMap::new();
     let mut capsule_run_bytes = BTreeMap::new();
     // A single advertised branch selects its own transitions. Multiple refs
     // keep exact reads so a fetch never preloads other branches' object sets.
-    for (control, mut capsules, bytes) in loaded {
+    for (mut run, bytes) in loaded {
         if matches!(read, ControlRead::TipBoundFetch)
             && expected_refs.len() == 1
-            && let [capsule] = capsules.as_mut_slice()
+            && let [capsule] = run.capsules.as_mut_slice()
             && let [edit] = capsule.transaction().edits()
             && expected_refs.contains_key(edit.ref_name())
         {
             capsule.coalesce_transition(&mut remaining);
         }
-        let hash = control.hash().to_owned();
-        // Ref-only runs have no pack source; validate the source boundary
-        // only when this run actually contributes Git members.
-        if !control.git_packs().is_empty() {
-            control.source_descriptor()?;
-        }
+        let hash = run.control.hash().to_owned();
         if let Some(bytes) = bytes {
             capsule_run_bytes.insert(hash.clone(), bytes);
         }
-        runs.insert(hash, (control, capsules));
+        runs.insert(hash, Arc::new(run));
     }
     tracing::debug!(
         footer_only,
         frontier_runs = runs.len(),
+        kept_runs,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "layered control frontier opened"
     );
@@ -5244,7 +5531,7 @@ async fn assemble_layered_control_view(
     } else {
         Some(
             runs.values()
-                .map(|(control, _)| control.catalog_source(router))
+                .map(|run| run.control.catalog_source(router))
                 .collect::<std::result::Result<Vec<_>, _>>()?
                 .into_iter()
                 .flatten()
@@ -5253,12 +5540,15 @@ async fn assemble_layered_control_view(
     };
     let all_capsule_controls = runs
         .values()
-        .flat_map(|(_, capsules)| capsules.iter().cloned())
+        .flat_map(|run| run.capsules.iter().cloned())
         .collect::<Vec<_>>();
-    let mut tip_bound_transitions = BTreeMap::new();
-    if let Some(checkpoint) = checkpoint.as_ref() {
+    let mut tip_bound_transitions =
+        checkpointed.map_or_else(Arc::default, |view| Arc::clone(&view.tip_bound_transitions));
+    if checkpointed.is_none()
+        && let Some(checkpoint) = checkpoint.as_ref()
+    {
         append_checkpoint_tip_bound_transitions(
-            &mut tip_bound_transitions,
+            Arc::make_mut(&mut tip_bound_transitions),
             checkpoint.visibility_transitions(),
         )?;
     }
@@ -5266,7 +5556,7 @@ async fn assemble_layered_control_view(
         // Reuse canonical scalar binding checks without expanding object sets.
         // Each future owns its control to preserve Send for spawned consumers.
         if matches!(read, ControlRead::TipBoundFetch) {
-            futures_util::stream::iter(all_capsule_controls.clone().into_iter().map(
+            futures_util::stream::iter(all_capsule_controls.into_iter().map(
                 |control| async move {
                     control
                         .paged_visibility_headers(router.store())
@@ -5289,61 +5579,47 @@ async fn assemble_layered_control_view(
         }
     } else if matches!(read, ControlRead::Complete | ControlRead::CompleteForGit) {
         for (ref_name, transitions) in build_tip_bound_transitions(&[], &all_capsule_controls)? {
-            tip_bound_transitions
+            Arc::make_mut(&mut tip_bound_transitions)
                 .entry(ref_name)
                 .or_default()
                 .extend(transitions);
         }
     }
     let mut capsule_run_sources = Vec::new();
-    let mut capsule_run_indexes = BTreeMap::new();
+    let mut capsule_run_indexes = Vec::new();
     let mut capsule_run_member_oids = BTreeMap::new();
     let mut frontier_object_admission = BTreeMap::new();
-    let mut source_hashes = BTreeSet::new();
+    let mut opened = Vec::with_capacity(runs.len());
+    let mut opened_hashes = HashSet::with_capacity(runs.len());
     for pointer in &pointers {
-        if !source_hashes.insert(pointer.hash().to_owned()) {
-            continue;
+        if opened_hashes.insert(pointer.hash()) {
+            let run = runs
+                .get(pointer.hash())
+                .ok_or_else(|| ReadError::internal("loaded capsule run control disappeared"))?;
+            opened.push(Arc::clone(run));
         }
-        let (run, capsules) = runs
-            .get(pointer.hash())
-            .ok_or_else(|| ReadError::internal("loaded capsule run control disappeared"))?;
-        if !run.git_packs().is_empty() {
-            let source = run.source_descriptor()?;
-            capsule_run_indexes.insert(pointer.hash().to_owned(), run.git_index_ranges()?);
+    }
+    for opened in &opened {
+        let run = &opened.control;
+        if let Some((source, indexes)) = &opened.source {
+            capsule_run_indexes.push(Arc::clone(indexes));
             if let Some(admission) = run.admission() {
-                let mut member_oids = vec![Vec::new(); run.git_packs().len()];
-                for (oid, members) in admission.entries() {
-                    for member in members {
-                        let member_index = usize::try_from(*member).map_err(|_| {
-                            corrupt_path(
-                                "capsule run admission",
-                                "member ordinal cannot be represented",
-                            )
-                        })?;
-                        let Some(object_ids) = member_oids.get_mut(member_index) else {
-                            return Err(corrupt_path(
-                                "capsule run admission",
-                                "member ordinal is out of bounds",
-                            ));
-                        };
-                        object_ids.push(*oid);
-                    }
-                }
-                capsule_run_member_oids.insert(pointer.hash().to_owned(), member_oids);
+                let member_oids = objects_by_member(admission, run.git_packs().len())?;
+                capsule_run_member_oids.insert(opened.pointer.hash().to_owned(), member_oids);
             }
-            for capsule in capsules {
+            for capsule in &opened.capsules {
                 if !matches!(read, ControlRead::Git | ControlRead::TipBoundFetch)
                     && let Some(visibility) = capsule.visibility_delta()?
                 {
                     extend_frontier_object_admission(
                         &mut frontier_object_admission,
                         visibility,
-                        &source,
+                        source,
                         run.admission(),
                     )?;
                 }
             }
-            capsule_run_sources.push(source);
+            capsule_run_sources.push(source.clone());
         }
     }
     tracing::debug!(
@@ -5352,9 +5628,13 @@ async fn assemble_layered_control_view(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "layered control object admission assembled"
     );
-    let selected = select_ref_control_frontiers(snapshot.record().root(), &ref_frontiers, &runs)
-        .map_err(metadata_control_error)?;
-    let mut root_capsules = selected.root_controls;
+    let run_controls = runs
+        .iter()
+        .map(|(hash, run)| (hash.as_str(), run.capsules.as_slice()))
+        .collect();
+    let selected =
+        select_ref_control_frontiers(snapshot.record().root(), &ref_frontiers, &run_controls)
+            .map_err(metadata_control_error)?;
     let ref_capsule_counts = selected.counts;
     if footer_only {
         return Ok(CapsuleRepositoryView {
@@ -5364,11 +5644,15 @@ async fn assemble_layered_control_view(
             checkpoint,
             checkpoint_visibility: None,
             reconciled_visibility: None,
+            paged_visibility: None,
             capsules: Vec::new(),
             capsule_controls: Vec::new(),
             tip_bound_transitions,
             metadata_layout: matches!(read, ControlRead::TipBoundFetch).then(|| router.clone()),
-            tip_bound_controls: all_capsule_controls,
+            pending: router.store().pending_objects().cloned(),
+            git_heads: None,
+            git_packs: OnceLock::new(),
+            capsule_runs: opened,
             refs: expected_refs,
             peeled_refs: expected_peeled,
             visible_ref_transactions,
@@ -5384,98 +5668,142 @@ async fn assemble_layered_control_view(
             frontier_object_admission: Arc::new(frontier_object_admission),
         });
     }
-    let journal_capsules =
-        select_ref_journal_controls(snapshot.record().root(), &selected.required, &runs)
+    let mut journal =
+        select_ref_journal_controls(snapshot.record().root(), &selected.required, &run_controls)
             .map_err(metadata_control_error)?;
-    let transaction_predecessors = selected.predecessors;
-    let checkpoint_visibility = if matches!(read, ControlRead::Git) {
-        checkpoint
+    let checkpoint_visibility = match checkpointed {
+        Some(view) => view.checkpoint_visibility.clone(),
+        None if matches!(read, ControlRead::Git) => checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.visibility_reader(router, limits.max_capsule_bytes))
             .transpose()?
             .flatten()
-            .map(Arc::new)
-    } else {
-        None
+            .map(Arc::new),
+        None => None,
     };
-    let mut visibility = if matches!(read, ControlRead::Git) {
-        let names = snapshot.record().root().refs().keys().cloned();
-        let initial = match &checkpoint_visibility {
-            Some(reader) => {
-                CapturedVisibility::from_checkpoint(router.store().clone(), reader.clone(), names)
-                    .await
-                    .map_err(metadata_control_error)?
-            }
-            None => CapturedVisibility::new(
-                router.store().clone(),
-                visibility_index_for_checkpoint(None)?,
-                names,
-            ),
-        };
-        VisibilityReconciliation::Paged(Box::new(initial))
+    let continued = previous.and_then(|view| {
+        // Every kept transaction must still come from the run that supplied its
+        // evidence, so a view that lost one starts again from the root.
+        let same = view.root.record().digest() == snapshot.record().digest()
+            && kept_runs == view.capsule_runs.len();
+        let applied = view.capsule_controls.get(selected.root_controls.len()..)?;
+        let closures = view.paged_visibility.as_ref()?;
+        (same && continues_journal(applied, &journal, &selected.predecessors))
+            .then_some((view, closures))
+    });
+    let (mut refs, mut peeled_refs, mut visibility, mut controls) = if let Some((view, closures)) =
+        continued
+    {
+        for control in &view.capsule_controls {
+            journal.remove(control.transaction_id());
+        }
+        (
+            view.refs.clone(),
+            view.peeled_refs.clone(),
+            VisibilityReconciliation::Paged(Arc::clone(closures)),
+            view.capsule_controls.clone(),
+        )
     } else {
-        let index = if matches!(read, ControlRead::CompleteForGit) {
-            match checkpoint.as_mut() {
-                Some(checkpoint) => checkpoint
-                    .take_visibility_index(0, &"0".repeat(64), &"0".repeat(64))?
-                    .unwrap_or(visibility_index_for_checkpoint(None)?),
-                None => visibility_index_for_checkpoint(None)?,
-            }
+        let mut visibility = if matches!(read, ControlRead::Git) {
+            // The checkpoint's closures precede the root's own controls.
+            let tips = refs_before(
+                snapshot.record().root().refs(),
+                selected
+                    .root_controls
+                    .iter()
+                    .map(CapsuleControl::transaction),
+            );
+            let store = router.store().clone();
+            let initial = match &checkpoint_visibility {
+                Some(reader) => {
+                    let captured =
+                        CapturedVisibility::from_checkpoint(store, reader.clone(), &tips).await;
+                    if snapshot.record().root().linked_refs() {
+                        captured
+                    } else {
+                        captured.map(CapturedVisibility::without_history)
+                    }
+                }
+                None => {
+                    CapturedVisibility::new(store, visibility_index_for_checkpoint(None)?, &tips)
+                }
+            };
+            VisibilityReconciliation::Paged(Arc::new(initial.map_err(metadata_control_error)?))
         } else {
-            // Maintenance readers reuse the complete ordinal admission proof later.
-            visibility_index_for_checkpoint(checkpoint.as_ref())?
+            let index = if matches!(read, ControlRead::CompleteForGit) {
+                match checkpoint.as_mut() {
+                    Some(checkpoint) => Arc::make_mut(checkpoint)
+                        .take_visibility_index(0, &"0".repeat(64), &"0".repeat(64))?
+                        .unwrap_or(visibility_index_for_checkpoint(None)?),
+                    None => visibility_index_for_checkpoint(None)?,
+                }
+            } else {
+                // Maintenance readers reuse the complete ordinal admission proof later.
+                visibility_index_for_checkpoint(checkpoint.as_deref())?
+            };
+            VisibilityReconciliation::Complete(index)
         };
-        VisibilityReconciliation::Complete(index)
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "layered control base visibility opened"
+        );
+        for control in &selected.root_controls {
+            visibility
+                .apply(control)
+                .await
+                .map_err(metadata_control_error)?;
+        }
+        let root = snapshot.record().root();
+        (
+            root.refs().clone(),
+            root.peeled_refs().clone(),
+            visibility,
+            selected.root_controls,
+        )
     };
-    tracing::debug!(
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "layered control base visibility opened"
+    controls.extend(
+        order_ref_controls(
+            &mut refs,
+            &mut peeled_refs,
+            &mut visibility,
+            &selected.predecessors,
+            journal,
+        )
+        .await
+        .map_err(metadata_control_error)?,
     );
-    for capsule in &root_capsules {
-        visibility
-            .apply(capsule)
-            .await
-            .map_err(metadata_control_error)?;
-    }
-    let ordered = order_ref_controls(
-        snapshot.record().root().refs(),
-        snapshot.record().root().peeled_refs(),
-        &mut visibility,
-        &transaction_predecessors,
-        journal_capsules,
-    )
-    .await
-    .map_err(metadata_control_error)?;
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "layered control ref visibility reconciled"
     );
-    for capsule in &ordered {
-        apply_control_refs(capsule, &mut refs, &mut peeled_refs).map_err(metadata_control_error)?;
-    }
     if refs != expected_refs || peeled_refs != expected_peeled {
         return Err(corrupt_path(
             "capsule-protocol ref heads",
             "materialized capsules do not match visible ref-head state",
         ));
     }
-    root_capsules.extend(ordered);
+    let (reconciled_visibility, paged_visibility) = match visibility {
+        VisibilityReconciliation::Complete(index) => (Some(Arc::new(index)), None),
+        VisibilityReconciliation::Paged(closures) => (None, Some(closures)),
+    };
     Ok(CapsuleRepositoryView {
         ref_head_cache: None,
         root: snapshot,
         browse_indexes: None,
         checkpoint,
         checkpoint_visibility,
-        reconciled_visibility: match visibility {
-            VisibilityReconciliation::Complete(index) => Some(Arc::new(index)),
-            VisibilityReconciliation::Paged(_) => None,
-        },
+        reconciled_visibility,
+        paged_visibility,
         capsules: Vec::new(),
-        capsule_controls: root_capsules,
+        capsule_controls: controls,
         tip_bound_transitions,
         metadata_layout: Some(router.clone()),
-        tip_bound_controls: if matches!(read, ControlRead::Git) {
-            all_capsule_controls
+        pending: router.store().pending_objects().cloned(),
+        git_heads: None,
+        git_packs: OnceLock::new(),
+        // A view with every transition must not supply them a second time.
+        capsule_runs: if matches!(read, ControlRead::Git) {
+            opened
         } else {
             Vec::new()
         },
@@ -5492,6 +5820,26 @@ async fn assemble_layered_control_view(
         capsule_run_indexes,
         capsule_run_member_oids: Arc::new(capsule_run_member_oids),
         frontier_object_admission: Arc::new(frontier_object_admission),
+    })
+}
+
+/// Whether the journal order of an earlier view starts a valid order of `journal`.
+fn continues_journal(
+    applied: &[CapsuleControl],
+    journal: &BTreeMap<String, CapsuleControl>,
+    predecessors: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let applied = applied
+        .iter()
+        .map(CapsuleControl::transaction_id)
+        .collect::<BTreeSet<_>>();
+    applied.iter().all(|id| {
+        journal.contains_key(*id)
+            && predecessors
+                .get(*id)
+                .into_iter()
+                .flatten()
+                .all(|before| applied.contains(before.as_str()) || !journal.contains_key(before))
     })
 }
 
@@ -5670,6 +6018,12 @@ fn order_ref_capsules(
 ) -> Result<Vec<Capsule>> {
     let mut refs = base_refs.clone();
     let mut peeled = base_peeled.clone();
+    let mut borrowed = BTreeSet::new();
+    for capsule in pending.values() {
+        let delta = capsule.visibility_delta()?;
+        borrowed.extend(borrowed_tips(delta.as_ref())?);
+    }
+    visibility.keep_bases(borrowed, &refs)?;
     let tracked = pending
         .values()
         .map(|capsule| capsule.transaction_id().to_owned())
@@ -5711,6 +6065,7 @@ fn order_ref_capsules(
         applied.insert(capsule.transaction_id().to_owned());
         ordered.push(capsule);
     }
+    visibility.drop_bases();
     Ok(ordered)
 }
 

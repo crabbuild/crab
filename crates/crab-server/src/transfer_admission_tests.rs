@@ -1,5 +1,5 @@
 use super::*;
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
@@ -74,136 +74,131 @@ impl ObjectStore for WriteDeniedStore {
     }
 }
 
-fn fixture(capacity: usize) -> TransferAdmission {
-    TransferAdmission::new(
-        Store::new(Arc::new(InMemory::new())),
-        "root/.crab/http-server/v1/admission".into(),
-        capacity,
-    )
+const PREFIX: &str = "root/.crab/http-server/v1/admission";
+
+fn projections(store: Store, local_capacity: usize) -> ProjectionAdmission {
+    ProjectionAdmission::new(store, PREFIX.into(), local_capacity)
+}
+
+/// Claim a deployment slot without waiting for another holder.
+async fn claim(
+    admission: &ProjectionAdmission,
+    cancellation: &CancellationToken,
+) -> Result<TransferPermit, Error> {
+    let local = Arc::clone(&admission.local)
+        .try_acquire_owned()
+        .map_err(|_| Error::Busy)?;
+    admission.claim(local, cancellation).await
+}
+
+fn memory() -> Store {
+    Store::new(Arc::new(InMemory::new()))
 }
 
 #[tokio::test]
-async fn independent_instances_share_capacity_and_release() {
-    let store = Store::new(Arc::new(InMemory::new()));
-    let first = TransferAdmission::new(
-        store.clone(),
-        "root/.crab/http-server/v1/admission".into(),
-        2,
-    );
-    let second = TransferAdmission::new(store, "root/.crab/http-server/v1/admission".into(), 2);
+async fn a_waiting_transfer_takes_the_next_free_slot() {
+    let admission = TransferAdmission::new(1);
     let cancellation = CancellationToken::new();
-    let first_permit = first.try_acquire(&cancellation).await.unwrap();
-    let second_permit = second.try_acquire(&cancellation).await.unwrap();
-
-    assert!(matches!(
-        first.try_acquire(&cancellation).await,
-        Err(Error::Busy)
-    ));
-
-    first_permit.release().await;
-    let replacement = first.try_acquire(&cancellation).await.unwrap();
-    replacement.release().await;
-    second_permit.release().await;
-    first.close();
-    second.close();
-    first.wait().await;
-    second.wait().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_nonqueued_transfers_share_capacity_but_cannot_bypass_a_waiter() {
-    let admission = fixture(2);
-    let cancel = CancellationToken::new();
-    // Pause one immediate request as it selects a ticket. A second
-    // immediate request still has capacity without joining the Git queue.
-    let selecting = admission.handoff.turn.read().await;
-    let permit = admission.try_acquire(&cancel).await.unwrap();
-    let queued = admission.wait_for_capacity(&cancel);
-    tokio::pin!(queued);
-    assert!(futures_util::poll!(&mut queued).is_pending());
-    assert!(matches!(
-        admission.try_acquire(&cancel).await,
-        Err(Error::Busy)
-    ));
-    drop(selecting);
-    let second = queued.await.unwrap();
-    assert_eq!(admission.available_permits(), 0);
-    permit.release().await;
-    second.release().await;
-    admission.close();
-    admission.wait().await;
-}
-
-#[tokio::test]
-async fn interactive_capacity_wait_shares_the_existing_transfer_slot() {
-    let admission = fixture(1);
-    let cancellation = CancellationToken::new();
-    let held = admission.try_acquire(&cancellation).await.unwrap();
-    let waiting = admission.wait_for_capacity(&cancellation);
+    let held = admission.try_acquire(&cancellation).unwrap();
+    let waiting = admission.wait_for_capacity(GIT_WAIT, &cancellation);
     tokio::pin!(waiting);
     assert!(futures_util::poll!(&mut waiting).is_pending());
-    held.release().await;
-    let next = waiting.await.unwrap();
-    next.release().await;
+    drop(held);
+    // The slot already belongs to the waiter.
+    assert!(matches!(
+        admission.try_acquire(&cancellation),
+        Err(Error::Busy)
+    ));
+    drop(waiting.await.unwrap());
     assert_eq!(admission.available_permits(), 1);
-    admission.close();
-    admission.wait().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_transfer_gives_up_when_capacity_stays_busy() {
+    let admission = TransferAdmission::new(1);
+    let cancellation = CancellationToken::new();
+    let _held = admission.try_acquire(&cancellation).unwrap();
+    let started = Instant::now();
+    assert!(matches!(
+        admission.wait_for_capacity(GIT_WAIT, &cancellation).await,
+        Err(Error::Busy)
+    ));
+    assert_eq!(started.elapsed(), GIT_WAIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_of_transfers_lets_an_impatient_one_pass() {
+    let admission = TransferAdmission::new(1);
+    let cancellation = CancellationToken::new();
+    let held = admission.try_acquire(&cancellation).unwrap();
+    let mut first = Box::pin(admission.wait_in_line(&cancellation));
+    let mut second = Box::pin(admission.wait_in_line(&cancellation));
+    let mut impatient = Box::pin(admission.wait_for_capacity(INTERACTIVE_WAIT, &cancellation));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(futures_util::poll!(&mut impatient).is_pending());
+    drop(held);
+    drop(first.await.unwrap());
+    drop(impatient.await.unwrap());
+    drop(second.await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transfer_in_line_waits_until_it_is_cancelled() {
+    let admission = TransferAdmission::new(1);
+    let cancellation = CancellationToken::new();
+    let _held = admission.try_acquire(&cancellation).unwrap();
+    let mut waiting = Box::pin(admission.wait_in_line(&cancellation));
+    let early = tokio::time::timeout(10 * GIT_WAIT, &mut waiting).await;
+    assert!(early.is_err());
+    cancellation.cancel();
+    assert!(matches!(waiting.await, Err(Error::Cancelled)));
+}
+
+#[tokio::test]
+async fn a_drain_waits_for_transfers_and_then_refuses_new_ones() {
+    let admission = TransferAdmission::new(2);
+    let cancellation = CancellationToken::new();
+    let held = admission.try_acquire(&cancellation).unwrap();
+    {
+        let drain = admission.drain();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        drop(held);
+        drain.await;
+    }
+    assert!(matches!(
+        admission.wait_for_capacity(GIT_WAIT, &cancellation).await,
+        Err(Error::Cancelled)
+    ));
 }
 
 #[tokio::test]
 async fn projections_share_fixed_deployment_capacity_across_replica_limits() {
-    let ordinary = fixture(1);
-    let small = ordinary.dataset_projections(1);
-    let large = ordinary.dataset_projections(DATASET_PROJECTION_CAPACITY);
+    let store = memory();
+    let small = projections(store.clone(), 1);
+    let large = projections(store, DATASET_PROJECTION_CAPACITY);
     let cancel = CancellationToken::new();
-    let first = small.try_acquire(&cancel).await.unwrap();
-    assert!(matches!(small.try_acquire(&cancel).await, Err(Error::Busy)));
+    let first = claim(&small, &cancel).await.unwrap();
+    assert!(matches!(claim(&small, &cancel).await, Err(Error::Busy)));
     let mut remaining = Vec::new();
     for _ in 1..DATASET_PROJECTION_CAPACITY {
-        remaining.push(large.try_acquire(&cancel).await.unwrap());
+        remaining.push(claim(&large, &cancel).await.unwrap());
     }
-    assert!(matches!(large.try_acquire(&cancel).await, Err(Error::Busy)));
-    ordinary.try_acquire(&cancel).await.unwrap().release().await;
+    assert!(matches!(claim(&large, &cancel).await, Err(Error::Busy)));
     let pool = &small.handoff;
     let ready = pool.ready.notified();
     drop(first);
     ready.await;
     assert_eq!(small.local.available_permits(), 0);
     assert_eq!(small.available_permits(), 1);
-    assert!(matches!(large.try_acquire(&cancel).await, Err(Error::Busy)));
+    assert!(matches!(claim(&large, &cancel).await, Err(Error::Busy)));
     small.close();
     small.wait().await;
-    large.try_acquire(&cancel).await.unwrap().release().await;
+    claim(&large, &cancel).await.unwrap().release().await;
     for permit in remaining {
         permit.release().await;
     }
-}
-
-#[tokio::test]
-async fn git_negotiation_reuses_the_slot_without_lending_it_to_another_replica() {
-    use crab_storage::test_support::CountingObjectStore;
-    let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
-    let replica = || TransferAdmission::new(Store::new(counter.clone()), "shared".into(), 1);
-    let first = replica();
-    let second = replica();
-    let cancel = CancellationToken::new();
-    let discovery = first.wait_for_capacity(&cancel).await.unwrap();
-    let ready = first.handoff.ready.notified();
-    drop(discovery);
-    ready.await;
-    let writes = counter.put_requests();
-    let pack = first.wait_for_capacity(&cancel).await.unwrap();
-    assert_eq!(counter.put_requests(), writes);
-    assert!(matches!(
-        second.try_acquire(&cancel).await,
-        Err(Error::Busy)
-    ));
-    pack.release().await;
-    second.try_acquire(&cancel).await.unwrap().release().await;
-    first.close();
-    second.close();
-    first.wait().await;
-    second.wait().await;
 }
 
 #[tokio::test]
@@ -211,12 +206,7 @@ async fn projection_handoff_reuses_one_acknowledged_ticket() {
     use crab_storage::test_support::CountingObjectStore;
 
     let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
-    let admission = TransferAdmission::new(
-        Store::new(counter.clone()),
-        "root/.crab/http-server/v1/admission".into(),
-        1,
-    )
-    .dataset_projections(1);
+    let admission = projections(Store::new(counter.clone()), 1);
     let first = CancellationToken::new();
     let permit = admission.wait_for_capacity(&first).await.unwrap();
     let acquired = counter.put_requests();
@@ -229,11 +219,6 @@ async fn projection_handoff_reuses_one_acknowledged_ticket() {
     first.cancel();
     drop(permit);
     ready.await;
-    assert!(matches!(
-        admission.try_acquire(&CancellationToken::new()).await,
-        Err(Error::Busy)
-    ));
-
     let permit = waiting.await.unwrap();
     assert!(!second.is_cancelled());
     assert_eq!(counter.put_requests(), acquired);
@@ -245,9 +230,9 @@ async fn projection_handoff_reuses_one_acknowledged_ticket() {
 
 #[tokio::test]
 async fn startup_probe_is_separate_from_live_capacity_and_releases_its_slot() {
-    let admission = fixture(1);
+    let admission = projections(memory(), 1);
     let cancellation = CancellationToken::new();
-    let permit = admission.try_acquire(&cancellation).await.unwrap();
+    let permit = admission.wait_for_capacity(&cancellation).await.unwrap();
 
     admission.probe().await.unwrap();
 
@@ -258,13 +243,10 @@ async fn startup_probe_is_separate_from_live_capacity_and_releases_its_slot() {
 
 #[tokio::test]
 async fn startup_probe_rejects_read_only_storage() {
-    let admission = TransferAdmission::new(
-        Store::new(Arc::new(WriteDeniedStore {
-            inner: InMemory::new(),
-        })),
-        "root/.crab/http-server/v1/admission".into(),
-        1,
-    );
+    let store = Arc::new(WriteDeniedStore {
+        inner: InMemory::new(),
+    });
+    let admission = projections(Store::new(store), 1);
 
     let error = admission.probe().await.unwrap_err();
 
@@ -273,12 +255,12 @@ async fn startup_probe_rejects_read_only_storage() {
 
 #[tokio::test]
 async fn cancellation_does_not_claim_a_slot() {
-    let admission = fixture(1);
+    let admission = projections(memory(), 1);
     let cancellation = CancellationToken::new();
     cancellation.cancel();
 
     assert!(matches!(
-        admission.try_acquire(&cancellation).await,
+        admission.wait_for_capacity(&cancellation).await,
         Err(Error::Cancelled)
     ));
     assert_eq!(admission.available_permits(), 1);
@@ -287,27 +269,18 @@ async fn cancellation_does_not_claim_a_slot() {
 }
 
 #[tokio::test]
-async fn lost_lease_cancels_the_owned_transfer() {
-    let store = Store::new(Arc::new(InMemory::new()));
-    let admission = TransferAdmission::with_ttl(
-        store.clone(),
-        "root/.crab/http-server/v1/admission".into(),
-        1,
-        Duration::from_secs(3),
-    );
+async fn lost_lease_cancels_the_owned_projection() {
+    let store = memory();
+    let admission =
+        ProjectionAdmission::with_ttl(store.clone(), PREFIX.into(), 1, Duration::from_secs(3));
     let cancellation = CancellationToken::new();
-    let permit = admission.try_acquire(&cancellation).await.unwrap();
-    let path = object_store::path::Path::from(
-        "root/.crab/http-server/v1/admission/locks/internal/http-transfer-admission-0/lock",
-    );
-
+    let permit = admission.wait_for_capacity(&cancellation).await.unwrap();
+    let slots = Path::from(format!("{PREFIX}/locks/internal"));
+    let mut claimed = store.inner().list(Some(&slots));
+    let path = claimed.next().await.unwrap().unwrap().location;
+    drop(claimed);
     store
-        .inner()
-        .put_opts(
-            &path,
-            bytes::Bytes::from_static(b"replaced").into(),
-            object_store::PutOptions::from(object_store::PutMode::Overwrite),
-        )
+        .put_overwrite(&path, bytes::Bytes::from_static(b"replaced"))
         .await
         .unwrap();
 
@@ -320,64 +293,25 @@ async fn lost_lease_cancels_the_owned_transfer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_transfers_claim_each_local_slot_with_one_conditional_put() {
+async fn concurrent_projections_claim_each_local_slot_with_one_conditional_put() {
     use crab_storage::test_support::CountingObjectStore;
 
     let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
-    let admission = TransferAdmission::new(Store::new(counter.clone()), "shared".into(), 4);
+    let admission = projections(Store::new(counter.clone()), DATASET_PROJECTION_CAPACITY);
     let cancel = CancellationToken::new();
     for _ in 0..3 {
         counter.reset();
         let permits = futures_util::future::try_join_all(
-            (0..4).map(|_| admission.wait_for_capacity(&cancel)),
+            (0..DATASET_PROJECTION_CAPACITY).map(|_| admission.wait_for_capacity(&cancel)),
         )
         .await
         .unwrap();
-        assert_eq!((counter.request_count(), counter.put_requests()), (4, 4));
+        assert_eq!((counter.request_count(), counter.put_requests()), (8, 8));
         for permit in permits {
             permit.release().await;
         }
-        assert_eq!((counter.request_count(), counter.put_requests()), (8, 8));
+        assert_eq!((counter.request_count(), counter.put_requests()), (16, 16));
     }
     admission.close();
     admission.wait().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn successive_receives_share_one_claim_then_return_it_to_the_deployment() {
-    use crab_storage::test_support::CountingObjectStore;
-
-    let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
-    let admission = TransferAdmission::new(Store::new(counter.clone()), "shared".into(), 1);
-    let cancel = CancellationToken::new();
-    let first = admission.wait_for_capacity(&cancel).await.unwrap();
-    tokio::time::advance(HANDOFF_WINDOW + Duration::from_secs(1)).await;
-    let ready = admission.handoff.ready.notified();
-    first.finish_receive();
-    ready.await;
-    assert_eq!(admission.local.available_permits(), 0);
-    let next = admission.wait_for_capacity(&cancel).await.unwrap();
-    assert_eq!(counter.request_count(), 1);
-    let finished = Instant::now();
-    next.finish_receive();
-    admission.workers.close();
-    admission.wait().await;
-    assert_eq!(finished.elapsed(), Duration::ZERO);
-    assert_eq!(counter.request_count(), 2);
-    assert_eq!(admission.local.available_permits(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn receive_handoff_expires_without_a_waiter_before_the_first_renewal() {
-    let admission = fixture(1);
-    let cancel = CancellationToken::new();
-    let permit = admission.wait_for_capacity(&cancel).await.unwrap();
-    let ready = admission.handoff.ready.notified();
-    permit.finish_receive();
-    ready.await;
-    let start = Instant::now();
-    admission.workers.close();
-    admission.wait().await;
-    assert_eq!(start.elapsed(), INTERACTIVE_WAIT / 4);
-    assert_eq!(admission.local.available_permits(), 1);
 }

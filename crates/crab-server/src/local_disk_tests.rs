@@ -10,10 +10,7 @@ async fn compressible_native_pack_cannot_exceed_shared_staging_capacity() {
         let owner = tempfile::TempDir::new().unwrap();
         let budget = DiskBudget::new(128 * 1024);
         let staging = LocalStaging::new(owner.path().join("staging"), budget.clone(), 0).unwrap();
-        let directory = staging
-            .create(4096, &CancellationToken::new())
-            .await
-            .unwrap();
+        let reservation = staging.reserve(4096, &CancellationToken::new()).unwrap();
         let competing = budget.try_reserve(competing_bytes).unwrap();
         let data = vec![b'x'; object_bytes];
         let mut wire = Vec::new();
@@ -30,10 +27,9 @@ async fn compressible_native_pack_cannot_exceed_shared_staging_capacity() {
         )
         .unwrap();
         assert!(wire.len() < 4096);
-        std::fs::write(directory.path().join("receive"), &wire).unwrap();
-        let directory = Arc::new(directory);
-        let path = directory.path().to_owned();
-        let scratch = staging.scratch(Arc::clone(&directory)).unwrap();
+        staging.resize(&reservation, wire.len() as u64).unwrap();
+        let path = staging.test_cache_root().to_owned();
+        let scratch = staging.scratch(Arc::new(reservation));
         let error = crab_git::incoming_pack::quarantine(
             std::io::Cursor::new(wire),
             &scratch,
@@ -53,8 +49,7 @@ async fn compressible_native_pack_cannot_exceed_shared_staging_capacity() {
         let response = crate::git::receive::ReceiveError::from(error).into_response();
         assert_eq!(response.status(), expected_status);
         drop(scratch);
-        drop(directory);
-        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
         assert_eq!(budget.used(), competing_bytes);
         drop(competing);
     }
@@ -146,6 +141,57 @@ fn staging_holds_restart_inventory_until_the_owner_drops() {
     assert_eq!(budget.used(), 0);
 }
 
+#[test]
+fn a_new_session_deletes_those_of_ended_processes() {
+    let data = tempfile::TempDir::new().unwrap();
+    let sessions = data.path().join("sessions");
+    let open = |name: &str, leftover: usize| {
+        let session = sessions.join(name);
+        let (root, budget) = (session.join("transfers"), DiskBudget::new(100));
+        let staging =
+            LocalStaging::new_with_restart_inventory(root, budget, 0, data.path(), &session);
+        let staging = staging.unwrap();
+        std::fs::write(staging.root.join("body"), vec![0_u8; leftover]).unwrap();
+        staging
+    };
+    let _running = open("running", 7);
+    drop(open("ended", 11));
+    let staging = open("new", 0);
+    assert_eq!(staging.restart_inventory_usage(), Some((7, 1)));
+    assert!(sessions.join("running/transfers/body").exists());
+    assert!(!sessions.join("ended").exists());
+}
+
+#[test]
+fn a_session_can_be_counted_while_its_server_works() {
+    use std::sync::atomic::AtomicBool;
+
+    let data = tempfile::TempDir::new().unwrap();
+    let sessions = data.path().join("sessions");
+    let (running, new) = (sessions.join("running/transfers"), sessions.join("new"));
+    std::fs::create_dir_all(&running).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    let is_done = AtomicBool::new(false);
+    let counted = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_done.load(Ordering::Relaxed) {
+                let transfer = tempfile::tempdir_in(&running).unwrap();
+                let objects = transfer.path().join("objects");
+                std::fs::create_dir(&objects).unwrap();
+                std::fs::write(objects.join("body"), b"body").unwrap();
+            }
+        });
+        let count = |_| {
+            let budget = DiskBudget::new(MIB);
+            reserve_restart_inventory(data.path(), &new, budget).map(drop)
+        };
+        let counted = (0..500).try_for_each(count);
+        is_done.store(true, Ordering::Relaxed);
+        counted
+    });
+    counted.unwrap();
+}
+
 #[tokio::test]
 async fn repeated_restarts_charge_every_unreclaimed_session_until_capacity_is_exhausted() {
     let data = tempfile::TempDir::new().unwrap();
@@ -173,6 +219,8 @@ async fn repeated_restarts_charge_every_unreclaimed_session_until_capacity_is_ex
         std::fs::write(current.join("cell.sqlite"), vec![0_u8; file_bytes]).unwrap();
         drop(staging);
         assert_eq!(budget.used(), 0);
+        // Without this file nobody can tell whether the session's process has ended.
+        std::fs::remove_file(current.join(OWNER)).unwrap();
     }
 
     let current = sessions.join("session-3");
@@ -248,6 +296,21 @@ async fn staging_shares_capacity_with_cell_disk_reservations() {
     assert!(staging.create(MIB, &CancellationToken::new()).await.is_ok());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_patient_request_takes_the_space_that_another_one_returns() {
+    let owner = tempfile::TempDir::new().unwrap();
+    let staging = LocalStaging::new(owner.path().join("staging"), DiskBudget::new(8), 0).unwrap();
+    let cancel = CancellationToken::new();
+    let held = staging.reserve(8, &cancel).unwrap();
+    let reserve = || staging.reserve(5, &cancel);
+    let patience = Duration::from_secs(30);
+    let mut waiting = Box::pin(staging.wait_for_space(patience, &cancel, reserve));
+    let early = tokio::time::timeout(patience / 2, &mut waiting).await;
+    assert!(early.is_err());
+    drop(held);
+    assert_eq!(waiting.await.unwrap().bytes(), 5);
+}
+
 #[tokio::test]
 async fn staging_reservation_grows_without_overcommitting_shared_capacity() {
     let owner = tempfile::TempDir::new().unwrap();
@@ -258,7 +321,7 @@ async fn staging_reservation_grows_without_overcommitting_shared_capacity() {
         .await
         .unwrap();
 
-    staging.resize(&directory, 3 * MIB).unwrap();
+    staging.resize(directory.reservation(), 3 * MIB).unwrap();
     assert_eq!(staging.available_bytes(), 0);
     assert!(matches!(
         staging.create(1, &CancellationToken::new()).await,
@@ -266,6 +329,40 @@ async fn staging_reservation_grows_without_overcommitting_shared_capacity() {
     ));
     drop(directory);
     assert_eq!(staging.available_bytes(), 3 * MIB);
+}
+
+#[tokio::test]
+async fn responses_leave_a_quarter_of_the_disk_to_other_work() {
+    use crab_remote_git::PackSpace as _;
+    let owner = tempfile::TempDir::new().unwrap();
+    let staging =
+        LocalStaging::new(owner.path().join("staging"), DiskBudget::new(4 * MIB), 0).unwrap();
+    let cancel = CancellationToken::new();
+    assert!(staging.try_acquire(3 * MIB));
+    assert!(!staging.try_acquire(1));
+    let push = staging.create(MIB, &cancel).await.unwrap();
+    staging.release(MIB);
+    assert_eq!(staging.available_bytes(), MIB);
+
+    // A large push can use what the responses don't.
+    staging.resize(push.reservation(), 2 * MIB).unwrap();
+    assert!(!staging.try_acquire(1));
+    drop(push);
+    assert!(staging.try_acquire(MIB));
+    staging.release(3 * MIB);
+    assert_eq!(staging.available_bytes(), 4 * MIB);
+}
+
+#[tokio::test]
+async fn packs_for_the_server_itself_can_use_the_whole_disk() {
+    let owner = tempfile::TempDir::new().unwrap();
+    let staging =
+        LocalStaging::new(owner.path().join("staging"), DiskBudget::new(4 * MIB), 0).unwrap();
+    let own = staging.for_own_packs();
+    assert!(own.try_acquire(4 * MIB));
+    assert_eq!(staging.available_bytes(), 0);
+    own.release(4 * MIB);
+    assert_eq!(staging.available_bytes(), 4 * MIB);
 }
 
 #[tokio::test]

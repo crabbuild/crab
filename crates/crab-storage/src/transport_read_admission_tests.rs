@@ -339,6 +339,8 @@ async fn s3_transport_counts_repeated_bytes_from_a_resumed_superset_response() {
                     Err(error) => panic!("fixture connection did not arrive: {error}"),
                 }
             };
+            // On macOS, an accepted socket doesn't block if its listener doesn't.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();

@@ -108,7 +108,6 @@ async fn wide_raw_byte_tree_preserves_cell_attribution_across_batches() {
     crate::repository::maintenance::run(
         repo.layout.clone(),
         Arc::clone(&server.maintenance_admission),
-        None,
         server.cancellation.clone(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,

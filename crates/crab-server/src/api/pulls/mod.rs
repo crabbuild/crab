@@ -1267,6 +1267,7 @@ async fn create_at_comparison(
         let repo = repo.as_ref();
         let fork = fork.as_deref();
         let saved = git::with_comparison_leases(
+            worker,
             repo,
             fork,
             input.base_ref.clone(),

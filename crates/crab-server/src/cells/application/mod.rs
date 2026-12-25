@@ -4,7 +4,11 @@ use cellar::sdk::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{
@@ -343,7 +347,7 @@ pub(crate) struct Request {
     pub minimum: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
     pub revision: u64,
@@ -438,7 +442,7 @@ async fn request_bytes(
 pub(crate) struct RepositoryHost {
     pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
     pub(super) publications: Arc<super::loaded::Publications>,
-    pub node: OwnerNode,
+    pub(super) local: Arc<LocalOwner>,
     pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
 }
 
@@ -465,6 +469,54 @@ pub(crate) struct OwnerNode {
 pub(crate) struct OwnerProof {
     pub(crate) node: OwnerNode,
     pub(crate) epoch: u64,
+}
+
+/// This process as an owner of Repository Cells.
+///
+/// Cellar holds every answer of a Cell until its newest commit is durable.
+/// Requests for a busy repository would then wait for each other's pushes just
+/// to learn its owner, which reveals none of them. A Cell in the process that
+/// asks hands its proof over here instead.
+pub(crate) struct LocalOwner {
+    node: OwnerNode,
+    lookups: Mutex<HashMap<Uuid, oneshot::Sender<OwnerProof>>>,
+}
+
+impl LocalOwner {
+    pub(crate) fn new(node: OwnerNode) -> Arc<Self> {
+        Arc::new(Self {
+            node,
+            lookups: Mutex::default(),
+        })
+    }
+
+    pub(super) fn lookup(self: &Arc<Self>) -> OwnerLookup {
+        let (answer, proof) = oneshot::channel();
+        let id = Uuid::now_v7();
+        self.lookups().insert(id, answer);
+        OwnerLookup {
+            id,
+            proof,
+            owner: Arc::clone(self),
+        }
+    }
+
+    fn lookups(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, oneshot::Sender<OwnerProof>>> {
+        self.lookups.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A question about a repository's owner that a Cell of this process can answer.
+pub(super) struct OwnerLookup {
+    pub(super) id: Uuid,
+    pub(super) proof: oneshot::Receiver<OwnerProof>,
+    owner: Arc<LocalOwner>,
+}
+
+impl Drop for OwnerLookup {
+    fn drop(&mut self) {
+        self.owner.lookups().remove(&self.id);
+    }
 }
 
 impl Cell for ApplicationCell {
@@ -519,14 +571,20 @@ impl Cell for ApplicationCell {
                     );
                 }
                 context.invocation_authority()?;
+                let proof = OwnerProof {
+                    node: owner.local.node.clone(),
+                    epoch: identity.epoch,
+                };
                 let reply = Reply {
                     revision: identity.epoch,
                     rejected: false,
-                    output: serde_json::to_value(OwnerProof {
-                        node: owner.node.clone(),
-                        epoch: identity.epoch,
-                    })?,
+                    output: serde_json::to_value(&proof)?,
                 };
+                // A peer's lookup is unknown here and waits for the reply.
+                let lookup: Option<Uuid> = serde_json::from_value(request.input)?;
+                if let Some(waiting) = lookup.and_then(|id| owner.local.lookups().remove(&id)) {
+                    let _ = waiting.send(proof);
+                }
                 return Ok(Output::Http(
                     cellar::sdk::http::Response::new(
                         200,
@@ -537,7 +595,7 @@ impl Cell for ApplicationCell {
                 ));
             }
             let storage = context.storage()?;
-            storage.sql_cursor("PRAGMA foreign_keys = ON", &[])?;
+            enforce_foreign_keys(&storage)?;
             let now_ms = super::unix_now_ms()?;
             let measured = self.class == repository::CLASS
                 && request.operation == repository::iceberg_query::Change::ID
@@ -653,6 +711,21 @@ impl Cell for ApplicationCell {
             Ok(Output::Http(response))
         })
     }
+}
+
+/// SQLite expires every prepared statement of a connection that sets this, so
+/// setting it on each call would make each call compile all of its SQL again.
+fn enforce_foreign_keys(storage: &Storage) -> Result<()> {
+    let enforced = storage
+        .sql_cursor("PRAGMA foreign_keys", &[])
+        .and_then(|mut cursor| cursor.next_raw())
+        .map_err(Error::sdk)?;
+    if enforced.as_deref() != Some(&[SqlValue::Integer(1)]) {
+        storage
+            .sql_cursor("PRAGMA foreign_keys = ON", &[])
+            .map_err(Error::sdk)?;
+    }
+    Ok(())
 }
 
 fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {

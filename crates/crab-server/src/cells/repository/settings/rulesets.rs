@@ -83,7 +83,7 @@ pub(crate) struct BypassGrant {
     pub mode: BypassMode,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BypassContext<'a> {
     pub role: Option<crate::RepositoryAccess>,
     pub organization_owner: bool,
@@ -386,16 +386,17 @@ impl Pattern {
     }
 }
 
-struct Active<'a> {
-    ruleset: &'a Ruleset,
+struct Active {
+    ruleset: Ruleset,
     include: Vec<Pattern>,
     exclude: Vec<Pattern>,
 }
 
-pub(crate) struct ActiveRulesets<'a>(Vec<Active<'a>>);
+/// Enforced rulesets with their patterns compiled.
+pub(crate) struct ActiveRulesets(Vec<Active>);
 
-impl<'a> ActiveRulesets<'a> {
-    pub(crate) fn new(settings: &'a Rulesets) -> crate::cells::Result<Self> {
+impl ActiveRulesets {
+    pub(crate) fn new(settings: &Rulesets) -> crate::cells::Result<Self> {
         let mut entries = Vec::new();
         for ruleset in &settings.rulesets {
             if ruleset.enforcement == Enforcement::Disabled {
@@ -412,9 +413,9 @@ impl<'a> ActiveRulesets<'a> {
                     .collect::<crate::cells::Result<Vec<_>>>()
             };
             entries.push(Active {
-                ruleset,
                 include: parse(&ruleset.include)?,
                 exclude: parse(&ruleset.exclude)?,
+                ruleset: ruleset.clone(),
             });
         }
         Ok(Self(entries))
@@ -424,12 +425,12 @@ impl<'a> ActiveRulesets<'a> {
         &self,
         reference: &str,
         default_ref: &str,
-    ) -> impl Iterator<Item = &'a Ruleset> {
+    ) -> impl Iterator<Item = &Ruleset> {
         self.0.iter().filter_map(move |entry| {
             let short = reference.strip_prefix(entry.ruleset.target.prefix())?;
             let matches = |pattern: &Pattern| pattern.matches(short, reference == default_ref);
             (entry.include.iter().any(matches) && !entry.exclude.iter().any(matches))
-                .then_some(entry.ruleset)
+                .then_some(&entry.ruleset)
         })
     }
 

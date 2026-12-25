@@ -26,7 +26,10 @@ mod teams;
 mod tenants;
 
 #[derive(Parser)]
-#[command(version, about = "Serve and administer Crab repositories")]
+#[command(
+    version = option_env!("CRAB_SERVER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    about = "Serve and administer Crab repositories"
+)]
 struct Arguments {
     #[arg(long, required_unless_present = "container_setup")]
     config: Option<PathBuf>,

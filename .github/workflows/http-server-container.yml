@@ -29,6 +29,7 @@ on:
     paths:
       - ".dockerignore"
       - ".github/workflows/http-server-container.yml"
+      - "compose.yaml"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crab/**"
@@ -123,6 +124,8 @@ jobs:
               "CRAB_PEER_CERTIFICATE", "CRAB_PEER_PRIVATE_KEY", "CRAB_PEER_CA"]
              | all(. as $name | $names | index($name)))
           ' crates/crab-server/deploy/ecs/task-definition.example.json >/dev/null
+          docker compose config --quiet
+          docker compose --file crates/crab-server/deploy/compose.users.yaml config --quiet
           docker compose --file crates/crab-server/deploy/compose.yaml config --quiet
           docker compose \
             --file crates/crab-server/deploy/compose.yaml \
@@ -193,6 +196,8 @@ jobs:
             /src/crates/crab-server/tests/hash_backup_restore_objects.sh \
             /src/crates/crab-server/deploy/generate-release-manifest.sh \
             /src/crates/crab-server/deploy/entrypoint.sh \
+            /src/crates/crab-server/deploy/demo.sh \
+            /src/crates/crab-server/deploy/smoke-quickstart.sh \
             /src/crates/crab-server/deploy/helm/crab-server/qualification/test-load-report.sh \
             /src/crates/crab-server/deploy/helm/crab-server/qualification/verify-workload-identity.sh \
             /src/crates/crab-server/deploy/helm/crab-server/qualification/test-workload-identity.sh \
@@ -800,6 +805,26 @@ jobs:
         env:
           CRAB_SERVER_IMAGE: crab-server:test
         run: crates/crab-server/deploy/smoke-quickstart.sh
+      - name: Test the demo and local sign-in in Chromium
+        env:
+          CRAB_SERVER_IMAGE: crab-server:test
+        run: |
+          set -euo pipefail
+          npm ci --prefix packages/ui
+          (cd packages/ui && npx playwright install --with-deps chromium)
+          demo=(docker compose --project-name crab-demo-smoke)
+          users=(docker compose --project-name crab-users-smoke --file crates/crab-server/deploy/compose.users.yaml)
+          trap '"${demo[@]}" down --volumes; "${users[@]}" down --volumes' EXIT
+          "${demo[@]}" up -d --wait --wait-timeout 240
+          node packages/ui/scripts/smoke-local-demo.mjs
+          git clone --quiet http://127.0.0.1:8788/git/crab/hello.git "$RUNNER_TEMP/merged-demo"
+          grep -Fx 'Lagoon,4' "$RUNNER_TEMP/merged-demo/observations.csv"
+          "${demo[@]}" down
+          "${users[@]}" up -d --wait --wait-timeout 240
+          node packages/ui/scripts/smoke-local-users.mjs
+          "${users[@]}" down
+          "${users[@]}" up -d --wait --wait-timeout 240
+          node packages/ui/scripts/smoke-local-users.mjs
       - name: Smoke-test guided HTTPS after a server restart
         env:
           CRAB_SERVER_IMAGE: crab-server:test

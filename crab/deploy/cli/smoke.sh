@@ -56,4 +56,18 @@ run 'git clone --quiet crab://crab-smoke/demo /tmp/copy
      cd /tmp/copy
      crab hydrate --all >/dev/null
      sha256sum --check /work/.git/expected.sha256'
+# Exercise the system LFS filters independently of Crab's own pointer driver.
+run 'cd /tmp
+     git init --quiet --initial-branch main --bare origin.git
+     git clone --quiet origin.git writer
+     cd writer
+     git lfs track "*.bin"
+     head -c 1048576 /dev/urandom > example.bin
+     git add .gitattributes example.bin
+     git commit --quiet -m "Store an LFS object"
+     git lfs pointer --check --stdin < <(git show HEAD:example.bin)
+     git push --quiet origin main
+     cd ..
+     git clone --quiet origin.git reader
+     cmp writer/example.bin reader/example.bin'
 echo "Round trip through $image succeeded."

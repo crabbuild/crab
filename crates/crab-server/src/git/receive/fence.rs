@@ -9,13 +9,23 @@ use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ReceiveError, Result, publish::TTL};
+use super::{
+    ReceiveError, Result,
+    publish::{TTL, readmit, writer},
+    push_log::Direct,
+};
 use crate::{
     auth::Principal,
-    cells::{Error as CellError, repository::git_publication},
+    cells::{
+        Error as CellError,
+        repository::{git_log::Authority, git_publication},
+    },
     repository::Repository,
     server::Server,
 };
+
+/// How often a publication asks for a decision before its access was too old for each one.
+pub(super) const DECISION_ATTEMPTS: usize = 5;
 
 pub(crate) enum Proposal {
     Capsule(Box<crab_write::capsule_protocol::PublicationCandidate>),
@@ -32,14 +42,83 @@ pub(crate) struct Fence {
     pub(super) epoch: u64,
     pub(super) preflight: Option<Box<crate::repository::settings::RefPolicy>>,
     pub(super) policy: Option<git_publication::PolicyVersion>,
-    pub(super) observed: git_publication::Observed,
-    pub(super) push: Option<Box<crate::cells::repository::actions::push::Push>>,
+    pub(super) events: git_publication::Events,
     pub(super) interest: git_publication::Interest,
     /// Previous tips that this publication keeps under a private root.
     pub(super) kept: BTreeMap<String, crate::cells::repository::actions::lines::Root>,
+    _publishing: Option<crate::cells::loaded::Publishing>,
+    /// Whose access has to be current when the Cell decides. Only a push has one.
+    pub(super) pusher: Option<Principal>,
     attempt: Uuid,
     pub(super) ticket: Option<super::batch::Ticket>,
-    _publishing: Option<crate::cells::loaded::Publishing>,
+    /// Keeps pushes off the log until this publication has ended.
+    _direct: Option<Direct>,
+}
+
+/// Epoch in which this server owns the repository. Most test fixtures have no owner.
+async fn owner_epoch(
+    server: &Server,
+    principal: Option<&Principal>,
+    repo: &Repository,
+) -> Result<Option<u64>> {
+    #[cfg(test)]
+    if !server.routes_test_repository_owners()
+        && server.billing.is_none()
+        && server.catalog().is_none_or(|catalog| catalog.is_fixture())
+    {
+        return Ok(None);
+    }
+    if let Some(epoch) = principal
+        .and_then(Principal::repository_owner)
+        .and_then(|proof| proof.epoch_for(repo.id))
+    {
+        return Ok(Some(epoch));
+    }
+    let client = server.cells().ok_or_else(unavailable)?;
+    let proof = client.repository_owner(repo.id).await.map_err(authority)?;
+    if !server.owns_repository(&proof) {
+        return Err(unavailable());
+    }
+    Ok(Some(proof.epoch))
+}
+
+/// Prove that this server owned the repository when it refused a push.
+///
+/// A server that lost it can show outdated refs, and its refusal would be wrong. An
+/// accepted push needs no such check, because its commit proves the owner.
+pub(super) async fn confirm_owner(server: &Server, principal: &Principal) -> Result<()> {
+    match principal.repository_owner() {
+        Some(owner) => Ok(owner.confirm(server).await.map_err(authority)?),
+        None => Ok(()),
+    }
+}
+
+/// Read the access of a push again, and until when its decision may rely on it.
+///
+/// Storing a capsule can take minutes. No push may commit after the end of its access
+/// was reported.
+pub(super) async fn admit(
+    server: &Server,
+    repo: &Repository,
+    pusher: Option<&Principal>,
+) -> Result<Option<Authority>> {
+    let Some(pusher) = pusher else {
+        return Ok(None);
+    };
+    readmit(server, pusher).await?;
+    let (_, granted) = writer(server, pusher, repo).await?;
+    Ok(Some(granted))
+}
+
+/// Keep logged pushes off the branches that the caller is about to lease.
+///
+/// They hold no ref lease. Take this first and keep it as long as the leases.
+/// Forks never log a push, so only their upstream needs this.
+pub(crate) async fn hold_refs(server: &Server, repo: &Repository) -> Result<Option<Direct>> {
+    match owner_epoch(server, None, repo).await? {
+        Some(epoch) => repo.push_log.settle(server, repo, epoch).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 impl Fence {
@@ -59,46 +138,23 @@ impl Fence {
         cancel: &CancellationToken,
         native: bool,
     ) -> Result<Option<Self>> {
-        #[cfg(test)]
-        if server
-            .actions_approvals
-            .borrow()
-            .policies()
-            .next()
-            .is_none()
-            && server.billing.is_none()
-            && server.catalog().is_none_or(|catalog| catalog.is_fixture())
-        {
+        let publishing = server.cells().and_then(|client| client.publishing(repo.id));
+        let Some(epoch) = owner_epoch(server, principal, repo).await? else {
             return Ok(None);
-        }
+        };
         let client = server.cells().ok_or_else(unavailable)?;
-        // The Cell stays loaded from the first request below.
-        let publishing = client.publishing(repo.id);
-        let admission = if native {
-            let admission = client.query::<git_publication::Admit>(repo.id, None, ());
-            Some(admission.await.map_err(authority)?.output)
-        } else {
-            None
-        };
-        let admitted = admission.as_ref().map(|admission| admission.epoch);
-        let routed = principal
-            .and_then(Principal::repository_owner)
-            .and_then(|proof| proof.epoch_for(repo.id));
-        let epoch = match admitted {
-            Some(epoch) if routed == admitted => epoch,
-            // A full server can have reloaded the Cell since it routed this
-            // request. Nothing relies on the earlier epoch yet.
-            _ => {
-                let proof = client.repository_owner(repo.id).await.map_err(authority)?;
-                if !server.owns_repository(&proof)
-                    || admitted.is_some_and(|epoch| epoch != proof.epoch)
-                {
-                    return Err(unavailable());
-                }
-                proof.epoch
+        // Everything below reads and writes the origin, so it needs every
+        // accepted push there first.
+        let direct = repo.push_log.settle(server, repo, epoch).await?;
+        let (preflight, interest) = if native {
+            let admission = client
+                .query::<git_publication::Admit>(repo.id, None, ())
+                .await
+                .map_err(authority)?
+                .output;
+            if admission.epoch != epoch {
+                return Err(unavailable());
             }
-        };
-        let (preflight, interest) = if let Some(admission) = admission {
             if let Some(cleanup) = admission.cleanup {
                 retire_completed(repo, cleanup).await?;
             }
@@ -129,13 +185,14 @@ impl Fence {
             epoch,
             preflight,
             policy: None,
-            observed: Default::default(),
-            push: None,
+            events: Default::default(),
             interest,
             kept: BTreeMap::new(),
             attempt: Uuid::now_v7(),
             ticket: None,
             _publishing: publishing,
+            pusher: None,
+            _direct: Some(direct),
         }))
     }
 
@@ -178,7 +235,6 @@ impl Fence {
             .cells()
             .ok_or_else(|| authority(CellError::Unavailable))?;
         let pin = self.pin(repo);
-        let identity = crate::app::mutation_identity().map_err(authority)?;
         let billing_owner = match (&server.billing, repo.owning_organization()) {
             (Some(billing), Some(organization)) => {
                 let enrolled = billing
@@ -232,42 +288,47 @@ impl Fence {
             update,
             materialized: false,
             policy: self.policy,
-            push: self.push.clone(),
+            push: self.events.push.clone(),
             kept: self.kept.clone(),
             billing_owner,
             billing_acknowledged_at_ms: None,
             billing_sequence: None,
             billing_activation: None,
         };
-        let grouped = group.is_some();
-        let accepted = match group {
-            Some((ticket, prepared, hints)) => {
-                ticket
-                    .submit(
-                        git_publication::Member {
-                            hints,
-                            transaction: prepared.transaction().clone(),
-                            decision,
-                            observed: self.observed.clone(),
-                        },
-                        prepared,
-                        writers.clone(),
-                    )
-                    .await?
+        if let Some((ticket, prepared, hints)) = group {
+            let member = git_publication::Member {
+                hints,
+                transaction: prepared.transaction().clone(),
+                decision,
+                observed: self.events.observed.clone(),
+            };
+            let pusher = self.pusher.clone();
+            return ticket
+                .submit(member, prepared, writers.clone(), pusher)
+                .await;
+        }
+        let mut accepted = false;
+        for _ in 0..DECISION_ATTEMPTS {
+            let granted = match admit(server, repo, self.pusher.as_ref()).await {
+                Ok(granted) => granted,
+                Err(error) => {
+                    retire_fenced_pin(repo, pin).await;
+                    return Err(authority(error));
+                }
+            };
+            let identity = crate::app::mutation_identity().map_err(authority)?;
+            let input = (granted, decision.clone(), self.events.observed.clone());
+            accepted = client
+                .command::<git_publication::Decide>(repo.id, identity, input)
+                .await
+                .map_err(authority)?
+                .output;
+            // A refusal may only mean that the Cell was too busy to decide in time.
+            if accepted || granted.is_none_or(Authority::is_current) {
+                break;
             }
-            None => {
-                client
-                    .command::<git_publication::Decide>(
-                        repo.id,
-                        identity,
-                        (decision, self.observed.clone()),
-                    )
-                    .await
-                    .map_err(authority)?
-                    .output
-            }
-        };
-        if !accepted && !grouped {
+        }
+        if !accepted {
             retire_fenced_pin(repo, pin).await;
         }
         Ok(accepted)
@@ -296,6 +357,8 @@ pub(crate) async fn recover_on_owner(
     let client = server.cells().ok_or_else(unavailable)?;
     let proof = client.repository_owner(repo.id).await.map_err(authority)?;
     if server.owns_repository(&proof) {
+        // The pins of an earlier owner protect what its accepted pushes name.
+        repo.push_log.observe(server, repo, proof.epoch).await?;
         recover_and_reap(server, repo, proof.epoch, cancel).await?;
     }
     Ok(())
@@ -340,14 +403,15 @@ pub(crate) async fn retarget(
         epoch: parent.epoch,
         preflight: None,
         policy: None,
-        observed: Default::default(),
-        push: None,
+        events: Default::default(),
         interest: Default::default(),
         kept: BTreeMap::new(),
         attempt: Uuid::now_v7(),
         ticket: None,
         // The parent keeps the Cell loaded.
         _publishing: None,
+        pusher: None,
+        _direct: None,
     });
     if let Some(fence) = &fence
         && !fence
@@ -518,7 +582,10 @@ pub(super) async fn finish_published(
     .await
 }
 
-async fn retire_completed(repo: &Repository, cleanup: git_publication::Cleanup) -> Result<()> {
+pub(super) async fn retire_completed(
+    repo: &Repository,
+    cleanup: git_publication::Cleanup,
+) -> Result<()> {
     let observed = *repo.retired_git_pin.borrow();
     if observed == Some(cleanup.attempt) {
         return Ok(());
@@ -982,7 +1049,7 @@ async fn retire_pin(repo: &Repository, pin: PublicationPin) -> crab_coordination
     .await
 }
 
-fn unavailable() -> ReceiveError {
+pub(super) fn unavailable() -> ReceiveError {
     authority(CellError::Unavailable).into()
 }
 

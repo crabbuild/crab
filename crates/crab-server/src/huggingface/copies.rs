@@ -197,6 +197,10 @@ async fn source_files(
     source: &Repository,
     hashes: Vec<Hash>,
 ) -> Result<(PointerCatalog, RetainedRead), HubError> {
+    hub.server
+        .catch_up(source)
+        .await
+        .map_err(HubError::service)?;
     let capture = Capture::observe(&hub.server, &source.layout)
         .await
         .map_err(HubError::content)?;

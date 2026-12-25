@@ -328,7 +328,6 @@ async fn contended_generation_owner_cannot_prove_completed_maintenance() {
     let ready = crate::repository::maintenance::run(
         repository.layout.clone(),
         Arc::clone(&server.maintenance_admission),
-        None,
         server.cancellation.clone(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,

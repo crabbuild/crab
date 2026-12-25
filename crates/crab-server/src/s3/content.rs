@@ -130,11 +130,11 @@ impl Content {
                 }
                 digester.update(&chunk);
                 if let Some(spool) = &mut spool {
-                    if next > spool.staging.reserved_bytes() {
+                    if next > spool.staging.reservation().bytes() {
                         let bytes = staging_bytes(next);
                         server
                             .local_staging
-                            .resize(&spool.staging, bytes)
+                            .resize(spool.staging.reservation(), bytes)
                             .map_err(|error| staging_error(error, bytes))?;
                     }
                     spool.write(&chunk).await?;
@@ -257,7 +257,7 @@ impl Content {
         if let Some(upload) = &self.upload {
             // Include the rounded disk reservation for a chunked body.
             let body = match &self.source {
-                Source::File { _staging, .. } => _staging.reserved_bytes(),
+                Source::File { _staging, .. } => _staging.reservation().bytes(),
                 _ => self.size,
             };
             upload
@@ -642,7 +642,10 @@ mod tests {
             let Source::File { path, _staging } = content.source else {
                 panic!("large part stayed in memory");
             };
-            assert_eq!(_staging.reserved_bytes(), 5 * DEFAULT_GIT_BLOB_MAX_BYTES);
+            assert_eq!(
+                _staging.reservation().bytes(),
+                5 * DEFAULT_GIT_BLOB_MAX_BYTES
+            );
             let bytes = tokio::fs::read(path).await.unwrap();
             assert_eq!(bytes.len(), 9 * BLOB_MAX_BYTES / 2);
             assert!(bytes.iter().all(|&value| value == byte));

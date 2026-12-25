@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, PoisonError},
 };
 
 use crab_storage::ETag;
@@ -27,6 +27,11 @@ use super::{
 
 type Images = BTreeMap<Partition, Arc<str>>;
 type Heads = BTreeMap<Partition, Head>;
+/// Repository and whether the name is its current one, by name.
+type Bindings = BTreeMap<String, (Uuid, bool)>;
+/// Names as last read from each partition, with the pages that hold them. Digests
+/// name the pages, so equal ones have equal content.
+pub(super) type Names = BTreeMap<Partition, (Vec<String>, Bindings)>;
 
 #[derive(Clone)]
 pub(super) struct Loaded {
@@ -469,11 +474,21 @@ impl CatalogStore {
             if head.pages.is_empty() {
                 return Ok(None);
             }
+            // Every request of a repository asks for its name, and a partition holds
+            // the names of many repositories.
+            let names = || self.names.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((pages, bindings)) = names().get(&partition)
+                && *pages == head.pages
+            {
+                return Ok(bindings.get(key).copied());
+            }
             let Some(image) = read_image(client, partition, &head).await? else {
                 continue;
             };
-            let bindings: BTreeMap<String, (Uuid, bool)> = serde_json::from_str(&image)?;
-            return Ok(bindings.get(key).copied());
+            let bindings: Bindings = serde_json::from_str(&image)?;
+            let found = bindings.get(key).copied();
+            names().insert(partition, (head.pages, bindings));
+            return Ok(found);
         }
         Err(CatalogError::Conflict)
     }

@@ -104,6 +104,15 @@ the first admission after a sweep. Keep the owner epoch check in the Cell
 decision. Only an owner that has recovered pending work can reap pins from
 displaced epochs.
 
+A managed push log keeps one such pair for a whole owner session, which can
+span many pushes. Its owner polls `PublicationPin::blocks_gate` and gives the
+pair up once a gate is closed.
+
+A sweep or handoff that has closed its gate waits for pins to retire. The wait
+is 30 seconds, or a third of a lease shorter than 90 seconds. It lists the pins
+once a second and then fails, which reopens the gate. New writers are refused
+during that time.
+
 For renewable leases, verify every distinct writer slot and its control
 record after pinning.
 One post-check clock sample covers the earliest expiry on the same backend.

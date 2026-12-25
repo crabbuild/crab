@@ -10,7 +10,7 @@
 //! `auth.state_key_file`, so storage never holds a secret and every replica
 //! derives the same one. Without a state key the server issues no keys.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     Extension, Json, Router,
@@ -27,6 +27,7 @@ use super::{
         self as credentials, AccountCredentialRequestStatus, Family, Input, SecretMaterial, manager,
     },
     now_epoch,
+    state::is_current,
 };
 use crate::{RepositoryAccess, server::Server};
 
@@ -53,6 +54,8 @@ pub(crate) struct S3Key {
     identity: Identity,
     scope: Scope,
     expires_at: u64,
+    /// Time before the check of this request read storage.
+    checked: Instant,
 }
 
 impl S3Key {
@@ -62,6 +65,11 @@ impl S3Key {
 
     pub(crate) fn expires_at(&self) -> u64 {
         self.expires_at
+    }
+
+    /// Whether a request may still rely on its own check of this key.
+    pub(super) fn is_fresh(&self) -> bool {
+        is_current(self.checked)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -205,12 +213,8 @@ impl Authentication {
         else {
             return Ok(None);
         };
-        self.require_credential_preparation().await?;
-        let Some(record) = self
-            .state
-            .live_credential(self.issuer(), Family::S3Key, id)
-            .await?
-        else {
+        let checked = Instant::now();
+        let Some(record) = self.live_credential(Family::S3Key, id).await? else {
             return Ok(None);
         };
         let SecretMaterial::S3Key { salt } = record.material else {
@@ -226,6 +230,7 @@ impl Authentication {
                 identity: record.identity,
                 scope,
                 expires_at: record.expires_at,
+                checked,
             })),
         )))
     }

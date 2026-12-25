@@ -41,10 +41,15 @@ uses Git over HTTPS for managed repositories and can also
 ## How it works
 
 Crab owns HTTP authorization, product policy, the repository catalog, and Git
-publication. The embedded [Cellar 0.3.0](https://github.com/crabbuild/cellar)
+publication. The embedded [Cellar 0.4.0](https://github.com/crabbuild/cellar)
 SDK runs one native Cell per repository, plus Cells for organizations and the
 account directory. Cellar owns Cell execution, leases, routing, SQLite/LTX
 persistence, and output durability.
+
+Most pushes commit in the repository's Cell and reach object storage shortly
+after the reply. Run at least two nodes to benefit from this: a single node
+waits for one object-storage write per push. See
+[the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 
 Git objects stay in their Crab storage paths. Catalog shards persist through Cellar. Issues, pull
 requests, reviews, checks, releases, and browse projections live in the
@@ -67,8 +72,9 @@ Pick the start that fits:
 
 | Goal | Path |
 | --- | --- |
-| Try a published alpha image | [Quickstart stack](deploy/README.md#try-a-published-image) |
-| Try it locally in one command | Docker Compose, below |
+| Start a published alpha with sample data | [Quickstart stack](deploy/README.md#try-a-published-image) |
+| Test permissions with four local accounts | [Local sign-in](deploy/README.md#test-with-local-users) |
+| Build and test this checkout | Docker Compose, below |
 | Set up your own single-host Git server and first organization | [Guided Docker setup](deploy/README.md#set-up-your-own-server-on-one-host) |
 | Run one private container with your S3 bucket | [Single-container quick start](deploy/README.md#run-one-container-with-your-aws-bucket) |
 | Deploy for a team on EKS, GKE, AKS, or ECS | [Deployment profiles](deploy/README.md) |

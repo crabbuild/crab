@@ -650,7 +650,9 @@ the effect.
 Only exact event-ID/digest/nonzero-sequence ACK permits removal.
 Terminal primary/tombstones are permanent. Index generation and monotonic
 revision fence recreation and empty-index ABA. Fresh requests check primary,
-material binding, current index membership/generation and account revision.
+current index membership/generation and account revision. A replica checks the
+material binding when it first sees a credential, then keeps the material for as
+long as the primary names the same digest.
 These fences do not cancel already-admitted work atomically.
 
 ## Private account security events

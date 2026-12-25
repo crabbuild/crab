@@ -7,7 +7,9 @@ pub(crate) use faults::{
 };
 mod sdk;
 
+use crate::auth::Principal;
 use crate::catalog::CatalogStore;
+use crate::git::shallow_fetch_tests::eventually;
 use crate::server::Server;
 use crate::server::http::router;
 use crate::storage_root::StorageRoot;
@@ -51,6 +53,41 @@ fn scratch_failures_keep_their_http_classification_through_io_wrappers() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_push_ends_when_its_client_stops_sending() {
+    use futures_util::StreamExt as _;
+    let part = axum::body::Bytes::from_static(b"part");
+    let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(part.clone())]);
+    let body = axum::body::Body::from_stream(sent.chain(futures_util::stream::pending()));
+    let mut body = body.into_data_stream();
+    let cancel = CancellationToken::new();
+    let received = super::next_chunk(&mut body, &cancel).await.unwrap();
+    assert_eq!(received, Some(part));
+    let stalled = super::next_chunk(&mut body, &cancel).await;
+    assert!(matches!(stalled, Err(super::ReceiveError::Stalled)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_push_reserves_twice_the_disk_space_that_it_filled() {
+    use futures_util::StreamExt as _;
+    use tower::ServiceExt;
+    let server = fixtures::fixture().await;
+    let part = axum::body::Bytes::from(vec![0; 17 * 1024 * 1024]);
+    let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(part)]);
+    let body = axum::body::Body::from_stream(sent.chain(futures_util::stream::pending()));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/team/repo.git/git-receive-pack")
+        .header("host", "localhost:8788")
+        .header("content-type", "application/x-git-receive-pack-request")
+        .body(body)
+        .unwrap();
+    let client = tokio::spawn(router(Arc::clone(&server)).oneshot(request));
+    eventually(|| server.local_staging.available_mebibytes() == 8 * 1024 - 2 * 17).await;
+    client.abort();
+    fixtures::close(&server).await;
+}
+
 #[tokio::test]
 async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
     use axum::body::Body;
@@ -65,6 +102,7 @@ async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
             std::result::Result<axum::body::Bytes, std::io::Error>,
         >()))
         .unwrap();
+    let places = server.push_admission.available_permits();
     let app = router(Arc::clone(&server));
     let client = tokio::spawn(app.oneshot(request));
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -74,15 +112,15 @@ async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
     })
     .await
     .unwrap();
-    assert_eq!(server.transfer_admission.available_permits(), 3);
-    assert_eq!(server.local_staging.available_mebibytes(), 6 * 1024);
+    assert_eq!(server.push_admission.available_permits(), places - 1);
+    assert_eq!(server.local_staging.available_mebibytes(), 8 * 1024 - 16);
     client.abort();
     let _ = client.await;
     server.receives.close();
     tokio::time::timeout(Duration::from_secs(2), server.receives.wait())
         .await
         .unwrap();
-    assert_eq!(server.transfer_admission.available_permits(), 4);
+    assert_eq!(server.push_admission.available_permits(), places);
     assert_eq!(server.local_staging.available_mebibytes(), 8 * 1024);
     let repo = server
         .repositories
@@ -90,6 +128,55 @@ async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
         .unwrap();
     let view = repo.open_view().await.unwrap();
     assert!(view.refs().is_empty() && view.capsules().is_empty());
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[test]
+fn a_push_without_room_for_its_packs_can_be_retried() {
+    use axum::response::IntoResponse;
+    let busy = crab_remote_git::Error::ResponseSpaceBusy;
+    let response = super::ReceiveError::from(crab_read::ReadError::from(busy)).into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_sized_push_reserves_only_its_declared_length() {
+    use tower::ServiceExt;
+    struct Declared(u64);
+    impl http_body::Body for Declared {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::io::Result<http_body::Frame<Self::Data>>>> {
+            std::task::Poll::Pending
+        }
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(self.0)
+        }
+    }
+    let server = fixtures::fixture().await;
+    let before = server.local_staging.available_bytes();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/git/team/repo.git/git-receive-pack")
+        .header("host", "localhost:8788")
+        .header("content-type", "application/x-git-receive-pack-request")
+        .body(axum::body::Body::new(Declared(4096)))
+        .unwrap();
+    let client = tokio::spawn(router(Arc::clone(&server)).oneshot(request));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.local_staging.available_bytes() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.local_staging.available_bytes(), before - 4096);
+    client.abort();
+    let _ = client.await;
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
 }
@@ -421,11 +508,6 @@ async fn catalogued_server_on(
     cells: Arc<crate::cells::runtime::TestRuntime>,
 ) -> Arc<Server> {
     fixtures::init_test_tracing();
-    let admission = crate::transfer_admission::TransferAdmission::new(
-        root.store.clone(),
-        root.path(".crab/http-server/v1/admission").to_string(),
-        4,
-    );
     let catalog = CatalogStore::new(root);
     let record = catalog
         .create_repository(
@@ -452,7 +534,8 @@ async fn catalogued_server_on(
         .unwrap();
     let mut server = Server::for_test(
         BTreeMap::from([((record.owner, record.name), repository)]).into(),
-        admission,
+        catalog.root().store.clone(),
+        4,
     );
     server.catalog = Some(catalog);
     server.cells = Some(cells.client.clone());
@@ -1369,7 +1452,7 @@ async fn exercise_group(recover: bool) {
     let mut decisions = Vec::new();
     let mut plans = Vec::new();
     let mut prepared_moves = Vec::new();
-    for i in 1..=4 {
+    for i in 1..=5 {
         let branch = format!("refs/heads/topic-{i}");
         let old = format!("{:040x}", i + 10);
         let initial = CapsuleTransaction::new(
@@ -1436,6 +1519,7 @@ async fn exercise_group(recover: bool) {
                             name: reference.clone(),
                             oid: edit.new_oid().unwrap().to_owned(),
                         }],
+                        transaction: None,
                     },
                 }),
                 attribution: Some(push_attribution::Attribution {
@@ -1482,7 +1566,11 @@ async fn exercise_group(recover: bool) {
     });
     assert!(
         !client
-            .command::<cell::DecideBatch>(repo.id, crate::app::mutation_identity().unwrap(), stale)
+            .command::<cell::DecideBatch>(
+                repo.id,
+                crate::app::mutation_identity().unwrap(),
+                (None, stale)
+            )
             .await
             .unwrap()
             .output
@@ -1495,7 +1583,7 @@ async fn exercise_group(recover: bool) {
             .command::<cell::DecideBatch>(
                 repo.id,
                 crate::app::mutation_identity().unwrap(),
-                vec![mismatched]
+                (None, vec![mismatched])
             )
             .await
             .is_err()
@@ -1507,7 +1595,7 @@ async fn exercise_group(recover: bool) {
                 .command::<cell::DecideBatch>(
                     repo.id,
                     crate::app::mutation_identity().unwrap(),
-                    (0..3).map(member).collect()
+                    (None, (0..3).map(member).collect())
                 )
                 .await
                 .unwrap()
@@ -1563,7 +1651,7 @@ async fn exercise_group(recover: bool) {
                 .command::<cell::DecideBatch>(
                     repo.id,
                     crate::app::mutation_identity().unwrap(),
-                    (1..4).map(member).collect()
+                    (None, (1..4).map(member).collect())
                 )
                 .await
                 .unwrap()
@@ -1587,7 +1675,8 @@ async fn exercise_group(recover: bool) {
             cell::Member,
             crab_write::capsule_protocol::PreparedCapsulePublication,
         )>,
-                      lose_lease: bool| {
+                      lose_lease: bool,
+                      pusher: Option<Principal>| {
             repo.git_batches.prepare().run(
                 &server,
                 &repo,
@@ -1597,21 +1686,24 @@ async fn exercise_group(recover: bool) {
                     if lose_lease {
                         scope.cancel();
                     }
-                    Ok(ticket.submit(candidate, prepared, writers.clone()).await?)
+                    let writers = writers.clone();
+                    Ok(ticket.submit(candidate, prepared, writers, pusher).await?)
                 },
             )
         };
-        let mut moves = prepared_moves.into_iter();
-        let mut proposal = |i| Some((member(i), moves.next().unwrap()));
+        let mut moves = prepared_moves.into_iter().map(Some).collect::<Vec<_>>();
+        let mut proposal = |i: usize| Some((member(i), moves[i].take().unwrap()));
         let turn = repo.git_publication.lock().await;
         hold.arm();
-        let (first, denied, second, third, cancelled, (), ()) = tokio::join!(
+        let (revoked, first, denied, second, third, cancelled, (), ()) = tokio::join!(
             biased;
-            submit(proposal(0), false),
-            submit(None, false),
-            submit(proposal(1), false),
-            submit(proposal(2), false),
-            submit(proposal(3), true),
+            // This one names the shared pin before its access is checked again.
+            submit(proposal(4), false, Some(Principal::anonymous())),
+            submit(proposal(0), false, None),
+            submit(None, false, None),
+            submit(proposal(1), false, None),
+            submit(proposal(2), false, None),
+            submit(proposal(3), true, None),
             async { drop(turn) },
             async {
                 hold.reached().await;
@@ -1628,6 +1720,11 @@ async fn exercise_group(recover: bool) {
             },
         );
         assert!(first.unwrap() && second.unwrap() && third.unwrap());
+        assert!(matches!(
+            revoked,
+            Err(super::ReceiveError::Write(crab_write::WriteError::PublicationAuthority(error)))
+                if error.is::<super::ReceiveError>()
+        ));
         assert!(matches!(denied, Err(super::ReceiveError::Locked)));
         assert!(!cancelled.unwrap());
         leases.release().await;
@@ -1718,7 +1815,7 @@ async fn exercise_group(recover: bool) {
     let refused = async |second| {
         let request = crate::app::mutation_identity().unwrap();
         let members = vec![member(0), second];
-        let decided = client.command::<cell::DecideBatch>(repo.id, request, members);
+        let decided = client.command::<cell::DecideBatch>(repo.id, request, (None, members));
         decided.await.is_err()
     };
     // Isolate each violation from the others, including when there are no hints.

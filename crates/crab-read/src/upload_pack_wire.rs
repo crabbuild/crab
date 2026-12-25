@@ -80,6 +80,17 @@ pub struct FetchRequest {
 }
 
 impl FetchRequest {
+    /// Whether the client keeps complete history and wants all objects of it.
+    #[must_use]
+    pub fn is_ordinary(&self) -> bool {
+        self.shallow.is_empty()
+            && self.deepen.is_none()
+            && self.deepen_since.is_none()
+            && self.deepen_not.is_empty()
+            && !self.deepen_relative
+            && self.filter == UploadPackFilter::None
+    }
+
     /// Select common haves only from the caller's authorized snapshot.
     pub fn visible_haves(&self, visibility: &GitVisibilityIndex, refs: &[String]) -> Vec<ObjectId> {
         let mut seen = HashSet::new();
@@ -449,17 +460,18 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(
 pub async fn write_acknowledgments<W: AsyncWrite + Unpin>(
     writer: &mut W,
     common: &[ObjectId],
+    band: Option<u8>,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    write_packet(writer, b"acknowledgments\n", None, cancellation).await?;
+    write_packet(writer, b"acknowledgments\n", band, cancellation).await?;
     if common.is_empty() {
-        write_packet(writer, b"NAK\n", None, cancellation).await?;
+        write_packet(writer, b"NAK\n", band, cancellation).await?;
     }
     for oid in common {
         write_packet(
             writer,
             format!("ACK {oid}\n").as_bytes(),
-            None,
+            band,
             cancellation,
         )
         .await?;

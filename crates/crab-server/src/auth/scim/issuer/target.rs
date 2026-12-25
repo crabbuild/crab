@@ -368,6 +368,11 @@ impl Issuer<'_> {
                     if progress.outcome
                         == crate::cells::organization::teams::sync::SyncOutcome::Applied =>
                 {
+                    if progress.next.is_none() {
+                        // Nobody may see this roster applied while a push still
+                        // relies on the previous one.
+                        crate::repository::settings::Authority::settled().await;
+                    }
                     self.checkpoint(id, through, target, after, Step::Native(progress))
                         .await
                 }

@@ -135,9 +135,12 @@ async fn write(
         });
         let _ = send.send(result);
     });
-    Ok(Json(reply.await.map_err(|_| {
+    let name = reply.await.map_err(|_| {
         Error::RepositoryNamePublication(crab_remote::publication::Error::Cancelled)
-    })??))
+    })??;
+    // Organization rules can match repositories by name.
+    settings::Authority::settled().await;
+    Ok(Json(name))
 }
 
 async fn commit(

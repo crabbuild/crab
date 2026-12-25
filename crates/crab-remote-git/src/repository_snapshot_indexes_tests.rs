@@ -81,6 +81,55 @@ async fn snapshot_with_read_indexes(
     snapshot
 }
 
+fn captured(snapshot: &RepositorySnapshot) -> CapturedRepository<'_> {
+    let mut packs = PackInventory::default();
+    for pack in &snapshot.journal.packs {
+        let pack = GitPackInventoryEntry {
+            pack_id: MerkleHash::from_hex(&pack.pack_id).unwrap(),
+            object_count: pack.object_count,
+            pack_size: pack.size,
+        };
+        packs.add(pack, None).unwrap();
+    }
+    CapturedRepository {
+        digest: snapshot.digest().unwrap(),
+        generation: snapshot.manifest.generation,
+        refs: RepositoryRefs::try_from(&snapshot.materialized_manifest()).unwrap(),
+        packs: Arc::new(packs),
+        snapshot: Some(snapshot),
+    }
+}
+
+#[tokio::test]
+async fn a_captured_state_binds_the_graph_that_its_snapshot_names() {
+    let fixture = open_fixture(1, None).await;
+    let snapshot = snapshot_with_read_indexes(&fixture, true).await;
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let cancel = CancellationToken::new();
+    let repository = RemoteGitRepository::from_captured(
+        fixture.layout.clone(),
+        CapturedRepository {
+            snapshot: None,
+            ..captured(&snapshot)
+        },
+        RepositoryIdentity::new("memory", "org/repo", 1).unwrap(),
+        runtime.clone(),
+        RepositoryOptions::default(),
+        SnapshotLookupSources::default(),
+        &cancel,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!repository.commit_graph_available());
+
+    // The graph names its manifest's hashes, which only refs and packs can supply here.
+    let graph = snapshot.manifest.commit_graph_hash.as_deref().unwrap();
+    let indexed = repository.with_commit_graph(graph, &cancel).await.unwrap();
+    runtime.shutdown().await;
+    assert!(indexed.commit_graph_available());
+}
+
 #[tokio::test]
 async fn snapshot_read_indexes_supply_exact_attribution_without_manifest_or_catalog() {
     let fixture = open_fixture(1, None).await;
@@ -113,9 +162,9 @@ async fn snapshot_read_indexes_supply_exact_attribution_without_manifest_or_cata
                 .await
             }
             1 => {
-                RemoteGitRepository::from_snapshot_with_lookup_sources(
+                RemoteGitRepository::from_captured(
                     fixture.layout.clone(),
-                    &snapshot,
+                    captured(&snapshot),
                     identity,
                     runtime.clone(),
                     RepositoryOptions::default(),

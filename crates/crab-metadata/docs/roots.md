@@ -44,10 +44,22 @@ The `CRBROOT2` envelope distinguishes linked format 2 from unpublished
 development layouts. The tagged `CRBROOT1` envelope is valid only for format 1.
 
 [Root format 2](../../crab-cli/docs/storage.md#linked-history-in-root-format-2)
-keeps up to three leaf pointers in each committed or prepared state. The
-next leaf stores that full page under the ref name in its authenticated run
-footer. The head records how many older leaves precede its inline pointers.
-Both states, the grant and the ref identity share one 4 KiB encoded limit.
+keeps the newest run pointers in each committed or prepared state. Once a state
+lists three, the next run stores that full page under the ref name in its
+authenticated footer. The head records how many older publications precede its
+inline pointers. Both states, the grant and the ref identity share one 64 KiB
+encoded limit.
+
+| Writer | Run of one publication | Page |
+| --- | --- | --- |
+| Direct push | A leaf | Every third leaf carries one |
+| Crab Server's push log | Up to 64 successive publications of the same refs | The run that follows a full state carries it |
+| Crab Server, leaf above 1 MiB | A leaf stored before the log took it | It carries none, so a state can list up to 32 runs until a later run does |
+
+A server's log shows accepted pushes before the origin has them.
+`CapsuleRefHead::accepted` builds those heads. They name each publication by its
+own leaf, which may only ever be stored inside a run, so they never leave the
+log's owner.
 
 A stable capture resolves the activation first. It follows only the visible
 state, verifying footer hashes, run identities and transaction order back to
@@ -55,6 +67,10 @@ the checkpoint. A checkpoint can split a page. The selected suffix excludes
 the checkpointed prefix, including after the next append. Missing pages,
 repeated transactions and inconsistent checkpoint positions fail closed.
 Resolved pointers stay out of serialized heads and checkpoint caches.
+
+Each page names the one before it, so a ref waits for one read per page. A
+capture follows up to 32 refs at once. Refs that move together find their pages
+in the same runs, and the capture reads each of these runs once.
 
 GC marks the same physical runs as the captured Git and pointer views.
 Each page lives inside its successor run. A checkpoint retains the previous
@@ -102,6 +118,11 @@ native or LFS payloads never become ordinary content.
 | Capsules (`CRBCAPS1`), checkpoints (`CRBCKP01`) and runs (`CRBRUN01`) | 1 | 1 |
 | Transactions, ref heads, history, admission and visibility | 1 | 1 |
 | Browse readiness, retention, path-state and paged graphs | 1 | 1 |
+
+Crab Server's push log writes three things that release v2.0.0-alpha.2 refuses,
+under the same version numbers: a run of several publications in a ref head, a
+head above 4 KiB, and evidence that [borrows a closure](visibility.md#start-from-another-refs-closure).
+Everything that this release wrote stays readable.
 
 Mixed old checkpoints and new deltas retain native closure and literal evidence.
 Old readers refuse root version 2. Unknown versions, relabeled data and

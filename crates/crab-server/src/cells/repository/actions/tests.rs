@@ -269,7 +269,7 @@ fn announce(ctx: &mut Transaction<'_>, repository: Uuid, commit: String) -> Resu
     let push = updated(ctx, repository, commit);
     let event = push.binding.submission;
     assert!(push::reserve(ctx, &push)?);
-    push::published(ctx, push, transaction(), &BTreeMap::new())?;
+    push::published(ctx, push, transaction(), false, &BTreeMap::new())?;
     Ok(event)
 }
 
@@ -1288,7 +1288,7 @@ fn overflow(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
     let event = merge.binding.submission;
     assert!(push::reserve(ctx, &merge)?);
     assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED + 1);
-    push::published(ctx, merge, transaction(), &BTreeMap::new())?;
+    push::published(ctx, merge, transaction(), false, &BTreeMap::new())?;
     assert_eq!(state(ctx)?.unwrap().queued, MAX_QUEUED);
     assert_eq!(push::next(ctx)?, None);
     assert!(lines::held(ctx)?.is_empty());
@@ -1854,7 +1854,7 @@ fn observe(
         pulls: None,
         continuity,
     };
-    let decided = Decide::execute(ctx, (decision, observed))?;
+    let decided = Decide::execute(ctx, (None, decision, observed))?;
     assert!(matches!(decided, MutationResult::Success(true)));
     Ok(attempt)
 }
@@ -1983,7 +1983,7 @@ fn shared(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result
                 },
             });
         }
-        let decided = DecideBatch::execute(ctx, group)?;
+        let decided = DecideBatch::execute(ctx, (None, group))?;
         assert!(matches!(decided, MutationResult::Success(true)));
         assert!(publication::Tracking::execute(ctx, (attempts[0], 1))?.is_none());
         let retired = git_publication::Admit::execute(ctx, ())?.cleanup;
@@ -2260,11 +2260,11 @@ async fn exercise(case: Case) {
     let host = application::RepositoryHost {
         publications: Default::default(),
         executor: Some(Arc::new(Enrollment::load(&options).await.unwrap())),
-        node: application::OwnerNode {
+        local: application::LocalOwner::new(application::OwnerNode {
             name: "runner".into(),
             advertise: "localhost".into(),
             generation: "1".into(),
-        },
+        }),
         source_work: tokio::sync::mpsc::channel(1).0,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -3,7 +3,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use crab_remote_git::{RemoteGitRuntime, RepositoryIdentity, RepositoryOptions};
 use crab_storage::{Store, StoreLayout};
 use crab_write::capsule_protocol::RootTransitionObserver;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -103,7 +103,6 @@ pub(crate) struct ProjectionContext {
 pub(crate) async fn run(
     layout: StoreLayout<Store>,
     admission: Arc<Semaphore>,
-    initial_permit: Option<OwnedSemaphorePermit>,
     parent: CancellationToken,
     pass: Pass,
     observer: Option<Box<dyn RootTransitionObserver>>,
@@ -112,14 +111,18 @@ pub(crate) async fn run(
     let has_projection = projection.is_some();
     let cancel = parent.child_token();
     let mut completed = None;
+    // The pass reads several sections and Git objects of every new leaf. Read
+    // a small leaf once instead of paying for a range request each time.
+    let layout = StoreLayout::with_global_prefix(
+        layout.store().clone().with_capsule_read_ahead(),
+        layout.repo_prefix().to_owned(),
+        layout.global_prefix().to_owned(),
+    );
     let operation = async {
-        let _permit = match initial_permit {
-            Some(permit) => permit,
-            None => tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(Error::Cancelled),
-                permit = admission.acquire_owned() => permit.map_err(|_| Error::Cancelled)?,
-            },
+        let _permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            permit = admission.acquire_owned() => permit.map_err(|_| Error::Cancelled)?,
         };
         let can_project = publish(&layout, pass, &cancel, observer.as_deref()).await?;
         if can_project

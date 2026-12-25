@@ -22,7 +22,7 @@ impl RemoteGitReader {
         };
         let Some(source_size) = self
             .pack_source(&locator.pack_id)
-            .and_then(RemoteGitPackSource::authenticated_object_size)
+            .and_then(|source| source.authenticated_object_size())
         else {
             return origin().await;
         };

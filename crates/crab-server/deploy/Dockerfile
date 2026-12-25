@@ -23,6 +23,7 @@ COPY packages/ui/src/ packages/ui/src/
 COPY packages/web/crab.optimized.svg packages/web/crab.optimized.svg
 COPY --from=frontend /build/packages/ui/dist/ packages/ui/dist/
 ARG GIT_SHA=unknown
+ARG CRAB_SERVER_VERSION
 ARG TARGETARCH
 # Separate compiler processes exceed small builders' memory when pipelined.
 # Private caches preserve dependencies without sharing concurrent Cargo writers.
@@ -82,6 +83,7 @@ COPY --from=builder /out/crab-server /usr/local/bin/crab-server
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY --chmod=0644 crates/crab-server/deploy/compose.Caddyfile /etc/crab/container.Caddyfile
+COPY --chmod=0644 crates/crab-server/deploy/demo.sh /etc/crab/demo.sh
 COPY --chmod=0755 crates/crab-server/deploy/entrypoint.sh /usr/local/bin/crab-server-entrypoint
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \

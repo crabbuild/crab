@@ -296,14 +296,7 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let mut server = Server::for_test(
-            repositories.into(),
-            crate::transfer_admission::TransferAdmission::new(
-                store.clone(),
-                "http-test/admission".into(),
-                4,
-            ),
-        );
+        let mut server = Server::for_test(repositories.into(), store.clone(), 4);
         server.cursor_key = auth.cursor_key();
         let server = Arc::new(server);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

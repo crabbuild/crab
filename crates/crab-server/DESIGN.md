@@ -209,10 +209,31 @@ caller cancel unfinished work. Batch size is opportunistic.
 
 [Personal token checks](src/auth/personal_tokens.rs) can enroll together
 for two milliseconds on one replica, keyed only by public credential ID.
-The group closes before reading preparation, primary, inventory, account
-and material. Inventory and account checks run concurrently. Each caller
-verifies its own secret, expiry and access. No later request can reuse
-the result. Revocation and suspension still take effect through storage.
+The group closes before the first storage read. Each caller verifies its own
+secret, expiry and access.
+
+A replica remembers which account and which material belong to a credential,
+because neither ever changes. It then reads everything that can end the
+credential at once: preparation, primary, inventory and account. The first
+check of a credential on a replica needs a second round, for its inventory,
+account and material. The first check of a process also waits for preparation,
+which can still end a credential from before an upgrade. S3 keys are checked in
+the same way.
+
+A push sends two requests within milliseconds. A successful check of a Git
+token or personal access token therefore serves the same replica for two
+seconds, counted from before its first storage read.
+
+| Rule | Why |
+| --- | --- |
+| Check expiry, local revocation and a personal token's secret on every use | Only the storage reads are reused |
+| Never reuse a failed check, a browser session or an S3 key | A new grant works at once |
+| A push checks its credential again right before it commits | A revocation also stops a push that is still uploading or being checked |
+| A durable revocation waits 2.75 seconds before it reports success | No replica accepts a credential, or commits a push with it, after its revocation was reported |
+
+The wait covers sign-out, token revocation, account suspension, provider
+logout and provisioning. [Both times](src/auth/state.rs) are constants,
+because every replica has to agree on them.
 
 Logout deletes the durable parent session. Subsequent browser and Git-token
 requests therefore fail on every replica even when token objects remain for
@@ -223,10 +244,10 @@ to each durable session, so identity revocation does not expose identities in
 object names or scan the whole auth namespace. Identity-index markers and stored
 session fields are mandatory; unindexed sessions must sign in again.
 
-The process
-does not interrupt a request that already passed authorization; every later
-request resolves the durable parent again and observes revocation. A 24-hour
-object lifecycle on the auth prefix collects state after its active lifetime.
+The process does not interrupt a request that already passed authorization, but
+a push has to pass it again before it commits. Every request after a reported
+revocation observes it. A 24-hour object lifecycle on the auth prefix collects
+state after its active lifetime.
 
 Replay records at `.crab/http-server/v1/logout-replays/` live outside that prefix;
 cleanup must respect signed token expiry.
@@ -286,7 +307,7 @@ Empty or match-all ingress peers and unrestricted IPv4 or IPv6 CIDRs fail
 rendering, so an enabled public or metrics path always names a bounded source.
 
 Before either listener binds, every process reads the catalog, performs a
-bounded list, exercises the storage-backed transfer-admission CAS, writes and
+bounded list, exercises the storage-backed admission CAS, writes and
 deletes a unique probe object, and verifies that the object is no longer
 visible.
 
@@ -407,9 +428,9 @@ Every implementation change must preserve these properties:
 2. **Atomic ref batch:** Every command commits, or no command commits. A protected, stale, malformed, or conflicting ref rejects the complete batch.
 3. **Authorization before effects:** Repository membership and token write scope are checked before intake and again before commitment.
 4. **Pinned base:** Graph validation, dependency proof, visibility planning, and journal commitment bind to the same admitted repository snapshot.
-5. **Objects before refs:** Packs, sidecars, pointer content, and visibility evidence become durable before the active journal marker exposes refs.
-6. **Ref serialization:** Every edited ref retains its lease through the marker outcome. Creates and deletes also serialize the complete ref namespace.
-7. **GC exclusion:** Global and repository writer fences stay alive until publication and cleanup finish.
+5. **Objects before refs:** Packs, sidecars, pointer content, and visibility evidence become durable before the active journal marker exposes refs. A logged push commits them together with its refs.
+6. **Ref serialization:** Every edited ref retains its lease, or its lock in the owner's push log, through the outcome. Creates and deletes also serialize the complete ref namespace.
+7. **GC exclusion:** Global and repository writer fences stay alive until publication and cleanup finish. The push log's pin stays until object storage has every accepted push.
 8. **Known outcome honesty:** The server distinguishes rejection, commitment, pending readability, and an indeterminate marker result.
 9. **Cancellation safety:** Cancellation before the marker leaves refs unchanged. Cancellation after a marker attempt cannot trigger rollback or false rejection.
 10. **Byte-identical reads:** A successful readiness path lets an independent reader reconstruct the exact commit, tree, and blob bytes.
@@ -422,32 +443,70 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 
 | Stage | Work in order |
 | --- | --- |
-| Admit | Validate Host, repository, token and content headers. Take a local permit, then one of four deployment-wide CAS slots. |
-| Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. |
-| Protect | Take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
+| Admit | Validate Host, repository, token and content headers. Count the push among those in progress. |
+| Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. Take one of the process's push slots. |
+| Protect | Join the repository's push log, or take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
 | Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
 | Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
-| Commit | Queue final publication. Recheck authorization, archive state and snapshot. Obtain the Repository Cell decision and materialize the refs. |
+| Commit | Recheck authorization, archive state and snapshot. [Append to the push log](#log-branch-and-tag-pushes-in-the-cell), or obtain the Repository Cell decision and materialize the refs. |
 | Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
-All replicas contend for the same fixed slots beneath the deployment root at
-`.crab/http-server/v1/admission`. [Transfer admission](src/transfer_admission.rs)
-reserves a candidate locally before the provider CAS. Neighboring workers
-skip it through negotiation handoff and release. Only a successful provider
-claim grants capacity. Each five-minute slot lease renews every third of
-its lifetime. Renewal failure cancels the transfer. A crash leaves the
-slot reclaimable after expiry.
+[Transfer admission](src/transfer_admission.rs) is local to each process and
+makes no storage request. Memory and disk are what a transfer uses up, and both
+belong to one process.
 
-This covers Git fetch and push, LFS
-upload and download, archives, and release assets without repository-specific
-configuration. Before opening either listener, startup acquires and releases
-one of 16 separate probe slots, so a missing conditional-write permission
-fails before the pod can become ready without competing with live transfers.
+| Slots | Used by | Count per process |
+| --- | --- | --- |
+| Push | Git receive while it prepares a pack, browser merges and file edits, ref changes, fork sync | 4 to 64: half of the process memory divided by 256 MiB |
+| Transfer | Git fetch, LFS, archives, release assets, attachments | The same number again |
 
-Native dataset projections use their own eight fixed slots in the same
-coordination namespace. Each process limits its share using the effective CPU
-and memory budgets. A projection takes its slot before binding the retained
-catalog and holds it until range workers finish.
+Separate slots keep a burst of clones from rejecting pushes. A push takes its
+slot once its pack has arrived, and returns it before it waits for the push log.
+So neither a slow upload nor a slow disk below the log keeps other pushes from
+preparing theirs. A direct publication keeps its slot until it ends, and a push
+waits with its slot for another one that changes the same ref.
+
+A process takes eight pushes per slot at a time. Two of them can have a pack
+that is too large for memory, so that there is disk space for each.
+
+A fetch gives its slot back once its pack is complete on local disk, so a slow
+client holds disk space and not a slot.
+
+A request of a Git client waits up to 30 seconds, because Git reports a refusal
+and does not try again. A push whose pack has arrived waits for its slot without
+a limit of its own, since the client would have to send the pack again.
+
+Browser merges, file edits and ref changes wait two seconds for a slot. Only the
+first of the waiting pushes asks for one, so a long line of them does not make
+these requests fail.
+
+A response pack takes [disk space](../crab-remote-git/src/pack_space.rs) before
+its files are written. All responses share three quarters of the
+[staging budget](src/local_disk.rs), and pushes keep the rest. A
+[download that stalls](src/git/stall_limit.rs) for a minute ends and returns
+its space. A slow one ends only when another response finds no space.
+
+These files live in the process's own folder below `sessions` in the data
+directory. The process holds a lock there while it runs. The next one to start
+deletes every folder whose lock is free, so a crash leaks no disk.
+
+[Identical clones](src/git/clones.rs) of one process share a pack. Its key names
+the wants, depth and filter, not the refs, so a push to another branch doesn't
+end the sharing. Clients that have history, or that name refs to leave out,
+always get a pack of their own.
+
+A finished pack stays for five minutes. It gives way at once to a push or a
+fetch that needs its disk space.
+
+Native dataset projections share eight slots across the deployment, through
+leases beneath `.crab/http-server/v1/admission`. Each process limits its share
+using the effective CPU and memory budgets. A projection takes its slot before
+binding the retained catalog and holds it until range workers finish. A crash
+leaves the slot reclaimable after expiry.
+
+Before opening either listener, startup acquires and releases one of 16 separate
+probe slots in that namespace. A missing conditional-write permission therefore
+fails before the pod can become ready.
 
 Dataset pages also have an
 eight-page limit within shared bulk admission, leaving four bulk slots available
@@ -499,7 +558,7 @@ The HTTP boundary performs these checks before publication:
 - Principal and scoped token can write, otherwise HTTP 403
 - Content type is `application/x-git-receive-pack-request`
 - Content encoding is absent or `identity`
-- One shared Git transfer permit is available, otherwise HTTP 429
+- The process can take another push within 30 seconds, otherwise HTTP 429
 - Body remains within 8 GiB and the 30-minute cooperative budget
 
 The request can contain bounded `shallow <oid>` declarations before its first ref command. They describe the client but do not prove server connectivity. Every omitted parent must still resolve from committed remote visibility.
@@ -532,7 +591,7 @@ The [receive limits](docs/git.md#apply-receive-limits) constrain pack size,
 object counts, inflation and delta depth independently. The server applies
 them through [receive validation](src/git/receive/validate.rs).
 
-Decoded objects and delta programs use disk spools instead of retaining the complete pack in memory. Cancellation checks run between chunks and delta instructions.
+Inflated entries go to disk, and memory holds only a few decoded objects at a time. The objects of a large push are [never written in full](../crab-git/docs/receive.md#decode-a-pack-without-storing-its-objects). Cancellation checks run between chunks and delta instructions.
 
 Forward reference deltas resolve inside the pack. Unresolved thin-pack bases come from an injected reader bound to the admitted remote snapshot. The reader must return bytes whose computed OID matches the requested base.
 
@@ -580,15 +639,27 @@ The injected `GraphSource` can stop traversal only when the generation-bound cat
 | Graph resource | Limit |
 | --- | ---: |
 | Ref updates | 1,024 |
-| Traversal steps | 1,000,000 |
-| One object | 64 MiB |
-| Aggregate remote object reads | 512 MiB |
+| Traversal steps | 100,000,000 |
+| One object | 128 MiB |
+| Aggregate remote object reads | 64 GiB |
 
 The publisher must recheck the same base while holding writer authority. A graph result from an earlier snapshot is not publication proof.
 
 ## Prepare a self-contained pack
 
-`IncomingPack::prepare` rewrites every unique reconstructed object, including required thin bases, into full zlib entries sorted by OID. The prepared pack favors independent readability over delta compression.
+`IncomingPack::prepare` stores one of two forms:
+
+| Decoded objects | Stored pack | Reason |
+| --- | --- | --- |
+| Up to 1 MiB together | Every object in full, sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
+| More | The client's pack, byte for byte | Its deltas keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. |
+
+A kept pack must still be independent. If the client left out delta bases that the
+repository already has, preparation appends them in full and writes a new header
+and trailer. It rewrites a pack that other packs or readers could not build on,
+such as one with very long delta chains. The
+[rules](../crab-git/docs/receive.md#keep-the-clients-pack-for-a-large-push) name
+each case.
 
 Preparation then creates:
 
@@ -603,9 +674,11 @@ version 2 index after normalized validation and verifies it through the locator.
 
 An empty deletion-only request needs no pack. Partial output and sidecars remain private and disappear with their temporary owner.
 
-Peak temporary disk can contain the receive body, incoming spool, inflated and
-decoded objects, normalized pack and index sidecars at the same time. The
-server's 8 GiB wire limit is not a disk-capacity estimate.
+Peak temporary disk can contain the receive body, incoming spool, inflated entries,
+prepared pack and index sidecars at the same time. Decoded objects join them for a
+push of up to 1 MiB and for a pack that has to be written anew. A kept pack is the
+incoming spool itself, unless it needs more bases. The server's 8 GiB wire limit is
+not a disk-capacity estimate.
 
 One caller-owned
 scratch ledger covers quarantine and preparation through the existing shared
@@ -619,18 +692,34 @@ shared-capacity contention.
 
 ## Plan per-ref visibility
 
-`receive_plan::plan_visibility` creates a `GitVisibilityEdit` for each updated ref. Visibility is an authorization proof, not only an object inventory.
+[`crab_remote::prepare`](../crab-remote/src/prepare/evidence.rs) creates a `GitVisibilityEdit` for each updated ref. Visibility is an authorization proof, not only an object inventory.
+
+A closure is everything that one commit or tag reaches, and it never changes. A walk can therefore end at any tip whose closure the repository recorded, whichever ref had it. The evidence then lists only the difference to one known closure.
+
+An annotated tag also tells what its commit reaches: the same, less the tag. So a branch that starts at a release lists only what is new, even if no ref points at the release's commit.
 
 ```text
-Walk backward from the new ref tip.
-Can a proven closure reach the exact prior tip?
-  ├─ Yes → add new objects to the prior evidence
-  └─ No  → replace evidence with the full reachable closure
+Walk backward from the new tip until every path ends at a recorded tip.
+Which known closure is close to what the walk found?
+  ├─ The ref's own previous one → list the difference
+  ├─ A new tip of the same push → list the difference and name that tip
+  ├─ Another ref's current one  → list the difference and name its tip
+  └─ None                       → list the full closure
 ```
 
-The visibility source pins one prior ref tip and its complete closure to the admitted generation. Membership in the union of unrelated refs cannot substitute for that proof.
+| Push | Stored evidence |
+| --- | --- |
+| Fast-forward | New objects |
+| Branch or tag at an existing tip | Nothing but the tip |
+| New branch, amend or rebase | New objects, and those that the known closure has beyond it |
+| Several tags or branches along one history | That history once, then the steps from one ref to the next |
+| History that no ref shares | Every reachable object |
 
-The planner first prunes objects already covered by the prior closure. It emits additive evidence only when traversal reaches the exact prior tip. Otherwise it expands every pruned edge and emits a complete replacement closure.
+The difference is exact in both directions. An object too many would let a fetch skip what its client lacks, and one too few would break a clone. Membership in the union of unrelated refs is no proof, because the new tip may not reach all of them.
+
+Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first, then new ones from the oldest commit to the newest.
+
+Only a [logged push](#build-on-another-branch) uses the closure of a ref that it does not move. A direct publication lists the full one instead, because the other ref can move or disappear before anyone reads the evidence.
 
 Native Git receive requires an active allow rule for non-fast-forward branch
 updates. A generated pull request head rebase can replace the exact leased
@@ -643,6 +732,29 @@ already visible. Final authorization rechecks policy under the shared lease.
 Replacement visibility authorizes only the rewritten ref's new history.
 
 Commits, trees, and tags require their outgoing edges when a closure expands. Proven blobs are leaves. Gitlinks remain external. Unreachable incoming objects never enter a ref's visibility evidence.
+
+### Send a fetch only what its client lacks
+
+A client names the commits that it wants and some that it has. [`FetchNegotiation`](../crab-read/src/fetch_negotiation.rs) answers from the recorded closures, so its cost follows the difference and not the size of the repository.
+
+```text
+Which commits of the client does a visible ref reach?
+  └─ The client has everything that these reach
+What does the wanted commit reach beyond that?
+  ├─ Every step between them is recorded → list those steps
+  ├─ Up to 1,024 commits are not         → walk them and compare their trees
+  └─ More are missing                    → compare the complete closures
+```
+
+| Rule | Reason |
+| --- | --- |
+| Only visible refs decide what the client shares | The answer must not confirm a hidden commit |
+| An undecided object is sent | One too many costs bytes. One too few breaks the clone |
+| The server is ready once every wanted commit reaches a shared one | An earlier answer would send history that the client has |
+
+A shallow client lacks part of the history that its commits reach, and a filter leaves objects out. Their requests use the complete visibility index, like a fresh clone.
+
+A push can take a commit away after the client listed it. The owner then answers from its view before that push, in which every listed ref still has its value. A push that only adds commits needs no such view, because the listed ones stay reachable.
 
 ## Prove pointer content before upload
 
@@ -731,6 +843,11 @@ mutation linearizes first and the push observes it, or the push commits first
 and the later lock applies to subsequent changes. Storage or coordination
 failure is fail-closed.
 
+A logged push takes no lease. It checks the owner's copy of the lock list, which
+is at most ten seconds old. Lock changes run on the same owner. Each one waits
+for the pushes that rely on the copy, then discards it. The two orders above
+therefore still hold.
+
 The standard Git LFS pre-push hook remains useful for earlier feedback, but it
 is not trusted. Native pushes, browser content publication, and pull merges all
 reach the same receive publication boundary. The supported deployment gives
@@ -742,7 +859,7 @@ state, not only locks.
 
 Shard scans, hashing, recipe extraction, and pointer reconstruction use blocking workers. A timed-out caller can return while its bounded worker continues cleanup, but the worker retains its semaphore permit until exit.
 
-Four shard scans, four Crab pointer proofs, and four LFS bodies can overlap per process at their respective stages. These stage limits supplement the four deployment-wide receive and transfer slots; they do not replace the whole-request deadline.
+Four shard scans, four Crab pointer proofs, and four LFS bodies can overlap per process at their respective stages. These stage limits supplement the push and transfer slots; they do not replace the whole-request deadline.
 
 ## Hold publication authority
 
@@ -758,6 +875,10 @@ every writer still needs the storage leases and the managed Cell decision.
 
 ### Admit managed Git pushes
 
+This section and the next one describe publications that write object storage
+directly. Most Git pushes use the
+[push log](#log-branch-and-tag-pushes-in-the-cell) instead.
+
 For native pushes to personal repositories without a fork or import grant,
 [admission](src/git/receive/fence.rs) reads the owner epoch, pending work,
 branch protections, rulesets and recent transaction IDs in one Repository
@@ -767,13 +888,13 @@ the decision before recovery.
 The [owner sweep](src/server/background.rs) checks for displaced pins every
 ten seconds. It skips a busy publication turn and reads the cleanup token
 and pending decisions in one Cell snapshot. The next sweep retries work
-left by an interrupted leader. Deployment-wide HTTP capacity still covers all transfer types.
+left by an interrupted leader.
 
 | Operation | Owner reuse | Required origin evidence |
 | --- | --- | --- |
 | Discover refs | Up to 64 recent activation IDs select terminal records for reuse | Fresh matching head inventories and a verified committed record for each hit, including ref membership |
 | Protect uploads | Overlapping writers on one placement and owner epoch share GC claims for up to ten seconds of admissions | Upload pins in both domains before checking either gate, separate ref leases and an exclusive pin pair per decision |
-| Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes |
+| Authorize refs | The Cell checks archive state and both policy versions inside the decision | Retain policy leases for concurrent catalog, membership and default branch changes. After the upload, read the credential and the pusher's access again. The Cell refuses a decision that executes more than 500 ms later |
 
 [Ref capture](../crab-metadata/src/capsule_protocol/store.rs) always reads
 unresolved records again. Concurrent readers share the first verified
@@ -895,10 +1016,11 @@ So does a rewrite that has to keep the previous tip for Actions.
    before cleanup. Uncertain outcomes keep the decision and pins for retry.
 
 Managed branch moves leave optional run folding to background checkpoints.
-[Preparation](../crab-write/docs/publication.md#compact-the-ref-frontier)
+[Preparation](../crab-write/docs/publication.md#defer-historical-work-in-format-2)
 still enforces the 64-segment limit and uploads each recovery leaf.
 
 The object store remains authoritative for committed Git refs, Xet and LFS.
+Logged pushes reach it shortly after their reply.
 Retain the full storage root including shared Xet objects. Pending decisions
 and collaboration still require durable Cellar data. A copy of the Git prefix
 alone cannot restore a managed service.
@@ -911,9 +1033,238 @@ The Cell keeps the existing singleton shape and an ordered array for a group.
 Upgrade peers together. The batch command now sends the canonical transaction
 in place of a ref name. Mixed peers reject mismatched command inputs.
 
+### Log branch and tag pushes in the Cell
+
+[The push log](src/git/receive/push_log/mod.rs) commits a push before object
+storage has it. Object storage stays the source that every owner can rebuild
+Git from. It no longer decides when Git gets its answer.
+
+```text
+git push
+  → validate, then prepare one leaf and note the refs it moves
+  → append both to the Repository Cell with the push's side effects
+  → show the push in the owner's live view
+  → reply to Git
+       ⋮  up to a second later, for all pushes accepted by then
+  → worker stores successive pushes of a branch as one run,
+    then moves each ref head once
+```
+
+An open log makes no storage request for refs, leases, GC checks or policy
+before the reply. Only Cellar's own durability remains.
+
+| `cells.durability` | What proves the push before the reply |
+| --- | --- |
+| `fleet` with two or more live nodes | An fsync on the ensemble members |
+| `object`, or a single live node | One Cellar group commit in object storage, shared by concurrent pushes |
+
+#### Choose the path
+
+| Publication | Path |
+| --- | --- |
+| Git pushes that change up to 256 branches or tags | Log |
+| Other ref namespaces, more than 256 refs, ref names above 125 bytes, a first branch that has to become the default one | Direct |
+| Merges, browser edits, ref APIs and S3 or Hub writes | Direct |
+| Forks, mirrors, imports and organizations under billing | Direct |
+| Deletions that retarget stacked pull requests, issue closures in other repositories | Direct |
+
+Direct means the leases and the managed decision above. A direct publication
+writes object storage itself. It first lets the worker install the whole log
+and ends the session. A push that arrives meanwhile waits up to two seconds for
+it, or publishes directly too.
+
+#### Keep one order
+
+| Rule | Bad outcome it prevents |
+| --- | --- |
+| One session of one owner epoch extends the log. The Cell refuses other appends | Two owners accept different pushes |
+| A new owner installs the log before it serves any request | A fetch misses an acknowledged push |
+| A node whose session failed refuses Git reads until someone installed its pushes | A request that began earlier reads object storage and misses one |
+| Each push locks its refs locally, in name order, and reserves the names that it creates | Two pushes build on one head, or create `a` and `a/b` |
+| Receipt, webhooks, pull request updates, issue closures and push hints commit with the push | An acknowledged push loses its side effects |
+| The worker extends only the exact head that it expects | It overwrites a ref that something else moved |
+| The refs of one push become visible together at the origin | A reader rejects a capture that shows only some of them |
+| One GC pin covers the session. The worker checks both gates every ten seconds and ends the session if one is closed | A sweep deletes an accepted leaf, or never gets its turn |
+
+Maintenance waits for the log, works on object storage, then moves the live
+view to the root it published. It takes one of the server's maintenance slots
+only once the wait is over, so a repository whose storage fails blocks no other.
+
+#### Build on another branch
+
+A new branch usually starts at a commit that another branch has. Its leaf lists
+only the [difference to that branch's tip](#plan-per-ref-visibility), so readers
+need the tip's closure to understand it. They keep closures of current tips only.
+
+| Who | Keeps the tip readable by |
+| --- | --- |
+| The push | Appending while the other branch still has that tip. It holds a lock that moves of the branch need |
+| The worker | Writing the head of the other branch at that tip first, then the new one, then the next move |
+| A checkpoint | Folding whatever prefix the origin shows. That order makes every prefix complete |
+
+If the branch moves while a push is prepared, the push starts over. A quick one
+keeps the branch in place this time. One that took more than half a second lists
+its full closure, because holding a busy branch that long would stop its pushes.
+
+#### Keep object storage usable after every write
+
+The worker can stop after any write, and other nodes read object storage at any
+time. Independent branches become visible in any order. These pushes wait:
+
+| A push that | Becomes visible after |
+| --- | --- |
+| Builds on the tip of another branch | The push that set that tip, and before the branch moves on |
+| Shows commits or files that another push packed, as a merge does | That push |
+| Takes a name that another push freed, such as `a/b` after `a` | The deletion |
+| Has a leaf above 1 MiB, which the worker does not read | Every earlier push of its batch |
+
+Log entries do not name these pushes. The worker finds them from the leaves,
+which list what a push packs and what its refs show. See
+[`order.rs`](../crab-write/src/capsule_protocol/logged/order.rs).
+
+#### Share appends
+
+A Cell runs one request after another, and each has to become durable. The owner
+keeps up to four [appends](src/git/receive/push_log/appends.rs) on their way.
+Pushes that find all four taken go together in the next one, up to 32 pushes and
+2 MiB. Each ref counts as 8 KiB beside the leaves, so an append changes at most
+256 refs.
+
+| In one append | What happens |
+| --- | --- |
+| Policy changed, or another session took over | It refuses all pushes, as it would refuse each |
+| The access check of one push expired | Only that push is checked and sent again |
+| It fails for another reason | Nothing is committed. Each push goes alone and reports its own error |
+| Its reply is lost | Each push waits for the session to close, then looks up its receipt |
+
+#### Share storage writes
+
+The worker collects pushes for up to a second. It starts sooner once 256 pushes
+or 8 MiB wait, or when a direct publication or maintenance needs them.
+
+| Waiting pushes | Writes to object storage |
+| --- | --- |
+| Up to 64 pushes of one branch, up to 896 KiB of leaves | One run and one head |
+| One push to each of several branches | One leaf and one head per branch |
+| A push that moves several refs | One run, one group commit and one head per ref |
+| A leaf above 1 MiB | Stored before the append. After 24 of them in a row on one ref the next push goes direct |
+
+A run is the leaves one after another with one combined directory, the format
+that repacking already writes. A log entry holds no head. The owner builds its
+own from the entry's facts, and only the worker builds those of the origin. See
+[linked ref history](../crab-metadata/docs/roots.md#capture-linked-ref-history).
+
+#### Read from the live view
+
+Fetches, clones and ref lists on the owner read refs from the open view instead
+of object storage. It opens as soon as a client asks for the refs to push to,
+while that client still builds its request. Three Git reads within ten seconds
+open it too, because opening costs about as many requests as one fetch. It
+closes ten seconds after the last push or Git read.
+
+A client lists refs and asks for their commits in two requests. While the view
+is closed, the second one uses the refs that a client listed within the last ten
+seconds, if they name every commit that it wants.
+
+Each request proves the current owner before it reads. Only that owner can
+accept a push, so the view was complete when the proof was made. A node that
+lost the repository closes its view and forwards requests to the new owner.
+
+An open session also keeps the last opened Git view: pack locators, proofs of
+what each ref reaches, and the layers of the last checkpoint. The next push or
+fetch adds only the leaves that were accepted since. Its cost therefore does
+not grow with the number of pushes since the last checkpoint.
+
+The view names each push by its own leaf, which the origin may only have inside
+a run. A session therefore keeps those leaves in memory, and so does every view
+derived from it. The worker moves the session to the origin's runs after each
+checkpoint, or once 32 MiB of installed leaves gather. A clone that started
+before keeps the earlier leaves until it ends. If only reads come for ten seconds,
+the session ends, and the one that they open next starts without leaves.
+
+The leaves of all repositories may take an eighth of the process's memory. A
+push that finds no room there goes direct. That also ends its session and frees
+the leaves that it kept.
+
+A checkpoint becomes urgent once a pushed branch has 128 pushes since the last
+one, or the repository 1,024.
+
+GitHub names the repository of a GraphQL request in its body. The handler finds
+it there and forwards the request like any other. Forks take no logged pushes
+and open no view, so object storage always has their refs.
+
+#### Read a repository that another node owns
+
+Only the owner shows a push at once. Another node reads object storage, which
+lags until the worker has installed the push.
+
+| Work | How it sees every accepted push |
+| --- | --- |
+| Auto-merge, CI pipelines, table maintenance, browse and code indexes | Runs on the owner. Other nodes skip the repository |
+| Fork sync, new forks, fork pull request updates, copies between repositories, linked branches, dataset jobs, file deliveries, CI checkouts | Calls `Server::catch_up`, which has the owner install its accepted pushes first |
+| Dashboards, workspace search and other lists over many repositories | Can lag. Nothing is decided from them |
+
+Catching up costs two requests between nodes and none to object storage. It
+fails with a retryable 503 if the owner cannot be reached.
+
+#### Bound how old an authorization can be
+
+The append checks the repository's own rules by version. Access and
+organization rules live in other Cells, so the Cell cannot check them. A push
+must execute its append within 500 ms of starting to read them. Later than
+that, the owner reads them again.
+
+Every change that can refuse a push waits 550 ms after it is durable and before
+it reports success. This covers members, teams, repository grants, automation
+credentials, rulesets, properties, names, transfers and deletion. Nobody who
+saw such a change succeed can see a later push commit under the old rules. A
+push that executed before the change can still appear shortly after it.
+
+Pushes of the same moment share their access reads. A push may use another
+push's answer while more than half of the 500 ms is left, and then has only the
+rest of that time. A shared answer can allow a push but never refuse one. A push
+that would be refused reads again on its own. Forks and direct publications
+always do.
+
+A Cell holds back every answer, also to a read, until all of its earlier commits
+are durable. A read of the Repository Cell would wait for other people's pushes,
+so a push sends it nothing but the append. The open session holds the branch
+rules and the auto-merge setting, and the append compares both.
+
+#### Recover
+
+| Failure | Result |
+| --- | --- |
+| The Cell refuses an append | Nothing committed. The push is checked again and retried, or published directly |
+| An append gets no answer | The session ends. Its worker installs what committed, and the receipt answers the push |
+| Object storage fails after replies | Pushes keep committing until 1,024 pushes or 32 MiB wait for the worker. Later pushes then wait up to 30 seconds for room |
+| The owner stops or crashes | The next owner reads the whole log from the Cell, finds which of its heads the origin shows, and installs the rest |
+| A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
+
+A client that repeats the same request within an hour gets the original answer
+unless its refs moved since. Leaves above 1 MiB go to object storage before the
+append, and their entry names the stored object.
+
+A copy of the Git prefix alone lacks the pushes that still wait in the log.
+Keep the whole storage root, which also holds the Cells.
+
+#### Upgrade all nodes at once
+
+Stop every older node before the first new one starts, as the Helm chart does.
+Update other programs that open the storage root directly as well, such as the
+S3 gateway and the CLI. New versions read everything that older ones wrote.
+
+There is no way back once a push has been logged. Older nodes know nothing of
+the log. Older versions also refuse a ref head whose run holds several pushes,
+and [evidence that starts from another branch](../crab-metadata/docs/visibility.md#start-from-another-refs-closure).
+To return to one, restore the whole storage root from
+[before the upgrade](deploy/operations.md#replace-a-version-or-restore-a-deployment).
+
 ### Acquire resources in one order
 
-The order is fixed:
+A logged push takes no storage lease. It holds its local ref locks, then the
+shared LFS lock list, then the lock for new names. Every other publication uses
+this fixed order:
 
 1. Sort and deduplicate edited ref names
 2. Acquire each per-ref lease
@@ -1069,14 +1420,17 @@ cannot reject or undo accepted refs. A subsequent Git fetch independently
 opens a verified snapshot. The separate default-branch operation still
 attempts a readiness reopen after changing symbolic HEAD.
 
-For moves of one existing personal branch, the first request can start
-maintenance immediately. Subsequent moves share a rebuild scheduled up to
-30 seconds later per repository. Further pushes do not extend that timer.
+After a logged push, or a direct move of one existing personal branch, the
+first request can start maintenance immediately. Subsequent ones share a
+rebuild scheduled up to 30 seconds later per repository. Further pushes do not
+extend that timer. A branch that reaches 128 pushes since its last checkpoint
+does not wait for it, and neither does a repository that reaches 1,024 on all
+of its branches.
 Background polls respect the same deadline. They continue outbox recovery
 but skip source probes while a rebuild is queued or running. A waiting job
 holds no admission permit and opens its view when it runs.
-Explicit repair and shutdown wake the timer. Branch creation and deletion,
-tags, multi-ref updates and organization repositories keep normal scheduling.
+Shutdown, an explicit repair and a reader that needs the new index wake the
+timer. Every other direct publication keeps normal scheduling.
 Active builds still finish under the existing worker and sweep rules.
 A busy repository can therefore show pending browse indexes for longer.
 Foreground checkpoints and publication fencing are independent of this timer.
@@ -1105,6 +1459,9 @@ The correct response depends on the last durable action, not the last Rust funct
 | Marker confirmed absent | Unchanged | Roll back prepared heads and return rejection or failure |
 | Marker proven committed | Committed | Finish promotion; readiness may remain pending |
 | Marker cannot be classified | Unknown | Preserve transaction evidence; fail transport without false ref rejection |
+| Push log append refused | Unchanged | Authorize again and retry, or publish directly |
+| Push log append without an answer | Unknown until the session closes | Let the worker settle the log, then answer from the request's receipt. Fail transport if the owner changed |
+| Object storage unavailable after an append | Committed | Keep serving the live view; the worker retries |
 | Catalog or commit-graph maintenance | Committed | Log pending readiness and retry through authorized maintenance |
 | Client disconnect | Depends on boundary | Cancel worker, then drain it while it retains admission and fences |
 
@@ -1152,7 +1509,8 @@ The receive path layers independent bounds so one generous resource does not byp
 
 | Resource | Current bound |
 | --- | ---: |
-| Concurrent Git fetch, push, and LFS work | 4 per process |
+| Concurrent pushes | 4 to 64 per process, by memory |
+| Concurrent fetch, LFS and archive work | 4 to 64 per process, by memory |
 | Request, pack and graph limits | [Git receive limits](docs/git.md#apply-receive-limits) |
 | Pointer dependencies | 1,024 |
 | One dependency | Pointer-format and provider limits |
@@ -1180,6 +1538,7 @@ The design is backed by component, composition, provider, and independent-client
 | Snapshot-bound lookup | `FileIndexLookupSession::for_snapshot` | Later-generation isolation, scan budget, and retained-admission tests |
 | Combined Crab and LFS proof | `dependency_proof` and `LfsObjectStore` | Mixed pointer, deduplication, corruption, receipt bypass, and origin-only tests |
 | Authoritative LFS path locking | `receive_plan::changed_paths`, `crab-lfs::LfsLockManager`, and `receive::publish` | Raw-path unit cases, shared-guard HTTP test, and native change-and-revert rejection |
+| Logged push commit, order, recovery and authority | `receive::push_log` and the Repository Cell's `git_log` | `git_log_tests.rs`, `peer_e2e_tests/push_log.rs` with stock Git and held object storage, `organizations/tests/logged_pushes.rs` |
 | Leases and uncertain outcome | `crab-remote::publication` | Contention, durable-holder recovery, marker readback, and cancellation tests |
 | Journal and namespace gate | `crab-write::journal` | Conflicting sibling refs, atomic batches, compaction, and holder-safe cleanup tests |
 | Read readiness | `crab-write::generation` | Superseded state, missing proof, cancellation, catalog close, and repeated pass tests |
@@ -1226,7 +1585,7 @@ The current implementation does not satisfy these production claims:
 - **Visibility receipt reconstruction:** Missing journal or visibility evidence cannot yet be rebuilt from a durable verified receipt after restart. Standard Git locator sidecars are repaired from the verified canonical pack body during catalog maintenance; that repair does not replace the visibility proof.
 - **Active-active coexistence:** Versioned coordinator writers do not share the native journal namespace gate or commitment authority.
 - **Protected-view coexistence:** Protected receive publishes a complete manifest through another finalizer and needs explicit namespace and authority proof.
-- **Multi-instance non-transfer admission:** Interactive-read, application, and maintenance admission remain process-local. Long-running transfer admission is deployment-wide, but still needs provider-scale load qualification.
+- **Multi-instance admission:** Interactive-read, application, maintenance and transfer admission are process-local. A deployment-wide limit has to come from its ingress or replica count. Transfer slots assume 256 MiB each and still need load qualification with large repositories.
 - **Production scale:** The portable live gate qualifies one cross-replica
   rollout when an operator runs it, but no EKS/GKE/AKS receipt is checked in.
   It does not establish Kubernetes-size push throughput, temporary-disk sizing,
@@ -1240,7 +1599,7 @@ Do not solve these gaps with a raw manifest upload, journal-only endpoint, fabri
 Read these sources in order before changing the design:
 
 1. `crates/crab-server/src/git/receive/mod.rs`: HTTP admission, body spool, worker ownership, and public error mapping
-2. `crates/crab-server/src/git/receive/publish.rs`: policy, leases, snapshot recheck, upload, commit, and readiness
+2. `crates/crab-server/src/git/receive/publish.rs`: policy, leases, snapshot recheck, upload, commit, and readiness. `push_log/mod.rs` and `push_log/worker.rs` beside it commit logged pushes and install them later. Start with the end-to-end tests in `src/server/peer_e2e_tests/push_log.rs`
 3. `crates/crab-server/src/git/receive/validate.rs`: server-selected graph and pack limits
 4. `crates/crab-remote/src/prepare/mod.rs`: quarantine, graph validation, visibility, immutable upload, and artifact commitment
 5. `crates/crab-remote/src/publication.rs`: sorted leases, GC fences, renewal, uncertain outcomes, and readiness classification

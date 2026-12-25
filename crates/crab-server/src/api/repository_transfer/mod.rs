@@ -601,6 +601,7 @@ async fn decide(
         // The catalog holds the transfer even if this host cannot load it yet.
         action_sources::claim(&server, owned);
         installed.map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+        settings::Authority::settled().await;
     }
     Ok(Json(result))
 }

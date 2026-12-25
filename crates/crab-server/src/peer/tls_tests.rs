@@ -82,6 +82,24 @@ async fn listener_requires_mtls_and_exposes_the_verified_leaf_identity() {
     server.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn both_ends_of_a_peer_connection_send_small_writes_at_once() {
+    use axum::serve::Listener as _;
+
+    let files = IdentityFiles::generate();
+    let config = files.config(Url::parse("https://localhost:8789").unwrap());
+    let loaded = LoadedPeerTls::load(&config).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = loaded.client_identity();
+    let mut listener = loaded.listener(listener);
+    let (connected, (accepted, _)) =
+        tokio::join!(client.connect("127.0.0.1", port), listener.accept());
+    let connected = connected.unwrap();
+    let sockets = [connected.get_ref().0, accepted.stream.get_ref().0];
+    assert_eq!(sockets.map(|socket| socket.nodelay().unwrap()), [true; 2]);
+}
+
 fn encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

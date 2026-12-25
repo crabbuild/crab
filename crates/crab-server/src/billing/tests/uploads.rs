@@ -326,14 +326,18 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
     .unwrap();
     assert!(wire.len() < 4096);
     let original = wire.len() as u64;
-    let dir = Arc::new(
+    let reservation = Arc::new(
         h.server
-            .stage_upload(&repo, original, &h.server.cancellation)
+            .reserve_staging(
+                &repo,
+                original,
+                std::time::Duration::ZERO,
+                &h.server.cancellation,
+            )
             .await
             .unwrap(),
     );
-    std::fs::write(dir.path().join("receive"), &wire).unwrap();
-    let scratch = h.server.local_staging.scratch(dir.clone()).unwrap();
+    let scratch = h.server.local_staging.scratch(reservation.clone());
     let status = tokio::task::spawn_blocking(move || {
         let error = crab_git::incoming_pack::quarantine(
             std::io::Cursor::new(wire),
@@ -357,7 +361,7 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(dir.reserved_bytes(), original);
+    assert_eq!(reservation.bytes(), original);
     assert_eq!(
         billing
             .upload_limits(payer)
@@ -367,7 +371,7 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
             .reserved_bytes,
         original as i64
     );
-    drop(dir);
+    drop(reservation);
     drained(billing, payer).await;
     drop(repo);
     h.close().await;

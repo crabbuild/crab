@@ -157,7 +157,7 @@ pub(super) async fn verify_checkpoint_receipt(
                 .command::<Decide>(
                     repository.id,
                     crate::app::mutation_identity().unwrap(),
-                    (attempted.clone(), Default::default())
+                    (None, attempted.clone(), Default::default())
                 )
                 .await
                 .unwrap()
@@ -283,7 +283,7 @@ pub(super) async fn verify_checkpoint_receipt(
                 .command::<Decide>(
                     repository.id,
                     crate::app::mutation_identity().unwrap(),
-                    (attempted, Default::default())
+                    (None, attempted, Default::default())
                 )
                 .await
                 .unwrap()

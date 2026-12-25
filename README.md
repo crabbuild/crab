@@ -29,24 +29,33 @@ Developers use familiar clients without needing bucket credentials or the Crab C
 
 ## Try Crab Server locally
 
-Run this from the repository root with Docker Compose v2. The stack builds the
-server, starts a local RustFS object store, and creates a demo repository.
+Docker Compose starts Crab Server, its web UI and a private RustFS store.
+Keep this single-operator demo on loopback and use test data only.
+
+Starting with alpha.3, run the latest Crab Playground alpha from an empty
+directory with Docker Compose v5.8.1 or newer.
 
 ```sh
-docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
-git -c protocol.version=2 clone http://127.0.0.1:8788/git/crab/hello.git
+docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
 ```
 
-Open [crab/hello](http://127.0.0.1:8788/crab/hello) in the browser.
-The [local Compose guide](crates/crab-server/deploy/README.md#start-locally-with-docker-compose)
-covers configuration and shutdown.
+To stay on one release, use `:playground-2.0.0-alpha.3` instead.
 
-This demo trusts the local operator. For a team deployment, start with
-[sign-in](crates/crab-server/docs/sign-in.md) and the
-[deployment guide](crates/crab-server/deploy/README.md).
-**Qualified server releases remain blocked** pending
-[native Cellar qualification](crates/crab-server/CELLAR.md). To evaluate without
-a source build, [try a published alpha image](crates/crab-server/deploy/README.md#try-a-published-image).
+From a source checkout, run this instead with Compose 2.30+.
+
+```sh
+docker compose up -d --wait
+```
+
+Open [crab/hello](http://127.0.0.1:8788/crab/hello). Preview
+`observations.csv`, then compare `sample` with `main` to open a pull request.
+`docker compose -p crab-demo down` stops the demo and keeps your work.
+
+The [quickstart guide](crates/crab-server/deploy/README.md#try-a-published-image)
+covers an empty stack, [local test users](crates/crab-server/deploy/README.md#test-with-local-users)
+and verification. For a team, configure [sign-in](crates/crab-server/docs/sign-in.md)
+and follow the [deployment guide](crates/crab-server/deploy/README.md).
+Qualified releases await [native Cellar qualification](crates/crab-server/CELLAR.md).
 
 ## Work with your existing tools
 

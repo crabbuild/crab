@@ -1,10 +1,10 @@
 //! Private, bounded quarantine for incoming SHA-1 Git packs.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    collections::{BTreeMap, HashMap},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -15,15 +15,51 @@ use gix_object::Kind;
 use gix_pack::data::entry::Header;
 use sha1::{Digest, Sha1};
 
-use crate::delta;
+use crate::{delta, object_check::Node, pointer_detect::PointerKind};
 
+mod kept;
 mod prepared;
+mod resolve;
 pub(crate) mod scratch;
+use kept::{ClientPack, KeptPack};
 pub use prepared::{ExternalDeltaBase, PreparePackError, PreparedPack};
-pub use scratch::{ScratchAdmission, ScratchError, ScratchSpace};
+use resolve::{Base, Entry, Quarantine};
+pub use scratch::{ScratchAdmission, ScratchBody, ScratchError, ScratchSpace};
 use scratch::{ScratchDirectory, ScratchFile};
 
 type Result<T> = std::result::Result<T, IncomingPackError>;
+
+/// Memory for the parsed history and for the trees of one incoming pack. Validation
+/// reads the objects beyond it again, so this bounds the memory of large pushes
+/// without limiting them. It needs each commit several times, and most trees twice.
+const MAX_HISTORY: usize = 64 * 1024 * 1024;
+const MAX_TREES: usize = 16 * 1024 * 1024;
+
+/// A tree that takes more than this part of the memory that is left is not kept in it.
+/// Otherwise the versions of a few large directories would displace all the small ones.
+const PARSED_SHARE: usize = 1024;
+
+/// Objects that take more room than this together stay in the client's pack.
+/// Without its deltas, a whole history takes ten times the room or more. The
+/// objects of a smaller push are stored in full, so each is one read away.
+const MAX_REWRITTEN: u64 = 1024 * 1024;
+
+/// The longest delta chain that is stored as it came. Git makes chains of up to
+/// 50 deltas unless told otherwise. A read follows one of them step by step.
+const MAX_KEPT_DEPTH: u32 = 64;
+
+/// How many objects of the largest size such a chain may hold. A read builds each
+/// object of the chain, and has a limit for all that it inflates.
+const MAX_KEPT_CHAIN: u64 = 8;
+
+/// Longest pack entry for `bytes` of an object or delta.
+///
+/// Zlib makes data that it can't compress a little longer. A push keeps such entries,
+/// so readers have to allow for them.
+#[must_use]
+pub const fn longest_entry(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 8).saturating_add(1024)
+}
 
 /// Resource bounds enforced before accepting incoming objects.
 #[derive(Clone, Copy, Debug)]
@@ -40,16 +76,10 @@ impl ScratchAdmission for ReceiveLimits {
     fn resize(&self, bytes: u64) -> std::result::Result<(), ScratchError> {
         // Generated and standalone inputs have finite mechanics bounds. Hosts
         // with a shared disk ledger supply that admission instead.
-        let objects = u64::from(self.max_objects);
-        let sidecars = crate::max_pack_index_size(objects)
-            .and_then(|index| index.checked_add(crate::pack_reverse_index_size(objects)?))
-            .and_then(|indexes| indexes.checked_add(crate::max_pack_kind_metadata_size(objects)?))
-            .ok_or(ScratchError::Overflow)?;
         let capacity = self
             .max_pack_bytes
             .saturating_mul(2)
-            .saturating_add(self.max_inflated_bytes.saturating_mul(2))
-            .saturating_add(sidecars);
+            .saturating_add(self.max_inflated_bytes.saturating_mul(2));
         capacity.resize(bytes)
     }
 }
@@ -174,9 +204,64 @@ pub struct IncomingObject {
     pub oid: ObjectId,
     pub kind: Kind,
     pub size: usize,
+    /// Place in the spool, or the entry of a kept pack.
     offset: u64,
     prefix_delta_base: Option<ObjectId>,
     verified_data: Option<Bytes>,
+    /// Supplied by the authorized base lookup instead of the client.
+    pub(crate) base: bool,
+    pub(crate) parsed: Parsed,
+}
+
+/// What parsing an object found while its bytes were at hand.
+#[derive(Clone)]
+pub(crate) enum Parsed {
+    /// Unparsed, or against an object rule. Validation parses it and reports which.
+    /// Generated objects start here, since a caller that only packs them never asks.
+    Pending,
+    /// A valid object other than a blob that memory has no room for.
+    Dropped,
+    Retained(Arc<Node>),
+}
+
+/// Parses received objects within a memory allowance.
+struct Parser {
+    plain_blob: Option<Arc<Node>>,
+    trees: usize,
+    /// Room for commits and tags. A small pack can expand to commits that
+    /// repeat a parent millions of times.
+    history: usize,
+}
+
+impl Parser {
+    fn new() -> Self {
+        Self {
+            plain_blob: None,
+            trees: MAX_TREES,
+            history: MAX_HISTORY,
+        }
+    }
+
+    fn parse(&mut self, kind: Kind, data: &Bytes) -> Parsed {
+        let Ok(node) = Node::parse(kind, data, |_| data.clone()) else {
+            return Parsed::Pending;
+        };
+        if kind == Kind::Blob && matches!(node.pointer, PointerKind::NotAPointer) {
+            let shared = self.plain_blob.get_or_insert_with(|| Arc::new(node));
+            return Parsed::Retained(Arc::clone(shared));
+        }
+        let bytes = node.retained_bytes();
+        let (room, share) = match kind {
+            Kind::Blob => return Parsed::Retained(Arc::new(node)),
+            Kind::Tree => (&mut self.trees, PARSED_SHARE),
+            Kind::Commit | Kind::Tag => (&mut self.history, 1),
+        };
+        if bytes > *room / share {
+            return Parsed::Dropped;
+        }
+        *room -= bytes;
+        Parsed::Retained(Arc::new(node))
+    }
 }
 
 impl std::fmt::Debug for IncomingObject {
@@ -198,20 +283,30 @@ impl std::fmt::Debug for IncomingObject {
 /// pointer payloads still need storage proof. No canonical repository data is written.
 pub struct IncomingPack {
     directory: ScratchDirectory,
+    decoded: Decoded,
     objects: BTreeMap<ObjectId, IncomingObject>,
     received_objects: u32,
-    generated: Option<BTreeMap<ObjectId, Bytes>>,
+}
+
+/// The bytes of every object.
+enum Decoded {
+    /// Received objects at their offsets.
+    Received(ScratchBody),
+    /// The pack that a client sent.
+    Kept(Box<KeptPack>),
+    Generated(BTreeMap<ObjectId, Bytes>),
 }
 
 impl IncomingPack {
     /// Create an empty quarantine for a receive request containing only deletions.
-    pub fn empty(space: &ScratchSpace) -> Result<Self> {
-        Ok(Self {
-            directory: space.directory(space.path(), "crab-empty-")?,
+    #[must_use]
+    pub fn empty(space: &ScratchSpace) -> Self {
+        Self {
+            directory: space.directory(space.path(), "crab-empty-"),
+            decoded: Decoded::Generated(BTreeMap::new()),
             objects: BTreeMap::new(),
             received_objects: 0,
-            generated: None,
-        })
+        }
     }
 
     /// Retain trusted generated objects for canonical pack preparation.
@@ -278,7 +373,7 @@ impl IncomingPack {
         C: Fn() -> bool,
     {
         let space = ScratchSpace::new(directory, limits);
-        let directory = space.directory(space.path(), "crab-generated-")?;
+        let directory = space.directory(space.path(), "crab-generated-");
         let mut generated = BTreeMap::new();
         let mut stored = BTreeMap::new();
         let mut decoded_bytes = 0_u64;
@@ -311,6 +406,8 @@ impl IncomingPack {
                     offset,
                     prefix_delta_base,
                     verified_data,
+                    base: false,
+                    parsed: Parsed::Pending,
                 },
             );
             generated.insert(oid, data);
@@ -319,9 +416,9 @@ impl IncomingPack {
             u32::try_from(stored.len()).map_err(|_| IncomingPackError::Limit("object count"))?;
         Ok(Self {
             directory,
+            decoded: Decoded::Generated(generated),
             objects: stored,
             received_objects,
-            generated: Some(generated),
         })
     }
 
@@ -342,58 +439,32 @@ impl IncomingPack {
 
     /// Reads an object from this quarantine; unknown identities return `None`.
     pub fn read_object(&self, oid: &ObjectId) -> Result<Option<BaseObject>> {
-        self.objects
-            .get(oid)
-            .map(|object| {
-                let data = if let Some(generated) = &self.generated {
-                    generated
-                        .get(oid)
-                        .ok_or(IncomingPackError::Invalid("generated object missing"))?
-                        .to_vec()
-                } else {
-                    let mut file = File::open(self.directory.path().join("objects"))?;
-                    read_region(&mut file, object.offset, object.size)?
-                };
-                Ok(BaseObject {
-                    kind: object.kind,
-                    data,
-                })
-            })
-            .transpose()
+        let Some(object) = self.objects.get(oid) else {
+            return Ok(None);
+        };
+        Ok(Some(BaseObject {
+            kind: object.kind,
+            data: self.read(object)?.into(),
+        }))
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Base {
-    Offset(u64),
-    Oid(ObjectId),
-}
-
-struct Entry {
-    pack_offset: u64,
-    spool_offset: u64,
-    size: usize,
-    kind: Option<Kind>,
-    base: Option<Base>,
-}
-
-#[derive(Clone)]
-struct Resolved {
-    object: IncomingObject,
-    depth: u32,
-}
-
-struct Quarantine<C> {
-    entries: Vec<Entry>,
-    inflated: ScratchFile,
-    decoded: ScratchFile,
-    objects: BTreeMap<ObjectId, IncomingObject>,
-    known: HashMap<Base, Resolved>,
-    waiting: HashMap<Base, Vec<usize>>,
-    ready: VecDeque<usize>,
-    limits: ReceiveLimits,
-    inflated_bytes: u64,
-    cancelled: C,
+    /// Returns the bytes of an object. Those from a file are verified again.
+    pub(crate) fn read(&self, object: &IncomingObject) -> Result<Bytes> {
+        let start = object.offset as usize;
+        let data = match &self.decoded {
+            Decoded::Received(ScratchBody::Memory(bytes)) => {
+                let data = bytes.get(start..start + object.size);
+                data.map(|data| bytes.slice_ref(data))
+            }
+            Decoded::Received(body) => {
+                let data = read_region(&mut body.open()?, object.offset, object.size)?;
+                (object_id(object.kind, &data) == object.oid).then(|| data.into())
+            }
+            Decoded::Kept(pack) => Some(pack.read(start, object.kind)?),
+            Decoded::Generated(objects) => objects.get(&object.oid).cloned(),
+        };
+        data.ok_or(IncomingPackError::Invalid("object bytes are gone"))
+    }
 }
 
 /// Copies and verifies one complete pack, then resolves its delta graph in quarantine.
@@ -401,6 +472,8 @@ struct Quarantine<C> {
 /// The scratch space must exist on the caller's temporary volume. `lookup` is
 /// called only for unresolved ref-delta bases after in-pack objects are exhausted;
 /// it must enforce repository visibility and its own I/O and allocation bounds.
+/// Validation treats every returned base as proven, so return one only under the
+/// same proof as [`crate::receive_plan::GraphSource::trusted_kinds`].
 /// The returned bytes are independently checked against the requested Git OID.
 /// Call on a blocking worker; `cancelled` is checked between bounded chunks and
 /// delta instructions. The reader and lookup must provide their own I/O deadlines.
@@ -419,8 +492,8 @@ where
     )
         -> std::result::Result<Option<BaseObject>, Box<dyn std::error::Error + Send + Sync>>,
 {
-    let directory = space.directory(space.path(), "crab-receive-")?;
-    let mut pack = directory.create("incoming.pack")?;
+    let received = space.directory(space.path(), "crab-receive-");
+    let mut pack = received.create("incoming.pack");
     let started = Instant::now();
     let size = copy_pack(reader, &mut pack, limits.max_pack_bytes, &cancelled)?;
     tracing::info!(
@@ -429,10 +502,9 @@ where
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git quarantine phase completed"
     );
-    drop(pack);
-    let mut pack = File::open(directory.path().join("incoming.pack"))?;
+    pack.rewind()?;
     let started = Instant::now();
-    verify_checksum(&mut pack, size, &cancelled)?;
+    let checksum = verify_checksum(&mut pack, size, &cancelled)?;
     tracing::info!(
         phase = "checksum",
         bytes = size,
@@ -449,36 +521,28 @@ where
     if count > limits.max_objects {
         return Err(IncomingPackError::Limit("object count"));
     }
-    let mut state = Quarantine {
-        entries: Vec::new(),
-        inflated: directory.create("inflated")?,
-        decoded: directory.create("objects")?,
-        objects: BTreeMap::new(),
-        known: HashMap::new(),
-        waiting: HashMap::new(),
-        ready: VecDeque::new(),
-        limits,
-        inflated_bytes: 0,
-        cancelled,
-    };
+    // The spools go away with the quarantine. A kept pack can outlive it.
+    let directory = space.directory(space.path(), "crab-objects-");
+    let mut state = Quarantine::new(&directory, limits, cancelled);
     // Exclude the trailer from decompression. A valid checksum alone does not
     // prove the declared entry count or the boundary of the last zlib stream.
     let mut input = BufReader::new(pack.take(size - 20 - 12));
     let mut offset = 12;
-    let mut offsets = std::collections::HashSet::new();
+    let mut inflated = 0;
+    let mut inflater = Inflater::new();
     let started = Instant::now();
     for _ in 0..count {
         state.check()?;
-        let entry = read_header(&mut input, offset)?;
-        let kind = entry.header.as_kind();
+        let mut crc32 = crc32fast::Hasher::new();
+        let entry = read_header(&mut input, offset, &mut crc32)?;
         let base = match entry.header {
             Header::OfsDelta { base_distance } => {
-                let base_offset = Header::verified_base_pack_offset(offset, base_distance)
-                    .filter(|base| offsets.contains(base))
+                let base = Header::verified_base_pack_offset(offset, base_distance)
+                    .and_then(|base| state.entry_at(base))
                     .ok_or(IncomingPackError::Invalid(
                         "offset delta does not point to an entry",
                     ))?;
-                Some(Base::Offset(base_offset))
+                Some(Base::Entry(base))
             }
             Header::RefDelta { base_id } => Some(Base::Oid(base_id)),
             _ => None,
@@ -489,27 +553,17 @@ where
             return Err(IncomingPackError::Limit("object size"));
         }
         state.charge(entry.decompressed_size)?;
-        let spool_offset = state.inflated.stream_position()?;
-        let compressed_bytes = copy_inflated(
+        let compressed_bytes = inflater.copy(
             &mut input,
             &mut state.inflated,
+            &mut crc32,
             entry_size,
             &state.cancelled,
         )?;
-        let index = state.entries.len();
-        if let Some(base) = base {
-            state.waiting.entry(base).or_default().push(index);
-        } else {
-            state.ready.push_back(index);
-        }
-        state.entries.push(Entry {
-            pack_offset: offset,
-            spool_offset,
-            size: entry_size,
-            kind,
-            base,
-        });
-        offsets.insert(offset);
+        let kind = entry.header.as_kind();
+        let received = Entry::new(offset, crc32.finalize(), inflated, entry_size, kind);
+        state.add(received, base)?;
+        inflated += entry_size as u64;
         offset = entry
             .data_offset
             .checked_add(compressed_bytes)
@@ -521,6 +575,7 @@ where
             "entry count or trailing data mismatch",
         ));
     }
+    state.inflated.flush()?;
     tracing::info!(
         phase = "inflate",
         objects = count,
@@ -529,43 +584,23 @@ where
         "Git quarantine phase completed"
     );
     let started = Instant::now();
-    loop {
-        while let Some(index) = state.ready.pop_front() {
-            state.resolve(index)?;
-        }
-        if state.waiting.is_empty() {
-            break;
-        }
+    state.decode_all()?;
+    while !state.waiting.is_empty() {
         // A ref delta can refer forward within the pack. Only now is it safe
         // to request external bases without mistaking a later entry for one.
-        let unresolved = state
-            .waiting
-            .keys()
-            .filter_map(|base| match base {
-                Base::Oid(oid) => Some(*oid),
-                Base::Offset(_) => None,
-            })
-            .collect::<Vec<_>>();
+        let mut unresolved = state.waiting.keys().copied().collect::<Vec<_>>();
+        unresolved.sort_unstable();
         let mut found = false;
         for oid in &unresolved {
             state.check()?;
-            if !state.waiting.contains_key(&Base::Oid(*oid)) {
+            // An earlier base can yield further ones, which then need no lookup.
+            if !state.waiting.contains_key(oid) {
                 continue;
             }
             let object = lookup(oid)
                 .map_err(|source| IncomingPackError::BaseLookup { oid: *oid, source })?;
             let Some(object) = object else { continue };
-            if object.data.len() > limits.max_object_bytes {
-                return Err(IncomingPackError::Limit("external base size"));
-            }
-            state.charge(object.data.len() as u64)?;
-            if object_id(object.kind, &object.data) != *oid {
-                return Err(IncomingPackError::Invalid(
-                    "external base identity mismatch",
-                ));
-            }
-            let resolved = state.store(object.kind, &object.data, 0)?;
-            state.wake(Base::Oid(*oid), resolved);
+            state.decode_from(*oid, object)?;
             found = true;
         }
         if !found {
@@ -582,96 +617,33 @@ where
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git quarantine phase completed"
     );
+    // Version 3 differs in name only, but no Git writes it.
+    let (decoded, objects) = if header[7] == 2 && state.can_keep(count as usize, size - 20) {
+        let pack = ClientPack {
+            directory: received,
+            body: input.into_inner().into_inner().finish()?,
+            size,
+            checksum,
+        };
+        let (pack, objects) = state.keep(pack, count as usize)?;
+        (Decoded::Kept(Box::new(pack)), objects)
+    } else {
+        let (body, objects) = state.spool_all()?;
+        (Decoded::Received(body), objects)
+    };
     Ok(IncomingPack {
         directory,
-        objects: state.objects,
+        decoded,
+        objects,
         received_objects: count,
-        generated: None,
     })
 }
 
-impl<C: Fn() -> bool> Quarantine<C> {
-    fn check(&self) -> Result<()> {
-        check(&self.cancelled)
-    }
-
-    fn charge(&mut self, bytes: u64) -> Result<()> {
-        self.inflated_bytes = self
-            .inflated_bytes
-            .checked_add(bytes)
-            .filter(|total| *total <= self.limits.max_inflated_bytes)
-            .ok_or(IncomingPackError::Limit("total inflated bytes"))?;
-        Ok(())
-    }
-
-    fn store(&mut self, kind: Kind, data: &[u8], depth: u32) -> Result<Resolved> {
-        let oid = object_id(kind, data);
-        if let Some(object) = self.objects.get(&oid) {
-            return Ok(Resolved {
-                object: object.clone(),
-                depth,
-            });
-        }
-        if self.objects.len() >= self.limits.max_objects as usize {
-            return Err(IncomingPackError::Limit(
-                "object count including thin bases",
-            ));
-        }
-        let offset = self.decoded.seek(SeekFrom::End(0))?;
-        self.decoded.write_all(data)?;
-        let object = IncomingObject {
-            oid,
-            kind,
-            size: data.len(),
-            offset,
-            prefix_delta_base: None,
-            verified_data: None,
-        };
-        self.objects.insert(oid, object.clone());
-        Ok(Resolved { object, depth })
-    }
-
-    fn wake(&mut self, base: Base, resolved: Resolved) {
-        self.known.insert(base, resolved);
-        if let Some(children) = self.waiting.remove(&base) {
-            self.ready.extend(children);
-        }
-    }
-
-    fn resolve(&mut self, index: usize) -> Result<()> {
-        self.check()?;
-        let entry = &self.entries[index];
-        let offset = entry.pack_offset;
-        let data = read_region(&mut self.inflated, entry.spool_offset, entry.size)?;
-        let resolved = if let Some(base) = entry.base {
-            let base = self
-                .known
-                .get(&base)
-                .cloned()
-                .ok_or(IncomingPackError::Invalid("missing resolved base"))?;
-            let depth = base
-                .depth
-                .checked_add(1)
-                .filter(|depth| *depth <= self.limits.max_delta_depth)
-                .ok_or(IncomingPackError::Limit("delta depth"))?;
-            let program = delta::parse(&data, self.limits.max_object_bytes)?;
-            self.charge(program.result_size as u64)?;
-            let bytes = read_region(&mut self.decoded, base.object.offset, base.object.size)?;
-            let reconstructed = delta::apply(&bytes, program, &self.cancelled)?;
-            self.store(base.object.kind, &reconstructed, depth)?
-        } else {
-            let kind = entry
-                .kind
-                .ok_or(IncomingPackError::Invalid("missing object kind"))?;
-            self.store(kind, &data, 0)?
-        };
-        self.wake(Base::Offset(offset), resolved.clone());
-        self.wake(Base::Oid(resolved.object.oid), resolved);
-        Ok(())
-    }
-}
-
-fn read_header(input: &mut impl Read, offset: u64) -> Result<gix_pack::data::Entry> {
+fn read_header(
+    input: &mut impl Read,
+    offset: u64,
+    crc32: &mut crc32fast::Hasher,
+) -> Result<gix_pack::data::Entry> {
     struct Capture<'a, R> {
         input: &'a mut R,
         bytes: Vec<u8>,
@@ -705,6 +677,7 @@ fn read_header(input: &mut impl Read, offset: u64) -> Result<gix_pack::data::Ent
     if canonical != captured.bytes {
         return Err(IncomingPackError::Invalid("non-canonical pack header"));
     }
+    crc32.update(&canonical);
     Ok(entry)
 }
 
@@ -758,7 +731,11 @@ fn copy_pack(
     Ok(size)
 }
 
-fn verify_checksum(file: &mut File, size: u64, cancelled: &impl Fn() -> bool) -> Result<()> {
+fn verify_checksum(
+    file: &mut impl Read,
+    size: u64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<ObjectId> {
     let mut remaining = size - 20;
     let mut hash = Sha1::new();
     let mut buffer = [0; 64 * 1024];
@@ -775,44 +752,63 @@ fn verify_checksum(file: &mut File, size: u64, cancelled: &impl Fn() -> bool) ->
     if hash.finalize()[..] != trailer {
         return Err(IncomingPackError::Invalid("pack checksum mismatch"));
     }
-    Ok(())
+    Ok(ObjectId::Sha1(trailer))
 }
 
-fn copy_inflated(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-    expected: usize,
-    cancelled: &impl Fn() -> bool,
-) -> Result<u64> {
-    let mut decoder = Decompress::new(true);
-    let mut remaining = expected;
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        check(cancelled)?;
-        let compressed = input.fill_buf()?;
-        if compressed.is_empty() {
-            return Err(IncomingPackError::Invalid("truncated zlib stream"));
+/// Inflates one entry after another without setting up its state again.
+struct Inflater {
+    decoder: Decompress,
+    buffer: Vec<u8>,
+}
+
+impl Inflater {
+    fn new() -> Self {
+        Self {
+            decoder: Decompress::new(true),
+            buffer: vec![0; 64 * 1024],
         }
-        let before_in = decoder.total_in();
-        let before_out = decoder.total_out();
-        let status = decoder.decompress(compressed, &mut buffer, FlushDecompress::None)?;
-        let consumed = (decoder.total_in() - before_in) as usize;
-        let produced = (decoder.total_out() - before_out) as usize;
-        input.consume(consumed);
-        remaining = remaining
-            .checked_sub(produced)
-            .ok_or(IncomingPackError::Invalid(
-                "inflated entry exceeds declared size",
-            ))?;
-        output.write_all(&buffer[..produced])?;
-        if status == Status::StreamEnd {
-            if remaining != 0 {
-                return Err(IncomingPackError::Invalid("truncated inflated entry"));
+    }
+
+    /// Writes the inflated data of one entry. Returns its compressed size.
+    fn copy(
+        &mut self,
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+        crc32: &mut crc32fast::Hasher,
+        expected: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<u64> {
+        let Self { decoder, buffer } = self;
+        decoder.reset(true);
+        let mut remaining = expected;
+        loop {
+            check(cancelled)?;
+            let compressed = input.fill_buf()?;
+            if compressed.is_empty() {
+                return Err(IncomingPackError::Invalid("truncated zlib stream"));
             }
-            return Ok(decoder.total_in());
-        }
-        if consumed == 0 && produced == 0 {
-            return Err(IncomingPackError::Invalid("zlib stream made no progress"));
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let status = decoder.decompress(compressed, buffer, FlushDecompress::None)?;
+            let consumed = (decoder.total_in() - before_in) as usize;
+            let produced = (decoder.total_out() - before_out) as usize;
+            crc32.update(&compressed[..consumed]);
+            input.consume(consumed);
+            remaining = remaining
+                .checked_sub(produced)
+                .ok_or(IncomingPackError::Invalid(
+                    "inflated entry exceeds declared size",
+                ))?;
+            output.write_all(&buffer[..produced])?;
+            if status == Status::StreamEnd {
+                if remaining != 0 {
+                    return Err(IncomingPackError::Invalid("truncated inflated entry"));
+                }
+                return Ok(decoder.total_in());
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(IncomingPackError::Invalid("zlib stream made no progress"));
+            }
         }
     }
 }

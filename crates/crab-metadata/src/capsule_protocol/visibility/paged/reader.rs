@@ -107,9 +107,8 @@ impl CapsuleVisibilityReader {
 
     pub(crate) fn coalesce_transition(&mut self, remaining: &mut u64) {
         // Include the descriptor so the later full-section hash check can
-        // reuse the header read. Keep large and shared edits paged.
-        if self.ref_count() == 1
-            && self.length <= (crate::pages::TARGET_BYTES / 2) as u64
+        // reuse the header read. Keep large edits paged.
+        if self.length <= (crate::pages::TARGET_BYTES / 2) as u64
             && self.length <= self.maximum.min(*remaining)
         {
             *remaining -= self.length;
@@ -185,6 +184,32 @@ impl CapsuleVisibilityReader {
             .pop()
             .flatten()
             .ok_or_else(|| corrupt("required visibility ref is absent"))?;
+        self.set(store, &row, direction, &mut work).await
+    }
+
+    /// Read one change set of an edit whose header came from this reader.
+    pub(crate) async fn changed(
+        &self,
+        store: &Store,
+        header: &VisibilityEditHeader,
+        direction: VisibilityChange,
+    ) -> Result<Vec<[u8; 20]>> {
+        self.set(
+            store,
+            header,
+            direction,
+            &mut PageWork::new(self.maximum, 0),
+        )
+        .await
+    }
+
+    async fn set(
+        &self,
+        store: &Store,
+        row: &VisibilityEditHeader,
+        direction: VisibilityChange,
+        work: &mut PageWork,
+    ) -> Result<Vec<[u8; 20]>> {
         if let (Some(descriptor), Some(sets)) = (&self.descriptor.shared, &row.shared) {
             let reader = shared::Reader::new(
                 store,
@@ -200,13 +225,13 @@ impl CapsuleVisibilityReader {
                         VisibilityChange::Added => sets.added.as_ref(),
                         VisibilityChange::Removed => sets.removed.as_ref(),
                     },
-                    &mut work,
+                    work,
                 )
                 .await;
         }
         let root = match direction {
-            VisibilityChange::Added => row.added,
-            VisibilityChange::Removed => row.removed,
+            VisibilityChange::Added => &row.added,
+            VisibilityChange::Removed => &row.removed,
         };
         let Some(root) = root else {
             return Ok(Vec::new());
@@ -225,9 +250,9 @@ impl CapsuleVisibilityReader {
                 &self.path,
                 0,
                 self.offset..end,
-                &root,
+                root,
                 Kind::VisibilityChanges,
-                &mut work,
+                work,
             )
             .await?
             .into_iter()

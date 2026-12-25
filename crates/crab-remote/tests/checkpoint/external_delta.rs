@@ -49,10 +49,10 @@ fn dependent_blob_pack(base: &[u8], target: &[u8]) -> (String, CapsuleGitPack) {
         .unwrap();
     assert_eq!(prepared.external_delta_bases(), &[base_oid]);
     let pack = CapsuleGitPack::new_with_external_delta_bases(
-        Bytes::from(std::fs::read(prepared.pack_path()).unwrap()),
-        Bytes::from(std::fs::read(prepared.index_path()).unwrap()),
-        Bytes::from(std::fs::read(prepared.reverse_path()).unwrap()),
-        Bytes::from(std::fs::read(prepared.kinds_path()).unwrap()),
+        prepared.body().read().unwrap(),
+        prepared.index().clone(),
+        prepared.reverse_index().clone(),
+        prepared.kinds().clone(),
         prepared.git_sha1().to_string(),
         u64::from(prepared.object_count()),
         vec![base_oid.to_string()],

@@ -5,16 +5,17 @@ use std::time::Duration;
 use crab_metadata::git_object_locator::{
     GitObjectCatalogIdentity, GitObjectLocatorSession, GitObjectLookup, GitPackInventoryEntry,
 };
-use crab_metadata::manifest_store::read_bulk_pack_list_with_limit;
+use crab_metadata::manifest_store::{RepositorySnapshot, read_bulk_pack_list_with_limit};
 use crab_storage::{Store, StoreLayout};
 use crab_xet::hash::MerkleHash;
 use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
 
 use crate::commit_graph::CommitGraphIndex;
+use crate::inventory::PackInventory;
 use crate::operation::finish_with_close;
 use crate::reader::{ReaderLimits, RemoteGitReader, SnapshotLookupSources};
-use crate::state::RepositoryState;
+use crate::state::{ManifestBinding, RepositoryState};
 use crate::{
     BudgetDimension, CorruptionStage, Error, HeadReference, OperationContext, OperationKind,
     RemoteGitRuntime, RemoteGitSnapshot, RepositoryRef, RepositoryRefs, RepositoryStateError,
@@ -63,6 +64,23 @@ impl RepositoryIdentity {
     #[must_use]
     pub const fn placement_generation(&self) -> u64 {
         self.placement_generation
+    }
+
+    /// The view of this placement that one capture pinned.
+    pub(crate) fn captured(self, snapshot_digest: &str) -> Self {
+        Self {
+            snapshot_digest: Some(Arc::from(snapshot_digest)),
+            ..self
+        }
+    }
+
+    /// The same placement without the view that one capture pinned.
+    #[must_use]
+    pub fn placement(&self) -> Self {
+        Self {
+            snapshot_digest: None,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn hash_cache_identity(&self, hash: &mut blake3::Hasher) {
@@ -126,6 +144,19 @@ impl Default for ObjectLimits {
             max_path_state_bytes: crab_metadata::path_state::DEFAULT_MAX_PATH_STATE_BYTES,
             max_delta_depth: 128,
             max_tag_depth: 32,
+        }
+    }
+}
+
+impl ObjectLimits {
+    /// Limits that admit every object of up to `bytes`, however badly it compresses.
+    #[must_use]
+    pub fn for_objects_of(bytes: u64) -> Self {
+        Self {
+            max_packed_entry_bytes: crab_git::incoming_pack::longest_entry(bytes),
+            max_inflated_entry_bytes: bytes,
+            max_object_bytes: bytes,
+            ..Self::default()
         }
     }
 }
@@ -328,8 +359,23 @@ impl OperationContext {
     }
 }
 
+/// Refs and packs of one captured state, which the caller has authenticated.
+pub struct CapturedRepository<'a> {
+    /// Names exactly these refs and packs, as 64 hexadecimal digits.
+    ///
+    /// Caches outlive a repository handle. States that differ must never share
+    /// a digest, or a cached miss would hide an object that a later state has.
+    pub digest: String,
+    /// Generation of the captured root.
+    pub generation: u64,
+    pub refs: RepositoryRefs,
+    pub packs: Arc<PackInventory>,
+    /// The snapshot of this state that attached derived indexes name.
+    pub snapshot: Option<&'a RepositorySnapshot>,
+}
+
 #[derive(Default)]
-struct SnapshotOpen {
+struct Opening {
     lookup_catalog_identity: Option<GitObjectCatalogIdentity>,
     lookup_sources: SnapshotLookupSources,
     read_admission: Option<Arc<dyn crab_storage::ReadAdmission>>,
@@ -350,26 +396,27 @@ impl RemoteGitRepository {
         options: RepositoryOptions,
         cancellation: &CancellationToken,
     ) -> Result<Self> {
-        Self::from_snapshot_parts(
+        let packs = PackInventory::from_entries(parse_inventory(&snapshot.journal.packs)?);
+        Self::open(
             layout,
-            snapshot,
+            CapturedRepository::from_snapshot(snapshot, packs)?,
             identity,
             runtime,
             options,
             cancellation,
-            SnapshotOpen::default(),
+            Opening::default(),
         )
         .await
     }
 
-    /// Open a snapshot with authenticated lookup data and immutable pack sources.
+    /// Open a captured state with authenticated lookup data.
     ///
     /// Capsule readers validate source descriptors, locators, and object-to-member
-    /// admission before calling this. Source and preferred-index identities must
-    /// belong to the pinned inventory; invalid bindings fail repository opening.
-    pub async fn from_snapshot_with_lookup_sources(
+    /// admission before calling this. An object index needs the snapshot that it
+    /// names; one that does not match it fails repository opening.
+    pub async fn from_captured(
         layout: StoreLayout<Store>,
-        snapshot: &crab_metadata::manifest_store::RepositorySnapshot,
+        captured: CapturedRepository<'_>,
         identity: RepositoryIdentity,
         runtime: Arc<RemoteGitRuntime>,
         options: RepositoryOptions,
@@ -377,14 +424,14 @@ impl RemoteGitRepository {
         cancellation: &CancellationToken,
         opening_admission: Option<Arc<dyn crab_storage::ReadAdmission>>,
     ) -> Result<Self> {
-        Self::from_snapshot_parts(
+        Self::open(
             layout,
-            snapshot,
+            captured,
             identity,
             runtime,
             options,
             cancellation,
-            SnapshotOpen {
+            Opening {
                 lookup_sources,
                 read_admission: opening_admission,
                 ..Default::default()
@@ -408,40 +455,47 @@ impl RemoteGitRepository {
     ) -> Result<Self> {
         check_cancelled(cancellation)?;
         check_cancelled(&runtime.background_cancellation())?;
-        let catalog_tail = snapshot_catalog_tail(&layout, snapshot, cancellation).await?;
-        let (catalog_identity, lookup_sources) = match catalog_tail {
-            Some((identity, packs)) => (
-                Some(identity),
-                SnapshotLookupSources::default().with_preferred_pack_indexes(packs),
-            ),
-            None => (None, SnapshotLookupSources::default()),
+        let mut packs = PackInventory::from_entries(parse_inventory(&snapshot.journal.packs)?);
+        let catalog = snapshot_catalog_tail(&layout, &packs, cancellation).await?;
+        let lookup_catalog_identity = match catalog {
+            Some((identity, tail)) => {
+                packs.prefer(tail)?;
+                Some(identity)
+            }
+            None => None,
         };
-        Self::from_snapshot_parts(
+        Self::open(
             layout,
-            snapshot,
+            CapturedRepository::from_snapshot(snapshot, packs)?,
             identity,
             runtime,
             options,
             cancellation,
-            SnapshotOpen {
-                lookup_catalog_identity: catalog_identity,
-                lookup_sources,
+            Opening {
+                lookup_catalog_identity,
                 ..Default::default()
             },
         )
         .await
     }
 
-    async fn from_snapshot_parts(
+    async fn open(
         layout: StoreLayout<Store>,
-        snapshot: &crab_metadata::manifest_store::RepositorySnapshot,
-        mut identity: RepositoryIdentity,
+        captured: CapturedRepository<'_>,
+        identity: RepositoryIdentity,
         runtime: Arc<RemoteGitRuntime>,
         options: RepositoryOptions,
         cancellation: &CancellationToken,
-        opening: SnapshotOpen,
+        opening: Opening,
     ) -> Result<Self> {
-        let SnapshotOpen {
+        let CapturedRepository {
+            digest,
+            generation,
+            mut refs,
+            packs,
+            snapshot,
+        } = captured;
+        let Opening {
             lookup_catalog_identity,
             lookup_sources,
             read_admission,
@@ -449,12 +503,7 @@ impl RemoteGitRepository {
         RepositoryOptions::new(options.object_limits(), options.operation_limits())?;
         check_cancelled(cancellation)?;
         check_cancelled(&runtime.background_cancellation())?;
-        lookup_sources.validate_object_index(&layout, snapshot)?;
-        let entries = snapshot
-            .journal
-            .packs
-            .len()
-            .saturating_add(snapshot.journal.refs.len()) as u64;
+        let entries = packs.len().saturating_add(refs.entries.len()) as u64;
         if entries > options.operation_limits().max_entries {
             return Err(Error::LimitExceeded {
                 limit: "snapshot entries",
@@ -462,21 +511,31 @@ impl RemoteGitRepository {
                 maximum: options.operation_limits().max_entries,
             });
         }
+        let derived = snapshot.map(|snapshot| (snapshot, snapshot.materialized_manifest()));
+        lookup_sources.validate_object_index(
+            &layout,
+            derived
+                .as_ref()
+                .map(|(snapshot, manifest)| (snapshot.manifest_etag.as_str(), manifest)),
+        )?;
+        // A journal overlay can advance refs without changing the base generation.
+        // Its old derived indexes must not attribute paths in the new Git state.
+        let indexed = derived
+            .as_ref()
+            .filter(|(snapshot, manifest)| {
+                manifest.git_validation_digest == snapshot.manifest.git_validation_digest
+            })
+            .map(|(_, manifest)| manifest);
+        let commit_graph_hash = indexed.and_then(|manifest| manifest.commit_graph_hash.clone());
+        let path_state_hash =
+            indexed.and_then(|manifest| manifest.path_state_hash.as_deref().map(Arc::from));
         let opening_budget = read_admission.map(|admission| {
             crate::budget::OperationBudget::new(options.operation_limits(), runtime.clone())
                 .with_parent_read_admission(admission)
         });
         // Journal commits can change inventory without incrementing the base
         // generation. In particular, an old cached miss must not hide a new pack.
-        identity.snapshot_digest = Some(Arc::from(snapshot.digest()?));
-        let mut manifest = snapshot.materialized_manifest();
-        // A journal overlay can advance refs without changing the base generation.
-        // Its old derived indexes must not attribute paths in the new Git state.
-        if manifest.git_validation_digest != snapshot.manifest.git_validation_digest {
-            manifest.commit_graph_hash = None;
-            manifest.path_state_hash = None;
-        }
-        let mut refs = RepositoryRefs::try_from(&manifest)?;
+        let identity = identity.captured(&digest);
         // Bind the graph and the graphless walk to the same visible roots.
         // The authenticated inventory and its validation digest stay intact.
         if let Some(namespace) = options.hidden_namespace {
@@ -489,18 +548,17 @@ impl RemoteGitRepository {
             refs.head = refs.head.filter(|head| visible(&head.name));
             refs.unborn_head = refs.unborn_head.filter(|name| visible(name));
         }
-        let inventory = parse_inventory(&snapshot.journal.packs)?;
         let pointer_catalog = lookup_sources.pointer_catalog.clone();
         let pointer_intent_unavailable = lookup_sources.pointer_intent_unavailable;
-        let reader = Arc::new(RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+        let reader = Arc::new(RemoteGitReader::new(
             layout.store().clone(),
             layout.repo_prefix(),
-            inventory.values().copied(),
+            Arc::clone(&packs),
             lookup_sources,
             ReaderLimits::from_options(options),
             Arc::clone(&runtime),
             identity.clone(),
-            manifest.generation,
+            generation,
         )?);
         Self {
             state: Arc::new(RepositoryState {
@@ -509,20 +567,23 @@ impl RemoteGitRepository {
                 store: layout.store().clone(),
                 layout,
                 runtime,
+                pack_space: None,
                 identity,
                 options,
-                generation: manifest.generation,
-                pack_index_hash: Arc::from(manifest.pack_index_hash.as_str()),
-                git_validation_digest: Arc::from(manifest.git_validation_digest.as_str()),
-                shard_index_hash: Arc::from(manifest.shard_index_hash.as_str()),
-                manifest_etag: snapshot.manifest_etag.clone(),
+                generation,
+                manifest: derived
+                    .as_ref()
+                    .map_or_else(Default::default, |(_, manifest)| {
+                        ManifestBinding::from(manifest).into()
+                    }),
+                manifest_etag: snapshot.map_or(digest, |snapshot| snapshot.manifest_etag.clone()),
                 catalog_identity: None,
                 lookup_catalog_identity,
-                inventory,
+                inventory: packs,
                 refs,
                 reader: Some(reader),
                 commit_graph: None,
-                path_state_hash: manifest.path_state_hash.as_deref().map(Arc::from),
+                path_state_hash,
                 path_state: tokio::sync::OnceCell::new(),
                 shallow_closure: None,
             }),
@@ -530,18 +591,8 @@ impl RemoteGitRepository {
         }
         // Snapshot callers supplied captured readiness. Ignoring its failure
         // would silently replace indexed reads with an unrelated raw traversal.
-        .with_graph(
-            manifest.commit_graph_hash.as_deref(),
-            cancellation,
-            opening_budget,
-        )
+        .with_graph(commit_graph_hash.as_deref(), cancellation, opening_budget)
         .await
-    }
-
-    /// Return the immutable shard-index root captured with this repository generation.
-    #[must_use]
-    pub fn shard_index_hash(&self) -> &str {
-        &self.state.shard_index_hash
     }
 
     /// Return the immutable manifest generation pinned by this handle.
@@ -562,10 +613,6 @@ impl RemoteGitRepository {
         self.state.path_state_hash.is_some()
     }
 
-    pub(crate) fn git_validation_digest(&self) -> &str {
-        &self.state.git_validation_digest
-    }
-
     /// Return complete references from the pinned manifest.
     #[must_use]
     pub fn refs(&self) -> &RepositoryRefs {
@@ -580,7 +627,7 @@ impl RemoteGitRepository {
         &self,
         packs: &[crab_metadata::manifests::PackManifestEntry],
     ) -> Result<bool> {
-        Ok(self.state.inventory == parse_inventory(packs)?)
+        Ok(*self.state.inventory.entries() == parse_inventory(packs)?)
     }
 
     /// Return the redaction-safe physical identity used by runtime caches.
@@ -627,6 +674,14 @@ impl RemoteGitRepository {
         self
     }
 
+    /// Write the packs of this handle to `space` instead of the one that its runtime
+    /// shares between responses.
+    #[must_use]
+    pub fn with_pack_space(mut self, space: Arc<dyn crate::PackSpace>) -> Self {
+        Arc::make_mut(&mut self.state).pack_space = Some(space);
+        self
+    }
+
     /// Return the number of immutable packs in the pinned inventory.
     #[must_use]
     pub fn pack_count(&self) -> usize {
@@ -637,28 +692,24 @@ impl RemoteGitRepository {
         &self,
         selected: &[ObjectId],
     ) -> Vec<GitPackInventoryEntry> {
-        let layered = self
-            .state
-            .reader
-            .as_ref()
-            .is_some_and(|reader| reader.has_pack_sources());
-        if self.state.inventory.len() > 1 && !layered {
+        let inventory = &self.state.inventory;
+        let first = selected
+            .first()
+            .and_then(|oid| oid.as_bytes().try_into().ok());
+        let Some(first) = first.filter(|_| inventory.len() == 1 || inventory.has_sources()) else {
             return Vec::new();
-        }
-        let mut inventory = self.state.inventory.values().copied().collect::<Vec<_>>();
-        inventory.sort_unstable_by(|left, right| {
-            left.pack_id.to_string().cmp(&right.pack_id.to_string())
-        });
-        // An exact pack must contain the first selected OID. A placement hint
-        // only changes probe order. A miss still searches the pinned inventory.
-        if let Some(oid) = selected.first()
-            && let Some(reader) = &self.state.reader
-            && let Some(id) = reader.preferred_pack(oid)
-            && let Some(position) = inventory.iter().position(|entry| entry.pack_id == id)
-        {
-            inventory[..=position].rotate_right(1);
-        }
-        inventory
+        };
+        // An exact pack holds the first object, so its complete list names that
+        // object. Every push adds a small pack; never probe all their indexes.
+        let mut packs = inventory
+            .placements(first)
+            .chain(inventory.unlisted().values())
+            .filter(|pack| pack.object_count == selected.len() as u64)
+            .copied()
+            .collect::<Vec<_>>();
+        packs.sort_unstable_by_key(|pack| pack.pack_id);
+        packs.dedup();
+        packs
     }
 
     /// Check the current catalog-bound visibility proof without loading its object dictionary.
@@ -682,7 +733,7 @@ impl RemoteGitRepository {
                 &self.state.layout,
                 self.state.generation,
                 &pack_index_hash,
-                &self.state.git_validation_digest,
+                &self.state.manifest()?.git_validation_digest,
             ) => result.map_err(Error::Metadata)?,
         };
         check_cancelled(cancellation)?;
@@ -721,7 +772,7 @@ impl RemoteGitRepository {
                 &self.state.layout,
                 self.state.generation,
                 &pack_index_hash,
-                &self.state.git_validation_digest,
+                &self.state.manifest()?.git_validation_digest,
             ) => result.map_err(Error::Metadata)?,
         };
         if read.format != crab_metadata::git_visibility::GitVisibilityFormat::CatalogV1 {
@@ -784,7 +835,7 @@ impl RemoteGitRepository {
             biased;
             () = cancellation.cancelled() => Err(Error::Cancelled),
             () = runtime_cancellation.cancelled() => Err(Error::Cancelled),
-            lookups = session.lookup_batch(&object_ids, &self.state.inventory) => {
+            lookups = session.lookup_batch(&object_ids, self.state.inventory.entries()) => {
                 let lookups = lookups.map_err(Error::Metadata)?;
                 if lookups.len() != expected.len()
                     || lookups.iter().zip(&expected).any(|(lookup, (name, _))| {
@@ -818,7 +869,7 @@ impl RemoteGitRepository {
                 &self.state.layout,
                 self.state.generation,
                 &pack_index_hash,
-                &self.state.git_validation_digest,
+                &self.state.manifest()?.git_validation_digest,
             );
             tokio::select! {
                 biased;
@@ -840,7 +891,7 @@ impl RemoteGitRepository {
             crab_metadata::git_visibility::GitVisibilityIndex::new(
                 self.state.generation,
                 String::new(),
-                self.state.git_validation_digest.as_ref(),
+                self.state.manifest()?.git_validation_digest.as_ref(),
                 std::collections::BTreeMap::new(),
             )
             .map_err(Error::Metadata)?
@@ -884,7 +935,7 @@ impl RemoteGitRepository {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<crab_metadata::git_visibility::GitVisibilityIndex> {
-        crate::visibility::rebuild(self, self.state.pack_index_hash.to_string(), cancellation).await
+        crate::visibility::rebuild(self, cancellation).await
     }
 
     /// Start one named bounded operation with a close-guaranteed locator session.
@@ -1194,6 +1245,7 @@ fn load_commit_graph<'a>(
     Box::pin(async move {
         let state = &repository.state;
         let runtime = &state.runtime;
+        let manifest = state.manifest()?;
         let budget = budget.unwrap_or_else(|| {
             crate::budget::OperationBudget::new(state.options.operation, runtime.clone())
         });
@@ -1217,8 +1269,8 @@ fn load_commit_graph<'a>(
             &state.layout,
             content_hash,
             state.generation,
-            &state.pack_index_hash,
-            &state.git_validation_digest,
+            &manifest.pack_index_hash,
+            &manifest.git_validation_digest,
             &state.refs,
             state.options.object.max_commit_graph_bytes,
             operation.cancellation(),
@@ -1231,16 +1283,30 @@ fn load_commit_graph<'a>(
     })
 }
 
+impl<'a> CapturedRepository<'a> {
+    fn from_snapshot(snapshot: &'a RepositorySnapshot, packs: PackInventory) -> Result<Self> {
+        let journal = &snapshot.journal;
+        Ok(Self {
+            digest: snapshot.digest()?,
+            generation: snapshot.manifest.generation,
+            refs: RepositoryRefs::from_maps(&journal.head, &journal.refs, &journal.peeled_refs)?,
+            packs: Arc::new(packs),
+            snapshot: Some(snapshot),
+        })
+    }
+}
+
+/// The published catalog of a base of `complete`, and the packs that it lacks.
 async fn snapshot_catalog_tail(
     layout: &StoreLayout<Store>,
-    snapshot: &crab_metadata::manifest_store::RepositorySnapshot,
+    complete: &PackInventory,
     cancellation: &CancellationToken,
-) -> Result<Option<(GitObjectCatalogIdentity, Vec<GitPackInventoryEntry>)>> {
-    if snapshot.journal.packs.is_empty() {
+) -> Result<Option<(GitObjectCatalogIdentity, Vec<MerkleHash>)>> {
+    let complete = complete.entries();
+    if complete.is_empty() {
         return Ok(None);
     }
     check_cancelled(cancellation)?;
-    let complete = parse_inventory(&snapshot.journal.packs)?;
     let identity = match GitObjectLocatorSession::latest_published_identity(
         Arc::clone(layout.store().inner()),
         layout.repo_prefix(),
@@ -1289,8 +1355,8 @@ async fn snapshot_catalog_tail(
         return Ok(None);
     }
     let tail = complete
-        .values()
-        .filter(|pack| !base.contains_key(&pack.pack_id))
+        .keys()
+        .filter(|pack_id| !base.contains_key(pack_id))
         .copied()
         .collect::<Vec<_>>();
     check_cancelled(cancellation)?;

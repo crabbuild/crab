@@ -5,6 +5,37 @@ integration surfaces should be recorded here before release.
 
 ## Unreleased
 
+## 2.0.0-alpha.3 - 2026-12-24
+
+### Try Crab Server locally
+
+Crab Playground starts Crab Server, its web UI, local RustFS and a
+sample repository. After the container workflow finishes, run this in an empty
+directory with Docker Compose v5.8.1 or newer.
+
+```sh
+docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
+```
+
+The rolling tag follows the latest tested alpha. To stay on this release,
+use `:playground-2.0.0-alpha.3`.
+
+Open [crab/hello](http://127.0.0.1:8788/crab/hello) and compare `sample`
+with `main`. This loopback demo trusts the local operator. Use disposable data.
+See the [quickstart](https://github.com/crabbuild/crab/blob/v2.0.0-alpha.3/crates/crab-server/deploy/README.md#try-a-published-image)
+for recovery and the separate Keycloak test stack.
+
+- The local dashboard guides you through Git, LFS, issues and pull requests.
+  **View file** opens the correct revision, including the parent for deleted files.
+- Git access offers write tokens to authorized writers and handles the delay
+  while the server records a new sign-in.
+- The CLI container includes Git LFS. The server evaluation image reports the
+  release version.
+- Crab Server now uses Cellar 0.4.0 and records branch and tag pushes in the
+  repository Cell. Drain and upgrade all nodes together. Review the
+  [runtime and upgrade notes](https://github.com/crabbuild/crab/blob/v2.0.0-alpha.3/crates/crab-server/CELLAR.md)
+  before changing an existing installation. Production qualification is pending.
+
 ## 2.0.0-alpha.2 - 2026-12-23
 
 The second Crab v2 alpha. Download the CLI archive from the GitHub prerelease,

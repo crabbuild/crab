@@ -84,30 +84,30 @@ showed overlapping times. These samples include idle traffic and polling.
 | Approved branch, 30 ms extra per storage request | 1.761 s | 1.883 s |
 | Other branch, 30 ms extra per storage request | 1.788 s | 2.198 s |
 
-### Integration after the Repository Cell publication change
+### Integration with the Repository Cell push log
 
-[#1027](https://github.com/crabbuild/crab/pull/1027) landed at
-`0037a9ef3e8`. A trial merge of `d775364b369` with `main` at
-`afbe3b18ae0` reported 50 conflicting files. Integrate in a separate
-change. The measurements above use the publication path before #1027.
+The measurements above predate [the push log](https://github.com/crabbuild/crab/pull/1027).
+The server now uses Cellar 0.4.0. Pushes follow two paths.
 
-1. Reconcile Cellar 0.4.0 and Git receive contracts. In
-   `git/receive/publish.rs`, send updates needing a private root through
-   direct publication. Retain annotated tags with their peeled targets.
-2. Carry eligible events through `git/receive/push_log/` to the Repository
-   Cell's `git_log::Append`. Reserve queue space and record the event
-   atomically with each accepted push. Refused members must leave neither
-   event nor reservation. Keep the Repository Cell loaded until completion.
-3. Verify recovery after a lost append reply and before log settlement.
-   Require one run per approved workflow and event. Repeat mixed branch
-   and tag pushes, deletion before planning, merge gates, recovery under
-   load and request-count tests on both paths.
+| Publication | What commits the event |
+| --- | --- |
+| Logged branch and tag updates | `git_log::Append` checks each event against its transaction, reserves capacity, advances the known workflow identities and queues the event with the accepted ref. Planning reads the owner's Git view while installation is pending. |
+| Direct publication | The Repository Cell reserves the event before publishing. Completion verifies the plan receipt, discovers changed workflows and releases the event to planning. |
+
+An update that needs a private root or a fresh workflow snapshot retries
+directly after the log settles. A refused append rolls back its reservations.
+A repeated Cell request reads its original receipt. A replay from Git checks
+the wire request against the accepted transaction on either path. An annotated
+tag keeps both its tag object and the commit the runner checks out.
+
+See [the append and replay tests](../../../crates/crab-server/src/cells/repository/git_log_tests.rs)
+and [the Git and HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs).
 
 The sections below keep earlier decisions and measurements with their dates.
 
 The original design used `origin/crab-v2` at `395a4487745`. The 0.2.2
 qualification uses `origin/main` at `ec94a4feb8a` plus the local Actions changes.
-Crab pins the published `cellar-main` SDK and the `cellar-container`
+Previous qualifications used the published `cellar-main` SDK and the `cellar-container`
 adapter at [0.3.0](https://crates.io/crates/cellar-main/0.3.0), built from
 `3c4decf8d8ca58e49d552130a6edbc8b084bf345`. Results for 0.2.4 use
 `ad6ec5a6cdc722787bc792cfb21d255d854ac790`. Earlier results for 0.2.2
@@ -2239,7 +2239,7 @@ The old target replayed, the original frame remained readable and a new
 command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
-Crab now uses the published 0.3.0 SDK and adapter. The enrolled
+This trial used the published 0.3.0 SDK and adapter. The enrolled
 `crab-steps-v6` profile defaults to one `compute-2` instance with 4 GiB
 of capacity. A [signed second slot](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
 requires another 4 GiB. The SDK charges a retained spool against its slot
@@ -2305,7 +2305,7 @@ handoff and inventory checks passed. The guarded trials took 21.85 to
 60.73 seconds with 4.9% to 57.4% I/O stalls.
 
 The candidate used the Cellar source workspace on the same ARM64 VM.
-Crab still depends on published 0.3.0. Repeat on the next published
+Crab used published 0.3.0 in this trial. Repeat on the next published
 adapter. Check other architectures, highly threaded workloads, independent
 hosts and raw burst failures before approving a production profile.
 

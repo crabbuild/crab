@@ -194,6 +194,7 @@ fn shared_edits_match_list_edits_and_reject_conflicting_directions() {
         replaces: false,
         added: objects(dictionary.clone(), &[2, 3]),
         removed: objects(dictionary.clone(), &[1]),
+        borrows: false,
     };
     let list = GitVisibilityEdit::from_delta_objects(
         shared.old_oid.clone(),

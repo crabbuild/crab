@@ -37,7 +37,7 @@ mod tests {
     fn missing_runtime_returns_a_typed_error() {
         use std::future::Future;
 
-        let mut future = Box::pin(super::run(|| Ok(())));
+        let mut future = std::pin::pin!(super::run(|| Ok(())));
         let mut context = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
         let std::task::Poll::Ready(Err(crate::error::MetadataError::Io { source })) =
             future.as_mut().poll(&mut context)

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+use super::git_log::Authority;
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
@@ -31,6 +32,7 @@ pub(crate) struct Admission {
     pub(crate) cleanup: Option<Cleanup>,
     pub(crate) protections: Option<super::BranchProtectionSettings>,
     pub(crate) rulesets: super::rulesets::Rulesets,
+    pub(crate) auto_merge: bool,
     pub(crate) recent: Vec<String>,
     pub(crate) actions: Interest,
 }
@@ -62,6 +64,7 @@ impl Read for Admit {
             cleanup: context.document(CLEANUP)?,
             protections,
             rulesets,
+            auto_merge: super::settings::merge_methods::load(context)?.auto_merge,
             recent: context.document(RECENT)?.unwrap_or_default(),
         })
     }
@@ -140,6 +143,12 @@ pub(crate) struct Head {
     pub(crate) oid: String,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct Events {
+    pub(crate) push: Option<Box<super::actions::push::Push>>,
+    pub(crate) observed: Observed,
+}
+
 /// What a publisher tells Actions about its update. The Cell saves only what
 /// the completion needs, outside of the decision.
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -156,20 +165,20 @@ pub(crate) struct Decide;
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 490;
-    type Input = (Decision, Observed);
+    type Input = (Option<Authority>, Decision, Observed);
     type Output = bool;
 
     fn execute(
         context: &mut Transaction<'_>,
-        (decision, observed): Self::Input,
+        (granted, decision, observed): Self::Input,
     ) -> Result<MutationResult<bool>> {
-        decide(context, vec![decision], vec![observed], Vec::new())
+        decide(context, granted, vec![decision], vec![observed], Vec::new())
     }
 }
 
 pub(crate) const MAX_BATCH: usize = crab_metadata::capsule_protocol::MAX_CAPSULE_GROUP_SIZE;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Member {
     pub(crate) hints: Hints,
@@ -178,11 +187,50 @@ pub(crate) struct Member {
     pub(crate) observed: Observed,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hints {
     pub(crate) recent: Option<super::recent_pushes::RecordInput>,
     pub(crate) attribution: Option<super::push_attribution::Attribution>,
+}
+
+impl Hints {
+    /// Whether every hint names branches that the planned `transaction` moves.
+    pub(super) fn describe(
+        &self,
+        transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,
+    ) -> bool {
+        let (Some(plan), Ok(id)) = (transaction.plan_id(), transaction.id()) else {
+            return false;
+        };
+        let tip = |name: &str| {
+            let mut edits = transaction.edits().iter();
+            edits.find(|edit| edit.ref_name() == name)?.new_oid()
+        };
+        self.attribution.as_ref().is_none_or(|hint| {
+            let mut branches = hint.predecessors.keys();
+            hint.publication.transaction == id && branches.all(|name| tip(name).is_some())
+        }) && self.recent.as_ref().is_none_or(|hint| {
+            let mut branches = hint.intent.branches.iter();
+            hint.intent.plan == plan
+                && branches.all(|branch| tip(&branch.name) == Some(branch.oid.as_str()))
+        })
+    }
+
+    /// Apply the advisory indexes in the durable command that first accepts the
+    /// publication. Readers still require the visible transaction or receipt.
+    pub(super) fn record(self, context: &mut Transaction<'_>) {
+        if let Some(recent) = self.recent
+            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
+        {
+            tracing::debug!(?error, "Recent push hint was not recorded");
+        }
+        if let Some(attribution) = self.attribution
+            && let Err(error) = super::push_attribution::Record::execute(context, attribution)
+        {
+            tracing::warn!(?error, "Git push attribution was not recorded");
+        }
+    }
 }
 
 pub(crate) struct DecideBatch;
@@ -190,10 +238,13 @@ pub(crate) struct DecideBatch;
 impl Mutation for DecideBatch {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 513;
-    type Input = Vec<Member>;
+    type Input = (Option<Authority>, Vec<Member>);
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, batch: Vec<Member>) -> Result<MutationResult<bool>> {
+    fn execute(
+        context: &mut Transaction<'_>,
+        (granted, batch): Self::Input,
+    ) -> Result<MutationResult<bool>> {
         if !(1..=MAX_BATCH).contains(&batch.len()) {
             return Err(Error::Invalid("invalid Git publication batch size"));
         }
@@ -235,15 +286,7 @@ impl Mutation for DecideBatch {
                 })
                 || decision.billing_owner.is_some()
                 || !attempts.insert(decision.attempt)
-                || hints.attribution.as_ref().is_some_and(|hint| {
-                    hint.publication.transaction != capsule.transaction_id
-                        || hint.predecessors.len() != 1
-                        || !hint.predecessors.contains_key(reference)
-                })
-                || hints.recent.as_ref().is_some_and(|hint| {
-                    hint.intent.plan != plan
-                        || !matches!(hint.intent.branches.as_slice(), [branch] if branch.name == reference && Some(branch.oid.as_str()) == edit.new_oid())
-                })
+                || !hints.describe(transaction)
             {
                 return Err(Error::Invalid("incompatible Git publication batch"));
             }
@@ -252,7 +295,7 @@ impl Mutation for DecideBatch {
         let (members, (observed, hints)) = batch
             .map(|member| (member.decision, (member.observed, member.hints)))
             .unzip();
-        decide(context, members, observed, hints)
+        decide(context, granted, members, observed, hints)
     }
 }
 
@@ -322,12 +365,12 @@ fn release(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<()> 
         let tags = tag_events(context)?;
         if !tags.is_empty() {
             for tag in tags {
-                push::published(context, tag, transaction.clone(), &closed)?;
+                push::published(context, tag, transaction.clone(), false, &closed)?;
             }
             context.delete_document(TAG_EVENTS)?;
         }
         if let Some(event) = member.push {
-            push::published(context, *event, transaction, &closed)?;
+            push::published(context, *event, transaction, false, &closed)?;
         }
         for line in closed.into_values() {
             lines::leave(context, line)?;
@@ -336,8 +379,25 @@ fn release(context: &mut Transaction<'_>, members: Vec<Decision>) -> Result<()> 
     save(context, &[])
 }
 
+/// Whether a publication that writes the origin directly still holds the repository.
+pub(super) fn undecided(context: &Transaction<'_>) -> Result<bool> {
+    Ok(!pending(context)?.is_empty()
+        || context.document::<RootReservation>(PENDING_ROOT)?.is_some())
+}
+
+/// Policy that a queued owner must have evaluated. Archived repositories have none.
+pub(super) fn current_policy(context: &mut Transaction<'_>) -> Result<Option<PolicyVersion>> {
+    let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
+    let current = PolicyVersion {
+        protections: protections.map_or(0, |p| p.version),
+        rulesets: rulesets.version,
+    };
+    Ok((!super::settings::archived(context)?).then_some(current))
+}
+
 fn decide(
     context: &mut Transaction<'_>,
+    granted: Option<Authority>,
     members: Vec<Decision>,
     observed: Vec<Observed>,
     hints: Vec<Hints>,
@@ -373,15 +433,15 @@ fn decide(
     // A queued owner may only commit the exact policy it evaluated. Receipt
     // replay above must still finish if the repository has since been archived.
     if members.iter().any(|m| m.policy.is_some()) {
-        let (protections, rulesets) = super::rulesets::GetRefPolicy::execute(context, ())?;
-        let current = PolicyVersion {
-            protections: protections.map_or(0, |p| p.version),
-            rulesets: rulesets.version,
-        };
-        if super::settings::archived(context)? || members.iter().any(|m| m.policy != Some(current))
-        {
+        let current = current_policy(context)?;
+        if current.is_none() || members.iter().any(|m| m.policy != current) {
             return Ok(MutationResult::Rejected(false));
         }
+    }
+    // The origin must show every accepted entry before a direct write builds
+    // on it. This also makes a late append from the owner's session fail.
+    if !super::git_log::settle(context)? {
+        return Ok(MutationResult::Rejected(false));
     }
     // One native output gate covers every prepared capsule. Provider writes
     // that make refs visible are forbidden until the command succeeds.
@@ -414,19 +474,12 @@ fn decide(
     }
     super::actions::publication::decided(context, members[0].attempt, &continuity)?;
     save(context, &members)?;
-    // Apply the advisory indexes only on first acceptance, within this same
-    // durable command. Readers still require the visible transaction or receipt.
     for hint in hints {
-        if let Some(recent) = hint.recent
-            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
-        {
-            tracing::debug!(?error, "Recent push hint was not recorded");
-        }
-        if let Some(attribution) = hint.attribution
-            && let Err(error) = super::push_attribution::Record::execute(context, attribution)
-        {
-            tracing::warn!(?error, "Git push attribution was not recorded");
-        }
+        hint.record(context);
+    }
+    // Everything above took time too, and only the commit makes it count.
+    if granted.is_some_and(|granted| !granted.is_current()) {
+        return Ok(MutationResult::Rejected(false));
     }
     Ok(MutationResult::Success(true))
 }

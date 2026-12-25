@@ -1,0 +1,101 @@
+# Isolated development realm. Never attach these known test identities to real data.
+name: crab-local-users
+
+services:
+  rustfs:
+    extends: { file: compose.quickstart.yaml, service: rustfs }
+  bucket-init:
+    extends: { file: compose.quickstart.yaml, service: bucket-init }
+
+  # Both the browser and Crab must see the same loopback issuer and callback.
+  idp:
+    extends: { file: oidc/compose.yaml, service: idp }
+    command: ["start-dev", "--import-realm", "--http-port=18080", "--hostname=http://127.0.0.1:18080"]
+    ports: !override
+      - 127.0.0.1:18080:18080
+      - 127.0.0.1:8788:8080
+    volumes:
+      - idp-data:/opt/keycloak/data
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/18080
+          printf 'GET /realms/crab-dev/.well-known/openid-configuration HTTP/1.0\r\nHost: 127.0.0.1:18080\r\n\r\n' >&3
+          read -r response <&3
+          [[ "$$response" == *" 200 "* ]]
+      interval: 3s
+      timeout: 4s
+      retries: 40
+    restart: unless-stopped
+
+  server:
+    extends: { file: compose.quickstart.yaml, service: server }
+    ports: !reset []
+    network_mode: service:idp
+    depends_on:
+      idp: { condition: service_healthy }
+      bucket-init: { condition: service_completed_successfully }
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        umask 077
+        cd /var/lib/crab/server
+        if [[ ! -f server.toml ]]; then
+          openssl rand -out state.key 32
+        fi
+        test -s state.key
+        crab-server --container-setup
+        cat server.toml - > users.toml <<'CONFIG'
+        [auth]
+        issuer = "http://127.0.0.1:18080/realms/crab-dev"
+        client_id = "crab-browser"
+        public_url = "http://127.0.0.1:8788/"
+        state_key_file = "/var/lib/crab/server/state.key"
+        CONFIG
+        exec crab-server --config users.toml serve
+    healthcheck:
+      test: ["CMD", "crab-server", "--config", "/var/lib/crab/server/users.toml", "healthcheck"]
+      interval: 5s
+      retries: 24
+
+  # Keep public traffic closed until the account and credential stores are ready.
+  proxy:
+    extends: { file: compose.quickstart.yaml, service: server }
+    ports: !reset []
+    network_mode: service:idp
+    depends_on:
+      server: { condition: service_healthy }
+    volumes:
+      - ./oidc/demo-members.toml:/etc/demo-members.toml:ro
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        admin() { crab-server --config /var/lib/crab/server/users.toml "$$@"; }
+        if [[ ! -e /var/lib/crab/server/users-ready ]]; then
+          admin cells initialize-directory
+          admin cells prepare-security-audit
+          admin accounts prepare-security-audit
+          admin accounts prepare-credentials
+          admin repository create --owner demo --name team --prefix demo/team --members-file /etc/demo-members.toml
+          touch /var/lib/crab/server/users-ready
+        fi
+        # Publishing the repository reloads the catalog. Wait for readiness
+        # again before checking all the team stores and opening the proxy.
+        for ((i=0; i<90; i++)); do
+          if admin healthcheck >/dev/null 2>&1; then break; fi
+          sleep 1
+        done
+        admin team-preflight
+        exec caddy run --config /etc/crab/container.Caddyfile --adapter caddyfile
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-ec", "echo > /dev/tcp/127.0.0.1/8080"]
+      interval: 3s
+      retries: 45
+
+volumes:
+  repository-data:
+  server-state:
+  idp-data:

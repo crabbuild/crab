@@ -265,6 +265,7 @@ python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab targe
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --team
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --direct-lfs
 python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --failover
+python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --node-loss
 ```
 
 The [team workload](../../scripts/e2e/hosted_team.py) creates two repositories,
@@ -293,6 +294,11 @@ kills the original owner. Only the read probe retries while leases expire.
 The test requires the exact published tip and repository description,
 then continues the incremental push, fetch and pull sequence against the
 surviving peer. This uses object durability and a single HTTPS entry point.
+
+The [`--node-loss`](../../scripts/e2e/hosted_node_loss.py) scenario runs three
+nodes with `fleet` durability. Six writers and two readers keep working while
+each node in turn is killed, stopped and frozen. Every acknowledged commit must
+be in a mirror clone afterwards, and again after all nodes were killed.
 
 For a complete local pass, use the same prerequisites and run
 

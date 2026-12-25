@@ -49,6 +49,10 @@ dependency source before asserting provider behavior.
   local admission errors use no source. Retry classification uses the hint,
   while read diagnostics retain the original chain rather than cloning errors.
   Sources: `crates/crab-storage/src/error_map.rs`, `crates/crab-cli/src/core/error/mod.rs`.
+- `Store::with_pending_objects` serves accepted objects that the origin lacks to
+  body reads only. HEAD, LIST, signed reads and every write still describe the
+  origin, so no caller can mistake a pending object for a stored one.
+  Source: `crates/crab-storage/src/pending.rs`.
 - Keep CAS conditional create/update and conflict handling distinct from transport retry. The mutation callback may be evaluated more than once.
   Source: `crates/crab-storage/src/cas.rs`.
 - S3 large create-only writes complete multipart with `If-None-Match: *`.

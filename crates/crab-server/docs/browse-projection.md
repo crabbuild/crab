@@ -220,9 +220,9 @@ Repository Cell LTX fell from 2,565 writes and 488 MB to 448 writes and 25 MB.
 
 Refs are still copied per epoch. Repositories with many refs pay that cost on
 each rebuild. The [maintenance scheduler](../DESIGN.md#keep-readiness-separate-from-acceptance)
-can combine successive moves of existing personal branches into one rebuild.
-This trades up to 30 seconds of scheduling delay for fewer index and Cell
-writes during a burst. Explicit repairs can wake the waiting job.
+combines the pushes of a burst into one rebuild. This trades up to 30 seconds
+of scheduling delay for fewer index and Cell writes. A reader that needs the new
+rows starts the waiting job at once.
 
 ## Tests
 

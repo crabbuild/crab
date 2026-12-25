@@ -13,7 +13,26 @@ pub struct LayeredVisibilityReader {
     sources: Vec<PackSourceDescriptor>,
     maximum: u64,
     cache: PageCache,
+    /// Neighboring steps and their small sets share one read.
+    history: PageCache,
     complete: OnceLock<Arc<LayeredVisibilitySnapshot>>,
+}
+
+/// One recorded move of a ref. `to` reaches all that `from` reaches, and `objects`.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedStep {
+    pub(crate) from: [u8; 20],
+    pub(crate) to: [u8; 20],
+    objects: Option<PageRef>,
+}
+
+impl RecordedStep {
+    /// Number of objects that only `to` reaches.
+    pub(crate) fn object_count(&self) -> u64 {
+        self.objects
+            .as_ref()
+            .map_or(0, |root| u64::from(root.count))
+    }
 }
 
 impl LayeredVisibilityReader {
@@ -26,7 +45,7 @@ impl LayeredVisibilityReader {
         maximum: u64,
     ) -> Result<Self> {
         descriptor.validate(range.length())?;
-        range.end()?;
+        let end = range.end()?;
         if descriptor.catalog_digest != source_catalog_digest(&sources)? {
             return Err(corrupt(
                 "checkpoint visibility pages name a different source catalog",
@@ -34,6 +53,7 @@ impl LayeredVisibilityReader {
         }
         Ok(Self {
             path: layout.capsule_checkpoint_path(hash),
+            history: PageCache::for_region(range.offset()..end),
             range,
             descriptor,
             sources,
@@ -64,23 +84,17 @@ impl LayeredVisibilityReader {
         let Some(root) = root else {
             return Ok(vec![None; keys.len()]);
         };
-        let end = self
-            .range
-            .offset()
+        self.cache
+            .lookup(store, &self.path, 0, self.body()?, root, kind, keys, work)
+            .await
+    }
+
+    fn body(&self) -> Result<std::ops::Range<u64>> {
+        let start = self.range.offset();
+        let end = start
             .checked_add(self.descriptor.body_bytes)
             .ok_or_else(|| corrupt("checkpoint visibility region overflows"))?;
-        self.cache
-            .lookup(
-                store,
-                &self.path,
-                0,
-                self.range.offset()..end,
-                root,
-                kind,
-                keys,
-                work,
-            )
-            .await
+        Ok(start..end)
     }
 
     async fn ref_rows(
@@ -350,8 +364,108 @@ impl LayeredVisibilityReader {
         Ok(Some(present))
     }
 
+    /// List the recorded steps of one ref from its newest backwards, without
+    /// the first `skip` and at most `limit`.
+    pub(crate) async fn recorded_steps(
+        &self,
+        store: &Store,
+        name: &str,
+        skip: u32,
+        limit: u32,
+    ) -> Result<Vec<RecordedStep>> {
+        let mut work = self.work();
+        let row = self.ref_rows(store, &[name], &mut work).await?.pop();
+        let Some(root) = row.flatten().and_then(|row| row.history) else {
+            return Ok(Vec::new());
+        };
+        let end = root.count.saturating_sub(skip);
+        let keys = (end.saturating_sub(limit)..end)
+            .rev()
+            .map(|position| position.to_be_bytes().to_vec())
+            .collect::<Vec<_>>();
+        let kind = Kind::CheckpointTransitions;
+        let rows = self
+            .history
+            .lookup(
+                store,
+                &self.path,
+                0,
+                self.body()?,
+                &root,
+                kind,
+                &keys,
+                &mut work,
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let row = row.ok_or_else(|| corrupt("checkpoint transition is absent"))?;
+                let row: TransitionRow = serde_json::from_slice(&row)
+                    .map_err(|source| MetadataError::CapsuleVisibilityRecord { source })?;
+                validate_root(
+                    row.objects.as_ref(),
+                    Kind::CheckpointSets,
+                    self.descriptor.body_bytes,
+                    u64::from(self.descriptor.object_count),
+                )?;
+                Ok(RecordedStep {
+                    from: row.from,
+                    to: row.to,
+                    objects: row.objects,
+                })
+            })
+            .collect()
+    }
+
+    /// List the objects that one recorded step added, in ascending order.
+    pub(crate) async fn recorded_objects(
+        &self,
+        store: &Store,
+        step: &RecordedStep,
+    ) -> Result<Vec<[u8; 20]>> {
+        let Some(root) = &step.objects else {
+            return Ok(Vec::new());
+        };
+        let (body, kind) = (self.body()?, Kind::CheckpointSets);
+        let rows = self
+            .history
+            .scan(store, &self.path, 0, body, root, kind, &mut self.work())
+            .await?;
+        rows.into_iter()
+            .map(|(oid, value)| {
+                <[u8; 20]>::try_from(oid)
+                    .ok()
+                    .filter(|_| value.is_empty())
+                    .ok_or_else(|| corrupt("checkpoint transition object is invalid"))
+            })
+            .collect()
+    }
+
     /// Authenticate the whole captured section for explicit bulk inspection.
     pub async fn materialize(&self, store: &Store) -> Result<Arc<LayeredVisibilitySnapshot>> {
+        let snapshot = self.snapshot(store).await?;
+        Ok(self.complete.get_or_init(|| snapshot).clone())
+    }
+
+    /// List one ref closure in ascending order. The complete section serves it
+    /// in a single read and is not retained.
+    pub(crate) async fn objects_in_ref(
+        &self,
+        store: &Store,
+        name: &str,
+    ) -> Result<Option<Vec<[u8; 20]>>> {
+        Ok(self.snapshot(store).await?.objects_in_ref(name))
+    }
+
+    /// Build the complete editable index without retaining it here.
+    pub(crate) async fn index(&self, store: &Store) -> Result<GitVisibilityIndex> {
+        let snapshot = self.snapshot(store).await?;
+        let digest = snapshot.catalog_digest().to_owned();
+        Arc::unwrap_or_clone(snapshot).into_index(0, &"0".repeat(64), &"0".repeat(64), &digest)
+    }
+
+    /// Read the complete section, unless [`Self::materialize`] retained it.
+    async fn snapshot(&self, store: &Store) -> Result<Arc<LayeredVisibilitySnapshot>> {
         if let Some(snapshot) = self.complete.get() {
             return Ok(snapshot.clone());
         }
@@ -370,10 +484,10 @@ impl LayeredVisibilityReader {
                 "checkpoint visibility section differs from captured roots",
             ));
         }
-        let snapshot = Arc::new(LayeredVisibilitySnapshot::decode(&bytes)?);
+        let snapshot = LayeredVisibilitySnapshot::decode(&bytes)?;
         for member in snapshot.member_admission().unwrap_or_default() {
             member.validate_sources(&self.sources)?;
         }
-        Ok(self.complete.get_or_init(|| snapshot).clone())
+        Ok(Arc::new(snapshot))
     }
 }

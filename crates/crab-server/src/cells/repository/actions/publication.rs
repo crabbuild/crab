@@ -29,6 +29,45 @@ pub(in crate::cells::repository) fn tracked(ctx: &Transaction<'_>) -> Result<boo
     Ok(registry.is_some_and(|r| r.head.is_some()))
 }
 
+/// Apply an unchanged workflow directory in the same transaction as its push.
+/// A new directory needs a direct publication to discover its workflow identities.
+pub(in crate::cells::repository) fn append(
+    ctx: &Transaction<'_>,
+    edits: &[crab_metadata::capsule_protocol::CapsuleRefEdit],
+    continuity: Option<&Continuity>,
+    needs_workflows: bool,
+) -> Result<bool> {
+    let Some(mut ledger) = state(ctx)? else {
+        return Ok(!needs_workflows);
+    };
+    let Some(registry) = ledger.registry.as_mut() else {
+        return Ok(!needs_workflows);
+    };
+    let Some((reference, commit)) = &mut registry.head else {
+        return Ok(!needs_workflows);
+    };
+    let Some(kept) =
+        continuity.filter(|kept| kept.epoch == registry.epoch && kept.reference == *reference)
+    else {
+        return Ok(false);
+    };
+    // Another member can advance the default branch in this group. Only the
+    // member that moves it must build on the exact head we have now.
+    let Some(edit) = edits.iter().find(|edit| edit.ref_name() == reference) else {
+        return Ok(true);
+    };
+    if kept.before != *commit
+        || edit.expected_old() != Some(commit.as_str())
+        || edit.new_oid() != Some(kept.after.as_str())
+    {
+        return Ok(false);
+    }
+    commit.clone_from(&kept.after);
+    ctx.put_document(STATE, &ledger)?;
+    super::super::advance_revision(ctx)?;
+    Ok(true)
+}
+
 /// Saves the next head if every publication of a decision keeps the files that
 /// the registry knows. Its completion then needs no look at the new commit.
 pub(in crate::cells::repository) fn decided(

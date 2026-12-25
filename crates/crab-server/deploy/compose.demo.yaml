@@ -1,0 +1,19 @@
+name: crab-demo
+services:
+  server:
+    post_start:
+      - command: ["/bin/bash", "/etc/crab/demo.sh"]
+    # Do not report a healthy demo after an interrupted post_start.
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          test -f /var/lib/crab/server/demo-created || { echo "Demo setup incomplete. Retry up with --force-recreate and keep the volumes."; exit 1; }
+          echo > /dev/tcp/127.0.0.1/8080 || { echo "Local proxy unavailable. Check the server logs."; exit 1; }
+          exec crab-server --config /etc/crab/server.toml healthcheck
+      interval: 5s
+      timeout: 12s
+      start_period: 30s
+      retries: 42

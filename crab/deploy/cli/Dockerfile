@@ -14,7 +14,7 @@ LABEL org.opencontainers.image.source="https://github.com/crabbuild/crab" \
 # Take the base image's published security updates, which the release scan requires.
 RUN apt-get update \
     && apt-get upgrade --yes \
-    && apt-get install --yes --no-install-recommends ca-certificates fuse3 git openssh-client \
+    && apt-get install --yes --no-install-recommends ca-certificates fuse3 git git-lfs openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 ADD --chown=0:0 crab-linux-${TARGETARCH}.tar.gz /usr/local/bin/
@@ -22,6 +22,7 @@ ADD --chown=0:0 crab-linux-${TARGETARCH}.tar.gz /usr/local/bin/
 # Register the Git drivers for every repository, and trust the /work mount,
 # which the host user usually owns rather than this container's root.
 RUN ln -s crab /usr/local/bin/git-remote-crab \
+    && git lfs install --system --skip-repo \
     && crab install --system --no-completions \
     && git config --system --add safe.directory /work
 

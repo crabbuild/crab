@@ -154,8 +154,11 @@ pub(super) async fn set(
         .related_read(source.id, target.id)
         .ok_or(Error::NotFound)?;
     app::membership(&server, &reader, &target).await?;
-    if input.active && target.ref_oid(&input.branch.reference).await?.is_none() {
-        return Err(Error::NotFound);
+    if input.active {
+        server.catch_up(&target).await?;
+        if target.ref_oid(&input.branch.reference).await?.is_none() {
+            return Err(Error::NotFound);
+        }
     }
     let server = server.as_ref();
     let source = source.as_ref();

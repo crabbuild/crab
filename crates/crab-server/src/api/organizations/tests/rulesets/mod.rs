@@ -508,9 +508,10 @@ async fn inherited_rules_follow_repository_targets_and_keep_bypass_sources_disti
 async fn required_queues_publish_tested_commits_for_local_and_inherited_rulesets() {
     use std::time::Duration;
 
-    use crate::repository::settings::{RulesetScope, with_ruleset_lease};
+    use crate::tests::requests::Requests;
 
-    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let requests = Arc::new(Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
     let h = Harness::new_with_store_and_prefix(false, false, store, "ruleset-queues").await;
     h.initialize_directory().await;
     h.server
@@ -568,28 +569,33 @@ async fn required_queues_publish_tested_commits_for_local_and_inherited_rulesets
         );
         rule["required_checks"] = json!(["ci/test"]);
         if inherited {
+            // An old policy read cannot authorize a push once the organization
+            // reports its new rules. A push with new changes reads the locks after
+            // the policy and before it commits.
+            let change = ["commit-tree", "feature^{tree}", "-p", "main", "-m", "new"];
+            let refspec = git::success(path, &change).await + ":refs/heads/main";
             let entry = h.server.repositories.by_id(repo).unwrap();
-            let pending_publication: crate::app::Result<_> = with_ruleset_lease(
-                &h.server,
-                RulesetScope::Organization(organization),
-                &h.server.cancellation,
-                |_| async {
-                    // An old policy read cannot authorize a push while an
-                    // organization ruleset update owns the publication gate.
-                    let pushed = git::git(path, &["push", remote.as_str(), "feature:main"]).await;
-                    assert!(!pushed.status.success());
-                    assert_eq!(
-                        entry.ref_oid("refs/heads/main").await?.as_deref(),
-                        Some(base.as_str())
-                    );
-                    Ok(())
-                },
-            )
-            .await;
-            pending_publication.unwrap();
+            entry.push_log.change_lfs_locks(async {}).await;
+            requests.hold_reads("lfs/locks");
+            requests.take();
+            let push = ["push", remote.as_str(), &refspec];
+            let push = git::git(path, &push);
+            tokio::pin!(push);
+            tokio::select! {
+                _ = requests.arrival("LIST", "lfs/locks") => (),
+                output = &mut push => panic!("push finished first: {:?}", output.status),
+            }
             h.write(Method::PUT, &format!("{org}/rulesets"), &alice,
                 json!({"expected_version":0,"rulesets":[{"ruleset":rule,"repositories":{"kind":"selected","ids":[repo]}}]}))
                 .await.error_for_status().unwrap();
+            requests.release();
+            let denied = push.await;
+            assert!(!denied.status.success());
+            assert!(String::from_utf8_lossy(&denied.stderr).contains("requires the merge queue"));
+            assert_eq!(
+                entry.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+                Some(base.as_str())
+            );
         } else {
             write(
                 Method::PUT,

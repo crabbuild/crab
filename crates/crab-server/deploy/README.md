@@ -1,6 +1,6 @@
 # Deployment profiles
 
-The server embeds Cellar 0.3.0. Provider, fault, restore, scale, and upgrade
+The server embeds Cellar 0.4.0. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
@@ -60,39 +60,106 @@ publish [evaluation images](#try-a-published-image) that are not qualified.
 
 ## Try a published image
 
-Each alpha release publishes `ghcr.io/crabbuild/crab-server`, the server with
-its web UI, for `linux/amd64` and `linux/arm64`. It is an evaluation build, so
-keep production data out of it.
+Crab Playground includes the embedded UI and local RustFS on Linux AMD64 and ARM64,
+including Docker Desktop. It trusts local requests. Keep the port on loopback
+and use disposable data.
 
-The quickstart stack adds a bundled RustFS store and needs only Docker Compose v2.
-
-1. Download the stack and start it.
-
-   ```sh
-   curl -fsSLO https://raw.githubusercontent.com/crabbuild/crab/main/crates/crab-server/deploy/compose.quickstart.yaml
-   docker compose --file compose.quickstart.yaml up --detach --wait
-   ```
-
-2. Create a repository.
+1. After the alpha.3 package is published, start it in an empty directory
+   with Docker Compose v5.8.1 or newer. The OCI package contains the Compose
+   configuration and pins all three images by digest. Omit `--yes` to review
+   Compose's prompts before startup.
 
    ```sh
-   docker compose --file compose.quickstart.yaml exec server \
-     crab-server --config /etc/crab/server.toml repository create \
-     --owner team --name project --prefix team/project
+   docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
    ```
 
-3. Clone it, then browse it at <http://127.0.0.1:8788/team/project>.
+   The `:playground` tag follows the latest tested alpha. Run the command
+   again to pick up a new release. Running containers do not update on
+   their own. To stay on alpha.3, use `:playground-2.0.0-alpha.3`.
+
+   From a checkout, this shorter command uses the rolling `:alpha` server
+   image and the local seed script. It needs Compose 2.30+.
 
    ```sh
-   git clone http://127.0.0.1:8788/git/team/project.git
+   docker compose up -d --wait
    ```
 
-The stack trusts one local operator and listens on loopback only. Set
-`CRAB_SERVER_PORT` if `8788` is taken, or `CRAB_SERVER_IMAGE` to pin a version
-such as `ghcr.io/crabbuild/crab-server:2.0.0-alpha.2`.
+2. Open [crab/hello](http://127.0.0.1:8788/crab/hello). Preview
+   `observations.csv`. Compare `sample` with `main`, open a pull request
+   and merge it. The CSV on `main` should now include Lagoon.
+3. Create an issue. Run `docker compose -p crab-demo down` and repeat step 1. The issue and
+   merged change should still be there. The demo seeds once per server volume.
 
-Stop it with `docker compose --file compose.quickstart.yaml down`. Adding
-`--volumes` also deletes the repositories.
+With the checkout, set `CRAB_SERVER_IMAGE` to test a specific image. The UI is embedded in the
+image. Version `2.0.0-alpha.2` predates the dashboard checklist and the
+**View file** fix. To use a [locally built image](#run-one-container-with-your-aws-bucket),
+run `CRAB_SERVER_IMAGE=crab-server:local docker compose up -d --wait`.
+
+To verify Git, Git LFS and persistence automatically, run the following from
+the repository root with Git LFS, curl, jq and uuidgen installed. It uses a
+separate project and deletes only its own test volumes.
+
+```sh
+CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server:alpha CRAB_SERVER_PORT=18788 \
+  crates/crab-server/deploy/smoke-quickstart.sh
+```
+
+To start **without sample data**, use the standalone stack instead. Run these
+commands in a clean directory, then select **New repository** on the dashboard
+and enable **Add README**. This example pins both the file and the image.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/crabbuild/crab/v2.0.0-alpha.2/crates/crab-server/deploy/compose.quickstart.yaml
+export CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server:2.0.0-alpha.2
+docker compose -f compose.quickstart.yaml up -d --wait
+```
+
+Use the same file selection with `down` to stop a stack. **Adding `--volumes`
+permanently deletes its repositories, settings and identities.**
+
+### Diagnose a local startup
+
+Run these commands in the directory where you started the demo.
+
+```sh
+docker compose -p crab-demo ps --all
+docker compose -p crab-demo logs --tail 60 rustfs bucket-init server
+```
+
+| Symptom | Recovery |
+| --- | --- |
+| Port 8788 is allocated | Set `CRAB_SERVER_PORT=18788` in your shell and repeat the launch. Use port 18788 in browser and Git URLs. |
+| Registry denies access or cannot find the tag | Check the published prerelease and the exact demo tag. Alpha.2 has no OCI demo. |
+| RustFS is unhealthy or bucket initialization failed | Check Docker disk space and RustFS logs. A successful bucket initializer exits with code 0. |
+| Demo setup was interrupted | Repeat the same launch with `--force-recreate`. Keep both volumes. Setup skips a completed demo and preserves existing branches. |
+| Server configuration or directory initialization failed | Check the server log for the failed phase. Keep the original storage and server state together. |
+
+### Test with local users
+
+The development realm uses known passwords. Never connect it to shared data
+or expose it beyond loopback. Stop the single-operator demo first. Keep the
+default project names so the two stacks use independent storage.
+
+1. From the repository root, start Keycloak, RustFS and Crab. Ports 8788 and
+   18080 must be free. The browser and issuer use these exact loopback addresses.
+
+   ```sh
+   docker compose -f crates/crab-server/deploy/compose.users.yaml up -d --wait
+   ```
+
+2. Open [Crab](http://127.0.0.1:8788/) in separate browser profiles.
+   Use **Continue to sign in** with the [local realm accounts](oidc/README.md#start-the-idp).
+3. Check `demo/team`. Alice administers it, Bob can push, Reader can browse and
+   open issues, and Outsider cannot see it. Try creating a label as Bob and
+   Reader. Only Bob should succeed.
+4. As Bob, open **Settings → Git access**. Select `demo/team`, choose **Write**
+   and generate a [scoped Git token](../docs/git.md#create-a-scoped-git-token).
+   Clone `http://127.0.0.1:8788/git/demo/team.git` with username `crab` and the
+   token as the password. Keep the token out of URLs. Push a change, then
+   sign out. The same token should no longer work. Reader can only generate
+   a read token. These HTTP credentials are for this loopback test only.
+5. Stop the stack with `docker compose -f crates/crab-server/deploy/compose.users.yaml down`.
+   The volumes retain accounts, repository state and the authentication key.
 
 ## Run one container with your AWS bucket
 
@@ -148,6 +215,10 @@ schemas; existing deployments still require their documented explicit preparatio
 | Disposable native cache | `/var/lib/crab/cells` |
 | Staging admission limit | 32 GiB, further bounded by filesystem capacity |
 | Native mutation durability | Object-storage proof before acknowledgement |
+
+Each push therefore waits for one object-storage write. For faster pushes, run
+two or more nodes with [`fleet` durability](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell),
+the default. A push then waits for a disk sync on the other nodes instead.
 
 Keep `crab-server-data` across container replacement. It preserves the peer
 identity and bucket binding; a different bucket requires a separate volume.
@@ -271,7 +342,7 @@ therefore creates a new, empty Cell fleet. The defaults need no
 | Variable | Default | Purpose |
 |---|---|---|
 | `CRAB_SERVER_PORT` | `8788` | Localhost port published by Docker |
-| `CRAB_TMP_SIZE` | `2g` | Bounded receive-pack and index scratch space |
+| `CRAB_TMP_SIZE` | `2g` | Bounded scratch space for maintenance and archives. Pushes and clones stage their packs in the data directory |
 | `CRAB_SERVER_IMAGE` | `crab-server:local` | Server image name or prebuilt image reference |
 
 The local Compose stack and native process qualification pin RustFS `1.0.0-glibc` GA by its multi-platform image digest.

@@ -786,15 +786,18 @@ async fn pack_download_sources_share_verified_bytes_and_cancellation_drain() {
                 .map(|source| (pack_id, source))
                 .into_iter()
                 .collect();
-            let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+            let reader = RemoteGitReader::new(
                 store,
                 "repository",
-                [GitPackInventoryEntry {
-                    pack_id,
-                    pack_size: pack.len() as u64,
-                    object_count: 0,
-                }],
-                SnapshotLookupSources::default().with_pack_sources(sources),
+                PackInventory::of(
+                    [GitPackInventoryEntry {
+                        pack_id,
+                        pack_size: pack.len() as u64,
+                        object_count: 0,
+                    }],
+                    sources,
+                ),
+                SnapshotLookupSources::default(),
                 ReaderLimits::default(),
                 runtime.clone(),
                 RepositoryIdentity::new("memory", "repository", 1).unwrap(),
@@ -1432,11 +1435,11 @@ fn reader_with_embedded_pack_sources(sources: &[(MerkleHash, u64, u64, u64)]) ->
             .expect("valid lazy source"),
         );
     }
-    RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+    RemoteGitReader::new(
         Store::new(Arc::new(InMemory::new())),
         "repository",
-        inventory,
-        SnapshotLookupSources::default().with_pack_sources(pack_sources),
+        PackInventory::of(inventory, pack_sources),
+        SnapshotLookupSources::default(),
         ReaderLimits::default(),
         Arc::new(RemoteGitRuntime::default()),
         RepositoryIdentity::new("provider", "repository", 1).expect("identity"),
@@ -1688,6 +1691,7 @@ fn pack_index_resolves_oid_locations_and_ofs_bases_without_a_map() {
         pack_data_end: 400,
         pack_checksum: [0; 20],
         external_delta_bases: Vec::new(),
+        kinds: Default::default(),
         source_bytes: 1,
     };
 
@@ -1724,7 +1728,7 @@ async fn packed_batch_rejects_conflicting_offset_identities() {
     let locator = source_locator(pack_id, 0, 12, 10);
     let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
     let result = reader
-        .read_packed_many_with_session_and_locators(
+        .read_packed_part(
             &[
                 gix_hash::ObjectId::from([1; 20]),
                 gix_hash::ObjectId::from([2; 20]),
@@ -1822,8 +1826,8 @@ async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
             runtime.clone(),
         );
         let oids = order.map(|i| [base_oid, target_oid][i]);
-        let entries = reader
-            .read_packed_many_with_session_and_locators(
+        let (entries, _room) = reader
+            .read_packed_part(
                 &oids,
                 &order.map(|i| locators[i]),
                 1,
@@ -1910,11 +1914,11 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
     }
     let window_size = (body.len() - start) as u64;
     store.put(&path, Bytes::from(body)).await.unwrap();
-    let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+    let reader = RemoteGitReader::new(
         store,
         "repository",
-        inventory,
-        SnapshotLookupSources::default().with_pack_sources(sources),
+        PackInventory::of(inventory, sources),
+        SnapshotLookupSources::default(),
         ReaderLimits::default(),
         runtime.clone(),
         RepositoryIdentity::new("provider", "repository", 1).unwrap(),
@@ -1938,7 +1942,7 @@ async fn response_index_coalesces_only_selected_adjacent_verified_pack_bytes() {
     ] {
         let (mut reader, _) = lazy_index_fixture(0).await;
         let old_id = MerkleHash::from([1; 32]);
-        let mut source = reader.pack_sources.remove(&old_id).unwrap();
+        let mut source = RemoteGitPackSource::clone(reader.pack_source(&old_id).unwrap());
         let lazy = source.lazy_index.as_mut().unwrap();
         let end = lazy.index.offset - u64::from(case == "gap");
         let length = source.pack_size;
@@ -1957,21 +1961,21 @@ async fn response_index_coalesces_only_selected_adjacent_verified_pack_bytes() {
             lazy.index.blake3 = "0".repeat(64);
         }
         let index_bytes = lazy.index.length;
-        reader.pack_sources.insert(id, source);
-        let pack = reader.inventory.remove(&old_id).unwrap();
-        reader.inventory.insert(
-            id,
-            GitPackInventoryEntry {
-                pack_id: id,
-                ..pack
-            },
-        );
-        let ids = if case == "ambiguous" {
-            vec![id, MerkleHash::from([2; 32])]
-        } else {
-            vec![id]
+        let other_id = MerkleHash::from([2; 32]);
+        let other = RemoteGitPackSource::clone(reader.pack_source(&other_id).unwrap());
+        let pack = |pack_id| GitPackInventoryEntry {
+            pack_id,
+            object_count: 1,
+            pack_size: length,
         };
-        reader.preferred_object_admission = Some(Arc::new(HashMap::from([([1; 20], ids)])));
+        let mut inventory = PackInventory::default();
+        inventory.add(pack(id), Some(source)).unwrap();
+        inventory.add(pack(other_id), Some(other)).unwrap();
+        inventory.place([([1; 20], id)]).unwrap();
+        if case == "ambiguous" {
+            inventory.place([([1; 20], other_id)]).unwrap();
+        }
+        reader.inventory = Arc::new(inventory);
         if case == "disabled" {
             reader.runtime.disable_pack_windows();
         }
@@ -2148,11 +2152,11 @@ async fn distant_embedded_indexes_do_not_overread_the_source() {
 #[tokio::test]
 async fn embedded_index_window_rejects_corrupt_sibling_before_caching() {
     let (mut reader, _) = lazy_index_fixture(0).await;
-    let source = reader
-        .pack_sources
-        .get_mut(&MerkleHash::from([2; 32]))
-        .unwrap();
+    let sibling = MerkleHash::from([2; 32]);
+    let mut source = RemoteGitPackSource::clone(reader.pack_source(&sibling).unwrap());
     source.lazy_index.as_mut().unwrap().index.blake3 = blake3::hash(b"wrong").to_hex().to_string();
+    let inventory = Arc::make_mut(&mut reader.inventory);
+    inventory.bind(&sibling, source).unwrap();
     let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
     let error = reader
         .lookup_batch_from_pack_indexes(&[[1; 20], [2; 20]], &budget, &CancellationToken::new())
@@ -2202,14 +2206,11 @@ async fn embedded_index_windows_keep_participant_budgets_independent() {
     let generous = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
     let cancel = CancellationToken::new();
     // Plan before either producer runs so both callers name the same cold window.
+    let packs = reader.inventory.packs().copied().collect::<Vec<_>>();
     let mut first = reader
-        .plan_pack_index_reads(&reader.inventory, &cancel)
-        .await
+        .plan_pack_index_reads(packs.clone(), &cancel)
         .unwrap();
-    let mut second = reader
-        .plan_pack_index_reads(&reader.inventory, &cancel)
-        .await
-        .unwrap();
+    let mut second = reader.plan_pack_index_reads(packs, &cancel).unwrap();
     assert_eq!(first.len(), 1);
     let (limited, accepted) = tokio::join!(
         reader.load_pack_index_read(first.remove(0), &tight, &cancel),
@@ -2242,6 +2243,7 @@ async fn large_batch_lookup_uses_cached_pack_index_locations() {
                 pack_data_end: 200,
                 pack_checksum: [0; 20],
                 external_delta_bases: Vec::new(),
+                kinds: Default::default(),
                 source_bytes: 1,
             }),
         )
@@ -2300,23 +2302,27 @@ async fn frontier_admission_limits_index_probe_to_admitted_sources() {
                 pack_data_end: 200,
                 pack_checksum: [0; 20],
                 external_delta_bases: Vec::new(),
+                kinds: Default::default(),
                 source_bytes: 1,
             }),
         )
         .await;
-    let admission = HashMap::from([(oid, vec![admitted_pack])]);
-    let sources = SnapshotLookupSources::default()
-        .with_inline_locators(HashMap::new())
-        .with_preferred_object_admission(admission);
-    let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
-        Store::new(Arc::new(InMemory::new())),
-        "repository",
+    let mut inventory = PackInventory::of(
         [admitted_pack, unadmitted_pack].map(|pack_id| GitPackInventoryEntry {
             pack_id,
             object_count: 1,
             pack_size: 220,
         }),
-        sources,
+        HashMap::new(),
+    );
+    Arc::make_mut(&mut inventory)
+        .place([(oid, admitted_pack)])
+        .unwrap();
+    let reader = RemoteGitReader::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repository",
+        inventory,
+        SnapshotLookupSources::default().with_inline_locators(HashMap::new()),
         ReaderLimits::default(),
         Arc::clone(&runtime),
         identity,
@@ -2368,6 +2374,7 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
                     pack_data_end: 200,
                     pack_checksum: [0; 20],
                     external_delta_bases,
+                    kinds: Default::default(),
                     source_bytes: 1,
                 }),
             )
@@ -2426,6 +2433,7 @@ async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
                 pack_data_end: 200,
                 pack_checksum: [7; 20],
                 external_delta_bases: vec![(object, base)],
+                kinds: Default::default(),
                 source_bytes: 1,
             }),
         )
@@ -2532,6 +2540,7 @@ async fn large_batch_prefers_catalog_and_falls_back_for_catalog_misses() {
                 pack_data_end: 200,
                 pack_checksum: [0; 20],
                 external_delta_bases: Vec::new(),
+                kinds: Default::default(),
                 source_bytes: 1,
             }),
         )
@@ -2644,6 +2653,7 @@ async fn journal_overlay_miss_searches_the_bounded_pack_tail_first() {
                 pack_data_end: 200,
                 pack_checksum: [0; 20],
                 external_delta_bases: Vec::new(),
+                kinds: Default::default(),
                 source_bytes: 1,
             }),
         )
@@ -2658,11 +2668,15 @@ async fn journal_overlay_miss_searches_the_bounded_pack_tail_first() {
         object_count: 1,
         pack_size: 220,
     };
-    let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+    let mut inventory = PackInventory::of([base_inventory, tail_inventory], HashMap::new());
+    Arc::make_mut(&mut inventory)
+        .prefer([tail_pack_id])
+        .unwrap();
+    let reader = RemoteGitReader::new(
         Store::new(Arc::clone(&store)),
         "org/repo",
-        [base_inventory, tail_inventory],
-        SnapshotLookupSources::default().with_preferred_pack_indexes([tail_inventory]),
+        inventory,
+        SnapshotLookupSources::default(),
         ReaderLimits::default(),
         Arc::clone(&runtime),
         identity.clone(),
@@ -2685,11 +2699,13 @@ async fn journal_overlay_miss_searches_the_bounded_pack_tail_first() {
         .expect("catalog and tail miss");
     assert!(matches!(misses.as_slice(), [GitObjectLookup::Miss]));
 
-    let exact_reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+    let mut inventory = PackInventory::of([base_inventory], HashMap::new());
+    Arc::make_mut(&mut inventory).prefer([]).unwrap();
+    let exact_reader = RemoteGitReader::new(
         Store::new(Arc::clone(&store)),
         "org/repo",
-        [base_inventory],
-        SnapshotLookupSources::default().with_preferred_pack_indexes([]),
+        inventory,
+        SnapshotLookupSources::default(),
         ReaderLimits::default(),
         Arc::clone(&runtime),
         identity,

@@ -40,9 +40,14 @@ The tagged `file` endpoint inspects the file within its own budget. Its
 
 ## Disk and shutdown
 
-`local_disk_limit_bytes` bounds Crab's staging envelope. Native cache usage is
-managed by Cellar; use a filesystem quota for a hard cache-volume bound. Staging
-still checks physical free space and accounts for retained transfer sessions.
+`local_disk_limit_bytes` bounds Crab's staging envelope below the data
+directory. Native cache usage is managed by Cellar; use a filesystem quota for a
+hard cache-volume bound. Staging still checks physical free space. A server that
+starts deletes the staging files of processes that have ended.
+
+Clones share three quarters of that envelope. A clone of a repository with
+several packs needs twice their size while Git joins them. Give the volume at
+least 3.5 times the packed size of the largest repository.
 
 Normal termination drains HTTP and Git work, then stops the native node with
 `Preserve`. The private scale-down endpoint requests `Handoff`, which requires a

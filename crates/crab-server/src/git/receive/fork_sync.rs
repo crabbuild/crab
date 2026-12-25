@@ -9,6 +9,7 @@ use super::{MAX_BODY, REQUEST_BUDGET, ReceiveError, Result, publish};
 use crate::{
     app,
     auth::Principal,
+    local_disk::StagingReservation,
     repository::{Repository, settings},
     server::Server,
 };
@@ -62,7 +63,7 @@ pub(crate) async fn synchronize_fork(
     }
 
     let cancel = server.cancellation.child_token();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let worker = Arc::clone(&server);
     let (send, result) = tokio::sync::oneshot::channel();
     server.receives.spawn(async move {
@@ -116,6 +117,7 @@ async fn sync_locked(
     if fork.ref_oid(&update.name).await? != update.old.map(|old| old.to_string()) {
         return Err(ReceiveError::BranchChanged);
     }
+    server.catch_up(source).await?;
     if update.old == Some(new) {
         return if source.ref_oid(&update.name).await?.as_deref() == Some(new.to_string().as_str()) {
             Ok(())
@@ -123,14 +125,14 @@ async fn sync_locked(
             Err(ReceiveError::BranchChanged)
         };
     }
-    let (directory, reader, source_view) =
+    let (staging, pack, source_view) =
         stage_branch_pack(server, source, &update.name, update.old, new, cancel).await?;
     publish::publish_pack(
         server,
         principal,
         &(fork.config.owner.clone(), fork.config.name.clone()),
-        directory,
-        reader,
+        staging,
+        pack,
         update,
         publish::PackPublication {
             source_view: Some((source.id, source_view)),
@@ -154,9 +156,9 @@ async fn stage_branch_pack(
     new: gix_hash::ObjectId,
     cancel: &CancellationToken,
 ) -> Result<(
-    crate::local_disk::StagingDirectory,
-    BufReader<std::fs::File>,
-    crab_read::capsule_protocol::CapsuleRepositoryView,
+    StagingReservation,
+    publish::Pack,
+    Arc<crab_read::capsule_protocol::CapsuleRepositoryView>,
 )> {
     let (view, git) = source
         .open_capsule_repository(server, upload_pack_repository_options()?, cancel)
@@ -179,13 +181,14 @@ async fn stage_branch_pack(
         ..Default::default()
     };
     let plan = plan_upload_pack(&git, &visibility, &[branch.to_owned()], &request, cancel).await?;
+    let git = git.with_pack_space(server.local_staging.for_own_packs());
     let pack = git.generate_pack(&plan.object_ids, cancel).await?;
     if pack.size() > MAX_BODY {
         return Err(ReceiveError::TooLarge);
     }
-    let directory = server.local_staging.create(pack.size(), cancel).await?;
-    let reader = BufReader::new(tokio::fs::File::open(pack.path()).await?.into_std().await);
-    Ok((directory, reader, view))
+    let staging = server.local_staging.reserve(pack.size(), cancel)?;
+    let pack = tokio::fs::File::open(pack.path()).await?.into_std().await;
+    Ok((staging, Box::new(BufReader::new(pack)), view))
 }
 
 pub(crate) async fn merge_fork_head(
@@ -201,10 +204,10 @@ pub(crate) async fn merge_fork_head(
         .map(Arc::clone)
         .ok_or(ReceiveError::NotFound)?;
     let cancel = pull.cancel.clone();
-    let permit = server.acquire_transfer(&cancel).await?;
+    let permit = server.acquire_receive(&cancel).await?;
     let result = async {
         let old = update.old.ok_or(ReceiveError::BranchChanged)?;
-        let (directory, reader, source_view) = stage_branch_pack(
+        let (staging, pack, source_view) = stage_branch_pack(
             server,
             &source,
             &pull.head_ref,
@@ -217,8 +220,8 @@ pub(crate) async fn merge_fork_head(
             server,
             principal,
             key,
-            directory,
-            reader,
+            staging,
+            pack,
             update,
             publish::PackPublication {
                 source_view: Some((source.id, source_view)),

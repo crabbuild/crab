@@ -62,7 +62,7 @@ async fn negotiation_only_acknowledges_visible_haves_once_without_ready_or_pack(
     ] {
         let common = request.visible_haves(&index, &refs);
         let mut output = Vec::new();
-        write_acknowledgments(&mut output, &common, &CancellationToken::new())
+        write_acknowledgments(&mut output, &common, None, &CancellationToken::new())
             .await
             .unwrap();
         let mut expected = packet(b"acknowledgments\n");

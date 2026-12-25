@@ -209,7 +209,7 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<Vec<(gix_hash::ObjectId, GitObjectLocator)>> {
-        let mut packs = self.inventory.keys().copied().collect::<Vec<_>>();
+        let mut packs = self.inventory.entries().keys().copied().collect::<Vec<_>>();
         packs.sort_unstable();
         let mut output = Vec::new();
         for pack_id in packs {
@@ -226,7 +226,7 @@ impl RemoteGitReader {
                 let entries = tokio::select! {
                     biased;
                     () = cancellation.cancelled() => return Err(Error::Cancelled),
-                    result = index.entry_in_pack(&store, pack_id, &bytes, &self.inventory) => result?,
+                    result = index.entry_in_pack(&store, pack_id, &bytes, self.inventory.entries()) => result?,
                 };
                 output.extend(entries.into_iter().map(|locator| (oid, locator)));
                 continue;

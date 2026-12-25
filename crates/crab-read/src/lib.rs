@@ -7,6 +7,8 @@ mod error;
 #[cfg(feature = "hydration")]
 mod fetch_admission;
 #[cfg(feature = "hydration")]
+mod fetch_negotiation;
+#[cfg(feature = "hydration")]
 mod hidden_refs;
 #[cfg(feature = "hydration")]
 mod hydrator;
@@ -40,6 +42,8 @@ pub use error::{ReadError, Result};
 pub use fetch_admission::{
     FetchAdmissionPolicy, FetchAdmissionReject, FetchWant, validate_fetch_wants_with_manifest,
 };
+#[cfg(feature = "hydration")]
+pub use fetch_negotiation::{FetchNegotiation, FetchSelection};
 #[cfg(feature = "hydration")]
 pub use hydrator::{
     ArtifactPointer, CapturedArtifact, FileChunkPage, ProjectedArtifact, ProjectionSession,

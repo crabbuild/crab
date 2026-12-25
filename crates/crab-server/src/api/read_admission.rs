@@ -184,11 +184,8 @@ mod tests {
         Server::for_test(
             std::collections::BTreeMap::<(String, String), crate::repository::Repository>::new()
                 .into(),
-            crate::transfer_admission::TransferAdmission::new(
-                crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
-                "admission-test".into(),
-                1,
-            ),
+            crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
+            1,
         )
     }
 

@@ -1,5 +1,8 @@
 use super::*;
 
+/// Longest wait for publications to retire their pins once the gate is closed.
+const PIN_DRAIN: Duration = Duration::from_secs(30);
+
 pub(super) async fn open_for_writer(
     store: &Arc<dyn ObjectStore>,
     path: &str,
@@ -184,7 +187,9 @@ async fn scan(inner: &LeaseInner, control: &Control) -> Result<u64> {
     }
     // Reuse the sweep's backend sample. Validate gate ownership after
     // listing and any abandoned pin cleanup, before exposing the sweep.
-    super::publication_pin::ensure_empty(&inner.store, &inner.domain, control.epoch, now).await?;
+    // Nothing renews this claim yet, so leave most of its lifetime.
+    let drain = PIN_DRAIN.min(inner.ttl / 3);
+    super::publication_pin::drained(&inner.store, &inner.domain, control.epoch, now, drain).await?;
     // The gate now excludes grant installation. A writer that wins the
     // head CAS first is included in the next capture. Every later CAS loses.
     if !control.direct_refs.is_empty() {

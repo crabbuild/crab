@@ -1,0 +1,7 @@
+# The downloadable stack also works on its own, without the sample repository.
+name: crab-demo
+include:
+  - path:
+      - crates/crab-server/deploy/compose.quickstart.yaml
+      - crates/crab-server/deploy/compose.demo.yaml
+      - crates/crab-server/deploy/compose.checkout.yaml

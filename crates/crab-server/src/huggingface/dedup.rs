@@ -324,7 +324,7 @@ impl Index {
         self: &Arc<Self>,
         server: &Server,
         layout: StoreLayout<Store>,
-        view: CapsuleRepositoryView,
+        view: Arc<CapsuleRepositoryView>,
     ) {
         let index = Arc::clone(self);
         let cancel = server.cancellation.clone();

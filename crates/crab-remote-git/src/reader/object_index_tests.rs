@@ -117,10 +117,10 @@ async fn fixture(kind: DeltaKind) -> (Arc<RemoteGitReader>, gix_hash::ObjectId) 
         .await
         .unwrap();
     let runtime = Arc::new(RemoteGitRuntime::default());
-    let reader = RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+    let reader = RemoteGitReader::new(
         store,
         "repository",
-        inventory,
+        PackInventory::of(inventory, HashMap::new()),
         SnapshotLookupSources::default().with_object_index(index),
         ReaderLimits::default(),
         runtime,

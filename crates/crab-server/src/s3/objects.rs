@@ -130,6 +130,14 @@ impl Tenants {
             .admit(principal, bucket, name)
             .await?
             .ok_or_else(|| s3_error!(NoSuchKey))?;
+        // The owner of a copy's destination serves it, so its source can live elsewhere.
+        let owner = principal.repository_owner();
+        if owner.is_none_or(|owner| owner.epoch_for(repository.id).is_none()) {
+            self.server
+                .catch_up(&repository)
+                .await
+                .map_err(service_error)?;
+        }
         let revision = Revision::parse(&address.reference).map_err(missing_or)?;
         let cancellation = self.server.cancellation.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();

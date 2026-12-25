@@ -128,6 +128,7 @@ pub(crate) async fn fixture(
                     } else {
                         Vec::new()
                     },
+                    kinds: Default::default(),
                     source_bytes: 1,
                 }),
             )
@@ -202,13 +203,12 @@ pub(crate) async fn fixture(
             store: reader.store.clone(),
             layout: crab_storage::StoreLayout::new(reader.store.clone(), "repository".to_owned()),
             runtime: reader.runtime.clone(),
+            pack_space: None,
             identity: reader.identity.clone(),
             options: Default::default(),
             generation: 1,
-            pack_index_hash: Arc::from(index_hash.to_string()),
-            git_validation_digest: Arc::from("validation"),
+            manifest: Default::default(),
             manifest_etag: "etag".to_owned(),
-            shard_index_hash: Arc::from("shards"),
             catalog_identity: None,
             lookup_catalog_identity: None,
             inventory: reader.inventory.clone(),
@@ -363,7 +363,7 @@ async fn corrupt_physical_alias_fails_without_hiding_crc_errors() {
         let budget =
             OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
         let mut anchor = None;
-        for pack_id in reader.inventory.keys() {
+        for pack_id in reader.inventory.entries().keys() {
             let index = reader
                 .load_pack_index(*pack_id, &budget, &CancellationToken::new())
                 .await
@@ -406,7 +406,7 @@ async fn displaced_external_bases_search_captured_pages_without_pack_sidecars() 
         .locate(&session, oids[0], &budget, &cancel)
         .await
         .unwrap();
-    let inventory = source.inventory.values().copied().collect::<Vec<_>>();
+    let inventory = source.inventory.packs().copied().collect::<Vec<_>>();
     let mut entries = Vec::new();
     for pack in &inventory {
         let index = source
@@ -464,10 +464,10 @@ async fn displaced_external_bases_search_captured_pages_without_pack_sidecars() 
     // A fresh runtime has no cached indexes, and the fixture stores no IDX/REV.
     let runtime = Arc::new(RemoteGitRuntime::default());
     let reader = Arc::new(
-        RemoteGitReader::from_pinned_with_preferred_pack_indexes(
+        RemoteGitReader::new(
             store,
             "repository",
-            inventory,
+            PackInventory::of(inventory, HashMap::new()),
             SnapshotLookupSources::default().with_object_index(index),
             ReaderLimits::default(),
             runtime.clone(),

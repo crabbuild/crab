@@ -795,6 +795,7 @@ async fn prepare_batch(
             subtree: None,
             watched_directory: None,
             retained_tips: BTreeMap::new(),
+            borrow_closures: false,
             layout: layout.clone(),
             graph: crab_git::receive_plan::GraphLimits {
                 max_ref_updates: crate::mutation::MAX_REF_UPDATES,

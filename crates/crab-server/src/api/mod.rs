@@ -176,6 +176,9 @@ impl IntoResponse for ApiError {
         if let Self::Service(crate::Error::Worker(error)) = &self {
             tracing::error!(error = %error, "repository maintenance task failed");
         }
+        if let Self::Service(crate::Error::RepositoryOwner(error)) = &self {
+            tracing::warn!(?error, "repository owner could not be reached");
+        }
         let (status, code, message) = match &self {
             Self::Input(message) => (StatusCode::BAD_REQUEST, "invalid_request", *message),
             Self::Remote(error) | Self::Service(crate::Error::Remote(error)) => {
@@ -507,6 +510,7 @@ async fn read_once(
         };
         let timer = Instant::now();
         let payload = if let Some(source) = upstream {
+            server.catch_up(&source).await?;
             let opened_source = source.revalidate(server, &cancellation).await?;
             let comparison = if matches!(action, Action::Commits) {
                 query::fork_commits(repository, &opened_source.git, params, &page, &cancellation).await

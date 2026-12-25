@@ -9,15 +9,28 @@ use std::io::Write;
 struct Source {
     objects: HashMap<ObjectId, (Kind, Vec<u8>)>,
     trusted: bool,
+    /// Everything that some committed tips reach.
+    closures: HashMap<ObjectId, HashSet<ObjectId>>,
     reads: Vec<ObjectId>,
+    asked: Vec<Vec<ObjectId>>,
+    /// How many objects each read returned that asked for several.
+    together: Vec<usize>,
 }
 
+/// Objects that the source returns at once, no matter how many a walk asks for.
+const TOGETHER: usize = 16;
+
 impl GraphSource for Source {
-    fn trusted_kind(&mut self, oid: &ObjectId) -> std::result::Result<Option<Kind>, SourceError> {
-        Ok(self
-            .trusted
-            .then(|| self.objects.get(oid).map(|(kind, _)| *kind))
-            .flatten())
+    fn trusted_kinds(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<Kind>>, SourceError> {
+        self.asked.push(oids.to_vec());
+        let kind = |oid| self.objects.get(oid).map(|(kind, _)| *kind);
+        Ok(oids
+            .iter()
+            .map(|oid| self.trusted.then(|| kind(oid)).flatten())
+            .collect())
     }
 
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
@@ -27,6 +40,38 @@ impl GraphSource for Source {
             data: data.clone(),
         }))
     }
+
+    fn read_proven_together(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<BaseObject>>, SourceError> {
+        let oids = &oids[..oids.len().min(TOGETHER)];
+        self.together.push(oids.len());
+        oids.iter().map(|oid| self.read(oid)).collect()
+    }
+
+    fn reaches(
+        &mut self,
+        from: &ObjectId,
+        to: &ObjectId,
+    ) -> std::result::Result<Option<bool>, SourceError> {
+        let closure = self.closures.get(from);
+        Ok(closure.map(|closure| closure.contains(to)))
+    }
+}
+
+/// Validate with a graph of its own, as each receive does.
+fn validate<R: Received>(
+    incoming: &R,
+    base: &BTreeMap<String, ObjectId>,
+    updates: &[RefUpdate],
+    policy: impl Fn(&str) -> RefPolicy,
+    source: &mut impl GraphSource,
+    limits: GraphLimits,
+    cancelled: impl Fn() -> bool,
+) -> Result<ValidatedRefUpdates> {
+    let mut graph = ReceivedGraph::new(incoming);
+    super::validate(&mut graph, base, updates, policy, source, limits, cancelled)
 }
 
 fn graph_limits() -> GraphLimits {
@@ -114,7 +159,7 @@ fn base() -> (Source, ObjectId, ObjectId) {
                 (oid, (Kind::Commit, body)),
             ]),
             trusted: true,
-            reads: Vec::new(),
+            ..Source::default()
         },
         oid,
         root,
@@ -550,6 +595,26 @@ fn branch_creation_uses_only_its_introduced_history_and_never_guesses_a_merge_ba
 }
 
 #[test]
+fn a_commit_that_repeats_its_parent_pays_for_every_link() {
+    let (mut source, old, root) = base();
+    source.trusted = true;
+    let body = commit(root, &vec![old; graph_limits().max_graph_steps], "next");
+    let new = object_id(Kind::Commit, &body);
+    assert!(matches!(
+        validate(
+            &incoming(&[(Kind::Commit, body)]),
+            &BTreeMap::new(),
+            &[update("refs/heads/main", None, Some(new))],
+            policy,
+            &mut source,
+            graph_limits(),
+            || false
+        ),
+        Err(ReceivePlanError::Limit("graph steps"))
+    ));
+}
+
+#[test]
 fn changed_paths_include_intermediate_commits_even_when_the_tip_reverts() {
     let original = b"original".to_vec();
     let changed = b"changed".to_vec();
@@ -572,7 +637,7 @@ fn changed_paths_include_intermediate_commits_even_when_the_tip_reverts() {
             (base, (Kind::Commit, base_body)),
         ]),
         trusted: true,
-        reads: Vec::new(),
+        ..Source::default()
     };
     let received = incoming(&[
         (Kind::Blob, changed),
@@ -617,7 +682,7 @@ fn changed_paths_include_both_sides_of_a_rename() {
             (old, (Kind::Commit, old_body)),
         ]),
         trusted: true,
-        reads: Vec::new(),
+        ..Source::default()
     };
     let received = incoming(&[(Kind::Tree, new_tree_body), (Kind::Commit, new_body)]);
     let refs = BTreeMap::from([("refs/heads/main".to_owned(), old)]);
@@ -666,8 +731,11 @@ fn existing_commits_and_ref_deletions_introduce_no_changed_paths() {
 struct Watching(Source, WatchedDirectory);
 
 impl GraphSource for Watching {
-    fn trusted_kind(&mut self, oid: &ObjectId) -> std::result::Result<Option<Kind>, SourceError> {
-        self.0.trusted_kind(oid)
+    fn trusted_kinds(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<Kind>>, SourceError> {
+        self.0.trusted_kinds(oids)
     }
 
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
@@ -797,7 +865,7 @@ fn changed_paths_compare_merge_commits_with_every_parent() {
             (right, (Kind::Commit, right_body)),
         ]),
         trusted: true,
-        reads: Vec::new(),
+        ..Source::default()
     };
     let received = incoming(&[(Kind::Tree, merge_tree_body), (Kind::Commit, merge_body)]);
     let refs = BTreeMap::from([
@@ -844,7 +912,7 @@ fn changed_paths_cover_modes_and_tree_leaf_replacements() {
             (old, (Kind::Commit, old_body)),
         ]),
         trusted: true,
-        reads: Vec::new(),
+        ..Source::default()
     };
     let received = incoming(&[
         (Kind::Tree, nested_body),
@@ -873,4 +941,5 @@ fn changed_paths_cover_modes_and_tree_leaf_replacements() {
     );
 }
 
+mod graph;
 mod visibility;

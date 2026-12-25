@@ -27,7 +27,9 @@ mod publication_scaling_tests;
 mod bundle;
 mod format_upgrade;
 mod group;
+mod logged;
 pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
+pub use logged::{InstalledHeads, LogEntry, LoggedPublication, install_logged, prepare_logged};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -83,6 +85,15 @@ fn run_pointer(run: &CapsuleRun) -> Result<CapsulePointer> {
 /// correctness or rejecting an otherwise valid legacy fixture.
 pub fn capsule_leaf_run(capsule: Capsule) -> Result<CapsuleRun> {
     leaf_with_history(capsule, RefHistory::default(), None)
+}
+
+/// Whether a leaf holds more than Git objects, namely files or their catalog.
+fn holds_files(capsule: &Capsule) -> bool {
+    use crab_metadata::capsule_protocol::CapsuleSectionKind::{
+        CatalogDelta, FileData, FileRecipes,
+    };
+    let mut kinds = capsule.sections().iter().map(|section| section.kind());
+    kinds.any(|kind| matches!(kind, FileData | FileRecipes | CatalogDelta))
 }
 
 fn leaf_with_history(
@@ -372,7 +383,6 @@ impl PinnedGitRoot {
         let mut head = build_ref_successor(
             snapshot,
             &transaction.edits()[0],
-            &transaction.id()?,
             &run_pointer(&run)?,
             run.ref_history(),
         )?;
@@ -718,7 +728,18 @@ async fn capture_heads(
     .buffered(REF_PREPARATION_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
-    for (edit, snapshot) in transaction.edits().iter().zip(&snapshots) {
+    let history = predecessor_pages(router, transaction, &snapshots)?;
+    Ok((snapshots, history))
+}
+
+/// Require every expected old value, then collect the full pages the next leaf must carry.
+fn predecessor_pages(
+    router: &StoreLayout<Store>,
+    transaction: &CapsuleTransaction,
+    snapshots: &[RefHeadSnapshot],
+) -> Result<RefHistory> {
+    let mut history = RefHistory::default();
+    for (edit, snapshot) in transaction.edits().iter().zip(snapshots) {
         if snapshot.visible.oid() != edit.expected_old() {
             return Err(WriteError::RefChanged {
                 ref_name: edit.ref_name().to_owned(),
@@ -729,13 +750,9 @@ async fn capture_heads(
                     .to_string(),
             });
         }
-    }
-
-    let mut history = RefHistory::default();
-    for snapshot in &snapshots {
         history.include(snapshot.head.ref_name(), &snapshot.visible);
     }
-    Ok((snapshots, history))
+    Ok(history)
 }
 
 /// Prepare publication using ref-head versions already captured by push admission.
@@ -801,7 +818,6 @@ async fn prepare_with_activations(
     let refs = successors(
         transaction,
         snapshots,
-        &transaction_id,
         &run_pointer(&run)?,
         run.ref_history(),
     )?;
@@ -1129,13 +1145,7 @@ pub async fn publish_streamed_authorized(
         });
     }
     let pointer = &upload_streamed_run(router, &transaction_id, run, body, cancel).await?;
-    let refs = successors(
-        transaction,
-        snapshots,
-        &transaction_id,
-        pointer,
-        run.ref_history(),
-    )?;
+    let refs = successors(transaction, snapshots, pointer, run.ref_history())?;
     if cancel.is_cancelled() {
         return Err(WriteError::Cancelled);
     }
@@ -1508,7 +1518,6 @@ async fn prepare_repair(
     let refs = successors(
         transaction,
         snapshots,
-        &descriptor.transaction_id,
         &run_pointer(run)?,
         run.ref_history(),
     )?;
@@ -1701,7 +1710,8 @@ async fn ref_state_contains_transaction(
     if state.frontier().iter().any(matches) {
         return Ok(true);
     }
-    if state.linked_leaf_hint() == state.frontier().len() as u64 {
+    let inline = state.frontier().iter().map(CapsulePointer::capsule_count);
+    if state.linked_leaf_hint() == inline.map(u64::from).sum::<u64>() {
         return Ok(false);
     }
     let history = state
@@ -1834,6 +1844,19 @@ async fn read_ref_head_from_capture(
     captured: Option<(Bytes, ETag)>,
     recent: Option<&CommittedActivations>,
 ) -> Result<RefHeadSnapshot> {
+    let mut snapshot = resolve_ref_head(router, root, ref_name, captured, recent).await?;
+    snapshot.visible = snapshot.visible.linked_base(router, root, ref_name).await?;
+    Ok(snapshot)
+}
+
+/// Decode one captured head and settle its prepared activation, keeping its own history.
+async fn resolve_ref_head(
+    router: &StoreLayout<Store>,
+    root: &RepositoryRoot,
+    ref_name: &str,
+    captured: Option<(Bytes, ETag)>,
+    recent: Option<&CommittedActivations>,
+) -> Result<RefHeadSnapshot> {
     let path = router.capsule_ref_head_path(
         &crab_metadata::capsule_protocol::capsule_ref_name_key(ref_name),
     );
@@ -1878,7 +1901,6 @@ async fn read_ref_head_from_capture(
         active.insert(activation_id.to_owned());
     }
     let visible = head.visible(&active).clone();
-    let visible = visible.linked_base(router, root, ref_name).await?;
     Ok(RefHeadSnapshot {
         head,
         visible,
@@ -2022,7 +2044,6 @@ async fn resolve_prepared_activation(
 fn successors(
     transaction: &CapsuleTransaction,
     snapshots: Vec<RefHeadSnapshot>,
-    transaction_id: &str,
     leaf: &CapsulePointer,
     history: &RefHistory,
 ) -> Result<Vec<PreparedRefHead>> {
@@ -2030,20 +2051,23 @@ fn successors(
         .edits()
         .iter()
         .zip(snapshots)
-        .map(|(edit, snapshot)| build_ref_successor(snapshot, edit, transaction_id, leaf, history))
+        .map(|(edit, snapshot)| build_ref_successor(snapshot, edit, leaf, history))
         .collect()
 }
 
 fn build_ref_successor(
     snapshot: RefHeadSnapshot,
     edit: &crab_metadata::capsule_protocol::CapsuleRefEdit,
-    transaction_id: &str,
     leaf: &CapsulePointer,
     history: &RefHistory,
 ) -> Result<PreparedRefHead> {
-    let state = snapshot
-        .visible
-        .append_linked(edit, transaction_id, leaf, history)?;
+    let state = snapshot.visible.append_linked(
+        edit.ref_name(),
+        edit.new_oid(),
+        edit.peeled_oid(),
+        leaf,
+        history,
+    )?;
     let candidate = snapshot.head.commit(state)?;
     Ok(PreparedRefHead {
         original: snapshot,
@@ -2121,7 +2145,10 @@ async fn commit_record(
     plans: &[CapsuleTransaction],
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
-) -> Result<crab_metadata::capsule_protocol::CapsuleTransactionRecord> {
+) -> Result<(
+    crab_metadata::capsule_protocol::CapsuleTransactionRecord,
+    Vec<ref_commit::WrittenHead>,
+)> {
     let activation_id = preparing.activation_id();
     let transaction_id = preparing.transaction_id();
     let conflict_ref = prepared
@@ -2246,7 +2273,7 @@ async fn commit_record(
 
     // Prepared heads remain in two-version form. Readers resolve this atomic
     // record once while double-collecting head versions, preserving all-old/all-new.
-    Ok(committed)
+    Ok((committed, written))
 }
 
 fn activation_id(transaction_id: &str) -> String {

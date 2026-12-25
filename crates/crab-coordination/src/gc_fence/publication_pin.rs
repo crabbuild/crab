@@ -4,6 +4,9 @@ use uuid::Uuid;
 
 use super::*;
 
+/// Each poll lists the pins of one domain.
+const PIN_POLL: Duration = Duration::from_secs(1);
+
 /// Durable GC protection for a publisher's unacknowledged decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicationPin {
@@ -154,6 +157,23 @@ impl PublicationPin {
         shared?;
         local?;
         Ok(())
+    }
+
+    /// Report a sweep or handoff that cannot finish while publication pins remain.
+    ///
+    /// An owner that keeps one pin across many publications must poll this, stop
+    /// admitting work and retire the pin. The pin itself keeps deletion excluded.
+    pub async fn blocks_gate(
+        store: &Arc<dyn ObjectStore>,
+        global: &str,
+        repo: &str,
+    ) -> Result<bool> {
+        let closed = |domain| async move {
+            let (control, _) = load_control(store, &gc_fence_path(domain)?).await?;
+            Ok::<_, CoordinationError>(control.sweep.is_some())
+        };
+        let (shared, local) = tokio::try_join!(closed(global), closed(repo))?;
+        Ok(shared || local)
     }
 
     /// Delete discovery last. Retry both deletes if the local result is uncertain.
@@ -440,7 +460,29 @@ async fn record_admission(
     }
 }
 
-pub(super) async fn ensure_empty(
+/// Wait up to `drain` for publications that a closed gate caught to retire their pins.
+///
+/// A repository owner can keep one pin while pushes arrive. It only learns from the
+/// closed gate that it has to stop, so failing at once would starve every sweep.
+pub(super) async fn drained(
+    store: &Arc<dyn ObjectStore>,
+    domain: &str,
+    epoch: u64,
+    backend_now: i64,
+    drain: Duration,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match ensure_empty(store, domain, epoch, backend_now).await {
+            Err(CoordinationError::Configuration { .. }) if started.elapsed() < drain => {
+                tokio::time::sleep(PIN_POLL).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn ensure_empty(
     store: &Arc<dyn ObjectStore>,
     domain: &str,
     epoch: u64,

@@ -4550,6 +4550,11 @@ impl Merging {
             let admission = cells.query::<Admit>(repo.id, None, ()).await.unwrap();
             admission.output.recent.len()
         };
+        // This exercises the direct publisher's grouping and GC fences.
+        // Hold direct admission before either push starts its log session.
+        let _direct = crate::git::receive::fence::hold_refs(&self.h.server, &repo)
+            .await
+            .unwrap();
         let earlier = decisions().await;
         let turn = repo.git_publication.lock().await;
         tokio::join!(

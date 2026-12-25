@@ -72,6 +72,12 @@ fn load(ctx: &Transaction<'_>, id: Uuid) -> Result<Line> {
         .ok_or(Error::Invalid("Missing Actions line"))
 }
 
+pub(in crate::cells::repository) fn has_open(ctx: &Transaction<'_>) -> Result<bool> {
+    Ok(!ctx
+        .documents_after::<(String, Uuid)>(OPEN, None, 1)?
+        .is_empty())
+}
+
 /// The branches that events still rely on.
 pub(in crate::cells::repository) fn held(ctx: &Transaction<'_>) -> Result<Vec<String>> {
     let mut held = Vec::new();

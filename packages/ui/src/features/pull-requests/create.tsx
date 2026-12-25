@@ -616,8 +616,6 @@ export function NewPull({
           <ChangeComparison
             state={comparison}
             repo={headRepo}
-            base={preview?.base}
-            rev={preview?.commit ?? ""}
             theme={theme}
             codeThemes={codeThemes}
           />

@@ -15,7 +15,7 @@ impl Store {
     /// a multipart ETag or a subsequent HEAD as a content digest.
     pub async fn s3_sha256_proof(&self, path: &Path, oid: &[u8; 32], size: u64) -> Option<ETag> {
         let head = self.checksum_head.as_ref()?;
-        if !self.can_read_signed() || self.read_prefix_target_identity(path).is_none() {
+        if !self.can_read_signed(path) || self.read_prefix_target_identity(path).is_none() {
             return None;
         }
         let mode = header::HeaderName::from_static("x-amz-checksum-mode");

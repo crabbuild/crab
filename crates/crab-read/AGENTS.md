@@ -27,6 +27,7 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 | --- | --- | --- |
 | Hydration or range integrity | `crates/crab-read/src/hydrator/mod.rs` | `crates/crab-vfs/src/hydration.rs` |
 | Fetch authorization | `crates/crab-read/src/fetch_admission.rs` | `crates/crab-cli/src/git/remote_helper.rs` |
+| What a continued fetch sends | `crates/crab-read/src/fetch_negotiation.rs` | `crates/crab-read/src/upload_pack.rs`, `crates/crab-server/src/git/mod.rs` |
 | Deep dependency proof | `crates/crab-read/src/capsule_protocol/dependency.rs` | CLI metadata diagnosis, historical checkpoint verification, recovery and HTTP integrity |
 | Replica readiness | `crates/crab-read/src/selection.rs` | `crates/crab-cli/src/replication/mod.rs` |
 | Term resolution | `crates/crab-read/src/term_resolver.rs` | `crates/crab-metadata/src/file_index_lookup.rs` |
@@ -35,6 +36,17 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 
 - Replica readiness requires authenticated Capsule roots and exact captured
   views. A missing root never selects a legacy manifest/index readiness path.
+- `CapsuleRepositoryCapture::with_accepted` adds logged publications to one captured
+  view. Capture through a layout with its own `PendingObjects`, and insert each leaf
+  there first. Views, catalog lookups and repositories of that capture keep the set,
+  because the origin may only store such a leaf inside a run.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
+- `git_view_after` reuses a run or checkpoint only when both views name the same pointer. It keeps ordered refs and closures only under the same root digest and when every applied transaction is still required. The comparison with the captured heads always runs.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
+- `git_visibility` answers from checkpoint pages on a Git view. `git_visibility_index` builds the complete index. Use it only for work that needs every closure.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
+- `FetchNegotiation` may send an object that its client has, but never leaves out one that it lacks. Pass only visible refs, and no request with a shallow boundary or a filter. `random_pushes` in `crates/crab-remote/tests/logged_pushes.rs` compares its answers with real Git.
+  Source: `crates/crab-read/src/fetch_negotiation.rs`.
 - Requests naming hidden refs remain rejected even when arbitrary wants are enabled. This does not imply that the same SHA is denied under every other name; inspect policy and advertisement together.
   Source: `crates/crab-read/src/fetch_admission.rs`.
 - `verify_captured_installed_pointer_bytes` proves reachable Git/Crab/LFS bytes

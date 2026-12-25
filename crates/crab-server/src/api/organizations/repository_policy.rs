@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cells::organization::repository_policy::{Get, Policy, Set, Update},
-    repository::settings::{RulesetScope, with_ruleset_lease},
+    repository::settings::{Authority, RulesetScope, with_ruleset_lease},
 };
 
 pub(super) fn routes() -> Router<Arc<Server>> {
@@ -59,6 +59,7 @@ async fn save(
         .await
     });
     let policy = task.await.map_err(|_| Error::MergeBusy)??;
+    Authority::settled().await;
     app::account(&principal)?;
     Ok(Json(policy))
 }

@@ -1,7 +1,7 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.3.0`](https://crates.io/crates/cellar-main/0.3.0)
+published [`cellar-main = 0.4.0`](https://crates.io/crates/cellar-main/0.4.0)
 SDK, imported as `cellar`.
 
 The matching `cellar-container` adapter supports
@@ -43,18 +43,17 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   qualification gates remain.
 - The upgrade uses published crates. It has no dependency patches or vendored
   changes.
-- [Cellar 0.3.0](https://github.com/crabbuild/cellar/releases/tag/v0.3.0)
-  requires fleet signatures for internal `/do` and `/evict` calls.
-  Failed root handlers return a generic error. Inspect private node logs
-  for details and keep the internal listener on loopback.
-- Cellar 0.3.0 serializes reload capture with checkpoint work. Reload therefore
+- Cellar 0.4.0 serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
 - A detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.3.0 is not qualified.
+  qualified. Rollback against state written by 0.4.0 is not qualified.
+- Cellar 0.4.0 signs its internal `/do/`, `/cell/` and `/evict/` routes with the
+  fleet key and hides handler errors from clients. Crab calls none of those
+  routes and keeps `expose_errors` off.
 
 The [peer forwarder](src/peer/mod.rs) retires idle connections to the
 loopback Cellar HTTP server after a 10-second pool timeout. Even allowing
@@ -916,7 +915,16 @@ ready matrix ranges and their digest changes with that representation.
   can share a lookup only if all joined before the Cellar call started.
   Never cache a proof across calls. Forwarded requests and explicit
   revalidation each perform their own lookup.
-  Ingress validates the public Host. Private mTLS forwarding carries
+- An ownership proof names a node and an epoch, so it does not wait for the
+  output gate. A gated answer waits for the newest commit of its Cell, and
+  requests for a busy repository would then wait for each other's pushes. A
+  Cell in the asking process hands its proof over directly. For a repository
+  that a peer owned last, the ingress asks that peer over private mTLS. If the
+  peer does not answer within a second, Cellar routes the lookup.
+- A proof stays sound without the gate. Cellar admits each lookup only under a
+  live node lease, and the handler checks its activation before it answers.
+  Every later commit is still fenced by the epoch.
+- Ingress validates the public Host. Private mTLS forwarding carries
   the checked request, expected UUID, and owner epoch. The receiving router
   repeats authorization, checks browser Origin against the ingress authority,
   and streams the public request and response bodies.
@@ -975,16 +983,50 @@ storage and Cellar, including fresh `docker exec` administration processes.
 The managed profiles keep their explicit identity, preparation and durability
 configuration.
 
+### Fleet durability
+
+With `cells.durability = "fleet"`, a commit is durable once every follower of its
+Cell has the log entry on disk. A Cell has two followers, or one while no third
+node runs, and no commit waits for object storage. A node without a follower, and
+`"object"`, wait for a write to the bucket.
+
+[`runtime.rs`](src/cells/runtime.rs) changes three of Cellar's defaults:
+
+| Setting | Value | Reason |
+|---|---|---|
+| `ordered_streams` | On | A follower writes the entries that arrive together with one flush. The default sends one entry at a time, so every push to a busy repository waits for the flushes of all pushes before it. |
+| `window` | 8 appends, 8 MiB | Bounds what one Cell has in flight to a follower. |
+| `truncate_pages` | 4,096 (16 MiB) | Truncating the write-ahead log captures the whole database and holds up every append. A busy repository writes the default of 512 pages about once a second. |
+
+Upgrade every node together when these settings change.
+
+Followers hold a commit on disk until the bucket has it, too. A graceful stop waits
+for the bucket, so all nodes can stop together for an upgrade.
+
+After a crash, a node first recovers its old log. If the log acknowledged commits
+through followers, that takes the copy of one of them:
+
+- Keep `cells.data_dir` on a disk that survives a restart. A Kubernetes `emptyDir`
+  survives a crashed container, but not a lost Pod.
+- If no follower has its copy any more, acknowledged commits may be missing. Cellar
+  then refuses to start the node. It logs `recovery remains blocked` and writes
+  `log/NODE.eEPOCH.loss.json` below its root in the bucket.
+- Cellar 0.4.0 refuses too much in one case. If all followers of a log crash while
+  they write the same append, it rejects each copy, although the commit was never
+  acknowledged and nothing is missing. This takes a crash of the whole fleet under
+  load.
+- Where all disks can fail at once, use `"object"`.
+
 ### Object storage layout
 
 - Cellar objects live below `storage.url/.crab/cellar/`.
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.3.0 requires path-style S3 for explicit endpoints and
+- Cellar 0.4.0 requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.3.0's supported credential
+- Azure authentication is limited to Cellar 0.4.0's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -1106,7 +1148,9 @@ Current repository grants still belong to the catalog.
 - Authority never comes from the routing snapshot.
 - Git publication and LFS upload refresh catalog grants at their late
   authorization checkpoints while reusing the admitted credential.
-- Fresh requests check the active Git child and identity marker. Acknowledged
+- Fresh requests check the active Git child and identity marker. A successful
+  check of a Git or personal access token serves the same replica for two
+  seconds. A durable revocation reports success only after that time. Acknowledged
   local Git revocation invalidates retained principals. This boundary leaves
   already-admitted work, atomic cross-replica fencing, and uncertain or cancelled
   revocations outside the local acknowledgement guarantee.
@@ -3168,14 +3212,22 @@ Cellar owns routing, leases, activation, replication, recovery and eviction.
   succeeds. This keeps Cellar's distinction between safe connect retries and
   ambiguous execution failures.
 - Raw native peer listeners bind only to loopback.
+- Every server and peer socket sends small writes at once
+  (`peer::send_promptly`). Without it, Linux delays the end of a message by 40 ms.
 - A logical node's identity follows its advertised peer address. Hosts can
   therefore share a fleet TLS certificate without sharing a node identity.
 - `failure_zone` maps to the native Cellar region.
 
 ### Start and serve
 
-A node verifies every repository Cell before it serves public traffic. See
-[Startup verification](#startup-verification).
+A node answers Cellar's peer requests from the first moment of its start
+([`while_opening`](src/peer/mod.rs)). Another node may need its copy of a log to
+recover. If nodes that crashed together answered only after their own recovery, they
+would wait for each other, and none could start.
+
+It then verifies every repository Cell before it serves public traffic. See
+[Startup verification](#startup-verification). After a crash, both steps wait up to
+30 seconds for the leases of nodes that no longer run.
 
 ### Native domain liveness
 
@@ -3239,8 +3291,11 @@ one.
   dependency feature enables background purging.
 - Embedders own the same process-level allocator choice. Configuring pressure
   limits alone does not install it.
-- CPU-bound capsule and leaf-run encoding use blocking workers. Large Git
-  publications then leave the async executor free for lease renewal.
+- CPU-bound capsule and leaf-run encoding use blocking workers, so large Git
+  publications leave the server's async workers free.
+- The SDK core, which owns the node lease timer, runs on its own `cellar-core`
+  thread. Lease requests already had their own thread. Occupied server workers
+  can therefore delay requests but cannot make a healthy node miss its lease.
 
 ## Operator changes
 
@@ -3274,7 +3329,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.3.0 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar 0.4.0 has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

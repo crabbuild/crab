@@ -1,196 +1,369 @@
 //! Exact per-ref reachability evidence for canonical visibility publication.
 
+use std::collections::hash_map::Entry;
+
 use super::*;
 
-/// A pinned object source with an optional complete prior ref closure.
+/// A pinned object source that knows the complete closures of some committed tips.
 ///
-/// The prior tip and membership answers must come from the same committed,
-/// generation-bound proof as `GraphSource`. A union of unrelated ref closures
-/// is not a valid prior closure. Sources must bound their own I/O and allocations.
+/// The prior tips and membership answers must come from the same committed,
+/// generation-bound proof as `GraphSource`, or from an earlier plan for the same
+/// push. A union of unrelated ref closures is not a valid prior closure. Sources
+/// must bound their own I/O and allocations.
 pub trait VisibilitySource: GraphSource {
-    fn prior_tip(&self) -> Option<ObjectId>;
+    /// Tips that end a walk. None may lie in the closure of another.
+    fn prior_tips(&self) -> Vec<ObjectId>;
 
-    fn in_prior_closure(&mut self, oid: &ObjectId) -> std::result::Result<bool, SourceError>;
+    /// Whether a prior closure can hold objects without a trusted kind, because an
+    /// earlier plan for the same push described it.
+    fn priors_hold_received(&self) -> bool {
+        false
+    }
+
+    /// Whether any prior tip reaches each object, in order.
+    fn in_prior_closures(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<bool>, SourceError>;
 }
 
 /// Exact objects to include in a new ref's visibility evidence.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RefVisibility {
-    /// The new graph contains the entire prior closure, plus these sorted objects.
-    Additive {
-        base: ObjectId,
-        added: Vec<ObjectId>,
-    },
+    /// The new graph contains every prior closure, plus these sorted objects.
+    Additive { added: Vec<ObjectId> },
     /// The sorted complete new closure, replacing any previous visibility.
     Replacement { objects: Vec<ObjectId> },
 }
 
 /// Observes the verified messages of commits outside the pinned prior closure.
+///
+/// Commits arrive from the new tip backwards.
 pub type CommitObserver<'a> = dyn FnMut(ObjectId, &[u8]) -> Result<()> + Send + 'a;
 
 /// Computes exact ref reachability without a clone or local object database.
 ///
-/// Reuses a prior closure only after finding its actual tip in the new graph.
+/// Reuses the prior closures only after finding all of their tips in the new graph.
 /// Otherwise it walks the complete new graph and returns replacement evidence,
 /// removing old objects that are no longer reachable. Gitlinks are not followed.
 /// A trusted object's existence alone cannot stop reachability traversal.
 /// Call after `validate`, on a blocking worker, with the same pinned source and
 /// caller-provided bounds. This proves visibility, not ref policy or publication.
 pub fn plan_visibility<R: Received, S: VisibilitySource, C: Fn() -> bool>(
-    incoming: &R,
+    graph: &mut ReceivedGraph<'_, R>,
     new: ObjectId,
     source: &mut S,
     limits: GraphLimits,
     cancelled: C,
 ) -> Result<RefVisibility> {
-    plan_visibility_with_commits(incoming, new, source, limits, cancelled, None)
+    plan_visibility_with_commits(graph, new, source, limits, cancelled, None)
 }
 
 /// Computes exact ref reachability and optionally observes newly reachable commits.
 pub fn plan_visibility_with_commits<R: Received, S: VisibilitySource, C: Fn() -> bool>(
-    incoming: &R,
+    graph: &mut ReceivedGraph<'_, R>,
     new: ObjectId,
     source: &mut S,
     limits: GraphLimits,
     cancelled: C,
     observe: Option<&mut CommitObserver<'_>>,
 ) -> Result<RefVisibility> {
-    let prior = source.prior_tip();
-    let mut validator = Validator::new(incoming, source, limits, cancelled);
+    let priors = source.prior_tips();
+    let mut validator = Validator::new(graph, source, limits, cancelled);
     validator.step()?;
-    if let Some(prior) = prior
-        && !validator.prior_contains(prior)?
-    {
+    let members = validator.in_prior_closures(&priors)?;
+    if let Some((prior, _)) = priors.iter().zip(members).find(|(_, member)| !member) {
         return Err(ReceivePlanError::Invalid {
-            oid: prior,
+            oid: *prior,
             reason: "prior visibility does not contain its ref tip",
         });
     }
-    let (objects, prior_members) = validator.visibility_walk(new, prior.is_some(), observe)?;
-    if let Some(prior) = prior {
-        if objects.contains_key(&prior) {
+    if !priors.is_empty() {
+        let (mut reached, content) = validator.history(new, &priors, observe)?;
+        // Content cannot lead to a commit or tag that the history does not reach.
+        let mut leads_on = true;
+        for prior in &priors {
+            leads_on &= reached.objects.contains_key(prior) || !is_history(validator.kind(*prior)?);
+        }
+        if leads_on {
+            validator.content(&mut reached, content, &priors)?;
+        }
+        if priors.iter().all(|tip| reached.objects.contains_key(tip)) {
             return Ok(RefVisibility::Additive {
-                base: prior,
-                added: objects
-                    .into_keys()
-                    .filter(|oid| !prior_members.contains(oid))
-                    .collect(),
+                added: reached.beyond_priors(),
             });
         }
         // Pruned members are safe only when their whole prior closure is still
         // reachable. Forced rewrites must expand them so old visibility cannot leak.
-        let (objects, _) = validator.visibility_walk(new, false, None)?;
-        return Ok(RefVisibility::Replacement {
-            objects: objects.into_keys().collect(),
-        });
+        return validator.complete(new, None);
     }
-    Ok(RefVisibility::Replacement {
-        objects: objects.into_keys().collect(),
-    })
+    validator.complete(new, observe)
 }
 
-/// Committed commits and tags that `new` first reaches outside the received objects.
+/// List what the committed `tip` reaches and no prior tip of `source` does, sorted.
 ///
-/// A proven ref whose tip is in this set is a candidate prior closure for
-/// [`plan_visibility_with_commits`], which reuses it only after finding that tip
-/// in the new graph. Follows received commits and tags only, within `limits`.
-pub fn received_frontier<R: Received, S: GraphSource, C: Fn() -> bool>(
-    incoming: &R,
-    new: ObjectId,
+/// Returns `None` where that takes more than `limits` allow.
+pub fn beyond_priors<R: Received, S: VisibilitySource, C: Fn() -> bool>(
+    graph: &mut ReceivedGraph<'_, R>,
+    tip: ObjectId,
     source: &mut S,
     limits: GraphLimits,
     cancelled: C,
-) -> Result<BTreeSet<ObjectId>> {
-    let mut validator = Validator::new(incoming, source, limits, cancelled);
-    let mut frontier = BTreeSet::new();
-    let mut seen = HashSet::new();
-    let mut pending = vec![new];
-    while let Some(oid) = pending.pop() {
-        validator.step()?;
-        if !seen.insert(oid) {
-            continue;
-        }
-        if incoming.size(&oid).is_none() {
-            frontier.insert(oid);
-            continue;
-        }
-        let node = validator.load(oid)?;
-        pending.extend(
-            node.links
-                .into_iter()
-                .filter(|(_, kind)| matches!(kind, Kind::Commit | Kind::Tag))
-                .map(|(oid, _)| oid),
-        );
+) -> Result<Option<Vec<ObjectId>>> {
+    let priors = source.prior_tips();
+    let mut validator = Validator::new(graph, source, limits, cancelled);
+    let reached = validator
+        .history(tip, &priors, None)
+        .and_then(|(mut reached, content)| {
+            validator.content(&mut reached, content, &priors)?;
+            Ok(reached)
+        });
+    match reached {
+        Ok(reached) => Ok(Some(reached.beyond_priors())),
+        Err(ReceivePlanError::Limit(_)) => Ok(None),
+        Err(error) => Err(error),
     }
-    Ok(frontier)
 }
 
-impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, R, S, C> {
-    fn prior_contains(&mut self, oid: ObjectId) -> Result<bool> {
+/// Links that a walk looks ahead for objects to read together.
+const LOOK_AHEAD: usize = 1024;
+
+fn sorted(oids: impl Iterator<Item = ObjectId>) -> Vec<ObjectId> {
+    let mut oids = oids.collect::<Vec<_>>();
+    oids.sort_unstable();
+    oids
+}
+
+/// Objects that one new tip reaches.
+#[derive(Default)]
+struct Reached {
+    objects: HashMap<ObjectId, Kind>,
+    /// Members of the prior closures. The walk does not follow their links.
+    members: HashSet<ObjectId>,
+    /// Trees whose links the closure holds although the walk did not visit them.
+    implied: HashSet<ObjectId>,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    oid: ObjectId,
+    kind: Kind,
+    /// A proven object links here, so this object and its kind are proven too.
+    proven: bool,
+}
+
+impl Reached {
+    fn add(&mut self, link: Link, next: &mut Vec<Link>) -> Result<()> {
+        match self.objects.entry(link.oid) {
+            Entry::Occupied(seen) => same_kind(link.oid, link.kind, *seen.get()),
+            Entry::Vacant(object) => {
+                object.insert(link.kind);
+                next.push(link);
+                Ok(())
+            }
+        }
+    }
+
+    fn holds(&self, oid: &ObjectId) -> bool {
+        self.objects.contains_key(oid) || self.implied.contains(oid)
+    }
+
+    fn beyond_priors(self) -> Vec<ObjectId> {
+        let members = self.members;
+        sorted(
+            self.objects
+                .into_keys()
+                .filter(|oid| !members.contains(oid)),
+        )
+    }
+}
+
+impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
+    fn in_prior_closures(&mut self, oids: &[ObjectId]) -> Result<Vec<bool>> {
+        let Some(&oid) = oids.first() else {
+            return Ok(Vec::new());
+        };
         self.source
-            .in_prior_closure(&oid)
+            .in_prior_closures(oids)
             .map_err(|source| ReceivePlanError::Source { oid, source })
     }
 
-    fn visibility_walk(
+    /// Find all that `new` reaches.
+    fn complete(
         &mut self,
         new: ObjectId,
-        prune_prior: bool,
+        observe: Option<&mut CommitObserver<'_>>,
+    ) -> Result<RefVisibility> {
+        let (mut reached, content) = self.history(new, &[], observe)?;
+        self.content(&mut reached, content, &[])?;
+        Ok(RefVisibility::Replacement {
+            objects: sorted(reached.objects.into_keys()),
+        })
+    }
+
+    /// Find the commits and tags that `new` reaches, and what else they link to.
+    ///
+    /// Does not follow what a prior tip reaches.
+    fn history(
+        &mut self,
+        new: ObjectId,
+        priors: &[ObjectId],
         mut observe: Option<&mut CommitObserver<'_>>,
-    ) -> Result<(BTreeMap<ObjectId, Kind>, HashSet<ObjectId>)> {
-        let mut objects = BTreeMap::new();
-        let mut prior_members = HashSet::new();
-        let mut pending = vec![(new, None)];
-        while let Some((oid, expected)) = pending.pop() {
+    ) -> Result<(Reached, Vec<Link>)> {
+        let mut reached = Reached::default();
+        let mut history = Vec::new();
+        let mut content = Vec::new();
+        let link = Link {
+            oid: new,
+            kind: self.kind(new)?,
+            proven: self.proven_kind(&new).is_some(),
+        };
+        reached.add(link, &mut history)?;
+        while !history.is_empty() {
+            let links = self.visit(&mut reached, history, priors, observe.as_deref_mut())?;
+            let (commits, trees): (Vec<_>, Vec<_>) =
+                links.into_iter().partition(|link| is_history(link.kind));
+            history = commits;
+            content.extend(trees);
+        }
+        Ok((reached, content))
+    }
+
+    /// Find the trees and blobs that `content` leads to.
+    fn content(
+        &mut self,
+        reached: &mut Reached,
+        mut content: Vec<Link>,
+        priors: &[ObjectId],
+    ) -> Result<()> {
+        while !content.is_empty() {
+            content = self.visit(reached, content, priors, None)?;
+        }
+        Ok(())
+    }
+
+    /// Visit new objects together and return the objects they link to first.
+    fn visit(
+        &mut self,
+        reached: &mut Reached,
+        links: Vec<Link>,
+        priors: &[ObjectId],
+        mut observe: Option<&mut CommitObserver<'_>>,
+    ) -> Result<Vec<Link>> {
+        self.ask(
+            links
+                .iter()
+                .filter(|link| !link.proven)
+                .map(|link| link.oid),
+        )?;
+        if !priors.is_empty() {
+            let asks_all = self.source.priors_hold_received();
+            let asked = links
+                .iter()
+                .filter(|link| asks_all || link.proven || self.proven_kind(&link.oid).is_some())
+                .map(|link| link.oid)
+                .filter(|oid| !priors.contains(oid))
+                .collect::<Vec<_>>();
+            let members = self.in_prior_closures(&asked)?;
+            let members = asked.into_iter().zip(members);
+            reached.members.extend(priors);
+            reached
+                .members
+                .extend(members.filter_map(|(oid, member)| member.then_some(oid)));
+        }
+        let mut next = Vec::new();
+        for (position, Link { oid, kind, proven }) in links.iter().copied().enumerate() {
+            if position % LOOK_AHEAD == 0 {
+                let links = links[position..].iter().take(LOOK_AHEAD);
+                self.look_ahead(reached, links, observe.is_some())?;
+            }
             self.step()?;
-            let visited = objects.get(&oid).copied();
-            let prior_member = visited.is_none() && prune_prior && self.prior_contains(oid)?;
-            let mut observer = if prior_member {
-                None
-            } else {
-                observe.as_deref_mut()
-            };
-            let kind = match visited {
-                Some(kind) => kind,
-                None if self.incoming.size(&oid).is_some() => {
-                    self.load_observing(oid, observer.as_deref_mut())?.kind
-                }
-                None => match self.trusted_kind(oid)? {
-                    Some(kind) => kind,
-                    None => self.load_observing(oid, observer.as_deref_mut())?.kind,
-                },
-            };
-            if let Some(expected) = expected
-                && expected != kind
+            let actual = if proven { kind } else { self.kind(oid)? };
+            same_kind(oid, kind, actual)?;
+            // A blob has no links. Commits, trees and tags still need theirs
+            // even if another ref's proof already covers them.
+            if kind == Kind::Blob || reached.members.contains(&oid) {
+                continue;
+            }
+            let proven = proven || self.proven_kind(&oid).is_some();
+            if kind == Kind::Commit
+                && let Some(observe) = observe.as_deref_mut()
             {
-                return Err(ReceivePlanError::Kind {
+                self.observe(oid, proven, observe)?;
+            }
+            let count = match self.graph.covers.get(&oid) {
+                // Whatever holds `parent` also holds its link to `base`, and
+                // with that every link of `base`.
+                Some(Cover::Base {
+                    base,
+                    parent,
+                    links,
+                }) if reached.holds(base) || reached.holds(parent) => {
+                    reached.implied.insert(*base);
+                    for (oid, kind) in links {
+                        let link = Link {
+                            oid: *oid,
+                            kind: *kind,
+                            proven,
+                        };
+                        reached.add(link, &mut next)?;
+                    }
+                    links.len()
+                }
+                _ => {
+                    let node = self.pass(oid, proven)?;
+                    same_kind(oid, kind, node.kind)?;
+                    for (oid, kind) in node.links() {
+                        reached.add(Link { oid, kind, proven }, &mut next)?;
+                    }
+                    node.link_count()
+                }
+            };
+            self.steps(count)?;
+        }
+        Ok(next)
+    }
+
+    /// Read what a walk along `links` needs, as far as it is certain already.
+    fn look_ahead<'l>(
+        &mut self,
+        reached: &Reached,
+        links: impl Iterator<Item = &'l Link>,
+        is_observed: bool,
+    ) -> Result<()> {
+        let needed = links.filter(|link| {
+            // An observer reads each commit once more for its message.
+            let is_read = match link.kind {
+                Kind::Blob => false,
+                Kind::Commit => !is_observed,
+                Kind::Tree | Kind::Tag => true,
+            };
+            let is_proven = link.proven || self.proven_kind(&link.oid).is_some();
+            is_read && is_proven && !reached.members.contains(&link.oid)
+        });
+        let needed = needed.map(|link| link.oid).collect::<Vec<_>>();
+        self.read_together(&needed)
+    }
+
+    fn observe(
+        &mut self,
+        oid: ObjectId,
+        proven: bool,
+        observe: &mut CommitObserver<'_>,
+    ) -> Result<()> {
+        // Parsed commits keep no message.
+        let object = match self.graph.incoming.read(&oid)? {
+            Some(object) => object,
+            None if self.graph.incoming.get(&oid).is_some() => {
+                return Err(ReceivePlanError::Invalid {
                     oid,
-                    expected,
-                    actual: kind,
+                    reason: "verified commits carry no message to observe",
                 });
             }
-            if visited.is_some() {
-                continue;
-            }
-            objects.insert(oid, kind);
-            if prior_member {
-                prior_members.insert(oid);
-                continue;
-            }
-            // A proven blob is a leaf. Commits, trees and tags still need their
-            // outgoing edges even if another ref's proof already covers them.
-            if kind != Kind::Blob {
-                let node = self.load_observing(oid, observer)?;
-                if node.kind != kind {
-                    return Err(ReceivePlanError::Kind {
-                        oid,
-                        expected: kind,
-                        actual: node.kind,
-                    });
-                }
-                pending.extend(node.links.into_iter().map(|(oid, kind)| (oid, Some(kind))));
-            }
-        }
-        Ok((objects, prior_members))
+            None => self.read_source(oid, proven)?.1,
+        };
+        let commit = crate::object_check::inspect(object.kind, &object.data)
+            .map_err(|violation| ReceivePlanError::violation(oid, violation))?;
+        observe(oid, commit.message.unwrap_or_default())
     }
 }

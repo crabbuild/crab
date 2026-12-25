@@ -9,6 +9,7 @@ test("Git tokens require a repository and keep secrets tied to that selection", 
   page,
 }) => {
   let fail = true;
+  let pendingAudit = true;
   let issued = 0;
   let revoked = 0;
   let requestedAccess = "read";
@@ -29,23 +30,32 @@ test("Git tokens require a repository and keep secrets tied to that selection", 
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },
       });
-    if (path === "/api/repos")
+    if (path === "/api/repos") {
+      const query = new URL(request.url()).searchParams;
+      const exact = query.get("name");
+      if (exact) expect(query.get("owner")).toBe("team");
+      else expect(query.has("limit")).toBe(true);
       return route.fulfill({
         json: {
-          repositories: ["first", "second"].map((name, index) => ({
-            id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
-            owner: "team",
-            name,
-            description: "",
-            access: name === "first" ? "write" : "read",
-            organization_id: "00000000-0000-4000-8000-000000000003",
-            archive_version: 0,
-            archived: false,
-            protection_version: 0,
-            protected_branches: [],
-          })),
+          repositories: ["first", "second"]
+            .map((name, index) => ({
+              id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+              owner: "team",
+              name,
+              description: "",
+              access: exact ? (name === "first" ? "write" : "read") : undefined,
+              organization_id: exact
+                ? "00000000-0000-4000-8000-000000000003"
+                : undefined,
+              archive_version: 0,
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            }))
+            .filter((repo) => !exact || repo.name === exact),
         },
       });
+    }
     expect(path).toBe("/api/git-token");
     expect(request.headers()["x-csrf-token"]).toBe("test-csrf");
     if (request.method() === "DELETE") {
@@ -59,6 +69,14 @@ test("Git tokens require a repository and keep secrets tied to that selection", 
       ...(closeRelatedIssues ? { close_related_issues: true } : {}),
     });
     if (fail) return route.fulfill({ status: 403 });
+    if (pendingAudit) {
+      pendingAudit = false;
+      return route.fulfill({
+        status: 503,
+        headers: { "Retry-After": "1" },
+        json: { error: { code: "security_audit_pending" } },
+      });
+    }
     issued++;
     return route.fulfill({
       json: {
@@ -101,6 +119,9 @@ test("Git tokens require a repository and keep secrets tied to that selection", 
   await expect(generate).toBeEnabled();
   fail = false;
   await generate.click();
+  await expect(page.getByRole("status")).toContainText(
+    "Waiting for the sign-in audit",
+  );
   const token = page.getByLabel("Read token for team/first", { exact: false });
   await expect(token).toHaveValue("fixture-token");
   await expect(token).toHaveAttribute("type", "password");

@@ -1,12 +1,17 @@
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
 
+use crate::local_disk::{DiskBudget, LocalStaging};
 use crate::server::http::router;
 use crate::tests::git::{git, success};
 use crate::tests::server as fixtures;
+use crate::transfer_admission::{GIT_WAIT, INTERACTIVE_WAIT};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn git_negotiates_a_common_ancestor_before_pushing_a_diverged_branch() {
@@ -59,7 +64,7 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
         held.push(
             server
                 .transfer_admission
-                .wait_for_capacity(&server.cancellation)
+                .wait_for_capacity(GIT_WAIT, &server.cancellation)
                 .await
                 .unwrap(),
         );
@@ -72,23 +77,116 @@ async fn discovery_stays_bounded_and_available_while_transfers_are_full() {
     assert!(refs.contains("ref: refs/heads/main\tHEAD"));
     assert!(refs.contains(&format!("{}\trefs/heads/main", commits[2])));
     success(path, &["push", "--dry-run", &url, "main"]).await;
-    let fetch = git(client.path(), &["clone", &url, "."]).await;
-    assert!(String::from_utf8_lossy(&fetch.stderr).contains("429"));
+    // Git reports a refusal at once, so its requests outwait those of a browser.
+    let patience = INTERACTIVE_WAIT + Duration::from_millis(500);
+    let clone = async { success(client.path(), &["clone", &url, "."]).await };
+    tokio::pin!(clone);
+    assert!(tokio::time::timeout(patience, &mut clone).await.is_err());
     let permits = server
         .git_discovery
         .try_acquire_many(server.git_discovery.available_permits() as u32)
         .unwrap();
-    let discovery = git(path, &["ls-remote", &url]).await;
-    assert!(String::from_utf8_lossy(&discovery.stderr).contains("429"));
-    let queued = super::acquire_discovery(&server);
-    tokio::pin!(queued);
-    assert!(futures_util::poll!(&mut queued).is_pending());
+    let discovery = async { success(path, &["ls-remote", &url]).await };
+    tokio::pin!(discovery);
+    assert!(
+        tokio::time::timeout(patience, &mut discovery)
+            .await
+            .is_err()
+    );
     drop(permits);
-    drop(queued.await.unwrap());
+    assert!(discovery.await.contains("refs/heads/main"));
     for permit in held {
         permit.release().await;
     }
-    success(client.path(), &["clone", &url, "."]).await;
+    clone.await;
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unfinished_requests_do_not_keep_others_from_listing_refs() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    linear_history(path).await;
+    success(path, &["push", &url, "main"]).await;
+    let slots = server.git_discovery.available_permits();
+    let mut unfinished = Vec::new();
+    for sent in [0, super::SMALL_BODY_BYTES + 1] {
+        for _ in 0..=slots {
+            let sent = axum::body::Bytes::from(vec![b'0'; sent]);
+            let sent = futures_util::stream::iter([Ok::<_, std::io::Error>(sent)]);
+            let body = sent.chain(futures_util::stream::pending());
+            let request = upload_pack(axum::body::Body::from_stream(body));
+            unfinished.push(tokio::spawn(router(Arc::clone(&server)).oneshot(request)));
+        }
+    }
+    eventually(|| server.git_bodies.available_permits() == 0).await;
+    let refs = success(path, &["ls-remote", &url, "refs/heads/main"]).await;
+    assert!(refs.ends_with("refs/heads/main"), "{refs}");
+    for request in unfinished {
+        request.abort();
+    }
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_download_frees_its_slot_and_is_charged_to_local_disk() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let slots = server.transfer_admission.local_capacity();
+    let disk = server.local_staging.available_bytes();
+    let mut unread = Vec::new();
+    for _ in 0..=slots {
+        unread.push(fetch(&server, &tip).await);
+    }
+    eventually(|| server.transfer_admission.available_permits() == slots).await;
+    assert!(server.local_staging.available_bytes() < disk - (slots * LARGE) as u64);
+    for body in unread {
+        let pack = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert!(pack.len() > LARGE && pack.ends_with(b"0000"));
+    }
+    eventually(|| server.local_staging.available_bytes() == disk).await;
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_waits_for_local_disk_while_pushes_go_on() {
+    let server = fixtures::fixture().await;
+    let tip = large_history(&server).await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    success(source.path(), &["clone", &url, "."]).await;
+    let space: &dyn crab_remote_git::PackSpace = &server.local_staging;
+    eventually(|| {
+        server.clones.drop_oldest();
+        space.try_acquire(space.capacity())
+    })
+    .await;
+
+    let mut body = fetch(&server, &tip).await.into_data_stream();
+    let commit = &["commit", "--allow-empty", "-m", "during the wait"];
+    success(source.path(), commit).await;
+    success(source.path(), &["push", &url, "main"]).await;
+    let mut received = Vec::new();
+    while let Ok(Some(bytes)) = tokio::time::timeout(QUIET, body.next()).await {
+        received.extend(bytes.unwrap());
+    }
+    assert!(!received.windows(4).any(|bytes| bytes == b"PACK"));
+
+    space.release(space.capacity());
+    while let Some(bytes) = body.next().await {
+        received.extend(bytes.unwrap());
+    }
+    assert!(received.len() > LARGE && received.ends_with(b"0000"));
+    drop(body);
     stop.cancel();
     http.await.unwrap();
     server.cancellation.cancel();
@@ -213,7 +311,106 @@ async fn native_depth_and_filter_clones_match_git() {
     server.shutdown_runtimes().await.unwrap();
 }
 
-async fn serve(
+/// Git finds a long difference faster, but needs the packs and a response at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_fetch_does_not_need_local_disk_for_every_pack() {
+    let mut server = fixtures::fixture().await;
+    let disk = tempfile::tempdir().unwrap();
+    // Three quarters of this hold any response, but not the packs beside it.
+    let budget = DiskBudget::new(2 * LARGE as u64);
+    let disk = LocalStaging::new(disk.path().join("responses"), budget, 0).unwrap();
+    let runtime = crab_remote_git::RemoteGitRuntime::default().with_pack_space(Arc::new(disk));
+    Arc::get_mut(&mut server).unwrap().runtime = Arc::new(runtime);
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    let commits = linear_history(path).await;
+    commit_large_file(path).await;
+    success(path, &["push", &url, "main"]).await;
+    // This client has a commit that no branch of the server ever pointed to.
+    success(path, &["branch", "old", &commits[1]]).await;
+    let source_url = format!("file://{}", path.display());
+    let client = tempfile::tempdir().unwrap();
+    let old = &["clone", "--branch=old", "--single-branch", &source_url, "."];
+    success(client.path(), old).await;
+
+    import_long_side_history(path, &commits[0]);
+    success(path, &["merge", "--no-ff", "-m", "merge side", "side"]).await;
+    success(path, &["push", &url, "main"]).await;
+    success(client.path(), &["fetch", &url, "main"]).await;
+    let clone = tempfile::tempdir().unwrap();
+    success(clone.path(), &["clone", "--depth=1050", &url, "."]).await;
+    let merge = success(path, &["rev-parse", "HEAD"]).await;
+    for (repository, tip) in [(&client, "FETCH_HEAD"), (&clone, "HEAD")] {
+        assert_eq!(success(repository.path(), &["rev-parse", tip]).await, merge);
+        success(repository.path(), &["fsck", "--strict", tip]).await;
+    }
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+/// More than the server buffers for a client that has stopped reading.
+pub(super) const LARGE: usize = 1 << 20;
+/// Enough for a reply that waits for nothing to send what it has.
+const QUIET: Duration = Duration::from_millis(200);
+
+pub(super) async fn large_history(server: &Arc<crate::server::Server>) -> String {
+    let (url, stop, http) = serve(server).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    linear_history(path).await;
+    commit_large_file(path).await;
+    success(path, &["push", &url, "main"]).await;
+    eventually(|| server.receives.is_empty()).await;
+    stop.cancel();
+    http.await.unwrap();
+    success(path, &["rev-parse", "HEAD"]).await
+}
+
+async fn commit_large_file(path: &Path) {
+    let mut incompressible = vec![0; LARGE];
+    blake3::Hasher::new()
+        .finalize_xof()
+        .fill(&mut incompressible);
+    std::fs::write(path.join("large.bin"), incompressible).unwrap();
+    success(path, &["add", "large.bin"]).await;
+    success(path, &["commit", "-m", "large"]).await;
+}
+
+/// Start a full clone of `tip` without reading its body.
+async fn fetch(server: &Arc<crate::server::Server>, tip: &str) -> axum::body::Body {
+    let request = upload_pack(axum::body::Body::from(format!(
+        "0012command=fetch\n00010032want {tip}\n0009done\n0000"
+    )));
+    let response = router(Arc::clone(server)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    response.into_body()
+}
+
+pub(super) fn upload_pack(body: axum::body::Body) -> axum::extract::Request {
+    axum::http::Request::builder()
+        .method("POST")
+        .uri("/git/team/repo.git/git-upload-pack")
+        .header("host", "localhost:8788")
+        .header("content-type", "application/x-git-upload-pack-request")
+        .header("git-protocol", "version=2")
+        .body(body)
+        .unwrap()
+}
+
+pub(super) async fn eventually(condition: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+pub(super) async fn serve(
     server: &Arc<crate::server::Server>,
 ) -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

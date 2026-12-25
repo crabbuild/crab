@@ -33,6 +33,7 @@ fn singleton_geometry_rejects_noncanonical_page_sizes() {
         shared: None,
         inline_added_root: None,
         inline_removed_root: None,
+        borrows: false,
     };
     let refs = writer
         .tree(

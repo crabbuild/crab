@@ -51,6 +51,13 @@ where
             candidates.retain(|branch| {
                 can_triage || branch.issuer == actor.issuer && branch.subject == actor.subject
             });
+            let _direct = if candidates.is_empty() {
+                None
+            } else {
+                crate::git::receive::fence::hold_refs(&worker, &repo)
+                    .await
+                    .map_err(super::merge::map_receive)?
+            };
             let available = capture(&worker, &repo, candidates, &cancel, &mut leases).await?;
             let grant = app::membership(&worker, &principal, &repo).await?;
             if cancel.is_cancelled() {

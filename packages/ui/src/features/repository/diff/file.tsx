@@ -260,8 +260,8 @@ export function DiffView({
   const previewRev = change.kind === "Deleted" ? (base ?? rev) : rev;
   const directory = change.path_hex.split("2f").slice(0, -1).join("2f");
   const fileHref = repoHref(repo, {
-    rev: change.kind === "Deleted" ? (base ?? rev) : rev,
-    path: change.path,
+    rev: previewRev,
+    path: change.path_hex,
     kind: "Blob",
   });
   const lineAnnotations = useMemo<DiffLineAnnotation<DiffAnnotation>[]>(() => {

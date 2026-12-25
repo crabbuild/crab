@@ -313,9 +313,15 @@ async fn process(server: &Arc<Server>, pending: Pending) -> Result<()> {
         .repositories
         .by_id(binding.repository)
         .ok_or(Error::NotFound)?;
-    confirm_push(&repo, &pending.push, &pending.transaction)
-        .await
-        .map_err(|e| Error::ActionSource(Box::new(e)))?;
+    if pending.logged {
+        // The Cell committed the event with the refs. Its log can still be
+        // ahead of storage after a handoff, and the wire receipt can expire.
+        server.catch_up(&repo).await?;
+    } else {
+        confirm_push(&repo, &pending.push, &pending.transaction)
+            .await
+            .map_err(|e| Error::ActionSource(Box::new(e)))?;
+    }
     // An event of a former owner never starts a run for the current one.
     let plans = if repo.ownership_epoch == binding.owner_epoch {
         plan_push(server, &repo, &pending).await?

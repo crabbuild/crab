@@ -424,15 +424,15 @@ async fn paged_control_replay_keeps_unrequested_checkpoint_history_cold() {
     let initial = CapturedVisibility::from_checkpoint(
         layout.store().clone(),
         Arc::new(reader),
-        std::iter::once(name.to_owned()),
+        &BTreeMap::from([(name.to_owned(), format!("{:040x}", 1))]),
     )
     .await
     .unwrap();
     reads.store(0, Ordering::SeqCst);
     let ordered = order_ref_controls(
-        &BTreeMap::from([(name.to_owned(), format!("{:040x}", 1))]),
-        &BTreeMap::new(),
-        &mut VisibilityReconciliation::Paged(Box::new(initial)),
+        &mut BTreeMap::from([(name.to_owned(), format!("{:040x}", 1))]),
+        &mut BTreeMap::new(),
+        &mut VisibilityReconciliation::Paged(Arc::new(initial)),
         &BTreeMap::new(),
         pending,
     )

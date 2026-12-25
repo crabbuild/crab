@@ -566,7 +566,7 @@ impl OperationContext {
         let lookups = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(Error::Cancelled),
-            lookups = session.lookup_batch(object_ids, &self.state.inventory) => lookups?,
+            lookups = session.lookup_batch(object_ids, self.state.inventory.entries()) => lookups?,
         };
         if lookups.len() != object_ids.len() {
             return Err(Error::Corrupt {
@@ -616,7 +616,7 @@ impl OperationContext {
         let lookups = tokio::select! {
             biased;
             () = self.cancellation.cancelled() => return Err(Error::Cancelled),
-            lookups = session.lookup_batch(&object_ids, &self.state.inventory) => lookups?,
+            lookups = session.lookup_batch(&object_ids, self.state.inventory.entries()) => lookups?,
         };
         if lookups.len() != object_ids.len() {
             return Err(Error::Corrupt {
@@ -892,8 +892,13 @@ impl OperationContext {
     /// against the same operation limits as the requested object.
     #[must_use]
     pub fn with_pack_read_ahead(mut self) -> Self {
-        self.budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
+        self.read_packs_ahead();
         self
+    }
+
+    /// Do the same from now on, once a caller finds that it scans.
+    pub fn read_packs_ahead(&mut self) {
+        self.budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
     }
 
     /// Read one verified Git object from the pinned repository generation.
@@ -1406,19 +1411,23 @@ impl OperationContext {
             .await
     }
 
-    /// Resolve a visible object's type from the pinned locator or its authenticated pack sidecar.
-    pub async fn pinned_object_kind(
+    /// Resolve the types of visible objects, in request order, from their pinned
+    /// locators or authenticated pack sidecars.
+    pub async fn pinned_object_kinds(
         &self,
-        oid: gix_hash::ObjectId,
-    ) -> Result<Option<gix_object::Kind>> {
-        let locators = self.lookup_packed_entry_locators(&[oid]).await?;
-        let locator = locators.first().ok_or(Error::Corrupt {
-            stage: CorruptionStage::Locator,
-        })?;
+        oids: &[gix_hash::ObjectId],
+    ) -> Result<Vec<Option<gix_object::Kind>>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let locators = self.lookup_packed_entry_locators(oids).await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        reader
-            .object_kind(locator, oid, &self.budget, &self.cancellation)
-            .await
+        let mut kinds = Vec::with_capacity(oids.len());
+        for (locator, oid) in locators.iter().zip(oids) {
+            let kind = reader.object_kind(locator, *oid, &self.budget, &self.cancellation);
+            kinds.push(kind.await?);
+        }
+        Ok(kinds)
     }
 
     /// Return metadata authenticated by this snapshot's exact object locators.
@@ -1437,18 +1446,18 @@ impl OperationContext {
             .collect())
     }
 
-    pub(crate) async fn read_packed_entries_with_locators(
+    pub(crate) async fn read_packed_part(
         &self,
         oids: &[gix_hash::ObjectId],
         locators: &[GitObjectLocator],
-    ) -> Result<Vec<RemoteGitPackedEntry>> {
+    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
         check_cancelled(&self.cancellation)?;
         self.budget
             .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
             .await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
         reader
-            .read_packed_many_with_session_and_locators(
+            .read_packed_part(
                 oids,
                 locators,
                 batch_concurrency(
@@ -1623,6 +1632,10 @@ impl OperationContext {
 
     pub(crate) fn runtime(&self) -> &crate::RemoteGitRuntime {
         &self.state.runtime
+    }
+
+    pub(crate) fn state(&self) -> &RepositoryState {
+        &self.state
     }
 }
 

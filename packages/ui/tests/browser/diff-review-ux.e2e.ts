@@ -199,7 +199,7 @@ test("large text omits with a size message instead of claiming binary content", 
     page
       .locator(".diff-content-omitted")
       .getByRole("link", { name: "Open the file at this revision" }),
-  ).toHaveAttribute("href", /\/team\/project\/blob\//);
+  ).toHaveAttribute("href", `/team/project/blob/${"b".repeat(40)}/README.md`);
 });
 
 test("binary content keeps its own message and download link", async ({
@@ -222,4 +222,33 @@ test("binary content keeps its own message and download link", async ({
   await expect(
     page.getByText("This file is too large to display in the diff."),
   ).toHaveCount(0);
+});
+
+test("view file uses the parent revision and byte path of a deleted file", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  await page.route("**/api/repos/team/project/changes?**", (route) =>
+    route.fulfill({
+      json: {
+        base: mergeBase,
+        base_tip: "a".repeat(40),
+        commit: "b".repeat(40),
+        changes: [
+          {
+            ...change("docs/old file.md", "646f63732f6f6c642066696c652e6d64"),
+            kind: "Deleted",
+            new: null,
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/team/project/pull/1/files");
+  await expect(
+    page.getByRole("link", { name: "View file docs/old file.md" }),
+  ).toHaveAttribute(
+    "href",
+    `/team/project/blob/${mergeBase}/docs/old%20file.md`,
+  );
 });

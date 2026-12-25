@@ -26,7 +26,7 @@ pub(crate) use webhooks::{WebhookAttemptStatus, WebhookHttpClass};
 
 const METHOD_COUNT: usize = 6;
 const OUTCOME_COUNT: usize = 7;
-const ADMISSION_COUNT: usize = 8;
+const ADMISSION_COUNT: usize = 9;
 const TRANSFER_REJECTION_COUNT: usize = 2;
 const PROJECTION_PROBE_RESULT_COUNT: usize = 3;
 const PROJECTION_PHASE_COUNT: usize = 1;
@@ -49,6 +49,7 @@ pub(crate) const ADMISSION_LABELS: [&str; ADMISSION_COUNT] = [
     "dataset_page",
     "dataset_projection",
     "git_discovery",
+    "git_receive",
 ];
 const TRANSFER_REJECTION_LABELS: [&str; TRANSFER_REJECTION_COUNT] = ["capacity", "coordination"];
 
@@ -637,7 +638,7 @@ fn describe_metrics(recorder: &impl Recorder) {
     describe_gauge(
         recorder,
         "crab_server_admission_available_permits",
-        "Available fast-path permits in this process; Git transfers also require a deployment-wide storage lease.",
+        "Available permits in this process; dataset projections also require a deployment-wide storage lease.",
     );
     describe_gauge(
         recorder,
@@ -672,7 +673,7 @@ fn describe_metrics(recorder: &impl Recorder) {
     describe_counter(
         recorder,
         "crab_server_transfer_admission_rejections_total",
-        "Transfers rejected by deployment-wide capacity or coordination failures.",
+        "Transfers rejected because no slot was free, or because a storage lease failed.",
     );
     describe_counter(
         recorder,

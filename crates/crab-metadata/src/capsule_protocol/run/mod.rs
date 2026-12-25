@@ -219,19 +219,27 @@ pub struct CapsuleControlLocation {
 
 /// Transaction and metadata sections needed to validate a run without reading
 /// its Git/file payload sections.
+///
+/// Copies share the decoded record, so every view of one history can keep them.
 #[derive(Debug, Clone)]
 pub struct CapsuleControl {
+    record: Arc<ControlRecord>,
+    visibility: Option<ControlVisibility>,
+    #[cfg(feature = "storage")]
+    catalog: Option<PointerCatalog>,
+    #[cfg(feature = "storage")]
+    catalog_origin: Option<Arc<(object_store::path::Path, PackRange)>>,
+}
+
+/// Authenticated capsule identity. Equal records commit to the same evidence.
+#[derive(Debug, PartialEq, Eq)]
+struct ControlRecord {
     hash: String,
     transaction_id: String,
     base_root_digest: String,
     transaction: CapsuleTransaction,
-    visibility: Option<ControlVisibility>,
-    visibility_identity: Option<(u64, String, super::visibility::VisibilityPages)>,
-    #[cfg(feature = "storage")]
-    catalog: Option<PointerCatalog>,
-    catalog_identity: Option<(u64, String)>,
-    #[cfg(feature = "storage")]
-    catalog_origin: Option<(object_store::path::Path, PackRange)>,
+    visibility: Option<(u64, String, super::visibility::VisibilityPages)>,
+    catalog: Option<(u64, String)>,
     git_packs: Vec<PackMemberDescriptor>,
 }
 
@@ -248,13 +256,7 @@ impl PartialEq for CapsuleControl {
         // Transport origins and visibility materialization are not capsule
         // identity. Compare catalog/visibility commitments and roots so
         // compaction can relocate bytes without hiding conflicting evidence.
-        self.hash == other.hash
-            && self.transaction_id == other.transaction_id
-            && self.base_root_digest == other.base_root_digest
-            && self.transaction == other.transaction
-            && self.visibility_identity == other.visibility_identity
-            && self.catalog_identity == other.catalog_identity
-            && self.git_packs == other.git_packs
+        self.record == other.record
     }
 }
 
@@ -693,6 +695,11 @@ impl CapsuleRunControl {
         self.admission.as_deref()
     }
 
+    /// Move the materialized admission out, for a caller that keeps another form of it.
+    pub fn take_admission(&mut self) -> Option<Arc<CapsuleRunAdmission>> {
+        self.admission.take()
+    }
+
     /// Return the BLAKE3 identity of the authenticated run footer.
     #[must_use]
     pub fn footer_hash(&self) -> &str {
@@ -793,7 +800,7 @@ impl CapsuleRunControl {
             control.catalog_origin = location
                 .catalog
                 .as_ref()
-                .map(|range| (layout.capsule_path(&self.hash), range.clone()));
+                .map(|range| Arc::new((layout.capsule_path(&self.hash), range.clone())));
         }
         Ok(controls)
     }
@@ -824,28 +831,31 @@ impl CapsuleRunControl {
                 let catalog = catalog(location)?;
                 #[cfg(not(feature = "storage"))]
                 drop(catalog);
-                Ok(CapsuleControl {
+                let record = ControlRecord {
                     hash: location.hash.clone(),
                     transaction_id: location.transaction_id.clone(),
                     base_root_digest: location.base_root_digest.clone(),
                     transaction,
-                    visibility,
-                    visibility_identity: location
+                    visibility: location
                         .visibility
                         .as_ref()
                         .zip(location.visibility_pages.as_ref())
                         .map(|(section, pages)| {
                             (section.length(), section.blake3().to_owned(), pages.clone())
                         }),
-                    #[cfg(feature = "storage")]
-                    catalog,
-                    catalog_identity: location
+                    catalog: location
                         .catalog
                         .as_ref()
                         .map(|range| (range.length(), range.blake3().to_owned())),
+                    git_packs,
+                };
+                Ok(CapsuleControl {
+                    record: Arc::new(record),
+                    visibility,
+                    #[cfg(feature = "storage")]
+                    catalog,
                     #[cfg(feature = "storage")]
                     catalog_origin: None,
-                    git_packs,
                 })
             })
             .collect()
@@ -896,24 +906,24 @@ impl CapsuleControl {
     /// Return the immutable capsule identity.
     #[must_use]
     pub fn hash(&self) -> &str {
-        &self.hash
+        &self.record.hash
     }
 
     /// Return the transaction identity.
     #[must_use]
     pub fn transaction_id(&self) -> &str {
-        &self.transaction_id
+        &self.record.transaction_id
     }
 
     /// Return the capsule base root identity.
     #[must_use]
     pub fn base_root_digest(&self) -> &str {
-        &self.base_root_digest
+        &self.record.base_root_digest
     }
 
     /// Return the authenticated transaction.
     pub fn transaction(&self) -> &CapsuleTransaction {
-        &self.transaction
+        &self.record.transaction
     }
 
     /// Return already materialized visibility, distinguishing cold data from absence.
@@ -948,7 +958,8 @@ impl CapsuleControl {
     }
 
     #[cfg(feature = "storage")]
-    /// Share a bounded visibility read between header validation and a selected transition.
+    /// Read small evidence whole with its first page. Use this where every edit of the
+    /// transaction is needed.
     pub fn coalesce_transition(&mut self, remaining: &mut u64) {
         if let Some(ControlVisibility::Paged(reader)) = &mut self.visibility
             && let Some(reader) = Arc::get_mut(reader)
@@ -994,10 +1005,7 @@ impl CapsuleControl {
             match (edit.new_oid(), header) {
                 (None, None) => {}
                 (Some(new), Some(header))
-                    if header.new_oid() == new
-                        && edit
-                            .expected_old()
-                            .is_none_or(|old| header.old_oid() == Some(old)) => {}
+                    if header.new_oid() == new && header.extends(edit.expected_old()) => {}
                 _ => return Err(corrupt("visibility evidence differs from its ref edit")),
             }
         }
@@ -1025,7 +1033,7 @@ impl CapsuleControl {
         if let Some(catalog) = &self.catalog {
             return Ok(Some(catalog.clone()));
         }
-        let Some((path, range)) = &self.catalog_origin else {
+        let Some((path, range)) = self.catalog_origin.as_deref() else {
             return Ok(None);
         };
         let end = range
@@ -1043,12 +1051,12 @@ impl CapsuleControl {
     /// Report the presence of an authenticated catalog delta without loading its body.
     #[must_use]
     pub fn has_catalog_delta(&self) -> bool {
-        self.catalog_identity.is_some()
+        self.record.catalog.is_some()
     }
 
     /// Return this capsule's authenticated pack directory with capsule-relative ranges.
     pub fn git_packs(&self) -> &[PackMemberDescriptor] {
-        &self.git_packs
+        &self.record.git_packs
     }
 }
 
@@ -1151,13 +1159,23 @@ impl CapsuleRun {
     ///
     /// Requires at least two runs and a bounded total capsule count.
     pub fn compact(runs: Vec<Self>) -> Result<Self> {
+        if runs.len() < 2 {
+            return Err(contract_error("capsule compaction requires multiple runs"));
+        }
+        Self::linked(runs, Default::default())
+    }
+
+    /// Join ordered adjacent runs and bind the previous ref pages to the result.
+    ///
+    /// This keeps the capsule bytes, but neither pages nor bundles of the runs.
+    pub fn linked(runs: Vec<Self>, history: super::RefHistory) -> Result<Self> {
         let count = runs
             .iter()
             .try_fold(0_usize, |count, run| count.checked_add(run.capsules.len()))
             .ok_or_else(|| contract_error("capsule run count overflowed"))?;
-        if runs.len() < 2 || count > MAX_CAPSULES_PER_RUN {
+        if count > MAX_CAPSULES_PER_RUN {
             return Err(contract_error(
-                "capsule compaction requires multiple runs within the capsule-count bound",
+                "joined capsule run exceeds the capsule-count bound",
             ));
         }
         let level = level_for_count(count)?;
@@ -1181,7 +1199,7 @@ impl CapsuleRun {
                 .ok_or_else(|| contract_error("capsule run member count overflowed"))?;
             capsules.extend(run.capsules);
         }
-        Self::encode(level, capsules, admission, Default::default(), None)
+        Self::encode(level, capsules, admission, history, None)
     }
 
     fn encode(

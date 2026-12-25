@@ -11,11 +11,14 @@ use std::{
     collections::{BTreeMap, HashMap},
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 use uuid::Uuid;
 
 pub(crate) struct RepositorySet {
     pub(super) current: RwLock<RepositoryIndex>,
+    /// Each install builds on the previous one, so a repository keeps one push log.
+    install: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct RepositoryIndex {
@@ -145,6 +148,7 @@ impl RepositorySet {
         document: CatalogDocument,
         cells: &CellClient,
     ) -> Result<()> {
+        let _install = self.install.lock().await;
         let previous = {
             let current = self
                 .current
@@ -169,7 +173,10 @@ impl RepositorySet {
             .collect::<Vec<_>>();
         // A previously installed placement has already crossed the readiness
         // gate. New placements are all verified before replacing either index.
-        cells.verify_repositories(unverified).await?;
+        // The next refresh asks again for a Cell whose owner cannot be reached.
+        cells
+            .verify_repositories(unverified, Duration::ZERO)
+            .await?;
         self.replace(materialize_with_previous(catalog, document, &previous).await?);
         Ok(())
     }
@@ -210,6 +217,7 @@ impl From<RepositoryIndex> for RepositorySet {
     fn from(repositories: RepositoryIndex) -> Self {
         Self {
             current: RwLock::new(repositories),
+            install: Default::default(),
         }
     }
 }
@@ -255,7 +263,10 @@ async fn materialize_with_previous(
         {
             Arc::clone(entry)
         } else {
-            let repository = materialize_record(catalog, &record).await?;
+            let previous = previous.get(&record.id).map(|entry| &*entry.repository);
+            let repository = materialize_record(catalog, &record)
+                .await?
+                .continuing(previous);
             // Pending imports use the native materializer before the catalog
             // publishes readiness. Attach viewer bindings only in the live index.
             let root = catalog.root();
