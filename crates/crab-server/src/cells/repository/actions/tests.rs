@@ -1621,7 +1621,7 @@ fn scheduled(ctx: &mut Transaction<'_>) -> Result<()> {
     captures::age(ctx, due.binding.submission, 60_000)?;
     assert!(check_due(ctx)?.scheduled);
     assert!(settle(ctx, &due.binding, true)?);
-    let entry = Lookup::execute(ctx, due.binding.submission)?.unwrap();
+    let entry = submitted(ctx, &due.binding)?;
     assert_eq!(entry.run.trigger(), "schedule");
     assert!(entry.run.enrollment.is_some());
     assert!(entry.check.is_none());

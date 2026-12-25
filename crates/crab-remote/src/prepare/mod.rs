@@ -25,7 +25,7 @@ use crab_metadata::{
     },
     git_visibility::{GitVisibilityEdit, GitVisibilityIndex},
 };
-use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository};
+use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository, RepositoryRefs};
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use tokio::io::AsyncReadExt;
@@ -95,8 +95,8 @@ pub struct Options<P> {
     pub subtree: Option<receive_plan::SubtreeObserver>,
     /// Report whether this branch keeps the directory.
     pub watched_directory: Option<receive_plan::WatchedDirectory>,
-    /// Refs to create at the previous commit of a branch if this publication
-    /// rewrites or deletes that branch, as the created name and the branch.
+    /// Refs to create at a previous tip on rewrite or deletion, keyed by
+    /// the created name and pointing to the original branch or tag name.
     ///
     /// Every created ref stores the complete object list of its history, so
     /// the plan adds none for a branch that still reaches its previous commit.
@@ -976,7 +976,7 @@ struct Source<'a> {
     operation: &'a OperationContext,
     literals: BTreeMap<String, u64>,
     proof: Option<GitVisibilityIndex>,
-    refs: Vec<String>,
+    refs: &'a RepositoryRefs,
     prior: Option<(String, ObjectId)>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
@@ -992,7 +992,7 @@ impl Source<'_> {
             return Ok(false);
         };
         let oid = oid.as_bytes().try_into()?;
-        Ok(proof.contains_for_refs(self.refs.iter().map(String::as_str), &oid))
+        Ok(proof.contains_for_refs(self.refs.entries.iter().map(|r| r.name.as_str()), &oid))
     }
 
     fn prior_objects(&self, maximum: usize) -> Result<Vec<String>> {
@@ -1325,13 +1325,14 @@ async fn with_source<T: Send + 'static>(
     // Blocking workers do not inherit the receive span; enter it here so
     // concurrent pack phases retain the originating operation identity.
     let span = tracing::Span::current();
+    let repository = repository.clone();
     let work = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let mut source = Source {
             operation: &operation,
             literals,
             proof,
-            refs: base.keys().cloned().collect(),
+            refs: repository.refs(),
             prior: None,
             inspect_visible_tip,
             subtree: None,
@@ -1384,16 +1385,17 @@ fn plan_refs<R: receive_plan::Received>(
     })?;
     // Validate only what was asked for. A previous commit is already published,
     // and damage in it must not refuse the update that repairs or removes it.
-    for (name, branch) in retained_tips {
-        let reached = plan.refs().contains_key(branch) && !plan.rewritten_refs().contains(branch);
-        let Some(&commit) = base.get(branch).filter(|_| !reached) else {
+    for (name, reference) in retained_tips {
+        let reached =
+            plan.refs().contains_key(reference) && !plan.rewritten_refs().contains(reference);
+        let Some(tip) = source.refs.find(reference).filter(|_| !reached) else {
             continue;
         };
-        plan.retain_tip(name, commit)?;
+        plan.retain_tip(name, tip.target, tip.peeled)?;
         updates.push(RefUpdate {
             name: name.clone(),
             old: None,
-            new: Some(commit),
+            new: Some(tip.target),
         });
     }
     tracing::info!(

@@ -175,16 +175,24 @@ impl ValidatedRefUpdates {
         self.keeps_watched_directory
     }
 
-    /// Creates a ref at a commit that the base refs already publish.
+    /// Retains a published tip together with its validated peel, without rereading it.
     ///
-    /// The publication of that commit validated it, so this reads no object.
-    pub fn retain_tip(&mut self, name: &str, commit: ObjectId) -> Result<()> {
-        if self.refs.insert(name.to_owned(), commit).is_some() {
+    /// Browse indexes need the commit behind an annotated tag even after its deletion.
+    pub fn retain_tip(
+        &mut self,
+        name: &str,
+        target: ObjectId,
+        peeled: Option<ObjectId>,
+    ) -> Result<()> {
+        if self.refs.insert(name.to_owned(), target).is_some() {
             return Err(ReceivePlanError::Stale {
                 name: name.to_owned(),
             });
         }
         crate::refname::validate_ref_namespace(self.refs.keys().map(String::as_str))?;
+        if let Some(peeled) = peeled {
+            self.peeled.insert(name.to_owned(), peeled);
+        }
         Ok(())
     }
 }

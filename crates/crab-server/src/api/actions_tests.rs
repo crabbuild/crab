@@ -1878,6 +1878,15 @@ jobs:
     .error_for_status()
     .unwrap();
     assert_eq!(verify(&head, 3, "pull_request", &base, 2).await, workflow);
+    // Changing visibility grants no new execution rights. The same signed
+    // scope must still cover the push and refresh this same-repository PR.
+    let repo = h.server.repositories.values()[0].clone();
+    h.publish(repo.id).await;
+    assert!(
+        crate::actions::imports::is_public(&h.server, &repo)
+            .await
+            .unwrap()
+    );
     git::success(path, &["switch", "main"]).await;
     let next = publish("main", "update").await;
     assert_eq!(verify(&next, 3, "push", &next, 4).await, workflow);

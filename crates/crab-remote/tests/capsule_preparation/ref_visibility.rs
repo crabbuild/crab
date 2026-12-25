@@ -402,6 +402,36 @@ async fn a_retained_tip_is_created_only_after_its_ref_stops_reaching_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_annotated_tag_retains_its_object_and_peeled_commit() {
+    let (layout, _) = layout().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    git(path, &["init", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-m", "release"]);
+    git(path, &["tag", "-a", "v1", "-m", "release"]);
+    let oid = |name| {
+        let value = String::from_utf8(git(path, &["rev-parse", name])).unwrap();
+        gix_hash::ObjectId::from_hex(value.trim().as_bytes()).unwrap()
+    };
+    let (tag, kept) = ("refs/tags/v1", "refs/kept/v1");
+    let (prepared, view, runtime, leases) =
+        prepare_update(&layout, path, None, tag, Some(oid(tag))).await;
+    commit(prepared, view, runtime, leases).await;
+    let (prepared, view, runtime, leases) = prepare_updates(
+        &layout,
+        path,
+        None,
+        &[(tag, None)],
+        [(kept.into(), tag.into())].into(),
+        None,
+    )
+    .await;
+    assert_eq!(prepared.plan().refs()[kept], oid(tag));
+    assert_eq!(prepared.plan().peeled()[kept], oid("HEAD"));
+    commit(prepared, view, runtime, leases).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_without_a_pack_retains_the_tip_of_its_ref() {
     let (layout, _) = layout().await;
     let directory = tempfile::tempdir().unwrap();
