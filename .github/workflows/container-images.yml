@@ -194,7 +194,7 @@ jobs:
     name: Publish Crab Playground
     needs: [server, tags]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -225,6 +225,30 @@ jobs:
           unset CRAB_SERVER_IMAGE
           docker compose -f "oci://$playground" config --images | grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
           "$GITHUB_WORKSPACE/$deploy/smoke-quickstart.sh" "oci://$playground"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Package the team realm and verify browser and Git access after restart
+        run: |
+          set -euo pipefail
+          export CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}"
+          team="$SERVER_IMAGE:playground-team-${TAG#v}"
+          python3 crates/crab-server/deploy/playground/team.py > "$RUNNER_TEMP/team.yaml"
+          docker compose -f "$RUNNER_TEMP/team.yaml" publish --yes --resolve-image-digests "$team"
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          unset CRAB_SERVER_IMAGE
+          npm ci --prefix packages/ui
+          (cd packages/ui && npx playwright install --with-deps chromium)
+          cd "$RUNNER_TEMP/empty"
+          stack=(docker compose -p crab-team-smoke -f "oci://$team")
+          "${stack[@]}" config --images | grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
+          trap '"${stack[@]}" down --volumes' EXIT
+          for run in fresh restart; do
+            echo "Testing team Playground ($run)"
+            "${stack[@]}" up --yes -d --wait --wait-timeout 240
+            node "$GITHUB_WORKSPACE/packages/ui/scripts/smoke-local-users.mjs"
+            "${stack[@]}" down
+          done
 
   playground:
     name: Promote the latest Playground alpha
@@ -247,16 +271,17 @@ jobs:
       - name: Alias the tested Compose manifest without wrapping it in an image index
         run: |
           set -euo pipefail
-          candidate="playground-${TAG#v}"
-          latest=$(skopeo list-tags "docker://$SERVER_IMAGE" | jq -r '.Tags[]' |
-            grep -E '^playground-[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$' | sort -V | tail -1)
-          if [[ "$candidate" != "$latest" ]]; then
-            echo "Skipping $candidate because the newest alpha package is $latest."
-            exit 0
-          fi
-          docker buildx imagetools create --prefer-index=false \
-            --tag "$SERVER_IMAGE:playground" "$SERVER_IMAGE:$candidate"
-          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
-          mkdir -p "$DOCKER_CONFIG"
-          docker compose -f "oci://$SERVER_IMAGE:playground" config --images |
-            grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
+          mkdir -p "$RUNNER_TEMP/anonymous"
+          tags=$(skopeo list-tags "docker://$SERVER_IMAGE" | jq -r '.Tags[]')
+          for channel in playground playground-team; do
+            candidate="$channel-${TAG#v}"
+            latest=$(grep -E "^$channel-"'[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$' <<< "$tags" | sort -V | tail -1)
+            if [[ "$candidate" != "$latest" ]]; then
+              echo "Skipping $candidate because the newest alpha package is $latest."
+              continue
+            fi
+            docker buildx imagetools create --prefer-index=false \
+              --tag "$SERVER_IMAGE:$channel" "$SERVER_IMAGE:$candidate"
+            DOCKER_CONFIG="$RUNNER_TEMP/anonymous" docker compose -f "oci://$SERVER_IMAGE:$channel" config --images |
+              grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
+          done

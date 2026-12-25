@@ -140,8 +140,18 @@ The development realm uses known passwords. Never connect it to shared data
 or expose it beyond loopback. Stop the single-operator demo first. Keep the
 default project names so the two stacks use independent storage.
 
-1. From the repository root, start Keycloak, RustFS and Crab. Ports 8788 and
-   18080 must be free. The browser and issuer use these exact loopback addresses.
+1. Start Keycloak, RustFS and Crab. Ports 8788 and 18080 must be free.
+   After the alpha.3 team package is published, use Compose v5.8.1 or
+   newer in an empty directory. The package includes the local users,
+   permissions and sign-in theme.
+
+   ```sh
+   docker compose -f oci://ghcr.io/crabbuild/crab-server:playground-team up -d --wait --yes
+   ```
+
+   The rolling tag follows the newest tested alpha. Use
+   `:playground-team-2.0.0-alpha.3` to pin the release. From a source
+   checkout, the equivalent command is
 
    ```sh
    docker compose -f crates/crab-server/deploy/compose.users.yaml up -d --wait
@@ -158,7 +168,7 @@ default project names so the two stacks use independent storage.
    token as the password. Keep the token out of URLs. Push a change, then
    sign out. The same token should no longer work. Reader can only generate
    a read token. These HTTP credentials are for this loopback test only.
-5. Stop the stack with `docker compose -f crates/crab-server/deploy/compose.users.yaml down`.
+5. Stop the stack with `docker compose -p crab-local-users down`.
    The volumes retain accounts, repository state and the authentication key.
 
 ## Run one container with your AWS bucket
