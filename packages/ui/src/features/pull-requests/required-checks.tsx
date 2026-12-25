@@ -21,6 +21,13 @@ function failed(report: RequiredCheckReport) {
   return report.state === "error" || report.state === "failure";
 }
 
+export function checkFailed(check: Checks[number]) {
+  return (
+    failed(check) ||
+    Boolean(check.additional_report && failed(check.additional_report))
+  );
+}
+
 export function waitingForChecks(checks: Checks) {
   return checks.some(
     (check) =>
@@ -65,11 +72,7 @@ export function RequiredChecks({
 }) {
   if (!checks.length) return null;
   const testedOid = checks[0]?.head_sha ?? oid;
-  const unsuccessful = checks.some(
-    (check) =>
-      failed(check) ||
-      (check.additional_report && failed(check.additional_report)),
-  );
+  const unsuccessful = checks.some(checkFailed);
   const pending = waitingForChecks(checks);
   const SummaryIcon = unsuccessful
     ? XCircleFillIcon

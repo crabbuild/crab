@@ -99,6 +99,17 @@ from moderation to the menu or hidden-comment disclosure.
 
 ## Review a pull request
 
+### Find the next step on a pull request
+
+The status bar below the tabs stays visible as you scroll. Select **Checks**
+to inspect a failed run or **Conversations** to find unresolved threads.
+If your approval counts toward a missing review, **Start review** opens
+**Files changed**. Use **Review changes** there to submit your decision.
+
+Select the status to jump to the merge requirements from any tab.
+**Review merge** opens those controls. Check the target branch and merge
+method before confirming. Public read-only views omit this bar.
+
 ### Follow a stack
 
 To stack two pull requests, open the first from `docs` into `main`. Open the

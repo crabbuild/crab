@@ -12,13 +12,18 @@ import {
   GitPullRequestDraftIcon,
   ShieldLockIcon,
 } from "@primer/octicons-react";
-import type { MergeStatus, MergeStatusIcon } from "./merge";
+import type { MergeStatus } from "./merge-status";
 import { mergeMethod } from "./merge-methods";
 import type { PullRequest } from "./model";
+import { checkFailed } from "./required-checks";
 import { branch } from "./presentation";
 
-const summaryIcons: Record<MergeStatusIcon, typeof CheckCircleFillIcon> = {
-  merge: GitMergeIcon,
+export const summaryIcons: Record<
+  MergeStatus["tone"],
+  typeof CheckCircleFillIcon
+> = {
+  merged: GitMergeIcon,
+  muted: ShieldLockIcon,
   closed: GitPullRequestClosedIcon,
   draft: GitPullRequestDraftIcon,
   pending: ClockIcon,
@@ -33,25 +38,22 @@ function metricFill(percent: number) {
   return Math.max(8, Math.min(100, percent));
 }
 
-export function PullOverviewCard({
-  status,
-  repo,
-  pull,
-  onJumpToMerge,
-}: {
-  status: MergeStatus;
-  repo: Repository;
-  pull: PullRequest;
-  onJumpToMerge?: () => void;
-}) {
-  const Icon = summaryIcons[status.icon];
+export function pullMetrics(
+  pull: PullRequest,
+  repo: Repository,
+  mergeAnchor: string,
+) {
   const req = pull.merge_requirements;
-
+  const route = { view: "pulls", pull: String(pull.number) };
+  // A required context can have two reports. Both must pass, and a
+  // failure on either side takes precedence over a pending report.
   const totalChecks = req.checks.length;
-  const passedChecks = req.checks.filter((c) => c.state === "success").length;
-  const failedChecks = req.checks.filter(
-    (c) => c.state === "failure" || c.state === "error",
+  const passedChecks = req.checks.filter(
+    (c) =>
+      c.state === "success" &&
+      (!c.additional_report || c.additional_report.state === "success"),
   ).length;
+  const failedChecks = req.checks.filter(checkFailed).length;
   const pendingChecks = totalChecks - passedChecks - failedChecks;
 
   const checksTone: MetricTone =
@@ -64,7 +66,7 @@ export function PullOverviewCard({
           : "success";
   const checksSummary =
     totalChecks === 0
-      ? "No required checks"
+      ? "None required"
       : failedChecks > 0
         ? `${failedChecks} failing${passedChecks ? ` · ${passedChecks} passed` : ""}`
         : pendingChecks > 0
@@ -84,7 +86,7 @@ export function PullOverviewCard({
     unresolved == null ? "neutral" : unresolved > 0 ? "warning" : "success";
   const conversationsSummary =
     unresolved == null
-      ? "View inline threads"
+      ? "See inline threads"
       : unresolved === 0
         ? "All resolved"
         : unresolved === 1
@@ -112,7 +114,7 @@ export function PullOverviewCard({
         ? `${approvals} of ${requiredApprovals} required`
         : approvals > 0
           ? `${approvals} approved`
-          : "No approvals required";
+          : "None required";
   const approvalsPercent =
     changesRequested > 0
       ? 100
@@ -122,6 +124,45 @@ export function PullOverviewCard({
           ? 100
           : 0;
 
+  return [
+    {
+      label: "Checks",
+      summary: checksSummary,
+      tone: checksTone,
+      percent: checksPercent,
+      href: repoHref(repo, { ...route, pull_tab: "checks" }),
+    },
+    {
+      label: "Approvals",
+      summary: approvalsSummary,
+      tone: approvalsTone,
+      percent: approvalsPercent,
+      href: mergeAnchor,
+    },
+    {
+      label: "Conversations",
+      summary: conversationsSummary,
+      tone: conversationsTone,
+      percent: conversationsPercent,
+      href: repoHref(repo, {
+        ...route,
+        pull_tab: "files",
+        ...(unresolved ? { threads: "unresolved" } : {}),
+      }),
+    },
+  ] as const;
+}
+
+export function PullOverviewCard({
+  status,
+  repo,
+  pull,
+}: {
+  status: MergeStatus;
+  repo: Repository;
+  pull: PullRequest;
+}) {
+  const Icon = summaryIcons[status.tone];
   const headlineNote = pull.merge ? (
     <>
       <Author author={pull.merge.author} />{" "}
@@ -129,35 +170,14 @@ export function PullOverviewCard({
       <code>{short(pull.merge.commit_oid)}</code> into{" "}
       <code>{branch(pull.base_ref)}</code>.
     </>
-  ) : pull.state === "closed" ? (
-    "Reopen this pull request to resume review or merge."
-  ) : pull.draft ? (
-    "Mark this pull request ready when you want reviews."
-  ) : !pull.branches_available ? (
-    "Source or base branch is unavailable."
-  ) : status.tone === "ready" ? (
-    "All configured merge requirements are satisfied."
   ) : (
-    "Review the requirements below before merging."
+    status.hint
   );
 
   const mergeAnchor = `${repoHref(repo, {
     view: "pulls",
     pull: String(pull.number),
   })}#merge-requirements`;
-
-  const filesHref = repoHref(repo, {
-    view: "pulls",
-    pull: String(pull.number),
-    pull_tab: "files",
-    ...(unresolved && unresolved > 0 ? { threads: "unresolved" } : {}),
-  });
-
-  const checksHref = repoHref(repo, {
-    view: "pulls",
-    pull: String(pull.number),
-    pull_tab: "checks",
-  });
 
   return (
     <section
@@ -174,67 +194,29 @@ export function PullOverviewCard({
             <p>{headlineNote}</p>
           </div>
         </div>
-        <Link
-          className="pull-overview-action"
-          href={mergeAnchor}
-          onClick={onJumpToMerge}
-        >
+        <Link className="pull-overview-action" href={mergeAnchor}>
           Merge requirements
           <ChevronRightIcon size={14} aria-hidden="true" />
         </Link>
       </div>
       <div className="pull-overview-metrics">
-        <Link className="pull-overview-metric" href={checksHref}>
-          <div className="pull-overview-metric-row">
-            <span className="pull-overview-metric-name">Checks</span>
-            <span className="pull-overview-metric-value">{checksSummary}</span>
-            <ChevronRightIcon size={14} aria-hidden="true" />
-          </div>
-          <div className="pull-overview-track" aria-hidden="true">
-            <span
-              className={`pull-overview-fill ${checksTone}`}
-              style={{ width: `${metricFill(checksPercent)}%` }}
-            />
-          </div>
-        </Link>
-        <Link className="pull-overview-metric" href={filesHref}>
-          <div className="pull-overview-metric-row">
-            <span className="pull-overview-metric-name">Conversations</span>
-            <span className="pull-overview-metric-value">
-              {conversationsSummary}
-            </span>
-            <ChevronRightIcon size={14} aria-hidden="true" />
-          </div>
-          <div className="pull-overview-track" aria-hidden="true">
-            <span
-              className={`pull-overview-fill ${conversationsTone}`}
-              style={{
-                width: `${metricFill(conversationsPercent)}%`,
-              }}
-            />
-          </div>
-        </Link>
-        <Link
-          className="pull-overview-metric"
-          href={mergeAnchor}
-          onClick={onJumpToMerge}
-        >
-          <div className="pull-overview-metric-row">
-            <span className="pull-overview-metric-name">Approvals</span>
-            <span className="pull-overview-metric-value">
-              {approvalsSummary}
-            </span>
-            <ChevronRightIcon size={14} aria-hidden="true" />
-          </div>
-          <div className="pull-overview-track" aria-hidden="true">
-            <span
-              className={`pull-overview-fill ${approvalsTone}`}
-              style={{
-                width: `${metricFill(approvalsPercent)}%`,
-              }}
-            />
-          </div>
-        </Link>
+        {pullMetrics(pull, repo, mergeAnchor).map(
+          ({ label, summary, tone, percent, href }) => (
+            <Link className="pull-overview-metric" key={label} href={href}>
+              <div className="pull-overview-metric-row">
+                <span className="pull-overview-metric-name">{label}</span>
+                <span className="pull-overview-metric-value">{summary}</span>
+                <ChevronRightIcon size={14} aria-hidden="true" />
+              </div>
+              <div className="pull-overview-track" aria-hidden="true">
+                <span
+                  className={`pull-overview-fill ${tone}`}
+                  style={{ width: `${metricFill(percent)}%` }}
+                />
+              </div>
+            </Link>
+          ),
+        )}
       </div>
     </section>
   );

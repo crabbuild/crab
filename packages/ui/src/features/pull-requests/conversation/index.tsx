@@ -12,15 +12,13 @@ import { timestamp } from "@/components/discussion/time";
 import { Button } from "@/components/ui/button";
 import { type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
-import { MergePanel, type MergeStatus } from "../merge";
+import { MergePanel } from "../merge";
 import { BranchUpdate, type BranchPreview } from "../branch-update";
 import type { PullRequest } from "../model";
-import { PullOverviewCard } from "../overview-card";
 import type { SuggestionBatch } from "../reviews/suggestion";
 import { PullConversationThreads } from "./threads";
 export function PullConversation({
   comparison,
-  mergeStatus,
   repo,
   pull,
   csrf,
@@ -32,10 +30,8 @@ export function PullConversation({
   comment,
   suggestions,
   mergeJumpTick,
-  onJumpToMerge,
 }: {
   comparison: BranchPreview;
-  mergeStatus: MergeStatus;
   repo: Repository;
   pull: PullRequest;
   csrf: string;
@@ -47,7 +43,6 @@ export function PullConversation({
   comment: ReturnType<typeof useCommentSubmission>;
   suggestions: SuggestionBatch;
   mergeJumpTick?: number;
-  onJumpToMerge?: () => void;
 }) {
   const stateTrigger = useReturnFocus<HTMLButtonElement>(
     (comment.pending && comment.intent === "state") || refreshing,
@@ -57,14 +52,6 @@ export function PullConversation({
   const href = repoHref(repo, { view: "pulls", pull: String(pull.number) });
   return (
     <div className="pull-conversation">
-      {!repo.public_read_only && (
-        <PullOverviewCard
-          status={mergeStatus}
-          repo={repo}
-          pull={pull}
-          onJumpToMerge={onJumpToMerge}
-        />
-      )}
       <article className="panel discussion-card">
         <header>
           <strong>
