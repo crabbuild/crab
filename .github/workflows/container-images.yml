@@ -191,7 +191,7 @@ jobs:
           done
 
   demo:
-    name: Publish the checkout-free Compose demo
+    name: Publish Crab Playground
     needs: [server, tags]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -214,14 +214,14 @@ jobs:
         run: |
           set -euo pipefail
           export CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}"
-          demo="$SERVER_IMAGE:demo-${TAG#v}"
+          playground="$SERVER_IMAGE:playground-${TAG#v}"
           deploy=crates/crab-server/deploy
           docker compose -f "$deploy/compose.quickstart.yaml" -f "$deploy/compose.demo.yaml" \
-            publish --yes --resolve-image-digests "$demo"
+            publish --yes --resolve-image-digests "$playground"
           # Exercise the public package without checkout files or registry credentials.
           export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
           mkdir -p "$DOCKER_CONFIG" "$RUNNER_TEMP/empty"
           cd "$RUNNER_TEMP/empty"
           unset CRAB_SERVER_IMAGE
-          docker compose -f "oci://$demo" config --images | grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
-          "$GITHUB_WORKSPACE/$deploy/smoke-quickstart.sh" "oci://$demo"
+          docker compose -f "oci://$playground" config --images | grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
+          "$GITHUB_WORKSPACE/$deploy/smoke-quickstart.sh" "oci://$playground"

@@ -60,7 +60,7 @@ publish [evaluation images](#try-a-published-image) that are not qualified.
 
 ## Try a published image
 
-The demo includes the embedded UI and local RustFS on Linux AMD64 and ARM64,
+Crab Playground includes the embedded UI and local RustFS on Linux AMD64 and ARM64,
 including Docker Desktop. It trusts local requests. Keep the port on loopback
 and use disposable data.
 
@@ -70,7 +70,7 @@ and use disposable data.
    Compose's prompts before startup.
 
    ```sh
-   docker compose -f oci://ghcr.io/crabbuild/crab-server:demo-2.0.0-alpha.3 up -d --wait --yes
+   docker compose -f oci://ghcr.io/crabbuild/crab-server:playground-2.0.0-alpha.3 up -d --wait --yes
    ```
 
    From a checkout, this shorter command uses the rolling `:alpha` server
