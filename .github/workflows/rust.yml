@@ -140,9 +140,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     env:
-      # Workspace test linking exhausted runner disk. Retain file/line
-      # backtraces without type/variable debug data; runtime checks stay on.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Share the same lean build profile across the server probes and
+      # workspace tests. Hosted runners lost contact building the test harness.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
       # Publication fixtures use the same explicit root as the build cache.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -198,7 +200,7 @@ jobs:
       - name: Compare native planning with GitHub Actions language services
         run: |
           npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
-          cargo test -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
+          cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy
         run: >-
