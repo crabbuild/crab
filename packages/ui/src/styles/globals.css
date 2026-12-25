@@ -149,11 +149,10 @@ main {
 }
 .global-header {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: --spacing(3);
-  min-height: 64px;
-  padding: --spacing(3) --spacing(6);
+  min-height: 48px;
+  padding: --spacing(1) --spacing(4);
   background: var(--muted);
   color: var(--foreground);
   border-bottom: 1px solid var(--border);
@@ -238,8 +237,8 @@ main {
   justify-content: center;
   border-radius: var(--radius-md) var(--radius-md) 0 0;
   outline-offset: -3px;
-  min-height: 44px;
-  padding: --spacing(2) --spacing(3);
+  min-height: 36px;
+  padding: --spacing(1.5) --spacing(3);
   color: var(--muted-foreground);
   font-weight: 500;
 }
@@ -2504,7 +2503,6 @@ html:has(.change-workspace-full) {
     gap: --spacing(4);
   }
   .global-header {
-    padding: --spacing(3) --spacing(4);
     gap: --spacing(2.5);
   }
   .commit-date {
@@ -7173,9 +7171,6 @@ fieldset.issue-form-field > .issue-form-label {
     width: 16px;
     height: 16px;
   }
-  .global-header {
-    min-height: 64px;
-  }
   .repository-readme-body {
     padding: --spacing(5) --spacing(4);
   }
@@ -9130,7 +9125,8 @@ html:has(.mobile-file-tree[data-state="open"]) {
 
 @media (max-width: 640px) {
   .global-header {
-    padding: --spacing(2.5) --spacing(4);
+    padding-inline: var(--page-gutter);
+    gap: --spacing(2);
   }
   .header-actions {
     gap: --spacing(1);
@@ -11295,21 +11291,12 @@ html:has(.mobile-file-tree[data-state="open"]) {
   max-width: none;
 }
 
-.global-header {
-  flex-wrap: nowrap;
-  min-height: 56px;
-  padding: --spacing(2.5) --spacing(4);
-}
 .global-header .header-actions {
   flex-wrap: nowrap;
   flex-shrink: 0;
   gap: --spacing(2);
 }
 @media (max-width: 640px) {
-  .global-header {
-    gap: --spacing(2);
-    padding: --spacing(2) var(--page-gutter);
-  }
   .global-header .header-actions {
     gap: --spacing(1.5);
   }
