@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <title>Sunrise over the tidal pools</title>
+  <rect width="640" height="360" fill="#ffe2ab"/>
+  <circle cx="440" cy="144" r="86" fill="#fa754b"/>
+  <path fill="#386973" d="M0 125Q75 80 154 150T360 184L640 120V360H0Z"/>
+  <path fill="#4bb4aa" d="M0 179H640V360H0Z"/>
+  <path fill="#f9c779" d="M394 180H486L525 194H370L421 206H464L493 220H376L456 240H430Z"/>
+  <path fill="#12374c" d="M0 232Q116 200 198 270T431 300L640 215V360H0Z"/>
+  <g fill="none" stroke="#fff8de" stroke-width="5" stroke-linecap="round">
+    <path d="M157 87q14 -10 28 4q12 -17 27 -10M238 112q9 -8 17 2q8 -12 17 -8"/>
+    <path d="M82 207h44m21 0h13m44 32h68m45 28h28"/>
+  </g>
+</svg>

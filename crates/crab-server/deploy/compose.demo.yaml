@@ -3,6 +3,9 @@ services:
   server:
     post_start:
       - command: ["/bin/bash", "/etc/crab/demo.sh"]
+    # Both post_start and a later replay must report the published port.
+    environment:
+      CRAB_SERVER_PORT: "${CRAB_SERVER_PORT:-8788}"
     # Do not report a healthy demo after an interrupted post_start.
     healthcheck:
       test:
@@ -11,6 +14,9 @@ services:
         - -ec
         - |
           test -f /var/lib/crab/server/demo-created || { echo "Demo setup incomplete. Retry up with --force-recreate and keep the volumes."; exit 1; }
+          if test -d /etc/crab/samples; then
+            test -s /var/lib/crab/server/playground.json || { echo "Preparing Playground repositories. Check the server logs."; exit 1; }
+          fi
           echo > /dev/tcp/127.0.0.1/8080 || { echo "Local proxy unavailable. Check the server logs."; exit 1; }
           exec crab-server --config /etc/crab/server.toml healthcheck
       interval: 5s

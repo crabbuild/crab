@@ -325,6 +325,7 @@ export function HomeSidebar({
   onNewRepository,
   compact = false,
   showRepositories = true,
+  showPinTip = true,
 }: {
   accountName: string;
   accountHandle?: string;
@@ -344,6 +345,7 @@ export function HomeSidebar({
   onNewRepository: () => void;
   compact?: boolean;
   showRepositories?: boolean;
+  showPinTip?: boolean;
 }) {
   const [tipDismissed, setTipDismissed] = useState(() => {
     try {
@@ -570,7 +572,7 @@ export function HomeSidebar({
           })}
         </nav>
 
-        {!tipDismissed && (
+        {showPinTip && !tipDismissed && (
           <div
             className={cn(
               "rounded-lg border border-border bg-background/80 p-3 text-xs shadow-xs",

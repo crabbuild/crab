@@ -84,23 +84,67 @@ and use disposable data.
    docker compose up -d --wait
    ```
 
-2. Open [crab/hello](http://127.0.0.1:8788/crab/hello). Preview
+2. Open the [dashboard](http://127.0.0.1:8788/). Choose **Open survey** and
+   **Run query**. Harbour should have 20 sightings. Return to the dashboard to
+   continue the checklist. You can skip it and resume later in this browser.
+3. In [crab/hello](http://127.0.0.1:8788/crab/hello), preview
    `observations.csv`. Compare `sample` with `main`, open a pull request
    and merge it. The CSV on `main` should now include Lagoon.
-3. Create an issue. Run `docker compose -p crab-demo down` and repeat step 1. The issue and
+4. Create an issue. Run `docker compose -p crab-demo down` and repeat step 1. The issue and
    merged change should still be there. The demo seeds once per server volume.
+
+### Explore the sample repositories
+
+The Playground image builds these fixtures locally. No external datasets,
+cloud account or Git installation are required to browse them.
+
+| Repository | Try this |
+| --- | --- |
+| [crab/hello](http://127.0.0.1:8788/crab/hello) | Merge the lagoon observation from `sample` into `main`. |
+| [crab/datasets](http://127.0.0.1:8788/crab/datasets/datasets) | Query the six survey rows in Data Studio, answer issue #1 and review the open pull request. |
+| [crab/models](http://127.0.0.1:8788/crab/models) | Inspect a small Safetensors model stored in Git LFS. |
+| [crab/gallery](http://127.0.0.1:8788/crab/gallery) | Compare the sunrise illustration across two commits. |
+
+To repeat the walkthrough, run the following while Playground is running.
+It creates a fresh owner with four new repositories. Previous work stays
+intact. Each replay uses additional storage. Refresh the dashboard afterward.
+
+```sh
+docker compose -p crab-demo exec server bash /etc/crab/demo.sh replay
+```
+
+### Check the local setup
+
+Run these checks before starting the OCI package. Docker must be running
+with Linux containers on AMD64 or ARM64 and Compose v5.8.1 or newer.
+
+```sh
+docker info --format '{{.OSType}}/{{.Architecture}}'
+docker compose version
+```
+
+During startup, follow `docker compose -p crab-demo logs -f server` in a
+second terminal. Look for the Playground readiness message and browser URL.
+Press Ctrl+C to stop following the log. The following optional check
+contacts GitHub for announced releases. New images may still be building.
+
+```sh
+docker compose -p crab-demo exec server bash /etc/crab/demo.sh check
+```
+
+### Choose a server image
 
 With the checkout, set `CRAB_SERVER_IMAGE` to test a specific image. The UI is embedded in the
 image. Version `2.0.0-alpha.2` predates the dashboard checklist and the
 **View file** fix. To use a [locally built image](#run-one-container-with-your-aws-bucket),
 run `CRAB_SERVER_IMAGE=crab-server:local docker compose up -d --wait`.
 
-To verify Git, Git LFS and persistence automatically, run the following from
+To verify Git, Git LFS and persistence with the locally built Playground image, run the following from
 the repository root with Git LFS, curl, jq and uuidgen installed. It uses a
 separate project and deletes only its own test volumes.
 
 ```sh
-CRAB_SERVER_IMAGE=ghcr.io/crabbuild/crab-server:alpha CRAB_SERVER_PORT=18788 \
+CRAB_SERVER_IMAGE=crab-server:local CRAB_SERVER_PORT=18788 \
   crates/crab-server/deploy/smoke-quickstart.sh
 ```
 

@@ -1,3 +1,7 @@
+import {
+  readProgress,
+  storeProgress,
+} from "@/features/home/playground-progress";
 import type { CodeThemes } from "@/lib/code-theme";
 import { RepositoryMarkdown } from "../files/markdown";
 import { Link } from "@/components/navigation/link";
@@ -39,6 +43,7 @@ import {
   Suspense,
   useId,
   useLayoutEffect,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -287,6 +292,10 @@ function DatasetSplits({
   branch?: string;
 }) {
   const controlId = useId();
+  useEffect(() => {
+    const key = "crab.playground.studio." + repo.id;
+    if (readProgress(key) === "ready") storeProgress(key, "opened");
+  }, [repo.id]);
   const controlsTrigger = useRef<HTMLButtonElement>(null);
   const [controlsOpen, setControlsOpen] = useState(false);
   type PendingExample = {

@@ -4,6 +4,13 @@
 }
 
 :8080 {
+	# Expose just the public Playground snapshot, never the management listener.
+	handle /-/playground.json {
+		root * /var/lib/crab/server
+		rewrite * /playground.json
+		header Cache-Control no-store
+		file_server
+	}
 	reverse_proxy 127.0.0.1:8788 {
 		flush_interval -1
 	}
