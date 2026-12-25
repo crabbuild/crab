@@ -13,11 +13,13 @@ import { Button } from "@/components/ui/button";
 import { useRequest, type Repository } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
+import { LearningPaths } from "./learning-paths";
 import lagoon from "./lagoon.svg";
 import { readProgress, storeProgress } from "./playground-progress";
 
 export type PlaygroundInfo = {
   owner: string;
+  field_guide?: boolean;
   version: string;
   started_at: number;
   free_kib: number;
@@ -186,8 +188,9 @@ export function Playground({
             </h2>
             {!dismissed && (
               <p className="hidden text-muted-foreground sm:block">
-                Explore a shore survey, review a change and start your own
-                project.
+                {info.field_guide
+                  ? "Blue Planet · Follow a shore survey from field notes to model review."
+                  : "Explore a shore survey, review a change and start your own project."}
               </p>
             )}
           </div>
@@ -201,7 +204,13 @@ export function Playground({
         data.
       </p>
       {!dismissed && (
-        <>
+        <LearningPaths
+          enabled={info.field_guide}
+          hello={hello}
+          datasets={datasets}
+          samples={samples}
+          complete={!next && !issues.error && !pulls.error}
+        >
           <div className="flex items-center gap-3" role="status">
             <span className="font-medium">
               {completed} of {steps.length} complete
@@ -323,7 +332,7 @@ export function Playground({
                 </Link>
               ))}
           </div>
-        </>
+        </LearningPaths>
       )}
       <Settings info={info} />
     </section>

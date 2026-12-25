@@ -83,8 +83,55 @@ try {
   ).toBeVisible();
   await page.goto("/");
   await expect(guide).toContainText("5 of 5 complete");
+  await expect(guide).toContainText("Contributor");
+  const path = (name) => guide.getByRole("tab", { name }).click();
+  const answer = async (question, value) => {
+    const input = guide.getByRole("textbox", { name: question });
+    await input.fill(value);
+    await input.press("Enter");
+  };
+  await path("Data · 10 min");
+  await link("Open quality query");
+  await button("Run query");
+  await expect(page.getByRole("cell", { name: "80", exact: true })).toBeVisible(
+    { timeout: 30000 },
+  );
+  await page.goto("/");
+  await answer(/lack a temperature/, "8000");
+  await expect(guide.getByRole("alert")).toContainText("Try again");
+  await answer(/lack a temperature/, "80");
+  await expect(guide).toContainText("1 of 2 correct");
+  await link("Inspect the chart");
+  await expect(
+    page.getByRole("img", { name: /sightings.svg/ }).first(),
+  ).toBeVisible();
+  await page.goto("/");
+  await answer(/full-day chart/, "2");
+  await expect(guide).toContainText("Data detective");
+  await path("AI · 15 min");
+  await link("Open test query");
+  await button("Run query");
+  await expect(
+    page.getByRole("cell", { name: "950", exact: true }),
+  ).toBeVisible({ timeout: 30000 });
+  await page.goto("/");
+  await link("Open weights and select Preview");
+  await button("Preview");
+  await expect(
+    page.getByText("classifier.weight", { exact: true }).first(),
+  ).toBeVisible();
+  await page.goto("/");
+  await answer(/labels match/, "950");
+  await answer(/additional cases/, "232");
+  await page.reload();
+  await expect(guide).toContainText("3 of 3 badges earned");
+  await button("Retry this path");
+  await expect(guide).toContainText("0 of 2 correct");
+  await expect(guide).toContainText("2 of 3 badges earned");
+  await path("Data · 10 min");
+  await expect(guide).toContainText("2 of 2 correct");
   console.log(
-    "Verified walkthrough, Parquet query, issue, merges, browser edit and personal repository",
+    "Verified walkthrough, merges, browser edit, personal repository, survey and model queries, chart, weights, feedback and badges",
   );
 } finally {
   await browser.close();
