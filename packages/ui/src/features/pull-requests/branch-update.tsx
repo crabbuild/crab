@@ -191,6 +191,12 @@ export function BranchUpdate({
         {changed && (
           <p role="alert">The comparison changed. Refresh before updating.</p>
         )}
+        {update && !changed && !rebaseBlocked && !failure && !retry && (
+          <p className="mt-1 text-muted-foreground">
+            For linear history, select Update with rebase from Branch update
+            options.
+          </p>
+        )}
         {update && rebaseBlocked && <p>A branch rule blocks rebasing here.</p>}
         {failure && (
           <p role="alert" className="text-destructive">
@@ -298,6 +304,16 @@ export function BranchUpdate({
               the head branch history and changes its commit IDs.
             </DialogDescription>
           </DialogHeader>
+          <ol className="list-decimal space-y-1 pl-5 text-sm">
+            <li>
+              Confirm the target branch above. If a parent PR merged, check
+              whether this PR still targets its branch.
+            </li>
+            <li>
+              After rebasing, review the new diff and checks. Update dependent
+              branches in stack order.
+            </li>
+          </ol>
           <DialogFooter>
             <Button
               variant="outline"

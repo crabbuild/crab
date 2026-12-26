@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { Input } from "@/components/ui/input";
+import { inboxHref } from "../notifications/filters";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import { useRequest } from "@/lib/api";
@@ -14,6 +17,12 @@ function query(filter: Filter, after?: string) {
 function href(filter: Filter, after?: string) {
   return `/-/work?${query(filter, after)}`;
 }
+
+export const reviewInboxHref = href({
+  kind: "pull",
+  relation: "review_requested",
+  state: "open",
+});
 
 const relations: [Relation, string][] = [
   ["authored", "Created by me"],
@@ -46,6 +55,28 @@ export function PersonalWork({ url }: { url: URL }) {
   const result = useRequest<WorkPage>(
     `/api/personal-work?${query(filter, after)}`,
   );
+  const review = relation === "review_requested";
+  const [search, setSearch] = useState("");
+  const [oldest, setOldest] = useState(false);
+  const page = result.data;
+  const term = search.trim().toLowerCase();
+  const items =
+    review && page
+      ? page.items
+          .filter(({ repository, number, title, author }) =>
+            [
+              repository.owner + "/" + repository.name,
+              "#" + number,
+              title,
+              author?.name,
+              author?.profile?.handle,
+            ].some((value) => value?.toLowerCase().includes(term)),
+          )
+          .sort((a, b) =>
+            oldest ? a.updated_at - b.updated_at : b.updated_at - a.updated_at,
+          )
+      : undefined;
+  const repositories = new Set(items?.map((item) => item.repository.id)).size;
   return (
     <section
       className="mx-auto grid w-full min-w-0 max-w-5xl gap-5 p-4 md:p-6"
@@ -128,12 +159,72 @@ export function PersonalWork({ url }: { url: URL }) {
           </nav>
         )}
       </div>
+      {review && (
+        <section className="grid min-w-0 gap-3" aria-label="Review inbox">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold">Review inbox</h2>
+            <div className="flex flex-wrap gap-2">
+              <Button asChild variant="outline" size="sm">
+                <Link
+                  href={inboxHref({
+                    view: "unread",
+                    reason: "review_requested",
+                    kind: "pull",
+                  })}
+                >
+                  Unread review requests
+                </Link>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={result.loading}
+                onClick={result.retry}
+              >
+                Refresh
+              </Button>
+            </div>
+          </div>
+          {page && page.items.length > 0 && (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  className="min-w-0 flex-1 basis-64"
+                  type="search"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  aria-label="Filter requests on this page"
+                  placeholder="Filter by repository, title, author or #"
+                />
+                <Button variant="outline" onClick={() => setOldest(!oldest)}>
+                  {oldest ? "↑ Least recently updated" : "↓ Recently updated"}
+                </Button>
+              </div>
+              <p className="text-sm text-muted-foreground" role="status">
+                {items?.length} of {page.items.length} outstanding on this page
+                · {repositories}{" "}
+                {repositories === 1 ? "repository" : "repositories"}
+              </p>
+            </>
+          )}
+        </section>
+      )}
       <WorkResults
-        result={result}
+        review={review}
+        sort={review ? "updated" : "created"}
+        result={
+          items && page ? { ...result, data: { ...page, items } } : result
+        }
         after={after}
         href={(cursor) => href(filter, cursor)}
         emptyMessage={
-          kind === "pull" ? "No matching pull requests." : "No matching issues."
+          review
+            ? page?.items.length
+              ? "No requests match this filter."
+              : "No outstanding review requests."
+            : kind === "pull"
+              ? "No matching pull requests."
+              : "No matching issues."
         }
       />
     </section>

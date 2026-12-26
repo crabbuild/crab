@@ -2259,19 +2259,19 @@ html:has(.change-workspace-full) {
   background: transparent;
 }
 .review-code-line.addition {
-  background: color-mix(in srgb, var(--success) 10%, var(--background));
+  background: color-mix(in srgb, var(--success) 5%, var(--background));
 }
 .review-code-line.deletion {
-  background: color-mix(in srgb, var(--destructive) 10%, var(--background));
+  background: color-mix(in srgb, var(--destructive) 5%, var(--background));
 }
 .review-code-line.anchored {
   box-shadow: inset 3px 0 0 var(--info);
 }
 .review-code-line.addition.anchored {
-  background: color-mix(in srgb, var(--success) 16%, var(--background));
+  background: color-mix(in srgb, var(--success) 7%, var(--background));
 }
 .review-code-line.deletion.anchored {
-  background: color-mix(in srgb, var(--destructive) 16%, var(--background));
+  background: color-mix(in srgb, var(--destructive) 7%, var(--background));
 }
 .review-code-num {
   width: 1%;
@@ -3045,22 +3045,26 @@ html:has(.change-workspace-full) {
   background: color-mix(in srgb, var(--info) 10%, transparent);
   padding: --spacing(0.5) --spacing(1.5);
 }
-.compare-heading {
-  margin: --spacing(5) 0 --spacing(4);
-  padding-bottom: --spacing(4);
-  border-bottom: 1px solid var(--border);
-}
 .compare-picker {
-  display: grid;
-  grid-template-columns: repeat(4, max-content);
-  justify-content: start;
+  display: flex;
   align-items: center;
   gap: --spacing(3);
   padding: --spacing(4);
-  margin-bottom: --spacing(4);
   background: var(--muted);
 }
-
+.compare-picker > [data-slot="field"] {
+  min-width: 0;
+}
+.compare-picker > svg,
+.compare-picker .oid {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+.compare-picker [data-slot="select-value"] {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .pull-title {
   padding-bottom: --spacing(4);
 }
@@ -3959,12 +3963,16 @@ html:has(.change-workspace-full) {
   .pulls-page.pull-detail:not(.pull-detail-wide) {
     padding-inline: --spacing(3);
   }
-  .compare-picker {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    justify-content: stretch;
+  .pull-compose {
+    padding-inline: --spacing(3);
   }
-  .compare-picker > svg,
-  .compare-picker > span[aria-hidden] {
+  .compare-picker {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: --spacing(2);
+    padding: --spacing(3);
+  }
+  .compare-picker > svg:first-child {
     display: none;
   }
   .compare-picker > [data-slot="field"] {
@@ -3974,7 +3982,6 @@ html:has(.change-workspace-full) {
   }
   .compare-picker [data-slot="select-trigger"] {
     width: 100%;
-    max-width: 100%;
   }
   .pull-context-bar {
     padding: --spacing(2.5);
@@ -3997,6 +4004,11 @@ html:has(.change-workspace-full) {
   .pull-context-actions > a {
     font-size: var(--text-xs);
     padding-inline: --spacing(2);
+  }
+  /* Once review is over, let the status scroll away so the two-row bar
+     cannot cover conversation controls on small screens. */
+  .pull-detail:not(.pull-detail-wide) .pull-context-bar:is(.merged, .closed) {
+    position: static;
   }
   .pull-detail-wide .pull-context-bar {
     grid-template-columns: minmax(0, 1fr);

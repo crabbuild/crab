@@ -1224,3 +1224,79 @@ test("a paginated viewed-files read cannot expire a newer sign-in", async ({
   expect(sessions).toBe(currentSessions);
   await expect(viewed).toBeChecked();
 });
+
+test("authors can inspect the proposed changes and return to an editable draft", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  await page.goto("/team/project/compare");
+  const title = page.getByRole("textbox", { name: "Title", exact: true });
+  await expect(page.getByText("1 file changed", { exact: true })).toBeVisible();
+  await expect(page.locator(".compare-picker code")).toHaveText([
+    "aaaaaaa",
+    "bbbbbbb",
+  ]);
+  await expect(title).toHaveValue("");
+  await page.getByRole("button", { name: "Use title “Docs”" }).click();
+  await expect(title).toBeFocused();
+  await expect(title).toHaveValue("Docs");
+  await title.fill("Document the repository");
+  await page.getByRole("button", { name: "Review diff" }).click();
+  await expect(
+    page.getByRole("group", { name: "Proposed changes" }),
+  ).toBeFocused();
+  await page.getByRole("button", { name: "Back to form" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Open a pull request" }),
+  ).toBeFocused();
+  await expect(title).toHaveValue("Document the repository");
+  await expect(page.getByRole("button", { name: /Use title/ })).toHaveCount(0);
+});
+
+test("swapping branches compares the reversed tips without replacing the proposal", async ({
+  page,
+}) => {
+  const { pull } = await mockPullRequest(page);
+  const { base_oid, head_oid } = pull();
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/changes") &&
+      url.searchParams.get("rev") === "refs/heads/main",
+    (route) => {
+      expect(new URL(route.request().url()).searchParams.get("base")).toBe(
+        "refs/heads/feature/docs",
+      );
+      return route.fulfill({
+        json: {
+          base: base_oid,
+          base_tip: head_oid,
+          commit: base_oid,
+          changes: [],
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/compare?title=Proposed");
+  const swap = page.getByRole("button", {
+    name: "Swap base and compare branches",
+  });
+  const create = page.getByRole("button", {
+    name: "Create pull request",
+    exact: true,
+  });
+  await expect(create).toBeEnabled();
+  await swap.click();
+  await expect(
+    page.getByText("The head branch has no commits to propose."),
+  ).toBeVisible();
+  await expect(page.locator(".compare-picker code")).toHaveText([
+    "bbbbbbb",
+    "aaaaaaa",
+  ]);
+  await expect(create).toBeDisabled();
+  await swap.click();
+  await expect(create).toBeEnabled();
+  await expect(
+    page.getByRole("textbox", { name: "Title", exact: true }),
+  ).toHaveValue("Proposed");
+});

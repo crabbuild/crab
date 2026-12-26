@@ -193,6 +193,12 @@ test("notifications preserve unread state and open the exact review reply", asyn
   ).toBeVisible();
   const review = page.getByRole("link", { name: "Review the README" });
   await expect(review).toHaveAttribute("href", "/team/project/pull/2");
+  await expect(
+    page.getByRole("link", { name: "Review files" }),
+  ).toHaveAttribute(
+    "href",
+    "/team/project/pull/2/files?repository_id=" + repository.id,
+  );
   const reason = page.getByLabel("Reason", { exact: true });
   await chooseSelectOption(reason, "assigned");
   await expect(page.getByText(/Assignment · Updated by Alice/)).toBeVisible();

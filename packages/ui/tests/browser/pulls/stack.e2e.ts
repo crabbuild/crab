@@ -260,3 +260,53 @@ test("bulk selection follows visible stacks and skips folded children", async ({
     .click({ modifiers: ["Shift"] });
   await expect.poll(() => selections.at(-1)).toEqual(["1", "2", "3"]);
 });
+
+test("stack snapshots check only visible relatives on demand and lead to the parent", async ({
+  page,
+}) => {
+  await setup(page);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (/\/pulls\/[1345]$/.test(path)) reads.push(path.slice(-1));
+  });
+  await page.goto("/team/project/pull/2?stack=1");
+  const check = page.getByRole("button", { name: "Check readiness (3)" });
+  await expect(check).toBeVisible();
+  expect(reads).toEqual([]);
+  await check.click();
+  const tree = page.getByRole("navigation", { name: "Pull request stack" });
+  await expect(tree.getByText("After #2")).toBeVisible();
+  await expect(tree.getByText("Draft", { exact: true })).toBeVisible();
+  await expect.poll(() => reads.sort()).toEqual(["1", "3", "4"]);
+  await expect(
+    page.getByRole("link", { name: "Review #1 first" }),
+  ).toHaveAttribute("href", "/team/project/pull/1?stack=1#merge-requirements");
+});
+test("PR commands leave editors alone and open the review form without submitting", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.goto("/team/project/pull/2");
+  const input = page.getByRole("combobox", { name: "Find a command" });
+  await page.locator("#pull-comment").press("Alt+Shift+p");
+  await expect(input).toHaveCount(0);
+  await page.getByRole("button", { name: "PR commands" }).focus();
+  await page.keyboard.press("Alt+Shift+p");
+  await expect(input).toBeFocused();
+  await input.press("ArrowDown");
+  await expect(page.getByRole("option", { selected: true })).toHaveText(
+    "Commits",
+  );
+  await input.fill("files");
+  await input.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Review changes" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Alt+Shift+p");
+  await input.fill("review changes");
+  await input.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Submit review" }),
+  ).toBeVisible();
+});

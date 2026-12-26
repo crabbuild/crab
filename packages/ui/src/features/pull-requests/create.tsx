@@ -17,7 +17,15 @@ import {
   DropdownMenuRadioItem,
 } from "@/components/ui/dropdown-menu";
 import { Field, FieldLabel } from "@/components/ui/field";
-import { ChevronDownIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ArrowLeftRightIcon,
+  ChevronDownIcon,
+  FilesIcon,
+  GitPullRequestDraftIcon,
+  GitPullRequestIcon,
+} from "lucide-react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,6 +39,8 @@ import {
   type Refs,
   type Repository,
 } from "@/lib/api";
+import { short } from "@/lib/format";
+import { ChangeBreakdown } from "@/features/repository/diff/breakdown";
 import type { CodeThemes } from "@/lib/code-theme";
 import { repoHref, repositoryRoute } from "@/lib/repository-route";
 import {
@@ -38,13 +48,20 @@ import {
   GitBranchIcon,
   GitMergeIcon,
 } from "@primer/octicons-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import type { PullRequest } from "./model";
 import { CreationRecoveryNotice } from "@/components/discussion/create/recovery-notice";
 import { branch } from "./presentation";
 import { HeadForkPicker, type HeadFork } from "./head-fork-picker";
 import { PullTemplatePicker, type PullTemplates } from "./templates";
+
+function branchTitle(head: string) {
+  const words = branch(head).split("/").pop()?.replace(/[-_]+/g, " ").trim();
+  if (!words) return;
+  const title = words[0].toUpperCase() + words.slice(1);
+  return title.length <= 256 ? title : undefined;
+}
 
 export function NewPull({
   repo,
@@ -243,6 +260,13 @@ export function NewPull({
       setDescription(initialTemplate?.body ?? "");
   }, [templates.data, description, creation.locked]);
   const attempt = creation.attempt;
+  const diff = useRef<HTMLDivElement>(null);
+  const compose = useRef<HTMLHeadingElement>(null);
+  const showForm =
+    (canCreate || creation.locked) &&
+    (!isFork || canSubmit || comparisonChanged || creation.locked);
+  const hasDiff = preview && preview.changes.length > 0;
+  const ModeIcon = draft ? GitPullRequestDraftIcon : GitPullRequestIcon;
   return (
     <section className="pulls-page pull-compose">
       {fork ? (
@@ -273,33 +297,26 @@ export function NewPull({
           the original comparison before submitting.
         </p>
       )}
-      <div className="compare-heading">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2>
-            {attempt
-              ? "Saved comparison"
-              : fork
-                ? "Compare with upstream"
-                : "Compare changes"}
-          </h2>
-          {!attempt &&
-            !fork &&
-            repo.organization_id &&
-            !repo.forked_from &&
-            !repo.public_read_only && (
-              <HeadForkPicker
-                repo={repo}
-                selected={selectedFork}
-                disabled={creation.locked}
-                onSelect={setSelectedFork}
-              />
-            )}
-        </div>
-        {!attempt && !isFork && (
-          <p className="muted">
-            Choose a base branch and a different head branch to review.
-          </p>
-        )}
+      <div className="mt-4 mb-3 flex flex-wrap items-center gap-3">
+        <h2 className="font-semibold tracking-tight">
+          {attempt
+            ? "Saved comparison"
+            : fork
+              ? "Compare with upstream"
+              : "Compare changes"}
+        </h2>
+        {!attempt &&
+          !fork &&
+          repo.organization_id &&
+          !repo.forked_from &&
+          !repo.public_read_only && (
+            <HeadForkPicker
+              repo={repo}
+              selected={selectedFork}
+              disabled={creation.locked}
+              onSelect={setSelectedFork}
+            />
+          )}
       </div>
       <CreationRecoveryNotice recovery={creation} />
       {attempt ? (
@@ -347,60 +364,118 @@ export function NewPull({
           </div>
         </div>
       ) : (
-        <div className="panel compare-picker">
-          <GitMergeIcon />
-          <Field orientation="horizontal" className="w-auto gap-2">
-            <FieldLabel htmlFor="pull-base">
-              {isFork ? "Upstream branch" : "base:"}
-            </FieldLabel>
-            <FieldSelect
-              id="pull-base"
-              disabled={creation.locked}
-              value={base}
-              onValueChange={(nextValue) => setBase(nextValue)}
-              options={[
-                ...(!base ? [{ value: "", label: "Choose a branch" }] : []),
-                ...branches.map((ref) => ({
-                  value: ref.name,
-                  label: (
-                    <>
-                      {isFork && `${repo.name}:`}
-                      {branch(ref.name)}
-                    </>
-                  ),
-                })),
-              ]}
-            />
-          </Field>
-          <span aria-hidden="true">←</span>
-          <Field orientation="horizontal" className="w-auto gap-2">
-            <FieldLabel htmlFor={isFork ? "fork-compare-head" : "pull-head"}>
-              {isFork ? "Fork branch" : "compare:"}
-            </FieldLabel>
-            <FieldSelect
-              id={isFork ? "fork-compare-head" : "pull-head"}
-              disabled={creation.locked || !headRefs}
-              value={head}
-              onValueChange={(nextValue) =>
-                patchPull((current) => ({
-                  heads: { ...current.heads, [headRepo.id]: nextValue },
-                  expected: undefined,
-                }))
-              }
-              options={[
-                ...(!head ? [{ value: "", label: "Choose a branch" }] : []),
-                ...headBranches.map((ref) => ({
-                  value: ref.name,
-                  label: (
-                    <>
-                      {isFork && `${headRepo.name}:`}
-                      {branch(ref.name)}
-                    </>
-                  ),
-                })),
-              ]}
-            />
-          </Field>
+        <div className="panel mb-5">
+          <div className="compare-picker">
+            <GitMergeIcon size={20} />
+            <Field orientation="horizontal" className="w-auto gap-2">
+              <FieldLabel htmlFor="pull-base">
+                {isFork ? "Upstream branch" : "base:"}
+              </FieldLabel>
+              <FieldSelect
+                id="pull-base"
+                disabled={creation.locked}
+                value={base}
+                onValueChange={(nextValue) => setBase(nextValue)}
+                options={[
+                  ...(!base ? [{ value: "", label: "Choose a branch" }] : []),
+                  ...branches.map((ref) => ({
+                    value: ref.name,
+                    label: (
+                      <>
+                        {isFork && `${repo.name}:`}
+                        {branch(ref.name)}
+                      </>
+                    ),
+                  })),
+                ]}
+              />
+              {preview && (
+                <code className="oid" title={preview.base_tip}>
+                  {short(preview.base_tip)}
+                </code>
+              )}
+            </Field>
+            {isFork ? (
+              <ArrowLeftIcon aria-hidden="true" />
+            ) : (
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label="Swap base and compare branches"
+                title="Swap base and compare branches"
+                disabled={creation.locked || !comparable}
+                onClick={() =>
+                  patchPull((current) => ({
+                    base: head,
+                    heads: { ...current.heads, [headRepo.id]: base },
+                    expected: undefined,
+                  }))
+                }
+              >
+                <ArrowLeftRightIcon />
+              </Button>
+            )}
+            <Field orientation="horizontal" className="w-auto gap-2">
+              <FieldLabel htmlFor={isFork ? "fork-compare-head" : "pull-head"}>
+                {isFork ? "Fork branch" : "compare:"}
+              </FieldLabel>
+              <FieldSelect
+                id={isFork ? "fork-compare-head" : "pull-head"}
+                disabled={creation.locked || !headRefs}
+                value={head}
+                onValueChange={(nextValue) =>
+                  patchPull((current) => ({
+                    heads: { ...current.heads, [headRepo.id]: nextValue },
+                    expected: undefined,
+                  }))
+                }
+                options={[
+                  ...(!head ? [{ value: "", label: "Choose a branch" }] : []),
+                  ...headBranches.map((ref) => ({
+                    value: ref.name,
+                    label: (
+                      <>
+                        {isFork && `${headRepo.name}:`}
+                        {branch(ref.name)}
+                      </>
+                    ),
+                  })),
+                ]}
+              />
+              {preview && (
+                <code className="oid" title={preview.commit}>
+                  {short(preview.commit)}
+                </code>
+              )}
+            </Field>
+          </div>
+          {preview && preview.base !== preview.commit && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-sm">
+              <div className="flex flex-wrap items-center gap-2" role="status">
+                <FilesIcon
+                  aria-hidden="true"
+                  className="size-4 text-muted-foreground"
+                />
+                <strong>
+                  {preview.changes.length}{" "}
+                  {preview.changes.length === 1 ? "file" : "files"} changed
+                </strong>
+                <ChangeBreakdown changes={preview.changes} />
+              </div>
+              {hasDiff && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    diff.current?.focus({ preventScroll: true });
+                    diff.current?.scrollIntoView({ block: "start" });
+                  }}
+                >
+                  Review diff <ArrowDownIcon />
+                </Button>
+              )}
+            </div>
+          )}
         </div>
       )}
       {selectedFork && !headRefs ? (
@@ -424,6 +499,11 @@ export function NewPull({
         </div>
       ) : (
         <>
+          {preview && preview.base === preview.commit && (
+            <p className="notice" role="status">
+              The head branch has no commits to propose.
+            </p>
+          )}
           {existingPull && (
             <div className="notice flex flex-wrap items-center gap-2">
               {!creation.existingPull && (
@@ -454,151 +534,164 @@ export function NewPull({
               )}
             </div>
           )}
-          {(canCreate || creation.locked) &&
-            (!isFork || canSubmit || comparisonChanged || creation.locked) && (
-              <>
-                <h3>
+          {showForm && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3
+                  ref={compose}
+                  tabIndex={-1}
+                  className="m-0 scroll-mt-6 font-semibold"
+                >
                   {creation.recovering
                     ? "Review saved submission"
                     : isFork
                       ? `Open a pull request in ${repo.name}`
                       : "Open a pull request"}
                 </h3>
-                <CreationForm
-                  attachmentDraft={creation.attachments}
-                  repo={repo}
-                  title={title}
-                  body={body}
-                  onTitle={setTitle}
-                  onBody={setDescription}
-                  descriptionBefore={
-                    awaitingDescription ? (
-                      <p className="muted text-sm" role="status">
-                        Loading pull request templates…
-                      </p>
-                    ) : templates.error ? (
-                      <div className="flex flex-wrap items-center gap-2 text-sm">
-                        <p className="muted">
-                          Pull request templates are unavailable.
-                        </p>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={templates.retry}
-                          disabled={creation.locked}
-                        >
-                          Retry templates
-                        </Button>
-                      </div>
-                    ) : (
-                      templates.data && (
-                        <PullTemplatePicker
-                          catalog={templates.data}
-                          initialTemplate={initialTemplate}
-                          missingTemplate={Boolean(
-                            requestedTemplate && !initialTemplate,
-                          )}
-                          body={body}
-                          onApply={setDescription}
-                          disabled={creation.locked}
+                {!creation.locked && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="outline"
+                        aria-label="Choose pull request mode"
+                        aria-description={draft ? "Draft" : "Ready for review"}
+                      >
+                        <ModeIcon
+                          className={
+                            draft ? "text-muted-foreground" : "text-success"
+                          }
                         />
-                      )
-                    )
-                  }
-                  descriptionHint={
-                    <>
-                      Use <code>Fixes #123</code> to close a repository issue
-                      when this pull request merges into the default branch.
-                    </>
-                  }
-                  metadata={metadata}
-                  onMetadata={setMetadata}
-                  disabled={creation.locked}
-                  error={creation.error}
-                  recovering={creation.recovering}
-                  rejected={creation.rejected}
-                  onReview={() => {
-                    creation.review();
-                    comparison.retry();
-                    openComparison.retry();
-                  }}
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    if (
-                      (!canSubmit || awaitingDescription || existingPull) &&
-                      !creation.recovering
-                    )
-                      return;
-                    setDescription(body);
-                    const input = {
-                      title,
-                      body,
-                      draft,
-                      base_ref: base,
-                      head_ref: head,
-                      head_repository: isFork ? headRepo.id : undefined,
-                      expected: pullDraft.expected ?? latestExpected,
-                      metadata: selection(metadata),
-                    };
-                    void creation.submit(input);
-                  }}
-                >
-                  <div className="inline-flex items-center rounded-lg bg-primary text-primary-foreground">
-                    <Button
-                      type="submit"
-                      className="rounded-r-none"
-                      disabled={
-                        creation.pending ||
-                        creation.rejected ||
-                        !title.trim() ||
-                        awaitingDescription ||
-                        Boolean(existingPull) ||
-                        (!canSubmit && !creation.recovering)
-                      }
-                    >
-                      {creation.pending
-                        ? "Creating…"
-                        : creation.recovering
-                          ? "Retry original submission"
-                          : draft
-                            ? "Create draft pull request"
-                            : "Create pull request"}
-                    </Button>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          className="rounded-l-none border-l border-primary-foreground/30"
-                          size="icon"
-                          aria-label="Choose pull request mode"
-                          disabled={creation.locked}
+                        {draft ? "Draft" : "Ready for review"}
+                        <ChevronDownIcon />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuLabel>Pull request mode</DropdownMenuLabel>
+                      <DropdownMenuGroup>
+                        <DropdownMenuRadioGroup
+                          value={draft ? "draft" : "ready"}
+                          onValueChange={(value) => setDraft(value === "draft")}
                         >
-                          <ChevronDownIcon />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuLabel>Pull request mode</DropdownMenuLabel>
-                        <DropdownMenuGroup>
-                          <DropdownMenuRadioGroup
-                            value={draft ? "draft" : "ready"}
-                            onValueChange={(value) =>
-                              setDraft(value === "draft")
-                            }
-                          >
-                            <DropdownMenuRadioItem value="ready">
-                              Create pull request
-                            </DropdownMenuRadioItem>
-                            <DropdownMenuRadioItem value="draft">
-                              Create draft pull request
-                            </DropdownMenuRadioItem>
-                          </DropdownMenuRadioGroup>
-                        </DropdownMenuGroup>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                </CreationForm>
-              </>
-            )}
+                          <DropdownMenuRadioItem value="ready">
+                            Create pull request
+                          </DropdownMenuRadioItem>
+                          <DropdownMenuRadioItem value="draft">
+                            Create draft pull request
+                          </DropdownMenuRadioItem>
+                        </DropdownMenuRadioGroup>
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
+              </div>
+              <CreationForm
+                attachmentDraft={creation.attachments}
+                repo={repo}
+                title={title}
+                suggestedTitle={
+                  canSubmit && !existingPull ? branchTitle(head) : undefined
+                }
+                body={body}
+                onTitle={setTitle}
+                onBody={setDescription}
+                descriptionBefore={
+                  awaitingDescription ? (
+                    <p className="muted text-sm" role="status">
+                      Loading pull request templates…
+                    </p>
+                  ) : templates.error ? (
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <p className="muted">
+                        Pull request templates are unavailable.
+                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={templates.retry}
+                        disabled={creation.locked}
+                      >
+                        Retry templates
+                      </Button>
+                    </div>
+                  ) : (
+                    templates.data && (
+                      <PullTemplatePicker
+                        catalog={templates.data}
+                        initialTemplate={initialTemplate}
+                        missingTemplate={Boolean(
+                          requestedTemplate && !initialTemplate,
+                        )}
+                        body={body}
+                        onApply={setDescription}
+                        disabled={creation.locked}
+                      />
+                    )
+                  )
+                }
+                descriptionHint={
+                  <>
+                    Use <code>Fixes #123</code> to close a repository issue when
+                    this pull request merges into the default branch.
+                  </>
+                }
+                metadata={metadata}
+                onMetadata={setMetadata}
+                disabled={creation.locked}
+                error={creation.error}
+                recovering={creation.recovering}
+                rejected={creation.rejected}
+                onReview={() => {
+                  creation.review();
+                  comparison.retry();
+                  openComparison.retry();
+                }}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (
+                    (!canSubmit || awaitingDescription || existingPull) &&
+                    !creation.recovering
+                  )
+                    return;
+                  setDescription(body);
+                  const input = {
+                    title,
+                    body,
+                    draft,
+                    base_ref: base,
+                    head_ref: head,
+                    head_repository: isFork ? headRepo.id : undefined,
+                    expected: pullDraft.expected ?? latestExpected,
+                    metadata: selection(metadata),
+                  };
+                  void creation.submit(input);
+                }}
+              >
+                <Button
+                  type="submit"
+                  className={
+                    !draft && !creation.locked ? "pull-review-cta" : undefined
+                  }
+                  disabled={
+                    creation.pending ||
+                    creation.rejected ||
+                    !title.trim() ||
+                    awaitingDescription ||
+                    Boolean(existingPull) ||
+                    (!canSubmit && !creation.recovering)
+                  }
+                >
+                  {creation.pending
+                    ? "Creating…"
+                    : creation.recovering
+                      ? "Retry original submission"
+                      : draft
+                        ? "Create draft pull request"
+                        : "Create pull request"}
+                </Button>
+              </CreationForm>
+            </>
+          )}
           {isFork && !canCreate && (
             <p className="notice" role="status">
               {repo.archived
@@ -608,17 +701,37 @@ export function NewPull({
                   : "Write access to the fork is required to open a pull request."}
             </p>
           )}
-          {preview && preview.base === preview.commit && (
-            <p className="notice" role="status">
-              The head branch has no commits to propose.
-            </p>
-          )}
-          <ChangeComparison
-            state={comparison}
-            repo={headRepo}
-            theme={theme}
-            codeThemes={codeThemes}
-          />
+          <div
+            ref={diff}
+            tabIndex={-1}
+            className="scroll-mt-4 rounded-lg"
+            role="group"
+            aria-label="Proposed changes"
+          >
+            <ChangeComparison
+              reviewControls={
+                showForm &&
+                !attempt &&
+                hasDiff && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      compose.current?.focus({ preventScroll: true });
+                      compose.current?.scrollIntoView({ block: "start" });
+                    }}
+                  >
+                    <ArrowUpIcon />
+                    Back to form
+                  </Button>
+                )
+              }
+              state={comparison}
+              repo={headRepo}
+              theme={theme}
+              codeThemes={codeThemes}
+            />
+          </div>
         </>
       )}
     </section>

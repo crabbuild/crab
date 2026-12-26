@@ -14,6 +14,14 @@ import { entryId, entryKey, type Comment } from "./model";
 import { useContributionFocus, useDiscussionPermalink } from "../permalink";
 import { useMutation } from "../mutations";
 
+const filters = [
+  ["all", "All"],
+  ["comment", "Comments"],
+  ["review", "Reviews"],
+  ["activity", "Activity"],
+] as const;
+const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
+
 function UndoDuplicate({
   repo,
   csrf,
@@ -80,6 +88,15 @@ export function Conversation({
 }) {
   const focus = useDiscussionPermalink();
   const history = useConversation(repo, target, focus, active);
+  const isPull = target.startsWith("pulls/");
+  const [filter, setFilter] = useState<(typeof filters)[number][0]>("all");
+  useEffect(() => setFilter("all"), [focus?.id, target]);
+  const loaded = history.entries.filter((entry) =>
+    history.window.has(entryKey(entry)),
+  );
+  const matches = (kind: string) =>
+    !isPull || filter === "all" || filter === kind;
+  let previousDay = "";
   const continuation = useRef<HTMLHeadingElement>(null);
   const paging = useRef(false);
   useEffect(() => {
@@ -92,7 +109,9 @@ export function Conversation({
     !history.loading &&
     history.entries.some(
       (entry) =>
-        history.window.has(entryKey(entry)) && entryId(entry) === focus?.id,
+        matches(entry.kind) &&
+        history.window.has(entryKey(entry)) &&
+        entryId(entry) === focus?.id,
     );
   useContributionFocus(focus?.id, ready);
   const observed = useRef({ revision, liveRevision });
@@ -126,6 +145,35 @@ export function Conversation({
             Refresh conversation
           </Button>
         </div>
+        {isPull && loaded.length > 0 && (
+          <div
+            className="flex flex-wrap items-center gap-1"
+            role="group"
+            aria-label="Filter loaded timeline"
+          >
+            {filters.map(([value, label]) => (
+              <Button
+                key={value}
+                size="sm"
+                variant={filter === value ? "secondary" : "ghost"}
+                aria-pressed={filter === value}
+                onClick={() => setFilter(value)}
+              >
+                {label}{" "}
+                <span className="pull-tab-count">
+                  {value === "all"
+                    ? loaded.length
+                    : loaded.filter((entry) => entry.kind === value).length}
+                </span>
+              </Button>
+            ))}
+            {(history.older || history.newer) && (
+              <span className="ml-2 text-xs text-muted-foreground">
+                Loaded entries only
+              </span>
+            )}
+          </div>
+        )}
         {history.older && (
           <Button
             variant="outline"
@@ -176,16 +224,35 @@ export function Conversation({
             </AlertDescription>
           </Alert>
         )}
+        {isPull &&
+          !history.loading &&
+          loaded.length > 0 &&
+          !loaded.some((entry) => matches(entry.kind)) && (
+            <p role="status" className="text-sm text-muted-foreground">
+              No{" "}
+              {filters.find(([value]) => value === filter)?.[1].toLowerCase()}{" "}
+              in this part of the timeline.
+            </p>
+          )}
         <ol
           className="conversation-events discussion-thread pull-timeline"
           aria-label="Conversation, oldest first"
         >
           {history.entries.map((entry) => {
             const key = entryKey(entry),
-              hidden = !history.window.has(key);
+              hidden = !history.window.has(key) || !matches(entry.kind);
+            const day =
+              isPull && !hidden ? dayFormat.format(entry.value.created_at) : "";
+            const heading = day && day !== previousDay && (
+              <li className="text-xs font-medium text-muted-foreground">
+                <h4 className="relative w-fit bg-background pr-3">{day}</h4>
+              </li>
+            );
+            if (day) previousDay = day;
             if (entry.kind === "activity")
               return (
                 <OverlayVisibility key={key} value={active && !hidden}>
+                  {heading}
                   <ActivityItem
                     repo={repo}
                     event={entry.value}
@@ -212,6 +279,7 @@ export function Conversation({
             // Their unsaved body/version and pending mutation belong to the card.
             return (
               <OverlayVisibility key={key} value={active && !hidden}>
+                {heading}
                 <li hidden={hidden}>
                   {entry.kind === "comment" ? (
                     <CommentCard
@@ -265,7 +333,11 @@ export function Conversation({
             Load newer activity
           </Button>
         )}
-        {history.initialized && children(history.loading, history.posted)}
+        {history.initialized &&
+          children(history.loading, (comment) => {
+            setFilter("all");
+            history.posted(comment);
+          })}
       </section>
     </RequestWidget>
   );

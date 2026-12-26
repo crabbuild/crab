@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { type Ref, useId, useState } from "react";
 import { endpoint, navigate, type Repository } from "@/lib/api";
 import { Editor } from "@/components/discussion/editor";
 import { useMutation } from "@/components/discussion/mutations";
@@ -67,6 +67,7 @@ const decisions: Array<{
 ];
 
 export function ReviewChanges({
+  triggerRef,
   repo,
   pull,
   csrf,
@@ -90,6 +91,7 @@ export function ReviewChanges({
   pendingReview: PendingReview;
   className?: string;
   progress?: string;
+  triggerRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -145,6 +147,7 @@ export function ReviewChanges({
       >
         <DialogTrigger asChild>
           <Button
+            ref={triggerRef}
             className="pull-review-cta"
             disabled={
               !attempt &&
@@ -418,6 +421,7 @@ export function ReviewChanges({
                   )}
                   <Button
                     type="submit"
+                    ref={triggerRef}
                     className="pull-review-cta"
                     disabled={!canSubmit}
                   >

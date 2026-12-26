@@ -46,7 +46,7 @@ type DiffAnnotation =
 
 // The light syntax palette assumes a white page. Keep tokens legible on
 // the stronger backgrounds used for changes within a line.
-const reviewContrast = `
+const changeContrast = `
 [data-line-type^="change-"] span[style*="--diffs-token-light"] {
   color: color-mix(in srgb, var(--diffs-token-light) 80%, black);
 }`;
@@ -234,8 +234,8 @@ export function DiffView({
         completeReviewJump.current?.();
       },
       unsafeCSS:
-        review && theme === "light"
-          ? reviewContrast + (commentHighlightCss ?? "")
+        theme === "light"
+          ? changeContrast + (commentHighlightCss ?? "")
           : commentHighlightCss,
       ...(review
         ? {

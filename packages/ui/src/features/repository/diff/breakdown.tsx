@@ -1,0 +1,30 @@
+import { useMemo } from "react";
+import { Badge } from "@/components/ui/badge";
+import type { Change } from "@/lib/api";
+
+export function ChangeBreakdown({ changes }: { changes: Change[] }) {
+  const counts = useMemo(() => {
+    let added = 0;
+    let deleted = 0;
+    let modified = 0;
+    for (const file of changes) {
+      if (file.kind === "Added") added += 1;
+      else if (file.kind === "Deleted") deleted += 1;
+      else modified += 1;
+    }
+    return { added, modified, deleted };
+  }, [changes]);
+  return (
+    <div className="change-workspace-breakdown" aria-label="Change summary">
+      {counts.added > 0 && (
+        <Badge variant="success">{counts.added} added</Badge>
+      )}
+      {counts.modified > 0 && (
+        <Badge variant="secondary">{counts.modified} modified</Badge>
+      )}
+      {counts.deleted > 0 && (
+        <Badge variant="destructive">{counts.deleted} deleted</Badge>
+      )}
+    </div>
+  );
+}

@@ -615,3 +615,43 @@ test("hidden conversation portals do not cover another PR tab", async ({
     ).toBeVisible();
   }
 });
+
+test("timeline groups loaded entries by day and filters without fetching another page", async ({
+  page,
+}) => {
+  const model = await historyFixture(page);
+  await page.goto("/team/project/pull/1");
+  const filters = page.getByRole("group", { name: "Filter loaded timeline" });
+  const cards = page.locator(".pull-timeline article:visible");
+  await expect(cards).toHaveCount(30);
+  const reads = model.reads.length;
+  await filters.getByRole("button", { name: /Reviews/ }).click();
+  await expect(cards).toHaveCount(15);
+  await expect(cards.first()).toContainText("Submitted review");
+  await expect(page.locator(".pull-timeline h4")).toHaveCount(1);
+  await filters.getByRole("button", { name: /Activity/ }).click();
+  await expect(cards).toHaveCount(0);
+  await expect(
+    page.getByText("No activity in this part of the timeline."),
+  ).toBeVisible();
+  await filters.getByRole("button", { name: /All/ }).click();
+  await expect(cards).toHaveCount(30);
+  expect(model.reads).toHaveLength(reads);
+});
+test("unresolved links skip resolved comments and wrap around the loaded threads", async ({
+  page,
+}) => {
+  const { threads } = await mockPullRequest(page);
+  threads.push(
+    { ...threads[0], number: 2, resolved: true },
+    { ...threads[0], number: 3 },
+  );
+  await page.goto("/team/project/pull/1");
+  const next = page.getByRole("link", { name: "Next unresolved", exact: true });
+  await next.click();
+  await expect(page.locator("#review-thread-1")).toBeFocused();
+  await next.click();
+  await expect(page.locator("#review-thread-3")).toBeFocused();
+  await next.click();
+  await expect(page.locator("#review-thread-1")).toBeFocused();
+});

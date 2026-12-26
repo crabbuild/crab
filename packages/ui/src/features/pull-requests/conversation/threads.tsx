@@ -1,3 +1,4 @@
+import { Link } from "@/components/navigation/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Failure } from "@/components/discussion/failure";
 import { useContributionFocus } from "@/components/discussion/permalink";
@@ -102,9 +103,20 @@ export function PullConversationThreads({
 
   // Never mount #review-thread-N IDs while Files changed is active.
   if (!active) return null;
+  const unresolved = items.filter((item) => !item.resolved);
+  const position = unresolved.findIndex((item) => item.number === focusNumber);
+  const threadHref = (step: number) => {
+    const start = position < 0 && step < 0 ? 0 : position;
+    const thread =
+      unresolved[(start + step + unresolved.length) % unresolved.length];
+    return (
+      repoHref(repo, { view: "pulls", pull: String(pull.number) }) +
+      "#review-thread-" +
+      thread.number
+    );
+  };
   const unresolvedCount =
-    pull.merge_requirements.unresolved_conversations ??
-    items.filter((item) => !item.resolved).length;
+    pull.merge_requirements.unresolved_conversations ?? unresolved.length;
   const hasAny =
     items.length > 0 ||
     filter === "unresolved" ||
@@ -138,7 +150,11 @@ export function PullConversationThreads({
           aria-label="Filter review comments"
           value={filter}
           onValueChange={(value) => {
-            if (value === "all" || value === "unresolved") setFilter(value);
+            if (value === filter || (value !== "all" && value !== "unresolved"))
+              return;
+            setFilter(value);
+            current.retry();
+            outdated.retry();
           }}
         >
           <ToggleGroupItem
@@ -159,6 +175,26 @@ export function PullConversationThreads({
           </ToggleGroupItem>
         </ToggleGroup>
       </div>
+      {unresolved.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <span>
+            {position >= 0 ? position + 1 + " of " : ""}
+            {unresolved.length} unresolved here
+          </span>
+          {unresolved.length > 1 && (
+            <Button size="sm" variant="outline" asChild>
+              <Link href={threadHref(-1)}>Previous unresolved</Link>
+            </Button>
+          )}
+          <Button size="sm" variant="outline" asChild>
+            <Link href={threadHref(1)}>
+              {unresolved.length === 1
+                ? "Jump to unresolved"
+                : "Next unresolved"}
+            </Link>
+          </Button>
+        </div>
+      )}
       {current.error && <Failure message={current.error} />}
       {outdated.error && <Failure message={outdated.error} />}
       <Result state={current} timingLabel="Review conversations">
