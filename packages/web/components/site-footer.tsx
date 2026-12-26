@@ -8,6 +8,7 @@ const footerGroups = [
     title: "Product",
     links: [
       { label: "Crab Server", href: "/" },
+      { label: "Crab Playground", href: "/docs/server/quickstart" },
       { label: "Crab CLI", href: "/cli" },
       { label: "Crab Auth Service", href: "/auth" },
       { label: "Crab Cache Service", href: "/cache" },

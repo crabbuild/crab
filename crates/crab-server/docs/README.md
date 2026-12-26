@@ -1,7 +1,8 @@
 # Crab Server reference
 
-Start with the [local build](development.md) or [container setup](container.md).
-Open a repository, then choose the path that matches your change.
+[Try Crab Playground](../deploy/README.md#try-a-published-image) with one Docker
+command. For development, see the [local build](development.md) or
+[container setup](container.md).
 
 ```text
 Browser → HTTP API → repository access → files or collaboration

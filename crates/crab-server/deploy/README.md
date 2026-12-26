@@ -4,8 +4,8 @@ The server embeds Cellar 0.4.0. Provider, fault, restore, scale, and upgrade
 qualification remain required before release. See [the runtime contract](../CELLAR.md)
 for version-specific verification.
 
-For a first run, [try a published image](#try-a-published-image) or
-[build the local Compose demo](#start-locally-with-docker-compose).
+[Start Crab Playground](#try-a-published-image) with one Docker command.
+For local development, [build the Compose demo](#start-locally-with-docker-compose).
 For a team, [choose a provider and deploy with Helm](#deploy-for-a-team).
 
 ![The TLS edge sends requests to replicas that share an OIDC provider and one storage root for catalog, identity state and repositories.](../../../diagram/crab-server/team-storage.svg)
@@ -64,24 +64,13 @@ Crab Playground includes the embedded UI and local RustFS on Linux AMD64 and ARM
 including Docker Desktop. It trusts local requests. Keep the port on loopback
 and use disposable data.
 
-1. After the alpha.3 package is published, start it in an empty directory
-   with Docker Compose v5.8.1 or newer. The OCI package contains the Compose
+1. Run this command in an empty directory with Docker Compose v5.8.1 or
+   newer. No checkout or cloud account is required. The OCI package contains the Compose
    configuration and pins all three images by digest. Omit `--yes` to review
    Compose's prompts before startup.
 
    ```sh
    docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
-   ```
-
-   The `:playground` tag follows the latest tested alpha. Run the command
-   again to pick up a new release. Running containers do not update on
-   their own. To stay on alpha.3, use `:playground-2.0.0-alpha.3`.
-
-   From a checkout, this shorter command uses the rolling `:alpha` server
-   image and the local seed script. It needs Compose 2.30+.
-
-   ```sh
-   docker compose up -d --wait
    ```
 
 2. Open the [dashboard](http://127.0.0.1:8788/). Choose **Open survey** and
@@ -92,6 +81,14 @@ and use disposable data.
    and merge it. The CSV on `main` should now include Lagoon.
 4. Create an issue. Run `docker compose -p crab-demo down` and repeat step 1. The issue and
    merged change should still be there. The demo seeds once per server volume.
+
+The `:playground` tag follows the latest tested alpha. Repeat the launch command
+to pick up a new release. Running containers do not update on their own.
+To stay on alpha.3, use `:playground-2.0.0-alpha.3`.
+
+From a source checkout, run `docker compose up -d --wait` at the repository
+root with Compose 2.30+ to use the rolling `:alpha` server image and the
+local seed script.
 
 ### Explore the sample repositories
 
@@ -197,8 +194,7 @@ or expose it beyond loopback. Stop the single-operator demo first. Keep the
 default project names so the two stacks use independent storage.
 
 1. Start Keycloak, RustFS and Crab. Ports 8788 and 18080 must be free.
-   After the alpha.3 team package is published, use Compose v5.8.1 or
-   newer in an empty directory. The package includes the local users,
+   Use Compose v5.8.1 or newer in an empty directory. The package includes the local users,
    permissions and sign-in theme.
 
    ```sh

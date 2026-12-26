@@ -1,6 +1,5 @@
 import {
   ArrowRight,
-  BookOpen,
   Database,
   GitBranch,
   GitPullRequest,
@@ -10,6 +9,7 @@ import {
 import Link from "next/link"
 
 import { MarketingLayout } from "@/components/marketing-layout"
+import { PlaygroundStart } from "@/components/marketing/playground-start"
 import { CrabServerDiagram } from "./diagrams/crab-server"
 
 const workflows = [
@@ -42,8 +42,8 @@ const workflows = [
 export default function HomePage() {
   return (
     <MarketingLayout>
-      <section className="mx-auto grid max-w-7xl items-center gap-6 px-6 pt-12 pb-10 lg:grid-cols-2 lg:px-8 lg:py-24">
-        <div>
+      <section className="mx-auto grid max-w-7xl items-center gap-6 px-6 pt-12 pb-10 lg:grid-cols-2 lg:px-8 lg:py-14">
+        <div className="min-w-0">
           <p className="flex items-center gap-2 font-semibold text-sky-700 dark:text-sky-400">
             <Server size={20} /> Crab Server
           </p>
@@ -53,31 +53,23 @@ export default function HomePage() {
             your own storage.
           </h1>
           <p className="mt-6 max-w-lg text-lg leading-relaxed text-muted-foreground">
-            Give your team one place to version code, models and datasets.
-            Developers use Git, Git LFS and GitHub CLI. Crab Server manages
-            access and keeps bucket credentials off their machines.
+            Host code, models and datasets for your team. Crab Server manages
+            access while developers use Git, Git LFS and GitHub CLI.
           </p>
-          <div className="mt-8 flex flex-wrap gap-3 text-sm font-semibold max-[355px]:[&>a]:w-full max-[355px]:[&>a]:justify-center max-sm:[&>a]:px-3">
-            <Link
-              href="/docs/server/quickstart"
-              className="inline-flex items-center gap-2 rounded-lg bg-sky-700 px-5 py-3 text-white hover:bg-sky-800 dark:bg-sky-400 dark:text-slate-950 dark:hover:bg-sky-300"
-            >
-              Try Crab Server <ArrowRight size={16} />
-            </Link>
+          <PlaygroundStart />
+          <p className="mt-5 text-sm text-muted-foreground">
             <Link
               href="/docs/server"
-              className="inline-flex items-center gap-2 rounded-lg border bg-background px-5 py-3 hover:bg-muted"
+              className="font-medium text-foreground underline underline-offset-4"
             >
-              <BookOpen size={16} /> Server docs
+              Server docs
             </Link>
-          </div>
-          <p className="mt-6 text-sm text-muted-foreground">
-            Prefer serverless Git?{" "}
+            {" · "}
             <Link
               href="/cli"
               className="font-medium text-foreground underline underline-offset-4 hover:text-sky-600"
             >
-              Explore Crab CLI
+              Serverless Git with Crab CLI
             </Link>
           </p>
         </div>

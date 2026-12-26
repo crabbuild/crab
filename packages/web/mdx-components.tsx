@@ -6,6 +6,7 @@ import { Step, Steps } from "fumadocs-ui/components/steps"
 import { Card, Cards } from "fumadocs-ui/components/card"
 import { DocsCodeBlock } from "@/components/docs/docs-code-block"
 import { DocsCallout } from "@/components/docs/docs-callout"
+import { PlaygroundCommand } from "@/components/marketing/playground-start"
 import { DocsPathDiagram } from "@/components/docs/docs-path-diagram"
 import { Mermaid } from "@/components/mdx/mermaid"
 import {
@@ -177,6 +178,7 @@ export function getMDXComponents(components?: MDXComponents) {
     Cards,
     Callout: DocsCallout,
     DocsPathDiagram,
+    PlaygroundCommand,
     Mermaid,
     BeforeAfter,
     ConceptChecklist,

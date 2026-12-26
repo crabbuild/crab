@@ -1,15 +1,23 @@
 ---
-title: "Try Crab Server locally"
+title: "Crab Playground"
 description: "Start Crab Playground with Docker Compose, query a survey and merge your first change in the browser."
 ---
 
-# Try Crab Server locally
+# Crab Playground
 
-Crab Playground bundles Crab Server, its browser UI and a private RustFS object store. You need Docker running Linux containers on AMD64 or ARM64 and Docker Compose v5.8.1 or newer. You can finish the walkthrough without Git, a cloud account or the Crab CLI.
+Start Crab Server, its web UI, four sample repositories and local RustFS storage. You can complete the walkthrough without a checkout, the Crab CLI or a cloud account.
 
-**Keep this demo on your machine.** It trusts local requests. Use test data only. Read the [team deployment guide](/docs/server/deployment) before giving other people access.
+**Keep Playground local.** It trusts local requests. Use test data only. For shared access, follow the [team deployment guide](/docs/server/deployment).
 
 ## Start the demo
+
+In an empty directory, run this command with Docker set to Linux containers on AMD64 or ARM64. Omit `--yes` to review the package prompts first.
+
+<PlaygroundCommand />
+
+When the command finishes, open the [dashboard](http://127.0.0.1:8788/). If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port before starting and use that port in the URL.
+
+## Follow the walkthrough
 
 <DocsPathDiagram
   id="local-demo"
@@ -22,15 +30,7 @@ Crab Playground bundles Crab Server, its browser UI and a private RustFS object 
   ]}
 />
 
-After the alpha.3 package is published, run this command in an empty directory. Check your Compose version with `docker compose version`. If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port and substitute it in the browser URL.
-
-```sh
-docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
-```
-
-The rolling tag follows the newest tested alpha. To stay on alpha.3, use `:playground-2.0.0-alpha.3`. To review the package prompts first, omit `--yes`.
-
-1. Open the [dashboard](http://127.0.0.1:8788/). Select **Open survey** and **Run query**. The six observations add up to 20 at Harbour, 10 at Lagoon and 18 at Reef.
+1. Select **Open survey** and **Run query**. The six observations add up to 20 at Harbour, 10 at Lagoon and 18 at Reef.
 2. Return to the dashboard. Choose **New issue** and record the busiest site.
 3. Choose **Compare sample** and open a pull request. Merge it, then open `observations.csv` in [crab/hello](http://127.0.0.1:8788/crab/hello). You should see `Lagoon,4` on `main`.
 
@@ -48,4 +48,10 @@ Stop the default project with the following command. Its volumes retain your rep
 docker compose -p crab-demo down
 ```
 
+The rolling tag follows the latest tested alpha. To pin this walkthrough to alpha.3, replace `:playground` with `:playground-2.0.0-alpha.3`.
+
 For fresh samples without deleting your work, open **Playground settings** and run the replay command. See the [Compose guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#try-a-published-image) for startup help and other local setups.
+
+## Try team sign-in
+
+Stop the single-user Playground first. With ports 8788 and 18080 free, follow the [local team guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#test-with-local-users) to try `:playground-team` with four test accounts and separate storage.

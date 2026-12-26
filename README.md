@@ -23,40 +23,27 @@
 and managed Git services. Teams can review code, merge pull requests, and
 explore datasets at a specific commit.
 
-Operators connect the server to Amazon S3, Google Cloud Storage, or Azure Blob
-Storage. The server manages sign-in, team permissions, and repository policy.
-Developers use familiar clients without needing bucket credentials or the Crab CLI.
+## Try Crab Playground
 
-## Try Crab Server locally
+Run Crab Server, its web UI and four sample repositories with local RustFS storage.
+You only need Docker with Compose v5.8.1 or newer. No checkout, Crab CLI or cloud account required.
 
-Docker Compose starts Crab Server, its web UI and a private RustFS store.
-Keep this single-operator demo on loopback and use test data only.
-
-Starting with alpha.3, run the latest Crab Playground alpha from an empty
-directory with Docker Compose v5.8.1 or newer.
+Run this command in an empty directory. Playground trusts local requests, so keep it on loopback and use test data only.
 
 ```sh
 docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
 ```
 
-To stay on one release, use `:playground-2.0.0-alpha.3` instead.
+1. Open [Crab Playground](http://127.0.0.1:8788/). Choose **Open survey** and **Run query**. Look for 20 sightings at Harbour.
+2. Follow the [walkthrough](https://crab.build/docs/server/quickstart) to merge a change in `crab/hello` and create your own repository.
+3. Stop with `docker compose -p crab-demo down`. Repeat the launch command to resume with your data.
 
-From a source checkout, run this instead with Compose 2.30+.
+The rolling tag follows the latest tested alpha. See the [Compose guide](crates/crab-server/deploy/README.md#try-a-published-image)
+to pin a version, [test local accounts](crates/crab-server/deploy/README.md#test-with-local-users) or run from a checkout.
 
-```sh
-docker compose up -d --wait
-```
-
-Open the [dashboard](http://127.0.0.1:8788/) and choose **Open survey**.
-Run the query to see 20 sightings at Harbour. Follow the walkthrough to
-merge a change in `crab/hello` and create your own repository.
-`docker compose -p crab-demo down` stops the demo and keeps your work.
-
-The [quickstart guide](crates/crab-server/deploy/README.md#try-a-published-image)
-covers an empty stack, [local test users](crates/crab-server/deploy/README.md#test-with-local-users)
-and verification. For a team, configure [sign-in](crates/crab-server/docs/sign-in.md)
-and follow the [deployment guide](crates/crab-server/deploy/README.md).
-Qualified releases await [native Cellar qualification](crates/crab-server/CELLAR.md).
+For shared hosting, [configure sign-in](crates/crab-server/docs/sign-in.md) and follow the
+[deployment guide](crates/crab-server/deploy/README.md). Production qualification
+awaits [native Cellar verification](crates/crab-server/CELLAR.md).
 
 ## Work with your existing tools
 
@@ -72,6 +59,9 @@ For hosted commands in this checkout, see [Crab CLI sign-in](crates/crab-cli/REA
 ## How Crab Server works
 
 ![Git, browser and API clients connect to Crab Server, which enforces access and stores repository data in object storage.](diagram/crab-server/overview.svg)
+
+Operators connect Crab Server to Amazon S3, Google Cloud Storage or Azure Blob
+Storage. Developers use familiar clients without needing bucket credentials.
 
 Crab Server serves the web UI, Git transport, and APIs in one Rust binary.
 It owns the repository catalog and decides who can read or publish each change.
@@ -109,7 +99,7 @@ Open crab/hello in the browser
        └─ The viewer reads that revision for the preview
 ```
 
-1. [Start the demo](#try-crab-server-locally) and open a file. Look for
+1. [Start Playground](#try-crab-playground) and open a file. Look for
    `file-preview` in the browser's Network panel.
 2. Find the request in [FileView](packages/ui/src/features/repository/files/index.tsx).
    Compare the response with the [server preview tests](crates/crab-server/src/api/tests/preview.rs).
