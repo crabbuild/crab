@@ -275,6 +275,8 @@ test("Checks opens the blocking report and keeps the inspected log while filteri
     { id: 8, name: "build", status: "in_progress", conclusion: null },
     { id: 7, name: "test", status: "completed", conclusion: "failure" },
     { id: 6, name: "test", status: "completed", conclusion: "success" },
+    { id: 5, name: "deploy", status: "completed", conclusion: "skipped" },
+    { id: 4, name: "optional", status: "completed", conclusion: "skipped" },
   ].map((run) => ({
     ...run,
     head_sha: pull.head_oid,
@@ -288,6 +290,13 @@ test("Checks opens the blocking report and keeps the inspected log while filteri
       context: "test",
       state: "success",
       additional_report: { state: "failure", run_id: 7 },
+    },
+    {
+      context: "deploy",
+      state: "failure",
+      run_id: 5,
+      provider: "github_actions",
+      conclusion: "skipped",
     },
   ];
   await page.route(
@@ -328,7 +337,7 @@ test("Checks opens the blocking report and keeps the inspected log while filteri
   }
   await page.goto("/team/project/pull/1/checks");
   const summary = page.locator(".required-checks");
-  await expect(summary).toContainText("1 failed · 1 pending · 1 passed");
+  await expect(summary).toContainText("2 failed · 1 pending · 1 passed");
   await expect(summary.getByText("docs", { exact: true })).toHaveCount(0);
   await summary.getByRole("button", { name: "Show passed" }).click();
   await expect(summary.getByText("docs", { exact: true })).toBeVisible();
@@ -345,6 +354,11 @@ test("Checks opens the blocking report and keeps the inspected log while filteri
   await page.getByRole("button", { name: "Jump to failed step" }).click();
   await expect(step).toBeFocused();
   await expect(log).toBeVisible();
+  await list.getByRole("button", { name: "Failed 2" }).click();
+  await expect(list.getByRole("link")).toHaveText([
+    /test.*Failure/,
+    /deploy.*Skipped/,
+  ]);
   await list.getByRole("button", { name: "Active 1" }).click();
   await list.getByRole("searchbox").fill("test");
   await expect(list.getByText("No matching runs on this page.")).toBeVisible();

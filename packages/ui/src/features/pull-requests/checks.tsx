@@ -213,7 +213,8 @@ export function CheckRuns({
   );
   const groups = {
     All: matching,
-    Failed: matching.filter(needsAttention),
+    // Required integrations can block merging even on a skipped or neutral run.
+    Failed: matching.filter((run) => rank(run) === 0 || needsAttention(run)),
     Active: matching.filter((run) => run.status !== "completed"),
   };
   // Filtering the list must not replace a log being read or fetch a new one on each keystroke.
