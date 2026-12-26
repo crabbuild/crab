@@ -1,12 +1,14 @@
-use std::{io::BufReader, path::Path};
+use std::path::Path;
 
 use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Error, Format, INDEX_BYTES, convert, profile::Profiles};
-use crate::api::datasets::rows::{Operator, Row, Selection};
+use super::{
+    Compression, Error, Format, INDEX_BYTES, Options, SOURCE_BYTES, convert, profile::Profiles,
+};
+use crate::api::datasets::rows::{Condition, Operator, Predicate, Row, Selection, Sort, variants};
 
 const ROW_BYTES: usize = 1024 * 1024;
 const RESULT_BYTES: usize = 4 * 1024 * 1024;
@@ -49,6 +51,8 @@ pub(super) fn build(
     root: &Path,
     paths: &[std::path::PathBuf],
     format: Format,
+    compression: Compression,
+    options: &Options,
     cancel: &CancellationToken,
 ) -> Result<u64, Error> {
     let mut db = Connection::open(root.join("rows.sqlite"))?;
@@ -136,6 +140,8 @@ pub(super) fn build(
                 .ok_or(Error::Input("Too many dataset rows"))?;
             Ok(())
         };
+        // `stage` bounds the stored bytes. This bounds what they expand to.
+        let mut budget = convert::Budget::new(SOURCE_BYTES);
         for path in paths {
             if matches!(format, Format::Parquet) {
                 let input = SerializedFileReader::new(std::fs::File::open(path)?)?;
@@ -153,17 +159,353 @@ pub(super) fn build(
                     }
                 }
             } else {
-                convert::read(BufReader::new(std::fs::File::open(path)?), format, &mut add)?;
+                let input = convert::open(std::fs::File::open(path)?, compression, &mut budget)?;
+                let read = convert::read(input, format, options, &mut add);
+                // Readers wrap the budget stop in their own error types.
+                budget.check()?;
+                read?;
             }
         }
     }
     tx.commit()?;
     profiles.write(&db, root, ordinal as u64, cancel)?;
     if !matches!(format, Format::Parquet) {
-        convert::write(&db, root.join("converted.parquet"), cancel)?;
+        convert::write(
+            &db,
+            root.join("converted.parquet"),
+            options.features.as_ref(),
+            cancel,
+        )?;
     }
     db.close().map_err(|(_, error)| error)?;
     Ok(ordinal as u64)
+}
+
+fn open(path: &Path, cancel: CancellationToken) -> Result<Connection, Error> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.progress_handler(20_000, Some(move || cancel.is_cancelled()))?;
+    Ok(db)
+}
+
+/// One `ordinal IN (...)` condition per predicate, with its bindings.
+fn conditions(
+    predicates: &[Predicate],
+) -> Result<(Vec<String>, Vec<rusqlite::types::Value>), Error> {
+    let mut values = Vec::new();
+    let mut conditions = Vec::new();
+    for predicate in predicates {
+        let (kind, key) =
+            scalar(&predicate.value).ok_or(Error::Input("Only scalar filters are supported"))?;
+        let op = match predicate.op {
+            Operator::Eq => "=",
+            Operator::Ne => "<>",
+            Operator::Lt => "<",
+            Operator::Le => "<=",
+            Operator::Gt => ">",
+            Operator::Ge => ">=",
+        };
+        conditions.push(format!("ordinal IN (SELECT ordinal FROM scalar WHERE column_name = ? AND kind = ? AND value {op} ?)"));
+        values.extend([predicate.column.clone().into(), kind.into(), key.into()]);
+    }
+    Ok((conditions, values))
+}
+
+/// A SQL boolean over `rows r` with the bindings it consumes, in order.
+/// Columns and literals are always bound, never written into the SQL text.
+fn where_clause(
+    condition: Option<&Condition>,
+    values: &mut Vec<rusqlite::types::Value>,
+) -> Result<String, Error> {
+    condition.map_or_else(|| Ok("1".to_owned()), |c| sql_condition(c, values))
+}
+
+/// Each leaf is 1, 0 or NULL, so SQLite's `AND`, `OR` and `NOT` apply
+/// `Condition::eval`'s three-valued logic. A leaf is true for a matching
+/// cell, false for another non-null cell of the literal's kind and unknown
+/// otherwise. Uncorrelated `IN` subqueries run once and use the scalar index.
+fn sql_condition(
+    condition: &Condition,
+    values: &mut Vec<rusqlite::types::Value>,
+) -> Result<String, Error> {
+    let invalid = || Error::Input("Only scalar filters are supported");
+    let leaf = |values: &mut Vec<rusqlite::types::Value>,
+                column: &str,
+                kind: i64,
+                test: String,
+                bindings: Vec<rusqlite::types::Value>| {
+        values.extend([column.to_owned().into(), kind.into()]);
+        values.extend(bindings);
+        values.extend([column.to_owned().into(), kind.into()]);
+        format!(
+            "(CASE WHEN r.ordinal IN (SELECT ordinal FROM scalar WHERE column_name = ? AND kind = ? AND {test}) THEN 1 \
+             WHEN r.ordinal IN (SELECT ordinal FROM scalar WHERE column_name = ? AND kind = ?) THEN 0 END)"
+        )
+    };
+    Ok(match condition {
+        Condition::And(a, b) => {
+            let a = sql_condition(a, values)?;
+            format!("({a} AND {})", sql_condition(b, values)?)
+        }
+        Condition::Or(a, b) => {
+            let a = sql_condition(a, values)?;
+            format!("({a} OR {})", sql_condition(b, values)?)
+        }
+        Condition::Not(inner) => format!("(NOT {})", sql_condition(inner, values)?),
+        Condition::IsNull(column) => {
+            values.push(column.clone().into());
+            "(r.ordinal NOT IN (SELECT ordinal FROM scalar WHERE column_name = ? AND kind <> 0))"
+                .to_owned()
+        }
+        Condition::Compare { column, op, value } => {
+            let (kind, key) = scalar(value).filter(|(k, _)| *k != 0).ok_or_else(invalid)?;
+            let op = match op {
+                Operator::Eq => "=",
+                Operator::Ne => "<>",
+                Operator::Lt => "<",
+                Operator::Le => "<=",
+                Operator::Gt => ">",
+                Operator::Ge => ">=",
+            };
+            leaf(
+                values,
+                column,
+                kind,
+                format!("value {op} ?"),
+                vec![key.into()],
+            )
+        }
+        Condition::In {
+            column,
+            values: list,
+        } => {
+            let mut keys = Vec::with_capacity(list.len());
+            let mut kinds = list.iter().map(|v| scalar(v).filter(|(k, _)| *k != 0));
+            let (kind, first) = kinds.next().flatten().ok_or_else(invalid)?;
+            keys.push(first.into());
+            for item in kinds {
+                // `Condition::eval` takes the list's kind from its first value.
+                let (other, key) = item.ok_or_else(invalid)?;
+                if other != kind {
+                    return Err(invalid());
+                }
+                keys.push(key.into());
+            }
+            let marks = vec!["?"; keys.len()].join(", ");
+            leaf(values, column, kind, format!("value IN ({marks})"), keys)
+        }
+        Condition::Like {
+            column,
+            pattern,
+            case_insensitive,
+        } => leaf(
+            values,
+            column,
+            3,
+            "CAST(value AS TEXT) GLOB ?".to_owned(),
+            vec![glob(pattern, *case_insensitive).into()],
+        ),
+    })
+}
+
+/// A `GLOB` pattern with `LIKE` semantics: `%` and `_` become `*` and `?`,
+/// GLOB metacharacters match themselves, and case-insensitive letters
+/// become classes of `rows::variants`.
+fn glob(pattern: &str, case_insensitive: bool) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        match ch {
+            '%' => out.push('*'),
+            '_' => out.push('?'),
+            '*' | '?' | '[' => out.extend(['[', ch, ']']),
+            _ => {
+                let forms = variants(ch, case_insensitive);
+                if forms.len() == 1 {
+                    out.push(ch);
+                } else {
+                    // Case forms are letters, never `]`, `^` or `-`.
+                    out.push('[');
+                    out.extend(forms);
+                    out.push(']');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Matches `[skip, skip + length)` of a `Where` in `order`, then row order.
+/// Sorts keys only and reads row bodies for the window.
+///
+/// The scalar index has no `(column_name, ordinal)` key, so a join per sort
+/// column would scan the column once per row. Instead one grouped pass
+/// pivots every sort column's keys by ordinal, and rows with none of them
+/// join through the `NOT IN` set, as in `page`.
+fn sorted(
+    db: &Connection,
+    condition: Option<&Condition>,
+    order: &[Sort],
+    skip: u64,
+    length: usize,
+) -> Result<Vec<Row>, Error> {
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    let mut pivot = Vec::new();
+    let mut absent = String::new();
+    let mut columns = Vec::new();
+    for (i, sort) in order.iter().enumerate() {
+        pivot.push(format!(
+            "max(CASE WHEN column_name = ? THEN kind END) AS kind{i}, \
+             max(CASE WHEN column_name = ? THEN value END) AS value{i}"
+        ));
+        values.extend([sort.column.clone().into(), sort.column.clone().into()]);
+        absent.push_str(", NULL, NULL");
+        columns.push(format!("r.kind{i} AS kind{i}, r.value{i} AS value{i}"));
+    }
+    values.extend(order.iter().map(|sort| sort.column.clone().into()));
+    let marks = vec!["?"; order.len()].join(", ");
+    let clause = where_clause(condition, &mut values)?;
+    let key = |table: &'static str| {
+        move |i: usize| (format!("{table}.kind{i}"), format!("{table}.value{i}"))
+    };
+    let inner = ranking(order, key("r"), "r");
+    let outer = ranking(order, key("w"), "w");
+    values.extend([
+        i64::try_from(length).unwrap_or(i64::MAX).into(),
+        i64::try_from(skip).unwrap_or(i64::MAX).into(),
+    ]);
+    let statement = format!(
+        "WITH keyed AS MATERIALIZED (
+            SELECT ordinal, {} FROM scalar
+            WHERE column_name IN ({marks}) AND kind <> 0 GROUP BY ordinal
+        ), ranked AS (
+            SELECT * FROM keyed
+            UNION ALL SELECT ordinal{absent} FROM rows WHERE ordinal NOT IN (SELECT ordinal FROM keyed)
+        ), winners AS MATERIALIZED (
+            SELECT r.ordinal AS ordinal, {} FROM ranked r
+            WHERE {clause} ORDER BY {inner} LIMIT ? OFFSET ?
+        ) SELECT w.ordinal, rows.json FROM winners w JOIN rows ON rows.ordinal = w.ordinal
+        ORDER BY {outer}",
+        pivot.join(", "),
+        columns.join(", "),
+    );
+    Ok(collect(db, &statement, values, length)?.0)
+}
+
+/// An `ORDER BY` list matching `rows::order`: NULL placement, then kind and
+/// key bytes in the sort direction, then the row ordinal of `table`.
+fn ranking(order: &[Sort], key: impl Fn(usize) -> (String, String), table: &str) -> String {
+    let mut terms: Vec<String> = order
+        .iter()
+        .enumerate()
+        .map(|(i, sort)| {
+            let (kind, value) = key(i);
+            let nulls = if sort.nulls_first { "DESC" } else { "ASC" };
+            let direction = if sort.descending { "DESC" } else { "ASC" };
+            format!("({kind} IS NULL) {nulls}, {kind} {direction}, {value} {direction}")
+        })
+        .collect();
+    terms.push(format!("{table}.ordinal"));
+    terms.join(", ")
+}
+
+/// Reads `(ordinal, json)` records until `length` rows or the result byte
+/// limit. Returns the rows and the ordinal of the first record left out.
+fn collect(
+    db: &Connection,
+    statement: &str,
+    bindings: Vec<rusqlite::types::Value>,
+    length: usize,
+) -> Result<(Vec<Row>, Option<u64>), Error> {
+    let mut query = db.prepare(statement)?;
+    let mut found = query.query(rusqlite::params_from_iter(bindings))?;
+    let mut page = Vec::with_capacity(length);
+    let mut bytes = 0;
+    while let Some(record) = found.next()? {
+        let ordinal: u64 = record.get(0)?;
+        let json: String = record.get(1)?;
+        bytes += json.len() + 64;
+        if page.len() == length || bytes > RESULT_BYTES {
+            return Ok((page, Some(ordinal)));
+        }
+        page.push(Row {
+            row_idx: ordinal,
+            row: serde_json::from_str(&json)?,
+        });
+    }
+    Ok((page, None))
+}
+
+/// Returns matches `[skip, skip + length)` of `selection` in ordinal or sort
+/// order, and the number of matches. Stops short at the result byte limit.
+pub(super) fn window(
+    path: &Path,
+    selection: Selection,
+    skip: u64,
+    length: usize,
+    cancel: CancellationToken,
+) -> Result<(Vec<Row>, u64), Error> {
+    let db = open(path, cancel.clone())?;
+    let (matched, mut values) = match &selection {
+        Selection::Rows => ("SELECT ordinal FROM rows".to_owned(), Vec::new()),
+        Selection::Search { term, column } => {
+            let needle = format!("\"{}\"", term.replace('"', "\"\""));
+            let column = column
+                .clone()
+                .map_or(rusqlite::types::Value::Null, Into::into);
+            (
+                "SELECT DISTINCT ordinal FROM search
+                 WHERE search MATCH ? AND (? IS NULL OR column_name = ?)"
+                    .to_owned(),
+                vec![needle.into(), column.clone(), column],
+            )
+        }
+        Selection::Filter { predicates, .. } => {
+            let (conditions, values) = conditions(predicates)?;
+            let clause = if conditions.is_empty() {
+                "1".to_owned()
+            } else {
+                conditions.join(" AND ")
+            };
+            (format!("SELECT ordinal FROM rows WHERE {clause}"), values)
+        }
+        Selection::Where { condition, .. } => {
+            let mut values = Vec::new();
+            let clause = where_clause(condition.as_ref(), &mut values)?;
+            (
+                format!("SELECT r.ordinal AS ordinal FROM rows r WHERE {clause}"),
+                values,
+            )
+        }
+    };
+    let total: u64 = db.query_row(
+        &format!("SELECT count(*) FROM ({matched})"),
+        rusqlite::params_from_iter(values.iter()),
+        |row| row.get(0),
+    )?;
+    if matches!(selection, Selection::Filter { sort: Some(_), .. }) {
+        // Sorted pages already offset by rank.
+        drop(db);
+        return Ok((page(path, selection, skip, length, cancel)?.0, total));
+    }
+    if let Selection::Where { condition, order } = &selection
+        && !order.is_empty()
+    {
+        let rows = sorted(&db, condition.as_ref(), order, skip, length)?;
+        return Ok((rows, total));
+    }
+    let offset = i64::try_from(skip).unwrap_or(i64::MAX);
+    values.extend([
+        i64::try_from(length).unwrap_or(i64::MAX).into(),
+        offset.into(),
+    ]);
+    let statement = format!(
+        "SELECT r.ordinal, r.json FROM ({matched} ORDER BY ordinal LIMIT ? OFFSET ?) h
+         JOIN rows r USING (ordinal) ORDER BY r.ordinal"
+    );
+    Ok((collect(&db, &statement, values, length)?.0, total))
 }
 
 pub(super) fn page(
@@ -176,12 +518,7 @@ pub(super) fn page(
     let Ok(offset) = i64::try_from(offset) else {
         return Ok((Vec::new(), None));
     };
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    db.pragma_update(None, "trusted_schema", false)?;
-    db.progress_handler(20_000, Some(move || cancel.is_cancelled()))?;
+    let db = open(path, cancel)?;
     let limit = (length + 1) as i64;
     let mut sorted = false;
     let statement;
@@ -211,25 +548,16 @@ pub(super) fn page(
             ];
         }
         Selection::Filter { predicates, sort } => {
-            let mut values = Vec::<rusqlite::types::Value>::new();
-            let mut conditions = Vec::new();
-            for predicate in predicates {
-                let (kind, key) = scalar(&predicate.value)
-                    .ok_or(Error::Input("Only scalar filters are supported"))?;
-                let op = match predicate.op {
-                    Operator::Eq => "=",
-                    Operator::Ne => "<>",
-                    Operator::Lt => "<",
-                    Operator::Le => "<=",
-                    Operator::Gt => ">",
-                    Operator::Ge => ">=",
-                };
-                conditions.push(format!("ordinal IN (SELECT ordinal FROM scalar WHERE column_name = ? AND kind = ? AND value {op} ?)"));
-                values.extend([predicate.column.into(), kind.into(), key.into()]);
-            }
-            if let Some((column, descending)) = sort {
+            let (conditions, mut values) = conditions(&predicates)?;
+            if let Some(Sort {
+                column,
+                descending,
+                nulls_first,
+            }) = sort
+            {
                 sorted = true;
                 let direction = if descending { "DESC" } else { "ASC" };
+                let nulls = if nulls_first { "DESC" } else { "ASC" };
                 let clause = if conditions.is_empty() {
                     String::new()
                 } else {
@@ -237,7 +565,9 @@ pub(super) fn page(
                 };
                 // Sort keys only, then fetch the winning rows. Ordinals break ties
                 // and identify source rows even though pagination now uses rank.
-                let order = format!("kind IS NULL, kind {direction}, value {direction}, ordinal");
+                let order = format!(
+                    "kind IS NULL, (kind = 0) {nulls}, kind {direction}, value {direction}, ordinal"
+                );
                 statement = format!("WITH keys AS MATERIALIZED (
                     SELECT ordinal, kind, value FROM scalar WHERE column_name = ?
                 ), ranked AS (
@@ -257,27 +587,20 @@ pub(super) fn page(
             }
             bindings = values;
         }
+        // Only the Hub facade builds `Where`, and it reads through `window`.
+        Selection::Where { .. } => return Err(Error::Invalid),
     }
-    let mut query = db.prepare(&statement)?;
-    let mut found = query.query(rusqlite::params_from_iter(bindings))?;
-    let mut page = Vec::with_capacity(length);
-    let mut bytes = 0;
-    while let Some(record) = found.next()? {
-        let ordinal: u64 = record.get(0)?;
-        let json: String = record.get(1)?;
-        bytes += json.len() + 64;
-        if page.len() == length || bytes > RESULT_BYTES {
-            let next = if sorted {
-                offset as u64 + page.len() as u64
-            } else {
-                ordinal
-            };
-            return Ok((page, Some(next)));
+    let (page, stopped) = collect(&db, &statement, bindings, length)?;
+    let next = stopped.map(|ordinal| {
+        if sorted {
+            offset as u64 + page.len() as u64
+        } else {
+            ordinal
         }
-        page.push(Row {
-            row_idx: ordinal,
-            row: serde_json::from_str(&json)?,
-        });
-    }
-    Ok((page, None))
+    });
+    Ok((page, next))
 }
+
+#[cfg(test)]
+#[path = "db_tests.rs"]
+mod tests;

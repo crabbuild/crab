@@ -126,7 +126,7 @@ pub(super) fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn signing_key(hub: &Hub) -> Result<&[u8; 32], HubError> {
+pub(super) fn signing_key(hub: &Hub) -> Result<&[u8; 32], HubError> {
     hub.server
         .auth
         .as_ref()
@@ -135,7 +135,7 @@ fn signing_key(hub: &Hub) -> Result<&[u8; 32], HubError> {
 }
 
 /// A keyed BLAKE3 MAC over length-prefixed fields.
-fn mac(key: &[u8; 32], fields: &[&[u8]]) -> blake3::Hash {
+pub(super) fn mac(key: &[u8; 32], fields: &[&[u8]]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new_keyed(key);
     for field in fields {
         hasher.update(&(field.len() as u64).to_le_bytes());

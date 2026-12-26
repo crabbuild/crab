@@ -17,7 +17,7 @@ use parquet::{Bounds, Summary};
 
 pub(super) use inventory::{Declaration, MAX_SHARDS_PER_PAGE};
 pub(super) use page::{Query, read};
-pub(super) use source::Reader;
+pub(super) use source::{Reader, Source};
 pub(super) use store::Cache as MetadataCache;
 use store::Cache;
 

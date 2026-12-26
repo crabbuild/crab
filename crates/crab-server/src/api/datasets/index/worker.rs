@@ -235,10 +235,7 @@ async fn due(server: &Server, repo: &Repository) -> Result<Option<DuePreparation
 }
 
 #[cfg(test)]
-pub(in crate::api::datasets) async fn prepare_due(
-    server: &Server,
-    repo: &Repository,
-) -> Result<bool, Problem> {
+pub(crate) async fn prepare_due(server: &Server, repo: &Repository) -> Result<bool, Problem> {
     let Some(due) = due(server, repo).await? else {
         return Ok(false);
     };

@@ -23,7 +23,7 @@ pub(super) struct Parameters {
     descending: Option<bool>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Operator {
     Eq,
@@ -41,15 +41,31 @@ impl Operator {
         else {
             return false;
         };
-        kind == target
-            && match self {
-                Self::Eq => key == needle,
-                Self::Ne => key != needle,
-                Self::Lt => key < needle,
-                Self::Le => key <= needle,
-                Self::Gt => key > needle,
-                Self::Ge => key >= needle,
-            }
+        kind == target && self.holds(&key, &needle)
+    }
+
+    /// Compares two `index::scalar` keys of the same kind.
+    pub(super) fn holds(self, key: &[u8], needle: &[u8]) -> bool {
+        match self {
+            Self::Eq => key == needle,
+            Self::Ne => key != needle,
+            Self::Lt => key < needle,
+            Self::Le => key <= needle,
+            Self::Gt => key > needle,
+            Self::Ge => key >= needle,
+        }
+    }
+
+    /// The operator that holds exactly when this one does not.
+    pub(super) fn negated(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+        }
     }
 
     pub(super) fn intersects(self, lo: i64, hi: i64, n: i64) -> bool {
@@ -80,8 +96,199 @@ pub(super) enum Selection {
     },
     Filter {
         predicates: Vec<Predicate>,
-        sort: Option<(String, bool)>,
+        sort: Option<Sort>,
     },
+    /// A Hub Viewer `where` and `orderby`. Unlike `Filter`, a missing cell
+    /// is SQL NULL, and so are objects and arrays, which no condition
+    /// compares. Ties sort by row position.
+    Where {
+        condition: Option<Condition>,
+        order: Vec<Sort>,
+    },
+}
+
+pub(super) struct Sort {
+    pub(super) column: String,
+    pub(super) descending: bool,
+    /// Null values sort before all others. For `Filter`, rows without the
+    /// column sort last.
+    pub(super) nulls_first: bool,
+}
+
+/// A predicate tree with SQL three-valued logic. Comparisons with NULL or
+/// with a value of another kind are unknown, so `NOT` does not select them.
+#[derive(Debug)]
+pub(super) enum Condition {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Not(Box<Self>),
+    IsNull(String),
+    Compare {
+        column: String,
+        op: Operator,
+        value: Value,
+    },
+    /// Non-null scalars of one kind.
+    In {
+        column: String,
+        values: Vec<Value>,
+    },
+    /// `%` matches any sequence and `_` one character. There is no escape.
+    Like {
+        column: String,
+        pattern: String,
+        case_insensitive: bool,
+    },
+}
+
+/// The `index::scalar` key of a non-null scalar cell, or `None` for SQL NULL.
+pub(super) fn cell(row: &Value, column: &str) -> Option<(i64, Vec<u8>)> {
+    row.get(column)
+        .and_then(index::scalar)
+        .filter(|(kind, _)| *kind != 0)
+}
+
+impl Condition {
+    /// The result for one row: `None` is SQL unknown.
+    pub(super) fn eval(&self, row: &Value) -> Option<bool> {
+        match self {
+            Self::And(a, b) => match (a.eval(row), b.eval(row)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            Self::Or(a, b) => match (a.eval(row), b.eval(row)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Self::Not(inner) => inner.eval(row).map(|v| !v),
+            Self::IsNull(column) => Some(cell(row, column).is_none()),
+            Self::Compare { column, op, value } => {
+                let (kind, key) = cell(row, column)?;
+                let (target, needle) = index::scalar(value)?;
+                (kind == target).then(|| op.holds(&key, &needle))
+            }
+            Self::In { column, values } => {
+                let (kind, key) = cell(row, column)?;
+                let (target, _) = index::scalar(values.first()?)?;
+                (kind == target).then(|| {
+                    values
+                        .iter()
+                        .any(|v| index::scalar(v).is_some_and(|(_, needle)| needle == key))
+                })
+            }
+            Self::Like {
+                column,
+                pattern,
+                case_insensitive,
+            } => match row.get(column) {
+                Some(Value::String(text)) => Some(like(text, pattern, *case_insensitive)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Every column the condition reads.
+    pub(super) fn columns<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.columns(out);
+                b.columns(out);
+            }
+            Self::Not(inner) => inner.columns(out),
+            Self::IsNull(column)
+            | Self::Compare { column, .. }
+            | Self::In { column, .. }
+            | Self::Like { column, .. } => out.push(column),
+        }
+    }
+}
+
+/// The characters a pattern character matches: itself and, when
+/// case-insensitive, its single-character lower and upper case forms.
+pub(super) fn variants(ch: char, case_insensitive: bool) -> Vec<char> {
+    fn single(mut forms: impl Iterator<Item = char>) -> Option<char> {
+        match (forms.next(), forms.next()) {
+            (Some(form), None) => Some(form),
+            _ => None,
+        }
+    }
+    let mut out = vec![ch];
+    if case_insensitive {
+        for form in [single(ch.to_lowercase()), single(ch.to_uppercase())]
+            .into_iter()
+            .flatten()
+        {
+            if !out.contains(&form) {
+                out.push(form);
+            }
+        }
+    }
+    out
+}
+
+/// SQL `LIKE` over characters, with greedy `%` and backtracking.
+fn like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut t, mut p) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(&'%') => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(&c) if c == '_' || variants(c, case_insensitive).contains(&text[t]) => {
+                t += 1;
+                p += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    star = Some((sp, st + 1));
+                    p = sp + 1;
+                    t = st + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '%')
+}
+
+/// Orders sort keys from `cell` by `order`: NULL placement, then the key
+/// in the sort direction. Callers break ties by row position.
+pub(super) fn order(
+    order: &[Sort],
+    a: &[Option<(i64, Vec<u8>)>],
+    b: &[Option<(i64, Vec<u8>)>],
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    for (sort, (x, y)) in order.iter().zip(a.iter().zip(b)) {
+        let null = if sort.nulls_first { Less } else { Greater };
+        let ordering = match (x, y) {
+            (None, None) => Equal,
+            (None, Some(_)) => null,
+            (Some(_), None) => null.reverse(),
+            (Some(x), Some(y)) if sort.descending => y.cmp(x),
+            (Some(x), Some(y)) => x.cmp(y),
+        };
+        if ordering != Equal {
+            return ordering;
+        }
+    }
+    Equal
+}
+
+/// The lowercased search term, or `None` when it is shorter than the three
+/// characters the trigram index matches or longer than 256 bytes.
+pub(super) fn search_term(query: &str) -> Option<String> {
+    let term = query.trim();
+    let valid = term.to_lowercase().chars().take(3).count() == 3
+        && term.len() <= 256
+        && !term.chars().any(char::is_control);
+    valid.then(|| term.to_lowercase())
 }
 
 pub(super) async fn read(
@@ -105,6 +312,9 @@ pub(super) async fn read(
     page(server, principal, key, params, Selection::Rows).await
 }
 
+pub(super) const SEARCH_TERM: &str =
+    "Pass a search query of at least three characters and at most 256 bytes";
+
 fn valid_column(column: &str) -> bool {
     !column.is_empty() && column.len() <= 256 && !column.chars().any(char::is_control)
 }
@@ -115,15 +325,12 @@ pub(super) async fn search(
     Path(key): Path<(String, String)>,
     Query(mut params): Query<Parameters>,
 ) -> Result<Response, Problem> {
-    let term = params
+    let query = params
         .query
         .take()
         .ok_or_else(|| input("Pass a nonempty query"))?;
-    let term = term.trim();
-    if term.to_lowercase().chars().take(3).count() < 3
-        || term.len() > 256
-        || term.chars().any(char::is_control)
-        || params.op.is_some()
+    let term = search_term(&query);
+    if params.op.is_some()
         || params.value.is_some()
         || params.conditions.is_some()
         || params.sort.is_some()
@@ -133,12 +340,10 @@ pub(super) async fn search(
             .as_deref()
             .is_some_and(|column| !valid_column(column))
     {
-        return Err(input(
-            "Pass a search query of at least three characters and at most 256 bytes",
-        ));
+        return Err(input(SEARCH_TERM));
     }
     let selection = Selection::Search {
-        term: term.to_lowercase(),
+        term: term.ok_or_else(|| input(SEARCH_TERM))?,
         column: params.column.take(),
     };
     page(server, principal, key, params, selection).await
@@ -184,10 +389,14 @@ pub(super) async fn filter(
     {
         return Err(invalid());
     }
-    let sort = params
-        .sort
-        .take()
-        .map(|column| (column, params.descending.unwrap_or(false)));
+    let sort = params.sort.take().map(|column| {
+        let descending = params.descending.unwrap_or(false);
+        Sort {
+            column,
+            descending,
+            nulls_first: !descending,
+        }
+    });
     page(
         server,
         principal,
@@ -199,9 +408,11 @@ pub(super) async fn filter(
 }
 
 #[derive(Serialize)]
-pub(super) struct Row {
-    pub(super) row_idx: u64,
-    pub(super) row: Value,
+pub(crate) struct Row {
+    /// Position of the row in the Split.
+    pub(crate) row_idx: u64,
+    /// The row as a JSON object. Integers keep their exact 64-bit value.
+    pub(crate) row: Value,
 }
 
 pub(super) enum Page {
@@ -345,3 +556,7 @@ async fn page(
     };
     Ok(([("server-timing", timing.header())], response).into_response())
 }
+
+#[cfg(test)]
+#[path = "rows_where_fixture.rs"]
+pub(super) mod where_fixture;
