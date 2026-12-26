@@ -1217,17 +1217,17 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                           return (
                             <li
                               key={r.id}
-                              className="group flex min-w-0 items-center gap-1 pr-2 hover:bg-muted/50"
+                              className="flex min-w-0 items-center gap-1 pr-2 last:rounded-b-lg focus-within:bg-muted hover:bg-muted"
                             >
                               <Link
-                                className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5"
+                                className="action-row-link flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3.5"
                                 href={filters.run(r.id)}
                               >
                                 <div className="flex min-w-0 flex-1 basis-72 items-start gap-3 text-foreground">
                                   <StatusIcon state={r.status} size={19} />
                                   <div className="grid min-w-0 gap-1.5">
                                     <strong
-                                      className="line-clamp-2 text-sm wrap-anywhere group-hover:text-info sm:line-clamp-1"
+                                      className="action-row-title line-clamp-2 text-sm wrap-anywhere sm:line-clamp-1"
                                       title={r.revision?.title}
                                     >
                                       {r.revision?.title ||

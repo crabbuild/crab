@@ -291,9 +291,9 @@ export function JobLogTools({
                 <Link
                   key={hit.cursor + "-" + hit.number}
                   href={href(hit.cursor) + "#L" + hit.number}
-                  className="grid min-w-0 gap-1 px-3 py-2 hover:bg-muted"
+                  className="action-row-link grid min-w-0 gap-1 px-3 py-2 focus-visible:bg-muted hover:bg-muted"
                 >
-                  <span>
+                  <span className="action-row-title">
                     {hit.step} · Page {hit.cursor + 1} · Line {hit.number}
                   </span>
                   <code className="text-foreground wrap-anywhere">
