@@ -10,6 +10,9 @@ try {
   const repo = "/crab/hello";
   await page.goto("/");
   const guide = page.getByRole("region", { name: "Crab Playground" });
+  const trail = page.getByRole("navigation", { name: "Playground guide" });
+  const back = () =>
+    trail.getByRole("link", { name: "Back to Playground" }).click();
   const link = (name) => guide.getByRole("link", { name, exact: true }).click();
   const button = (name) =>
     page.getByRole("button", { name, exact: true }).click();
@@ -17,12 +20,30 @@ try {
   await button("Skip walkthrough");
   await page.reload();
   await button("Show walkthrough");
+  await page.setViewportSize({ width: 375, height: 812 });
   await link("Open survey");
+  await button("Count rows");
+  await button("Run query");
+  await expect(page.getByText(/reopen the original query/)).toBeVisible({
+    timeout: 30000,
+  });
+  await back();
+  await expect(guide).toContainText("1 of 5 complete");
+  await link("Open survey");
+  await expect(
+    page.getByRole("button", { name: "Run query", exact: true }),
+  ).toBeInViewport();
   await button("Run query");
   await expect(
     page.getByRole("row").filter({ hasText: "Harbour" }),
   ).toContainText("20", { timeout: 30000 });
-  await page.goto("/");
+  await expect(
+    page.getByText(/Full-day sightings · Harbour leads/),
+  ).toBeVisible();
+  const resume = page.getByRole("link", { name: "Continue your walkthrough" });
+  await expect(resume).toBeInViewport();
+  await resume.click();
+  await page.setViewportSize({ width: 1280, height: 900 });
   await expect(guide).toContainText("2 of 5 complete");
   await link("crab/hello");
   await page
@@ -37,13 +58,19 @@ try {
 
   await page.goto("/");
   await link("New issue");
+  await expect(page.locator("#discussion-title")).toHaveValue(
+    "Harbour recorded the most sightings",
+  );
   await page.locator("#discussion-title").fill("Review the field notebook");
   await page.getByRole("button", { name: "Create issue", exact: true }).click();
   await page.waitForURL(/\/issues\/\d+$/);
-  await page.goto("/");
+  await expect(trail).toContainText("Observation saved");
+  await page.goBack();
   await expect(guide).toContainText("3 of 5 complete");
   await link("Compare sample");
-  await page.locator("#discussion-title").fill("Record the lagoon count");
+  await expect(page.locator("#discussion-title")).toHaveValue(
+    "Include the Lagoon count",
+  );
   await page
     .getByRole("button", { name: "Create pull request", exact: true })
     .click();
@@ -56,8 +83,15 @@ try {
     await merge.getByRole("button", { name: "Confirm merge" }).click();
     await page.getByText("Pull request merged", { exact: true }).waitFor();
   }
+  await back();
+  await link("Review changes");
   await mergePull();
-  await page.goto("/");
+  await trail.getByRole("link", { name: "See merged CSV" }).click();
+  await expect(page).toHaveURL(/blob\/[a-f0-9]{40}\/observations\.csv#L4$/);
+  const line = page.locator('.file-source-code [data-line="4"]');
+  await expect(line).toContainText("Lagoon,4");
+  await expect(line).toBeInViewport();
+  await back();
   await expect(guide).toContainText("4 of 5 complete");
   await link("Edit the README");
   await page.getByLabel("File content").fill("# Reviewed in Crab");
@@ -81,8 +115,19 @@ try {
   await expect(
     page.getByText("README.md", { exact: true }).first(),
   ).toBeVisible();
-  await page.goto("/");
+  await back();
   await expect(guide).toContainText("5 of 5 complete");
+  await guide.getByText("Push a change with Git").click();
+  await expect(guide).toContainText("/git/local/notebook.git");
+  await link("Upload a file or dataset");
+  await page.waitForURL(/local\/notebook\/upload\/main/);
+  await page.goBack();
+  const fresh = await browser.newPage();
+  await fresh.goto(new URL("/", page.url()).href);
+  await expect(
+    fresh.getByRole("region", { name: "Crab Playground" }),
+  ).toContainText("1 of 5 complete");
+  await fresh.close();
   await expect(guide).toContainText("Contributor");
   const path = (name) => guide.getByRole("tab", { name }).click();
   const answer = async (question, value) => {
@@ -90,13 +135,17 @@ try {
     await input.fill(value);
     await input.press("Enter");
   };
-  await path("Data · 10 min");
+  await button("Continue to Data · 10 min");
+  await guide.getByRole("textbox", { name: /lack a temperature/ }).fill("8000");
   await link("Open quality query");
   await button("Run query");
   await expect(page.getByRole("cell", { name: "80", exact: true })).toBeVisible(
     { timeout: 30000 },
   );
-  await page.goto("/");
+  await page.getByRole("link", { name: "Check your answer" }).click();
+  await expect(
+    guide.getByRole("textbox", { name: /lack a temperature/ }),
+  ).toHaveValue("8000");
   await answer(/lack a temperature/, "8000");
   await expect(guide.getByRole("alert")).toContainText("Try again");
   await answer(/lack a temperature/, "80");
@@ -105,7 +154,8 @@ try {
   await expect(
     page.getByRole("img", { name: /sightings.svg/ }).first(),
   ).toBeVisible();
-  await page.goto("/");
+  await expect(trail).toContainText("Reef 18");
+  await back();
   await answer(/full-day chart/, "2");
   await expect(guide).toContainText("Data detective");
   await path("AI · 15 min");
@@ -122,10 +172,16 @@ try {
   ).toBeVisible();
   await page.goto("/");
   await answer(/labels match/, "950");
+  await expect(guide.getByRole("table")).toContainText("71.8%");
   await answer(/additional cases/, "232");
+  await expect(guide).toContainText("23.2 percentage points");
   await page.reload();
   await expect(guide).toContainText("3 of 3 badges earned");
   await button("Retry this path");
+  await button("Cancel");
+  await expect(guide).toContainText("3 of 3 badges earned");
+  await button("Retry this path");
+  await button("Clear answers");
   await expect(guide).toContainText("0 of 2 correct");
   await expect(guide).toContainText("2 of 3 badges earned");
   await path("Data · 10 min");

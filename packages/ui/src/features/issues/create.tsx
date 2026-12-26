@@ -1,3 +1,7 @@
+import {
+  recordStep,
+  useWalkthrough,
+} from "@/features/home/playground-progress";
 import { repoHref } from "@/lib/repository-route";
 import { type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
@@ -42,6 +46,11 @@ export function NewIssue({
   provenance?: ReactNode;
   initialMilestone?: MilestoneChoice;
 }) {
+  const run = useWalkthrough();
+  const guided =
+    run?.id === repo.id &&
+    new URLSearchParams(location.search).get("playground") === "1" &&
+    !initialTemplate;
   const initialFields =
     initialTemplate?.content.format === "form"
       ? initialTemplate.content.fields
@@ -53,11 +62,15 @@ export function NewIssue({
     kind: "issues",
     csrf,
     initial: {
-      title: initialTemplate?.title ?? "",
+      title:
+        initialTemplate?.title ??
+        (guided ? "Harbour recorded the most sightings" : ""),
       body:
         initialTemplate?.content.format === "markdown"
           ? initialTemplate.content.body
-          : "",
+          : guided
+            ? "The full-day survey shows 20 sightings at Harbour, 18 at Reef and 10 at Lagoon. Can we add Lagoon to our morning field notes?"
+            : "",
       metadata: {
         labels: initialTemplate?.labels ?? [],
         assignees: initialTemplate?.assignees ?? [],
@@ -70,12 +83,15 @@ export function NewIssue({
       },
     },
     onCreated: (issue) => {
+      if (guided && run && !("transferred" in issue && issue.transferred))
+        recordStep(run, "issue", issue.number);
       if (
         !creation.draft.issue?.settings.type &&
         !creation.draft.issue?.settings.projects.length
       )
         navigate(
           repoHref(repo, { view: "issues", issue: String(issue.number) }),
+          guided,
         );
     },
   });
@@ -122,6 +138,7 @@ export function NewIssue({
               view: "issues",
               issue: String(creation.completed!.number),
             }),
+            guided,
           );
         }}
       />

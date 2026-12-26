@@ -5,7 +5,13 @@ import { Link } from "@/components/navigation/link";
 import type { Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
-function Commands({ title, commands }: { title: string; commands: string }) {
+export function Commands({
+  title,
+  commands,
+}: {
+  title: string;
+  commands: string;
+}) {
   const [result, setResult] = useState("");
   return (
     <div className="min-w-0 space-y-2">

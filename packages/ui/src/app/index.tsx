@@ -1,3 +1,4 @@
+import { PlaygroundTrail } from "@/features/home/playground-trail";
 import { FileCommandsProvider } from "@/features/repository/files/commands";
 import { CredentialRecoveryProvider } from "@/features/profile/credential-recovery";
 import {
@@ -658,6 +659,7 @@ export function App() {
                         }
                       />
                       <main id="main" tabIndex={-1}>
+                        {!homeDashboard && <PlaygroundTrail url={url} />}
                         {(teamCommands.intent ||
                           teamCommands.failure ||
                           teamCommands.resolved ||

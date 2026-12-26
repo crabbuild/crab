@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import {
   ArrowRight,
   Check,
@@ -15,7 +15,14 @@ import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { LearningPaths } from "./learning-paths";
 import lagoon from "./lagoon.svg";
-import { readProgress, storeProgress } from "./playground-progress";
+import {
+  activateGuide,
+  createProject,
+  mergedSample,
+  progress,
+  sampleCompare,
+  sampleSurvey,
+} from "./playground-progress";
 
 export type PlaygroundInfo = {
   owner: string;
@@ -26,11 +33,6 @@ export type PlaygroundInfo = {
   started_at: number;
   free_kib: number;
   used_kib: number;
-};
-
-type Work = {
-  counts: { open: number; closed: number; merged: number };
-  items: { number: number }[];
 };
 
 function Settings({ info }: { info: PlaygroundInfo }) {
@@ -58,7 +60,8 @@ function Settings({ info }: { info: PlaygroundInfo }) {
           {info.sample_bytes
             ? `The sample files total ${formatBytes(info.sample_bytes)}, plus history and metadata. `
             : null}
-          Refresh after replay.
+          Refresh after replay. Replaying also gives you a fresh sample branch
+          if it was already merged.
         </p>
         {known ? (
           <>
@@ -109,40 +112,35 @@ export function Playground({
   hello,
   datasets,
   samples,
-  personal,
+  dismissed,
+  toggle,
 }: {
   info: PlaygroundInfo;
   hello: Repository;
   datasets: Repository;
   samples: Repository[];
-  personal?: Repository;
+  dismissed: boolean;
+  toggle: () => void;
 }) {
   const root = repoHref(hello);
-  const key = "crab.playground." + hello.id;
-  const [dismissed, setDismissed] = useState(
-    () => readProgress(key) === "hidden",
-  );
-  const issues = useRequest<Work>(
-    dismissed ? null : `/api/repos${root}/issues?limit=1`,
-    hello.id,
-  );
-  const pulls = useRequest<Work>(
-    dismissed ? null : `/api/repos${root}/pulls?limit=1`,
-    hello.id,
-  );
-  const studioKey = "crab.playground.studio." + datasets.id;
   useEffect(() => {
-    if (!readProgress(studioKey)) storeProgress(studioKey, "ready");
-  }, [studioKey]);
-  const survey = repoHref(datasets, {
-    view: "datasets",
-    rev: "main",
-    panel: "sql",
-    sql: "SELECT site, SUM(sightings) AS total FROM data GROUP BY site ORDER BY site",
-  });
-  const openPull = pulls.data?.items[0];
-  const merged = Boolean(pulls.data?.counts.merged);
-  const showPulls = merged || !pulls.data;
+    activateGuide(
+      dismissed
+        ? null
+        : { id: hello.id, owner: hello.owner, datasets: datasets.id },
+    );
+  }, [hello.id, hello.owner, datasets.id, dismissed]);
+  const issue = progress(hello.id, "issue");
+  const pull = progress(hello.id, "pull");
+  const merged = progress(hello.id, "merge");
+  const personal = progress(hello.id, "repository");
+  const review = useRequest<{ state: string }>(
+    !dismissed && pull && !merged
+      ? `/api/repos${root}/pulls/${encodeURIComponent(pull)}`
+      : null,
+    hello.id,
+  );
+  const openPull = pull && review.data?.state !== "closed";
   const steps = [
     {
       title: "Start the local server",
@@ -151,29 +149,29 @@ export function Playground({
       label: hello.owner + "/hello",
     },
     {
-      title: "Explore six survey rows in Data Studio",
-      done: readProgress(studioKey) === "opened",
-      href: survey,
+      title: "Run the survey query in Data Studio",
+      done: !!progress(hello.id, "survey"),
+      href: sampleSurvey(hello.owner, info.field_guide),
       label: "Open survey",
     },
     {
       title: "Record an observation as an issue",
-      done: Boolean(
-        issues.data && issues.data.counts.open + issues.data.counts.closed > 0,
-      ),
-      href: root + "/issues/new",
-      label: "New issue",
+      done: !!issue,
+      href: issue
+        ? root + "/issues/" + issue
+        : root + "/issues/new?playground=1",
+      label: issue ? "View issue #" + issue : "New issue",
     },
     {
-      title: "Merge a pull request",
-      done: merged,
-      href: showPulls
-        ? root + "/pulls"
+      title: "Merge the Lagoon count into main",
+      done: !!merged,
+      href: merged
+        ? mergedSample(root, merged)
         : openPull
-          ? root + "/pull/" + openPull.number
-          : root + "/compare/main...sample",
-      label: showPulls
-        ? "View pulls"
+          ? root + "/pull/" + pull
+          : sampleCompare(root),
+      label: merged
+        ? "See merged CSV"
         : openPull
           ? "Review changes"
           : "Compare sample",
@@ -181,52 +179,55 @@ export function Playground({
     {
       title: "Create a repository of your own",
       done: !!personal,
-      href: personal ? repoHref(personal) : "/-/repositories/new?readme=1",
-      label: personal ? personal.name : "Start with README",
+      href: personal
+        ? repoHref({ owner: "local", name: personal })
+        : createProject,
+      label: personal || "Start with README",
     },
   ];
   const completed = steps.filter((step) => step.done).length;
   const next = steps.find((step) => !step.done);
-  function toggle() {
-    storeProgress(key, dismissed ? "shown" : "hidden");
-    setDismissed(!dismissed);
-  }
   return (
     <section
       aria-label="Crab Playground"
       className="min-w-0 space-y-4 rounded-xl border bg-card p-4 text-sm sm:p-5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
           {!dismissed && (
             <img
               src={lagoon}
-              width="78"
-              height="44"
-              className="hidden rounded-lg sm:block"
+              width="110"
+              height="62"
+              className="hidden shrink-0 rounded-lg sm:block"
               alt=""
             />
           )}
           <div>
-            <h2 className="text-lg font-semibold tracking-tight">
+            <h2 className="text-xl font-semibold tracking-tight">
               Crab Playground
             </h2>
             {!dismissed && (
-              <p className="hidden text-muted-foreground sm:block">
+              <p className="text-muted-foreground">
                 {info.field_guide
-                  ? "Blue Planet · Follow a shore survey from field notes to model review."
+                  ? "Blue Planet · From six field notes to your first contribution."
                   : "Explore a shore survey, review a change and start your own project."}
               </p>
             )}
           </div>
         </div>
-        <Button size="sm" variant="ghost" onClick={toggle}>
+        <Button
+          size="sm"
+          className="self-start text-xs"
+          variant="ghost"
+          onClick={toggle}
+        >
           {dismissed ? "Show walkthrough" : "Skip walkthrough"}
         </Button>
       </div>
-      <p className="text-muted-foreground">
-        This server trusts local requests. Keep it on loopback and use test
-        data.
+      <p className="text-xs text-muted-foreground">
+        Local only · Keep this server on loopback and use test data. Progress
+        stays in this browser.
       </p>
       {!dismissed && (
         <LearningPaths
@@ -234,7 +235,8 @@ export function Playground({
           hello={hello}
           datasets={datasets}
           samples={samples}
-          complete={!next && !issues.error && !pulls.error}
+          complete={!next}
+          personal={personal}
         >
           <div className="flex items-center gap-3" role="status">
             <span className="font-medium">
@@ -253,11 +255,19 @@ export function Playground({
               ))}
             </div>
           </div>
+          {completed === 1 && (
+            <p>
+              Start with the survey. You’ll run a ready-made query, share a
+              finding, merge a change and create a repository. No terminal
+              needed.
+            </p>
+          )}
           <ol className="divide-y">
             {steps.map((step) => (
               <li
                 key={step.title}
-                className="flex flex-col items-start gap-2 py-3 sm:flex-row sm:items-center sm:justify-between"
+                aria-current={step === next ? "step" : undefined}
+                className="flex flex-col items-start gap-2 py-3 aria-[current=step]:rounded-lg aria-[current=step]:bg-muted/70 aria-[current=step]:px-3 aria-[current=step]:font-medium sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   {step.done ? (
@@ -287,25 +297,38 @@ export function Playground({
               </li>
             ))}
           </ol>
-          {issues.error || pulls.error ? (
+          {review.data?.state === "merged" && (
+            <p>
+              This sample was merged elsewhere. Replay in Playground settings to
+              practice on a new copy.
+            </p>
+          )}
+          {review.error && (
             <p role="alert">
-              Could not refresh activity.{" "}
-              <button
-                className="underline"
-                onClick={() => {
-                  issues.retry();
-                  pulls.retry();
-                }}
-              >
+              Could not refresh your pull request.{" "}
+              <button className="underline" onClick={review.retry}>
                 Retry
               </button>
             </p>
-          ) : (
-            !next && (
-              <p role="status" className="font-medium">
-                Walkthrough complete. Your work stays here after a restart.
-              </p>
-            )
+          )}
+          {review.data?.state === "closed" && (
+            <p>
+              Your sample pull request is closed.{" "}
+              <Link className="underline" href={root + "/pull/" + pull}>
+                Reopen it
+              </Link>{" "}
+              or compare the sample again.
+            </p>
+          )}
+          {!next && (
+            <p role="status" className="font-medium">
+              Walkthrough complete. Your work stays here after a restart.
+            </p>
+          )}
+          {merged && (
+            <p>
+              Morning counts on main now include <strong>Lagoon,4</strong>.{" "}
+            </p>
           )}
           <p>
             Try your own change.{" "}

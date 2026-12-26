@@ -1,3 +1,8 @@
+import {
+  isSamplePull,
+  recordStep,
+  useWalkthrough,
+} from "@/features/home/playground-progress";
 import { FieldSelect } from "@/components/ui/field-select";
 import { RecoveryDetails } from "@/components/request/recovery-panel";
 import { Result } from "@/components/request/result";
@@ -91,6 +96,7 @@ export function NewPull({
           ref.name === requestedBase || branch(ref.name) === requestedBase,
       )?.name ?? "")
     : (refs.head?.name ?? branches[0]?.name ?? "");
+  const run = useWalkthrough();
   const creation = useCreateSubmission<PullRequest>({
     repo,
     kind: "pulls",
@@ -122,8 +128,14 @@ export function NewPull({
         draft: false,
       },
     },
-    onCreated: (created) =>
-      navigate(repoHref(repo, { view: "pulls", pull: String(created.number) })),
+    onCreated: (created) => {
+      const sample = run?.id === repo.id && isSamplePull(created);
+      if (sample && run) recordStep(run, "pull", created.number);
+      navigate(
+        repoHref(repo, { view: "pulls", pull: String(created.number) }),
+        sample,
+      );
+    },
   });
   const { title, metadata } = creation.draft;
   const pullDraft = creation.draft.pull!;

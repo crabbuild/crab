@@ -1,3 +1,4 @@
+import { usePlaygroundQuery } from "@/features/home/playground-query";
 import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
@@ -39,6 +40,7 @@ export function DatasetWorkbench({
   view?: StudioView;
   initialSql?: string;
 }) {
+  const guide = usePlaygroundQuery(repo.id, view, initialSql);
   const urls = useMemo(
     () =>
       files.map((path_hex) =>
@@ -119,6 +121,7 @@ export function DatasetWorkbench({
           </div>
         ) : (
           <div className="overflow-hidden rounded-lg border">
+            {guide?.prompt}
             <Suspense
               fallback={
                 <div className="notice" role="status">
@@ -132,6 +135,7 @@ export function DatasetWorkbench({
                 name={name}
                 historyId={historyId}
                 initialSql={initialSql}
+                onQueryResult={guide?.onResult}
                 queryTools={
                   view
                     ? (sql) => (

@@ -52,6 +52,7 @@ const DataCharts = lazy(() => import("../../../datasets/charts"));
 type Props = QuerySource & {
   historyId?: string;
   initialSql?: string;
+  onQueryResult?: (sql: string, data: TableData) => void;
   queryTools?: (sql: string) => React.ReactNode;
 };
 
@@ -278,6 +279,7 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
 export function DataWorkbench({
   initialSql,
   queryTools,
+  onQueryResult,
   bytes,
   format,
   historyId,
@@ -412,6 +414,7 @@ export function DataWorkbench({
         // Keep presentation attached to the completed result, so a failed or
         // cancelled operation cannot relabel the previous query as a plan.
         setResult({ ...value, mode });
+        if (mode === "query") onQueryResult?.(sql, value.data);
         setView("table");
         setPhase("ready");
         recordRun({
@@ -488,6 +491,38 @@ export function DataWorkbench({
   const selectedRelation =
     session?.relations.find((relation) => relation.name === relationName) ??
     session?.relations[0];
+  const actions = (
+    <div className="data-query-primary-actions">
+      {busy ? (
+        <Button
+          variant="destructive"
+          disabled={phase === "cancelling"}
+          onClick={() => void cancel()}
+        >
+          <StopIcon data-icon="inline-start" />
+          {phase === "cancelling" ? "Stopping…" : "Stop query"}
+        </Button>
+      ) : (
+        <>
+          <Button
+            variant="outline"
+            disabled={!session}
+            onClick={() => void execute("explain")}
+          >
+            Explain
+          </Button>
+          <Button
+            variant="default"
+            disabled={!session}
+            onClick={() => void execute("query")}
+          >
+            <PlayIcon data-icon="inline-start" />
+            Run query
+          </Button>
+        </>
+      )}
+    </div>
+  );
   const shortName = name.split("/").pop() ?? name;
   return (
     <section className="data-workbench" aria-label={`${name} query workbench`}>
@@ -505,7 +540,19 @@ export function DataWorkbench({
             <span>Local only</span>
           </div>
         </div>
-        {queryTools?.(query)}
+        {onQueryResult ? (
+          <>
+            {actions}
+            <details>
+              <summary className="cursor-pointer text-xs">
+                Save or share this query
+              </summary>
+              {queryTools?.(query)}
+            </details>
+          </>
+        ) : (
+          queryTools?.(query)
+        )}
         <SqlEditor
           ref={editor}
           defaultRelation={selectedRelation?.name}
@@ -559,36 +606,7 @@ export function DataWorkbench({
               Profile columns
             </Button>
           </div>
-          <div className="data-query-primary-actions">
-            {busy ? (
-              <Button
-                variant="destructive"
-                disabled={phase === "cancelling"}
-                onClick={() => void cancel()}
-              >
-                <StopIcon data-icon="inline-start" />
-                {phase === "cancelling" ? "Stopping…" : "Stop query"}
-              </Button>
-            ) : (
-              <>
-                <Button
-                  variant="outline"
-                  disabled={!session}
-                  onClick={() => void execute("explain")}
-                >
-                  Explain
-                </Button>
-                <Button
-                  variant="default"
-                  disabled={!session}
-                  onClick={() => void execute("query")}
-                >
-                  <PlayIcon data-icon="inline-start" />
-                  Run query
-                </Button>
-              </>
-            )}
-          </div>
+          {!onQueryResult && actions}
         </div>
         <Collapsible className="data-query-history">
           <div className="data-query-history-heading">

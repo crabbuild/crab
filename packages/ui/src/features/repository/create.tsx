@@ -1,3 +1,7 @@
+import {
+  recordStep,
+  useWalkthrough,
+} from "@/features/home/playground-progress";
 import { useRef, useState, type ReactNode } from "react";
 import {
   CheckIcon,
@@ -273,6 +277,7 @@ function RepositoryForm({
   draft: Draft;
   onDraft: (draft: Draft) => void;
 }) {
+  const run = useWalkthrough();
   const key = `crab:repository-creation:${destination.owner}:${account}`;
   const [recovered] = useState(() => {
     try {
@@ -399,7 +404,12 @@ function RepositoryForm({
             );
             return;
           }
-          navigate(repoHref(created));
+          const guided =
+            created.owner === "local" &&
+            run !== null &&
+            new URLSearchParams(location.search).get("playground") === "1";
+          if (guided && run) recordStep(run, "repository", created.name);
+          navigate(repoHref(created), guided);
         }
       }}
     >
