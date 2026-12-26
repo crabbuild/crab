@@ -167,6 +167,14 @@ function aggregateValues(values: number[], kind: AggregateKind): number {
   return quantile(sorted, 0.5);
 }
 
+// Group limits can hide entire buckets. Count only rows represented in the plot.
+function groupedPlot(points: (PlotPoint & { count: number })[]) {
+  return {
+    points,
+    included: points.reduce((total, point) => total + point.count, 0),
+  };
+}
+
 export function plotRows(
   rows: DatasetRow[],
   columns: string[],
@@ -210,7 +218,6 @@ export function plotRows(
       return { points, included: points.length };
     }
     const buckets = new Map<string, number[]>();
-    let included = 0;
     for (const { row } of rows) {
       const label = rowLabel(row[x]);
       const value = toNumeric(row[y], yNumericStr);
@@ -221,7 +228,6 @@ export function plotRows(
         buckets.set(label, list);
       }
       list.push(value);
-      included++;
     }
     const points = [...buckets.entries()]
       .map(([label, values]) => ({
@@ -234,7 +240,7 @@ export function plotRows(
           (b.value ?? 0) - (a.value ?? 0) || a.label.localeCompare(b.label),
       )
       .slice(0, 30);
-    return { points, included };
+    return groupedPlot(points);
   }
 
   if (kind === "categories") {
@@ -297,7 +303,6 @@ export function plotRows(
   if (kind === "box") {
     if (y === undefined) return { points: [], included: 0 };
     const buckets = new Map<string, number[]>();
-    let included = 0;
     for (const { row } of rows) {
       const value = toNumeric(row[y], yNumericStr);
       if (value === undefined) continue;
@@ -309,7 +314,6 @@ export function plotRows(
         buckets.set(group, list);
       }
       list.push(value);
-      included++;
     }
     const points = [...buckets.entries()]
       .map(([label, values]) => {
@@ -326,7 +330,7 @@ export function plotRows(
       })
       .sort((a, b) => b.median - a.median || a.label.localeCompare(b.label))
       .slice(0, 20);
-    return { points, included };
+    return groupedPlot(points);
   }
 
   if (kind === "heatmap") {
@@ -334,7 +338,6 @@ export function plotRows(
     const cells = new Map<string, { x: string; y: string; values: number[] }>();
     const xTotals = new Map<string, number>();
     const yTotals = new Map<string, number>();
-    let included = 0;
     for (const { row } of rows) {
       const xv = category(row[x]);
       const yv = category(row[y]);
@@ -352,7 +355,6 @@ export function plotRows(
       cell.values.push(metric);
       xTotals.set(xv, (xTotals.get(xv) ?? 0) + 1);
       yTotals.set(yv, (yTotals.get(yv) ?? 0) + 1);
-      included++;
     }
     const keepX = new Set(
       [...xTotals.entries()]
@@ -367,7 +369,7 @@ export function plotRows(
         .map(([k]) => k),
     );
     const mode = options.aggregate ?? (options.group ? "mean" : "sum");
-    const points: PlotPoint[] = [];
+    const points = [];
     for (const cell of cells.values()) {
       if (!keepX.has(cell.x) || !keepY.has(cell.y)) continue;
       points.push({
@@ -377,7 +379,7 @@ export function plotRows(
         count: cell.values.length,
       });
     }
-    return { points, included };
+    return groupedPlot(points);
   }
 
   if (kind === "distribution") {

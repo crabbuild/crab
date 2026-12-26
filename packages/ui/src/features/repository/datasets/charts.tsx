@@ -317,12 +317,21 @@ function buildPlot(
   if (kind === "distribution") {
     const start = quantitative("start", x);
     const end = quantitative("end", "Bin end");
+    // Vega keeps both endpoint labels even when they overlap on phones.
+    const longLabels = points.some(
+      ({ start, end }) => String(start).length > 12 || String(end).length > 12,
+    );
     return {
       spec: {
         ...base,
         mark: { type: "bar", color: "var(--info)" },
         encoding: {
-          x: { ...start, bin: "binned", scale: { zero: false } },
+          x: {
+            ...start,
+            bin: "binned",
+            scale: { zero: false },
+            axis: { labelAngle: longLabels ? -45 : 0 },
+          },
           x2: { field: "end" },
           y: { ...count, axis: countAxis },
           tooltip: [{ ...start, title: "Bin start" }, end, count],
@@ -1007,6 +1016,8 @@ export default function DatasetCharts({
             {included.toLocaleString()} of {rows.length.toLocaleString()}{" "}
             {page !== undefined ? "displayed" : "result"}{" "}
             {rows.length === 1 ? "row" : "rows"} charted
+            {included < rows.length &&
+              ` · ${(rows.length - included).toLocaleString()} omitted`}
           </span>
         </div>
       </div>

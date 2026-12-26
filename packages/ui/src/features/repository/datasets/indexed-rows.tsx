@@ -25,6 +25,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { endpoint, useRequest } from "@/lib/api";
+import { formatCount } from "@/lib/format";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -263,9 +264,8 @@ function RowBrowser({
               <GraphIcon /> Charts
             </ToggleGroupItem>
           </ToggleGroup>
-          <p className="text-xs text-muted-foreground tabular-nums sm:text-sm">
-            {index.rows.toLocaleString()} {index.rows === 1 ? "row" : "rows"} in
-            this split
+          <p className="m-0 text-xs text-muted-foreground tabular-nums sm:text-sm">
+            {formatCount(index.rows, "row")} in this split
           </p>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -408,7 +408,7 @@ function RowBrowser({
           (!index.sharded || indexed.length > 0) && (
             <>
               {!index.sharded && (
-                <p className="px-3 pt-2 text-xs text-muted-foreground">
+                <p className="m-0 px-3 pt-2 text-xs text-muted-foreground">
                   Use a JSON pointer for nested fields, such as
                   /metadata/language.
                 </p>
@@ -486,7 +486,7 @@ function RowBrowser({
             </>
           )}
           {sort && (
-            <span>
+            <span className="min-w-0 wrap-anywhere">
               Sorted by {sort.column} {sort.descending ? "↓" : "↑"}
             </span>
           )}
@@ -506,7 +506,7 @@ function RowBrowser({
         </div>
       )}
       {profile && view === "table" && (
-        <p className="border-b px-3 py-1 text-xs text-muted-foreground">
+        <p className="m-0 border-b px-3 py-2 text-xs text-muted-foreground">
           Column summaries · full split
           {index.sharded ? " · indexed fields only" : ""}
           {index.sharded || index.columnar ? " · sort opens a SQL draft" : ""}
@@ -606,17 +606,20 @@ function RowBrowser({
       </Result>
       {!!index.rows && (
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-sm">
-          <p role="status" className="text-muted-foreground">
+          <p role="status" className="m-0 text-muted-foreground">
             {page?.rows.length
               ? `Page ${offsets.length} · ${page.rows.length} shown`
               : ""}
             {columns.length > MAX_COLUMNS &&
               ` · First ${MAX_COLUMNS} columns shown.`}
           </p>
-          <nav aria-label="Dataset row pages" className="flex flex-wrap gap-2">
+          <nav
+            aria-label="Dataset row pages"
+            className="flex flex-wrap items-center gap-2 max-sm:w-full"
+          >
             {selection.action === "rows" && !sort && (
               <form
-                className="flex items-center gap-1"
+                className="flex items-center gap-2 max-sm:w-full"
                 onSubmit={(event) => {
                   event.preventDefault();
                   const row = Number(
@@ -634,35 +637,37 @@ function RowBrowser({
                   max={index.rows}
                   required
                   placeholder="Row"
-                  className="h-8 w-32"
+                  className="h-7 w-32 max-sm:flex-1"
                 />
                 <Button size="sm" variant="outline" type="submit">
                   Go to row
                 </Button>
               </form>
             )}
-            <Button
-              variant="outline"
-              size="sm"
-              className="aria-disabled:opacity-50"
-              aria-disabled={offsets.length === 1}
-              onClick={() => {
-                if (offsets.length > 1) setOffsets(offsets.slice(0, -1));
-              }}
-            >
-              <ChevronLeftIcon /> Previous page
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="aria-disabled:opacity-50"
-              aria-disabled={nextPage === null}
-              onClick={() => {
-                if (nextPage !== null) setOffsets([...offsets, nextPage]);
-              }}
-            >
-              Next page <ChevronRightIcon />
-            </Button>
+            <div className="flex gap-2 max-sm:w-full max-sm:[&>button]:flex-1">
+              <Button
+                variant="outline"
+                size="sm"
+                className="aria-disabled:opacity-50"
+                aria-disabled={offsets.length === 1}
+                onClick={() => {
+                  if (offsets.length > 1) setOffsets(offsets.slice(0, -1));
+                }}
+              >
+                <ChevronLeftIcon /> Previous page
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="aria-disabled:opacity-50"
+                aria-disabled={nextPage === null}
+                onClick={() => {
+                  if (nextPage !== null) setOffsets([...offsets, nextPage]);
+                }}
+              >
+                Next page <ChevronRightIcon />
+              </Button>
+            </div>
           </nav>
         </footer>
       )}

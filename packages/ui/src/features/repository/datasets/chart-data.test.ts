@@ -5,6 +5,32 @@ const rows = (...data: Record<string, unknown>[]): DatasetRow[] =>
   data.map((row, row_idx) => ({ row, row_idx }));
 
 describe("dataset chart values", () => {
+  it.each([
+    ["bar", 30],
+    ["box", 20],
+    ["heatmap", 20],
+  ] as const)("counts rows in the visible %s groups", (kind, limit) => {
+    const data = rows(
+      ...Array.from({ length: 32 }, (_, n) => ({
+        label: `group-${n}`,
+        value: n,
+        category: "all",
+      })),
+    );
+    const y = kind === "heatmap" ? "category" : "value";
+    const { included } = plotRows(
+      [...data, ...data],
+      ["label", y],
+      kind,
+      "label",
+      y,
+      {
+        aggregate: "sum",
+      },
+    );
+    expect(included).toBe(limit * 2);
+  });
+
   it("counts both ends of a numeric distribution and skips nulls", () => {
     const result = plotRows(
       rows({ n: -2 }, { n: 0 }, { n: 2 }, { n: null }),

@@ -189,9 +189,13 @@ export async function createDuckDbQuerySession(
         truncated: !explain && table.numRows > MAX_QUERY_ROWS,
       } satisfies QueryResult;
     };
+    const type =
+      source.format === "arrow" || source.format === "iceberg"
+        ? "table"
+        : "view";
     return {
       defaultQuery: defaultDataQuery(),
-      relations: [{ name: "data", type: "view", fields }],
+      relations: [{ name: "data", type, fields }],
       sourceEncoding,
       sourceRows,
       cancel: () => whileOpen(() => connection.cancelSent()),

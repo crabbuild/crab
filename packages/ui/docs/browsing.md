@@ -141,6 +141,21 @@ npm run test:browser -- repository.e2e.ts --grep 'folder upload'
 | JSON and Parquet | Stream over HTTP. |
 | Arrow and SQLite | Load in isolated memory. |
 
+Toggle **Schema** to give results more room. The schema starts open on desktop
+and closed on mobile. Results start in **Table**. Your browser remembers
+schema visibility and the **Table** or **Chart** choice separately for each
+layout across datasets, query runs and page reloads. **Explain** shows the
+query plan without changing your result preference.
+
+**Search loaded rows** filters the completed result across all pages without
+rerunning SQL. Table and Chart share the search and sort order. Switching
+views keeps your table page and chart settings. A new result resets them.
+The chart reports how many matching rows it could plot and how many it omitted.
+
+With a search active, **CSV** and **JSON** let you download the filtered rows
+or all loaded rows in table order. With no search, both download all loaded
+rows directly. The result header flags queries capped at 1,000 rows.
+
 The heading shows engine, format and encoding. CodeMirror owns completion
 and shortcuts inside the shared `InputGroup`. Align schema and result headers
 above the column filters. Use [shared controls](design.md) for charts and history.

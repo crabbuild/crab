@@ -1,10 +1,20 @@
+import { useBrowserPreference } from "@/lib/browser-preference";
+import { formatCount } from "@/lib/format";
+import { useMediaQuery } from "@/lib/media-query";
 import { Badge } from "@/components/ui/badge";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
+  Disclosure,
 } from "@/components/ui/collapsible";
 import {
   type ReactNode,
@@ -17,8 +27,10 @@ import {
   useState,
 } from "react";
 import {
+  ChevronDownIcon,
   ColumnsIcon,
   DownloadIcon,
+  EyeIcon,
   GraphIcon,
   HistoryIcon,
   PlayIcon,
@@ -26,7 +38,7 @@ import {
   TableIcon,
 } from "@primer/octicons-react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { DataTable } from "./explorer";
+import { DataExplorer, type TableRows, useTableRows } from "./explorer";
 import { QueryPlan } from "./plan";
 import {
   InputGroup,
@@ -108,7 +120,7 @@ function downloadResult(data: TableData, format: "csv" | "json", name: string) {
   const href = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = href;
-  anchor.download = `${name.replace(/\.[^.]+$/, "")}-query.${format}`;
+  anchor.download = `${name}.${format}`;
   anchor.hidden = true;
   document.body.append(anchor);
   anchor.click();
@@ -116,7 +128,76 @@ function downloadResult(data: TableData, format: "csv" | "json", name: string) {
   window.setTimeout(() => URL.revokeObjectURL(href), 0);
 }
 
-function ResultChart({ data }: { data: TableData }) {
+function ResultDownloads({
+  data,
+  state,
+  name,
+}: {
+  data: TableData;
+  state: TableRows;
+  name: string;
+}) {
+  const base = `${name.replace(/\.[^.]+$/, "")}-query`;
+  const { searching } = state;
+  return (
+    <div className="data-result-downloads">
+      {(["csv", "json"] as const).map((format) => {
+        const label = format.toUpperCase();
+        const downloadAll = () =>
+          downloadResult({ ...data, rows: state.ordered }, format, base);
+        const button = (
+          <Button
+            key={format}
+            variant="outline"
+            aria-label={`Download query result as ${label}`}
+            onClick={searching ? undefined : downloadAll}
+          >
+            {!searching && format === "csv" && (
+              <DownloadIcon data-icon="inline-start" />
+            )}
+            {label}
+            {searching && <ChevronDownIcon data-icon="inline-end" />}
+          </Button>
+        );
+        if (!searching) return button;
+        return (
+          <DropdownMenu key={format}>
+            <DropdownMenuTrigger asChild>{button}</DropdownMenuTrigger>
+            <DropdownMenuContent side="top" align="end" className="w-auto">
+              <DropdownMenuItem
+                disabled={!state.filtered.length}
+                onSelect={() =>
+                  downloadResult(
+                    { ...data, rows: state.filtered },
+                    format,
+                    `${base}-filtered`,
+                  )
+                }
+              >
+                Filtered rows · {state.filtered.length.toLocaleString()}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={downloadAll}>
+                All loaded rows · {state.ordered.length.toLocaleString()}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        );
+      })}
+    </div>
+  );
+}
+
+function ResultChart({
+  data,
+  rows: source,
+  selection,
+  onChange,
+}: {
+  data: TableData;
+  rows: TableData["rows"];
+  selection: ChartSelection;
+  onChange: (selection: ChartSelection) => void;
+}) {
   const { columns, rows } = useMemo(() => {
     const counts = new Map<string, number>();
     const names = data.columns.map((raw) => {
@@ -124,7 +205,7 @@ function ResultChart({ data }: { data: TableData }) {
       counts.set(raw, seen);
       return seen === 1 ? raw : `${raw} (${seen})`;
     });
-    const mapped: DatasetRow[] = data.rows.map((cells, row_idx) => {
+    const mapped: DatasetRow[] = source.map((cells, row_idx) => {
       const record: Record<string, unknown> = {};
       for (let index = 0; index < names.length; index++) {
         record[names[index]] = cells[index];
@@ -132,12 +213,7 @@ function ResultChart({ data }: { data: TableData }) {
       return { row_idx, row: record };
     });
     return { columns: names, rows: mapped };
-  }, [data]);
-  const [selection, setSelection] = useState<ChartSelection>({});
-  const schemaKey = columns.join("\u0000");
-  useEffect(() => {
-    setSelection({});
-  }, [schemaKey]);
+  }, [data, source]);
 
   if (!rows.length)
     return (
@@ -159,7 +235,7 @@ function ResultChart({ data }: { data: TableData }) {
           rows={rows}
           columns={columns}
           selection={selection}
-          onChange={setSelection}
+          onChange={onChange}
           defaultKind="bar"
           ariaLabel="Query result chart"
         />
@@ -179,6 +255,16 @@ export function Schema({
   onSelect: (name: string) => void;
   selected?: string;
 }) {
+  const mobile = useMediaQuery("(max-width: 640px)");
+  const desktopSchema = useBrowserPreference("crab-sql-schema-desktop", [
+    "expanded",
+    "collapsed",
+  ]);
+  const mobileSchema = useBrowserPreference("crab-sql-schema-mobile", [
+    "collapsed",
+    "expanded",
+  ]);
+  const [visibility, setVisibility] = mobile ? mobileSchema : desktopSchema;
   const [query, setQuery] = useState("");
   const term = query.trim().toLocaleLowerCase();
   const visible = relations.flatMap((relation) => {
@@ -193,49 +279,69 @@ export function Schema({
     (total, relation) => total + relation.fields.length,
     0,
   );
-  return (
-    <aside className="data-schema" aria-label="Dataset schema">
-      <header>
-        <div>
-          <strong>Schema</strong>
-          <span>
-            {relations.length.toLocaleString()} relations ·{" "}
-            {fieldCount.toLocaleString()} columns
-          </span>
+  const heading = (
+    <>
+      <strong>Schema</strong>
+      <span>
+        {formatCount(
+          relations.length,
+          relations.length === 1 ? relations[0].type : "relation",
+        )}{" "}
+        · {formatCount(fieldCount, "column")}
+      </span>
+    </>
+  );
+  const body = (
+    <div className="data-schema-body">
+      {(fieldCount > 8 || relations.length > 1) && (
+        <div className="data-schema-search">
+          <InputGroup>
+            <InputGroupInput
+              aria-label="Filter columns"
+              type="search"
+              value={query}
+              placeholder="Filter columns"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <InputGroupAddon>
+              <ColumnsIcon aria-hidden="true" />
+            </InputGroupAddon>
+          </InputGroup>
         </div>
-      </header>
-      <div className="data-schema-body">
-        {(fieldCount > 8 || relations.length > 1) && (
-          <div className="data-schema-search">
-            <InputGroup>
-              <InputGroupInput
-                aria-label="Filter columns"
-                type="search"
-                value={query}
-                placeholder="Filter columns"
-                onChange={(event) => setQuery(event.target.value)}
-              />
-              <InputGroupAddon>
-                <ColumnsIcon aria-hidden="true" />
-              </InputGroupAddon>
-            </InputGroup>
-          </div>
-        )}
-        <ol className="data-schema-relations">
-          {visible.map((relation) => (
+      )}
+      <ol className="data-schema-relations">
+        {visible.map((relation) => {
+          const Icon = relation.type === "view" ? EyeIcon : TableIcon;
+          const label = (
+            <>
+              <Icon aria-hidden="true" size={16} />
+              <code className="truncate">{relation.name}</code>
+            </>
+          );
+          return (
             <li className="data-schema-relation" key={relation.name}>
               <div>
-                <Button
-                  variant={relation.name === selected ? "secondary" : "ghost"}
-                  size="xs"
-                  aria-current={relation.name === selected ? "true" : undefined}
-                  title={`Use ${relation.name} for query presets`}
-                  onClick={() => onSelect(relation.name)}
-                >
-                  <code className="truncate">{relation.name}</code>
-                </Button>
+                {relations.length === 1 ? (
+                  <span className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
+                    {label}
+                  </span>
+                ) : (
+                  <Button
+                    variant={relation.name === selected ? "secondary" : "ghost"}
+                    size="xs"
+                    aria-current={
+                      relation.name === selected ? "true" : undefined
+                    }
+                    title={`Use ${relation.name} for query presets`}
+                    onClick={() => onSelect(relation.name)}
+                  >
+                    {label}
+                  </Button>
+                )}
                 <small>
-                  {relation.type} · {relation.fields.length.toLocaleString()}
+                  {relation.type}
+                  {relations.length > 1 &&
+                    ` · ${relation.fields.length.toLocaleString()}`}
                 </small>
               </div>
               <ol>
@@ -248,20 +354,37 @@ export function Schema({
                       title={`Insert ${field.name} into the query`}
                       onClick={() => onInsert(field.name)}
                     >
+                      <ColumnsIcon
+                        aria-hidden="true"
+                        className="text-muted-foreground"
+                      />
                       <span>{field.name}</span>
-                      <code>{field.type.toLowerCase()}</code>
+                      <code title={field.type}>{field.type.toLowerCase()}</code>
                       <small>{field.nullable ? "nullable" : "required"}</small>
                     </Button>
                   </li>
                 ))}
               </ol>
             </li>
-          ))}
-        </ol>
-        {query && !visible.length && (
-          <p className="data-schema-empty">No columns match “{query}”.</p>
-        )}
-      </div>
+          );
+        })}
+      </ol>
+      {query && !visible.length && (
+        <p className="data-schema-empty">No columns match “{query}”.</p>
+      )}
+    </div>
+  );
+  return (
+    <aside className="data-schema" aria-label="Dataset schema">
+      <Disclosure
+        className="contents"
+        expanded={visibility === "expanded"}
+        onOpenChange={(open) => setVisibility(open ? "expanded" : "collapsed")}
+        summary={heading}
+        summaryClassName="data-schema-heading rounded-none hover:bg-accent focus-visible:ring-inset"
+      >
+        {body}
+      </Disclosure>
     </aside>
   );
 }
@@ -274,6 +397,19 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
         ? reason.message
         : "The local query engine returned an unknown error.",
   };
+}
+
+export function useSqlResultView() {
+  const mobile = useMediaQuery("(max-width: 640px)");
+  const desktopView = useBrowserPreference("crab-sql-view-desktop", [
+    "table",
+    "chart",
+  ]);
+  const mobileView = useBrowserPreference("crab-sql-view-mobile", [
+    "table",
+    "chart",
+  ]);
+  return mobile ? mobileView : desktopView;
 }
 
 export function DataWorkbench({
@@ -299,7 +435,7 @@ export function DataWorkbench({
   const [phase, setPhase] = useState<EnginePhase>("starting");
   const [operation, setOperation] = useState<RunMode>("query");
   const [engineProgress, setEngineProgress] = useState<number>();
-  const [view, setView] = useState<"table" | "chart">("table");
+  const [view, setView] = useSqlResultView();
   const [relationName, setRelationName] = useState<string>();
   const [history, setHistory] = useState<RunRecord[]>(() =>
     readHistory(historyKey),
@@ -415,7 +551,6 @@ export function DataWorkbench({
         // cancelled operation cannot relabel the previous query as a plan.
         setResult({ ...value, mode });
         if (mode === "query") onQueryResult?.(sql, value.data);
-        setView("table");
         setPhase("ready");
         recordRun({
           mode,
@@ -528,7 +663,10 @@ export function DataWorkbench({
     <section className="data-workbench" aria-label={`${name} query workbench`}>
       <div className="data-workbench-editor">
         <div className="data-query-heading">
-          <strong>SQL query</strong>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <strong>SQL query</strong>
+            {onQueryResult ? actions : queryTools?.(query)}
+          </div>
           <div className="data-workbench-badges">
             <Badge variant="info">{engine}</Badge>
             <span>{format.toUpperCase()}</span>
@@ -540,18 +678,13 @@ export function DataWorkbench({
             <span>Local only</span>
           </div>
         </div>
-        {onQueryResult ? (
-          <>
-            {actions}
-            <details>
-              <summary className="cursor-pointer text-xs">
-                Save or share this query
-              </summary>
-              {queryTools?.(query)}
-            </details>
-          </>
-        ) : (
-          queryTools?.(query)
+        {onQueryResult && queryTools && (
+          <details className="mb-2 space-y-2">
+            <summary className="cursor-pointer text-xs">
+              Save or share this query
+            </summary>
+            {queryTools(query)}
+          </details>
         )}
         <SqlEditor
           ref={editor}
@@ -611,7 +744,7 @@ export function DataWorkbench({
         <Collapsible className="data-query-history">
           <div className="data-query-history-heading">
             <CollapsibleTrigger asChild>
-              <Button variant="ghost" size="xs" className="my-2">
+              <Button variant="ghost" size="xs">
                 <HistoryIcon data-icon="inline-start" /> Recent runs
                 <Badge variant="secondary">{history.length}</Badge>
               </Button>
@@ -639,7 +772,7 @@ export function DataWorkbench({
                           {item.mode === "explain" ? "Explain" : "Query"} ·{" "}
                           {item.status}
                           {item.rows !== undefined &&
-                            ` · ${item.rows.toLocaleString()} ${item.rows === 1 ? "row" : "rows"}`}
+                            ` · ${formatCount(item.rows, "row")}`}
                           {item.elapsedMs !== undefined &&
                             ` · ${item.elapsedMs.toFixed(0)} ms`}
                           {` · ${new Intl.DateTimeFormat(undefined, {
@@ -718,17 +851,19 @@ export function DataWorkbench({
               ) : result ? (
                 <>
                   {result.mode === "query" && (
-                    <>{result.data.rows.length.toLocaleString()} rows · </>
+                    <>{formatCount(result.data.rows.length, "row")} · </>
                   )}
                   {result.elapsedMs.toFixed(0)} ms
                   {result.mode === "query" &&
                     session?.sourceRows !== undefined && (
-                      <> · {session.sourceRows.toLocaleString()} source rows</>
+                      <> · {formatCount(session.sourceRows, "source row")}</>
                     )}
                   {result.truncated && (
                     <> · {MAX_QUERY_ROWS.toLocaleString()} row cap</>
                   )}
                 </>
+              ) : session ? (
+                "Ready to run"
               ) : (
                 "Engine unavailable"
               )}
@@ -764,10 +899,15 @@ export function QueryResults({
   setView: (view: "chart" | "table") => void;
   stats: ReactNode;
 }) {
+  const state = useTableRows(data);
+  const [selection, setSelection] = useState<ChartSelection>({});
+  useEffect(() => setSelection({}), [data]);
   return (
     <div className="data-results">
       <div className="data-results-toolbar">
-        {explain ? (
+        {!data ? (
+          <strong>Results</strong>
+        ) : explain ? (
           <strong>Query plan</strong>
         ) : (
           <ToggleGroup
@@ -802,33 +942,24 @@ export function QueryResults({
         <div className="data-results-actions">
           {stats}
           {data && (
-            <div className="data-result-downloads">
-              <Button
-                variant="outline"
-                aria-label="Download query result as CSV"
-                onClick={() => downloadResult(data, "csv", shortName)}
-              >
-                <DownloadIcon data-icon="inline-start" />
-                CSV
-              </Button>
-              <Button
-                variant="outline"
-                aria-label="Download query result as JSON"
-                onClick={() => downloadResult(data, "json", shortName)}
-              >
-                JSON
-              </Button>
-            </div>
+            <ResultDownloads data={data} state={state} name={shortName} />
           )}
         </div>
       </div>
       {data &&
         (explain ? (
-          <QueryPlan data={data} engine={explain} />
-        ) : view === "chart" ? (
-          <ResultChart data={data} />
+          <QueryPlan data={data} engine={explain} state={state} />
         ) : (
-          <DataTable data={data} name="Query results" />
+          <DataExplorer data={data} name="Query results" state={state}>
+            {view === "chart" ? (
+              <ResultChart
+                data={data}
+                rows={state.filtered}
+                selection={selection}
+                onChange={setSelection}
+              />
+            ) : null}
+          </DataExplorer>
         ))}
     </div>
   );

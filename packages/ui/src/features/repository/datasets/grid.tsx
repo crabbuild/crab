@@ -158,7 +158,7 @@ export function RowsTable({
       >
         <table className="data-grid">
           <caption className="sr-only">Dataset rows</caption>
-          <thead>
+          <thead className="[&_th]:align-top">
             <tr>
               <th className="data-row-number" scope="col">
                 Row
@@ -182,8 +182,10 @@ export function RowsTable({
                     {!onSort ? (
                       column
                     ) : sqlSort ? (
-                      <div className="flex items-center gap-2">
-                        {column}
+                      <div className="flex items-center gap-2 [&>a]:shrink-0">
+                        <span className="truncate" title={column}>
+                          {column}
+                        </span>
                         {[false, true].map((desc) => (
                           <Link
                             key={String(desc)}
@@ -197,6 +199,7 @@ export function RowsTable({
                       </div>
                     ) : (
                       <Button
+                        className="max-w-full px-0"
                         size="xs"
                         variant="ghost"
                         aria-label={`Sort ${column} ${order ? (order.descending ? "off" : "descending") : "ascending"}`}
@@ -208,7 +211,9 @@ export function RowsTable({
                           )
                         }
                       >
-                        {column}
+                        <span className="truncate" title={column}>
+                          {column}
+                        </span>
                         {order?.descending ? (
                           <ArrowDownIcon />
                         ) : (
@@ -272,7 +277,7 @@ export function RowsTable({
           ref={inspector}
           tabIndex={-1}
           aria-label={`Row ${(current.row_idx + 1).toLocaleString()}`}
-          className="min-w-0 space-y-3 overflow-auto border-t p-3 max-lg:order-first max-lg:max-h-[45dvh] lg:max-h-[68vh] lg:w-80 lg:border-t-0 lg:border-l"
+          className="min-w-0 space-y-3 overflow-auto p-3 max-lg:order-first max-lg:max-h-[45dvh] max-lg:border-b lg:max-h-[68vh] lg:w-80 lg:border-l"
         >
           <div className="flex items-center justify-between">
             <strong>Row {(current.row_idx + 1).toLocaleString()}</strong>
@@ -285,9 +290,9 @@ export function RowsTable({
               <XIcon />
             </Button>
           </div>
-          <div className="flex flex-wrap gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             <Button
-              size="xs"
+              size="sm"
               variant="outline"
               disabled={!position}
               onClick={() => setSelected(rows[position - 1].row_idx)}
@@ -295,7 +300,7 @@ export function RowsTable({
               Previous row
             </Button>
             <Button
-              size="xs"
+              size="sm"
               variant="outline"
               disabled={position === rows.length - 1}
               onClick={() => setSelected(rows[position + 1].row_idx)}

@@ -13,7 +13,7 @@ import {
   type Repository,
 } from "@/lib/api";
 import type { FilePreview } from "@/lib/contracts";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, formatCount } from "@/lib/format";
 import { storedContent } from "../files/content";
 import { MAX_PREVIEW_BYTES } from "../files/previews/model";
 import { queryFormat } from "../files/previews/data/query";
@@ -192,7 +192,7 @@ export function SplitSql({
         {!sharded && (
           <Button
             size="sm"
-            variant="outline"
+            variant={server ? "outline" : "secondary"}
             aria-pressed={!server}
             onClick={() => setServer(false)}
           >
@@ -202,7 +202,7 @@ export function SplitSql({
         {canServer && (
           <Button
             size="sm"
-            variant="outline"
+            variant={server ? "secondary" : "outline"}
             aria-pressed={server}
             onClick={() => setServer(true)}
           >
@@ -316,7 +316,10 @@ export function ServerSql({
   const names = Object.keys(data?.rows?.[0] ?? {});
   const running = data?.state === "running";
   return (
-    <details open={expanded} className="min-w-0 border-b px-3 py-2 text-sm">
+    <details
+      open={expanded}
+      className={`min-w-0 px-3 py-2 text-sm ${expanded ? "rounded-lg border" : "border-b"}`}
+    >
       <summary className="cursor-pointer font-medium">
         Server SQL · Whole-split counts
       </summary>
@@ -326,7 +329,7 @@ export function ServerSql({
           : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
       </p>
       <form
-        className="mt-2 flex flex-wrap items-center gap-2"
+        className="my-2 flex flex-wrap items-center gap-2"
         onSubmit={async (event) => {
           event.preventDefault();
           const form = new FormData(
@@ -365,12 +368,12 @@ export function ServerSql({
           aria-label="Server SQL"
           required
           maxLength={2048}
-          className="font-mono"
+          className="font-mono!"
           value={sql}
           onChange={(event) => setSql(event.target.value)}
         />
         {sharded && (
-          <label className="flex items-center gap-2 py-2 text-xs">
+          <label className="flex items-center gap-2 text-xs">
             <input
               type="checkbox"
               name="full"
@@ -417,7 +420,10 @@ export function ServerSql({
         <Result state={state} timingLabel="Server SQL">
           {() =>
             running && job ? (
-              <div role="status">
+              <div
+                role="status"
+                className="mt-2 flex flex-wrap items-center gap-2"
+              >
                 Query running · {data?.checkpoints} checkpoints
                 <Button
                   size="sm"
@@ -444,8 +450,7 @@ export function ServerSql({
               <div className="mt-2 max-h-64 overflow-auto">
                 <table className="w-full text-right tabular-nums">
                   <caption className="py-1 text-left text-xs text-muted-foreground">
-                    {data.source_rows.toLocaleString()} source rows · Crab
-                    Server
+                    {formatCount(data.source_rows, "source row")} · Crab Server
                   </caption>
                   <thead>
                     <tr>

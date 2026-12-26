@@ -16,7 +16,7 @@ import {
   type Repository,
 } from "@/lib/api";
 import type { FilePreview } from "@/lib/contracts";
-import { formatBytes, short } from "@/lib/format";
+import { formatBytes, formatCount, short } from "@/lib/format";
 import {
   repoHref,
   repositoryRef,
@@ -96,7 +96,7 @@ function DatasetFiles({
   return (
     <>
       <details open={!file} key={file ?? folder} className="rounded-lg border">
-        <summary className="cursor-pointer px-4 py-3 font-medium">
+        <summary className="cursor-pointer px-4 py-3 font-medium wrap-anywhere">
           {folder ? displayHex(folder) : "Repository data files"}
         </summary>
         <Result state={tree} timingLabel="Repository files">
@@ -224,10 +224,7 @@ function DatasetCard({
     repo.id,
   );
   return (
-    <section
-      className="min-w-0 rounded-lg border p-4"
-      aria-label="Dataset card"
-    >
+    <section className="min-w-0 rounded-lg border" aria-label="Dataset card">
       <Result state={state} timingLabel="Dataset card">
         {(file) =>
           file.commit === rev && file.preview.state === "inline" ? (
@@ -247,12 +244,12 @@ function DatasetCard({
                 .trim() || "No description in this dataset card."}
             </RepositoryMarkdown>
           ) : (
-            <p>This card has no inline text preview.</p>
+            <p className="m-0 p-4">This card has no inline text preview.</p>
           )
         }
       </Result>
       <Link
-        className="text-xs underline"
+        className="block border-t px-4 py-2 text-xs underline"
         href={repoHref(repo, { rev, path: path_hex, kind: "Blob" })}
       >
         Open card source
@@ -331,7 +328,7 @@ function DatasetSplits({
   }
   const selectionControls = (
     <>
-      <div className="flex items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-1.5 max-sm:flex-[1_0_6rem] max-sm:flex-col max-sm:items-start">
         <label
           htmlFor={`${controlId}-config`}
           className="text-xs font-medium text-muted-foreground"
@@ -349,7 +346,7 @@ function DatasetSplits({
           <SelectTrigger
             id={`${controlId}-config`}
             size="sm"
-            className="min-w-24 max-w-48"
+            className="w-full min-w-0 sm:w-fit sm:min-w-24 sm:max-w-48"
           >
             <SelectValue placeholder="Select configuration" />
           </SelectTrigger>
@@ -361,14 +358,19 @@ function DatasetSplits({
             <SelectGroup>
               {configurations.map((name) => (
                 <SelectItem key={name} value={name}>
-                  {name}
+                  <span
+                    className="wrap-anywhere in-data-[slot=select-trigger]:truncate"
+                    title={name}
+                  >
+                    {name}
+                  </span>
                 </SelectItem>
               ))}
             </SelectGroup>
           </SelectContent>
         </Select>
       </div>
-      <div className="flex items-center gap-1.5">
+      <div className="flex min-w-0 items-center gap-1.5 max-sm:flex-[1_0_6rem] max-sm:flex-col max-sm:items-start">
         <label
           htmlFor={`${controlId}-split`}
           className="text-xs font-medium text-muted-foreground"
@@ -387,7 +389,7 @@ function DatasetSplits({
           <SelectTrigger
             id={`${controlId}-split`}
             size="sm"
-            className="min-w-20 max-w-48"
+            className="w-full min-w-0 sm:w-fit sm:min-w-20 sm:max-w-48"
           >
             <SelectValue placeholder="Select split" />
           </SelectTrigger>
@@ -399,7 +401,12 @@ function DatasetSplits({
             <SelectGroup>
               {splits.map(({ split: name }) => (
                 <SelectItem key={name} value={name}>
-                  {name}
+                  <span
+                    className="wrap-anywhere in-data-[slot=select-trigger]:truncate"
+                    title={name}
+                  >
+                    {name}
+                  </span>
                 </SelectItem>
               ))}
             </SelectGroup>
@@ -465,16 +472,16 @@ function DatasetSplits({
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
           {selectionControls}
           {split && (
-            <span className="font-mono text-xs text-muted-foreground">
+            <span className="font-mono text-xs text-muted-foreground max-sm:max-w-16 max-sm:self-end max-sm:py-1.5">
               {split.sharded
                 ? "Sharded Parquet"
-                : `${split.files.length.toLocaleString()} ${split.files.length === 1 ? "file" : "files"}`}
+                : formatCount(split.files.length, "file")}
             </span>
           )}
           {split?.viewer && (
             <nav
               aria-label="Split views"
-              className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-3"
+              className="grid w-full grid-cols-[1fr_1.2fr] items-center gap-1.5 max-sm:[&>a]:px-1 sm:flex sm:w-auto sm:flex-wrap"
             >
               <Button
                 asChild
@@ -525,9 +532,13 @@ function DatasetSplits({
               </Button>
             </nav>
           )}
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
             {manifest.card && (
-              <Button asChild variant="ghost" size="sm">
+              <Button
+                asChild
+                variant={panel === "card" ? "secondary" : "ghost"}
+                size="sm"
+              >
                 <Link
                   href={href({ config, split: split?.split, panel: "card" })}
                   aria-current={panel === "card" ? "page" : undefined}

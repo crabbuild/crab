@@ -4253,7 +4253,6 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
     "outline-style",
     "none",
   );
-  await workbench.getByRole("button", { name: "Chart", exact: true }).click();
   const label = workbench.getByRole("combobox", { name: "Label", exact: true });
   const value = workbench.getByRole("combobox", { name: "Value", exact: true });
 
@@ -4263,6 +4262,7 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
   ] as const) {
     await page.setViewportSize({ width, height: 900 });
     await selectTheme(page, theme);
+    await workbench.getByRole("button", { name: "Chart", exact: true }).click();
     await expect(
       workbench.getByRole("combobox", { name: "Label", exact: true }),
     ).toHaveText("name");
@@ -4289,13 +4289,17 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
     await count.press("Enter");
     await expect(value).toBeFocused();
     await expect(value).toHaveText("count");
+    await workbench.getByRole("button", { name: "Table", exact: true }).click();
+    await workbench.getByRole("button", { name: "Chart", exact: true }).click();
+    await expect(label).toHaveText("category");
+    await expect(value).toHaveText("count");
     await expect(
       workbench
         .getByRole("img", { name: "Bar chart for query result" })
         .locator("svg"),
     ).toBeVisible();
     const chartData = workbench.getByText("Chart data", { exact: true });
-    if (width === 1280) await chartData.click();
+    await chartData.click();
     await expect(
       workbench.getByRole("row", { name: "primary 2" }),
     ).toBeVisible();
@@ -4335,6 +4339,165 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
     ).toBe(true);
     await expectNoAccessibilityViolations(page);
   }
+});
+
+test("SQL results share search and order across the table, chart and downloads", async ({
+  page,
+}) => {
+  await routePreviewFiles(page, {
+    "survey.csv": {
+      text: null,
+      bytes: strToU8(
+        "site,period,sightings\nHarbour,morning,12\nReef,morning,7\nLagoon,morning,4\nHarbour,evening,8\nReef,evening,11\nLagoon,evening,6\n",
+      ),
+    },
+  });
+  await page.goto("/team/project/blob/main/survey.csv");
+  const workbench = page.getByRole("region", {
+    name: "survey.csv query workbench",
+  });
+  const search = workbench.getByRole("searchbox", { name: "Search rows" });
+  const column = workbench.getByRole("columnheader", { name: "sightings" });
+  const csv = workbench.getByRole("button", {
+    name: "Download query result as CSV",
+  });
+  await search.fill(" hArBoUr ");
+  await column.getByRole("button").click();
+  await expect(workbench.getByRole("cell", { name: "Harbour" })).toHaveCount(2);
+  await workbench.getByRole("button", { name: "Chart", exact: true }).click();
+  await expect(workbench.getByText(/2 matching · 6 loaded/)).toBeVisible();
+  await workbench.getByText("Chart data", { exact: true }).click();
+  await expect(
+    workbench.getByRole("row", { name: "Harbour 20 2" }),
+  ).toBeVisible();
+
+  async function downloadRows(name: string) {
+    const done = page.waitForEvent("download");
+    await csv.click();
+    await page.getByRole("menuitem", { name }).click();
+    const file = await done;
+    return readFile(await file.path(), "utf8");
+  }
+  expect(await downloadRows("Filtered rows · 2")).toBe(
+    "site,period,sightings\r\nHarbour,evening,8\r\nHarbour,morning,12",
+  );
+  const all = await downloadRows("All loaded rows · 6");
+  expect(all.split("\r\n").slice(1)).toEqual([
+    "Lagoon,morning,4",
+    "Lagoon,evening,6",
+    "Reef,morning,7",
+    "Harbour,evening,8",
+    "Reef,evening,11",
+    "Harbour,morning,12",
+  ]);
+  await workbench.getByRole("button", { name: "Table", exact: true }).click();
+  await expect(search).toHaveValue(" hArBoUr ");
+  await expect(column).toHaveAttribute("aria-sort", "ascending");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await workbench.getByRole("button", { name: "Chart", exact: true }).click();
+  await search.fill("absent");
+  await expect(
+    workbench.getByText("No loaded rows match this search."),
+  ).toBeVisible();
+  await expect(
+    workbench.getByRole("region", { name: "Query result chart" }),
+  ).toHaveCount(0);
+  await csv.click();
+  await expect(
+    page.getByRole("menuitem", { name: "Filtered rows · 0" }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("menuitem", { name: "All loaded rows · 6" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await workbench.getByRole("button", { name: "Clear search" }).click();
+  await expect(search).toBeFocused();
+  await expect(workbench.getByText("6 of 6 result rows charted")).toBeVisible();
+});
+
+test("SQL filtering spans pages within the result cap and resets on a new run", async ({
+  page,
+}) => {
+  await routePreviewFiles(page, {
+    "metrics.csv": { text: null, bytes: strToU8("name,value\nalpha,1\n") },
+  });
+  await page.goto("/team/project/blob/main/metrics.csv");
+  const workbench = page.getByRole("region", {
+    name: "metrics.csv query workbench",
+  });
+  const search = workbench.getByRole("searchbox", { name: "Search rows" });
+  await expect(search).toBeVisible();
+  const editor = workbench.getByRole("textbox", { name: "SQL query" });
+  await editor.fill(
+    "SELECT i::INTEGER AS n, CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END AS parity FROM range(1100) t(i)",
+  );
+  const run = workbench.getByRole("button", { name: "Run query" });
+  await run.click();
+  await expect(workbench.getByText(/1,000 row cap/)).toBeVisible();
+  await search.fill("even");
+  await workbench.getByRole("button", { name: "Next", exact: true }).click();
+  await workbench.getByRole("button", { name: "Chart", exact: true }).click();
+  await expect(
+    workbench.getByText("40 of 500 result rows charted · 460 omitted"),
+  ).toBeVisible();
+  const done = page.waitForEvent("download");
+  await workbench
+    .getByRole("button", { name: "Download query result as JSON" })
+    .click();
+  await page.getByRole("menuitem", { name: "Filtered rows · 500" }).click();
+  const file = await done;
+  expect(file.suggestedFilename()).toBe("metrics-query-filtered.json");
+  expect(JSON.parse(await readFile(await file.path(), "utf8"))).toEqual(
+    Array.from({ length: 500 }, (_, i) => ({ n: i * 2, parity: "even" })),
+  );
+  await workbench.getByRole("button", { name: "Table", exact: true }).click();
+  await expect(workbench.getByText("Page 2 of 5")).toBeVisible();
+  await expect(
+    workbench.getByRole("button", { name: /Recent runs.*1/ }),
+  ).toBeVisible();
+  await run.click();
+  await expect(search).toHaveValue("");
+  await expect(workbench.getByText("Page 1 of 10")).toBeVisible();
+});
+
+test("mobile SQL schema fits long column names and types without horizontal scrolling", async ({
+  page,
+}) => {
+  const SQL = await initSqlJs();
+  const database = new SQL.Database();
+  const column = "timestamp_of_first_confirmed_observation";
+  database.run(`
+    CREATE TABLE survey (site TEXT, period TEXT, sightings INTEGER);
+    CREATE TABLE visits (${column} TIMESTAMP WITH TIME ZONE NOT NULL);
+  `);
+  const bytes = database.export();
+  database.close();
+  await routePreviewFiles(page, { "survey.sqlite": { text: null, bytes } });
+  await page.goto("/team/project/blob/main/survey.sqlite");
+  const schema = page.getByRole("complementary", { name: "Dataset schema" });
+  const field = schema.getByTitle(`Insert ${column} into the query`);
+  await expect(field).toContainText("timestamp with time zone");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const toggle = schema.getByRole("button", { name: /^Schema/ });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.press("Enter");
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(field).toBeVisible();
+    expect(
+      await schema
+        .locator("ol, button, button span, button code")
+        .evaluateAll((elements) =>
+          elements
+            .filter((el) => el.scrollWidth > el.clientWidth)
+            .map((el) => el.textContent),
+        ),
+    ).toEqual([]);
+  }
+  await field.click();
+  await expect(page.getByRole("textbox", { name: "SQL query" })).toContainText(
+    `"${column}"`,
+  );
 });
 
 test("Explain preserves query plans and the compact SQL header across engines", async ({
@@ -4506,7 +4669,7 @@ test("delimited workbenches preserve encoded text and align their headers", asyn
         .poll(() =>
           workbench.evaluate((node) => {
             const schema = node
-              .querySelector(".data-schema header")!
+              .querySelector(".data-schema-heading")!
               .getBoundingClientRect();
             const result = node
               .querySelector(".data-results-toolbar")!
@@ -4529,6 +4692,7 @@ test("delimited workbenches preserve encoded text and align their headers", asyn
       workbench.getByRole("region", { name: "Query result chart" }),
     ).toBeVisible();
     await expectNoAccessibilityViolations(page);
+    await workbench.getByRole("button", { name: "Table", exact: true }).click();
   }
   await page.goto("/team/project/blob/main/large.csv");
   await expect(
@@ -6698,6 +6862,12 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
     "/team/project/datasets/main?config=default&split=train&panel=sql",
   );
   await page.setViewportSize({ width: 390, height: 844 });
+  const paging = rows.getByRole("navigation", { name: "Dataset row pages" });
+  const previousPage = paging.getByRole("button", { name: "Previous page" });
+  const nextPage = paging.getByRole("button", { name: "Next page" });
+  expect((await nextPage.boundingBox())!.y).toBe(
+    (await previousPage.boundingBox())!.y,
+  );
   const download = page.waitForEvent("download");
   await rows.getByRole("link", { name: "Download Parquet" }).click();
   expect((await download).suggestedFilename()).toBe("dataset.parquet");
@@ -7033,6 +7203,68 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
   await expect(studio.getByRole("cell", { name: "Spanish" })).toBeVisible();
 });
 
+test("Data Studio remembers desktop and mobile SQL layouts across datasets and reloads", async ({
+  page,
+}) => {
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        splits: ["visits", "scores"].map((config) => ({
+          config,
+          split: "train",
+          viewer: false,
+          files: [`${config}.csv`],
+        })),
+      },
+    }),
+  );
+  await routePreviewFiles(page, {
+    "visits.csv": { text: null, bytes: strToU8("site\nHarbour\n") },
+    "scores.csv": { text: null, bytes: strToU8("score\n42\n") },
+  });
+  const desktop = { width: 1280, height: 900 };
+  const mobile = { width: 390, height: 844 };
+  await page.setViewportSize(desktop);
+  await page.goto("/team/project/datasets/main?config=visits&panel=sql");
+  const schema = page.getByRole("complementary", { name: "Dataset schema" });
+  const toggle = schema.getByRole("button", { name: /^Schema/ });
+  const chart = page.getByRole("region", { name: "Query result chart" });
+  const table = page.getByRole("table", { name: "Query results" });
+  const showChart = page.getByRole("button", { name: "Chart", exact: true });
+  await expect(schema.getByTitle("Insert site into the query")).toBeVisible();
+  await expect(table).toBeVisible();
+  await toggle.click();
+  await page.setViewportSize(mobile);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(schema.getByTitle("Insert site into the query")).toBeVisible();
+  await showChart.click();
+  await expect(chart).toBeVisible();
+  await page.getByRole("combobox", { name: "Configuration" }).click();
+  await page.getByRole("option", { name: "scores" }).click();
+  const score = schema.getByTitle("Insert score into the query");
+  await expect(score).toBeVisible();
+  await expect(chart).toBeVisible();
+  await page.setViewportSize(desktop);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(table).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("cell", { name: "42" })).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await page.setViewportSize(mobile);
+  await expect(score).toBeVisible();
+  await expect(chart).toBeVisible();
+  await page.getByRole("button", { name: "Table", exact: true }).click();
+  await page.setViewportSize(desktop);
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await showChart.click();
+  await page.reload();
+  await expect(chart).toBeVisible();
+  await page.setViewportSize(mobile);
+  await expect(table).toBeVisible();
+});
+
 test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file", async ({
   page,
 }) => {
@@ -7125,6 +7357,58 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
     train.getByRole("cell", { name: "30", exact: true }),
   ).toBeVisible({ timeout: 20_000 });
   await expect(train.getByText("3 source rows")).toBeVisible();
+  const schema = train.getByRole("complementary", { name: "Dataset schema" });
+  const field = schema.getByTitle("Insert score into the query");
+  await expect(schema.getByText("view", { exact: true })).toBeVisible();
+  await expect(field).toBeVisible();
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    const editor = (await train.locator(".sql-editor").boundingBox())!;
+    for (const name of ["Copy view", "Views"]) {
+      const button = train.getByRole("button", { name, exact: true });
+      const bounds = (await button.boundingBox())!;
+      expect(editor.y - bounds.y - bounds.height).toBeGreaterThanOrEqual(8);
+    }
+    expect(
+      await studio.evaluate((node) => node.scrollWidth),
+    ).toBeLessThanOrEqual(width);
+  }
+  const toggle = schema.getByRole("button", {
+    name: /Schema.*1 view.*1 column/,
+  });
+  await expect(field).toBeHidden();
+  const collapsed = (await schema.boundingBox())!;
+  await toggle.click();
+  await expect(field).toBeVisible();
+  expect((await schema.boundingBox())!.height).toBeGreaterThan(
+    collapsed.height,
+  );
+  await toggle.press("Space");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(field).toBeHidden();
+  await expect(
+    train.getByRole("cell", { name: "30", exact: true }),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await expect(field).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const results = train.getByRole("region", {
+    name: "Query results data explorer",
+  });
+  const search = results.getByRole("searchbox", { name: "Search rows" });
+  await search.fill("30");
+  const body = (await train.locator(".data-workbench-body").boundingBox())!;
+  expect((await results.boundingBox())!.width).toBeLessThan(body.width);
+  await toggle.click();
+  await expect(field).toBeHidden();
+  await expect(toggle).toBeFocused();
+  const full = (await results.boundingBox())!;
+  expect(full.x).toBe(body.x);
+  expect(full.width).toBe(body.width);
+  await toggle.press("Enter");
+  await expect(field).toBeVisible();
+  await expect(search).toHaveValue("30");
+  await search.clear();
   expect(ranges).toEqual(
     expect.arrayContaining([
       pathHex("data/first.parquet"),
@@ -7154,6 +7438,16 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
     new RegExp(`/datasets/${oid}\\?config=default&split=test`),
   );
   await page.reload();
+  await expect(
+    testSplit.getByRole("cell", { name: "80", exact: true }),
+  ).toBeVisible();
+
+  const draft = new URL(page.url());
+  draft.searchParams.set("sql", "SELECT score FROM data");
+  await page.goto(draft.href);
+  await expect(testSplit.getByText("Ready to run")).toBeVisible();
+  await expect(testSplit.getByRole("table")).toHaveCount(0);
+  await testSplit.getByRole("button", { name: "Run query" }).click();
   await expect(
     testSplit.getByRole("cell", { name: "80", exact: true }),
   ).toBeVisible();
@@ -7352,6 +7646,12 @@ test("format-aware previews explore data, office files, media, and databases loc
   await expect(csvWorkbench.getByText(/Query stopped/)).toBeVisible();
   await csvWorkbench.getByRole("button", { name: "Count rows" }).click();
   await csvWorkbench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    csvWorkbench.getByRole("region", { name: "Query result chart" }),
+  ).toBeVisible();
+  await csvWorkbench
+    .getByRole("button", { name: "Table", exact: true })
+    .click();
   await expect(csvWorkbench.getByRole("cell", { name: "2" })).toBeVisible();
   await page.setViewportSize({ width: 600, height: 900 });
   await expect(
@@ -7483,6 +7783,9 @@ test("format-aware previews explore data, office files, media, and databases loc
   await expect(arrowWorkbench).toContainText("2 source rows", {
     timeout: 15_000,
   });
+  await expect(
+    arrowWorkbench.getByRole("complementary", { name: "Dataset schema" }),
+  ).toContainText("1 table");
   await arrowWorkbench
     .getByRole("textbox", { name: "SQL query" })
     .fill("SELECT model FROM data WHERE run = 2");
@@ -11658,7 +11961,14 @@ test("Data Studio opens a shared large-split sort as a draft until explicitly ru
   await expect(panel.getByRole("textbox", { name: "Server SQL" })).toHaveValue(
     'SELECT * FROM data ORDER BY "score" DESC LIMIT 100',
   );
-  await panel.getByRole("button", { name: "Copy view" }).click();
+  const copy = panel.getByRole("button", { name: "Copy view" });
+  const run = (await panel
+    .getByRole("button", { name: "Run on server" })
+    .boundingBox())!;
+  expect(
+    (await copy.boundingBox())!.y - run.y - run.height,
+  ).toBeGreaterThanOrEqual(8);
+  await copy.click();
   const link = await page.evaluate(() => navigator.clipboard.readText());
   expect(new URL(link).searchParams.get("engine")).toBe("server");
   await page.goto(link);

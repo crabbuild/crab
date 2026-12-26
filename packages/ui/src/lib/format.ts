@@ -1,6 +1,9 @@
 export function short(oid: string) {
   return oid.slice(0, 7);
 }
+export function formatCount(count: number | bigint, noun: string) {
+  return `${count.toLocaleString()} ${noun}${count === 1 || count === 1n ? "" : "s"}`;
+}
 export function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes.toLocaleString()} bytes`;
   const units = ["KB", "MB", "GB", "TB", "PB"];

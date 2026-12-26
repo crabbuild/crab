@@ -82,12 +82,13 @@ export function CopyLink({ href, label }: { href: string; label: string }) {
       {status === "Select link" ? (
         <Input
           aria-label="Pinned link"
+          className="order-last"
           readOnly
           onFocus={(e) => e.target.select()}
           value={new URL(href, location.origin).href}
         />
       ) : (
-        <span role="status" className="text-xs">
+        <span role="status" className="order-last text-xs empty:sr-only">
           {status}
         </span>
       )}
@@ -120,7 +121,7 @@ export function ViewTools({
     }
   }
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1">
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
       <CopyLink key={href} href={href} label="Copy view" />
       <Popover
         onOpenChange={(open) => {
@@ -138,9 +139,9 @@ export function ViewTools({
         </PopoverTrigger>
         <PopoverContent
           align="end"
-          className="max-w-[calc(100vw-2rem)] space-y-2"
+          className="max-h-(--radix-popover-content-available-height) max-w-[calc(100vw-2rem)] gap-2 overflow-auto p-3"
         >
-          <p className="text-sm font-medium">Saved in this browser</p>
+          <p className="m-0 text-sm font-medium">Saved in this browser</p>
           <form
             className="flex gap-2"
             onSubmit={(e) => {
@@ -164,14 +165,12 @@ export function ViewTools({
               required
               maxLength={80}
             />
-            <Button type="submit" size="sm">
-              Save view
-            </Button>
+            <Button type="submit">Save view</Button>
           </form>
-          <p role="status" className="text-xs">
+          <p role="status" className="m-0 text-xs empty:sr-only">
             {message}
           </p>
-          <ul className="max-h-60 divide-y overflow-auto">
+          <ul className="max-h-60 divide-y overflow-auto empty:hidden">
             {views.map((v) => (
               <li
                 key={v.name}
