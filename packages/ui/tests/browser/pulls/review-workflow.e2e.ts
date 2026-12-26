@@ -807,3 +807,92 @@ test("change overview groups paths on demand and opens a file beyond the first b
     page.locator('[data-change-path="Cargo.lock"]'),
   ).toBeInViewport();
 });
+
+test("change types, extensions and open conversations narrow the same review set", async ({
+  page,
+}) => {
+  await setupMultiFilePull(page, [
+    "src/app.ts",
+    "guide.md",
+    "src/lib.TS",
+    "README",
+  ]);
+  await page.goto("/team/project/pull/1/files");
+  const headings = page.locator(".diff-panel h4");
+  const filters = page.getByRole("button", {
+    name: "Filter by file type or conversation",
+  });
+  await page.getByRole("button", { name: "2 modified" }).click();
+  await expect(headings).toHaveText(["src/app.ts", "src/lib.TS"]);
+  await filters.click();
+  const menu = page.getByRole("dialog", { name: "File filters" });
+  await menu.getByRole("checkbox", { name: ".ts" }).click();
+  await menu.getByRole("checkbox", { name: "Open conversations only" }).click();
+  await page.keyboard.press("Escape");
+  await expect(headings).toHaveText(["src/app.ts"]);
+  await page.getByRole("button", { name: "1 deleted" }).click();
+  await expect(
+    page.getByText("No changed files match these filters."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(headings).toHaveCount(4);
+  await filters.click();
+  await menu.getByRole("checkbox", { name: "No extension" }).click();
+  await menu.getByRole("checkbox", { name: ".md" }).click();
+  await page.keyboard.press("Escape");
+  await expect(headings).toHaveText(["guide.md", "README"]);
+  await page.getByRole("button", { name: "Focus mode" }).click();
+  await page.keyboard.press("j");
+  await expect(headings).toHaveText(["README"]);
+});
+
+test("edit navigation targets changed lines on either side and respects whitespace settings", async ({
+  page,
+}) => {
+  await setupMultiFilePull(page, ["engine.ts"], { withThreadOnFirst: false });
+  await page.route("**/api/repos/team/project/diff?**", async (route) => {
+    const data = {
+      oid: "a".repeat(40),
+      mode: "100644",
+      classification: "OrdinaryGit",
+      text_truncated: false,
+    };
+    await route.fulfill({
+      json: {
+        path: "engine.ts",
+        old: { ...data, text: "removed\nkeep\nspace\nend\nreturn value;\n" },
+        new: {
+          ...data,
+          oid: "b".repeat(40),
+          text: "keep\n  space\nend\nconst value = 1;\nadded\n",
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1/files");
+  const jump = page.getByRole("button", { name: "Jump to edit" });
+  await expect(jump).toHaveText("3 edits");
+  await jump.click();
+  await page.getByRole("button", { name: /Old L1.*removed/ }).click();
+  await expect(jump).toHaveText("1 of 3");
+  await page.getByRole("button", { name: "Next edit" }).click();
+  await expect(jump).toHaveText("2 of 3");
+  await page.getByRole("button", { name: "Diff settings" }).click();
+  await page.getByRole("button", { name: "Unified", exact: true }).click();
+  await page.getByRole("checkbox", { name: "Hide whitespace" }).click();
+  await page.getByRole("checkbox", { name: "Wrap long lines" }).click();
+  await page.keyboard.press("Escape");
+  await expect(jump).toHaveText("2 edits");
+  await jump.click();
+  await page.getByRole("button", { name: /L4.*const value/ }).click();
+  await expect(jump).toHaveText("2 of 2");
+  await page.getByRole("button", { name: "Previous edit" }).click();
+  await expect(jump).toHaveText("1 of 2");
+  await selectDarkTheme(page);
+  await expectNoAccessibilityViolations(page);
+  await page.reload();
+  await page.getByRole("button", { name: "Diff settings" }).click();
+  await expect(
+    page.getByRole("checkbox", { name: "Wrap long lines" }),
+  ).toBeChecked();
+});

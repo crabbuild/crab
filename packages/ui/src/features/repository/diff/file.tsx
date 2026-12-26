@@ -38,17 +38,23 @@ import type {
 import { RepositoryMarkdown } from "../files/markdown";
 import { TableFileDiff } from "./table-file-diff";
 import { commentedLinesCss } from "./highlights";
+import { EditNavigation } from "./edit-navigation";
 import { diffIgnoringWhitespace } from "./whitespace";
 
 type DiffAnnotation =
   | { kind: "thread"; thread: InlineDiffThread }
   | { kind: "selection"; selection: DiffSelection };
 
-// The light syntax palette assumes a white page. Keep tokens legible on
-// the stronger backgrounds used for changes within a line.
-const changeContrast = `
+// The syntax palettes assume plain backgrounds. Highlighted edits need
+// darker tokens in light mode and lighter tokens on dark word highlights.
+const lightChangeContrast = `
 [data-line-type^="change-"] span[style*="--diffs-token-light"] {
   color: color-mix(in srgb, var(--diffs-token-light) 80%, black);
+}`;
+
+const darkChangeContrast = `
+[data-diff-span] span[style*="--diffs-token-dark"] {
+  color: color-mix(in srgb, var(--diffs-token-dark) 70%, white);
 }`;
 
 function enableContextButtons(container: HTMLElement) {
@@ -95,6 +101,7 @@ export function DiffView({
   target,
   hideWhitespace,
   layout,
+  overflow,
   fileAction,
   defaultMarkdownView = "preview",
   collapsed = false,
@@ -112,6 +119,7 @@ export function DiffView({
   review?: DiffReviewState;
   target?: DiffTarget;
   hideWhitespace: boolean;
+  overflow: "wrap" | "scroll";
   layout: "split" | "unified";
   fileAction?: string;
   defaultMarkdownView?: "preview" | "raw";
@@ -119,6 +127,7 @@ export function DiffView({
   onToggleCollapsed?: () => void;
   forceExpanded?: boolean;
 }) {
+  const container = useRef<HTMLElement | null>(null);
   const panel = useRef<HTMLElement>(null);
   const completeReviewJump = useRef<(() => void) | null>(null);
   const [load, setLoad] = useState(eager);
@@ -231,19 +240,20 @@ export function DiffView({
       theme: codeThemes,
       themeType: theme,
       diffStyle: layout,
+      overflow,
       // The panel header owns the filename once; the built-in header repeated it.
       disableFileHeader: true,
       preferredHighlighter: "highlights",
       onPostRender: (node, _instance, phase) => {
         if (phase === "unmount") return;
+        container.current = node;
         enableCodeKeyboardScroll(node);
         enableContextButtons(node);
         completeReviewJump.current?.();
       },
       unsafeCSS:
-        theme === "light"
-          ? changeContrast + (commentHighlightCss ?? "")
-          : commentHighlightCss,
+        (theme === "light" ? lightChangeContrast : darkChangeContrast) +
+        (commentHighlightCss ?? ""),
       ...(review
         ? {
             enableLineSelection: true,
@@ -252,7 +262,7 @@ export function DiffView({
           }
         : {}),
     }),
-    [change, codeThemes, commentHighlightCss, layout, review, theme],
+    [change, codeThemes, commentHighlightCss, layout, overflow, review, theme],
   );
   const files = useMemo(() => {
     const data = state.data;
@@ -461,6 +471,13 @@ export function DiffView({
             )}
         </div>
         <div className="diff-file-actions">
+          {stats && renderedDiff && (
+            <EditNavigation
+              key={filteredDiff && !revealWhitespace ? "filtered" : "raw"}
+              diff={renderedDiff}
+              container={container}
+            />
+          )}
           {review && openThread && (
             <Button
               variant="ghost"

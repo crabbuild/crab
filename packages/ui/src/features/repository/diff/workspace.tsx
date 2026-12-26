@@ -42,6 +42,12 @@ import { DiffView } from "./file";
 import type { DiffReviewState, DiffTarget } from "./model";
 import { changePanelId } from "./model";
 import { DiffThemeSection } from "./theme";
+import {
+  type ReviewFilters,
+  matchesReviewFilters,
+  ReviewFileFilters,
+  ActiveReviewFilters,
+} from "./review-filters";
 import { ChangeTree } from "./tree";
 
 const LARGE_PR_FILE_THRESHOLD = 100;
@@ -92,6 +98,7 @@ export function ChangeWorkspace({
   const [contextBarHeight, setContextBarHeight] = useState(45);
   const [selectedPath, setSelectedPath] = useState<string>();
   const [query, setQuery] = useState("");
+  const [filters, setFilters] = useState<ReviewFilters>({});
   const [fileFilter, setFileFilter] = useState<"all" | "unviewed" | "viewed">(
     review?.initialUnviewed ? "unviewed" : "all",
   );
@@ -127,6 +134,19 @@ export function ChangeWorkspace({
     };
   }, [fullScreen, workspaceEl]);
 
+  useLayoutEffect(() => {
+    const bar = toolbarEl.current;
+    if (!reviewWorkspace || !bar || !workspaceEl) return;
+    const observer = new ResizeObserver(() =>
+      workspaceEl.style.setProperty(
+        "--diff-toolbar-height",
+        bar.offsetHeight + "px",
+      ),
+    );
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [reviewWorkspace, workspaceEl]);
+
   useWorkspaceHeight(
     fullScreen ? workspaceEl : null,
     fullScreen ? contextBarHeight : 0,
@@ -135,6 +155,10 @@ export function ChangeWorkspace({
   const [whitespace, setWhitespace] = useBrowserPreference(
     `crab-diff-whitespace-${scope}`,
     ["show", "hide"],
+  );
+  const [overflow, setOverflow] = useBrowserPreference(
+    `crab-diff-overflow-${scope}`,
+    ["scroll", "wrap"],
   );
   const [layout, setLayout] = useBrowserPreference(
     `crab-diff-layout-${scope}`,
@@ -157,15 +181,33 @@ export function ChangeWorkspace({
     () => (isViewed ? changes.filter(isViewed).length : 0),
     [changes, isViewed],
   );
+  const fileSummary = filters.open ? review?.fileSummary : undefined;
+  const extraFilters = !!(
+    filters.kind ||
+    filters.extensions?.length ||
+    filters.open
+  );
   const baseFiles = useMemo(() => {
-    if (!isViewed || fileFilter === "all") return changes;
-    // A direct thread link must still reveal its file through a progress filter.
+    if (!extraFilters && (!isViewed || fileFilter === "all")) return changes;
+    // Direct discussion links must still reveal their file through every filter.
     return changes.filter(
       (file) =>
         file.path_hex === revealedPath ||
-        isViewed(file) === (fileFilter === "viewed"),
+        ((!isViewed ||
+          fileFilter === "all" ||
+          isViewed(file) === (fileFilter === "viewed")) &&
+          matchesReviewFilters(file, filters) &&
+          (!filters.open || !!fileSummary?.(file.path_hex)?.open)),
     );
-  }, [changes, fileFilter, isViewed, revealedPath]);
+  }, [
+    changes,
+    extraFilters,
+    filters,
+    fileFilter,
+    fileSummary,
+    isViewed,
+    revealedPath,
+  ]);
   const needle = query.trim().toLowerCase();
   const visible = useMemo(
     () =>
@@ -177,7 +219,7 @@ export function ChangeWorkspace({
       ),
     [baseFiles, needle, revealedPath],
   );
-  const filtered = Boolean(needle || fileFilter !== "all");
+  const filtered = Boolean(needle || extraFilters || fileFilter !== "all");
   const activeIndex = Math.max(
     0,
     visible.findIndex((file) => file.path === selectedPath),
@@ -234,7 +276,13 @@ export function ChangeWorkspace({
     resetView();
   }
 
+  function updateFilters(next: ReviewFilters) {
+    setFilters(next);
+    resetView();
+  }
+
   function clearFilters() {
+    setFilters({});
     setQuery("");
     setFileFilter("all");
     resetView();
@@ -450,9 +498,11 @@ export function ChangeWorkspace({
         event.target !== workspaceEl.closest("main") &&
         (!workspaceEl.contains(event.target) ||
           !event.target.matches(
-            ".change-workspace-toolbar button, .diff-file-nav button, .review-file-filters button, .diff-panel[tabindex]",
+            ".change-workspace-toolbar button, .diff-file-nav button, .change-tree-pane button, .diff-panel[tabindex]",
           ))) ||
-      document.querySelector('[role="dialog"], [role="menu"]')
+      document.querySelector(
+        ':is([role="dialog"], [role="menu"]):not([data-state="closed"])',
+      )
     )
       return;
     const next =
@@ -761,6 +811,17 @@ export function ChangeWorkspace({
                 />
                 Hide whitespace
               </label>
+              {reviewWorkspace && (
+                <label className="change-display-toggle">
+                  <Checkbox
+                    checked={overflow === "wrap"}
+                    onCheckedChange={(checked) =>
+                      setOverflow(checked === true ? "wrap" : "scroll")
+                    }
+                  />
+                  Wrap long lines
+                </label>
+              )}
               {review && (
                 <label className="change-display-toggle">
                   <Checkbox
@@ -855,7 +916,29 @@ export function ChangeWorkspace({
             if (event.key === "Escape") updateQuery("");
           }}
         />
+        {reviewWorkspace && (
+          <ReviewFileFilters
+            changes={changes}
+            filters={filters}
+            partial={review?.fileSummaryPartial}
+            onChange={updateFilters}
+          />
+        )}
       </div>
+      {reviewWorkspace && (
+        <>
+          <ChangeBreakdown
+            changes={changes}
+            selected={filters.kind}
+            onSelect={(kind) => updateFilters({ ...filters, kind })}
+          />
+          <ActiveReviewFilters
+            filters={filters}
+            partial={review?.fileSummaryPartial}
+            onChange={updateFilters}
+          />
+        </>
+      )}
       {isViewed && (
         <div
           className="review-file-filters"
@@ -923,6 +1006,7 @@ export function ChangeWorkspace({
               review={review}
               fileAction={fileAction}
               defaultMarkdownView={review ? "raw" : "preview"}
+              overflow={overflow}
               layout={diffLayout}
               hideWhitespace={whitespace === "hide"}
               target={
@@ -961,6 +1045,7 @@ export function ChangeWorkspace({
                   review={review}
                   fileAction={fileAction}
                   defaultMarkdownView={review ? "raw" : "preview"}
+                  overflow={overflow}
                   layout={diffLayout}
                   hideWhitespace={whitespace === "hide"}
                   target={change.path_hex === revealedPath ? target : undefined}

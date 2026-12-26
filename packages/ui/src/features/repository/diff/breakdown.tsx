@@ -2,7 +2,15 @@ import { useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import type { Change } from "@/lib/api";
 
-export function ChangeBreakdown({ changes }: { changes: Change[] }) {
+export function ChangeBreakdown({
+  changes,
+  selected,
+  onSelect,
+}: {
+  changes: Change[];
+  selected?: string;
+  onSelect?: (kind?: string) => void;
+}) {
   const counts = useMemo(() => {
     let added = 0;
     let deleted = 0;
@@ -14,6 +22,35 @@ export function ChangeBreakdown({ changes }: { changes: Change[] }) {
     }
     return { added, modified, deleted };
   }, [changes]);
+  if (onSelect) {
+    const kinds = [
+      ["Added", counts.added, "bg-success"],
+      ["Modified", counts.modified, "bg-info"],
+      ["Deleted", counts.deleted, "bg-destructive"],
+    ] as const;
+    return (
+      <div
+        className="review-change-kinds"
+        role="group"
+        aria-label="Filter by change type"
+      >
+        {kinds.map(
+          ([kind, count, color]) =>
+            count > 0 && (
+              <button
+                type="button"
+                key={kind}
+                aria-pressed={selected === kind}
+                onClick={() => onSelect(selected === kind ? undefined : kind)}
+              >
+                <span className={"size-2 rounded-full " + color} />
+                {count} {kind.toLowerCase()}
+              </button>
+            ),
+        )}
+      </div>
+    );
+  }
   return (
     <div className="change-workspace-breakdown" aria-label="Change summary">
       {counts.added > 0 && (
