@@ -1,0 +1,47 @@
+name: Crab Actions staging media
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - name: Build and inspect the native runner and fence
+        run: |
+          set -euo pipefail
+          docker buildx create --driver docker-container --use
+          crab/scripts/release/build-actions-media.sh "$GITHUB_SHA" "$(date -d '+14 days' +%s)" candidate
+      - name: Rehearse offline signing and verification with disposable keys
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          for key in installer release; do
+            openssl genpkey -algorithm ED25519 -out "$work/$key.pem"
+          done
+          digest=$(sha256sum candidate/media/catalog.json | cut -d' ' -f1)
+          python3 -B crab/scripts/release/sign_actions.py candidate/media \
+            --source "$GITHUB_SHA" --platform linux/arm64 --sha256 "$digest" \
+            --release-key "$work/release.pem" --installer-key "$work/installer.pem" --output "$work/dist"
+          openssl pkey -in "$work/installer.pem" -pubout -out "$work/installer.pub"
+          openssl pkeyutl -verify -pubin -inkey "$work/installer.pub" -rawin \
+            -in "$work/dist/crab-actions.pyz" -sigfile "$work/dist/installer.sig"
+          printf 'Source %s · linux/arm64 · unsigned catalog SHA-256 %s\n' "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: actions-candidate-${{ github.sha }}-arm64
+          path: |
+            candidate/media/catalog.json
+            candidate/media/*.tar
+            candidate/media/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

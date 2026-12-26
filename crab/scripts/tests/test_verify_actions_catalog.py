@@ -15,6 +15,7 @@ from unittest.mock import patch
 from crab.scripts.release import verify_actions_catalog as verifier
 from crab.scripts.release.actions_image import DOCKER_GZIP, LAYER
 from crab.scripts.release.package_actions import package
+from crab.scripts.release.sign_actions import release as sign_release
 
 
 def sha(data):
@@ -126,6 +127,27 @@ class ReleaseCatalog(unittest.TestCase):
     def package(self, output):
         with patch.object(verifier, "PINS", self.inventory):
             return package(self.media, output, self.public, self.source, "linux/arm64")
+
+    def test_offline_signer_requires_reviewed_bytes_and_independent_keys(self):
+        root = self.media.parent
+        output = root / "dist"
+        installer = root / "installer.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", installer], check=True)
+        raw = (json.dumps(self.record, sort_keys=True) + "\n").encode()
+        (self.media / "catalog.json").write_bytes(raw)
+        args = dict(media=self.media, output=output, source=self.source, platform="linux/arm64",
+                    sha256=sha(raw), release_key=self.key, installer_key=installer)
+        with patch.object(verifier, "PINS", self.inventory):
+            for change in [dict(sha256="0" * 64), dict(source="a" * 40), dict(installer_key=self.key)]:
+                with self.subTest(field=next(iter(change))), self.assertRaises(ValueError):
+                    sign_release(**(args | change))
+                self.assertFalse(output.exists())
+            self.assertEqual(sign_release(**args)["catalog_sha256"], sha(raw))
+        public = root / "installer.pub"
+        subprocess.run(["openssl", "pkey", "-in", installer, "-pubout", "-out", public], check=True)
+        subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", public, "-rawin",
+                        "-in", output / "crab-actions.pyz", "-sigfile", output / "installer.sig"],
+                       capture_output=True, check=True)
 
     def test_standalone_release_is_repeatable_and_installs_without_source_or_build_inputs(self):
         # Other platforms contribute to the inventory digest but require no

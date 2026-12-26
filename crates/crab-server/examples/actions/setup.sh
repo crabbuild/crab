@@ -11,47 +11,13 @@ server=$source_dir/crates/crab-server
 example=$server/examples/actions
 verify=$source_dir/crab/scripts/release/verify_actions_catalog.py
 revision=$1
-mkdir media cells approvals
-case $(uname -m) in
-    aarch64) arch=arm64 ;;
-    x86_64) arch=x64 ;;
-esac
-
-# Use the same action sources, Node versions and installer as the Linux probes.
-cp "$server/tests/actions/install_inputs.sh" media/
-while read -r digest file; do
-    case $file in
-        node-*-linux-"$arch".tar.gz)
-            version=${file#node-}
-            url="https://nodejs.org/dist/${version%%-*}/$file" ;;
-        node-*) continue ;;
-        *)
-            name=${file%-*}
-            commit=${file##*-}
-            url="https://codeload.github.com/actions/$name/tar.gz/${commit%.tar.gz}" ;;
-    esac
-    curl -fsSL --retry 3 "$url" -o "media/$file"
-    echo "$digest  $file" >>media/archives.sha256
-done <"$server/tests/actions/inputs.sha256"
-(cd media && sha256sum --strict -c archives.sha256)
-
-for image in fence runner; do
-    docker build --target "$image" --provenance=false --sbom=false -f "$example/Dockerfile" \
-        --output "type=oci,dest=$image.tar,compression=gzip" media
-done
-mv runner.tar fence.tar media/
-manifest() {
-    tar -xOf "media/$1.tar" index.json | jq -er '.manifests | select(length == 1) | .[0].digest'
-}
-runner=$(manifest runner)
-fence=$(manifest fence)
+mkdir cells approvals
 platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
-expires=$(date -d '+7 days' +%s)
+bash "$source_dir/crab/scripts/release/build-actions-media.sh" "$revision" "$(date -d '+7 days' +%s)" candidate
+mv candidate/media .
+rmdir candidate
 openssl genpkey -algorithm ED25519 -out release.pem
 openssl pkey -in release.pem -pubout -out release.pub
-python3 -B "$verify" media --source "$revision" --platform "$platform" --prepare \
-    --runner-manifest "$runner" --image "$runner" --fence-manifest "$fence" --fence-image "$fence" \
-    --expires "$expires" >media/catalog.json
 openssl pkeyutl -sign -rawin -inkey release.pem -in media/catalog.json -out media/catalog.sig
 rm release.pem
 python3 -B "$verify" media --source "$revision" --platform "$platform" --key release.pub \
