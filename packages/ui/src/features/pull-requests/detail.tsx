@@ -1,3 +1,4 @@
+import { PullCommands } from "./commands";
 import { useItemTitle } from "@/features/repository/open-items";
 import {
   ConversationLockControl,
@@ -5,7 +6,7 @@ import {
   useConversationLock,
 } from "@/components/discussion/conversation/lock";
 import { mergeMethod } from "./merge-methods";
-import { useCallback, useEffect, useState } from "react";
+import { useRef, useCallback, useEffect, useState } from "react";
 import { OverlayVisibility } from "@/components/ui/use-overlay-state";
 import { useSubmission } from "@/components/discussion/hooks";
 import { Author } from "@/components/discussion/author";
@@ -126,6 +127,7 @@ export function PullDetail({
   codeThemes: CodeThemes;
 }) {
   const conversationLock = useConversationLock();
+  const reviewButton = useRef<HTMLButtonElement>(null);
   const [reviewDraft, setReviewDraft] = useState<ReviewDraft>();
   const [mergeJumpTick, setMergeJumpTick] = useState(0);
   const [reviewProgress, setReviewProgress] = useState<string>();
@@ -260,22 +262,25 @@ export function PullDetail({
       revision={`${reviewRevision}:${data.merge_requirements.approvals}:${data.merge_requirements.changes_requested}:${data.can_manage}:${epoch}`}
     />
   );
+  const jumpToMerge = () => setMergeJumpTick((value) => value + 1);
+  const toggleStack = () => setShowStack((value) => !value);
+  const reviewDisabled =
+    pull.loading ||
+    Boolean(pull.error) ||
+    conversationLock?.lock?.can_post === false;
   const reviewAction =
     tab === "files" &&
     !publicReader &&
     (reviewDraft?.attempt ||
       (data.branches_available && data.state === "open" && !repo.archived)) ? (
       <ReviewChanges
+        triggerRef={reviewButton}
         progress={reviewProgress}
         repo={repo}
         pull={data}
         csrf={csrf}
         refresh={refresh}
-        disabled={
-          pull.loading ||
-          Boolean(pull.error) ||
-          conversationLock?.lock?.can_post === false
-        }
+        disabled={reviewDisabled}
         draft={reviewDraft}
         onDraft={setReviewDraft}
         submission={reviewSubmission}
@@ -406,6 +411,24 @@ export function PullDetail({
                   </Button>
                 )}
                 <div className="pull-branch-actions">
+                  {!publicReader && (
+                    <PullCommands
+                      repo={repo}
+                      number={number}
+                      stack={showStack}
+                      onStack={canShowStack ? toggleStack : undefined}
+                      onReview={
+                        reviewAction &&
+                        (reviewDraft?.attempt ||
+                          (!reviewDisabled &&
+                            pendingReview.ready &&
+                            !pendingReview.pending))
+                          ? () => reviewButton.current?.click()
+                          : undefined
+                      }
+                      onMerge={jumpToMerge}
+                    />
+                  )}
                   {data.can_change_base && !repo.archived && (
                     <ChangeBase
                       repo={repo}
@@ -421,7 +444,7 @@ export function PullDetail({
                       variant="outline"
                       size="sm"
                       aria-expanded={showStack}
-                      onClick={() => setShowStack(!showStack)}
+                      onClick={toggleStack}
                     >
                       <Layers data-icon="inline-start" />
                       {showStack ? "Hide stack" : "View stack"}
@@ -503,7 +526,7 @@ export function PullDetail({
               repo={repo}
               comparison={comparison}
               tab={tab}
-              onJumpToMerge={() => setMergeJumpTick((value) => value + 1)}
+              onJumpToMerge={jumpToMerge}
             >
               {canShowDescriptionDrawer && (
                 <Button

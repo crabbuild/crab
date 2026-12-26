@@ -1,3 +1,4 @@
+import { repoHref } from "@/lib/repository-route";
 import {
   BellIcon,
   BookmarkIcon,
@@ -714,6 +715,20 @@ function NotificationRow({
         {mutation.error && <p role="alert">{mutation.error}</p>}
       </div>
       <div className="col-start-3 flex flex-wrap gap-2 sm:col-start-4 sm:justify-end">
+        {item.reason === "review_requested" && item.subject.kind === "pull" && (
+          <Button asChild variant="outline" size="sm">
+            <Link
+              href={repoHref(item.repository, {
+                view: "pulls",
+                pull: String(item.subject.number),
+                repository_id: item.repository.id,
+                pull_tab: "files",
+              })}
+            >
+              Review files
+            </Link>
+          </Button>
+        )}
         {mutation.status === 409 ? (
           <Button variant="outline" size="sm" onClick={onRefresh}>
             Refresh inbox

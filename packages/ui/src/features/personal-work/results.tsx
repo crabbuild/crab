@@ -32,7 +32,15 @@ export type WorkItem = {
 };
 export type WorkPage = { items: WorkItem[]; next: string | null };
 
-function WorkRow({ item, sort }: { item: WorkItem; sort: WorkSort }) {
+function WorkRow({
+  item,
+  sort,
+  review,
+}: {
+  review?: boolean;
+  item: WorkItem;
+  sort: WorkSort;
+}) {
   const { kind } = item;
   const label =
     item.draft && item.state === "open"
@@ -95,7 +103,7 @@ function WorkRow({ item, sort }: { item: WorkItem; sort: WorkSort }) {
           )}
         </p>
       </div>
-      <div className="col-start-2 m-0 mt-1 flex items-center gap-3 text-sm text-muted-foreground sm:col-start-3">
+      <div className="col-start-2 m-0 mt-1 flex flex-wrap items-center gap-3 text-sm text-muted-foreground sm:col-start-3">
         <p className="m-0">
           {label} ·{" "}
           {metric ? (
@@ -109,6 +117,19 @@ function WorkRow({ item, sort }: { item: WorkItem; sort: WorkSort }) {
             </>
           )}
         </p>
+        {review && (
+          <Button asChild variant="outline" size="sm">
+            <Link
+              href={repoHref(repository, {
+                ...location,
+                repository_id: repository.id,
+                pull_tab: "files",
+              })}
+            >
+              Review files
+            </Link>
+          </Button>
+        )}
         {!metric && item.comments !== undefined && item.comments > 0 && (
           <span
             className="inline-flex items-center gap-1 text-xs text-muted-foreground"
@@ -128,6 +149,7 @@ export function WorkResults({
   after,
   href,
   emptyMessage,
+  review,
   sort = "created",
 }: {
   result: ReturnType<typeof useRequest<WorkPage>>;
@@ -135,6 +157,7 @@ export function WorkResults({
   href: (after?: string) => string;
   emptyMessage: string;
   sort?: WorkSort;
+  review?: boolean;
 }) {
   return (
     <>
@@ -150,6 +173,7 @@ export function WorkResults({
                   <WorkRow
                     key={`${item.repository.id}:${item.kind}:${item.number}`}
                     sort={sort}
+                    review={review}
                     item={item}
                   />
                 ))}

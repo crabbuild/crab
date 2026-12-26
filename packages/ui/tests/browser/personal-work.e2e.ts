@@ -71,6 +71,19 @@ test("personal work filters, pages, and recovers a changed access scope on mobil
   await expect(
     page.getByRole("navigation", { name: "Work state" }),
   ).toHaveCount(0);
+  const filter = page.getByRole("searchbox", {
+    name: "Filter requests on this page",
+  });
+  await filter.fill("unknown");
+  await expect(page.getByText("No requests match this filter.")).toBeVisible();
+  await filter.fill("#7");
+  await expect(
+    page.getByRole("link", { name: "Review files" }),
+  ).toHaveAttribute("href", "/team/service/pull/7/files?repository_id=" + id);
+  await expect(
+    page.getByRole("link", { name: "Unread review requests" }),
+  ).toHaveAttribute("href", /reason=review_requested/);
+  await expectNoAccessibilityViolations(page);
   await page.getByRole("link", { name: "Next page" }).click();
   await expect(page.getByRole("alert")).toContainText("This list changed");
   await page.getByRole("link", { name: "First page" }).click();

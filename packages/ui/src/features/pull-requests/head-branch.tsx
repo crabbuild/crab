@@ -1,3 +1,5 @@
+import { Link } from "@/components/navigation/link";
+import { repoHref } from "@/lib/repository-route";
 import { useEffect, useState } from "react";
 import { Failure } from "@/components/discussion/failure";
 import { useSubmission } from "@/components/discussion/hooks";
@@ -45,6 +47,7 @@ export function HeadBranch({
     branch: string;
     commit: string;
     action: Action["action"];
+    children?: number[];
   }>();
   const route = `pulls/${pull.number}/head-branch`;
   const state = useRequest<{
@@ -77,13 +80,14 @@ export function HeadBranch({
       },
     );
     if (result) {
-      setSaved({ ...result, action: input.action });
+      setSaved({ ...result, action: input.action, children: retarget?.pulls });
       setConfirm(undefined);
       state.retry();
       onChanged();
     }
   }
 
+  const children = available?.retarget?.pulls ?? saved?.children;
   if (!available && !confirm && !saved) return null;
 
   return (
@@ -105,6 +109,31 @@ export function HeadBranch({
           )}
           .
         </p>
+      )}
+      {!!children?.length && (
+        <nav
+          aria-label="Dependent pull requests"
+          className="flex flex-wrap items-center gap-2 text-sm"
+        >
+          <span>
+            {available?.retarget
+              ? "Still targeting " + name
+              : "Check the new base"}
+          </span>
+          {children.map((number) => (
+            <Button key={number} variant="outline" size="sm" asChild>
+              <Link
+                href={repoHref(source, {
+                  view: "pulls",
+                  pull: String(number),
+                  stack: "1",
+                })}
+              >
+                Review #{number}
+              </Link>
+            </Button>
+          ))}
+        </nav>
       )}
       {available?.action === "restore" && (
         <div className="flex flex-wrap items-center gap-3">
