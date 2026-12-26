@@ -35,7 +35,8 @@ ingress is the only supported public path. The chart never exposes management
 port 8789 through a Service or ingress. The default NetworkPolicy admits public
 traffic only on the named `http` port. It admits management traffic between
 Crab Pods with the chart selector; metrics scraping requires an additional
-explicit source.
+explicit source. The optional [Actions profile](actions.md) also admits private
+runner IPs on the management port for staging.
 
 ## Prepare the platform
 

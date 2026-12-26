@@ -21,6 +21,12 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "crab-server.selectorLabels" . | nindent 14 }}
+        {{- if .Values.actions.enabled }}
+        {{- range .Values.actions.runnerCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- end }}
     {{- with .Values.networkPolicy.publicIngressFrom }}
     - ports:
         - port: http

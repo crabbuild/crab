@@ -57,6 +57,11 @@ spec:
         - name: secrets
           mountPath: /run/secrets/crab
           readOnly: true
+        {{- if .Values.actions.enabled }}
+        - name: actions-approvals
+          mountPath: /etc/crab/actions-approvals
+          readOnly: true
+        {{- end }}
         - name: scratch
           mountPath: /var/lib/crab/tmp
         # The probe opens the native catalog and needs a writable Cellar data directory.
@@ -96,6 +101,13 @@ spec:
                 - key: {{ .Values.secrets.stateKeyKey }}
                   path: state-key
           {{- include "crab-server.peerSecretProjection" . | nindent 10 }}
+    {{- if .Values.actions.enabled }}
+          {{- include "crab-server.actionsProjection" . | nindent 10 }}
+    - name: actions-approvals
+      configMap:
+        name: {{ required "actions.approvalsConfigMap is required" .Values.actions.approvalsConfigMap | quote }}
+        defaultMode: 0440
+    {{- end }}
     - name: scratch
       emptyDir:
         sizeLimit: 256Mi

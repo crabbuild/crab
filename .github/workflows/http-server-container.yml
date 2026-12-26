@@ -1057,6 +1057,8 @@ jobs:
           "${RUNNER_TEMP}/crab-process-tools/bin/python" -m pip install --requirement crates/crab-server/tests/process-requirements.txt
           echo "${RUNNER_TEMP}/crab-process-tools/bin" >> "$GITHUB_PATH"
           echo "KUBECONFIG=${RUNNER_TEMP}/crab-kind-kubeconfig" >> "$GITHUB_ENV"
+      - name: Validate remote Actions enrollment for API and storage pods
+        run: python3 crates/crab-server/tests/test_actions_helm.py
       - name: Create isolated three-node Kubernetes cluster
         run: |
           docker run --rm --user 0 --network none --read-only \

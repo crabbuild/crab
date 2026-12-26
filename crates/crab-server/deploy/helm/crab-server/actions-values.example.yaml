@@ -1,0 +1,14 @@
+# Replace all placeholders with the independently verified staging release.
+nodeSelector:
+  kubernetes.io/arch: arm64
+
+actions:
+  enabled: true
+  slots: 1
+  serverSource: "<40 lowercase hex characters>"
+  releaseKey: "<64 lowercase hex characters>"
+  issuer: "<64 lowercase hex characters>"
+  existingSecret: crab-actions-release
+  approvalsConfigMap: crab-actions-plans
+  runnerCIDRs:
+    - 10.0.0.10/32
