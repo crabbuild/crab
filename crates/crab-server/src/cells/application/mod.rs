@@ -874,7 +874,12 @@ fn enforce_foreign_keys(storage: &Storage) -> Result<()> {
 
 fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
     #[cfg(test)]
-    if request.target == Address::Billing && request.operation == billing::batch::SUBMIT {
+    // Read and mutation IDs occupy separate spaces. A recovery lookup can
+    // have the same number as the test reservation envelope.
+    if request.target == Address::Billing
+        && request.mutation.is_some()
+        && request.operation == billing::batch::SUBMIT
+    {
         // Each member goes through the ordinary replay path. Persisting another
         // receipt for the grouping would couple retries to one particular batch.
         return billing::batch::apply(context, request, execute_one);

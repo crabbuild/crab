@@ -47,7 +47,7 @@ pub(in crate::cells) fn apply(
     execute: impl Fn(&mut Transaction<'_>, Request, bool) -> Result<Reply>,
 ) -> Result<Reply> {
     let items: Vec<Item> = serde_json::from_value(request.input)?;
-    if items.is_empty() || items.len() > LIMIT || request.mutation.is_none() {
+    if items.is_empty() || items.len() > LIMIT {
         return Err(Error::Invalid("invalid reservation batch"));
     }
     let mut replies = Vec::with_capacity(items.len());
