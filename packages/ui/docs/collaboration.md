@@ -97,6 +97,20 @@ Choose **Show comment** before copying hidden Markdown or editing it.
 Review version conflicts before saving. Escape dismisses menus. Return focus
 from moderation to the menu or hidden-comment disclosure.
 
+## Open a pull request
+
+1. Choose **New pull request**. Check the base, compare branch and commit
+   IDs. Use **Swap base and compare branches** to reverse a comparison
+   within the same repository. Your title and description stay in place.
+2. Check the file counts. **Review diff** moves to the changes and
+   **Back to form** returns to the proposal.
+3. Write a title or choose **Use title** to start from the last part of
+   the branch name. Add a description and select **Ready for review**
+   or **Draft** before submitting.
+
+If a branch moves while your draft is saved, review the new changes
+and choose **Use reviewed comparison** before submitting.
+
 ## Review a pull request
 
 ### Find the next step on a pull request

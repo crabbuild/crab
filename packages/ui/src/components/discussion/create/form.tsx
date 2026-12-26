@@ -1,5 +1,5 @@
 import type { AttachmentDraft } from "../attachment-draft";
-import type { FormEventHandler, ReactNode } from "react";
+import { useRef, type FormEventHandler, type ReactNode } from "react";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,7 @@ export function CreationForm({
   recovering,
   rejected,
   onReview,
+  suggestedTitle,
   descriptionBefore,
   descriptionHint,
   descriptionFields,
@@ -44,12 +45,14 @@ export function CreationForm({
   recovering: boolean;
   rejected: boolean;
   onReview: () => void;
+  suggestedTitle?: string;
   descriptionBefore?: ReactNode;
   descriptionHint?: ReactNode;
   descriptionFields?: ReactNode;
   metadataFields?: ReactNode;
   children: ReactNode;
 }) {
+  const titleInput = useRef<HTMLInputElement>(null);
   const actions = (
     <div className="flex flex-wrap items-center gap-2">{children}</div>
   );
@@ -69,15 +72,36 @@ export function CreationForm({
         <div className="min-w-0">
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="discussion-title" className="font-semibold">
-                <span>
-                  Title
-                  <span className="field-required" aria-hidden="true">
-                    *
+              <div className="flex min-w-0 items-center gap-3">
+                <FieldLabel
+                  htmlFor="discussion-title"
+                  className="font-semibold"
+                >
+                  <span>
+                    Title
+                    <span className="field-required" aria-hidden="true">
+                      *
+                    </span>
                   </span>
-                </span>
-              </FieldLabel>
+                </FieldLabel>
+                {suggestedTitle && !title && !disabled && (
+                  <Button
+                    variant="link"
+                    size="xs"
+                    className="min-w-0 shrink px-0 text-info-foreground"
+                    onClick={() => {
+                      onTitle(suggestedTitle);
+                      titleInput.current?.focus();
+                    }}
+                  >
+                    <span className="truncate">
+                      Use title “{suggestedTitle}”
+                    </span>
+                  </Button>
+                )}
+              </div>
               <Input
+                ref={titleInput}
                 id="discussion-title"
                 autoFocus
                 required

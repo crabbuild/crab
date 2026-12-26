@@ -17,6 +17,16 @@ describe("discussion Markdown", () => {
     expect(html).not.toMatch(/<script|onerror=|javascript:/i);
   });
 
+  it("names task checkboxes from their own Markdown, excluding nested tasks", () => {
+    const html = renderToStaticMarkup(
+      <DiscussionMarkdown>
+        {"- [x] Verify **search**\n  - [ ] Run `tests`"}
+      </DiscussionMarkdown>,
+    );
+    expect(html).toContain('aria-label="Verify search"');
+    expect(html).toContain('aria-label="Run tests"');
+  });
+
   it("presents external images as explicit links without loading third-party image requests", () => {
     const html = renderToStaticMarkup(
       <DiscussionMarkdown>

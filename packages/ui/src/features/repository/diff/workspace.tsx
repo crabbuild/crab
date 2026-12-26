@@ -1,6 +1,6 @@
 import { PaneResizer } from "@/components/layout/pane-resizer";
 import { useWorkspaceHeight } from "@/components/layout/use-workspace-height";
-import { Badge } from "@/components/ui/badge";
+import { ChangeBreakdown } from "./breakdown";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -191,18 +191,6 @@ export function ChangeWorkspace({
     }
     return undefined;
   }, [activeIndex, isViewed, visible]);
-  const counts = useMemo(() => {
-    if (reviewWorkspace) return null;
-    let added = 0;
-    let deleted = 0;
-    let modified = 0;
-    for (const file of changes) {
-      if (file.kind === "Added") added += 1;
-      else if (file.kind === "Deleted") deleted += 1;
-      else modified += 1;
-    }
-    return { added, modified, deleted };
-  }, [changes, reviewWorkspace]);
   const tracksScroll = review !== undefined && viewMode === "all";
   const renderedFiles = useMemo(
     () => (viewMode === "all" ? visible.slice(0, renderLimit) : visible),
@@ -622,22 +610,7 @@ export function ChangeWorkspace({
             )}
           </>
         )}
-        {counts && (
-          <div
-            className="change-workspace-breakdown"
-            aria-label="Change summary"
-          >
-            {counts.added > 0 && (
-              <Badge variant="success">{counts.added} added</Badge>
-            )}
-            {counts.modified > 0 && (
-              <Badge variant="secondary">{counts.modified} modified</Badge>
-            )}
-            {counts.deleted > 0 && (
-              <Badge variant="destructive">{counts.deleted} deleted</Badge>
-            )}
-          </div>
-        )}
+        {!reviewWorkspace && <ChangeBreakdown changes={changes} />}
         {!treeOpen && (!review || !phone || query) && (
           <div className="change-filter-inline">
             <SearchIcon aria-hidden="true" size={14} />

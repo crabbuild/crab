@@ -67,11 +67,28 @@ function safeMarkdownHtml() {
   };
 }
 
-function markdownAlerts() {
+function taskText(node: RootContent): string {
+  if (node.type === "text") return node.value;
+  // A nested checklist has its own labels, separate from the parent task.
+  if (node.type !== "element" || node.tagName === "ul" || node.tagName === "ol")
+    return "";
+  if (node.tagName === "img") return String(node.properties.alt ?? "");
+  return node.children.map(taskText).join("");
+}
+
+function markdownSemantics() {
   return (root: Root) => {
     function visit(parent: Root | Element) {
       for (const node of parent.children) {
         if (node.type === "element") visit(node);
+        if (
+          node.type === "element" &&
+          node.tagName === "input" &&
+          node.properties.type === "checkbox" &&
+          parent.type === "element"
+        ) {
+          node.properties.ariaLabel = taskText(parent).trim() || "Task";
+        }
         if (node.type === "element" && node.tagName === "blockquote") {
           const paragraph = node.children.find(
             (child) => child.type !== "text" || child.value.trim(),
@@ -286,7 +303,7 @@ export function MarkdownRenderer({
           defaultRehypePlugins.raw,
           defaultRehypePlugins.sanitize,
           defaultRehypePlugins.undoubleClobberPrefix,
-          markdownAlerts,
+          markdownSemantics,
           ...rehypePlugins,
         ]}
         components={{ ...semanticEmphasis, ...components }}
