@@ -50,6 +50,10 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": { target: "http://127.0.0.1:8788", changeOrigin: false },
+      "/-/playground.json": {
+        target: "http://127.0.0.1:8788",
+        changeOrigin: false,
+      },
       "/auth": { target: "http://127.0.0.1:8788", changeOrigin: false },
     },
   },

@@ -115,7 +115,11 @@ a clone of **models**, run `git lfs pull` and `python3 evaluate.py`. The evaluat
 reads both weight matrices and checks its predictions against `metrics.json`.
 It uses only the Python standard library.
 
-To repeat the walkthrough, run the following while Playground is running.
+Use **Playground settings** on the dashboard for commands scoped to the
+current Compose project. If the project is unknown, match the port in
+`docker compose ls` before stopping or replaying a stack.
+
+To repeat the walkthrough on the default `crab-demo` project, run the following.
 It creates a fresh owner with four new repositories. Previous work stays
 intact. Each replay uses additional storage. Refresh the dashboard afterward.
 

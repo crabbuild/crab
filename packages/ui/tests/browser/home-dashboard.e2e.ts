@@ -1214,6 +1214,7 @@ test("Playground preserves older walkthroughs and scopes answers to a replay", a
       json: {
         owner,
         field_guide,
+        project: field_guide ? "my-lab" : undefined,
         version: "local",
         started_at: 1,
         free_kib: 1,
@@ -1251,8 +1252,14 @@ test("Playground preserves older walkthroughs and scopes answers to a replay", a
   await expect(guide).toContainText("1 of 5 complete");
   await expect(guide.getByRole("tablist")).toHaveCount(0);
 
+  await guide.getByText("Playground settings").click();
+  await expect(guide).toContainText("Project unavailable");
+  await expect(guide).not.toContainText("docker compose -p");
   field_guide = true;
   await page.reload();
+  await guide.getByText("Playground settings").click();
+  await expect(guide).toContainText("docker compose -p my-lab down");
+  await expect(guide).not.toContainText("crab-demo");
   const data = guide.getByRole("tab", { name: /Data ·/ });
   await data.click();
   const input = guide.getByRole("textbox", { name: /lack a temperature/ });

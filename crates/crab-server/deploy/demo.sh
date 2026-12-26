@@ -208,9 +208,11 @@ if [[ ! -s "$snapshot" || -f "$state/demo-pending" ]]; then
 fi
 # Report the shared filesystem at startup without scanning repository contents.
 read -r used available < <(df -Pk "$state" | awk 'END {print $3, $4}')
-jq -n --arg owner "$owner" --arg version "$(crab-server --version)" \
+# Estimate only the bundled inputs. Object history and metadata vary by run.
+sample_bytes=$(du -sb "$samples" | cut -f1)
+jq -n --argjson sample_bytes "$sample_bytes" --arg project "${COMPOSE_PROJECT_NAME:-}" --arg owner "$owner" --arg version "$(crab-server --version)" \
     --argjson field_guide "$field_guide" --argjson used "$used" --argjson available "$available" \
-    '{owner:$owner,field_guide:$field_guide,version:$version,used_kib:$used,free_kib:$available,started_at:now}' >"$snapshot.tmp"
+    '{project:$project,sample_bytes:$sample_bytes,owner:$owner,field_guide:$field_guide,version:$version,used_kib:$used,free_kib:$available,started_at:now}' >"$snapshot.tmp"
 mv "$snapshot.tmp" "$snapshot"
 rm -f "$state/demo-pending"
 touch "$state/demo-created"
