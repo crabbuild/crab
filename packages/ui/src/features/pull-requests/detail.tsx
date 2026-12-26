@@ -128,6 +128,7 @@ export function PullDetail({
   const conversationLock = useConversationLock();
   const [reviewDraft, setReviewDraft] = useState<ReviewDraft>();
   const [mergeJumpTick, setMergeJumpTick] = useState(0);
+  const [reviewProgress, setReviewProgress] = useState<string>();
   const [filesCount, setFilesCount] = useState<number>();
   const [commitsCount, setCommitsCount] = useState<string>();
   const [showDescriptionPanel, setShowDescriptionPanel] = useState(false);
@@ -265,6 +266,7 @@ export function PullDetail({
     (reviewDraft?.attempt ||
       (data.branches_available && data.state === "open" && !repo.archived)) ? (
       <ReviewChanges
+        progress={reviewProgress}
         repo={repo}
         pull={data}
         csrf={csrf}
@@ -620,6 +622,7 @@ export function PullDetail({
                       suggestions={suggestions}
                       pendingComments={pendingComments}
                       onFilesCount={setFilesCount}
+                      onProgress={setReviewProgress}
                       showDescriptionPanel={showDescriptionPanel}
                       onCloseDescriptionPanel={() =>
                         setShowDescriptionPanel(false)

@@ -23,7 +23,11 @@ import {
 } from "@pierre/diffs";
 import { FileDiff, type FileDiffOptions } from "@pierre/diffs/react";
 import { CheckIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  MessageSquareTextIcon,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DiffReviewState,
@@ -39,6 +43,34 @@ import { diffIgnoringWhitespace } from "./whitespace";
 type DiffAnnotation =
   | { kind: "thread"; thread: InlineDiffThread }
   | { kind: "selection"; selection: DiffSelection };
+
+// The light syntax palette assumes a white page. Keep tokens legible on
+// the stronger backgrounds used for changes within a line.
+const reviewContrast = `
+[data-line-type^="change-"] span[style*="--diffs-token-light"] {
+  color: color-mix(in srgb, var(--diffs-token-light) 80%, black);
+}`;
+
+function enableContextButtons(container: HTMLElement) {
+  // Pierre renders clickable divs inside the shadow root for hidden lines.
+  container.shadowRoot
+    ?.querySelectorAll<HTMLElement>("[data-expand-button]")
+    .forEach((button) => {
+      if (!button.textContent?.trim()) {
+        button.ariaLabel = button.hasAttribute("data-expand-up")
+          ? "Show first hidden lines"
+          : button.hasAttribute("data-expand-down")
+            ? "Show last hidden lines"
+            : "Expand unchanged lines";
+      }
+      button.tabIndex = 0;
+      button.onkeydown = (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        button.click();
+      };
+    });
+}
 
 function isMarkdownPath(path: string) {
   return /\.(?:md|markdown)$/i.test(path);
@@ -198,9 +230,13 @@ export function DiffView({
       onPostRender: (node, _instance, phase) => {
         if (phase === "unmount") return;
         enableCodeKeyboardScroll(node);
+        enableContextButtons(node);
         completeReviewJump.current?.();
       },
-      ...(commentHighlightCss ? { unsafeCSS: commentHighlightCss } : {}),
+      unsafeCSS:
+        review && theme === "light"
+          ? reviewContrast + (commentHighlightCss ?? "")
+          : commentHighlightCss,
       ...(review
         ? {
             enableLineSelection: true,
@@ -314,6 +350,21 @@ export function DiffView({
     if (filteredDiff && !revealWhitespace) return filteredDiff;
     return files ? parseDiffFromFile(files.oldFile, files.newFile) : undefined;
   }, [files, filteredDiff, revealWhitespace]);
+  const openThreads = fileThreads.filter((thread) => !thread.resolved);
+  const openThread = openThreads[0];
+  // Hunk counts include context. Only count the changed lines of the
+  // rendered patch so whitespace filtering and thread reveals agree.
+  const stats = useMemo(() => {
+    if (!review || !renderedDiff || !complete || previewing || isCollapsed)
+      return;
+    let added = 0,
+      removed = 0;
+    for (const hunk of renderedDiff.hunks) {
+      added += hunk.additionLines;
+      removed += hunk.deletionLines;
+    }
+    if (added || removed) return { added, removed };
+  }, [!!review, renderedDiff, complete, previewing, isCollapsed]);
   return (
     <section
       ref={panel}
@@ -353,7 +404,9 @@ export function DiffView({
               )}
             </Button>
           )}
-          <h4 id={`${id}-heading`}>{change.path}</h4>
+          <h4 title={change.path} id={`${id}-heading`}>
+            {change.path}
+          </h4>
           <Button
             type="button"
             variant="ghost"
@@ -378,13 +431,41 @@ export function DiffView({
             )}
           </Button>
           <Badge variant={changeVariant(change.kind)}>{change.kind}</Badge>
-          {change.old?.mode !== change.new?.mode && (
-            <code>
-              {change.old?.mode ?? "—"} → {change.new?.mode ?? "—"}
-            </code>
+          {stats && (
+            <span
+              className="diff-line-counts"
+              role="img"
+              aria-label={`Lines added: ${stats.added}, lines removed: ${stats.removed}`}
+            >
+              {!!stats.added && (
+                <span className="text-success">+{stats.added}</span>
+              )}
+              {!!stats.removed && (
+                <span className="text-destructive">−{stats.removed}</span>
+              )}
+            </span>
           )}
+          {change.old?.mode !== change.new?.mode &&
+            (!review || (change.old && change.new)) && (
+              <code>
+                {change.old?.mode ?? "—"} → {change.new?.mode ?? "—"}
+              </code>
+            )}
         </div>
         <div className="diff-file-actions">
+          {review && openThread && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="diff-open-thread"
+              aria-label={`Jump to open conversation in ${change.path}`}
+              onClick={() => review.onThreadSelected(openThread)}
+            >
+              <MessageSquareTextIcon aria-hidden="true" />
+              {openThreads.length}
+              {review.fileSummaryPartial ? "+" : ""} open
+            </Button>
+          )}
           <Button
             asChild
             variant="ghost"

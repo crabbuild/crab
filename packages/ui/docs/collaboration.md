@@ -147,6 +147,23 @@ hit a limit. See the [navigation tests](../tests/browser/pulls/stack.e2e.ts).
 
 ### Review changes
 
+In **Files changed**, choose **Focus mode** to review one file at a time.
+**Mark viewed & next** saves your progress before advancing. Select
+**Unviewed** or **Viewed** above the file tree to narrow the list. You can
+also filter by path. A changed revision of a file needs review again.
+
+Use **J** and **K** for the next and previous visible files. **U** skips
+to the next unviewed file. Shortcuts pause while you type. The green and red
+line counts reflect the displayed diff, including the whitespace setting.
+
+Select the open conversation count on a file to jump to its first loaded
+open thread. Use the arrows in the toolbar to navigate across files.
+Select a line and choose **Add to review** to save private feedback.
+**Review changes** shows the current progress and pending comments before
+you submit.
+
+#### Review permissions and code owners
+
 - Choose eligible people or teams in **Reviewers**. Team rows show pending
   requests or link to reviews. Both kinds use the same inbox.
 - Enable owner approval under **Settings → Branches**. Ready pull requests

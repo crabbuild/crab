@@ -16,6 +16,8 @@ import { type CodeThemes } from "@/lib/code-theme";
 import { useMediaQuery } from "@/lib/media-query";
 import {
   CheckIcon,
+  FocusIcon,
+  ListEndIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ChevronsDownUpIcon,
@@ -29,6 +31,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -82,12 +85,16 @@ export function ChangeWorkspace({
   const toolbarEl = useRef<HTMLDivElement>(null);
   const heading = `${idPrefix}changed-files-heading`;
   const scope = review?.preferenceScope ?? "comparison";
+  const phone = useMediaQuery("(max-width: 640px)");
   const [treeOpen, setTreeOpen] = useState(true);
+  const reviewWorkspace = !!review && fullScreen;
   const [treePaneWidth, setTreePaneWidth] = useState(DEFAULT_CHANGE_TREE_WIDTH);
   const [contextBarHeight, setContextBarHeight] = useState(45);
   const [selectedPath, setSelectedPath] = useState<string>();
   const [query, setQuery] = useState("");
-  const [hideViewed, setHideViewed] = useState(false);
+  const [fileFilter, setFileFilter] = useState<"all" | "unviewed" | "viewed">(
+    "all",
+  );
   const [renderLimit, setRenderLimit] = useState(ALL_FILES_BATCH_SIZE);
   const [collapseOverrides, setCollapseOverrides] = useState<
     Record<string, boolean>
@@ -146,14 +153,19 @@ export function ChangeWorkspace({
     review?.target === dismissedTarget ? undefined : review?.target;
   const revealedPath = target?.pathHex;
   const isViewed = review?.isViewed;
-  const baseFiles = useMemo(
-    () =>
-      changes.filter(
-        (file) =>
-          file.path_hex === revealedPath || !(hideViewed && isViewed?.(file)),
-      ),
-    [changes, hideViewed, isViewed, revealedPath],
+  const viewedCount = useMemo(
+    () => (isViewed ? changes.filter(isViewed).length : 0),
+    [changes, isViewed],
   );
+  const baseFiles = useMemo(() => {
+    if (!isViewed || fileFilter === "all") return changes;
+    // A direct thread link must still reveal its file through a progress filter.
+    return changes.filter(
+      (file) =>
+        file.path_hex === revealedPath ||
+        isViewed(file) === (fileFilter === "viewed"),
+    );
+  }, [changes, fileFilter, isViewed, revealedPath]);
   const needle = query.trim().toLowerCase();
   const visible = useMemo(
     () =>
@@ -165,13 +177,10 @@ export function ChangeWorkspace({
       ),
     [baseFiles, needle, revealedPath],
   );
-  const filtered = Boolean(needle || hideViewed);
-  const activePath = visible.some((file) => file.path === selectedPath)
-    ? selectedPath
-    : visible[0]?.path;
+  const filtered = Boolean(needle || fileFilter !== "all");
   const activeIndex = Math.max(
     0,
-    visible.findIndex((file) => file.path === activePath),
+    visible.findIndex((file) => file.path === selectedPath),
   );
   const activeChange = visible[activeIndex];
   const nextUnviewed = useMemo(() => {
@@ -183,6 +192,7 @@ export function ChangeWorkspace({
     return undefined;
   }, [activeIndex, isViewed, visible]);
   const counts = useMemo(() => {
+    if (reviewWorkspace) return null;
     let added = 0;
     let deleted = 0;
     let modified = 0;
@@ -192,7 +202,7 @@ export function ChangeWorkspace({
       else modified += 1;
     }
     return { added, modified, deleted };
-  }, [changes]);
+  }, [changes, reviewWorkspace]);
   const tracksScroll = review !== undefined && viewMode === "all";
   const renderedFiles = useMemo(
     () => (viewMode === "all" ? visible.slice(0, renderLimit) : visible),
@@ -206,9 +216,11 @@ export function ChangeWorkspace({
       pane.scrollTo({ top: 0 });
       return;
     }
-    const toolbarBottom =
-      toolbarEl.current?.getBoundingClientRect().bottom ??
-      contextBarHeight + 44;
+    // On narrow screens the toolbar scrolls away with the file tree.
+    const toolbarBottom = Math.max(
+      contextBarHeight,
+      toolbarEl.current?.getBoundingClientRect().bottom ?? 0,
+    );
     const paneTop = pane.getBoundingClientRect().top;
     if (paneTop < toolbarBottom) {
       window.scrollTo({
@@ -229,14 +241,14 @@ export function ChangeWorkspace({
     resetView();
   }
 
-  function updateViewed(hidden: boolean) {
-    setHideViewed(hidden);
+  function updateViewed(filter: typeof fileFilter) {
+    setFileFilter(filter);
     resetView();
   }
 
   function clearFilters() {
     setQuery("");
-    setHideViewed(false);
+    setFileFilter("all");
     resetView();
   }
 
@@ -247,8 +259,10 @@ export function ChangeWorkspace({
     const updateSelection = () => {
       frame = 0;
       const anchorTop = fullScreen
-        ? (toolbarEl.current?.getBoundingClientRect().bottom ??
-          contextBarHeight + 44)
+        ? Math.max(
+            contextBarHeight,
+            toolbarEl.current?.getBoundingClientRect().bottom ?? 0,
+          )
         : pane.getBoundingClientRect().top;
       // Panels are in file order. Find the last one at the top of the pane
       // without measuring every mounted panel each time the reviewer scrolls.
@@ -265,7 +279,21 @@ export function ChangeWorkspace({
           end = middle;
         }
       }
-      setSelectedPath(renderedFiles[Math.max(0, start - 1)].path);
+      // Near the end of the page short files cannot reach the top. Keep
+      // explicit navigation to one of those files until it leaves the viewport.
+      const anchored = renderedFiles[Math.max(0, start - 1)];
+      const atEnd =
+        fullScreen &&
+        pane.getBoundingClientRect().bottom <= window.innerHeight + 1;
+      setSelectedPath((current) => {
+        if (atEnd && current) {
+          const index = renderedFiles.findIndex(
+            (file) => file.path === current,
+          );
+          if (index >= start) return current;
+        }
+        return anchored.path;
+      });
     };
     const onScroll = () => {
       if (frame) return;
@@ -300,6 +328,18 @@ export function ChangeWorkspace({
         });
         return true;
       }
+      if (reviewWorkspace) {
+        // Use the actual sticky toolbar height. scrollIntoView also applies
+        // document scroll padding and can leave the previous file selected.
+        const inset =
+          contextBarHeight +
+          (phone ? 0 : (toolbarEl.current?.offsetHeight ?? 0));
+        window.scrollBy({
+          top: panel.getBoundingClientRect().top - inset - 12,
+          behavior: "instant",
+        });
+        return true;
+      }
       // Stacked narrow layouts scroll the page instead of the pane; without this
       // the selected diff stays off-screen below the 240px file tree.
       panel.scrollIntoView({
@@ -310,7 +350,7 @@ export function ChangeWorkspace({
       });
       return true;
     },
-    [idPrefix],
+    [idPrefix, reviewWorkspace, phone, contextBarHeight],
   );
 
   useEffect(() => {
@@ -376,6 +416,54 @@ export function ChangeWorkspace({
     else scrollDiffPaneToTop();
   }
 
+  function changeMode(next: "single" | "all") {
+    if (next === viewMode) return;
+    if (reviewWorkspace && next === "all" && activeChange) {
+      // A focused file may be outside the last batch rendered in All files.
+      pendingScrollHex.current = activeChange.path_hex;
+      setRenderLimit((limit) => Math.max(limit, activeIndex + 1));
+    }
+    setViewPreference(next);
+    if (reviewWorkspace && next === "single") scrollDiffPaneToTop();
+  }
+
+  const moveFile = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      !workspaceEl?.getClientRects().length ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      !(event.target instanceof HTMLElement) ||
+      (event.target !== document.body &&
+        event.target !== workspaceEl.closest("main") &&
+        (!workspaceEl.contains(event.target) ||
+          !event.target.matches(
+            ".change-workspace-toolbar button, .diff-file-nav button, .review-file-filters button",
+          ))) ||
+      document.querySelector('[role="dialog"], [role="menu"]')
+    )
+      return;
+    const next =
+      event.key === "u"
+        ? nextUnviewed
+        : visible[activeIndex + (event.key === "j" ? 1 : -1)];
+    if (!next) return;
+    event.preventDefault();
+    selectFile(next);
+  });
+  useEffect(() => {
+    if (!reviewWorkspace) return;
+    function handle(event: KeyboardEvent) {
+      if (event.key === "j" || event.key === "k" || event.key === "u")
+        moveFile(event);
+    }
+    document.addEventListener("keydown", handle);
+    return () => document.removeEventListener("keydown", handle);
+  }, [reviewWorkspace]);
+
   const allExpanded =
     renderedFiles.length > 0 &&
     renderedFiles.every(
@@ -417,25 +505,31 @@ export function ChangeWorkspace({
             type="button"
             variant="outline"
             size="sm"
+            title="Previous file"
             disabled={activeIndex <= 0}
             onClick={() =>
               activeIndex > 0 && selectFile(visible[activeIndex - 1], false)
             }
           >
             <ChevronLeftIcon aria-hidden="true" />
-            Previous file
+            <span className={reviewWorkspace ? "sr-only" : undefined}>
+              Previous file
+            </span>
           </Button>
           <Button
             type="button"
             variant="outline"
             size="sm"
+            title="Next file"
             disabled={activeIndex >= visible.length - 1}
             onClick={() =>
               activeIndex < visible.length - 1 &&
               selectFile(visible[activeIndex + 1], false)
             }
           >
-            Next file
+            <span className={reviewWorkspace ? "sr-only" : undefined}>
+              Next file
+            </span>
             <ChevronRightIcon aria-hidden="true" />
           </Button>
           {isViewed && (
@@ -480,7 +574,13 @@ export function ChangeWorkspace({
           aria-label={treeOpen ? "Hide file tree" : "Show file tree"}
           aria-pressed={!treeOpen}
           title={treeOpen ? "Hide file tree" : "Show file tree"}
-          onClick={() => setTreeOpen((open) => !open)}
+          onClick={() => {
+            setTreeOpen(!treeOpen);
+            if (!treeOpen && phone)
+              requestAnimationFrame(() =>
+                workspaceEl?.scrollIntoView({ block: "start" }),
+              );
+          }}
         >
           {treeOpen ? (
             <PanelLeftCloseIcon aria-hidden="true" />
@@ -491,18 +591,54 @@ export function ChangeWorkspace({
         <h3 id={heading} className="change-workspace-count">
           {changes.length} changed {changes.length === 1 ? "file" : "files"}
         </h3>
-        <div className="change-workspace-breakdown" aria-label="Change summary">
-          {counts.added > 0 && (
-            <Badge variant="success">{counts.added} added</Badge>
-          )}
-          {counts.modified > 0 && (
-            <Badge variant="secondary">{counts.modified} modified</Badge>
-          )}
-          {counts.deleted > 0 && (
-            <Badge variant="destructive">{counts.deleted} deleted</Badge>
-          )}
-        </div>
-        {!treeOpen && (
+        {review && changes.length > 1 && (
+          <>
+            <Button
+              variant={viewMode === "single" ? "secondary" : "outline"}
+              size="sm"
+              aria-pressed={viewMode === "single"}
+              className="review-focus"
+              title="Review one file at a time"
+              onClick={() =>
+                changeMode(viewMode === "single" ? "all" : "single")
+              }
+            >
+              <FocusIcon aria-hidden="true" />
+              Focus mode
+            </Button>
+            {viewMode === "all" && isViewed && (
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="Next unviewed"
+                aria-keyshortcuts="u"
+                title="Next unviewed (U)"
+                disabled={!nextUnviewed}
+                onClick={() => nextUnviewed && selectFile(nextUnviewed)}
+              >
+                <ListEndIcon aria-hidden="true" />{" "}
+                <span className="max-sm:sr-only">Next unviewed</span>
+              </Button>
+            )}
+          </>
+        )}
+        {counts && (
+          <div
+            className="change-workspace-breakdown"
+            aria-label="Change summary"
+          >
+            {counts.added > 0 && (
+              <Badge variant="success">{counts.added} added</Badge>
+            )}
+            {counts.modified > 0 && (
+              <Badge variant="secondary">{counts.modified} modified</Badge>
+            )}
+            {counts.deleted > 0 && (
+              <Badge variant="destructive">{counts.deleted} deleted</Badge>
+            )}
+          </div>
+        )}
+        {!treeOpen && (!review || !phone || query) && (
           <div className="change-filter-inline">
             <SearchIcon aria-hidden="true" size={14} />
             <Input
@@ -594,7 +730,7 @@ export function ChangeWorkspace({
                   value={viewMode}
                   onValueChange={(value) => {
                     if (value === "all" || value === "single")
-                      setViewPreference(value);
+                      changeMode(value);
                   }}
                 >
                   <ToggleGroupItem
@@ -635,10 +771,10 @@ export function ChangeWorkspace({
                 <label className="change-display-toggle">
                   <Checkbox
                     aria-label="Hide viewed"
-                    checked={hideViewed}
+                    checked={fileFilter === "unviewed"}
                     disabled={!review.isViewed}
                     onCheckedChange={(checked) =>
-                      updateViewed(checked === true)
+                      updateViewed(checked === true ? "unviewed" : "all")
                     }
                   />
                   Hide viewed
@@ -671,6 +807,7 @@ export function ChangeWorkspace({
           </PopoverContent>
         </Popover>
       </div>
+      {reviewWorkspace && !phone && renderSingleFileNav("top")}
     </div>
   );
 
@@ -687,7 +824,7 @@ export function ChangeWorkspace({
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => setViewPreference("single")}
+            onClick={() => changeMode("single")}
           >
             Switch to single file mode
           </Button>
@@ -696,7 +833,7 @@ export function ChangeWorkspace({
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => setViewPreference("all")}
+            onClick={() => changeMode("all")}
           >
             Show all files
           </Button>
@@ -704,6 +841,11 @@ export function ChangeWorkspace({
       </div>
     ) : null;
 
+  const progressFilters = [
+    ["all", "All", changes.length],
+    ["unviewed", "Unviewed", changes.length - viewedCount],
+    ["viewed", "Viewed", viewedCount],
+  ] as const;
   const treePane = treeOpen ? (
     <div id={`${idPrefix}change-tree-pane`} className="change-tree-pane">
       <div className="change-tree-search">
@@ -720,14 +862,44 @@ export function ChangeWorkspace({
           }}
         />
       </div>
+      {isViewed && (
+        <div
+          className="review-file-filters"
+          role="group"
+          aria-label="Filter by review progress"
+        >
+          {progressFilters.map(([filter, label, count]) => (
+            <button
+              key={filter}
+              type="button"
+              aria-pressed={fileFilter === filter}
+              onClick={() => updateViewed(filter)}
+            >
+              {label} <span>{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <ChangeTree
-        key={`${scope}:${hideViewed ? "hide-viewed" : "all"}`}
+        key={`${scope}:${fileFilter}`}
         changes={baseFiles}
         query={query}
-        selected={activePath}
+        selected={activeChange?.path}
         onSelect={selectFile}
         review={review}
       />
+      {review && changes.length > 1 && (
+        <div className="review-file-keys">
+          <span>
+            <kbd>J</kbd> <kbd>K</kbd> Navigate files
+          </span>
+          {isViewed && (
+            <span>
+              <kbd>U</kbd> Next unviewed
+            </span>
+          )}
+        </div>
+      )}
     </div>
   ) : null;
 
@@ -742,7 +914,7 @@ export function ChangeWorkspace({
         viewMode === "single" && activeChange ? (
           <div className="change-diff-list">
             {fullScreen && largePrBanner}
-            {renderSingleFileNav("top")}
+            {(!reviewWorkspace || phone) && renderSingleFileNav("top")}
             <DiffView
               key={activeChange.path_hex}
               id={idPrefix + changePanelId(activeChange.path_hex)}
@@ -763,7 +935,9 @@ export function ChangeWorkspace({
                 activeChange.path_hex === revealedPath ? target : undefined
               }
             />
-            {visible.length > 1 && renderSingleFileNav("bottom")}
+            {(!reviewWorkspace || phone) &&
+              visible.length > 1 &&
+              renderSingleFileNav("bottom")}
           </div>
         ) : (
           <div className="change-diff-list">

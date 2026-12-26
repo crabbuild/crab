@@ -77,6 +77,7 @@ export function ReviewChanges({
   disabled,
   pendingReview,
   className,
+  progress,
 }: {
   repo: Repository;
   pull: PullRequest;
@@ -88,6 +89,7 @@ export function ReviewChanges({
   disabled: boolean;
   pendingReview: PendingReview;
   className?: string;
+  progress?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -95,6 +97,9 @@ export function ReviewChanges({
   const mutation = useMutation(csrf, repo);
   const pending = pendingReview.draft;
   const count = pending?.comments.length ?? 0;
+  const fileCount = new Set(
+    pending?.comments.map((comment) => comment.path_hex),
+  ).size;
   const anchoredHead = pending?.comments[0]?.head_oid;
   const attempt = draft?.attempt;
   const staleHead =
@@ -160,9 +165,10 @@ export function ReviewChanges({
               <DialogTitle>Submit your review</DialogTitle>
               <DialogDescription>
                 Reviewing commit{" "}
-                <code>{short(anchoredHead ?? draft.commit_oid)}</code>.
+                <code>{short(anchoredHead ?? draft.commit_oid)}</code>
+                {!stale && !attempt && progress && <> · {progress}</>}
                 {count > 0 &&
-                  ` This will publish ${count} pending ${count === 1 ? "comment" : "comments"}.`}
+                  `. This will publish ${count} pending ${count === 1 ? "comment" : "comments"}.`}
               </DialogDescription>
             </DialogHeader>
             <form
@@ -239,6 +245,7 @@ export function ReviewChanges({
               >
                 {decisions.map((decision) => (
                   <Field
+                    className="review-choice"
                     key={decision.value}
                     orientation="horizontal"
                     data-disabled={
@@ -280,6 +287,9 @@ export function ReviewChanges({
                       <span>Pending comments</span>
                       <span className="pull-tab-count" aria-hidden="true">
                         {pending.comments.length}
+                      </span>
+                      <span className="text-muted-foreground font-normal">
+                        across {fileCount} {fileCount === 1 ? "file" : "files"}
                       </span>
                     </>
                   }
