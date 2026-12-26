@@ -121,9 +121,27 @@ update to the PR. **Review files** opens the diff from this queue or a review
 notification. **Unread review requests** opens filtered notifications.
 Marking a notification read leaves the review request outstanding.
 
+Pin a request to keep it first on its page. **Snooze until updated** moves
+it to **Snoozed** until the next refresh with a changed PR timestamp.
+**Restore** returns it immediately. Pinning and snoozing replace each other.
+They apply to this browser and account and leave notifications and reviewer
+assignments unchanged.
+
+### Explore a change
+
+Expand **Change overview** below the PR description. The bar shows file
+counts by path category. Select a category to narrow the list. A test file
+can live alongside source files, so the grouping uses filenames as well as
+folders. Select a path to open its diff, or **Review all files** to start
+at the top. The overview uses the file list without loading file contents.
+
 ### Navigate a conversation
 
-Use **Comments**, **Reviews** or **Activity** to filter the loaded timeline.
+Search the loaded timeline by text, author or commit ID. Combine a search
+with **Comments**, **Reviews**, **Decisions** or **Activity**. Decisions
+shows approvals and requests for changes, including those on earlier commits.
+**Latest** focuses the last visible match. Inline review threads have their
+own navigation below the timeline.
 Dates use your local time. Load earlier or newer activity to search another
 window. Under **Review comments**, use **Next unresolved** and **Previous
 unresolved** to cycle through loaded threads, including outdated comments.
@@ -221,6 +239,25 @@ open thread. Use the arrows in the toolbar to navigate across files.
 Select a line and choose **Add to review** to save private feedback.
 **Review changes** shows the current progress and pending comments before
 you submit.
+
+#### Review follow-up changes
+
+On an open PR, use the range controls in **Files changed**.
+
+- **Since my last review** compares your latest submitted review with the
+  current head. Use **Check older reviews** to search earlier pages of 50.
+- **Since last visit** uses the previous distinct head you opened in this
+  browser, saved locally per account and PR. Refreshing keeps the same range.
+- **Compare revisions** compares two commits directly. Choose the selected
+  commit’s first parent as the starting point to isolate one commit.
+
+These comparisons are read-only. Open a linked discussion to see its context.
+After a history rewrite, the comparison can include base branch changes.
+If an earlier commit is unavailable, choose **All changes**.
+
+**Resume review** opens unviewed, updated files in the current PR diff.
+**Review updated files** includes files already viewed. Comments and viewed
+marks use the current PR. A submitted review covers the entire PR.
 
 #### Review permissions and code owners
 
