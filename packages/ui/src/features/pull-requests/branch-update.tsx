@@ -1,5 +1,5 @@
 import { ChevronDownIcon, SyncIcon } from "@primer/octicons-react";
-import { useReducer, useRef, useState } from "react";
+import { useImperativeHandle, useReducer, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import {
@@ -94,7 +94,10 @@ export function useBranchPreview(repo: Repository, pull?: PullRequest) {
   const target = destination.data?.retarget;
   const parent =
     pull && target?.pulls.includes(pull.number) ? target : undefined;
+  const reviewRebase =
+    useRef<(trigger: HTMLButtonElement, dependents: number[]) => void>(null);
   return {
+    reviewRebase,
     url,
     previewUrl,
     preview,
@@ -108,7 +111,9 @@ export function useBranchPreview(repo: Repository, pull?: PullRequest) {
   };
 }
 
-export type BranchPreview = ReturnType<typeof useBranchPreview>;
+export type BranchPreview = ReturnType<typeof useBranchPreview> & {
+  stackParent?: number;
+};
 
 export function BranchUpdate({
   repo,
@@ -135,6 +140,8 @@ export function BranchUpdate({
   const [missingReply, setMissingReply] = useState(false);
   const [attempt, setAttempt] = useState<Submission>();
   const [confirmation, setConfirmation] = useState<UpdateInput>();
+  const [dependents, setDependents] = useState<number[]>([]);
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
   const panel = useRef<HTMLElement>(null);
   const options = useRef<HTMLButtonElement>(null);
   const retry =
@@ -149,6 +156,25 @@ export function BranchUpdate({
         ? undefined
         : preview.error);
   const rebaseBlocked = preview.data?.rebase_blocked === true;
+  // Both entry points must share the same write, recovery and confirmation state.
+  useImperativeHandle(comparison.reviewRebase, () => (trigger, children) => {
+    if (
+      !update ||
+      changed ||
+      conflict ||
+      rebaseBlocked ||
+      failure ||
+      retry ||
+      mutation.pending ||
+      mutation.code === "branch_update_conflict"
+    ) {
+      panel.current?.focus();
+      return;
+    }
+    returnFocus.current = trigger;
+    setDependents(children);
+    setConfirmation(update);
+  });
   if (!update && !failure && !retry) return null;
 
   function refreshed() {
@@ -169,9 +195,8 @@ export function BranchUpdate({
       input,
     );
     setMissingReply(saved !== undefined && !saved?.commit);
-    if (saved?.commit) {
-      refreshed();
-    }
+    if (saved?.commit) refreshed();
+    else if (input.method === "rebase") panel.current?.focus();
   }
 
   return (
@@ -291,7 +316,13 @@ export function BranchUpdate({
         <DialogContent
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            (options.current ?? panel.current)?.focus();
+            const trigger = returnFocus.current;
+            (trigger?.isConnected
+              ? trigger
+              : (options.current ?? panel.current)
+            )?.focus();
+            returnFocus.current = null;
+            setDependents([]);
           }}
         >
           <DialogHeader>
@@ -312,6 +343,9 @@ export function BranchUpdate({
             <li>
               After rebasing, review the new diff and checks. Update dependent
               branches in stack order.
+              {dependents.length > 0 && (
+                <> Start with {dependents.map((n) => "#" + n).join(", ")}.</>
+              )}
             </li>
           </ol>
           <DialogFooter>

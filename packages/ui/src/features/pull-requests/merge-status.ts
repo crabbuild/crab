@@ -27,7 +27,14 @@ export type MergeStatus = NextStep & {
 export function mergeStatusSummary(
   pull: PullRequest,
   repo: Pick<Repository, "archived">,
-  { conflict, parent, baseError, checkingBase, preview }: BranchPreview,
+  {
+    conflict,
+    parent,
+    baseError,
+    checkingBase,
+    preview,
+    stackParent,
+  }: BranchPreview,
 ): MergeStatus {
   const base = branch(pull.base_ref);
   if (pull.merge)
@@ -130,13 +137,21 @@ export function mergeStatusSummary(
   if (
     req.satisfied &&
     (!req.linear_history_required || pull.merge_methods.length > 0)
-  )
+  ) {
+    if (stackParent)
+      return {
+        label: "Stacked change",
+        tone: "muted",
+        hint: `Review #${stackParent} first. Merging here only updates ${base}.`,
+        action: "Review target",
+      };
     return {
       label: "Ready to merge",
       tone: "ready",
       hint: `All requirements met for ${base}.`,
       action: pull.can_merge ? "Review merge" : "View details",
     };
+  }
   return { label: "Merging blocked", tone: "blocked", ...blocker(pull, base) };
 }
 

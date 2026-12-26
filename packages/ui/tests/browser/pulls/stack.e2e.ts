@@ -11,6 +11,13 @@ async function setup(page: Page, selectable = false) {
   function item(number: number, title: string, head: string, base: string) {
     return {
       ...pull,
+      merge_requirements: {
+        ...pull.merge_requirements,
+        approvals: 1,
+        checks: [],
+        checks_satisfied: true,
+        satisfied: true,
+      },
       number,
       title,
       kind: "pull",
@@ -66,13 +73,13 @@ async function setup(page: Page, selectable = false) {
       });
     },
   );
-  return searches;
+  return { searches, pulls };
 }
 
 test("stack navigation preserves the list order and highlights the selected pull", async ({
   page,
 }) => {
-  const searches = await setup(page);
+  const { searches } = await setup(page);
   await page.goto("/team/project/pulls");
   const rows = page.locator(".issue-list .issue-link");
   await expect(rows).toHaveText([
@@ -129,7 +136,7 @@ test("stack navigation preserves the list order and highlights the selected pull
 test("stack reads wait for expansion and recover from failed searches", async ({
   page,
 }) => {
-  const searches = await setup(page);
+  const { searches } = await setup(page);
   await page.goto("/team/project/pull/2");
   const button = page.getByRole("button", { name: "View stack" });
   await expect(button).toBeVisible();
@@ -154,7 +161,7 @@ test("stack reads wait for expansion and recover from failed searches", async ({
 test("list layout keeps the original result order and persists without extra reads", async ({
   page,
 }) => {
-  const searches = await setup(page);
+  const { searches } = await setup(page);
   await page.goto("/team/project/pulls");
   const layout = page.getByRole("radiogroup", { name: "Pull request layout" });
   await layout.getByRole("radio", { name: "List" }).click();
@@ -309,4 +316,185 @@ test("PR commands leave editors alone and open the review form without submittin
   await expect(
     page.getByRole("button", { name: "Submit review" }),
   ).toBeVisible();
+});
+
+test("stack connectors meet at each parent and stop at the last visible sibling", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.goto("/team/project/pull/2?stack=1");
+  const tree = page.getByRole("navigation", { name: "Pull request stack" });
+  await expect(tree.getByRole("link")).toHaveCount(4);
+
+  async function checkLines() {
+    const gaps = await tree.evaluate((nav) => {
+      const gaps: number[] = [];
+      for (const row of nav.querySelectorAll(".pull-stack-row")) {
+        const line = getComputedStyle(row, "::after");
+        const children = row.nextElementSibling;
+        if (!children) {
+          if (line.content !== "none")
+            throw Error("Line continues below a leaf");
+          continue;
+        }
+        const anchor = row
+          .querySelector("button, .pull-status-icon svg")!
+          .getBoundingClientRect();
+        const box = row.getBoundingClientRect();
+        const x = box.left + parseFloat(line.left);
+        gaps.push(
+          x - (anchor.left + anchor.width / 2),
+          box.top +
+            parseFloat(line.top) +
+            parseFloat(line.height) -
+            children.getBoundingClientRect().top,
+        );
+        for (const item of children.children) {
+          const elbow = getComputedStyle(item, "::before");
+          const continuation = getComputedStyle(item, "::after");
+          const edge = item.getBoundingClientRect();
+          const target = item
+            .querySelector("button, a")!
+            .getBoundingClientRect();
+          gaps.push(
+            edge.left - x,
+            edge.left + parseFloat(elbow.width) - target.left,
+          );
+          if (item.nextElementSibling)
+            gaps.push(parseFloat(continuation.height) - edge.height);
+          else if (continuation.content !== "none")
+            throw Error("Line continues past the last sibling");
+        }
+      }
+      return gaps;
+    });
+    expect(gaps.length).toBeGreaterThan(0);
+    expect(Math.max(...gaps.map(Math.abs))).toBeLessThan(1);
+  }
+
+  await checkLines();
+  await page.setViewportSize({ width: 320, height: 800 });
+  await tree.getByRole("button", { name: "Dependents of #2" }).click();
+  await checkLines();
+  await page.getByRole("button", { name: "Needs attention" }).click();
+  await checkLines();
+});
+
+test("filtering a folded stack shows the path to a draft without fetching it", async ({
+  page,
+}) => {
+  const { searches } = await setup(page);
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (/\/pulls\/[134]$/.test(new URL(request.url()).pathname))
+      reads.push(request.url());
+  });
+  await page.goto("/team/project/pull/2?stack=1");
+  const tree = page.getByRole("navigation", { name: "Pull request stack" });
+  const fold = tree.getByRole("button", { name: "Dependents of #1" });
+  const filter = page.getByRole("button", { name: "Needs attention" });
+  await fold.click();
+  await expect(tree.getByRole("link")).toHaveCount(1);
+  await filter.click();
+  await expect(tree.getByRole("link")).toHaveText([
+    /Build the docs layout/,
+    /Document the CLI/,
+  ]);
+  await filter.click();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  expect(reads).toEqual([]);
+  const count = searches.length;
+  await page.getByRole("button", { name: "Check readiness (3)" }).click();
+  await expect(page.getByText("3 met", { exact: true })).toBeVisible();
+  await fold.click();
+  await expect(tree.getByText("Requirements met")).toHaveCount(3);
+  expect(reads).toHaveLength(3);
+  expect(searches).toHaveLength(count);
+  await page.getByRole("button", { name: "Refresh stack" }).click();
+  await expect(
+    page.getByRole("button", { name: "Check readiness (3)" }),
+  ).toBeVisible();
+  expect(searches.length).toBeGreaterThan(count);
+  expect(reads).toHaveLength(3);
+});
+
+test("unavailable and retargeted PRs never count as passing", async ({
+  page,
+}) => {
+  const { pulls } = await setup(page);
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/1"),
+    (route) =>
+      route.fulfill({
+        status: 503,
+        json: { error: { message: "Unavailable" } },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/3"),
+    (route) =>
+      route.fulfill({
+        json: {
+          ...pulls.find((item) => item.number === 3),
+          base_ref: "refs/heads/main",
+        },
+      }),
+  );
+  await page.goto("/team/project/pull/2?stack=1");
+  await page.getByRole("button", { name: "Check readiness (3)" }).click();
+  const tree = page.getByRole("navigation", { name: "Pull request stack" });
+  await expect(tree.getByText("Unavailable")).toBeVisible();
+  await expect(tree.getByText("Branch changed")).toBeVisible();
+  await expect(page.getByText("3 need attention")).toBeVisible();
+});
+
+test("a child links to its parent and previews a single rebase with dependent PRs", async ({
+  page,
+}) => {
+  const { pulls } = await setup(page);
+  const child = pulls.find((item) => item.number === 2)!;
+  const update = {
+    request_id: "019b21da-55c0-7000-8000-000000000127",
+    version: child.version,
+    head_oid: child.head_oid,
+    base_oid: child.base_oid,
+  };
+  const writes: unknown[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/2"),
+    (route) =>
+      route.fulfill({
+        json: { ...child, can_merge: true, can_update_branch: true },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/branches/deletion"),
+    (route) => route.fulfill({ json: { retarget: null } }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/2/update-branch"),
+    (route) => {
+      if (route.request().method() === "POST") {
+        writes.push(route.request().postDataJSON());
+        return route.fulfill({ json: { commit: "c".repeat(40) } });
+      }
+      return route.fulfill({ json: { update: writes.length ? null : update } });
+    },
+  );
+  await page.goto("/team/project/pull/2?stack=1");
+  await expect(
+    page.getByRole("link", { name: "Review parent #1" }),
+  ).toHaveAttribute("href", "/team/project/pull/1?stack=1");
+  await expect(page.getByText("Stacked change", { exact: true })).toBeVisible();
+  const review = page.getByRole("button", { name: "Review rebase" });
+  await review.click();
+  const dialog = page.getByRole("dialog", { name: "Rebase branch" });
+  await expect(dialog).toContainText("Start with #3");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(review).toBeFocused();
+  expect(writes).toEqual([]);
+  await review.click();
+  await dialog.getByRole("button", { name: "Rebase branch" }).click();
+  await expect.poll(() => writes).toEqual([{ ...update, method: "rebase" }]);
+  await expect(review).toBeHidden();
 });

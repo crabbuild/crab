@@ -204,9 +204,16 @@ and ambiguous parent links are omitted. PR details search beyond the list
 page in up to four batches of 50 results. A partial stack means the search
 hit a limit. See the [navigation tests](../tests/browser/pulls/stack.e2e.ts).
 
-On a PR, **Check readiness** loads a requirements snapshot for up to four
-related PRs per click. It does not poll. Open each PR to check for conflicts
-and verify the target. **After #** identifies the immediate parent.
+On a PR, **After #** identifies the immediate parent. Expand or collapse
+its dependents with the arrow. **Check readiness** loads requirements for up
+to four related PRs per click, including folded branches. **Needs attention**
+shows issues such as drafts and failed checks with their parent paths.
+Clear the filter to restore your folds.
+
+The snapshot does not poll. **Refresh stack** reloads the tree and clears
+related PR checks. Open each PR to verify conflicts and the target branch.
+While viewing the stack, use **Merge order** to review the root first.
+Merging a child directly updates its target branch.
 
 ### Merge a stack
 
@@ -217,9 +224,10 @@ and verify the target. **After #** identifies the immediate parent.
 3. Check the target on the child PR. If the merge panel lists conflicting
    files, choose **Resolve conflicts** or resolve them in Git and push the
    updated branch. Binary and structural conflicts require Git.
-4. If the branch needs updating, **Branch update options → Update with
-   rebase** previews the source and target commits. Rebasing rewrites history.
-   Check the new diff and checks before merging.
+4. If the branch needs updating, use **Review rebase** in the stack on the
+   Conversation tab, or **Branch update options → Update with rebase**.
+   Verify both commits before confirming. Rebasing rewrites only the selected
+   branch. Review its new diff and checks, then update dependents in order.
 5. Merge the child and verify its changes on `main`. Follow the dependent
    PR links in the merge result to continue through the stack.
 
