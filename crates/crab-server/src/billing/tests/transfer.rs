@@ -128,9 +128,10 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         .unwrap();
     let before = download(&harness, &owner, &old, "README.md").await;
 
-    let recovery = crate::billing::Billing::open(&restoration::billing_config())
-        .await
-        .unwrap();
+    let recovery =
+        crate::billing::Billing::open(&restoration::billing_config(), billing.cells.clone())
+            .await
+            .unwrap();
     let (existing, size) = initial.first_key_value().unwrap();
     let late_write = || billing.protect_lfs_uploads(&old, &[([9; 32], 7)]);
     for decline in [true, false] {

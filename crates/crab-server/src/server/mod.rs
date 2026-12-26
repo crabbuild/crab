@@ -782,14 +782,6 @@ async fn run(config: Config, role: Role) -> Result<()> {
             ..Default::default()
         },
     )?;
-    let billing = match &config.billing {
-        Some(config) => Some(Arc::new(
-            crate::billing::Billing::open(config)
-                .await
-                .map_err(|source| crate::Error::Billing(Box::new(source)))?,
-        )),
-        None => None,
-    };
     let metrics = crate::metrics::Metrics::new()?;
     let runtime = Arc::new(
         RemoteGitRuntime::new(capacity.read_runtime(), Arc::new(metrics.clone()))?
@@ -858,8 +850,21 @@ async fn run(config: Config, role: Role) -> Result<()> {
         }
     };
     let catalog = CatalogStore::with_cells(root, started.client.clone());
-    let repositories = match load_repositories(&catalog).await {
-        Ok(repositories) => repositories,
+    let opened = async {
+        let billing = match &config.billing {
+            Some(config) => Some(Arc::new(
+                crate::billing::Billing::open(config, started.client.clone())
+                    .await
+                    .map_err(|source| crate::Error::Billing(Box::new(source)))?,
+            )),
+            None => None,
+        };
+        let repositories = load_repositories(&catalog).await?;
+        Ok::<_, crate::Error>((repositories, billing))
+    }
+    .await;
+    let (repositories, billing) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             if let Some(executor) = &started.executor {
                 executor.closing.cancel();

@@ -211,7 +211,11 @@ async fn exercise_ledger_restore(partial: bool) {
         4,
     );
     server.cells = original.server.cells();
-    let billing = Arc::new(super::super::Billing::open(&config).await.unwrap());
+    let billing = Arc::new(
+        super::super::Billing::open(&config, original.server.cells().unwrap())
+            .await
+            .unwrap(),
+    );
     server.billing = Some(billing.clone());
     let restored = Arc::new(server);
     let before: (Option<String>, i64) = sqlx_core::query_as::query_as(

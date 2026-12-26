@@ -11,6 +11,7 @@ mod address;
 pub(crate) use address::Address;
 pub(crate) mod application;
 pub(crate) mod approvals;
+pub(crate) mod billing;
 pub(crate) mod catalog;
 mod checkout;
 mod client;

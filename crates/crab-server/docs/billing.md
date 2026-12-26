@@ -943,6 +943,160 @@ matching resolved notification before collection resumes. Keep `result.json`
 with the build and rendered rules. Repeat the exercise through the target
 cluster's discovery, ingress, real test webhook and on-call route before cutover.
 
+## Stage the billing ledger in Cellar
+
+Keep PostgreSQL configured and backed up. It still owns billing accounts,
+usage capture, reservations, settlement, worker locks and owner queries.
+The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
+A webhook needs both stores before acknowledgment. At startup the worker
+restores missing pending events from Cellar without resetting existing retries.
+Collection checks sealed usage, request digests and original attempt times
+in Cellar before dispatch. A conflicting receipt or invoice holds the operation.
+Keep the Cellar root with the ledger through a restore.
+
+Use the private management listener to stage one consistent snapshot.
+Staging replaces the previous snapshot after verification, including its
+historical Stripe evidence. Never stage a restored or older database over
+the recovery copy.
+
+1. Record the current collection status. Pause collection and wait for the
+   acknowledgment. Leave any existing operator hold in place.
+2. Run the copy from a host with the server configuration and management
+   client identity.
+
+   ```sh
+   crab-server --config server.toml billing stage-cellar
+   ```
+
+3. Check the returned generation, table count, row count, parts, bytes and
+   digest. The [importer](../src/billing/migration.rs) streams all 50 tables
+   in primary-key order under repeatable read. It verifies each page from
+   Cellar before publication. On interruption, run the command again.
+   A retry starts a fresh generation. Identical source rows yield the same
+   digest. The client timeout is one hour.
+4. Resume collection only if this procedure established the hold and the
+   evidence agrees. A collection hold allows usage and payment updates.
+   Writes after the PostgreSQL snapshot require another copy.
+
+Each page holds up to 128 parts and 512 KiB before request encoding.
+Budget one Cell mutation and one verification read per page, plus generation
+management and cleanup in batches of 128 parts. Allow room for both generations
+and interrupted attempts. Replica and checkpoint traffic depends on the
+Cellar storage backend. Staging does not switch database authority.
+
+## Compare capacity reservations with Cellar
+
+The capacity batch worker runs only in tests.
+PostgreSQL remains authoritative. The comparison creates synthetic payers and
+uses a disposable PostgreSQL 17 container and a local Cellar node with object
+durability. It needs Docker and the embedded UI build. It uses no Stripe account.
+
+Run from the repository root.
+
+```sh
+python3 crates/crab-server/tests/qualify_billing_capacity.py
+```
+
+To compare a change with an earlier Cellar build, save the earlier
+`crab-server` release library test executable outside the build cache before
+recompiling. Pass its path with `--baseline`. The runner alternates the two
+builds within each profile and round, with a fresh PostgreSQL container per
+run. A qualifying concurrent configuration must also match or improve the
+earlier build's throughput and p99 for all six workloads.
+
+Each row measures 512 operations after 32 warmups. Egress reserves 8 MiB.
+An upload reserves 2 GiB, shrinks to 16 MiB and releases the ticket.
+These are capacity decisions. The benchmark transfers no payload data.
+The runner rotates three configurations through three rounds. Each comparison
+uses a new database and pairs Cellar with PostgreSQL. It records host load
+at the start of each run where available. Raw latencies are in microseconds.
+To pass, one concurrent configuration must match or improve throughput and
+p50, p95 and p99 latency in every workload using the three-run medians.
+
+| Configuration | In-flight groups | WAL truncation threshold |
+| --- | ---: | ---: |
+| Serial | 1 | 128 pages |
+| Concurrent | 2 | 128 pages |
+| Concurrent with longer WAL | 2 | 2,048 pages |
+
+The [batch worker](../src/cells/billing/batch.rs) combines up to 32 pending
+reservations in one shared capacity Cell. Payer keys isolate limits and tickets.
+Each member keeps its own receipt so a retry can arrive alone or in a new
+group. Callers await the durable reply before submitting a dependent step.
+When several callers wake together, the worker yields to collect both
+egress and upload requests. It stops requesting extra yields at the
+previous completion count or a 40 µs budget. The first yield applies to
+all groups. Scheduler delays can exceed that budget. A small second group
+queued during a direct upload can otherwise incur Cellar 0.4.0's 1 ms
+follow-up wait. The worker still admits two independent groups.
+
+Each group sweeps expired receipts once. Every member retains its own
+digest, expiry, replay and rollback checks. Egress decisions still sample
+the clock individually on admission.
+
+Cellar serializes SQL mutations and replica uploads for each Cell. A second
+independent group can enter while the first waits for durability.
+
+Raising the write-ahead log (WAL) threshold defers blocking truncations that
+can capture a full database image. It allows more temporary disk use.
+Passive checkpoints and object durability remain enabled. The runner first
+checks recovery after an abrupt process exit with the local replica removed.
+These fixed thresholds reproduce the original experiment. The server uses
+4,096 pages. Only the benchmark and crash fixture override that setting.
+
+Each `group` line includes warmups. Divide requests by commits to get the
+mean batch size. Mean times per batch cover routing into the Cell, the
+transaction and the wait for Cellar's durability proof. `p99_gate_us` is
+the 99th percentile of that wait per group, including scheduling delays.
+One upload requires three separate decisions. Client p99 covers the entire
+operation. Commit counts do not measure object requests. The local fixture
+makes no cloud calls.
+
+### Local batching results
+
+**Keep PostgreSQL authoritative.** Neither experiment passed the
+PostgreSQL and previous-build checks together. Each experiment ran three
+comparisons of three rounds each on a shared 12-core Mac with Cellar 0.4.0,
+a SQLite development bucket and disposable PostgreSQL 17 containers.
+
+The previous worker grouped follow-up uploads. The candidate also groups
+egress requests. The table shows nine-run medians for eight clients.
+Wait is the per-run mean time to release a group after the response is
+ready. The first two values in each column are previous and candidate
+Cellar. A third value gives the paired PostgreSQL result.
+
+| WAL pages | Workload | Payers | Wait (ms) | Operations/s | Client p99 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | Egress | 1 | 14.5 / 13.3 | 380 / 501 / 175 | 96 / 118 / 166 |
+| 128 | Egress | 8 | 17.3 / 20.9 | 346 / 271 / 214 | 116 / 139 / 142 |
+| 128 | Upload | 1 | 13.1 / 17.5 | 150 / 122 / 62 | 162 / 288 / 363 |
+| 128 | Upload | 8 | 13.6 / 19.0 | 149 / 108 / 66 | 179 / 296 / 254 |
+| 2048 | Egress | 1 | 17.3 / 25.1 | 370 / 237 / 161 | 147 / 200 / 213 |
+| 2048 | Egress | 8 | 21.6 / 18.4 | 276 / 337 / 206 | 152 / 148 / 159 |
+| 2048 | Upload | 1 | 13.2 / 22.0 | 154 / 94 / 57 | 207 / 321 / 338 |
+| 2048 | Upload | 8 | 16.1 / 17.3 | 133 / 114 / 76 | 229 / 293 / 298 |
+
+The worker needed a median 68 commits per 544 concurrent egress decisions,
+down from 74–92. The one-minute load at run start ranged from 22.18 to
+35.44. Even unchanged upload code varied considerably. Fewer commits did
+not reliably reduce wait or preserve throughput.
+
+A separate experiment combined batching with compact reservation receipts.
+The longer WAL matched PostgreSQL in one comparison but single-client
+egress fell from 485 to 403 operations/s against the previous build. The
+candidate retains the original receipt format. Production durability and
+acknowledgment rules remain unchanged.
+
+The [recovery test](../src/cells/billing/tests.rs) restored 64 outstanding
+reservations after abrupt process exit and removal of the local replica.
+It replayed resize and release receipts for eight completed uploads and
+eight egress grants after their original one-second windows closed.
+
+This local comparison excludes remote object storage and peer handoff.
+Before cutover, also verify multipart recovery, storage claims, transfers,
+month close, Stripe reconciliation and ledger restore against the current
+billing fixtures. Keep the existing ledger until those checks pass.
+
 ## Verify against Stripe test mode
 
 The ignored tests use a disposable PostgreSQL database, a test API key and a

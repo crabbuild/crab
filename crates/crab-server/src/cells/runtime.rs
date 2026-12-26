@@ -189,6 +189,8 @@ pub(crate) async fn start(
         budget,
         buckets,
         None,
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -207,6 +209,7 @@ pub(crate) async fn start_with_buckets(
     budget: crate::server::capacity::CellRuntimeBudget,
     buckets: (Bucket, Bucket),
     application: Option<Arc<dyn cellar::sdk::Application>>,
+    #[cfg(test)] test_truncate_pages: Option<u32>,
 ) -> Result<RunningCells> {
     let (bucket, lease_bucket) = buckets;
     let fleet = Arc::new(cellar::fleet::management::FleetClient::new(
@@ -295,6 +298,9 @@ pub(crate) async fn start_with_buckets(
         stream_http,
         peer_auth.clone(),
     ));
+    let truncate_pages = 4_096;
+    #[cfg(test)]
+    let truncate_pages = test_truncate_pages.unwrap_or(truncate_pages);
     let mut services = ExternalNodeServices {
         wall_clock: None,
         http_client: None,
@@ -323,7 +329,7 @@ pub(crate) async fn start_with_buckets(
                 // append meanwhile. A busy repository writes the default of 512
                 // pages about once a second. Passive checkpoints already reuse the
                 // WAL every 1,000 pages, so only truncate one that kept growing.
-                truncate_pages: 4_096,
+                truncate_pages,
                 ..Default::default()
             },
             log_transport,
@@ -397,6 +403,7 @@ pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
     (directory::NAMESPACE, directory::CLASS),
     (organization::NAMESPACE, organization::CLASS),
     (tenant::NAMESPACE, tenant::CLASS),
+    (super::billing::NAMESPACE, super::billing::CLASS),
     (catalog::NAMESPACE, catalog::CLASS),
     (xet_index::NAMESPACE, xet_index::CLASS),
     (
@@ -453,7 +460,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    start_test_node(directory, public_address, None, None, None).await
+    start_test_node(directory, public_address, None, None, None, None).await
 }
 
 #[cfg(test)]
@@ -462,16 +469,25 @@ pub(crate) async fn test_node_with_application(
     public_address: SocketAddr,
     application: Arc<dyn cellar::sdk::Application>,
 ) -> RunningCells {
-    start_test_node(directory, public_address, Some(application), None, None).await
+    start_test_node(
+        directory,
+        public_address,
+        Some(application),
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
-async fn start_test_node(
+pub(super) async fn start_test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
     application: Option<Arc<dyn cellar::sdk::Application>>,
     actions_executor: Option<crate::ActionsExecutorConfig>,
     max_active_cells: Option<usize>,
+    truncate_pages: Option<u32>,
 ) -> RunningCells {
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = internal.local_addr().unwrap();
@@ -531,6 +547,7 @@ async fn start_test_node(
         // Local SQLite fixtures have no HTTP pool or provider queue to isolate.
         (bucket.clone(), bucket),
         application,
+        truncate_pages,
     )
     .await
     .unwrap()
@@ -591,6 +608,7 @@ impl TestRuntime {
             None,
             executor,
             max_active_cells,
+            None,
         )
         .await;
         (

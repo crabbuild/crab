@@ -1,3 +1,4 @@
+use crate::cells::{Address, CellClient, MutationIdentity, application::Mutation};
 use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ mod inception;
 mod invoicing;
 mod lfs;
 mod lifecycle;
+mod migration;
 mod observability;
 mod payload_projection;
 mod payloads;
@@ -54,7 +56,7 @@ pub(crate) use current_usage::BillingCurrentUsage;
 use rating::{Charges, GIB, Period};
 use stripe::{Id, Session, Stripe, valid_id};
 
-const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
+pub(crate) const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
 
 /// Credentials and public Stripe return origin for the managed billing pilot.
 #[derive(Clone, Debug, Deserialize)]
@@ -153,6 +155,7 @@ impl Error {
 pub(crate) struct Billing {
     worker: Uuid,
     pool: PgPool,
+    cells: std::sync::Arc<crate::cells::CellClient>,
     stripe: Stripe,
     public_url: Url,
 }
@@ -170,8 +173,9 @@ struct Account {
     export_ends_at: Option<i64>,
 }
 
-struct UsageRow {
-    period_start: i64,
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct UsageRow {
+    pub(crate) period_start: i64,
     period_end: i64,
     active_start: i64,
     active_end: i64,
@@ -270,8 +274,28 @@ impl BillingOverview {
     }
 }
 
+async fn write<C: Mutation>(
+    cells: &CellClient,
+    input: C::Input,
+) -> Result<crate::cells::Committed<C::Output>, Error> {
+    let issued_at_ms = crate::cells::unix_now_ms()?;
+    let identity = MutationIdentity {
+        request_id: uuid::Uuid::now_v7(),
+        issued_at_ms,
+        expires_at_ms: issued_at_ms
+            .checked_add(60_000)
+            .ok_or(Error::InvalidPeriod)?,
+    };
+    Ok(cells
+        .command::<C>(Address::Billing, identity, input)
+        .await?)
+}
+
 impl Billing {
-    pub(crate) async fn open(config: &BillingConfig) -> Result<Self, Error> {
+    pub(crate) async fn open(
+        config: &BillingConfig,
+        cells: std::sync::Arc<crate::cells::CellClient>,
+    ) -> Result<Self, Error> {
         crate::config::validate_identity_url(&config.public_url, true)
             .map_err(|_| Error::Config("invalid billing public URL"))?;
         if config.public_url.path() != "/"
@@ -329,14 +353,20 @@ impl Billing {
                 "billing database belongs to another Stripe account",
             ));
         }
+        cells.initialize(crate::cells::Address::Billing).await?;
+        let bound =
+            write::<crate::cells::billing::payments::BindMerchant>(&cells, merchant).await?;
         let worker = Uuid::now_v7();
         tracing::info!(%worker, "Started managed billing worker");
-        Ok(Self {
+        let billing = Self {
             worker,
             pool,
+            cells,
             stripe,
             public_url: config.public_url.clone(),
-        })
+        };
+        billing.restore_pending(bound.receipt).await?;
+        Ok(billing)
     }
 
     async fn account(&self, organization: Uuid) -> Result<Option<Account>, Error> {

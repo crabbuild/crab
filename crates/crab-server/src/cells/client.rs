@@ -309,6 +309,23 @@ impl CellClient {
         })
     }
 
+    #[cfg(test)]
+    pub(super) async fn billing_batch(
+        &self,
+        first: MutationIdentity,
+        items: impl Serialize,
+    ) -> Result<(application::Reply, CommandTiming)> {
+        self.call(
+            Address::Billing,
+            super::billing::batch::SUBMIT,
+            Delivery::Mutation(first),
+            items,
+            None,
+            REQUEST_BUDGET,
+        )
+        .await
+    }
+
     async fn call(
         &self,
         target: Address,

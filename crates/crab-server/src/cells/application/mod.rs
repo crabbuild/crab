@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::billing;
 use super::{
     Address, Error, Result, actions, catalog, directory, organization, package_registry,
     package_registry_catalog, repository, tenant, timing, xet_index,
@@ -600,6 +601,8 @@ impl Cell for ApplicationCell {
             let measured = self.class == repository::CLASS
                 && request.operation == repository::iceberg_query::Change::ID
                 && request.mutation.is_some();
+            #[cfg(test)]
+            let measured = measured || self.class == billing::CLASS && request.mutation.is_some();
             let started = measured.then(timing::mark);
             let reply = storage.transaction_sync(|storage| {
                 if request.target.class() != self.class
@@ -633,6 +636,7 @@ impl Cell for ApplicationCell {
                     Address::Organization(id) => {
                         organization::initialize(&transaction, id, create)?
                     }
+                    Address::Billing => billing::initialize(&transaction, create)?,
                     Address::Tenant(id) => tenant::initialize(&transaction, id, create)?,
                     Address::Directory => directory::initialize(
                         &transaction,
@@ -729,6 +733,16 @@ fn enforce_foreign_keys(storage: &Storage) -> Result<()> {
 }
 
 fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
+    #[cfg(test)]
+    if request.target == Address::Billing && request.operation == billing::batch::SUBMIT {
+        // Each member goes through the ordinary replay path. Persisting another
+        // receipt for the grouping would couple retries to one particular batch.
+        return billing::batch::apply(context, request, execute_one);
+    }
+    execute_one(context, request, true)
+}
+
+fn execute_one(context: &mut Transaction<'_>, request: &Request, prune: bool) -> Result<Reply> {
     if matches!(request.target, Address::Organization(_)) && request.operation != INITIALIZE {
         organization::authorize(
             context,
@@ -763,6 +777,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             }
             Address::Organization(_) => {
                 organization::dispatch_read(context, request.operation, request.input.clone())?
+            }
+            Address::Billing => {
+                billing::dispatch_read(context, request.operation, request.input.clone())?
             }
             Address::Tenant(_) => {
                 tenant::dispatch_read(context, request.operation, request.input.clone())?
@@ -808,18 +825,21 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::ActionRun(_) => "action_run_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
+        Address::Billing => "billing_command_receipts",
         Address::Tenant(_) => "tenant_command_receipts",
         Address::Catalog(_) => "catalog_command_receipts",
         Address::XetIndex(_) => "xet_index_command_receipts",
         Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
         Address::PackageRegistry(_) => "registry_command_receipts",
     };
-    // Prune a bounded batch after the retry retention window so
-    // receipts cannot grow forever or turn one command into an unbounded GC.
-    context.storage.sql_cursor(
-        &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
-        &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
-    ).map_err(Error::sdk)?;
+    // One sweep per turn. Even a full 32-member group inserts fewer
+    // receipts than the bounded sweep can retire, and all share one clock.
+    if prune {
+        context.storage.sql_cursor(
+            &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
+            &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
+        ).map_err(Error::sdk)?;
+    }
     let payload = serde_json::to_vec(&(
         request.operation,
         identity.issued_at_ms,
@@ -854,6 +874,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         }
         Address::Organization(_) => {
             organization::dispatch_mutation(application, request.operation, request.input.clone())
+        }
+        Address::Billing => {
+            billing::dispatch_mutation(application, request.operation, request.input.clone())
         }
         Address::Tenant(_) => {
             tenant::dispatch_mutation(application, request.operation, request.input.clone())
@@ -914,6 +937,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
+        Address::Billing => "SELECT app_revision FROM billing_identity WHERE singleton = 1",
         Address::Tenant(_) => "SELECT app_revision FROM tenant_identity WHERE singleton = 1",
         Address::Catalog(_) => return catalog::revision(context),
         Address::XetIndex(_) => return xet_index::revision(context),
@@ -986,6 +1010,14 @@ pub(crate) fn compiled_with_xet_limit(
         }))
     })
     .map_err(Error::sdk)?;
+    let registry = registry
+        .cell(billing::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: billing::CLASS,
+                ..Default::default()
+            }))
+        })
+        .map_err(Error::sdk)?;
     let registry = registry
         .cell(tenant::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
