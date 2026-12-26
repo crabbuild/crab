@@ -7,6 +7,7 @@ for version-specific verification.
 [Start Crab Playground](#try-a-published-image) with one Docker command.
 For local development, [build the Compose demo](#start-locally-with-docker-compose).
 For a team, [choose a provider and deploy with Helm](#deploy-for-a-team).
+For staging, [provision a private Actions runner](actions/README.md).
 
 ![The TLS edge sends requests to replicas that share an OIDC provider and one storage root for catalog, identity state and repositories.](../../../diagram/crab-server/team-storage.svg)
 
