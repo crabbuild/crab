@@ -126,13 +126,14 @@ def compare(rounds):
     return not failed
 
 
-def compare_uploads(current, original):
+def compare_baseline(current, original):
     passed = True
-    for payers in (1, 8):
-        case = f"Upload payers={payers} clients=8"
-        key = ("cellar", case)
+    for backend, case in current[0]:
+        if backend != "cellar":
+            continue
         before, after = (
-            list(map(median, zip(*(run[key] for run in rows)))) for rows in (original, current)
+            list(map(median, zip(*(run[backend, case] for run in rows))))
+            for rows in (original, current)
         )
         print(f"{case} Cellar ops/s {before[0]} -> {after[0]}, p99_us {before[3]} -> {after[3]}")
         if after[0] < before[0] or after[3] > before[3]:
@@ -168,8 +169,8 @@ def benchmark(binary, baseline=None):
     for profile, runs in results.items():
         print(f"Median results for {profile}")
         parity = compare(runs)
-        if baseline is not None and not compare_uploads(runs, previous[profile]):
-            print("  Concurrent uploads regressed against the prior Cellar build")
+        if baseline is not None and not compare_baseline(runs, previous[profile]):
+            print("  Throughput or p99 regressed against the prior Cellar build")
             continue
         if parity:
             passed.append(profile)

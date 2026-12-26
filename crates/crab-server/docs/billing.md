@@ -1002,7 +1002,7 @@ To compare a change with an earlier Cellar build, save the earlier
 recompiling. Pass its path with `--baseline`. The runner alternates the two
 builds within each profile and round, with a fresh PostgreSQL container per
 run. A qualifying concurrent configuration must also match or improve the
-earlier build's upload throughput and p99 for both eight-client workloads.
+earlier build's throughput and p99 for all six workloads.
 
 Each row measures 512 operations after 32 warmups. Egress reserves 8 MiB.
 An upload reserves 2 GiB, shrinks to 16 MiB and releases the ticket.
@@ -1023,11 +1023,16 @@ The [batch worker](../src/cells/billing/batch.rs) combines up to 32 pending
 reservations in one shared capacity Cell. Payer keys isolate limits and tickets.
 Each member keeps its own receipt so a retry can arrive alone or in a new
 group. Callers await the durable reply before submitting a dependent step.
-When several callers wake together, the worker yields to collect follow-up
-uploads. It stops requesting extra yields at the previous completion count
-or a 40 µs budget. The first yield still applies to all groups. Scheduler
-delays can exceed that budget. Each group sweeps expired receipts once.
-Every member retains its own replay and rollback checks.
+When several callers wake together, the worker yields to collect both
+egress and upload requests. It stops requesting extra yields at the
+previous completion count or a 40 µs budget. The first yield applies to
+all groups. Scheduler delays can exceed that budget. A small second group
+queued during a direct upload can otherwise incur Cellar 0.4.0's 1 ms
+follow-up wait. The worker still admits two independent groups.
+
+Each group sweeps expired receipts once. Every member retains its own
+digest, expiry, replay and rollback checks. Egress decisions still sample
+the clock individually on admission.
 
 Cellar serializes SQL mutations and replica uploads for each Cell. A second
 independent group can enter while the first waits for durability.
@@ -1041,42 +1046,51 @@ These fixed thresholds reproduce the original experiment. The server uses
 
 Each `group` line includes warmups. Divide requests by commits to get the
 mean batch size. Mean times per batch cover routing into the Cell, the
-transaction and the wait for Cellar's durability proof. A commit count
-does not measure bucket requests. The local fixture makes no cloud calls.
+transaction and the wait for Cellar's durability proof. `p99_gate_us` is
+the 99th percentile of that wait per group, including scheduling delays.
+One upload requires three separate decisions. Client p99 covers the entire
+operation. Commit counts do not measure object requests. The local fixture
+makes no cloud calls.
 
 ### Local batching results
 
-**Keep PostgreSQL authoritative.** Neither concurrent profile matched
-PostgreSQL across all six workloads in any of three comparisons. These runs
-used Cellar 0.4.0, the SQLite development bucket and PostgreSQL 17 with
-eight connections on a shared 12-core Mac.
+**Keep PostgreSQL authoritative.** Neither experiment passed the
+PostgreSQL and previous-build checks together. Each experiment ran three
+comparisons of three rounds each on a shared 12-core Mac with Cellar 0.4.0,
+a SQLite development bucket and disposable PostgreSQL 17 containers.
 
-For eight clients, each triplet shows **previous Cellar / batched follow-ups /
-PostgreSQL paired with batched follow-ups**. The previous build used
-`a0ef1814bca`. Values are medians of nine runs per build and profile.
-Each qualification decision uses its own three rounds.
+The previous worker grouped follow-up uploads. The candidate also groups
+egress requests. The table shows nine-run medians for eight clients.
+Wait is the per-run mean time to release a group after the response is
+ready. The first two values in each column are previous and candidate
+Cellar. A third value gives the paired PostgreSQL result.
 
-| WAL pages | Payers | Upload cycles/s | Upload p99 (ms) | Previous → new commits |
-| ---: | ---: | ---: | ---: | ---: |
-| 128 | 1 | 343.4 / 993.0 / 1241.8 | 105.1 / 61.0 / 9.0 | 536 → 210 |
-| 128 | 8 | 282.4 / 745.5 / 1273.0 | 177.7 / 85.6 / 9.4 | 541 → 213 |
-| 2048 | 1 | 507.4 / 1101.1 / 838.8 | 63.3 / 41.9 / 21.3 | 551 → 212 |
-| 2048 | 8 | 512.0 / 1328.4 / 936.2 | 54.8 / 32.0 / 11.9 | 534 → 214 |
+| WAL pages | Workload | Payers | Wait (ms) | Operations/s | Client p99 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | Egress | 1 | 14.5 / 13.3 | 380 / 501 / 175 | 96 / 118 / 166 |
+| 128 | Egress | 8 | 17.3 / 20.9 | 346 / 271 / 214 | 116 / 139 / 142 |
+| 128 | Upload | 1 | 13.1 / 17.5 | 150 / 122 / 62 | 162 / 288 / 363 |
+| 128 | Upload | 8 | 13.6 / 19.0 | 149 / 108 / 66 | 179 / 296 / 254 |
+| 2048 | Egress | 1 | 17.3 / 25.1 | 370 / 237 / 161 | 147 / 200 / 213 |
+| 2048 | Egress | 8 | 21.6 / 18.4 | 276 / 337 / 206 | 152 / 148 / 159 |
+| 2048 | Upload | 1 | 13.2 / 22.0 | 154 / 94 / 57 | 207 / 321 / 338 |
+| 2048 | Upload | 8 | 16.1 / 17.3 | 133 / 114 / 76 | 229 / 293 / 298 |
 
-The 1,632 decisions per run include warmups. Median per-run mean waits for
-durability ranged from 1.60 to 2.97 ms per group, compared with 0.24 to
-0.25 ms for the transaction. These means include scheduling delays and
-cannot isolate individual tail stalls.
+The worker needed a median 68 commits per 544 concurrent egress decisions,
+down from 74–92. The one-minute load at run start ranged from 22.18 to
+35.44. Even unchanged upload code varied considerably. Fewer commits did
+not reliably reduce wait or preserve throughput.
 
-| Comparison | One-minute load range | Upload regressions against previous Cellar |
-| --- | --- | --- |
-| 1 | 10.03–15.28 | Longer WAL throughput fell 4.4% with one payer and 20.8% with eight. Eight-payer p99 rose 17.5%. |
-| 2 | 7.07–9.14 | At 128 pages, single-payer p99 rose 4.2%. |
-| 3 | 3.72–4.94 | None. Both profiles still missed PostgreSQL p95 and p99 for concurrent uploads. |
+A separate experiment combined batching with compact reservation receipts.
+The longer WAL matched PostgreSQL in one comparison but single-client
+egress fell from 485 to 403 operations/s against the previous build. The
+candidate retains the original receipt format. Production durability and
+acknowledgment rules remain unchanged.
 
 The [recovery test](../src/cells/billing/tests.rs) restored 64 outstanding
-reservations and replayed resize and release receipts for eight completed
-uploads after abrupt process exit and removal of the local replica.
+reservations after abrupt process exit and removal of the local replica.
+It replayed resize and release receipts for eight completed uploads and
+eight egress grants after their original one-second windows closed.
 
 This local comparison excludes remote object storage and peer handoff.
 Before cutover, also verify multipart recovery, storage claims, transfers,

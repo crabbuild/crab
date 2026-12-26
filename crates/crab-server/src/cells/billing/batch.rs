@@ -94,7 +94,7 @@ pub(super) struct Stats {
     pub peak_in_flight: usize,
     pub ingress: Duration,
     pub transaction: Duration,
-    pub gate: Duration,
+    pub gates: Vec<Duration>,
 }
 
 impl Stats {
@@ -103,7 +103,7 @@ impl Stats {
         self.commits += 1;
         self.ingress += timing.ingress;
         self.transaction += timing.transaction;
-        self.gate += timing.gate;
+        self.gates.push(timing.gate);
     }
 }
 
@@ -175,12 +175,11 @@ impl Reservations {
                             closed = true;
                             continue;
                         };
-                        // One completion wakes several independent uploads. Give their
-                        // follow-up commands a bounded chance to join this turn before
-                        // sending a second, often tiny, group through the durability gate.
+                        // A second small group can trigger Cellar's follow-up wait. Give
+                        // all callers woken by one proof a short chance to join the
+                        // next group. Each grant still samples its own clock on admission.
                         let expected = std::mem::take(&mut just_released);
                         let mut group = Vec::with_capacity(expected.max(1));
-                        let upload = first.item.operation != ReserveEgress::ID;
                         group.push(first);
                         let start = Instant::now();
                         loop {
@@ -189,7 +188,7 @@ impl Reservations {
                                 let Ok(next) = receiver.try_recv() else { break };
                                 group.push(next);
                             }
-                            if !upload || group.len() >= expected || start.elapsed() >= FOLLOW_UP_BUDGET {
+                            if group.len() >= expected || start.elapsed() >= FOLLOW_UP_BUDGET {
                                 break;
                             }
                         }

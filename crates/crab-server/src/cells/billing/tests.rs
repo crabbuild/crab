@@ -547,18 +547,21 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
             Ledger::Cellar(&queue)
                 .measure(work, &payers[..limit], clients)
                 .await;
-            let stats = queue.finish().await.unwrap();
+            let mut stats = queue.finish().await.unwrap();
             let steps = if matches!(work, Work::Upload) { 3 } else { 1 };
             assert_eq!(stats.requests, (512 + 32) * steps);
+            stats.gates.sort_unstable();
+            let gate_p99 = stats.gates[(stats.commits * 99).div_ceil(100) - 1];
             let mean = |sum: Duration| sum.as_micros() / stats.commits as u128;
             println!(
-                "group requests={} commits={} mean_ingress_us={} mean_sql_us={} mean_gate_us={} peak_in_flight={}",
+                "group requests={} commits={} mean_ingress_us={} mean_sql_us={} mean_gate_us={} peak_in_flight={} p99_gate_us={}",
                 stats.requests,
                 stats.commits,
                 mean(stats.ingress),
                 mean(stats.transaction),
-                mean(stats.gate),
-                stats.peak_in_flight
+                mean(stats.gates.iter().sum()),
+                stats.peak_in_flight,
+                gate_p99.as_micros()
             );
         }
     }
@@ -653,6 +656,12 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
         release: MutationIdentity,
         revision: u64,
     }
+    #[derive(Serialize, Deserialize)]
+    struct Acknowledged {
+        receipts: Vec<(MutationIdentity, Ticket, u64)>,
+        completed: Vec<Completed>,
+        grants: Vec<(MutationIdentity, egress::Grant, u64)>,
+    }
     let target = Address::Billing;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -724,11 +733,34 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
             .buffer_unordered(8)
             .collect::<Vec<_>>()
             .await;
+        node.client
+            .command::<SetEgress>(target, identity(), (payer, 80))
+            .await
+            .unwrap();
+        let grants = stream::iter(0..8)
+            .map(|_| async move {
+                let id = identity();
+                let granted = reservations
+                    .command::<ReserveEgress>(id, (payer, 10, i64::MAX))
+                    .await
+                    .unwrap();
+                let grant = granted.output.unwrap();
+                assert_eq!(grant.bytes, Some(10));
+                (id, grant, granted.receipt.revision)
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
         let stats = queue.finish().await.unwrap();
         assert_eq!(stats.peak_in_flight, 2);
         tokio::fs::write(
             root.join("acknowledged.json"),
-            serde_json::to_vec(&(receipts, completed)).unwrap(),
+            serde_json::to_vec(&Acknowledged {
+                receipts,
+                completed,
+                grants,
+            })
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -748,13 +780,16 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
         .await
         .unwrap();
     assert!(status.success());
-    let (receipts, completed): (Vec<(MutationIdentity, Ticket, u64)>, Vec<Completed>) =
-        serde_json::from_slice(
-            &tokio::fs::read(dir.path().join("acknowledged.json"))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+    let Acknowledged {
+        receipts,
+        completed,
+        grants,
+    } = serde_json::from_slice(
+        &tokio::fs::read(dir.path().join("acknowledged.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(receipts.len(), COUNT);
 
     // Leave only the object bucket available to the next owner. Expire the
@@ -774,6 +809,20 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
         (status.active, status.reserved),
         (COUNT as i64, COUNT as i64)
     );
+    // The grant window has closed by now. A retry must return the original
+    // deadline and revision instead of debiting the new second.
+    assert_eq!(grants.len(), 8);
+    for (id, grant, revision) in grants {
+        let replay = restored
+            .client
+            .command::<ReserveEgress>(target, id, (receipts[0].1.payer, 10, i64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(
+            (replay.output, replay.receipt.revision),
+            (Some(grant), revision)
+        );
+    }
     assert_eq!(completed.len(), 8);
     let finished = restored
         .client
