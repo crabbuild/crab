@@ -5,6 +5,7 @@ services:
       - command: ["/bin/bash", "/etc/crab/demo.sh"]
     # Both post_start and a later replay must report the published port.
     environment:
+      COMPOSE_PROJECT_NAME: "${COMPOSE_PROJECT_NAME:-}"
       CRAB_SERVER_PORT: "${CRAB_SERVER_PORT:-8788}"
     # Do not report a healthy demo after an interrupted post_start.
     healthcheck:

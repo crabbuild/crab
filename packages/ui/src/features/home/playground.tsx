@@ -19,6 +19,8 @@ import { readProgress, storeProgress } from "./playground-progress";
 
 export type PlaygroundInfo = {
   owner: string;
+  project?: string;
+  sample_bytes?: number;
   field_guide?: boolean;
   version: string;
   started_at: number;
@@ -32,6 +34,10 @@ type Work = {
 };
 
 function Settings({ info }: { info: PlaygroundInfo }) {
+  // Older snapshots lack project identity. Never guess which stack to stop.
+  const project = info.project;
+  const known =
+    typeof project === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(project);
   return (
     <details className="min-w-0 border-t pt-3 text-sm">
       <summary className="cursor-pointer font-medium">
@@ -47,32 +53,51 @@ function Settings({ info }: { info: PlaygroundInfo }) {
           {formatBytes(info.free_kib * 1024)} free. Includes other Docker data.
         </p>
         <p>
-          Run these commands in a terminal with the default Playground project.
-          Refresh this page after replay.
+          Replay creates four new repositories and starts a fresh guide. Your
+          previous repositories and changes stay intact.{" "}
+          {info.sample_bytes
+            ? `The sample files total ${formatBytes(info.sample_bytes)}, plus history and metadata. `
+            : null}
+          Refresh after replay.
         </p>
-        {[
-          ["Check server and storage health", "ps --all"],
-          ["Follow startup and service logs", "logs --tail 30 server rustfs"],
-          [
-            "Check GitHub for newer alphas",
-            "exec server bash /etc/crab/demo.sh check",
-          ],
-          [
-            "Replay with four new repositories and keep all existing work",
-            "exec server bash /etc/crab/demo.sh replay",
-          ],
-          ["Stop the stack and keep the data", "down"],
-        ].map(([label, cmd]) => (
-          <div key={cmd}>
-            <p>{label}</p>
-            <code className="mt-1 block rounded-md bg-muted p-2 text-xs break-all select-all">
-              docker compose -p crab-demo {cmd}
-            </code>
-          </div>
-        ))}
+        {known ? (
+          <>
+            <p>
+              Run in a terminal for Compose project <strong>{project}</strong>.
+            </p>
+            {[
+              ["Check server and storage health", "ps --all"],
+              [
+                "Follow startup and service logs",
+                "logs --tail 30 server rustfs",
+              ],
+              [
+                "Check GitHub for newer alphas",
+                "exec server bash /etc/crab/demo.sh check",
+              ],
+              [
+                "Replay with four new repositories and keep all existing work",
+                "exec server bash /etc/crab/demo.sh replay",
+              ],
+              ["Stop the stack and keep the data", "down"],
+            ].map(([label, cmd]) => (
+              <div key={cmd}>
+                <p>{label}</p>
+                <code className="mt-1 block rounded-md bg-muted p-2 text-xs break-all select-all">
+                  docker compose -p {project} {cmd}
+                </code>
+              </div>
+            ))}
+          </>
+        ) : (
+          <p>
+            Project unavailable. Run <code>docker compose ls</code> and match
+            the local port before managing this stack.
+          </p>
+        )}
         <p>
-          To upgrade, repeat your original rolling launch command. A versioned
-          tag keeps your current release.
+          To upgrade, repeat your rolling launch command with the same project
+          and port. A versioned tag keeps your current release.
         </p>
       </div>
     </details>

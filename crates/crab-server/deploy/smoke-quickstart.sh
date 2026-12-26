@@ -3,7 +3,8 @@
 set -euo pipefail
 
 export CRAB_SERVER_PORT="${CRAB_SERVER_PORT:-8788}"
-compose=(docker compose --project-name "crab-quickstart-smoke-$$")
+project="crab-quickstart-smoke-$$"
+compose=(docker compose --project-name "$project")
 if [[ ${1:-} == oci://* ]]; then
     source_file=$1
     up=(up --yes)
@@ -28,7 +29,7 @@ url="$origin/git/crab/hello.git"
 api="$origin/api/repos/crab/hello"
 curl -fsS "$origin/crab/hello" | grep -F '<div id="root">' >/dev/null
 repo=$(curl -fsS "$origin/api/repos" | jq -er '.repositories[] | select(.owner=="crab" and .name=="hello") | .id')
-curl -fsS "$origin/-/playground.json" | jq -e '.owner=="crab" and .free_kib > 0 and .field_guide'
+curl -fsS "$origin/-/playground.json" | jq -e --arg project "$project" '.project==$project and .owner=="crab" and .free_kib > 0 and .field_guide'
 survey="$origin/api/repos/crab/datasets"
 rev=$(curl -fsS "$survey/refs" | jq -er .head.oid)
 curl -fsS "$survey/datasets/splits?rev=$rev" | jq -e '
