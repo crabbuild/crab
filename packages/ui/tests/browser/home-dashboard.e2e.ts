@@ -1202,3 +1202,77 @@ test("local onboarding offers the first repository and follows a real catalog en
     guide.getByRole("link", { name: "pull request" }),
   ).toHaveAttribute("href", "/local/lab/pulls");
 });
+
+test("Playground preserves older walkthroughs and scopes answers to a replay", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  let owner = "crab";
+  let field_guide = false;
+  await page.route("**/-/playground.json", (route) =>
+    route.fulfill({
+      json: {
+        owner,
+        field_guide,
+        version: "local",
+        started_at: 1,
+        free_kib: 1,
+        used_kib: 1,
+      },
+    }),
+  );
+  await page.route("**/api/**", (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/session")
+      return route.fulfill({
+        json: { mode: "local", authenticated: true, user: null, csrf: null },
+      });
+    if (pathname === "/api/repos")
+      return route.fulfill({
+        json: {
+          repositories: ["hello", "datasets", "models", "gallery"].map(
+            (name) => ({ owner, name, id: owner + "-" + name }),
+          ),
+          next: null,
+        },
+      });
+    return route.fulfill({
+      json: {
+        items: [],
+        counts: { open: 0, closed: 0, merged: 0 },
+        next: null,
+        profile: null,
+        unread: false,
+      },
+    });
+  });
+  await page.goto("/");
+  const guide = page.getByRole("region", { name: "Crab Playground" });
+  await expect(guide).toContainText("1 of 5 complete");
+  await expect(guide.getByRole("tablist")).toHaveCount(0);
+
+  field_guide = true;
+  await page.reload();
+  const data = guide.getByRole("tab", { name: /Data ·/ });
+  await data.click();
+  const input = guide.getByRole("textbox", { name: /lack a temperature/ });
+  await input.fill("80");
+  await input.press("Enter");
+  await expect(guide).toContainText("1 of 2 correct");
+  await expectNoAccessibilityViolations(page);
+  await expect
+    .poll(() => guide.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBe(0);
+
+  owner = "crab-replay";
+  await page.reload();
+  await expect(guide.getByRole("tab", { name: /Git ·/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await data.click();
+  await expect(guide).toContainText("0 of 2 correct");
+  await expect(
+    guide.getByRole("link", { name: "Inspect the chart" }),
+  ).toHaveAttribute("href", "/crab-replay/gallery/blob/main/sightings.svg");
+});

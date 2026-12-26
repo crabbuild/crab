@@ -106,6 +106,12 @@ not modify existing repositories. Use replay to try new materials after upgradin
 | [crab/models](http://127.0.0.1:8788/crab/models) | Compare the two Git LFS checkpoints and review pull request #1. | The revised rule gets 950 of 1,000 test cases right. |
 | [crab/gallery](http://127.0.0.1:8788/crab/gallery) | Compare `draft-v1` and `main`. Check the chart against the survey. | Harbour leads Reef by two for the full day. |
 
+On the dashboard, choose **Git** (5 min), **Data** (10 min) or **AI** (15 min).
+Complete the Git checklist to earn the Contributor badge. In the other two
+paths, open the evidence and return to enter your counts. **Retry this path**
+clears only its answers in this browser. The server keeps your issues and edits.
+Older samples keep the original checklist until replay.
+
 The browser exercises use bundled synthetic data. To reproduce the scores in
 a clone of **models**, run `git lfs pull` and `python3 evaluate.py`. The evaluator
 reads both weight matrices and checks its predictions against `metrics.json`.
