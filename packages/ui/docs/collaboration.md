@@ -175,10 +175,19 @@ The run list prioritizes current required runs on the displayed page.
 Use **Active** for queued and running jobs. Search filters the list while
 keeping the selected log open. **Jump to failed step** reveals its log.
 
-Choose **Review merge** and compare the source and target commits. Select
-a merge method to see how it affects history. Confirm the target and
-message before merging. Afterward, select the commit ID in the merge
-panel to inspect the result.
+1. Choose **Review merge** and verify both branch names and commit IDs.
+   Use **Inspect commits** for the latest five commits or **Review diff**
+   for the full comparison.
+2. Open **Compare methods** to see examples of how each enabled strategy
+   affects history. Fast-forward requires the source to include the target
+   commit. If the branches conflict, resolve the files before merging.
+3. Select the merge action and check the target. For a merge commit or
+   squash, edit the message up to 256 characters. **Reset message** restores
+   the default. Cancel keeps your draft for that method while the PR stays open.
+4. Choose **Confirm merge**. If publication is pending, check the recorded
+   commit IDs before retrying the original request.
+5. After the merge, use **View commit**, **Copy commit SHA** or
+   **Review merged files** to verify what landed.
 
 ### Follow a stack
 

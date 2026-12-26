@@ -1,6 +1,7 @@
 import type { Repository } from "@/lib/api";
 import type { BranchPreview } from "./branch-update";
 import type { PullRequest } from "./model";
+import { behindBase } from "./merge-methods";
 import { branch } from "./presentation";
 import { checkFailed, waitingForChecks } from "./required-checks";
 
@@ -27,15 +28,10 @@ export type MergeStatus = NextStep & {
 export function mergeStatusSummary(
   pull: PullRequest,
   repo: Pick<Repository, "archived">,
-  {
-    conflict,
-    parent,
-    baseError,
-    checkingBase,
-    preview,
-    stackParent,
-  }: BranchPreview,
+  comparison: BranchPreview,
 ): MergeStatus {
+  const { conflict, parent, baseError, checkingBase, preview, stackParent } =
+    comparison;
   const base = branch(pull.base_ref);
   if (pull.merge)
     return {
@@ -138,6 +134,17 @@ export function mergeStatusSummary(
     req.satisfied &&
     (!req.linear_history_required || pull.merge_methods.length > 0)
   ) {
+    if (
+      pull.merge_methods.length === 1 &&
+      pull.merge_methods[0] === "fast_forward" &&
+      behindBase(pull, comparison)
+    )
+      return {
+        label: "Update required",
+        tone: "blocked",
+        hint: `Fast-forward requires the latest commit on ${base}.`,
+        action: "View requirements",
+      };
     if (stackParent)
       return {
         label: "Stacked change",

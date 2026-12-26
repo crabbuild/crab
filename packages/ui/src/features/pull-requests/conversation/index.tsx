@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button";
 import { type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { MergePanel } from "../merge";
-import { BranchUpdate, type BranchPreview } from "../branch-update";
+import type { BranchPreview } from "../branch-update";
 import type { PullRequest } from "../model";
 import type { SuggestionBatch } from "../reviews/suggestion";
 import { PullConversationThreads } from "./threads";
@@ -135,16 +135,6 @@ export function PullConversation({
                 refresh={refresh}
                 active={active}
                 jumpTick={mergeJumpTick}
-              />
-            )}
-            {pull.can_update_branch && (
-              <BranchUpdate
-                key={`${pull.version}:${pull.base_oid}:${pull.head_oid}`}
-                comparison={comparison}
-                repo={repo}
-                pull={pull}
-                csrf={csrf}
-                refresh={refresh}
               />
             )}
             {!repo.public_read_only &&
