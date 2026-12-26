@@ -42,6 +42,9 @@ test("resolve an outdated conversation from the merge requirement", async ({
   const panel = page.getByRole("region", { name: "Merge status" });
   await expect(panel).toContainText("1 unresolved conversation");
   await expect(
+    page.getByRole("link", { name: "View threads", exact: true }),
+  ).toHaveAttribute("href", "/team/project/pull/1/files?threads=unresolved");
+  await expect(
     panel.getByRole("button", { name: "Merge pull request", exact: true }),
   ).toHaveCount(0);
   await expectNoAccessibilityViolations(page);

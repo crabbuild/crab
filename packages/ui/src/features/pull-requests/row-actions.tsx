@@ -10,7 +10,7 @@ import {
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { useBranchPreview } from "./branch-update";
-import { mergeStatusSummary } from "./merge";
+import { mergeStatusSummary } from "./merge-status";
 import { PullOverviewCard } from "./overview-card";
 import type { PullRequest } from "./model";
 import { branch } from "./presentation";
@@ -71,10 +71,6 @@ function PullPreview({ repo, number }: Props) {
     repo.id,
   );
   const comparison = useBranchPreview(repo, state.data);
-  const conflicts =
-    comparison.conflict === "conflict"
-      ? comparison.preview.data?.conflicts
-      : undefined;
   const route = { view: "pulls", pull: String(number) };
   return (
     <Result state={state} timingLabel="Pull request preview">
@@ -95,12 +91,6 @@ function PullPreview({ repo, number }: Props) {
             </code>{" "}
             into <code>{branch(pull.base_ref)}</code>
           </div>
-          {!!conflicts?.length && (
-            <p className="text-xs text-destructive [overflow-wrap:anywhere]">
-              Conflict in <code>{conflicts[0].path}</code>
-              {conflicts.length > 1 && ` and ${conflicts.length - 1} more`}
-            </p>
-          )}
           {comparison.checkingBase ? (
             <p role="status">Checking base branch…</p>
           ) : (

@@ -38,6 +38,56 @@ test("pull request navigation and merge status are reachable on a small screen",
   ).toBeInViewport();
 });
 
+test("the action bar leads eligible reviewers to files and stays visible during review", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  await page.goto("/team/project/pull/1");
+  const bar = page.getByRole("region", { name: "Pull request status summary" });
+  await page.locator("#merge-requirements").scrollIntoViewIfNeeded();
+  await expect(bar).toBeInViewport({ ratio: 1 });
+  await bar.getByRole("link", { name: "Start review" }).click();
+  await expect(page).toHaveURL(/\/pull\/1\/files$/);
+  await expect(
+    bar.getByRole("button", { name: "Review changes" }),
+  ).toBeVisible();
+});
+
+test("a failed second report takes priority over pending checks and missing approvals", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const pull = fixture.pull();
+  const [check] = pull.merge_requirements.checks;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/pulls/1",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...pull,
+          merge_requirements: {
+            ...pull.merge_requirements,
+            checks: [
+              {
+                ...check,
+                state: "pending",
+                additional_report: { ...check, state: "failure" },
+              },
+            ],
+          },
+        },
+      }),
+  );
+  await page.goto("/team/project/pull/1");
+  const bar = page.getByRole("region", { name: "Pull request status summary" });
+  await expect(bar).toContainText("ci/test failed");
+  await expect(bar).toContainText("1 failing");
+  await bar.getByRole("link", { name: "View checks" }).click();
+  await expect(page).toHaveURL(/\/pull\/1\/checks$/);
+  await bar.getByRole("link", { name: "View requirements" }).click();
+  await expect(page.locator("#merge-requirements")).toBeFocused();
+});
+
 test("required checks show each same-name report and the commit they must pass on", async ({
   page,
 }) => {
@@ -128,6 +178,8 @@ test("required checks show each same-name report and the commit they must pass o
   };
   await refresh.click();
   await expect(checks).toContainText("All required checks have passed");
+  await page.getByRole("link", { name: "Review merge", exact: true }).click();
+  await expect(panel).toBeFocused();
   await expect(
     panel.getByRole("button", { name: "Merge pull request" }),
   ).toBeVisible();

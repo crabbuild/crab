@@ -30,26 +30,20 @@ import {
 } from "@/features/repository/diff";
 import { short } from "@/lib/format";
 import {
-  ArrowDownIcon,
-  CheckCircleFillIcon,
   CheckIcon,
   ChecklistIcon,
-  ClockIcon,
   CommentIcon,
   CopyIcon,
   FileDiffIcon,
   GitCommitIcon,
-  GitMergeIcon,
   GitPullRequestClosedIcon,
-  GitPullRequestDraftIcon,
   GitPullRequestIcon,
   LinkIcon,
-  ShieldLockIcon,
 } from "@primer/octicons-react";
 import { Layers, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
 import { PullStack } from "./stack-tree";
 
-import { mergeStatusSummary, type MergeStatusIcon } from "./merge";
+import { PullActionBar } from "./action-bar";
 
 import { PullDatasets } from "../repository/datasets/comparison";
 import { PullCommits } from "./commits";
@@ -66,15 +60,6 @@ import { PullReviewThreads } from "./reviews/threads";
 import { LinkedReviewThread } from "./reviews/thread-card";
 import { SuggestionCommit, useSuggestionBatch } from "./reviews/suggestion";
 
-const mergeJumpIcons: Record<MergeStatusIcon, typeof CheckCircleFillIcon> = {
-  merge: GitMergeIcon,
-  closed: GitPullRequestClosedIcon,
-  draft: GitPullRequestDraftIcon,
-  pending: ClockIcon,
-  ready: CheckCircleFillIcon,
-  blocked: ShieldLockIcon,
-};
-
 const pullBadgeVariants = {
   open: "success",
   closed: "destructive",
@@ -82,20 +67,14 @@ const pullBadgeVariants = {
   draft: "secondary",
 } as const;
 
-function PullBadge({
-  pull,
-  compact = false,
-}: {
-  pull: PullRequest;
-  compact?: boolean;
-}) {
+function PullBadge({ pull }: { pull: PullRequest }) {
   const status = pullStatus(pull);
   const Icon = pullIcons[status];
   return (
     <Badge
       variant={pullBadgeVariants[status]}
-      aria-live={compact ? undefined : "polite"}
-      className={compact ? "h-5 px-2" : "pull-state h-6 px-2.5"}
+      aria-live="polite"
+      className="pull-state h-6 px-2.5"
     >
       <Icon aria-hidden="true" />
       {status[0].toUpperCase() + status.slice(1)}
@@ -256,18 +235,12 @@ export function PullDetail({
     );
   const reviewRevision = `${data.version}:${data.head_oid}`;
   const canShowStack = data.state === "open" && !!data.head_ref;
-  const mergeStatus = mergeStatusSummary(data, repo, comparison);
-  const MergeJumpIcon = mergeJumpIcons[mergeStatus.icon];
   const checksCount = data.merge_requirements.checks.length;
   const canShowDescriptionDrawer =
     tab === "files" &&
     !publicReader &&
     !linkedThread &&
     data.branches_available;
-  const mergeHref = `${repoHref(repo, {
-    view: "pulls",
-    pull: String(number),
-  })}#merge-requirements`;
   async function copyText(value: string, setFlag: (next: boolean) => void) {
     try {
       await navigator.clipboard?.writeText(value);
@@ -327,72 +300,30 @@ export function PullDetail({
               </AlertDescription>
             </Alert>
           )}
-          <div className="pull-context-bar">
-            <div className="pull-context-main">
-              <PullBadge pull={data} compact />
-              <span className="pull-context-number">#{data.number}</span>
-              <span className="pull-context-title">{data.title}</span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="pull-context-copy"
-                aria-label="Copy pull request link"
-                title={copiedLink ? "Link copied" : "Copy pull request link"}
-                onClick={() =>
-                  void copyText(window.location.href, setCopiedLink)
-                }
-              >
-                {copiedLink ? (
-                  <CheckIcon aria-hidden="true" />
-                ) : (
-                  <CopyIcon aria-hidden="true" />
-                )}
-              </Button>
-            </div>
-            <div className="pull-context-actions">
-              {!publicReader && (
-                <Link
-                  className={`pull-merge-jump ${mergeStatus.tone}`}
-                  aria-label={
-                    tab === "conversation"
-                      ? "Merge status"
-                      : `${mergeStatus.label} — jump to merge requirements`
-                  }
-                  href={mergeHref}
-                  onClick={() => setMergeJumpTick((value) => value + 1)}
-                >
-                  <MergeJumpIcon aria-hidden="true" />
-                  <span>{mergeStatus.label}</span>
-                  <ArrowDownIcon aria-hidden="true" size={12} />
-                </Link>
-              )}
-              {reviewAction}
-              {canShowDescriptionDrawer && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-pressed={showDescriptionPanel}
-                  aria-label="Toggle pull request description panel"
-                  onClick={() => setShowDescriptionPanel((open) => !open)}
-                >
-                  {showDescriptionPanel ? (
-                    <PanelRightCloseIcon aria-hidden="true" />
-                  ) : (
-                    <PanelRightOpenIcon aria-hidden="true" />
-                  )}
-                  <span>Description</span>
-                </Button>
-              )}
-            </div>
-          </div>
           <div className="pull-header-shell">
             <header className="pull-title">
               <div className="pull-title-row">
+                <PullBadge pull={data} />
                 <h2>
                   {data.title} <span className="muted">#{data.number}</span>
                 </h2>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="pull-context-copy"
+                  aria-label="Copy pull request link"
+                  title={copiedLink ? "Link copied" : "Copy pull request link"}
+                  onClick={() =>
+                    void copyText(window.location.href, setCopiedLink)
+                  }
+                >
+                  {copiedLink ? (
+                    <CheckIcon aria-hidden="true" />
+                  ) : (
+                    <CopyIcon aria-hidden="true" />
+                  )}
+                </Button>
                 <EditPullRequest
                   repo={repo}
                   pull={data}
@@ -402,7 +333,6 @@ export function PullDetail({
                 />
               </div>
               <div className="pull-summary">
-                <PullBadge pull={data} />
                 {data.merge ? (
                   <span>
                     <strong>
@@ -473,27 +403,29 @@ export function PullDetail({
                     )}
                   </Button>
                 )}
-                {data.can_change_base && !repo.archived && (
-                  <ChangeBase
-                    repo={repo}
-                    pull={data}
-                    csrf={csrf}
-                    theme={theme}
-                    codeThemes={codeThemes}
-                    refresh={refresh}
-                  />
-                )}
-                {canShowStack && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    aria-expanded={showStack}
-                    onClick={() => setShowStack(!showStack)}
-                  >
-                    <Layers data-icon="inline-start" />
-                    {showStack ? "Hide stack" : "View stack"}
-                  </Button>
-                )}
+                <div className="pull-branch-actions">
+                  {data.can_change_base && !repo.archived && (
+                    <ChangeBase
+                      repo={repo}
+                      pull={data}
+                      csrf={csrf}
+                      theme={theme}
+                      codeThemes={codeThemes}
+                      refresh={refresh}
+                    />
+                  )}
+                  {canShowStack && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      aria-expanded={showStack}
+                      onClick={() => setShowStack(!showStack)}
+                    >
+                      <Layers data-icon="inline-start" />
+                      {showStack ? "Hide stack" : "View stack"}
+                    </Button>
+                  )}
+                </div>
               </div>
               {canShowStack && showStack && (
                 <PullStack repo={repo} pull={data} />
@@ -563,6 +495,34 @@ export function PullDetail({
               </Link>
             </nav>
           </div>
+          {!publicReader && (
+            <PullActionBar
+              pull={data}
+              repo={repo}
+              comparison={comparison}
+              tab={tab}
+              onJumpToMerge={() => setMergeJumpTick((value) => value + 1)}
+            >
+              {canShowDescriptionDrawer && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={showDescriptionPanel}
+                  aria-label="Toggle pull request description panel"
+                  onClick={() => setShowDescriptionPanel((open) => !open)}
+                >
+                  {showDescriptionPanel ? (
+                    <PanelRightCloseIcon aria-hidden="true" />
+                  ) : (
+                    <PanelRightOpenIcon aria-hidden="true" />
+                  )}
+                  <span>Description</span>
+                </Button>
+              )}
+              {reviewAction}
+            </PullActionBar>
+          )}
           {tab !== "checks" && data.branches_available && (
             <PullDatasets
               key={data.base_oid + data.head_oid}
@@ -686,7 +646,6 @@ export function PullDetail({
                 <div className="discussion-detail-layout">
                   <PullConversation
                     comparison={comparison}
-                    mergeStatus={mergeStatus}
                     comment={comment}
                     active={tab === "conversation"}
                     refreshing={pull.loading || Boolean(pull.error)}
@@ -698,7 +657,6 @@ export function PullDetail({
                     refresh={refresh}
                     suggestions={suggestions}
                     mergeJumpTick={mergeJumpTick}
-                    onJumpToMerge={() => setMergeJumpTick((value) => value + 1)}
                   />
                   <DiscussionMetadata
                     repo={repo}
