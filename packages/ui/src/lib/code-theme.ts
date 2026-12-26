@@ -67,8 +67,12 @@ export function codeThemeFrom(value: string | null): CodeTheme {
 }
 
 export function enableCodeKeyboardScroll(container: HTMLElement) {
-  const code = container.shadowRoot?.querySelector<HTMLElement>("[data-code]");
-  if (code) code.tabIndex = 0;
+  // Each side of a split diff scrolls independently.
+  container.shadowRoot
+    ?.querySelectorAll<HTMLElement>("[data-code]")
+    .forEach((code) => {
+      code.tabIndex = 0;
+    });
 }
 
 export const diffColors = {

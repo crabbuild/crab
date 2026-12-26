@@ -26,10 +26,10 @@ function fakeHash(seed: string) {
 async function setupMultiFilePull(
   page: Page,
   paths: string[],
-  options: { withThreadOnFirst?: boolean } = {},
+  options: { withThreadOnFirst?: boolean; context?: string } = {},
 ) {
   const fixture = await mockPullRequest(page);
-  const { withThreadOnFirst = true } = options;
+  const { withThreadOnFirst = true, context = "" } = options;
   const changes = paths.map((path, index) => {
     const pathHex = hexPath(path);
     return {
@@ -98,7 +98,7 @@ async function setupMultiFilePull(
               size: 16,
               mode: "100644",
               classification: "OrdinaryGit",
-              text: `Old ${match.path}\n`,
+              text: `${context}Old ${match.path}\n`,
               text_truncated: false,
             }
           : null,
@@ -108,7 +108,7 @@ async function setupMultiFilePull(
               size: 16,
               mode: "100644",
               classification: "OrdinaryGit",
-              text: `New ${match.path}\n`,
+              text: `${context}New ${match.path}\n`,
               text_truncated: false,
             }
           : null,
@@ -514,4 +514,106 @@ test("inline diff composer and collapsible thread reply bar work in light and da
 
   await composer.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(composer).toHaveCount(0);
+});
+
+test("keyboard users can scroll either split pane and reveal hidden context", async ({
+  page,
+}) => {
+  await setupMultiFilePull(page, ["file.ts"], {
+    withThreadOnFirst: false,
+    context: "const title = 'Search';\n" + "\n".repeat(10),
+  });
+  await page.goto("/team/project/pull/1/files");
+  const code = page.locator(".diff-panel [data-code]");
+  await expect(code).toHaveCount(2);
+  for (const pane of await code.all()) {
+    await expect(pane).toHaveAttribute("tabindex", "0");
+  }
+  const expand = page
+    .getByRole("button", { name: "Show last hidden lines" })
+    .first();
+  await expect(expand).toHaveAttribute("tabindex", "0");
+  await expand.press("Enter");
+  await expect(code.first()).toContainText("const title");
+});
+
+test("review progress filters combine with path search and reflect saved changes", async ({
+  page,
+}) => {
+  await setupMultiFilePull(page, ["src/app.ts", "src/lib.ts", "tests/app.ts"]);
+  await page.goto("/team/project/pull/1/files");
+  const filters = page.getByRole("group", {
+    name: "Filter by review progress",
+  });
+  const headings = page.locator(".diff-panel h4");
+  await expect(page.locator(".diff-line-counts").first()).toHaveText("+1−1");
+  await page.getByRole("checkbox", { name: "Viewed src/app.ts" }).click();
+  await filters
+    .getByRole("button", { name: "Unviewed 2", exact: true })
+    .click();
+  await expect(headings).toHaveText(["src/lib.ts", "tests/app.ts"]);
+  await page
+    .getByRole("searchbox", { name: "Filter changed files" })
+    .fill("src/");
+  await expect(headings).toHaveText(["src/lib.ts"]);
+  await filters.getByRole("button", { name: "Viewed 1", exact: true }).click();
+  await expect(headings).toHaveText(["src/app.ts"]);
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(headings).toHaveCount(3);
+  await page
+    .getByRole("button", { name: "Review changes", exact: true })
+    .click();
+  await expect(
+    page.getByRole("dialog", { name: "Submit your review" }),
+  ).toContainText("1 of 3 files viewed");
+});
+
+test("focus mode follows the keyboard and leaves text editors alone", async ({
+  page,
+}) => {
+  await setupMultiFilePull(page, ["one.ts", "two.ts", "three.ts"]);
+  await page.goto("/team/project/pull/1/files");
+  await page.getByRole("checkbox", { name: "Viewed two.ts" }).click();
+  await expect(page.getByText("1 of 3 files viewed")).toBeVisible();
+  await page.getByRole("button", { name: "Focus mode" }).click();
+  const file = page.locator(".diff-file-heading h4");
+  await expect(file).toHaveText("one.ts");
+  for (const [key, path] of [
+    ["j", "two.ts"],
+    ["k", "one.ts"],
+    ["u", "three.ts"],
+  ]) {
+    await page.keyboard.press(key);
+    await expect(file).toHaveText(path);
+  }
+  await page
+    .locator(
+      '.diff-panel [data-column-number="1"][data-line-type="change-addition"]',
+    )
+    .first()
+    .click();
+  const comment = page.getByRole("textbox", { name: "Comment", exact: true });
+  await comment.pressSequentially("jku");
+  await expect(comment).toHaveValue("jku");
+  await expect(file).toHaveText("three.ts");
+  await page.getByRole("button", { name: "Focus mode" }).click();
+  await expect(page.locator(".diff-panel")).toHaveCount(3);
+  await expect(comment).toHaveValue("jku");
+});
+
+test("the file header can reveal a conversation again after collapsing the diff", async ({
+  page,
+}) => {
+  await setupMultiFilePull(page, ["src/app.ts", "docs.md"]);
+  await page.goto("/team/project/pull/1/files");
+  for (let i = 0; i < 2; i++) {
+    await page
+      .getByRole("button", { name: "Collapse diff for src/app.ts" })
+      .click();
+    await expect(page.locator("#review-thread-1")).toHaveCount(0);
+    await page
+      .getByRole("button", { name: "Jump to open conversation in src/app.ts" })
+      .click();
+    await expect(page.locator("#review-thread-1")).toBeFocused();
+  }
 });

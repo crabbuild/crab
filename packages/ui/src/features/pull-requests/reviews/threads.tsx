@@ -9,7 +9,12 @@ import { useSubmission } from "@/components/discussion/hooks";
 import { useMutation } from "@/components/discussion/mutations";
 import { useContributionFocus } from "@/components/discussion/permalink";
 import { Button } from "@/components/ui/button";
-import { XIcon } from "lucide-react";
+import {
+  ChevronUpIcon,
+  ChevronDownIcon,
+  MessagesSquareIcon,
+  XIcon,
+} from "lucide-react";
 import {
   ChangeComparison,
   usePullComparison,
@@ -83,6 +88,7 @@ export function PullReviewThreads({
   suggestions,
   unresolvedOnly,
   pendingComments,
+  onProgress,
   onFilesCount,
   showDescriptionPanel,
   onCloseDescriptionPanel,
@@ -98,6 +104,7 @@ export function PullReviewThreads({
   suggestions: SuggestionBatch;
   unresolvedOnly: boolean;
   pendingComments?: ReactNode;
+  onProgress: (value: string | undefined) => void;
   onFilesCount?: (count: number) => void;
   showDescriptionPanel?: boolean;
   onCloseDescriptionPanel?: () => void;
@@ -183,6 +190,8 @@ export function PullReviewThreads({
     (navigation.data.base_oid !== preview.base ||
       navigation.data.head_oid !== preview.commit);
   const summary = comparisonChanged ? undefined : navigation.data?.summary;
+  // Repeating a jump after collapsing the same file leaves the URL unchanged.
+  const [jump, setJump] = useState(0);
   const directTarget = useMemo(
     () =>
       (focus?.[1] === "diff" || focus?.[1] === "thread") &&
@@ -190,7 +199,7 @@ export function PullReviewThreads({
       !isOutdatedThread(selected)
         ? { pathHex: selected.path_hex, thread: selected.number }
         : undefined,
-    [focus?.[1], selected],
+    [focus?.[1], selected, jump],
   );
   const focusConversation =
     selected &&
@@ -203,6 +212,14 @@ export function PullReviewThreads({
     selected !== undefined,
   );
   const viewed = useViewedFiles(repo, pull.number, csrf, preview?.changes);
+  const progress =
+    viewed.isViewed && viewed.totalCount && !comparisonChanged
+      ? `${viewed.viewedCount} of ${viewed.totalCount} files viewed${summary ? ` · ${summary.open} open ${summary.open === 1 ? "thread" : "threads"}` : ""}`
+      : undefined;
+  useEffect(() => {
+    onProgress(progress);
+    return () => onProgress(undefined);
+  }, [progress, onProgress]);
   const [drafts, setDrafts] = useState<ThreadDraft[]>([]);
   const [activeDraft, setActiveDraft] = useState<string>();
   const mutation = useMutation(csrf, repo);
@@ -236,7 +253,9 @@ export function PullReviewThreads({
     [fileSummaries, incompleteFiles],
   );
   function navigateToThread(target: number) {
-    navigate(`${location.split("#")[0]}#review-diff-${target}`);
+    if (focus?.[1] === "diff" && focusNumber === target)
+      setJump((value) => value + 1);
+    else navigate(`${location.split("#")[0]}#review-diff-${target}`);
   }
   function updateDraft(key: string, patch: Partial<ThreadDraft>) {
     setDrafts((current) =>
@@ -295,7 +314,14 @@ export function PullReviewThreads({
     },
     onThreadSelected(thread) {
       const node = document.getElementById(`review-thread-${thread.number}`);
-      node?.scrollIntoView({
+      if (!node?.getClientRects().length) {
+        // Collapsed files and Markdown previews need the same reveal path
+        // as a permalink, including when whitespace is hidden.
+        navigateToThread(thread.number);
+        return;
+      }
+      node.focus({ preventScroll: true });
+      node.scrollIntoView({
         behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
           ? "auto"
           : "smooth",
@@ -460,6 +486,18 @@ export function PullReviewThreads({
       </div>
     </aside>
   ) : undefined;
+  const threadCounts =
+    summary &&
+    [
+      summary.open && unresolvedOnly ? `${summary.open} open` : null,
+      summary.resolved ? `${summary.resolved} resolved` : null,
+      summary.outdated ? `${summary.outdated} outdated` : null,
+      !summary.open && !summary.resolved && !summary.outdated
+        ? "No threads"
+        : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   const reviewControls = (
     <div className="pull-review-bar" aria-label="Pull request review bar">
       {viewed.status && (
@@ -469,9 +507,13 @@ export function PullReviewThreads({
         className="pull-review-bar-threads"
         aria-label="Review conversation navigation"
       >
-        <div role="status" className="text-xs text-muted-foreground">
+        <div
+          role="status"
+          className="review-thread-count text-xs text-muted-foreground"
+        >
+          <MessagesSquareIcon size={15} aria-hidden="true" />
           {summary
-            ? `${summary.open} open · ${summary.resolved} resolved · ${summary.outdated} outdated`
+            ? threadCounts
             : navigation.error
               ? "Conversation counts unavailable."
               : comparisonChanged
@@ -499,6 +541,8 @@ export function PullReviewThreads({
           ) : summary && summary.open > 0 ? (
             <Button asChild variant="outline" size="sm">
               <Link
+                aria-label={`Unresolved only (${summary.open})`}
+                title="Show only unresolved conversations"
                 href={repoHref(repo, {
                   view: "pulls",
                   pull: String(pull.number),
@@ -506,29 +550,33 @@ export function PullReviewThreads({
                   threads: "unresolved",
                 })}
               >
-                Unresolved only ({summary.open})
+                {summary.open} open
               </Link>
             </Button>
           ) : null}
           <Button
             variant="outline"
-            size="sm"
+            size="icon-sm"
+            aria-label="Previous unresolved"
+            title="Previous unresolved conversation"
             disabled={summary?.previous == null}
             onClick={() =>
               summary?.previous != null && navigateToThread(summary.previous)
             }
           >
-            Previous unresolved
+            <ChevronUpIcon aria-hidden="true" />
           </Button>
           <Button
             variant="outline"
-            size="sm"
+            size="icon-sm"
+            aria-label="Next unresolved"
+            title="Next unresolved conversation"
             disabled={summary?.next == null}
             onClick={() =>
               summary?.next != null && navigateToThread(summary.next)
             }
           >
-            Next unresolved
+            <ChevronDownIcon aria-hidden="true" />
           </Button>
           {suggestions.enabled && suggestions.selected.length > 0 && (
             <Button
