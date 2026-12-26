@@ -1,0 +1,26 @@
+[Unit]
+Description=Crab Actions private Cellar runner
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+User=crab-runner
+SupplementaryGroups=docker
+StateDirectory=crab-runner
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/crab-runner
+EnvironmentFile=-/etc/crab-runner/storage.env
+ExecStart=/opt/crab-runner/crab-server --config /etc/crab-runner/runner.toml runner
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=630
+LimitNOFILE=65536
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

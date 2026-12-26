@@ -1,0 +1,26 @@
+# The runner role leaves the public listener unbound.
+listen = "127.0.0.1:8788"
+management_listen = "10.0.0.10:8789"
+
+[storage]
+url = "s3://example-staging/crab"
+
+[cells]
+data_dir = "/var/lib/crab-runner/cells"
+local_disk_limit_bytes = 34359738368
+peer_advertise = "https://10.0.0.10:8789"
+peer_tls_server_name = "crab-server-peer"
+peer_certificate = "/etc/crab-runner/peer.crt"
+peer_private_key = "/etc/crab-runner/peer.key"
+peer_ca = "/etc/crab-runner/ca.crt"
+
+[cells.actions_executor]
+placement = "local"
+slots = 1
+server_source = "<40-character server commit>"
+release_key = "<64-character catalog public key>"
+issuer = "<64-character approval public key>"
+approvals = "/etc/crab-runner/approvals"
+signing_key = "/etc/crab-runner/executor.der"
+catalog = "/opt/crab-runner/catalog.json"
+catalog_signature = "/opt/crab-runner/catalog.sig"
