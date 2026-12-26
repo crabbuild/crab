@@ -272,6 +272,17 @@ In **Files changed**, choose **Focus mode** to review one file at a time.
 **Unviewed** or **Viewed** above the file tree to narrow the list. You can
 also filter by path. A changed revision of a file needs review again.
 
+Select **added**, **modified** or **deleted** above the tree to filter by
+change type. Use the filter beside the search box to select one or more
+file types or limit the list to files with open conversations. When the
+thread list is partial, only loaded conversations count. **Clear filters**
+restores the current comparison.
+
+In a file with several edits, open the edit count to jump to a changed
+line or use the adjacent arrows. Deletions show the old line number.
+**Diff settings → Wrap long lines** keeps long code visible in either
+layout. The browser remembers this setting for the PR.
+
 Use **J** and **K** for the next and previous visible files. **U** skips
 to the next unviewed file. Shortcuts pause while you type. The green and red
 line counts reflect the displayed diff, including the whitespace setting.
