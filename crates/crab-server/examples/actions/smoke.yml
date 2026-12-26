@@ -1,0 +1,48 @@
+name: Crab Actions smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record the checked-out commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir dist
+          printf '%s\n' "$GITHUB_SHA" > dist/commit.txt
+          printf '%s\n' "$GITHUB_EVENT_NAME" > dist/event.txt
+          printf '%s\n' "$GITHUB_RUN_ATTEMPT" > dist/attempt.txt
+          echo "Checkout verified"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: run-proof
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: run-proof
+          path: proof
+      - name: Check the downloaded files
+        run: |
+          test "$(cat proof/commit.txt)" = "$GITHUB_SHA"
+          test "$(cat proof/event.txt)" = "$GITHUB_EVENT_NAME"
+          test "$(cat proof/attempt.txt)" = "$GITHUB_RUN_ATTEMPT"
+          echo "Artifact verified"

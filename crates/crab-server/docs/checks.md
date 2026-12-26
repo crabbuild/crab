@@ -990,6 +990,9 @@ Neither push nor PR runs satisfy a required check.
 
 ### Browse native runs
 
+Try the [Crab Actions smoke test](../examples/actions/README.md) to verify
+checkout, job dependencies and artifact downloads on an enrolled runner.
+
 Open **Actions**, select a workflow and open **Run workflow**. Writers
 can use **Manual dispatch** when the workflow declares `workflow_dispatch`.
 Choose a branch under **Use workflow from**. Changing branches reloads
