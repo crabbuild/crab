@@ -877,8 +877,12 @@ fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
     if request.target == Address::Billing && request.operation == billing::batch::SUBMIT {
         // Each member goes through the ordinary replay path. Persisting another
         // receipt for the grouping would couple retries to one particular batch.
-        return billing::batch::apply(context, request, execute);
+        return billing::batch::apply(context, request, execute_one);
     }
+    execute_one(context, request, true)
+}
+
+fn execute_one(context: &mut Transaction<'_>, request: Request, prune: bool) -> Result<Reply> {
     if matches!(request.target, Address::Organization(_)) && request.operation != INITIALIZE {
         organization::authorize(
             context,
@@ -964,7 +968,7 @@ fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
                 &request.input,
             ))?;
             let digest = blake3::hash(&payload);
-            if let Some(reply) = replay(context, receipts, identity, &digest)? {
+            if let Some(reply) = replay(context, receipts, identity, &digest, prune)? {
                 return Ok(reply);
             }
             Some((receipts, digest))
@@ -1054,13 +1058,16 @@ fn replay(
     receipts: &str,
     identity: MutationIdentity,
     digest: &blake3::Hash,
+    prune: bool,
 ) -> Result<Option<Reply>> {
-    // Prune a bounded batch after the retry retention window so
-    // receipts cannot grow forever or turn one command into an unbounded GC.
+    // All reservations in a batch share a clock. Sweep once, since a full
+    // group inserts fewer receipts than one bounded sweep can retire.
+    if prune {
     context.storage.sql_cursor(
         &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
         &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
     ).map_err(Error::sdk)?;
+    }
     let mut existing = context
         .storage
         .sql_cursor(
