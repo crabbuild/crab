@@ -33,11 +33,13 @@ export function DatasetWorkbench({
   historyId,
   view,
   initialSql,
+  initialChart,
 }: { repo: Repository; rev: string } & {
   files: string[];
   name: string;
   historyId: string;
   view?: StudioView;
+  initialChart?: URLSearchParams;
   initialSql?: string;
 }) {
   const guide = usePlaygroundQuery(repo.id, view, initialSql);
@@ -135,12 +137,14 @@ export function DatasetWorkbench({
                 name={name}
                 historyId={historyId}
                 initialSql={initialSql}
+                initialChart={initialChart}
                 onQueryResult={guide?.onResult}
                 queryTools={
                   view
-                    ? (sql) => (
+                    ? (sql, chart) => (
                         <ViewTools
                           view={view}
+                          chart={chart}
                           params={{ panel: "sql", engine: "browser", sql }}
                         />
                       )
@@ -185,7 +189,8 @@ export function SplitSql({
   const [server, setServer] = useState(
     sharded || params.get("engine") === "server",
   );
-  const initialSql = params.get("sql") ?? undefined;
+  const initialChart = !server && params.has("chart") ? params : undefined;
+  const initialSql = params.get("sql") ?? (initialChart ? "" : undefined);
   return (
     <section className="min-w-0 space-y-2" aria-label="SQL workbench">
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -217,7 +222,7 @@ export function SplitSql({
             : "Full source · up to 1,000 result rows"}
         </span>
       </div>
-      {initialSql && (
+      {initialSql && !initialChart && (
         <p className="text-xs">
           Review the shared SQL draft before running it.
         </p>
@@ -245,6 +250,7 @@ export function SplitSql({
           name={config + " / " + split}
           historyId={historyId}
           view={view}
+          initialChart={initialChart}
           initialSql={initialSql}
         />
       )}

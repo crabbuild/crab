@@ -156,6 +156,22 @@ With a search active, **CSV** and **JSON** let you download the filtered rows
 or all loaded rows in table order. With no search, both download all loaded
 rows directly. The result header flags queries capped at 1,000 rows.
 
+### Share a Browser SQL chart
+
+1. Run a query in Data Studio, switch to **Chart** and choose the axes.
+2. Choose **Copy view** to review the chart, then **Copy link**. To keep a
+   named link in this browser, choose **Views**, enter a name and save.
+3. Open the link, review the SQL and choose **Run query**. If the chart
+   cannot be restored, the workbench explains why and shows the table.
+
+The URL includes the commit, split, executed SQL, chart settings, sort
+order and literal search text. Clear sensitive searches before copying or
+saving. Anyone opening the link needs repository access. Results stay local.
+If the editor has changed, you can share the edited draft alone. Opening a
+shared chart leaves your personal layout preferences unchanged.
+
+### Workbench layout
+
 The heading shows engine, format and encoding. CodeMirror owns completion
 and shortcuts inside the shared `InputGroup`. Align schema and result headers
 above the column filters. Use [shared controls](design.md) for charts and history.

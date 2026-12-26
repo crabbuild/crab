@@ -1,16 +1,26 @@
 export type DatasetRow = { row_idx: number; row: Record<string, unknown> };
-export type ChartKind =
-  | "bar"
-  | "distribution"
-  | "line"
-  | "area"
-  | "scatter"
-  | "box"
-  | "categories"
-  | "pie"
-  | "heatmap"
-  | "missing";
-export type AggregateKind = "sum" | "mean" | "median" | "min" | "max" | "raw";
+export const chartLabels = {
+  bar: "Bar chart",
+  distribution: "Histogram",
+  line: "Line",
+  area: "Area",
+  scatter: "Scatter",
+  box: "Box plot",
+  categories: "Category counts",
+  pie: "Donut",
+  heatmap: "Heatmap",
+  missing: "Missing values",
+};
+export type ChartKind = keyof typeof chartLabels;
+export const aggregateLabels = {
+  raw: "Raw rows",
+  sum: "Sum",
+  mean: "Average",
+  median: "Median",
+  min: "Min",
+  max: "Max",
+};
+export type AggregateKind = keyof typeof aggregateLabels;
 export type ChartSelection = {
   kind?: ChartKind;
   x?: string;
@@ -146,6 +156,73 @@ export function chartColumns(rows: DatasetRow[], names: string[]) {
     temporal: names.filter((name) => isTemporalColumn(rows, name)),
     all: names,
   };
+}
+
+// Resolve automatic choices once so the controls, plot and shared links agree.
+export function chartSettings(
+  rows: DatasetRow[],
+  columns: string[],
+  selection: ChartSelection,
+  preferBars = false,
+) {
+  const eligible = chartColumns(rows, columns);
+  const { numeric, categories, temporal } = eligible;
+  const kind =
+    selection.kind ??
+    (numeric.length
+      ? preferBars
+        ? "bar"
+        : "distribution"
+      : categories.length
+        ? "categories"
+        : "missing");
+  const series = kind === "line" || kind === "area";
+  const xOptions =
+    kind === "bar"
+      ? columns
+      : series
+        ? [...new Set([...temporal, ...numeric])]
+        : kind === "scatter" || kind === "distribution"
+          ? numeric
+          : categories;
+  const x =
+    kind === "missing"
+      ? undefined
+      : (selection.x ??
+        (series
+          ? "__row__"
+          : kind === "box"
+            ? (categories[0] ?? "__none__")
+            : xOptions[0]));
+  const y =
+    kind === "missing" || kind === "distribution" || kind === "categories"
+      ? undefined
+      : (selection.y ??
+        (kind === "heatmap"
+          ? (categories[1] ?? categories[0])
+          : kind === "pie"
+            ? "__none__"
+            : numeric[kind === "scatter" && numeric.length > 1 ? 1 : 0]));
+  const group =
+    series || kind === "scatter" || kind === "heatmap"
+      ? (selection.group ?? "__none__")
+      : undefined;
+  const aggregate =
+    kind === "bar"
+      ? (selection.aggregate ?? (x && duplicateLabels(rows, x) ? "sum" : "raw"))
+      : undefined;
+  return { eligible, xOptions, current: { kind, x, y, group, aggregate } };
+}
+
+function duplicateLabels(rows: DatasetRow[], x: string) {
+  const seen = new Set<unknown>();
+  for (const { row } of rows) {
+    const value = row[x];
+    if (value === null || value === undefined) continue;
+    if (seen.has(value)) return true;
+    seen.add(value);
+  }
+  return false;
 }
 
 function quantile(sorted: number[], p: number): number {

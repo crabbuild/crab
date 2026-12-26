@@ -17,7 +17,7 @@ import { displayCell, type TableData } from "../model";
 
 const PAGE_SIZE = 100;
 
-type Sort = { column: number; direction: "ascending" | "descending" };
+export type Sort = { column: number; direction: "ascending" | "descending" };
 
 function compareCells(
   left: unknown,
@@ -40,16 +40,26 @@ function compareCells(
   return direction === "ascending" ? order : -order;
 }
 
-export function useTableRows(data?: TableData) {
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
-  const [sort, setSort] = useState<Sort>();
-  useEffect(() => {
-    setQuery("");
-    setPage(0);
-    setSort(undefined);
-  }, [data]);
+export function matchingRows(rows: TableData["rows"], query: string) {
   const term = query.trim().toLocaleLowerCase();
+  if (!term) return rows;
+  return rows.filter((row) =>
+    row.some((value) => displayCell(value).toLocaleLowerCase().includes(term)),
+  );
+}
+
+export function useTableRows(
+  data?: TableData,
+  initial?: { search?: string; sort?: Sort },
+) {
+  const [query, setQuery] = useState(initial?.search ?? "");
+  const [page, setPage] = useState(0);
+  const [sort, setSort] = useState<Sort | undefined>(initial?.sort);
+  useEffect(() => {
+    setQuery(initial?.search ?? "");
+    setPage(0);
+    setSort(initial?.sort);
+  }, [data, initial]);
   const ordered = useMemo(() => {
     const rows = data?.rows ?? [];
     if (!sort) return rows;
@@ -59,15 +69,8 @@ export function useTableRows(data?: TableData) {
   }, [data, sort]);
   // Only the grid paginates. Charts and downloads consume every matching row.
   const filtered = useMemo(
-    () =>
-      term
-        ? ordered.filter((row) =>
-            row.some((value) =>
-              displayCell(value).toLocaleLowerCase().includes(term),
-            ),
-          )
-        : ordered,
-    [ordered, term],
+    () => matchingRows(ordered, query),
+    [ordered, query],
   );
   return {
     query,
@@ -81,7 +84,7 @@ export function useTableRows(data?: TableData) {
     setPage,
     ordered,
     filtered,
-    searching: !!term,
+    searching: !!query.trim(),
   };
 }
 

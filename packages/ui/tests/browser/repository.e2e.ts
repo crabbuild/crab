@@ -220,7 +220,9 @@ async function routePreviewFiles(
   );
 }
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page }) => routeRepository(page));
+
+async function routeRepository(page: Page) {
   let created = false;
   let createdBranch: string | null = null;
   let createdBranchHead = oid;
@@ -845,7 +847,7 @@ test.beforeEach(async ({ page }) => {
       json: { error: { message: "Fixture route unavailable" } },
     });
   });
-});
+}
 
 test("repository tabs resume the file and issue filter until reselected", async ({
   page,
@@ -7201,6 +7203,139 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
   await filter.getByRole("textbox", { name: "Value" }).fill("Spanish");
   await filter.getByRole("button", { name: "Apply filter" }).click();
   await expect(studio.getByRole("cell", { name: "Spanish" })).toBeVisible();
+});
+
+async function routeSurvey(page: Page) {
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        splits: [
+          {
+            config: "survey",
+            split: "train",
+            viewer: false,
+            files: ["survey.csv"],
+          },
+        ],
+      },
+    }),
+  );
+  await routePreviewFiles(page, {
+    "survey.csv": {
+      text: null,
+      bytes: strToU8(
+        "site,period,sightings\nHarbour,morning,12\nReef,morning,7\nHarbour,evening,8\n",
+      ),
+    },
+  });
+}
+
+test("Data Studio shares a completed SQL chart with a fresh browser and saves the same view", async ({
+  page,
+  browser,
+  context,
+}) => {
+  test.setTimeout(60000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeSurvey(page);
+  const ordinary =
+    "/team/project/datasets/main?config=survey&split=train&panel=sql";
+  await page.goto(ordinary);
+  const bench = page.getByRole("region", {
+    name: "SQL workbench",
+    exact: true,
+  });
+  const editor = bench.getByRole("textbox", { name: "SQL query" });
+  await bench.getByRole("searchbox", { name: "Search rows" }).fill("Harbour");
+  await bench
+    .getByRole("columnheader", { name: "sightings" })
+    .getByRole("button")
+    .click();
+  await bench.getByRole("button", { name: "Chart", exact: true }).click();
+  await chooseSelectOption(bench.getByRole("combobox", { name: "Aggregate" }), {
+    label: "Average",
+  });
+  await editor.fill("SELECT 42 AS edited");
+  await bench.getByRole("button", { name: "Copy view" }).click();
+  await expect(page.getByText(/Search included/)).toContainText("Harbour");
+  await expectNoAccessibilityViolations(page);
+  const copy = page.getByRole("button", { name: "Copy link", exact: true });
+  await copy.click();
+  await expect(page.getByText("Copied", { exact: true })).toBeVisible();
+  const link = new URL(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(link.pathname).toBe(`/team/project/datasets/${oid}`);
+  expect(Object.fromEntries(link.searchParams)).toMatchObject({
+    sql: 'SELECT *\nFROM "data"\nLIMIT 100',
+    engine: "browser",
+    config: "survey",
+    split: "train",
+    chart: "bar",
+    x: "site",
+    y: "sightings",
+    aggregate: "mean",
+    sort: "sightings",
+    search: "Harbour",
+  });
+  await page.getByRole("checkbox", { name: /Use edited draft/ }).check();
+  await copy.click();
+  await expect(page.getByText("Copied", { exact: true })).toBeVisible();
+  const draft = new URL(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(draft.searchParams.get("sql")).toBe("SELECT 42 AS edited");
+  expect(
+    draft.searchParams.has("chart") || draft.searchParams.has("search"),
+  ).toBe(false);
+  await page.keyboard.press("Escape");
+  await bench.getByRole("button", { name: "Views", exact: true }).click();
+  await page.getByLabel("View name").fill("Mean sightings");
+  await page.getByRole("button", { name: "Save view" }).click();
+  const saved = page.getByRole("link", { name: /Mean sightings/ });
+  await expect(saved).toHaveAttribute("href", link.pathname + link.search);
+  await page.reload();
+  await bench.getByRole("button", { name: "Views", exact: true }).click();
+  await saved.click();
+  await expect(bench.getByText("Ready to run")).toBeVisible();
+  await bench.getByRole("button", { name: "Run query" }).click();
+  await expect(bench.getByRole("combobox", { name: "Aggregate" })).toHaveText(
+    "Average",
+  );
+
+  const recipientContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  try {
+    const recipient = await recipientContext.newPage();
+    await routeRepository(recipient);
+    await routeSurvey(recipient);
+    await recipient.goto(link.href);
+    await expect(recipient.getByText("Ready to run")).toBeVisible();
+    await expectNoAccessibilityViolations(recipient);
+    const chart = recipient.getByRole("region", { name: "Query result chart" });
+    const table = recipient.getByRole("table", { name: "Query results" });
+    await expect(chart).toHaveCount(0);
+    await expect(table).toHaveCount(0);
+    await recipient.getByRole("button", { name: "Run query" }).click();
+    await expect(
+      recipient.getByRole("searchbox", { name: "Search rows" }),
+    ).toHaveValue("Harbour");
+    await chart.getByText("Chart data", { exact: true }).click();
+    await expect(
+      chart.getByRole("row", { name: "Harbour 10 2" }),
+    ).toBeVisible();
+    await recipient.goto(new URL(ordinary, link).href);
+    await expect(table).toBeVisible();
+    link.searchParams.set("y", "retired");
+    await recipient.goto(link.href);
+    await recipient.getByRole("button", { name: "Run query" }).click();
+    await expect(recipient.getByText(/Showing the table/)).toBeVisible();
+    await expect(table).toBeVisible();
+  } finally {
+    await recipientContext.close();
+  }
 });
 
 test("Data Studio remembers desktop and mobile SQL layouts across datasets and reloads", async ({

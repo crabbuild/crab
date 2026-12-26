@@ -46,7 +46,14 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import type { TableData } from "../model";
-import type { ChartSelection, DatasetRow } from "../../../datasets/chart-data";
+import {
+  readChartParams,
+  sqlChart,
+  sharedChart,
+  type SqlChart,
+  type ChartParams,
+} from "./sql-chart";
+import type { ChartSelection } from "../../../datasets/chart-data";
 import {
   defaultDataQuery,
   MAX_QUERY_ROWS,
@@ -65,7 +72,8 @@ type Props = QuerySource & {
   historyId?: string;
   initialSql?: string;
   onQueryResult?: (sql: string, data: TableData) => void;
-  queryTools?: (sql: string) => React.ReactNode;
+  initialChart?: URLSearchParams;
+  queryTools?: (sql: string, chart?: ChartParams) => ReactNode;
 };
 
 type RunMode = "query" | "explain";
@@ -188,33 +196,15 @@ function ResultDownloads({
 }
 
 function ResultChart({
-  data,
-  rows: source,
+  chart,
   selection,
   onChange,
 }: {
-  data: TableData;
-  rows: TableData["rows"];
+  chart: ReturnType<typeof sqlChart>;
   selection: ChartSelection;
   onChange: (selection: ChartSelection) => void;
 }) {
-  const { columns, rows } = useMemo(() => {
-    const counts = new Map<string, number>();
-    const names = data.columns.map((raw) => {
-      const seen = (counts.get(raw) ?? 0) + 1;
-      counts.set(raw, seen);
-      return seen === 1 ? raw : `${raw} (${seen})`;
-    });
-    const mapped: DatasetRow[] = source.map((cells, row_idx) => {
-      const record: Record<string, unknown> = {};
-      for (let index = 0; index < names.length; index++) {
-        record[names[index]] = cells[index];
-      }
-      return { row_idx, row: record };
-    });
-    return { columns: names, rows: mapped };
-  }, [data, source]);
-
+  const { columns, rows, settings } = chart;
   if (!rows.length)
     return (
       <div className="data-chart-empty" role="status">
@@ -236,7 +226,7 @@ function ResultChart({
           columns={columns}
           selection={selection}
           onChange={onChange}
-          defaultKind="bar"
+          settings={settings}
           ariaLabel="Query result chart"
         />
       </Suspense>
@@ -414,6 +404,7 @@ export function useSqlResultView() {
 
 export function DataWorkbench({
   initialSql,
+  initialChart,
   queryTools,
   onQueryResult,
   bytes,
@@ -424,18 +415,36 @@ export function DataWorkbench({
   size,
   url,
 }: Props) {
+  const incoming = useMemo(
+    () => initialChart && readChartParams(initialChart),
+    [initialChart],
+  );
   const historyKey = `crab:data-workbench:${historyId ?? url}`;
   const [generation, setGeneration] = useState(0);
   const [session, setSession] = useState<QuerySession>();
   const [queryDraft, setQueryDraft] = useState<string | undefined>(initialSql);
   const query = queryDraft ?? session?.defaultQuery ?? defaultDataQuery();
-  const [result, setResult] = useState<QueryResult & { mode: RunMode }>();
+  const [result, setResult] = useState<
+    QueryResult & { mode: RunMode; sql: string; shared?: SqlChart }
+  >();
   const [error, setError] = useState<WorkbenchError>();
   const [notice, setNotice] = useState<string>();
   const [phase, setPhase] = useState<EnginePhase>("starting");
   const [operation, setOperation] = useState<RunMode>("query");
   const [engineProgress, setEngineProgress] = useState<number>();
-  const [view, setView] = useSqlResultView();
+  const [preferred, setPreferred] = useSqlResultView();
+  // Opening a shared chart must not update this browser's layout preferences.
+  const [override, setOverride] = useState<"chart" | "table">();
+  const view = override ?? preferred;
+  const controls = useResultControls(
+    result?.data,
+    view === "chart" && result?.mode === "query",
+    result?.shared,
+  );
+  function setView(next: "chart" | "table") {
+    setOverride(undefined);
+    setPreferred(next);
+  }
   const [relationName, setRelationName] = useState<string>();
   const [history, setHistory] = useState<RunRecord[]>(() =>
     readHistory(historyKey),
@@ -463,6 +472,7 @@ export function DataWorkbench({
     const id = ++request.current;
     setSession(undefined);
     setResult(undefined);
+    setOverride(undefined);
     setError(undefined);
     if (!restarting.current) setNotice(undefined);
     setRelationName(undefined);
@@ -490,13 +500,15 @@ export function DataWorkbench({
         if (!value) return;
         opened = value;
         if (!active) return value.close();
-        const initial = initialSql
-          ? undefined
-          : await value.query(value.defaultQuery);
+        const initial =
+          initialSql !== undefined
+            ? undefined
+            : await value.query(value.defaultQuery);
         if (active && id === request.current) {
           setSession(value);
           setRelationName(value.relations[0]?.name);
-          if (initial) setResult({ ...initial, mode: "query" });
+          if (initial)
+            setResult({ ...initial, mode: "query", sql: value.defaultQuery });
           setPhase("ready");
           if (restarting.current) {
             restarting.current = false;
@@ -549,7 +561,15 @@ export function DataWorkbench({
       if (id === request.current) {
         // Keep presentation attached to the completed result, so a failed or
         // cancelled operation cannot relabel the previous query as a plan.
-        setResult({ ...value, mode });
+        const restore = mode === "query" && sql === initialSql && initialChart;
+        const shared =
+          restore && incoming ? sharedChart(incoming, value.data) : undefined;
+        setOverride(restore ? (shared ? "chart" : "table") : undefined);
+        if (restore && !shared)
+          setNotice(
+            "The shared chart settings, columns or search no longer match this result. Showing the table.",
+          );
+        setResult({ ...value, mode, sql, shared });
         if (mode === "query") onQueryResult?.(sql, value.data);
         setPhase("ready");
         recordRun({
@@ -658,14 +678,47 @@ export function DataWorkbench({
       )}
     </div>
   );
+  const { chart, state } = controls;
+  const current = chart?.settings.current;
+  const tools = queryTools?.(
+    query,
+    chart && current && chart.rows.length && result
+      ? {
+          sql: result.sql,
+          chart: current.kind,
+          x: current.x,
+          y: current.y,
+          group: current.group,
+          aggregate: current.aggregate,
+          search: state.searching ? state.query : undefined,
+          sort: state.sort ? chart.columns[state.sort.column] : undefined,
+          desc: state.sort?.direction === "descending" ? "1" : undefined,
+        }
+      : !result && query === initialSql
+        ? incoming
+        : undefined,
+  );
   const shortName = name.split("/").pop() ?? name;
   return (
     <section className="data-workbench" aria-label={`${name} query workbench`}>
+      {initialChart && !result && (
+        <div
+          className="data-query-notice flex items-center gap-2"
+          role="status"
+        >
+          <GraphIcon className="shrink-0" />
+          <span className="text-foreground">
+            {incoming && query === initialSql
+              ? "Review the shared SQL, then run it to open the chart."
+              : "Chart settings unavailable for this draft. Review the SQL before running it."}
+          </span>
+        </div>
+      )}
       <div className="data-workbench-editor">
         <div className="data-query-heading">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <strong>SQL query</strong>
-            {onQueryResult ? actions : queryTools?.(query)}
+            {onQueryResult ? actions : tools}
           </div>
           <div className="data-workbench-badges">
             <Badge variant="info">{engine}</Badge>
@@ -683,7 +736,7 @@ export function DataWorkbench({
             <summary className="cursor-pointer text-xs">
               Save or share this query
             </summary>
-            {queryTools(query)}
+            {tools}
           </details>
         )}
         <SqlEditor
@@ -826,7 +879,8 @@ export function DataWorkbench({
           onInsert={insertColumn}
           onSelect={setRelationName}
         />
-        <QueryResults
+        <ResultPanel
+          controls={controls}
           data={result?.data}
           explain={result?.mode === "explain" ? engine : undefined}
           shortName={shortName}
@@ -884,24 +938,51 @@ export function DataWorkbench({
   );
 }
 
-export function QueryResults({
-  data,
-  explain,
-  shortName,
-  view,
-  setView,
-  stats,
-}: {
+function useResultControls(
+  data: TableData | undefined,
+  showChart: boolean,
+  initial?: SqlChart,
+) {
+  const state = useTableRows(data, initial);
+  const [selection, setSelection] = useState<ChartSelection>(
+    initial?.selection ?? {},
+  );
+  useEffect(() => setSelection(initial?.selection ?? {}), [data, initial]);
+  const chart = useMemo(
+    () =>
+      showChart && data ? sqlChart(data, state.filtered, selection) : undefined,
+    [showChart, data, state.filtered, selection],
+  );
+  return { state, selection, setSelection, chart };
+}
+
+type ResultProps = {
   data?: TableData;
   explain?: "SQLite" | "DuckDB";
   shortName: string;
   view: "chart" | "table";
   setView: (view: "chart" | "table") => void;
   stats: ReactNode;
-}) {
-  const state = useTableRows(data);
-  const [selection, setSelection] = useState<ChartSelection>({});
-  useEffect(() => setSelection({}), [data]);
+};
+
+export function QueryResults(props: ResultProps) {
+  const controls = useResultControls(
+    props.data,
+    props.view === "chart" && !props.explain,
+  );
+  return <ResultPanel {...props} controls={controls} />;
+}
+
+function ResultPanel({
+  data,
+  explain,
+  shortName,
+  view,
+  setView,
+  stats,
+  controls,
+}: ResultProps & { controls: ReturnType<typeof useResultControls> }) {
+  const { state, selection, setSelection, chart } = controls;
   return (
     <div className="data-results">
       <div className="data-results-toolbar">
@@ -951,10 +1032,9 @@ export function QueryResults({
           <QueryPlan data={data} engine={explain} state={state} />
         ) : (
           <DataExplorer data={data} name="Query results" state={state}>
-            {view === "chart" ? (
+            {chart ? (
               <ResultChart
-                data={data}
-                rows={state.filtered}
+                chart={chart}
                 selection={selection}
                 onChange={setSelection}
               />
