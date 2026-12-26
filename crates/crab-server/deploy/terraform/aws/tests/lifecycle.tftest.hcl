@@ -179,3 +179,33 @@ run "rejects_an_unsafe_recovery_window" {
 
   expect_failures = [var.recovery_version_retention_days]
 }
+
+run "omits_runner_by_default" {
+  command = plan
+  assert {
+    condition     = length(aws_instance.runner) == 0 && length(aws_ssm_document.runner) == 0
+    error_message = "Ordinary installations must not create staging resources."
+  }
+}
+
+run "private_actions_host" {
+  command = plan
+  variables {
+    actions_runner = {
+      ami_id                 = "ami-0123456789abcdef0"
+      subnet_id              = "subnet-0123456789abcdef0"
+      peer_security_group_id = "sg-0123456789abcdef0"
+    }
+  }
+  assert {
+    condition = (
+      !aws_instance.runner["staging"].associate_public_ip_address &&
+      aws_instance.runner["staging"].metadata_options[0].http_tokens == "required" &&
+      aws_instance.runner["staging"].root_block_device[0].encrypted &&
+      aws_vpc_security_group_ingress_rule.runner["staging"].referenced_security_group_id == var.actions_runner.peer_security_group_id &&
+      aws_vpc_security_group_ingress_rule.runner["staging"].from_port == 8789 &&
+      aws_vpc_security_group_ingress_rule.runner["staging"].to_port == 8789
+    )
+    error_message = "The runner must be private, encrypted and limited to API peer ingress."
+  }
+}

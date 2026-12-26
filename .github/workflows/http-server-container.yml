@@ -700,6 +700,7 @@ jobs:
 
           docker run --rm --volume "${PWD}:/src:ro" --workdir /src \
             "${terraform_image}" fmt -check -recursive "${terraform_root}"
+          python3 -m unittest discover -s "${terraform_root}/aws" -p test_qualify.py
           for provider in aws gcp azure; do
             module="${terraform_root}/${provider}"
             docker run --rm --volume "${PWD}:/src" --workdir "/src/${module}" \
@@ -811,6 +812,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --prefix packages/ui
+          node --test packages/ui/scripts/test-qualify-actions.mjs
           (cd packages/ui && npx playwright install --with-deps chromium)
           demo=(docker compose --project-name crab-demo-smoke)
           users=(docker compose --project-name crab-users-smoke --file crates/crab-server/deploy/compose.users.yaml)
