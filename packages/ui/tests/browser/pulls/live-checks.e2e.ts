@@ -263,3 +263,96 @@ test("a queued Checks tab follows the current candidate as it is rebuilt", async
   await expect.poll(() => inspected).toContain(second);
   expect(inspected).not.toContain(pull.head_oid);
 });
+
+test("Checks opens the blocking report and keeps the inspected log while filtering runs", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const pull = fixture.pull();
+  const root = "/api/repos/team/project";
+  const runs = [
+    { id: 9, name: "docs", status: "completed", conclusion: "success" },
+    { id: 8, name: "build", status: "in_progress", conclusion: null },
+    { id: 7, name: "test", status: "completed", conclusion: "failure" },
+    { id: 6, name: "test", status: "completed", conclusion: "success" },
+  ].map((run) => ({
+    ...run,
+    head_sha: pull.head_oid,
+    author: "CI",
+    version: 1,
+  }));
+  const checks = [
+    { context: "docs", state: "success", run_id: 9 },
+    { context: "build", state: "pending", run_id: 8 },
+    {
+      context: "test",
+      state: "success",
+      additional_report: { state: "failure", run_id: 7 },
+    },
+  ];
+  await page.route(
+    (url) => url.pathname === root + "/pulls/1",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...pull,
+          merge_requirements: { ...pull.merge_requirements, checks },
+        },
+      }),
+  );
+  const details: number[] = [];
+  await page.route(rootMatcher, (route) => {
+    const last = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (last === "check-runs")
+      return route.fulfill({
+        json: { sha: pull.head_oid, items: runs, next: null },
+      });
+    const run = runs.find((item) => item.id === Number(last))!;
+    details.push(run.id);
+    return route.fulfill({
+      json: {
+        ...run,
+        output: {
+          title: "Result",
+          summary: "Run summary",
+          annotations: [],
+          steps: [{ ...run, name: "Execute tests", log: "Run " + run.id }],
+        },
+      },
+    });
+  });
+  function rootMatcher(url: URL) {
+    return url.pathname.startsWith(
+      root + "/commits/" + pull.head_oid + "/check-runs",
+    );
+  }
+  await page.goto("/team/project/pull/1/checks");
+  const summary = page.locator(".required-checks");
+  await expect(summary).toContainText("1 failed · 1 pending · 1 passed");
+  await expect(summary.getByText("docs", { exact: true })).toHaveCount(0);
+  await summary.getByRole("button", { name: "Show passed" }).click();
+  await expect(summary.getByText("docs", { exact: true })).toBeVisible();
+  const list = page.getByRole("complementary", { name: "Check runs" });
+  await expect(list.getByRole("link").first()).toContainText(
+    "Failure · Required",
+  );
+  await expect(list.getByRole("link").last()).not.toContainText("Required");
+  const log = page.locator(".check-steps pre");
+  await expect(log).toBeVisible();
+  await expect(log).toHaveText("Run 7");
+  const step = page.getByRole("button", { name: /Execute tests/ });
+  await step.click();
+  await page.getByRole("button", { name: "Jump to failed step" }).click();
+  await expect(step).toBeFocused();
+  await expect(log).toBeVisible();
+  await list.getByRole("button", { name: "Active 1" }).click();
+  await list.getByRole("searchbox").fill("test");
+  await expect(list.getByText("No matching runs on this page.")).toBeVisible();
+  await list.getByRole("button", { name: "Clear filters" }).click();
+  await expect(log).toBeVisible();
+  expect(details).toEqual([7]);
+  await list.getByRole("link", { name: /build/ }).click();
+  await expect(page.locator(".check-run-heading h3")).toHaveText("build");
+  await page.reload();
+  await expect(page.locator(".check-run-heading h3")).toHaveText("build");
+});

@@ -110,6 +110,23 @@ Select the status to jump to the merge requirements from any tab.
 **Review merge** opens those controls. Check the target branch and merge
 method before confirming. Public read-only views omit this bar.
 
+### Inspect checks and confirm a merge
+
+**Checks** shows failed and waiting requirements first. With three or more
+requirements, use **Show passed** to reveal the rest. A status and a check
+run with the same required name count as one requirement. Both reports
+must pass.
+
+The run list prioritizes current required runs on the displayed page.
+**Failed** includes unsuccessful attempts, even when a later run passed.
+Use **Active** for queued and running jobs. Search filters the list while
+keeping the selected log open. **Jump to failed step** reveals its log.
+
+Choose **Review merge** and compare the source and target commits. Select
+a merge method to see how it affects history. Confirm the target and
+message before merging. Afterward, select the commit ID in the merge
+panel to inspect the result.
+
 ### Follow a stack
 
 To stack two pull requests, open the first from `docs` into `main`. Open the

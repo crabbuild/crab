@@ -140,3 +140,30 @@ for (const editable of [true, false]) {
     ).toHaveCount(editable ? 1 : 0);
   });
 }
+
+test("merge confirmation describes the selected method and shows both branch tips", async ({
+  page,
+}) => {
+  const { panel, start, pull } = await setup(page);
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/1/update-branch"),
+    (route) => route.fulfill({ json: { update: null, conflicts: [] } }),
+  );
+  await page.goto("/team/project/pull/1");
+  await expect(start).toBeEnabled();
+  await panel.getByRole("button", { name: "Select merge method" }).click();
+  await page.getByRole("menuitemradio", { name: /^Squash and merge/ }).click();
+  await panel
+    .getByRole("button", { name: "Squash and merge", exact: true })
+    .click();
+  await expect(panel.locator(".merge-route code")).toHaveText([
+    "feature/docs" + pull.head_oid.slice(0, 7),
+    "docs" + pull.base_oid.slice(0, 7),
+  ]);
+  await expect(panel.locator("form")).toContainText(
+    "Squash and merge into docs",
+  );
+  await expect(panel.locator("form")).toContainText("one commit");
+  await panel.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(panel.locator("form")).toHaveCount(0);
+});

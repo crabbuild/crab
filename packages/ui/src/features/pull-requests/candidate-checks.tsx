@@ -196,7 +196,7 @@ function ActiveChecks({
       {(preview || candidate || showCandidate || queueRequired || !!retry) && (
         <section
           aria-label="Merge candidate"
-          className="grid gap-3 rounded-md border p-4 text-sm"
+          className="merge-candidate grid gap-3 rounded-md border px-4 py-3 text-sm"
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
@@ -423,6 +423,11 @@ function ActiveChecks({
           pull={pull.number}
           oid={focused?.commit ?? pull.head_oid}
           baseOid={focused?.base_oid ?? pull.base_oid}
+          required={
+            showCandidate
+              ? focused?.required_checks
+              : pull.merge_requirements.checks
+          }
           selected={selected}
           before={before}
           scopeToPull={!showCandidate && Boolean(pull.head_repository)}
