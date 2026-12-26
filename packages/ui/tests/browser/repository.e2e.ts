@@ -11960,6 +11960,17 @@ test("native Actions keeps filters when paging through sparse workflow history",
     }),
   );
   const options = page.getByRole("button", { name: "Run options" });
+  const row = page.getByRole("link", { name: /abc123aa/ });
+  const title = row.getByText("build.yaml");
+  await row.hover();
+  await expect(row).toHaveCSS("text-decoration-line", "none");
+  await expect(title).toHaveCSS("text-decoration-line", "underline");
+  await options.hover();
+  await expect(title).toHaveCSS("text-decoration-line", "none");
+  await page.getByRole("button", { name: "Clear filters" }).press("Tab");
+  await expect(row).toBeFocused();
+  await expect(row).toHaveCSS("outline-style", "solid");
+  await expect(title).toHaveCSS("text-decoration-line", "underline");
   await options.click();
   await expect(options).toHaveAttribute("aria-expanded", "true");
   await expect(
@@ -12566,6 +12577,12 @@ test("native Actions searches all redacted parts and downloads only a complete j
     /attempt=2&job=build&cursor=2#L1$/,
   );
   await expect(link.locator("mark")).toHaveText("completed");
+  await link.hover();
+  await expect(link).toHaveCSS("text-decoration-line", "none");
+  await expect(link.getByText(/Step 2 · Test/)).toHaveCSS(
+    "text-decoration-line",
+    "underline",
+  );
   await link.click();
   await expect(
     page.getByRole("link", { name: "Link to line 1" }),

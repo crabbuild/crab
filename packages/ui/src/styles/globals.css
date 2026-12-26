@@ -4346,6 +4346,15 @@ html:has(.change-workspace-full) {
   max-width: 1136px;
   margin: 0 auto;
 }
+.actions-page .action-row-link:is(:hover, :focus-visible) {
+  text-decoration: none;
+  outline-offset: -2px;
+}
+.action-row-link:is(:hover, :focus-visible) .action-row-title {
+  color: var(--info);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .issues-page h2 {
   font-size: var(--text-2xl);
   line-height: 1.3;
