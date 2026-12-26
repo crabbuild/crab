@@ -17,7 +17,19 @@ In an empty directory, run this command with Docker set to Linux containers on A
 
 When the command finishes, open the [dashboard](http://127.0.0.1:8788/). If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port before starting and use that port in the URL.
 
-## Follow the walkthrough
+## Choose a path
+
+Check **Playground settings** for the running version and project. Alpha.3 includes the original Git walkthrough. The **Blue Planet** paths below require alpha.4 or newer and fresh samples. If the rolling tag still serves alpha.3, start with the survey and return after the next release.
+
+| Path | Try it | Check your result |
+| --- | --- | --- |
+| Git · 5 min | Share an observation and merge a change. | Your own repository has a README. |
+| Data · 10 min | Count missing readings, then compare the chart with the survey. | Explain the difference between morning and full-day totals. |
+| AI · 15 min | Test a rule and inspect the model weights. | Compare correct predictions on the same 1,000 cases. |
+
+Use **Back to Playground** to resume a path. Partial answers and badges stay in this browser. **Retry this path** asks before clearing its correct answers. It leaves the other badges and your repositories intact.
+
+## Follow the Git walkthrough
 
 <DocsPathDiagram
   id="local-demo"
@@ -31,26 +43,27 @@ When the command finishes, open the [dashboard](http://127.0.0.1:8788/). If port
 />
 
 1. Select **Open survey** and **Run query**. The six observations add up to 20 at Harbour, 10 at Lagoon and 18 at Reef.
-2. Return to the dashboard. Choose **New issue** and record the busiest site.
-3. Choose **Compare sample** and open a pull request. Merge it, then open `observations.csv` in [crab/hello](http://127.0.0.1:8788/crab/hello). You should see `Lagoon,4` on `main`.
+2. Choose **Continue your walkthrough**, then **New issue**. Edit the example to record the busiest site and create the issue.
+3. Choose **Compare sample** and open a pull request. Merge it, then choose **See merged CSV**. The highlighted `Lagoon,4` row records the morning count. Six more sightings in the evening bring Lagoon to ten for the day.
+4. Choose **Start with README**, name your repository and select **Create repository**. Return to the dashboard to see your Contributor badge, upload a file or copy the Git commands for your new project.
 
 ## Publish your first commit
 
 Choose **Edit the README** on the dashboard. Change the text, enter a commit message and select **Create a new branch**. Name the branch, choose **Propose changes** and open a pull request. Merge it and refresh the repository to see your edit on `main`.
 
-To start your own project, choose **Start with README** and give the repository a name. To explore more examples, open `crab/models` for Git LFS weights or compare the two versions of the illustration in `crab/gallery`.
+To explore more examples, open `crab/models` for Git LFS weights or compare the two versions of the illustration in `crab/gallery`.
 
 ## Stop the demo
 
-Stop the default project with the following command. Its volumes retain your repositories and issues. Repeat the launch command to resume.
+For a custom project, use the stop command in **Playground settings**. Stop the default project with the following command. Its volumes retain your repositories and issues. Repeat the launch command to resume.
 
 ```sh
 docker compose -p crab-demo down
 ```
 
-The rolling tag follows the latest tested alpha. To pin this walkthrough to alpha.3, replace `:playground` with `:playground-2.0.0-alpha.3`.
+The rolling tag follows the latest tested alpha. After alpha.4 is published, pin these three paths by replacing `:playground` with `:playground-2.0.0-alpha.4`.
 
-For fresh samples without deleting your work, open **Playground settings** and run the replay command. See the [Compose guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#try-a-published-image) for startup help and other local setups.
+Upgrades keep existing repositories. To try new samples or repeat a merge, run the replay command in **Playground settings** and refresh. Each replay adds four repositories under a new owner and starts a new checklist. See the [Compose guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#try-a-published-image) for startup help and other local setups.
 
 ## Try team sign-in
 

@@ -228,6 +228,18 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+      - name: Complete all three learning paths from the anonymous Playground package
+        run: |
+          set -euo pipefail
+          npm ci --prefix packages/ui
+          (cd packages/ui && npx playwright install --with-deps chromium)
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          cd "$RUNNER_TEMP/empty"
+          stack=(docker compose -p crab-paths-smoke -f "oci://$SERVER_IMAGE:playground-${TAG#v}")
+          trap '"${stack[@]}" down --volumes' EXIT
+          "${stack[@]}" up --yes -d --wait --wait-timeout 240
+          node "$GITHUB_WORKSPACE/packages/ui/scripts/smoke-local-demo.mjs"
+          node "$GITHUB_WORKSPACE/packages/ui/scripts/smoke-empty-repository.mjs"
       - name: Package the team realm and verify browser and Git access after restart
         run: |
           set -euo pipefail
@@ -237,8 +249,6 @@ jobs:
           docker compose -f "$RUNNER_TEMP/team.yaml" publish --yes --resolve-image-digests "$team"
           export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
           unset CRAB_SERVER_IMAGE
-          npm ci --prefix packages/ui
-          (cd packages/ui && npx playwright install --with-deps chromium)
           cd "$RUNNER_TEMP/empty"
           stack=(docker compose -p crab-team-smoke -f "oci://$team")
           "${stack[@]}" config --images | grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
@@ -273,6 +283,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/anonymous"
           tags=$(skopeo list-tags "docker://$SERVER_IMAGE" | jq -r '.Tags[]')
+          mkdir -p "$RUNNER_TEMP/empty"
+          cd "$RUNNER_TEMP/empty"
           for channel in playground playground-team; do
             candidate="$channel-${TAG#v}"
             latest=$(grep -E "^$channel-"'[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$' <<< "$tags" | sort -V | tail -1)
@@ -282,6 +294,10 @@ jobs:
             fi
             docker buildx imagetools create --prefer-index=false \
               --tag "$SERVER_IMAGE:$channel" "$SERVER_IMAGE:$candidate"
+            # Compose resolves nested images too. Compare the package itself before checking its server.
+            expected=$(skopeo inspect --raw "docker://$SERVER_IMAGE:$candidate" | sha256sum)
+            actual=$(skopeo inspect --raw "docker://$SERVER_IMAGE:$channel" | sha256sum)
+            test "$expected" = "$actual"
             DOCKER_CONFIG="$RUNNER_TEMP/anonymous" docker compose -f "oci://$SERVER_IMAGE:$channel" config --images |
               grep -F "$SERVER_IMAGE:${TAG#v}@sha256:"
           done

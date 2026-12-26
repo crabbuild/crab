@@ -5,6 +5,32 @@ integration surfaces should be recorded here before release.
 
 ## Unreleased
 
+## 2.0.0-alpha.4 - 2026-12-26
+
+### Explore Blue Planet in Crab Playground
+
+Once the container checks pass, start Crab Server from an empty directory
+with Docker Compose v5.8.1 or newer. Keep the demo on loopback and use test data.
+
+```sh
+docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
+```
+
+Open the [dashboard](http://127.0.0.1:8788/) and run the survey query.
+New volumes include four connected repositories. On an existing volume, use
+**Playground settings** to replay with fresh examples and keep your work.
+
+- Follow Git, Data and AI paths. Merge a field note, check missing readings
+  and compare two Git LFS checkpoints on 1,000 test cases.
+- Return to the guide from a sample, resume unfinished answers and see the
+  merged CSV at the exact commit. Progress stays in the current browser.
+- Review pull requests file by file, see blocking checks, preview merge
+  methods and navigate stacked changes.
+
+After publication, pin this version with `:playground-2.0.0-alpha.4`.
+See the [walkthrough](https://crab.build/docs/server/quickstart) for the
+separate team Playground and instructions to stop the stack.
+
 ## 2.0.0-alpha.3 - 2026-12-24
 
 ### Try Crab Server locally

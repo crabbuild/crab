@@ -1,7 +1,7 @@
 {
   "name": "crab-desktop",
   "private": true,
-  "version": "2.0.0-alpha.3",
+  "version": "2.0.0-alpha.4",
   "description": "Crab Desktop — local source control and large files with Native Shell.",
   "author": "Crab",
   "license": "Apache-2.0",
