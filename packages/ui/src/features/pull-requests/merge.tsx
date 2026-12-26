@@ -26,7 +26,7 @@ import {
   GitPullRequestDraftIcon,
   ShieldLockIcon,
 } from "@primer/octicons-react";
-import { ChevronDownIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronDownIcon, GitBranchIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { RelativeTime } from "@/components/discussion/time";
@@ -207,8 +207,16 @@ export function MergePanel({
             <p>
               <Author author={pull.merge.author} />{" "}
               {mergeMethod(pull.merge.method).completion}{" "}
-              <code>{short(pull.merge.commit_oid)}</code> on{" "}
-              <code>{branch(pull.base_ref)}</code>{" "}
+              <Link
+                href={repoHref(repo, {
+                  view: "commit",
+                  rev: pull.merge.commit_oid,
+                })}
+                title={pull.merge.commit_oid}
+              >
+                <code>{short(pull.merge.commit_oid)}</code>
+              </Link>{" "}
+              on <code>{branch(pull.base_ref)}</code>{" "}
               <RelativeTime value={pull.merged_at} />.
             </p>
             {pull.merge.tested_candidate_oid && (
@@ -320,23 +328,6 @@ export function MergePanel({
       className={`pull-merge-note ${pending || queued ? "pending" : ready ? "ready" : "blocked"}`}
       aria-label="Merge status"
     >
-      {!unavailable && (
-        <RequiredChecks
-          repo={repo}
-          pull={pull.number}
-          oid={pull.head_oid}
-          checks={requirements.checks}
-          source={pull.head_repository}
-          refresh={refresh}
-        />
-      )}
-      {!unavailable && requirements.code_owners && (
-        <CodeOwnersSummary
-          repo={repo}
-          report={requirements.code_owners}
-          required
-        />
-      )}
       <div className="merge-summary">
         <StatusIcon size={24} />
         <div className="merge-action">
@@ -398,11 +389,24 @@ export function MergePanel({
                 through the queue after their required checks pass.
               </>
             ) : (
-              <>
-                Merge <code>{branch(pull.head_ref)}</code> into{" "}
-                <code>{branch(pull.base_ref)}</code>. Branches are checked again
-                when merging.
-              </>
+              <span className="merge-route">
+                <code title={pull.head_oid}>
+                  <GitBranchIcon aria-hidden="true" />
+                  {pull.head_repository &&
+                    `${pull.head_repository.owner}/${pull.head_repository.name}:`}
+                  {branch(pull.head_ref)}
+                  <span>{short(pull.head_oid)}</span>
+                </code>
+                <span className="flex min-w-0 items-center gap-2">
+                  <ArrowRightIcon aria-hidden="true" className="shrink-0" />
+                  <span className="sr-only">into</span>
+                  <code title={pull.base_oid}>
+                    <GitBranchIcon aria-hidden="true" />
+                    {branch(pull.base_ref)}
+                    <span>{short(pull.base_oid)}</span>
+                  </code>
+                </span>
+              </span>
             )}
           </p>
           {parent ? (
@@ -528,6 +532,23 @@ export function MergePanel({
         </div>
       </div>
       {!unavailable && (
+        <RequiredChecks
+          repo={repo}
+          pull={pull.number}
+          oid={pull.head_oid}
+          checks={requirements.checks}
+          source={pull.head_repository}
+          refresh={refresh}
+        />
+      )}
+      {!unavailable && requirements.code_owners && (
+        <CodeOwnersSummary
+          repo={repo}
+          report={requirements.code_owners}
+          required
+        />
+      )}
+      {!unavailable && (
         <div className="merge-footer">
           {pull.can_merge ||
           (!pending && (confirmation || bypassIds.length)) ? (
@@ -535,6 +556,7 @@ export function MergePanel({
               {!pending && !confirmation && (
                 <div className="merge-method-row">
                   <Button
+                    className={pull.can_merge ? "pull-review-cta" : undefined}
                     variant="default"
                     disabled={!!conflict}
                     onClick={() => confirm(selectedMethod, !pull.can_merge)}
@@ -582,6 +604,11 @@ export function MergePanel({
                       </DropdownMenuContent>
                     </DropdownMenu>
                   )}
+                  {pull.can_merge && (
+                    <span className="text-sm text-muted-foreground">
+                      {mergeMethod(method).description}
+                    </span>
+                  )}
                   {pull.can_merge && bypassOnly && bypassIds.length > 0 && (
                     <Button
                       variant="outline"
@@ -600,6 +627,25 @@ export function MergePanel({
                     void merge();
                   }}
                 >
+                  {confirmation && !pending && !staleConfirmation && (
+                    <div className="merge-preview">
+                      <GitMergeIcon size={20} />
+                      <div>
+                        <strong>
+                          {method === "merge_commit"
+                            ? "Create a merge commit on"
+                            : method === "fast_forward"
+                              ? "Fast-forward"
+                              : `${mergeMethod(method).label} into`}{" "}
+                          <code>{branch(pull.base_ref)}</code>
+                        </strong>
+                        <p>
+                          {mergeMethod(method).description} Crab will recheck
+                          both branches before merging.
+                        </p>
+                      </div>
+                    </div>
+                  )}
                   {bypassing && !pending && !staleConfirmation && (
                     <p className="merge-blocked-note break-all">
                       Bypass {bypassOptions.map(({ name }) => name).join(", ")}{" "}
@@ -651,6 +697,9 @@ export function MergePanel({
                   <div className="merge-method-row">
                     <Button
                       type="submit"
+                      className={
+                        !bypassing && !pending ? "pull-review-cta" : undefined
+                      }
                       variant="default"
                       disabled={
                         mutation.pending ||

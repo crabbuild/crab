@@ -15,7 +15,7 @@ import {
 import type { MergeStatus } from "./merge-status";
 import { mergeMethod } from "./merge-methods";
 import type { PullRequest } from "./model";
-import { checkFailed } from "./required-checks";
+import { groupChecks } from "./required-checks";
 import { branch } from "./presentation";
 
 export const summaryIcons: Record<
@@ -45,17 +45,11 @@ export function pullMetrics(
 ) {
   const req = pull.merge_requirements;
   const route = { view: "pulls", pull: String(pull.number) };
-  // A required context can have two reports. Both must pass, and a
-  // failure on either side takes precedence over a pending report.
   const totalChecks = req.checks.length;
-  const passedChecks = req.checks.filter(
-    (c) =>
-      c.state === "success" &&
-      (!c.additional_report || c.additional_report.state === "success"),
-  ).length;
-  const failedChecks = req.checks.filter(checkFailed).length;
-  const pendingChecks = totalChecks - passedChecks - failedChecks;
-
+  const { passed, failing, pending } = groupChecks(req.checks);
+  const passedChecks = passed.length;
+  const failedChecks = failing.length;
+  const pendingChecks = pending.length;
   const checksTone: MetricTone =
     totalChecks === 0
       ? "neutral"
@@ -68,7 +62,7 @@ export function pullMetrics(
     totalChecks === 0
       ? "None required"
       : failedChecks > 0
-        ? `${failedChecks} failing${passedChecks ? ` · ${passedChecks} passed` : ""}`
+        ? `${failedChecks} failing${pendingChecks ? ` · ${pendingChecks} pending` : ""}${passedChecks ? ` · ${passedChecks} passed` : ""}`
         : pendingChecks > 0
           ? `${pendingChecks} pending${passedChecks ? ` · ${passedChecks} passed` : ""}`
           : `${passedChecks} of ${totalChecks} passed`;

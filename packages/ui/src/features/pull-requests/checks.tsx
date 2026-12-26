@@ -1,3 +1,8 @@
+import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { requiredRunOrder } from "./required-checks";
+import type { PullRequest } from "./model";
 import { Disclosure } from "@/components/ui/collapsible";
 import { repoHref } from "@/lib/repository-route";
 import {
@@ -109,6 +114,23 @@ function outcome(run: Pick<CheckRun, "status" | "conclusion">) {
   return run.conclusion ?? "failure";
 }
 
+function needsAttention(run: Pick<CheckRun, "status" | "conclusion">) {
+  return (
+    run.status === "completed" &&
+    !["success", "skipped", "neutral"].includes(outcome(run))
+  );
+}
+
+function elapsed(run: CheckRun) {
+  if (!run.started_at || !run.completed_at || run.completed_at < run.started_at)
+    return;
+  const seconds = Math.floor((run.completed_at - run.started_at) / 1000);
+  if (!seconds) return "<1s";
+  return seconds < 60
+    ? `${seconds}s`
+    : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
 function OutcomeIcon({
   status,
   conclusion,
@@ -144,6 +166,7 @@ export function CheckRuns({
   baseOid,
   selected,
   before,
+  required = [],
   scopeToPull,
   candidate = false,
   live = false,
@@ -154,6 +177,7 @@ export function CheckRuns({
   baseOid?: string;
   selected?: number;
   before?: number;
+  required?: PullRequest["merge_requirements"]["checks"];
   scopeToPull?: boolean;
   candidate?: boolean;
   live?: boolean;
@@ -178,7 +202,23 @@ export function CheckRuns({
         }
       : undefined,
   );
-  const active = page.data && (selected ?? page.data.items[0]?.id);
+  const requiredOrder = requiredRunOrder(required);
+  const rank = (run: CheckRun) => requiredOrder.get(run.id) ?? 3;
+  const runs = [...(page.data?.items ?? [])].sort((a, b) => rank(a) - rank(b));
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<"All" | "Failed" | "Active">("All");
+  const needle = query.trim().toLowerCase();
+  const matching = runs.filter((run) =>
+    run.name.toLowerCase().includes(needle),
+  );
+  const groups = {
+    All: matching,
+    // Required integrations can block merging even on a skipped or neutral run.
+    Failed: matching.filter((run) => rank(run) === 0 || needsAttention(run)),
+    Active: matching.filter((run) => run.status !== "completed"),
+  };
+  // Filtering the list must not replace a log being read or fetch a new one on each keystroke.
+  const active = page.data && (selected ?? runs[0]?.id);
   const activeRun = page.data?.items.find((run) => run.id === active);
   const baseline =
     activeRun && !activeRun.name.startsWith("Code scanning / ")
@@ -201,6 +241,16 @@ export function CheckRuns({
         }
       : undefined,
   );
+  const detailPanel = useRef<HTMLDivElement>(null);
+  const selectedDetail =
+    !scanHref && selected === detail.data?.id ? selected : undefined;
+  useEffect(() => {
+    // On narrow screens the results list is stacked above the log. Wait
+    // for the selected detail to render before scrolling, never on poll.
+    if (selectedDetail && window.matchMedia("(max-width: 640px)").matches) {
+      detailPanel.current?.scrollIntoView({ block: "start" });
+    }
+  }, [selectedDetail]);
   const checkHref =
     scanHref ??
     ((filters: Record<string, string> = {}) =>
@@ -226,29 +276,77 @@ export function CheckRuns({
               >
                 <header>
                   <strong>
-                    {scanHref ? "Reports for this commit" : "All checks"}
+                    {scanHref ? "Reports for this commit" : "Check runs"}
                   </strong>
                   <code>{short(data.sha)}</code>
                 </header>
+                {!scanHref && (
+                  <div className="check-run-filters">
+                    <Input
+                      type="search"
+                      placeholder="Find a check…"
+                      aria-label="Find a check on this page"
+                      value={query}
+                      onChange={(event) => setQuery(event.target.value)}
+                    />
+                    <div role="group" aria-label="Filter runs on this page">
+                      {(["All", "Failed", "Active"] as const).map((key) => (
+                        <button
+                          type="button"
+                          key={key}
+                          aria-pressed={filter === key}
+                          onClick={() => setFilter(key)}
+                        >
+                          {key} <span>{groups[key].length}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <nav>
-                  {data.items.map((run) => (
-                    <Link
-                      key={run.id}
-                      className={`${active === run.id ? "active" : ""} ${outcome(run)}`}
-                      aria-current={active === run.id ? "page" : undefined}
-                      href={checkHref({ check: String(run.id) })}
-                    >
-                      <OutcomeIcon {...run} />
-                      <span>
-                        <strong>{run.name}</strong>
-                        <small>{label(run)}</small>
-                        {run.provider && run.provider !== "crab" && (
-                          <small>{checkProvider(run.provider)}</small>
-                        )}
-                      </span>
-                    </Link>
-                  ))}
+                  {groups[filter].map((run) => {
+                    const duration = !scanHref && elapsed(run);
+                    return (
+                      <Link
+                        key={run.id}
+                        className={`${active === run.id ? "active" : ""} ${outcome(run)}`}
+                        aria-current={active === run.id ? "page" : undefined}
+                        href={checkHref({
+                          check: String(run.id),
+                          ...(before && { check_before: String(before) }),
+                        })}
+                      >
+                        <OutcomeIcon {...run} />
+                        <span>
+                          <strong>{run.name}</strong>
+                          <small>
+                            {label(run)}
+                            {requiredOrder.has(run.id) && " · Required"}
+                            {duration && ` · ${duration}`}
+                          </small>
+                          {run.provider && run.provider !== "crab" && (
+                            <small>{checkProvider(run.provider)}</small>
+                          )}
+                        </span>
+                      </Link>
+                    );
+                  })}
                 </nav>
+                {!groups[filter].length && (
+                  <div className="grid justify-items-start gap-2 p-4 text-sm">
+                    <span role="status">No matching runs on this page.</span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setQuery("");
+                        setFilter("All");
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  </div>
+                )}
                 {(before || data.next) && (
                   <footer>
                     {before && (
@@ -266,10 +364,12 @@ export function CheckRuns({
                   </footer>
                 )}
               </aside>
-              <div className="check-run-detail">
+              <div ref={detailPanel} className="check-run-detail">
                 <Result state={detail} timingLabel="Check details">
                   {(run) => (
                     <CheckRunDetail
+                      key={run.id}
+                      review={!scanHref}
                       repo={repo}
                       run={run}
                       sourceRepo={scopeToPull || candidate ? undefined : repo}
@@ -284,10 +384,16 @@ export function CheckRuns({
               <h3>
                 {scanHref
                   ? "No scan reports for this commit"
-                  : "No checks have been reported"}
+                  : required.length
+                    ? "No detailed check runs"
+                    : "No checks have been reported"}
               </h3>
               {!scanHref && (
-                <p>CI check runs for this commit will appear here.</p>
+                <p>
+                  {required.length
+                    ? "See the required checks above for reported statuses."
+                    : "CI check runs for this commit will appear here."}
+                </p>
               )}
             </div>
           )
@@ -300,15 +406,19 @@ export function CheckRuns({
 function CheckRunDetail({
   repo,
   run,
+  review,
   sourceRepo,
 }: {
   repo: Repository;
+  review: boolean;
   run: CheckRun;
   sourceRepo?: Repository;
 }) {
   const output = run.output;
+  const failedStep = useRef<HTMLElement>(null);
   if (!output) return null;
   const comparison = run.scan_comparison;
+  const failureIndex = review ? output.steps.findIndex(needsAttention) : -1;
   return (
     <article className="check-run-content">
       <header className={`check-run-heading ${outcome(run)}`}>
@@ -326,6 +436,20 @@ function CheckRunDetail({
             {run.completed_at && ` · completed ${timestamp(run.completed_at)}`}
           </p>
         </div>
+        {failureIndex >= 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              const step = failedStep.current?.closest("button");
+              if (step?.getAttribute("aria-expanded") === "false") step.click();
+              step?.focus();
+              step?.scrollIntoView({ block: "center" });
+            }}
+          >
+            Jump to failed step
+          </Button>
+        )}
         {run.provider === "crab_actions" && run.actions_run_id && (
           <Link
             href={repoHref(repo, { view: "actions", run: run.actions_run_id })}
@@ -421,11 +545,14 @@ function CheckRunDetail({
           output.steps.map((step, index) => (
             <Disclosure
               key={`${step.name}:${index}`}
+              expanded={index === failureIndex}
               summaryClassName={outcome(step)}
               summary={
                 <>
                   <OutcomeIcon {...step} />
-                  <strong>{step.name}</strong>
+                  <strong ref={index === failureIndex ? failedStep : undefined}>
+                    {step.name}
+                  </strong>
                   <span>{label(step)}</span>
                 </>
               }

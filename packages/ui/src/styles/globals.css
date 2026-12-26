@@ -3418,6 +3418,14 @@ html:has(.change-workspace-full) {
   min-height: 120px;
   height: 140px;
 }
+.merge-candidate :is(h3, p) {
+  margin: 0;
+}
+.pull-detail > .required-checks {
+  margin-top: --spacing(3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
 .check-runs {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
@@ -3440,8 +3448,39 @@ html:has(.change-workspace-full) {
   padding: --spacing(4);
   border-bottom: 1px solid var(--border);
 }
+.check-run-filters {
+  display: grid;
+  gap: --spacing(2);
+  padding: --spacing(3);
+  border-bottom: 1px solid var(--border);
+}
+.check-run-filters [role="group"] {
+  display: flex;
+  gap: --spacing(1);
+}
+.check-run-filters button {
+  flex: 1;
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  padding-block: --spacing(1.5);
+}
+.check-run-filters button:hover,
+.check-run-filters button[aria-pressed="true"] {
+  background: var(--background);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.check-run-filters button span {
+  color: var(--muted-foreground);
+  margin-left: 2px;
+}
 .check-run-list nav {
   display: grid;
+  max-height: 65dvh;
+  overflow: auto;
+}
+.check-run-list nav a.active {
+  box-shadow: inset 3px 0 var(--info);
 }
 .check-run-list nav a {
   display: flex;
@@ -3509,14 +3548,23 @@ html:has(.change-workspace-full) {
 }
 .check-run-detail {
   min-width: 0;
+  scroll-margin-top: 11rem;
+  overflow-wrap: anywhere;
   padding: --spacing(6);
 }
 .check-run-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: --spacing(2.5);
   padding-bottom: --spacing(5);
   border-bottom: 1px solid var(--border);
+}
+.check-run-heading h3,
+.check-steps h3,
+.check-output h3,
+.check-annotations h4 {
+  font-weight: 600;
 }
 .check-run-heading h3,
 .check-run-heading p {
@@ -3524,7 +3572,7 @@ html:has(.change-workspace-full) {
 }
 .check-run-heading > div {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 12rem;
 }
 .check-run-heading > a {
   flex: 0 0 auto;
@@ -3540,6 +3588,18 @@ html:has(.change-workspace-full) {
   margin: 0;
   padding: --spacing(3) --spacing(4);
   border-bottom: 1px solid var(--border);
+}
+.check-output > .discussion-markdown {
+  padding: --spacing(3) --spacing(4);
+}
+.check-steps [data-slot="collapsible-trigger"] {
+  width: 100%;
+}
+.check-steps [data-slot="collapsible-trigger"]:hover {
+  background: var(--muted);
+}
+.check-steps .failure + [data-slot="collapsible-content"] pre {
+  border-left: 3px solid var(--destructive);
 }
 .check-output > .discussion-markdown + .discussion-markdown {
   border-top: 1px solid var(--border);
@@ -3686,6 +3746,48 @@ html:has(.change-workspace-full) {
 .pull-merge-note.ready {
   border-color: var(--success);
 }
+.pull-merge-note.ready > .merge-summary {
+  background: color-mix(in srgb, var(--success) 5%, var(--background));
+}
+.pull-merge-note.merged > .merge-summary {
+  background: color-mix(in srgb, var(--done) 5%, var(--background));
+}
+.merge-route,
+.merge-preview,
+.pull-merge-note .merge-route code {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: --spacing(2);
+}
+.merge-route {
+  margin-block: --spacing(2);
+}
+.pull-merge-note .merge-route code {
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--info) 8%, var(--background));
+  padding: --spacing(1) --spacing(2);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.merge-route code span {
+  color: var(--muted-foreground);
+}
+.merge-route svg {
+  width: 15px;
+  height: 15px;
+}
+.merge-preview {
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  overflow-wrap: anywhere;
+}
+.merge-preview > svg {
+  flex-shrink: 0;
+}
+.merge-method-row .text-muted-foreground {
+  flex: 1 1 16rem;
+}
 .merge-summary {
   display: flex;
   align-items: flex-start;
@@ -3752,9 +3854,37 @@ html:has(.change-workspace-full) {
 .pull-merge-note .merge-blocked-note {
   color: var(--destructive);
 }
-.required-checks {
-  overflow: hidden;
-  border-bottom: 1px solid var(--border);
+.pull-merge-note .required-checks {
+  border-top: 1px solid var(--border);
+}
+.required-checks-summary {
+  flex-wrap: wrap;
+}
+.required-checks-summary > div:first-of-type {
+  flex: 1 1 15rem;
+}
+.required-progress {
+  display: grid;
+  gap: --spacing(1.5);
+  min-width: 8rem;
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.required-state {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.required-checks li.failure .required-state,
+.required-checks li.error .required-state {
+  color: var(--destructive);
+}
+.required-checks li.success .required-state {
+  color: var(--success);
+}
+.required-checks li {
+  border-top: 1px solid var(--border);
 }
 .required-checks-summary,
 .required-checks li {
@@ -3775,9 +3905,6 @@ html:has(.change-workspace-full) {
   padding: 0;
   list-style: none;
 }
-.required-checks li + li {
-  border-top: 1px solid var(--border);
-}
 .required-checks li > span {
   min-width: 0;
   flex: 1;
@@ -3788,21 +3915,23 @@ html:has(.change-workspace-full) {
   overflow-wrap: anywhere;
 }
 .required-checks li small {
+  font-size: var(--text-xs);
+  margin-top: 2px;
   color: var(--muted-foreground);
 }
 .required-checks a {
   flex: 0 0 auto;
 }
-.required-checks.success svg,
+.required-checks.success .required-checks-summary > svg,
 .required-checks li.success svg {
   color: var(--success);
 }
-.required-checks.failure svg,
+.required-checks.failure .required-checks-summary > svg,
 .required-checks li.failure svg,
 .required-checks li.error svg {
   color: var(--destructive);
 }
-.required-checks.pending svg,
+.required-checks.pending .required-checks-summary > svg,
 .required-checks li.pending svg,
 .required-checks li.expected svg {
   color: var(--warning);
@@ -3950,8 +4079,14 @@ html:has(.change-workspace-full) {
     width: 100%;
     margin-left: 23px;
   }
+  .required-progress {
+    flex: 1 1 100%;
+  }
+  .check-run-list nav {
+    max-height: 12rem;
+  }
   .check-runs {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .check-run-list {
     border-right: 0;
