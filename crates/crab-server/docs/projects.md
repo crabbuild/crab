@@ -21,6 +21,12 @@ settings/README, archival and reusable repository templates. Repository Triage
 access allows creating and linking sub-issues, changing or removing their parent,
 and reordering siblings with the issue page's move buttons.
 
+[Issue trees](../../../packages/ui/docs/collaboration.md#browse-an-issue-hierarchy)
+use the same repository relationships. Issue search returns the parent number
+and direct child progress with each result. The hierarchy endpoint returns
+the parent, earlier ancestors in root-first order and the numbers of children
+on the page that can expand. Each expansion reads one more level.
+
 Completion progress updates as children close or reopen.
 Creating/converting a project draft into an issue and assigning a parent are
 atomic. Workflow status does not close issues or merge PRs automatically.

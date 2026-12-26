@@ -48,6 +48,41 @@ fn numbers(tree: &Value) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn issue_search_and_hierarchy_include_relationships_across_filters() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    seed(&h, &alice).await;
+    for child in [2, 3] {
+        assert_eq!(
+            command(&h, &alice, set_parent(child, Some(child - 1), 0)).await["outcome"],
+            "applied"
+        );
+    }
+    h.write(
+        Method::PATCH,
+        &format!("{ROOT}/issues/3"),
+        &alice,
+        json!({"version":1,"state":"closed"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+
+    let open = h.json(&format!("{ROOT}/issues?limit=1"), &alice).await;
+    assert_eq!(open["items"][0]["number"], 2);
+    assert_eq!(
+        open["items"][0]["hierarchy"],
+        json!({"parent":1,"progress":{"total":1,"closed":1}})
+    );
+    let root = h.json(TREE, &alice).await;
+    assert_eq!(root["hierarchy"]["expandable"], json!([2]));
+    let leaf = h.json(&format!("{ROOT}/issues/3/hierarchy"), &alice).await;
+    assert_eq!(leaf["hierarchy"]["ancestors"][0]["subject"]["number"], 1);
+    assert_eq!(leaf["hierarchy"]["parent"]["subject"]["number"], 2);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn sub_issue_order_checks_current_siblings_and_replays_the_saved_move() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
@@ -146,9 +181,33 @@ async fn browser_prioritizes_a_sub_issue_and_reloads_the_saved_order() {
         );
     }
     let browser = Browser::new("sub-issue-order");
-    let issue = format!("{}/team/private/issues/1", h.origin);
-    browser.run(&["open", &issue]).await;
+    let issues = format!("{}/team/private/issues", h.origin);
+    let issue = format!("{issues}/1");
+    browser.run(&["open", &issues]).await;
     browser.sign_in().await;
+    let root = r#"ul[aria-label="Issue hierarchy"] > li:first-child .issue-link"#;
+    browser.run(&["wait", root]).await;
+    browser
+        .run(&[
+            "find", "role", "radio", "click", "--name", "List", "--exact",
+        ])
+        .await;
+    browser
+        .run(&["wait", r#".issue-list:not([aria-label]) .issue-link"#])
+        .await;
+    browser
+        .run(&[
+            "find", "role", "radio", "click", "--name", "Tree", "--exact",
+        ])
+        .await;
+    browser.run(&["wait", root]).await;
+    browser.run(&["click", root]).await;
+    browser
+        .run(&[
+            "wait",
+            r#"nav[aria-label="Issue hierarchy"] a[aria-current="page"][href$="/issues/1"]"#,
+        ])
+        .await;
     let move_up = r#"button[aria-label="Move #3 up"]"#;
     browser.run(&["wait", move_up]).await;
     browser.run(&["focus", move_up]).await;
@@ -158,5 +217,57 @@ async fn browser_prioritizes_a_sub_issue_and_reloads_the_saved_order() {
     assert_eq!(numbers(&h.json(TREE, &alice).await), [3, 2]);
     browser.run(&["open", &issue]).await;
     browser.run(&["wait", first]).await;
+
+    browser.run(&["click", r#"[data-sub-issue="2"] a"#]).await;
+    browser
+        .run(&["wait", r#"nav a[aria-current="page"][href$="/issues/2"]"#])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Add sub-issue",
+            "--exact",
+        ])
+        .await;
+    browser
+        .run(&["fill", "#sub-issue-title", "Verify deployment"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Create sub-issue",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait", r#"[data-sub-issue="4"]"#]).await;
+    assert_eq!(
+        numbers(&h.json(&format!("{ROOT}/issues/2/hierarchy"), &alice).await),
+        [4]
+    );
+
+    browser.run(&["open", &issue]).await;
+    let expand = r#"button[aria-label="Sub-issues of #2"]"#;
+    browser.run(&["wait", expand]).await;
+    browser.run(&["click", expand]).await;
+    let leaf = r#"[data-sub-issue="2"] [data-sub-issue="4"] a"#;
+    browser.run(&["wait", leaf]).await;
+    browser.run(&["click", leaf]).await;
+    browser
+        .run(&[
+            "wait",
+            r#"nav[aria-label="Issue hierarchy"] a[aria-current="page"][href$="/issues/4"]"#,
+        ])
+        .await;
+    browser
+        .run(&["wait", "--fn", r#"Array.from(document.querySelectorAll('nav[aria-label="Issue hierarchy"] a'), a => a.textContent.trim()).join('/') === 'Release #1/Deploy #2/Verify deployment #4'"#])
+        .await;
     h.close().await;
 }

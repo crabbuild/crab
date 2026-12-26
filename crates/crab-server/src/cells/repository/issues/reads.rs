@@ -103,6 +103,7 @@ impl IssueSummary {
         context: &Transaction<'_>,
         number: u64,
         metrics: search::index::Metrics,
+        include_hierarchy: bool,
     ) -> crate::cells::Result<Self> {
         let result = context.sql(&SqlBatch { statements: vec![statement("SELECT number, author_issuer, author_subject, author_name, title, state, label_ids, assignees, version, created_at_ms, updated_at_ms FROM repository_issues WHERE number = ?", vec![integer(number)?])] })?;
         let row = result[0]
@@ -114,6 +115,9 @@ impl IssueSummary {
         let lifecycle = lifecycle::get(context, number, state != 0)?;
         let blocked = collaboration::dependencies::blocked(context, number, state == 0)?;
         Ok(IssueSummary {
+            hierarchy: include_hierarchy
+                .then(|| projects::hierarchy::overview(context, number))
+                .transpose()?,
             issue_type: issue_type::load(context, number)?.selection,
             lifecycle,
             blocked,

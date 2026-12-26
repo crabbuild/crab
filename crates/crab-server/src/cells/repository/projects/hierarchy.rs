@@ -10,6 +10,22 @@ pub(crate) struct Progress {
     pub closed: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct Overview {
+    pub parent: Option<u64>,
+    pub progress: Progress,
+}
+
+pub(in crate::cells::repository) fn overview(
+    context: &Transaction<'_>,
+    number: u64,
+) -> Result<Overview> {
+    Ok(Overview {
+        parent: parent(context, number)?.0,
+        progress: progress(context, number)?,
+    })
+}
+
 pub(super) fn progress(context: &Transaction<'_>, number: u64) -> Result<Progress> {
     let rows=context.query("SELECT COUNT(*),COALESCE(SUM(i.state),0) FROM repository_issue_parents p JOIN repository_issues i ON i.number=p.child WHERE p.parent=?",&[integer(number)?])?;
     Ok(Progress {
@@ -269,6 +285,10 @@ pub(crate) struct Query {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hierarchy {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<SubjectSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expandable: Vec<u64>,
     pub parent: Option<SubjectSummary>,
     pub version: u64,
     pub progress: Progress,
@@ -276,6 +296,35 @@ pub(crate) struct Hierarchy {
     pub next: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_token: Option<String>,
+}
+
+// Follow the indexed parent chain in this read's snapshot. The same depth
+// bound as change() also keeps a malformed chain from recursing forever.
+fn lineage(context: &Transaction<'_>, parent: u64) -> Result<Vec<SubjectSummary>> {
+    let rows = context.query(
+        "WITH RECURSIVE path(number, depth) AS (
+            SELECT ?, 1 UNION ALL
+            SELECT p.parent, path.depth + 1 FROM path
+            JOIN repository_issue_parents p ON p.child = path.number
+            WHERE p.parent IS NOT NULL AND path.depth < 16
+         )
+         SELECT i.number, i.title, i.state FROM path
+         JOIN repository_issues i ON i.number = path.number ORDER BY path.depth DESC",
+        &[integer(parent)?],
+    )?;
+    if rows.rows.len() >= 16 {
+        return Err(Error::Invalid("Sub-issue depth exceeds its bound"));
+    }
+    rows.rows
+        .iter()
+        .map(|row| {
+            Subject {
+                kind: SubjectKind::Issue,
+                number: result_u64_from_row(row, 0)?,
+            }
+            .summary_from_row(&row[1..])
+        })
+        .collect()
 }
 
 pub(crate) struct GetHierarchy;
@@ -315,8 +364,31 @@ impl Read for GetHierarchy {
         });
         let end = (start + limit).min(ordered.len());
         let next = (end < ordered.len()).then(|| ordered[end - 1].subject.number);
+        let mut ancestors = match parent {
+            Some(number) => lineage(context, number)?,
+            None => Vec::new(),
+        };
+        // Probe the child index once per displayed branch without fetching
+        // grandchildren or exposing siblings outside the requested page.
+        let page: Vec<_> = ordered[start..end]
+            .iter()
+            .map(|item| item.subject.number)
+            .collect();
+        let expandable = context
+            .query(
+                "SELECT value FROM json_each(?) AS page WHERE EXISTS (
+                SELECT 1 FROM repository_issue_parents p WHERE p.parent = page.value
+            )",
+                &[SqlValue::Text(serde_json::to_string(&page)?)],
+            )?
+            .rows
+            .iter()
+            .map(|row| result_u64_from_row(row, 0))
+            .collect::<Result<_>>()?;
         Ok(Some(Hierarchy {
-            parent: parent.map(|n| summary(context, n)).transpose()?.flatten(),
+            parent: ancestors.pop(),
+            ancestors,
+            expandable,
             version,
             progress: progress(context, input.issue)?,
             children: ordered.into_iter().skip(start).take(limit).collect(),

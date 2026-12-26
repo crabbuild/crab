@@ -210,7 +210,7 @@ export function BulkCheckbox({
 }: {
   bulk: Controller;
   count: number;
-  filtered: boolean;
+  filtered: false | "issues" | "pulls";
   disabled: boolean;
   loading: boolean;
 }) {
@@ -221,7 +221,9 @@ export function BulkCheckbox({
       className="mx-1"
       aria-label={
         filtered
-          ? "Select all visible pull requests"
+          ? filtered === "pulls"
+            ? "Select all visible pull requests"
+            : "Select all visible items"
           : "Select all items on this page"
       }
       disabled={disabled || bulk.locked || bulk.identityChanged || !count}

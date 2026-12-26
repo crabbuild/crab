@@ -35,6 +35,31 @@ selection, versioned changes and recovery. Require current Triage access and
 the original repository UUID. Apply only metadata deltas. Search the full
 milestone catalog. See [coverage](../../../crab/docs/architecture/github-ui-parity.md).
 
+## Browse an issue hierarchy
+
+1. Open **Issues** and choose **Tree**. Matching children appear under
+   their parents. **List** restores the search order. The browser remembers
+   this choice separately from the pull request layout.
+2. Use the chevron beside a child count to collapse or expand a branch.
+   **J** and **K** move between visible titles. Bulk selection also skips
+   collapsed rows.
+3. Press **Enter** on a title. **Issue hierarchy** shows the path from the
+   root to **Current**, then the direct children in priority order. Expand
+   a child to load the next level, or open an ancestor to browse its other
+   branches.
+
+The list groups results on the current page. **Parent #** opens a parent
+outside the page or filter. The progress bar counts all closed direct
+children, including those outside the results. Public read-only views omit
+the hierarchy.
+
+With Triage access, use **Add sub-issue** to create or link an issue.
+Use the arrows to reorder children. **Change parent** moves the current
+issue and its descendants. **Remove parent** detaches that branch.
+
+See the [hierarchy tests](../tests/browser/issue-hierarchy.e2e.ts) for
+keyboard navigation and retry after a failed branch load.
+
 ## Create or update an issue
 
 | Task | What to expect |

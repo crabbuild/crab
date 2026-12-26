@@ -74,6 +74,7 @@ export function IssueDetail({
   );
   const [issue, setIssue] = useState<Issue>();
   const [editing, setEditing] = useState(false);
+  const [hierarchyRefresh, setHierarchyRefresh] = useState(0);
   const [metadataEpoch, setMetadataEpoch] = useState(0);
   const mutation = useMutation(csrf, repo);
   const editTrigger = useReturnFocus<HTMLButtonElement>(editing);
@@ -148,6 +149,7 @@ export function IssueDetail({
             onClick={() => {
               resource.retry();
               conversationLock?.refresh();
+              setHierarchyRefresh((epoch) => epoch + 1);
             }}
             aria-busy={resource.loading}
           >
@@ -227,7 +229,9 @@ export function IssueDetail({
               />
             </article>
           )}
-          {!repo.public_read_only && <SubIssues repo={repo} number={number} />}
+          {!repo.public_read_only && (
+            <SubIssues repo={repo} issue={current} refresh={hierarchyRefresh} />
+          )}
           <Comments
             repo={repo}
             issue={current}
