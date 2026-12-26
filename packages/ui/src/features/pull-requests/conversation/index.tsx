@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { usePullComparison } from "@/features/repository/diff";
+import { ChangeOverview } from "./change-overview";
 import { EditHistory } from "@/components/discussion/conversation/edit-history";
 import { Author } from "@/components/discussion/author";
 import { Reactions } from "@/components/discussion/reactions";
@@ -47,6 +50,23 @@ export function PullConversation({
   const stateTrigger = useReturnFocus<HTMLButtonElement>(
     (comment.pending && comment.intent === "state") || refreshing,
   );
+  const [expanded, setExpanded] = useState(false);
+  const [hasThreads, setHasThreads] = useState(false);
+  const showOverview =
+    !repo.public_read_only && (pull.branches_available || !!pull.merge);
+  // A conversation with snippets already needs this manifest. Share that read
+  // and leave conversations without threads lazy until the overview opens.
+  const compare =
+    active && showOverview && (expanded || (hasThreads && !pull.merge));
+  const files = usePullComparison(
+    pull.merge ? repo : (pull.head_repository ?? repo),
+    compare ? pull.base_oid : "",
+    compare ? pull.head_oid : "",
+    pull.head_repository ? repo.id : undefined,
+    compare && pull.merge
+      ? `pulls/${pull.number}/merged-comparison`
+      : undefined,
+  );
   const target = "pulls/" + pull.number;
   const missingBranch = pull.state === "closed" && !pull.branches_available;
   const href = repoHref(repo, { view: "pulls", pull: String(pull.number) });
@@ -70,6 +90,17 @@ export function PullConversation({
           summary={pull.reactions}
         />
       </article>
+      {showOverview && (
+        <ChangeOverview
+          state={files}
+          onOpenChange={setExpanded}
+          href={repoHref(repo, {
+            view: "pulls",
+            pull: String(pull.number),
+            pull_tab: "files",
+          })}
+        />
+      )}
       <Conversation
         repo={repo}
         target={target}
@@ -84,6 +115,8 @@ export function PullConversation({
           <>
             {!repo.public_read_only && (
               <PullConversationThreads
+                comparison={files}
+                onThreads={setHasThreads}
                 active={active}
                 repo={repo}
                 pull={pull}

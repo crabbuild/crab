@@ -5,7 +5,7 @@ import { useContributionFocus } from "@/components/discussion/permalink";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { usePullComparison } from "@/features/repository/diff";
+import type { usePullComparison } from "@/features/repository/diff";
 import { endpoint, useLocation, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import type { PullRequest, PullReviewThread } from "../model";
@@ -15,6 +15,8 @@ import type { SuggestionBatch } from "../reviews/suggestion";
 import { ReviewThreadCard } from "../reviews/thread-card";
 
 export function PullConversationThreads({
+  comparison,
+  onThreads,
   active,
   repo,
   pull,
@@ -23,6 +25,8 @@ export function PullConversationThreads({
   suggestions,
   onChanged,
 }: {
+  comparison: ReturnType<typeof usePullComparison>;
+  onThreads: (present: boolean) => void;
   active: boolean;
   repo: Repository;
   pull: PullRequest;
@@ -73,14 +77,7 @@ export function PullConversationThreads({
     ? `pulls/${pull.number}/merged-comparison`
     : undefined;
   const comparisonRepo = pull.merge ? repo : (pull.head_repository ?? repo);
-  const needsMergeBase =
-    active && items.length > 0 && !pull.merge && pull.branches_available;
-  const comparison = usePullComparison(
-    comparisonRepo,
-    needsMergeBase ? pull.base_oid : "",
-    needsMergeBase ? pull.head_oid : "",
-    pull.head_repository ? repo.id : undefined,
-  );
+  useEffect(() => onThreads(items.length > 0), [items.length, onThreads]);
   const snippetReady =
     Boolean(pull.merge) ||
     (pull.branches_available && Boolean(comparison.data?.base));

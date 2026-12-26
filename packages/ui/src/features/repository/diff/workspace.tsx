@@ -93,7 +93,7 @@ export function ChangeWorkspace({
   const [selectedPath, setSelectedPath] = useState<string>();
   const [query, setQuery] = useState("");
   const [fileFilter, setFileFilter] = useState<"all" | "unviewed" | "viewed">(
-    "all",
+    review?.initialUnviewed ? "unviewed" : "all",
   );
   const [renderLimit, setRenderLimit] = useState(ALL_FILES_BATCH_SIZE);
   const [collapseOverrides, setCollapseOverrides] = useState<
@@ -252,6 +252,20 @@ export function ChangeWorkspace({
             toolbarEl.current?.getBoundingClientRect().bottom ?? 0,
           )
         : pane.getBoundingClientRect().top;
+      // Short diffs near the bottom cannot reach the sticky toolbar. Keep a
+      // focused overview link selected while its panel is still in view.
+      const focused = document.activeElement;
+      if (
+        focused instanceof HTMLElement &&
+        focused.dataset.changePath &&
+        pane.contains(focused)
+      ) {
+        const bounds = focused.getBoundingClientRect();
+        if (bounds.bottom > anchorTop && bounds.top < window.innerHeight) {
+          setSelectedPath(focused.dataset.changePath);
+          return;
+        }
+      }
       // Panels are in file order. Find the last one at the top of the pane
       // without measuring every mounted panel each time the reviewer scrolls.
       let start = 0;
@@ -364,6 +378,13 @@ export function ChangeWorkspace({
   }, [renderedFiles, scrollToChange, viewMode]);
 
   function selectFile(change: Change, revealMobile = true) {
+    const focused = document.activeElement;
+    if (
+      focused instanceof HTMLElement &&
+      focused.dataset.changePath &&
+      diffPane.current?.contains(focused)
+    )
+      focused.blur();
     setSelectedPath(change.path);
     if (viewMode === "single") {
       scrollDiffPaneToTop();
@@ -429,7 +450,7 @@ export function ChangeWorkspace({
         event.target !== workspaceEl.closest("main") &&
         (!workspaceEl.contains(event.target) ||
           !event.target.matches(
-            ".change-workspace-toolbar button, .diff-file-nav button, .review-file-filters button",
+            ".change-workspace-toolbar button, .diff-file-nav button, .review-file-filters button, .diff-panel[tabindex]",
           ))) ||
       document.querySelector('[role="dialog"], [role="menu"]')
     )

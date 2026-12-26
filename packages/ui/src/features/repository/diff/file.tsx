@@ -136,6 +136,13 @@ export function DiffView({
     const node = panel.current;
     if (!node || !target) return;
     setLoad(true);
+    if (target.thread === undefined) {
+      const frame = requestAnimationFrame(() => {
+        node.scrollIntoView({ block: "start" });
+        node.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
     const previousFocus = document.activeElement;
     node.scrollIntoView({ block: "nearest" });
     completeReviewJump.current = () => {
@@ -368,6 +375,7 @@ export function DiffView({
   return (
     <section
       ref={panel}
+      tabIndex={target && target.thread === undefined ? -1 : undefined}
       id={id}
       className={
         isCollapsed

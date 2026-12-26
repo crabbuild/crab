@@ -1,3 +1,4 @@
+import { IncrementalReview } from "./incremental";
 import { Author } from "@/components/discussion/author";
 import { useConversationLock } from "@/components/discussion/conversation/lock";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
@@ -89,6 +90,7 @@ export function PullReviewThreads({
   unresolvedOnly,
   pendingComments,
   onProgress,
+  onInspect,
   onFilesCount,
   showDescriptionPanel,
   onCloseDescriptionPanel,
@@ -104,6 +106,7 @@ export function PullReviewThreads({
   suggestions: SuggestionBatch;
   unresolvedOnly: boolean;
   pendingComments?: ReactNode;
+  onInspect: (readOnly: boolean) => void;
   onProgress: (value: string | undefined) => void;
   onFilesCount?: (count: number) => void;
   showDescriptionPanel?: boolean;
@@ -192,14 +195,17 @@ export function PullReviewThreads({
   const summary = comparisonChanged ? undefined : navigation.data?.summary;
   // Repeating a jump after collapsing the same file leaves the URL unchanged.
   const [jump, setJump] = useState(0);
+  const linkedPath = /#changed-file-([0-9a-f]+)$/.exec(location)?.[1];
   const directTarget = useMemo(
     () =>
       (focus?.[1] === "diff" || focus?.[1] === "thread") &&
       selected &&
       !isOutdatedThread(selected)
         ? { pathHex: selected.path_hex, thread: selected.number }
-        : undefined,
-    [focus?.[1], selected, jump],
+        : linkedPath
+          ? { pathHex: linkedPath }
+          : undefined,
+    [focus?.[1], selected, jump, linkedPath],
   );
   const focusConversation =
     selected &&
@@ -594,6 +600,26 @@ export function PullReviewThreads({
       </nav>
     </div>
   );
+  function renderChanges(updated?: Change[], resume?: boolean) {
+    return (
+      <ChangeComparison
+        key={updated ? "updated" : "full"}
+        state={
+          updated && preview
+            ? { ...comparison, data: { ...preview, changes: updated } }
+            : displayedComparison
+        }
+        repo={comparisonRepo}
+        theme={theme}
+        codeThemes={codeThemes}
+        fullScreen
+        reviewControls={reviewControls}
+        review={resume ? { ...review, initialUnviewed: true } : review}
+        fileAction={savedComparison && `${savedComparison}/file`}
+        sidePanel={descriptionDrawer}
+      />
+    );
+  }
   return (
     <section className="pull-review-threads" aria-label="Inline review threads">
       {unresolvedOnly && (
@@ -621,17 +647,42 @@ export function PullReviewThreads({
         />
         {pendingComments}
       </div>
-      <ChangeComparison
-        state={displayedComparison}
-        repo={comparisonRepo}
-        theme={theme}
-        codeThemes={codeThemes}
-        fullScreen
-        reviewControls={reviewControls}
-        review={review}
-        fileAction={savedComparison && `${savedComparison}/file`}
-        sidePanel={descriptionDrawer}
-      />
+      {preview &&
+      pull.state === "open" &&
+      !unresolvedOnly &&
+      !pull.merge &&
+      !submittingReview ? (
+        <IncrementalReview
+          key={JSON.stringify([
+            repo.id,
+            pull.number,
+            preview.base,
+            preview.commit,
+          ])}
+          repo={repo}
+          pull={pull}
+          base={preview.base}
+          files={preview.changes}
+          theme={theme}
+          codeThemes={codeThemes}
+          threads={[...currentItems, ...outdatedItems]}
+          incomplete={incompleteFiles}
+          isViewed={viewed.isViewed}
+          onInspect={onInspect}
+          focus={focusNumber}
+        >
+          {renderChanges}
+        </IncrementalReview>
+      ) : (
+        renderChanges()
+      )}
+      {linkedPath &&
+        preview &&
+        !preview.changes.some((file) => file.path_hex === linkedPath) && (
+          <p role="status" className="pull-files-notice">
+            This file is no longer in the PR diff.
+          </p>
+        )}
       {linkedThread.error && (
         <div className="pull-files-notice">
           <Failure
