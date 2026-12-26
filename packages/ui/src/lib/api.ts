@@ -785,7 +785,7 @@ export function useLocation() {
       window.location.pathname + window.location.search + window.location.hash,
   );
 }
-export function navigate(href: string) {
+export function navigate(href: string, replace = false) {
   const current = new URL(window.location.href);
   const destination = new URL(href, current);
   if (
@@ -801,7 +801,8 @@ export function navigate(href: string) {
     window.location.pathname + window.location.search + window.location.hash
   )
     return;
-  window.history.pushState(null, "", href);
+  if (replace) window.history.replaceState(null, "", href);
+  else window.history.pushState(null, "", href);
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 export function parentHex(path: string) {

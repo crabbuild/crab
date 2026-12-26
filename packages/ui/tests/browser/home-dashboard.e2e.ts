@@ -1251,6 +1251,9 @@ test("Playground preserves older walkthroughs and scopes answers to a replay", a
   const guide = page.getByRole("region", { name: "Crab Playground" });
   await expect(guide).toContainText("1 of 5 complete");
   await expect(guide.getByRole("tablist")).toHaveCount(0);
+  await expect(
+    guide.getByRole("link", { name: "Open survey" }),
+  ).toHaveAttribute("href", /config=default/);
 
   await guide.getByText("Playground settings").click();
   await expect(guide).toContainText("Project unavailable");
@@ -1259,6 +1262,9 @@ test("Playground preserves older walkthroughs and scopes answers to a replay", a
   await page.reload();
   await guide.getByText("Playground settings").click();
   await expect(guide).toContainText("docker compose -p my-lab down");
+  await expect(
+    guide.getByRole("link", { name: "Open survey" }),
+  ).toHaveAttribute("href", /config=survey/);
   await expect(guide).not.toContainText("crab-demo");
   const data = guide.getByRole("tab", { name: /Data ·/ });
   await data.click();

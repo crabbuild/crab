@@ -17,6 +17,13 @@ export function CreationRecoveryNotice({
   };
   className?: string;
 }) {
+  if (
+    !recovery.saved &&
+    !recovery.storageError &&
+    !recovery.locked &&
+    !recovery.savedExport
+  )
+    return null;
   return (
     <div
       className={cn(

@@ -7,7 +7,13 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import type { Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
-import { readProgress, storeProgress } from "./playground-progress";
+import { PlaygroundNext } from "./playground-next";
+import {
+  readProgress,
+  storeProgress,
+  qualitySql,
+  modelSql,
+} from "./playground-progress";
 
 type Challenge = {
   id: string;
@@ -22,10 +28,12 @@ function Question({
   challenge,
   solved,
   onSolve,
+  draftKey,
 }: {
   challenge: Challenge;
   solved: boolean;
   onSolve: () => void;
+  draftKey: string;
 }) {
   const id = useId();
   const [retry, setRetry] = useState(false);
@@ -45,6 +53,38 @@ function Question({
           </Link>
         ))}
       </div>
+      {challenge.id === "chart" && (
+        <details>
+          <summary className="cursor-pointer">Read chart values</summary>
+          <p>Full-day sightings · Harbour 20, Reef 18, Lagoon 10.</p>
+        </details>
+      )}
+      {challenge.id === "gain" && (
+        <table className="w-full text-left text-sm tabular-nums">
+          <caption className="pb-1 text-left text-xs text-muted-foreground">
+            Same 1,000 test cases · original sample
+          </caption>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Correct</th>
+              <th>Accuracy</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Baseline</th>
+              <td>718</td>
+              <td>71.8%</td>
+            </tr>
+            <tr>
+              <th scope="row">Revised</th>
+              <td>950</td>
+              <td>95.0%</td>
+            </tr>
+          </tbody>
+        </table>
+      )}
       {solved ? (
         <p role="status">
           <Check
@@ -73,7 +113,11 @@ function Question({
               aria-labelledby={id}
               aria-invalid={retry}
               aria-describedby={retry ? id + "-hint" : undefined}
-              onChange={() => setRetry(false)}
+              defaultValue={readProgress(draftKey) ?? ""}
+              onChange={(event) => {
+                setRetry(false);
+                storeProgress(draftKey, event.target.value);
+              }}
               className="max-w-36"
             />
             <Button size="sm" variant="outline" type="submit">
@@ -97,6 +141,7 @@ export function LearningPaths({
   datasets,
   samples,
   complete,
+  personal,
   children,
 }: {
   enabled?: boolean;
@@ -104,10 +149,12 @@ export function LearningPaths({
   datasets: Repository;
   samples: Repository[];
   complete: boolean;
+  personal: string | null;
   children: ReactNode;
 }) {
   const key = "crab.playground.paths." + hello.id;
   const [active, setActive] = useState(() => readProgress(key) ?? "git");
+  const [retrying, setRetrying] = useState(false);
   const [answers, setAnswers] = useState(() =>
     (readProgress(key + ".answers") ?? "").split(",").filter(Boolean),
   );
@@ -155,13 +202,7 @@ export function LearningPaths({
           question:
             "Run the quality query. How many training rows lack a temperature?",
           links: [
-            [
-              "Open quality query",
-              query(
-                "train",
-                "SELECT COUNT(*) AS records, COUNT(*) - COUNT(temperature_c) AS missing FROM data",
-              ),
-            ],
+            ["Open quality query", query("train", qualitySql)],
             ["Read the data card", root + "/datasets/blob/main/DATA_CARD.md"],
           ],
           answer: "80",
@@ -200,13 +241,7 @@ export function LearningPaths({
           question:
             "Run the test query. How many labels match the revised rule?",
           links: [
-            [
-              "Open test query",
-              query(
-                "test",
-                "SELECT COUNT(*) AS correct FROM data WHERE (shell_mm >= 2 * claw_mm) = (species = 'shore')",
-              ),
-            ],
+            ["Open test query", query("test", modelSql)],
             [
               "Open weights and select Preview",
               root + "/models/blob/main/classifier.safetensors",
@@ -222,14 +257,14 @@ export function LearningPaths({
           question:
             "How many additional cases did the revised classifier get right?",
           links: [
-            ["Compare scores", root + "/models/blob/main/metrics.json"],
+            ["Inspect raw scores", root + "/models/blob/main/metrics.json"],
             ["Review the model card", root + "/models/blob/main/MODEL_CARD.md"],
             ["Check the proposed note", root + "/models/pull/1"],
           ],
           answer: "232",
           hint: "Subtract the baseline correct count from the revised count.",
           explanation:
-            "950 − 718 = 232 extra correct predictions on the same 1,000 cases.",
+            "950 − 718 = 232 extra correct predictions, a gain of 23.2 percentage points.",
         },
       ],
     },
@@ -245,15 +280,14 @@ export function LearningPaths({
   );
   const current = selected.challenges.map(({ id }) => id);
   const solved = current.filter((id) => answers.includes(id)).length;
+  const next = available.find((p) => !earned.includes(p));
+  function select(id: string) {
+    setRetrying(false);
+    setActive(id);
+    storeProgress(key, id);
+  }
   return (
-    <Tabs
-      value={selected.id}
-      onValueChange={(id) => {
-        setActive(id);
-        storeProgress(key, id);
-      }}
-      className="min-w-0 gap-3"
-    >
+    <Tabs value={selected.id} onValueChange={select} className="min-w-0 gap-3">
       <TabsList
         aria-label="Blue Planet learning paths"
         className="h-auto w-full flex-wrap"
@@ -286,22 +320,45 @@ export function LearningPaths({
                 <Question
                   key={c.id}
                   challenge={c}
+                  draftKey={key + "." + c.id}
                   solved={answers.includes(c.id)}
-                  onSolve={() => save([...answers, c.id])}
+                  onSolve={() => {
+                    storeProgress(key + "." + c.id, "");
+                    save([...answers, c.id]);
+                  }}
                 />
               ))}
             </ol>
-            {solved > 0 && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  save(answers.filter((id) => !current.includes(id)))
-                }
-              >
-                Retry this path
-              </Button>
-            )}
+            {solved > 0 &&
+              (retrying ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  Clear correct answers for this path only?
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setRetrying(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      save(answers.filter((id) => !current.includes(id)));
+                      setRetrying(false);
+                    }}
+                  >
+                    Clear answers
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setRetrying(true)}
+                >
+                  Retry this path
+                </Button>
+              ))}
           </>
         )}
       </TabsContent>
@@ -316,6 +373,18 @@ export function LearningPaths({
           </Badge>
         ))}
       </div>
+      {earned.includes(selected) && next && (
+        <Button className="w-fit" size="sm" onClick={() => select(next.id)}>
+          Continue to {next.label}
+        </Button>
+      )}
+      {!next && (
+        <p role="status" className="font-medium">
+          Blue Planet complete. You contributed a change, checked the data and
+          evaluated a model.
+        </p>
+      )}
+      {earned.length > 0 && <PlaygroundNext personal={personal} />}
     </Tabs>
   );
 }

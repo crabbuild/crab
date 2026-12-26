@@ -37,6 +37,7 @@ import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
 import crabMark from "../../../../web/crab.optimized.svg";
 import { Playground, type PlaygroundInfo } from "./playground";
+import { useGuideVisibility } from "./playground-progress";
 import { HomeRail } from "./rail";
 import {
   HomeSidebar,
@@ -148,14 +149,20 @@ export function HomeDashboard({
       ? "/api/repos?q=" + encodeURIComponent(owner + "/") + "&limit=4"
       : null,
   );
-  const personalPage = useRequest<CatalogPage>(
-    paged ? "/api/repos?q=local%2F+archived%3Afalse&limit=1" : null,
-  );
   const samples = (samplePage.data?.repositories ?? repositories).filter(
     (r) => !r.archived && r.owner === playground.data?.owner,
   );
   const hello = samples.find((r) => r.name === "hello");
   const datasets = samples.find((r) => r.name === "datasets");
+  const { visible, toggle } = useGuideVisibility(hello?.id);
+  const guiding = !!(
+    local &&
+    visible &&
+    datasets &&
+    repositoryCatalog.data &&
+    !repositoryCatalog.error &&
+    !playground.loading
+  );
   const accountName =
     ownProfile.data?.profile?.name ?? session.user?.name ?? "Developer";
   const accountHandle = ownProfile.data?.profile?.handle;
@@ -221,7 +228,12 @@ export function HomeDashboard({
         showRepositories={!compact}
       />
 
-      <div className="home-content">
+      <div
+        className="home-content"
+        style={
+          guiding ? { gridTemplateColumns: "minmax(0, 820px)" } : undefined
+        }
+      >
         <div className="home-main">
           {activeTab === "home" ? (
             <>
@@ -233,32 +245,35 @@ export function HomeDashboard({
                   <Playground
                     key={hello.id}
                     info={playground.data}
+                    dismissed={!guiding}
+                    toggle={toggle}
                     hello={hello}
                     datasets={datasets}
                     samples={samples}
-                    personal={(
-                      personalPage.data?.repositories ?? repositories
-                    ).find((r) => r.owner === "local" && !r.archived)}
                   />
                 ) : (
                   <LocalGuide
                     repo={repositories.find((repo) => !repo.archived)}
                   />
                 ))}
-              <HomeCommandHero
-                greetingName={greetingName}
-                repositories={repositories}
-                organization={
-                  context.kind === "organization"
-                    ? context.entry.organization
-                    : undefined
-                }
-                onNewRepository={newRepository}
-                importHref={importHref}
-              />
-              {compact && topRepositories}
-              <HomeWorkSection kind="pull" scopeOwner={scopeOwner} />
-              <HomeWorkSection kind="issue" scopeOwner={scopeOwner} />
+              {!guiding && (
+                <>
+                  <HomeCommandHero
+                    greetingName={greetingName}
+                    repositories={repositories}
+                    organization={
+                      context.kind === "organization"
+                        ? context.entry.organization
+                        : undefined
+                    }
+                    onNewRepository={newRepository}
+                    importHref={importHref}
+                  />
+                  {compact && topRepositories}
+                  <HomeWorkSection kind="pull" scopeOwner={scopeOwner} />
+                  <HomeWorkSection kind="issue" scopeOwner={scopeOwner} />
+                </>
+              )}
             </>
           ) : (
             <>
@@ -268,7 +283,7 @@ export function HomeDashboard({
           )}
         </div>
 
-        <HomeRail organizations={organizations} />
+        {!guiding && <HomeRail organizations={organizations} />}
       </div>
     </div>
   );

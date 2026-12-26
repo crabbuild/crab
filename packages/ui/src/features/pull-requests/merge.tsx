@@ -1,3 +1,8 @@
+import {
+  isSamplePull,
+  recordStep,
+  useWalkthrough,
+} from "@/features/home/playground-progress";
 import { Author } from "@/components/discussion/author";
 import { endpoint, useLocation, type Repository } from "@/lib/api";
 import type { BranchPreview } from "./branch-update";
@@ -88,6 +93,7 @@ export function MergePanel({
     pull.merge,
     repo.archived,
   ]);
+  const run = useWalkthrough();
   const mutation = useMutation(csrf, repo);
   const submission = useSubmission();
   const pending = pull.merge_pending;
@@ -186,6 +192,8 @@ export function MergePanel({
       "POST",
       { ...input, request_id: pending?.request_id ?? submission(input) },
     );
+    if (run?.id === repo.id && saved?.merge && isSamplePull(saved))
+      recordStep(run, "merge", saved.merge.commit_oid);
     // A rejected archived retry clears the server reservation. Keep its
     // error visible until the user refreshes the archived merge state.
     if (saved || !pending || !repo.archived) refresh();

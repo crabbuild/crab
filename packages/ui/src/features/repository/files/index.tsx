@@ -134,7 +134,12 @@ export function FileView({
   const text =
     state.data?.preview.state === "inline" ? state.data.preview.text : null;
   const [presentation, setView] = useState<"code" | "preview">(() =>
-    previewFirst && !position?.current?.source ? "preview" : "code",
+    // A line permalink targets the source even when the file opens in a rich preview.
+    previewFirst &&
+    !position?.current?.source &&
+    !/^#L\d+$/.test(window.location.hash)
+      ? "preview"
+      : "code",
   );
   const [storedPreviewUrl, setStoredPreviewUrl] = useState<string | null>(null);
   const view = storedFile
@@ -285,12 +290,12 @@ export function FileView({
         if (!match) return;
         revealSourceLine(Number(match[1]));
       },
+      unsafeCSS: `
+              [data-code-symbol-hover] { background: color-mix(in srgb, var(--warning) 10%, transparent); border-radius: 3px; cursor: pointer; }
+              [data-code-symbol-target] { background: color-mix(in srgb, var(--info) 16%, transparent); }
+            `,
       ...(symbolLanguage
         ? {
-            unsafeCSS: `
-              [data-code-symbol-hover] { background: color-mix(in srgb, var(--warning) 10%, transparent); border-radius: 3px; cursor: pointer; }
-              [data-code-symbol-target] { background: color-mix(in srgb, var(--info) 5%, transparent); }
-            `,
             onTokenEnter: (token: TokenEventBase, event: PointerEvent) => {
               if (findSymbolAt(symbolsRef.current, token, event)) {
                 token.tokenElement.setAttribute(
