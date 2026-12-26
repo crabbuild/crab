@@ -442,6 +442,21 @@ export function MergePanel({
               Crab could not verify the parent pull request. Check the target
               branch before merging.
             </p>
+          ) : comparison.stackParent && !pending && !queued ? (
+            <p className="merge-blocked-note">
+              This merge only updates <code>{branch(pull.base_ref)}</code>.{" "}
+              <Link
+                className="underline"
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(comparison.stackParent),
+                  stack: "1",
+                })}
+              >
+                Review parent #{comparison.stackParent}
+              </Link>{" "}
+              before merging.
+            </p>
           ) : null}
           {!unavailable && requirements.protected && (
             <p className="protected-branch-note">

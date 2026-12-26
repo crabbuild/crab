@@ -42,7 +42,7 @@ import {
   LinkIcon,
 } from "@primer/octicons-react";
 import { Layers, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
-import { PullStack } from "./stack-tree";
+import { PullStack, usePullStack } from "./stack-tree";
 
 import { PullActionBar } from "./action-bar";
 
@@ -198,7 +198,15 @@ export function PullDetail({
     setEpoch((value) => value + 1);
   }
   const data = pull.unavailable ? undefined : (current ?? pull.data);
-  const comparison = useBranchPreview(repo, publicReader ? undefined : data);
+  const canShowStack = data?.state === "open" && !!data.head_ref;
+  const stack = usePullStack(
+    repo,
+    showStack && canShowStack ? data : undefined,
+  );
+  const comparison = {
+    ...useBranchPreview(repo, publicReader ? undefined : data),
+    stackParent: stack.parent,
+  };
   useItemTitle(data?.title);
   const suggestions = useSuggestionBatch(repo, number, data, csrf, account);
   const thread = Number(url.searchParams.get("thread"));
@@ -238,7 +246,6 @@ export function PullDetail({
       </section>
     );
   const reviewRevision = `${data.version}:${data.head_oid}`;
-  const canShowStack = data.state === "open" && !!data.head_ref;
   const checksCount = data.merge_requirements.checks.length;
   const canShowDescriptionDrawer =
     !inspecting &&
@@ -456,7 +463,14 @@ export function PullDetail({
                 </div>
               </div>
               {canShowStack && showStack && (
-                <PullStack repo={repo} pull={data} />
+                <PullStack
+                  stack={stack}
+                  repo={repo}
+                  pull={data}
+                  comparison={comparison}
+                  onMerge={tab === "conversation" ? jumpToMerge : undefined}
+                  refresh={pull.retry}
+                />
               )}
             </header>
             <ConversationLockStatus />
