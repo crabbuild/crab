@@ -1,5 +1,5 @@
 import Link from "next/link"
-import { Server, Terminal, HardDrive, ShieldCheck } from "lucide-react"
+import { Rocket, Server, Terminal, HardDrive, ShieldCheck } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 
 import {
@@ -47,6 +47,12 @@ export const productNavItems: MegaMenuGroupProps["items"] = [
     name: "Crab Server",
     description: "Git hosting for teams on your object storage",
     href: "/",
+  },
+  {
+    icon: Rocket,
+    name: "Crab Playground",
+    description: "Try Crab Server locally with one Docker command",
+    href: "/docs/server/quickstart",
   },
   {
     icon: Terminal,

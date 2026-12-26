@@ -89,7 +89,7 @@ export default function AboutUsPage() {
 
       <div className="flex flex-wrap gap-3">
         <Button size="lg" render={<Link href="/docs/server/quickstart" />}>
-          Try Crab Server <ArrowRight />
+          Try Crab Playground <ArrowRight />
         </Button>
         <Button
           variant="outline"

@@ -639,10 +639,10 @@ export default function PricingPage() {
       </section>
 
       <CTASection
-        headline="Try Crab Server locally"
-        description="Build the demo from source or join the Enterprise waitlist for managed service updates."
+        headline="Try Crab Playground"
+        description="Explore four sample repositories locally with one Docker Compose command. No cloud account required."
         primaryCTA={{
-          label: "Server quickstart",
+          label: "Playground quickstart",
           href: "/docs/server/quickstart",
           icon: Server,
         }}

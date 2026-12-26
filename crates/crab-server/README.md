@@ -12,6 +12,19 @@ interface. It enforces repository access and publication rules across clients.
 Read the [native runtime contract and release gates](CELLAR.md) before you
 deploy. Historical runtime receipts do not qualify this implementation.
 
+## Try Crab Playground
+
+In an empty directory, run this command with Docker Compose v5.8.1 or newer.
+Keep this trusted local demo on loopback and use test data only.
+
+```sh
+docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
+```
+
+Open the [dashboard](http://127.0.0.1:8788/), choose **Open survey** and **Run query**.
+Look for 20 sightings at Harbour. Follow the [walkthrough](https://crab.build/docs/server/quickstart)
+or stop with `docker compose -p crab-demo down` to keep your work.
+
 ![Clients reach one crab-server process. It serves the UI, API, Git, LFS and S3, signs users in through OIDC or GitHub OAuth, runs Cells in an embedded Cellar node, and stores everything in your object storage.](../../diagram/crab-server/overview.svg)
 
 ## What it does

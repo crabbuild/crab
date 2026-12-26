@@ -1,5 +1,9 @@
 # Run the container
 
+For a first run, [start Crab Playground](../deploy/README.md#try-a-published-image)
+with one Docker command. It includes sample repositories and local storage.
+Use the following instructions to build or configure your own container.
+
 The checked-in image builds the locked React application and Rust server from
 digest-pinned bases. Its build context excludes environment files, private-key
 formats, repository metadata, Terraform state, dependency trees, and local

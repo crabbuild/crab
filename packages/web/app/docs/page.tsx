@@ -16,6 +16,7 @@ import {
 import Link from "next/link"
 
 import { MarketingLayout } from "@/components/marketing-layout"
+import { PlaygroundStart } from "@/components/marketing/playground-start"
 import { DocsCategoryCard } from "@/components/docs/docs-category-card"
 import { createPageMetadata } from "@/lib/metadata"
 
@@ -32,13 +33,6 @@ const serverCategories = [
     name: "Crab Server overview",
     description: "Choose a client or plan how to host your own repositories.",
     href: "/docs/server",
-  },
-  {
-    icon: Rocket,
-    name: "Local quickstart",
-    description:
-      "Start Crab Server with Docker Compose and push your first commit.",
-    href: "/docs/server/quickstart",
   },
   {
     icon: GitBranch,
@@ -163,6 +157,7 @@ export default function DocsLandingPage() {
             CLI for serverless Git with direct bucket access, or integrate
             repository workflows with the Rust SDK.
           </p>
+          <PlaygroundStart />
         </header>
         {products.map(({ name, icon: Icon, href, categories }) => (
           <section key={name}>
