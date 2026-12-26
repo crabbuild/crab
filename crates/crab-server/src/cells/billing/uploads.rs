@@ -64,26 +64,31 @@ impl Mutation for Reserve {
         if bytes < 0 {
             return Err(Error::Invalid("invalid upload size"));
         }
-        let capacity = Inspect::execute(context, ticket.payer)?;
-        let (Some(slots), Some(limit)) = (capacity.max_concurrent, capacity.staging_bytes) else {
-            return Ok(MutationResult::Success(None));
-        };
-        if capacity.active >= slots || bytes > limit - capacity.reserved {
-            return Ok(MutationResult::Rejected(Some(false)));
-        }
+        // One payer range scan checks both limits. Subtract the request
+        // from the limit so an oversized request cannot overflow the sum.
         let write = context.query(
             "INSERT INTO billing_uploads(attempt,repository,worker,organization,started_at_ms,reserved_bytes)
-             VALUES(?,?,?,?,?,?) ON CONFLICT(organization,attempt) DO NOTHING",
+             SELECT ?1,?2,?3,?4,?5,?6 FROM billing_payers p WHERE p.organization=?4 AND
+               (SELECT count(*) < p.max_concurrent AND coalesce(sum(reserved_bytes),0) <= p.staging_bytes-?6
+                FROM billing_uploads WHERE organization=?4)
+             ON CONFLICT(organization,attempt) DO NOTHING",
             &[
                 attempt,
                 repo,
                 worker,
-                payer,
+                payer.clone(),
                 SqlValue::Integer(context.now_ms()),
                 SqlValue::Integer(bytes),
             ],
         )?;
         if write.rows_affected != 1 {
+            let policy = context.query(
+                "SELECT 1 FROM billing_payers WHERE organization=? AND max_concurrent IS NOT NULL",
+                &[payer],
+            )?;
+            if policy.rows.is_empty() {
+                return Ok(MutationResult::Success(None));
+            }
             return Ok(MutationResult::Rejected(Some(false)));
         }
         Ok(MutationResult::Success(Some(true)))

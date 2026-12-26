@@ -737,8 +737,12 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
     if request.target == Address::Billing && request.operation == billing::batch::SUBMIT {
         // Each member goes through the ordinary replay path. Persisting another
         // receipt for the grouping would couple retries to one particular batch.
-        return billing::batch::apply(context, request, execute);
+        return billing::batch::apply(context, request, execute_one);
     }
+    execute_one(context, request, true)
+}
+
+fn execute_one(context: &mut Transaction<'_>, request: &Request, prune: bool) -> Result<Reply> {
     if matches!(request.target, Address::Organization(_)) && request.operation != INITIALIZE {
         organization::authorize(
             context,
@@ -828,12 +832,14 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
         Address::PackageRegistry(_) => "registry_command_receipts",
     };
-    // Prune a bounded batch after the retry retention window so
-    // receipts cannot grow forever or turn one command into an unbounded GC.
-    context.storage.sql_cursor(
-        &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
-        &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
-    ).map_err(Error::sdk)?;
+    // One sweep per turn. Even a full 32-member group inserts fewer
+    // receipts than the bounded sweep can retire, and all share one clock.
+    if prune {
+        context.storage.sql_cursor(
+            &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
+            &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
+        ).map_err(Error::sdk)?;
+    }
     let payload = serde_json::to_vec(&(
         request.operation,
         identity.issued_at_ms,

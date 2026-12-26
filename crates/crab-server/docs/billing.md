@@ -997,6 +997,13 @@ Run from the repository root.
 python3 crates/crab-server/tests/qualify_billing_capacity.py
 ```
 
+To compare a change with an earlier Cellar build, save the earlier
+`crab-server` release library test executable outside the build cache before
+recompiling. Pass its path with `--baseline`. The runner alternates the two
+builds within each profile and round, with a fresh PostgreSQL container per
+run. A qualifying concurrent configuration must also match or improve the
+earlier build's upload throughput and p99 for both eight-client workloads.
+
 Each row measures 512 operations after 32 warmups. Egress reserves 8 MiB.
 An upload reserves 2 GiB, shrinks to 16 MiB and releases the ticket.
 These are capacity decisions. The benchmark transfers no payload data.
@@ -1016,6 +1023,12 @@ The [batch worker](../src/cells/billing/batch.rs) combines up to 32 pending
 reservations in one shared capacity Cell. Payer keys isolate limits and tickets.
 Each member keeps its own receipt so a retry can arrive alone or in a new
 group. Callers await the durable reply before submitting a dependent step.
+When several callers wake together, the worker yields to collect follow-up
+uploads. It stops requesting extra yields at the previous completion count
+or a 40 µs budget. The first yield still applies to all groups. Scheduler
+delays can exceed that budget. Each group sweeps expired receipts once.
+Every member retains its own replay and rollback checks.
+
 Cellar serializes SQL mutations and replica uploads for each Cell. A second
 independent group can enter while the first waits for durability.
 
@@ -1033,40 +1046,37 @@ does not measure bucket requests. The local fixture makes no cloud calls.
 
 ### Local batching results
 
-These results predate the upgrade to Cellar 0.4.0. Rerun the comparison
-before drawing conclusions about the current SDK.
+**Keep PostgreSQL authoritative.** Neither concurrent profile matched
+PostgreSQL across all six workloads in any of three comparisons. These runs
+used Cellar 0.4.0, the SQLite development bucket and PostgreSQL 17 with
+eight connections on a shared 12-core Mac.
 
-Each pair shows median **Cellar / PostgreSQL** operations per second.
-The shared 12-core Mac was running other VMs and builds. One-minute load
-averages ranged from 12.34 to 17.42 at startup. Each comparison used
-Cellar 0.2.6 with a SQLite development bucket and a fresh PostgreSQL 17.12
-container with eight connections. Compare within each pair because host
-load varied between runs.
+For eight clients, each triplet shows **previous Cellar / batched follow-ups /
+PostgreSQL paired with batched follow-ups**. The previous build used
+`a0ef1814bca`. Values are medians of nine runs per build and profile.
+Each qualification decision uses its own three rounds.
 
-| Operation | Clients | Payers | Serial | Concurrent | Concurrent with longer WAL |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Egress | 1 | 1 | 374.5 / 155.0 | 383.5 / 279.5 | 447.5 / 250.7 |
-| Egress | 8 | 1 | 1144.7 / 624.1 | 2036.5 / 831.3 | 1040.8 / 871.6 |
-| Egress | 8 | 8 | 1487.0 / 840.5 | 635.1 / 932.8 | 2058.2 / 640.3 |
-| Upload | 1 | 1 | 94.0 / 47.1 | 100.8 / 64.9 | 106.8 / 82.9 |
-| Upload | 8 | 1 | 466.9 / 228.6 | 405.4 / 246.5 | 571.4 / 441.6 |
-| Upload | 8 | 8 | 376.5 / 327.8 | 293.6 / 312.3 | 503.2 / 264.3 |
+| WAL pages | Payers | Upload cycles/s | Upload p99 (ms) | Previous → new commits |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 343.4 / 993.0 / 1241.8 | 105.1 / 61.0 / 9.0 | 536 → 210 |
+| 128 | 8 | 282.4 / 745.5 / 1273.0 | 177.7 / 85.6 / 9.4 | 541 → 213 |
+| 2048 | 1 | 507.4 / 1101.1 / 838.8 | 63.3 / 41.9 / 21.3 | 551 → 212 |
+| 2048 | 8 | 512.0 / 1328.4 / 936.2 | 54.8 / 32.0 / 11.9 | 534 → 214 |
 
-**Neither concurrent configuration reached parity.** With the longer WAL,
-Cellar had higher median throughput in all six workloads but missed two
-latency checks. Single-client egress p50 was 2.058 ms versus 1.961 ms.
-With eight clients sharing a payer, egress p99 was 48.056 ms versus
-45.264 ms.
+The 1,632 decisions per run include warmups. Median per-run mean waits for
+durability ranged from 1.60 to 2.97 ms per group, compared with 0.24 to
+0.25 ms for the transaction. These means include scheduling delays and
+cannot isolate individual tail stalls.
 
-For eight-payer uploads, the median of per-run mean waits for the output
-gate was 2.83 ms for serial submissions, 6.41 ms for concurrent submissions
-and 3.48 ms with concurrency and the longer WAL. The last configuration
-ranged from 366.6 to 515.5 cycles/s versus PostgreSQL's 102.3 to 383.2.
-It won two of the three runs. The shared host limits attribution.
+| Comparison | One-minute load range | Upload regressions against previous Cellar |
+| --- | --- | --- |
+| 1 | 10.03–15.28 | Longer WAL throughput fell 4.4% with one payer and 20.8% with eight. Eight-payer p99 rose 17.5%. |
+| 2 | 7.07–9.14 | At 128 pages, single-payer p99 rose 4.2%. |
+| 3 | 3.72–4.94 | None. Both profiles still missed PostgreSQL p95 and p99 for concurrent uploads. |
 
-The [recovery test](../src/cells/billing/tests.rs) replayed all 64
-acknowledged tickets with their original revisions after the process
-exited without shutdown and the local replica was moved aside.
+The [recovery test](../src/cells/billing/tests.rs) restored 64 outstanding
+reservations and replayed resize and release receipts for eight completed
+uploads after abrupt process exit and removal of the local replica.
 
 This local comparison excludes remote object storage and peer handoff.
 Before cutover, also verify multipart recovery, storage claims, transfers,

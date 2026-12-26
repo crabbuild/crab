@@ -6,7 +6,10 @@ use crate::cells::{
     application::{Reply, Request},
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -14,6 +17,7 @@ use tokio::{
 
 pub(in crate::cells) const SUBMIT: u32 = 7;
 const LIMIT: usize = 32;
+const FOLLOW_UP_BUDGET: Duration = Duration::from_micros(40);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +44,7 @@ fn is_reservation(operation: u32) -> bool {
 pub(in crate::cells) fn apply(
     context: &mut Transaction<'_>,
     request: &Request,
-    execute: impl Fn(&mut Transaction<'_>, &Request) -> Result<Reply>,
+    execute: impl Fn(&mut Transaction<'_>, &Request, bool) -> Result<Reply>,
 ) -> Result<Reply> {
     let items: Vec<Item> = serde_json::from_value(request.input.clone())?;
     if items.is_empty() || items.len() > LIMIT || request.mutation.is_none() {
@@ -60,7 +64,7 @@ pub(in crate::cells) fn apply(
             input: item.input,
             minimum: None,
         };
-        let decision = match execute(context, &member) {
+        let decision = match execute(context, &member, replies.is_empty()) {
             Ok(reply) => Decision::Applied(reply),
             Err(Error::RequestConflict) => Decision::Conflict,
             Err(Error::Expired) => Decision::Expired,
@@ -154,14 +158,16 @@ impl Reservations {
             let mut stats = Stats::default();
             let mut commits = FuturesUnordered::new();
             let mut closed = false;
+            let mut just_released = 0;
             // Cellar serializes the actual SQL turns. Let the next independent
             // turn enter while the prior one waits for its replica proof.
             while !closed || !commits.is_empty() {
                 tokio::select! {
                     biased;
                     result = commits.next(), if !commits.is_empty() => {
-                        if let Some(Some((count,timing))) = result {
-                            stats.record(count,timing);
+                        if let Some(Some((count, timing))) = result {
+                            stats.record(count, timing);
+                            just_released = (just_released + count).min(LIMIT);
                         }
                     }
                     first = receiver.recv(), if !closed && commits.len() < depth => {
@@ -169,13 +175,25 @@ impl Reservations {
                             closed = true;
                             continue;
                         };
-                        let mut group = vec![first];
-                        tokio::task::yield_now().await;
-                        while group.len() < LIMIT {
-                            let Ok(next) = receiver.try_recv() else { break };
-                            group.push(next);
+                        // One completion wakes several independent uploads. Give their
+                        // follow-up commands a bounded chance to join this turn before
+                        // sending a second, often tiny, group through the durability gate.
+                        let expected = std::mem::take(&mut just_released);
+                        let mut group = Vec::with_capacity(expected.max(1));
+                        let upload = first.item.operation != ReserveEgress::ID;
+                        group.push(first);
+                        let start = Instant::now();
+                        loop {
+                            tokio::task::yield_now().await;
+                            while group.len() < LIMIT {
+                                let Ok(next) = receiver.try_recv() else { break };
+                                group.push(next);
+                            }
+                            if !upload || group.len() >= expected || start.elapsed() >= FOLLOW_UP_BUDGET {
+                                break;
+                            }
                         }
-                        commits.push(commit(&client,group));
+                        commits.push(commit(&client, group));
                         stats.peak_in_flight = stats.peak_in_flight.max(commits.len());
                     }
                 }

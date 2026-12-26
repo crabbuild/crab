@@ -117,6 +117,41 @@ async fn upload_replay_and_policy_changes_preserve_capacity() {
     runtime.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_admission_checks_the_exact_budget_without_integer_overflow() {
+    let runtime = start().await;
+    let client = &runtime.client;
+    let payer = Uuid::now_v7();
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    client
+        .command::<SetEgress>(target, identity(), (payer, 100))
+        .await
+        .unwrap();
+    let first = ticket(payer);
+    let second = ticket(payer);
+    let reserve = |writer, bytes| client.command::<Reserve>(target, identity(), (writer, bytes));
+    assert_eq!(reserve(first, 1).await.unwrap().output, None);
+    client
+        .command::<ConfigureUploads>(target, identity(), (payer, 3, i64::MAX))
+        .await
+        .unwrap();
+    assert_eq!(reserve(first, 1).await.unwrap().output, Some(true));
+    assert_eq!(reserve(first, 1).await.unwrap().output, Some(false));
+    assert_eq!(reserve(second, i64::MAX).await.unwrap().output, Some(false));
+    assert_eq!(
+        reserve(second, i64::MAX - 1).await.unwrap().output,
+        Some(true)
+    );
+    let used = client
+        .query::<Inspect>(target, None, payer)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!((used.active, used.reserved), (2, i64::MAX));
+    runtime.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_uploads_share_one_budget_per_payer() {
     let runtime = start().await;
@@ -611,6 +646,13 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
 
     const CHILD: &str = "CRAB_BILLING_CRASH_FIXTURE";
     const COUNT: usize = 64;
+    #[derive(Serialize, Deserialize)]
+    struct Completed {
+        ticket: Ticket,
+        resize: MutationIdentity,
+        release: MutationIdentity,
+        revision: u64,
+    }
     let target = Address::Billing;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -640,11 +682,53 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
             .buffer_unordered(COUNT)
             .collect::<Vec<_>>()
             .await;
+        // Keep the original reservations outstanding while a second payer
+        // finishes uploads. The new owner must recover both kinds of custody.
+        let other = Uuid::now_v7();
+        node.client
+            .command::<ConfigureUploads>(target, identity(), (other, 8, 16))
+            .await
+            .unwrap();
+        let completed = stream::iter(0..8)
+            .map(|_| async move {
+                let ticket = ticket(other);
+                let resize = identity();
+                let release = identity();
+                assert_eq!(
+                    reservations
+                        .command::<Reserve>(identity(), (ticket, 2))
+                        .await
+                        .unwrap()
+                        .output,
+                    Some(true)
+                );
+                assert!(
+                    reservations
+                        .command::<Resize>(resize, (ticket, 1))
+                        .await
+                        .unwrap()
+                        .output
+                );
+                let done = reservations
+                    .command::<Release>(release, ticket)
+                    .await
+                    .unwrap();
+                assert!(done.output);
+                Completed {
+                    ticket,
+                    resize,
+                    release,
+                    revision: done.receipt.revision,
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
         let stats = queue.finish().await.unwrap();
         assert_eq!(stats.peak_in_flight, 2);
         tokio::fs::write(
             root.join("acknowledged.json"),
-            serde_json::to_vec(&receipts).unwrap(),
+            serde_json::to_vec(&(receipts, completed)).unwrap(),
         )
         .await
         .unwrap();
@@ -664,12 +748,13 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
         .await
         .unwrap();
     assert!(status.success());
-    let receipts: Vec<(MutationIdentity, Ticket, u64)> = serde_json::from_slice(
-        &tokio::fs::read(dir.path().join("acknowledged.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let (receipts, completed): (Vec<(MutationIdentity, Ticket, u64)>, Vec<Completed>) =
+        serde_json::from_slice(
+            &tokio::fs::read(dir.path().join("acknowledged.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
     assert_eq!(receipts.len(), COUNT);
 
     // Leave only the object bucket available to the next owner. Expire the
@@ -689,6 +774,30 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
         (status.active, status.reserved),
         (COUNT as i64, COUNT as i64)
     );
+    assert_eq!(completed.len(), 8);
+    let finished = restored
+        .client
+        .query::<Inspect>(target, None, completed[0].ticket.payer)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!((finished.active, finished.reserved), (0, 0));
+    for item in completed {
+        assert!(
+            restored
+                .client
+                .command::<Resize>(target, item.resize, (item.ticket, 1))
+                .await
+                .unwrap()
+                .output
+        );
+        let done = restored
+            .client
+            .command::<Release>(target, item.release, item.ticket)
+            .await
+            .unwrap();
+        assert_eq!((done.output, done.receipt.revision), (true, item.revision));
+    }
     for (request, writer, revision) in receipts {
         let replay = restored
             .client
