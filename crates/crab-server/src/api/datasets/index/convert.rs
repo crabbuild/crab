@@ -1,55 +1,209 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     sync::Arc,
 };
 
+use arrow_schema::{DataType, Field, Schema};
 use parquet::{
-    basic::{Compression, LogicalType, Repetition, Type as Physical},
-    data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type},
-    file::{properties::WriterProperties, writer::SerializedFileWriter},
-    schema::types::Type,
+    arrow::{ArrowWriter, arrow_writer::ArrowWriterOptions},
+    basic::{self, LogicalType, Repetition, Type as Physical},
+    file::{metadata::KeyValue, properties::WriterProperties},
+    schema::types::{SchemaDescriptor, Type},
 };
 use rusqlite::Connection;
-use serde::de::{Deserializer, Error as _, SeqAccess, Visitor};
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::{Error, Format, PARQUET_BYTES};
+use super::{
+    Compression, Error, Format, PARQUET_BYTES, SOURCE_LIMIT,
+    features::Features,
+    options::{Encoding, HeaderRow, Options},
+};
 
+/// Decompressed bytes left for one Split. Readers wrap the stop in their own
+/// error types, so callers ask `check` for the cause after a read.
+pub(super) struct Budget {
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl Budget {
+    pub(super) fn new(bytes: u64) -> Self {
+        Self {
+            remaining: bytes,
+            exceeded: false,
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), Error> {
+        if self.exceeded {
+            return Err(Error::Input(SOURCE_LIMIT));
+        }
+        Ok(())
+    }
+}
+
+/// Opens one staged Data_File, decompressing it as its suffix declares and
+/// charging the decompressed bytes to `budget`.
+pub(super) fn open(
+    file: std::fs::File,
+    compression: Compression,
+    budget: &mut Budget,
+) -> Result<impl BufRead + '_, Error> {
+    let file = BufReader::new(file);
+    // Multi-member decoders match Python `gzip` and `bz2`, which read
+    // concatenated streams; `zstd` decodes every frame by default.
+    let inner: Box<dyn Read> = match compression {
+        Compression::None => Box::new(file),
+        Compression::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(file)),
+        Compression::Zstd => Box::new(zstd::Decoder::with_buffer(file)?),
+        Compression::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(file)),
+    };
+    Ok(BufReader::new(Limited { inner, budget }))
+}
+
+struct Limited<'a> {
+    inner: Box<dyn Read>,
+    budget: &'a mut Budget,
+}
+
+impl Read for Limited<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        // Ask for at most one byte past the budget, so a decompression bomb
+        // stops at the limit instead of expanding into memory or disk.
+        let wanted = usize::try_from(self.budget.remaining.saturating_add(1))
+            .map_or(buffer.len(), |limit| limit.min(buffer.len()));
+        let read = self.inner.read(&mut buffer[..wanted])?;
+        let Some(remaining) = self.budget.remaining.checked_sub(read as u64) else {
+            self.budget.exceeded = true;
+            return Err(std::io::Error::other(SOURCE_LIMIT));
+        };
+        self.budget.remaining = remaining;
+        Ok(read)
+    }
+}
+
+/// Reads one Data_File with the Builder_Options its format's `datasets`
+/// builder accepts. `datasets` 5.2.0 drops card keys the builder config
+/// lacks (for example `sep` on JSON) with a warning, so those keys are
+/// ignored here too.
 pub(super) fn read(
+    input: impl BufRead,
+    format: Format,
+    options: &Options,
+    add: impl FnMut(Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+    // Parquet and Arrow builders have no `encoding`.
+    let encoding = options
+        .encoding
+        .as_ref()
+        .filter(|_| !matches!(format, Format::Parquet | Format::Arrow));
+    match encoding {
+        Some(Encoding::Latin1) => rows(
+            std::io::BufReader::new(Decode::new(input, Unit::Latin1)),
+            format,
+            options,
+            add,
+        ),
+        Some(Encoding::Utf16) => rows(
+            std::io::BufReader::new(Decode::new(input, Unit::Utf16(Utf16::default()))),
+            format,
+            options,
+            add,
+        ),
+        Some(Encoding::Utf8) | None => rows(input, format, options, add),
+    }
+}
+
+fn rows(
     mut input: impl BufRead,
     format: Format,
+    options: &Options,
     mut add: impl FnMut(Value) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    match format {
-        Format::Delimited(delimiter) => {
+    match (format, options.field.as_deref()) {
+        (Format::Delimited(delimiter), _) => {
             let mut reader = csv::ReaderBuilder::new()
-                .delimiter(delimiter)
+                .delimiter(options.delimiter.unwrap_or(delimiter))
+                .quote(options.quote.unwrap_or(b'"'))
+                .has_headers(false)
+                .flexible(true)
                 .from_reader(input);
-            let headers = reader.headers()?.clone();
-            if headers.is_empty()
-                || headers.len() > 1024
-                || headers.iter().collect::<BTreeSet<_>>().len() != headers.len()
-                || headers
-                    .iter()
-                    .any(|name| name.is_empty() || name.len() > 256)
+            let mut records = reader.records();
+            // pandas `header="infer"` reads line 0 unless `names` are given.
+            // Lines before the header row are discarded.
+            let header = match (&options.header, &options.column_names) {
+                (Some(HeaderRow::Line(line)), _) => Some(*line as usize),
+                (None, None) => Some(0),
+                (Some(HeaderRow::Missing), _) | (None, Some(_)) => None,
+            };
+            let (header, first) = match header {
+                Some(line) => (
+                    Some(
+                        records
+                            .nth(line)
+                            .transpose()?
+                            .ok_or(Error::Input("CSV header row is missing"))?,
+                    ),
+                    None,
+                ),
+                None => (None, records.next().transpose()?),
+            };
+            // Without a header or `column_names`, pandas numbers the columns.
+            let names = match (&options.column_names, &header, &first) {
+                (Some(names), _, _) => names.clone(),
+                (None, Some(header), _) => header.iter().map(str::to_owned).collect(),
+                (None, None, Some(first)) => (0..first.len()).map(|n| n.to_string()).collect(),
+                (None, None, None) => Vec::new(),
+            };
+            if names.is_empty()
+                || names.len() > 1024
+                || names.iter().collect::<BTreeSet<_>>().len() != names.len()
+                || names.iter().any(|name| name.is_empty() || name.len() > 256)
             {
                 return Err(Error::Input(
                     "CSV and TSV require unique, nonempty column names",
                 ));
             }
-            for record in reader.records() {
-                let fields = headers
+            // pandas would turn the extra leading fields into an index.
+            if header.is_some_and(|header| header.len() > names.len()) {
+                return Err(Error::Input("CSV `column_names` are fewer than the header"));
+            }
+            for record in first.into_iter().map(Ok).chain(records) {
+                let record = record?;
+                // pandas fills short rows with nulls and rejects long ones.
+                if record.len() > names.len() {
+                    return Err(Error::Input("A CSV row has more fields than columns"));
+                }
+                let fields = names
                     .iter()
-                    .zip(record?.iter())
-                    .map(|(name, cell)| (name.to_owned(), Value::String(cell.to_owned())))
+                    .enumerate()
+                    .map(|(index, name)| {
+                        let cell = record.get(index).map(|cell| Value::String(cell.to_owned()));
+                        (name.clone(), cell.unwrap_or(Value::Null))
+                    })
                     .collect::<Map<_, _>>();
                 add(Value::Object(fields))?;
             }
         }
-        Format::JsonLines => {
+        // The `json` builder loads the whole file as one object for `field`,
+        // whatever the extension.
+        (Format::Json | Format::JsonLines, Some(field)) => {
+            let mut problem = None;
+            let mut json = serde_json::Deserializer::from_reader(input);
+            let result = json.deserialize_map(Records(field, Array(&mut add, &mut problem)));
+            if let Some(problem) = problem {
+                return Err(problem);
+            }
+            result?;
+            json.end()?;
+        }
+        (Format::JsonLines, _) => {
             let mut line = Vec::new();
             while (&mut input)
                 .take(1024 * 1024 + 1)
@@ -67,24 +221,7 @@ pub(super) fn read(
                 line.clear();
             }
         }
-        Format::Json => {
-            // Decode one array element at a time so the source stays on disk.
-            struct Array<'a, F>(&'a mut F, &'a mut Option<Error>);
-            impl<'de, F: FnMut(Value) -> Result<(), Error>> Visitor<'de> for Array<'_, F> {
-                type Value = ();
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("an array of dataset rows")
-                }
-                fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-                    while let Some(value) = seq.next_element()? {
-                        if let Err(error) = (self.0)(value) {
-                            *self.1 = Some(error);
-                            return Err(S::Error::custom("dataset row rejected"));
-                        }
-                    }
-                    Ok(())
-                }
-            }
+        (Format::Json, _) => {
             let mut problem = None;
             let mut json = serde_json::Deserializer::from_reader(input);
             let result = json.deserialize_seq(Array(&mut add, &mut problem));
@@ -94,9 +231,236 @@ pub(super) fn read(
             result?;
             json.end()?;
         }
-        Format::Parquet => return Err(Error::Input("Parquet shards are indexed directly")),
+        (Format::Text, _) => {
+            // `datasets` opens text with universal newlines and splits each
+            // chunk with Python `str.splitlines`, so these all end a row.
+            const BREAKS: [char; 10] = [
+                '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}',
+                '\u{2029}',
+            ];
+            let mut line = Vec::new();
+            while (&mut input)
+                .take(LINE_BYTES + 1)
+                .read_until(b'\n', &mut line)?
+                != 0
+            {
+                if line.len() as u64 > LINE_BYTES {
+                    return Err(Error::Input("A text line exceeds the conversion limit"));
+                }
+                let text = std::str::from_utf8(&line)
+                    .map_err(|_| Error::Input("Text files must be UTF-8"))?;
+                let text = text
+                    .strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix(BREAKS))
+                    .unwrap_or(text);
+                for part in text.split(BREAKS) {
+                    add(serde_json::json!({ "text": part }))?;
+                }
+                line.clear();
+            }
+        }
+        (Format::Arrow, _) => {
+            let reader = arrow_ipc::reader::StreamReader::try_new(input, None)?;
+            for batch in reader {
+                let batch = batch?;
+                // Encode bounded slices so one large record batch never
+                // becomes one large JSON buffer.
+                for offset in (0..batch.num_rows()).step_by(1024) {
+                    let rows = batch.slice(offset, (batch.num_rows() - offset).min(1024));
+                    let mut writer = arrow_json::WriterBuilder::new()
+                        .with_explicit_nulls(true)
+                        .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+                    writer.write(&rows)?;
+                    writer.finish()?;
+                    for row in writer.into_inner().split(|byte| *byte == b'\n') {
+                        if !row.is_empty() {
+                            add(serde_json::from_slice(row)?)?;
+                        }
+                    }
+                }
+            }
+        }
+        (Format::Parquet, _) => return Err(Error::Input("Parquet shards are indexed directly")),
     }
     Ok(())
+}
+
+const LINE_BYTES: u64 = 1024 * 1024;
+
+/// Decodes one array element at a time so the source stays on disk.
+struct Array<'a, F>(&'a mut F, &'a mut Option<Error>);
+
+impl<'de, F: FnMut(Value) -> Result<(), Error>> Visitor<'de> for Array<'_, F> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of dataset rows")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        while let Some(value) = seq.next_element()? {
+            if let Err(error) = (self.0)(value) {
+                *self.1 = Some(error);
+                return Err(S::Error::custom("dataset row rejected"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de, F: FnMut(Value) -> Result<(), Error>> DeserializeSeed<'de> for Array<'_, F> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+/// Streams the rows under the JSON `field` key and skips other keys.
+struct Records<'a, F>(&'a str, Array<'a, F>);
+
+impl<'de, F: FnMut(Value) -> Result<(), Error>> Visitor<'de> for Records<'_, F> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object holding dataset rows")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let Self(field, rows) = self;
+        let mut found = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key != field {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            // Python keeps the last duplicate, after rows were already streamed.
+            if found {
+                *rows.1 = Some(Error::Input("The JSON `field` key appears twice"));
+                return Err(M::Error::custom("duplicate field"));
+            }
+            found = true;
+            map.next_value_seed(Array(&mut *rows.0, &mut *rows.1))?;
+        }
+        if !found {
+            *rows.1 = Some(Error::Input("The JSON `field` key is missing"));
+            return Err(M::Error::custom("missing field"));
+        }
+        Ok(())
+    }
+}
+
+enum Unit {
+    Latin1,
+    Utf16(Utf16),
+}
+
+/// Python `utf-16` decoding: a leading BOM picks the byte order, otherwise
+/// little-endian, and unpaired surrogates fail.
+#[derive(Default)]
+struct Utf16 {
+    started: bool,
+    big_endian: bool,
+    odd: Option<u8>,
+    high: Option<u16>,
+}
+
+impl Utf16 {
+    fn decode(&mut self, bytes: &[u8], out: &mut String) -> std::io::Result<()> {
+        for &byte in bytes {
+            let Some(first) = self.odd.take() else {
+                self.odd = Some(byte);
+                continue;
+            };
+            let pair = [first, byte];
+            if !self.started {
+                self.started = true;
+                match pair {
+                    [0xFF, 0xFE] => continue,
+                    [0xFE, 0xFF] => {
+                        self.big_endian = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let unit = if self.big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            };
+            let code = match (self.high.take(), unit) {
+                (None, 0xD800..=0xDBFF) => {
+                    self.high = Some(unit);
+                    continue;
+                }
+                (Some(high), 0xDC00..=0xDFFF) => {
+                    0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00)
+                }
+                (None, unit) => u32::from(unit),
+                (Some(_), _) => return Err(invalid_utf16()),
+            };
+            out.push(char::from_u32(code).ok_or_else(invalid_utf16)?);
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        match (self.odd, self.high) {
+            (None, None) => Ok(()),
+            _ => Err(invalid_utf16()),
+        }
+    }
+}
+
+fn invalid_utf16() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-16 input")
+}
+
+/// Transcodes a `latin-1` or `utf-16` Data_File to UTF-8, as Python does
+/// before `datasets` parses it.
+struct Decode<R> {
+    input: R,
+    unit: Unit,
+    out: String,
+    at: usize,
+}
+
+impl<R: BufRead> Decode<R> {
+    fn new(input: R, unit: Unit) -> Self {
+        Self {
+            input,
+            unit,
+            out: String::new(),
+            at: 0,
+        }
+    }
+}
+
+impl<R: BufRead> Read for Decode<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.out.len() {
+            self.out.clear();
+            self.at = 0;
+            let bytes = self.input.fill_buf()?;
+            let length = bytes.len();
+            if length == 0 {
+                if let Unit::Utf16(state) = &self.unit {
+                    state.finish()?;
+                }
+                return Ok(0);
+            }
+            match &mut self.unit {
+                Unit::Latin1 => self.out.extend(bytes.iter().copied().map(char::from)),
+                Unit::Utf16(state) => state.decode(bytes, &mut self.out)?,
+            }
+            self.input.consume(length);
+        }
+        let length = buffer.len().min(self.out.len() - self.at);
+        buffer[..length].copy_from_slice(&self.out.as_bytes()[self.at..self.at + length]);
+        self.at += length;
+        Ok(length)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -128,6 +492,16 @@ impl Column {
             (Self::Null, value) | (value, Self::Null) => value,
             (left, right) if left == right => left,
             _ => Self::Json,
+        }
+    }
+
+    fn arrow(self) -> DataType {
+        match self {
+            Self::Bool => DataType::Boolean,
+            Self::Int => DataType::Int64,
+            Self::UInt => DataType::UInt64,
+            Self::Double => DataType::Float64,
+            Self::Text | Self::Json | Self::Null => DataType::Utf8,
         }
     }
 
@@ -180,6 +554,48 @@ fn columns(db: &Connection, cancel: &CancellationToken) -> Result<BTreeMap<Strin
     Ok(columns)
 }
 
+/// Arrow schema, writer options and the columns stored as JSON text.
+type Plan = (Arc<Schema>, ArrowWriterOptions, Vec<String>);
+
+/// Declared features fix the schema, as `datasets` casts rows to them.
+fn plan(
+    db: &Connection,
+    features: Option<&Features>,
+    cancel: &CancellationToken,
+) -> Result<Plan, Error> {
+    if let Some(features) = features {
+        return Ok((
+            Arc::new(features.to_arrow()),
+            ArrowWriterOptions::new(),
+            Vec::new(),
+        ));
+    }
+    let columns = columns(db, cancel)?;
+    let schema = Schema::new(
+        columns
+            .iter()
+            .map(|(name, column)| Field::new(name, column.arrow(), true))
+            .collect::<Vec<_>>(),
+    );
+    // The derived Parquet schema would annotate mixed and nested columns as
+    // plain strings. Keep their JSON logical type so readers can decode them.
+    let fields = columns
+        .iter()
+        .map(|(name, column)| column.schema(name))
+        .collect::<Result<_, _>>()?;
+    let root = Type::group_type_builder("dataset")
+        .with_fields(fields)
+        .build()?;
+    let options =
+        ArrowWriterOptions::new().with_parquet_schema(SchemaDescriptor::new(Arc::new(root)));
+    let json = columns
+        .into_iter()
+        .filter(|(_, column)| matches!(column, Column::Json | Column::Null))
+        .map(|(name, _)| name)
+        .collect();
+    Ok((Arc::new(schema), options, json))
+}
+
 struct Output(std::fs::File, u64);
 
 impl Write for Output {
@@ -202,24 +618,30 @@ impl Write for Output {
 pub(super) fn write(
     db: &Connection,
     path: PathBuf,
+    features: Option<&Features>,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let columns = columns(db, cancel)?;
-    let fields = columns
+    let (schema, options, json) = plan(db, features, cancel)?;
+    // `datasets` reads the `huggingface` key from the file metadata as well as
+    // from the embedded Arrow schema.
+    let metadata = schema
+        .metadata()
         .iter()
-        .map(|(name, column)| column.schema(name))
-        .collect::<Result<_, _>>()?;
-    let schema = Type::group_type_builder("dataset")
-        .with_fields(fields)
-        .build()?;
+        .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
+        .collect::<Vec<_>>();
     let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(Default::default()))
+        .set_compression(basic::Compression::ZSTD(Default::default()))
+        .set_key_value_metadata((!metadata.is_empty()).then_some(metadata))
         .build();
-    let mut output = SerializedFileWriter::new(
+    let mut output = ArrowWriter::try_new_with_options(
         Output(std::fs::File::create(path)?, PARQUET_BYTES),
-        Arc::new(schema),
-        Arc::new(properties),
+        Arc::clone(&schema),
+        options.with_properties(properties),
     )?;
+    // Strict decoding rejects columns the declared features do not name.
+    let mut decoder = arrow_json::ReaderBuilder::new(schema)
+        .with_strict_mode(true)
+        .build_decoder()?;
     let mut statement = db.prepare("SELECT json FROM rows ORDER BY ordinal")?;
     let mut source = statement.query([])?;
     loop {
@@ -230,79 +652,29 @@ pub(super) fn write(
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let json: String = row.get(0)?;
-            bytes += json.len();
-            batch.push(serde_json::from_str::<Map<String, Value>>(&json)?);
+            let text: String = row.get(0)?;
+            bytes += text.len();
+            let mut row = serde_json::from_str::<Map<String, Value>>(&text)?;
+            for name in &json {
+                if let Some(value) = row.get_mut(name).filter(|value| !value.is_null()) {
+                    *value = Value::String(value.to_string());
+                }
+            }
+            batch.push(row);
         }
         if batch.is_empty() {
             break;
         }
-        let mut group = output.next_row_group()?;
-        for (name, kind) in &columns {
-            let mut writer = group.next_column()?.ok_or(Error::Invalid)?;
-            let cells = batch
-                .iter()
-                .map(|row| row.get(name).filter(|value| !value.is_null()));
-            let levels: Vec<_> = cells
-                .clone()
-                .map(|cell| i16::from(cell.is_some()))
-                .collect();
-            let present = cells.flatten();
-            let invalid = || Error::Invalid;
-            match kind {
-                Column::Bool => {
-                    let values = present
-                        .map(|value| value.as_bool().ok_or_else(invalid))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    writer
-                        .typed::<BoolType>()
-                        .write_batch(&values, Some(&levels), None)?;
-                }
-                Column::Int => {
-                    let values = present
-                        .map(|value| value.as_i64().ok_or_else(invalid))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    writer
-                        .typed::<Int64Type>()
-                        .write_batch(&values, Some(&levels), None)?;
-                }
-                Column::UInt => {
-                    let values = present
-                        .map(|value| value.as_u64().map(|value| value as i64).ok_or_else(invalid))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    writer
-                        .typed::<Int64Type>()
-                        .write_batch(&values, Some(&levels), None)?;
-                }
-                Column::Double => {
-                    let values = present
-                        .map(|value| value.as_f64().ok_or_else(invalid))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    writer
-                        .typed::<DoubleType>()
-                        .write_batch(&values, Some(&levels), None)?;
-                }
-                Column::Text => {
-                    let values = present
-                        .map(|value| value.as_str().map(ByteArray::from).ok_or_else(invalid))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    writer
-                        .typed::<ByteArrayType>()
-                        .write_batch(&values, Some(&levels), None)?;
-                }
-                Column::Json | Column::Null => {
-                    let values = present
-                        .map(|value| serde_json::to_vec(value).map(ByteArray::from))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    writer
-                        .typed::<ByteArrayType>()
-                        .write_batch(&values, Some(&levels), None)?;
-                }
-            }
-            writer.close()?;
-        }
-        group.close()?;
+        decoder.serialize(&batch)?;
+        let records = decoder.flush()?.ok_or(Error::Invalid)?;
+        output.write(&records)?;
+        // One row group per bounded batch keeps writer memory within the batch budget.
+        output.flush()?;
     }
     output.close()?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "convert_tests.rs"]
+mod tests;

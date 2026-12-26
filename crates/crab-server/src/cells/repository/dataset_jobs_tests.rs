@@ -20,6 +20,115 @@ impl Mutation for ExpireLease {
     }
 }
 
+/// Rewrites a Ready job's converted Parquet to the shape recorded before `sha256`.
+pub(in crate::cells::repository) struct RetireReceipt;
+
+impl Mutation for RetireReceipt {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 59023;
+    type Input = Target;
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, target: Target) -> Result<MutationResult<()>> {
+        let key = target.key()?;
+        let mut job = context.document::<serde_json::Value>(&key)?.unwrap();
+        let parquet = &mut job["state"]["Complete"]["parquet"];
+        *parquet = parquet["artifact"].take();
+        context.put_document(&key, &job)?;
+        Ok(MutationResult::Success(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receipt_without_converted_sha256_reads_as_absent_and_is_prepared_again() {
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let target = Target {
+        scope: Scope {
+            repository,
+            ownership_epoch: 1,
+            placement_generation: 1,
+        },
+        split: Split {
+            commit: "a".repeat(40),
+            config: "default".into(),
+            split: "train".into(),
+        },
+    };
+    let id = || app::mutation_identity().unwrap();
+    let admit = || {
+        node.client
+            .command::<Admit>(repository, id(), target.clone())
+    };
+    let get = || node.client.query::<Get>(repository, None, target.clone());
+    assert!(admit().await.unwrap().output);
+    let request = ClaimRequest {
+        target: target.clone(),
+        ticket: None,
+    };
+    let claimed = node.client.command::<Claim>(repository, id(), request);
+    let attempt = claimed.await.unwrap().output.unwrap().attempt;
+    let artifact = |tag| Artifact {
+        digest: [tag; 32],
+        bytes: 100,
+    };
+    let receipt = Receipt::Ready {
+        rows: 1,
+        index: artifact(1),
+        profile: artifact(2),
+        parquet: Some(Converted {
+            artifact: artifact(3),
+            sha256: [4; 32],
+        }),
+    };
+    let update = LeaseUpdate {
+        target: target.clone(),
+        attempt,
+        update: Update::Publish(receipt),
+    };
+    node.client
+        .command::<Advance>(repository, id(), update)
+        .await
+        .unwrap();
+    assert!(matches!(
+        get().await.unwrap().output,
+        Some(Status::Complete(_))
+    ));
+    node.client
+        .command::<RetireReceipt>(repository, id(), target.clone())
+        .await
+        .unwrap();
+    assert!(get().await.unwrap().output.is_none());
+    assert!(admit().await.unwrap().output);
+    assert!(matches!(
+        get().await.unwrap().output,
+        Some(Status::Job(DatasetJob {
+            state: DatasetJobState::Queued,
+            ..
+        }))
+    ));
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+}
+
+#[test]
+fn stored_receipt_without_converted_sha256_decodes_as_absent() {
+    let artifact = serde_json::json!({"digest": ([3u8; 32]), "bytes": 100});
+    let receipt = |parquet| {
+        serde_json::json!({
+            "state": "ready", "rows": 1, "index": artifact, "profile": artifact, "parquet": parquet,
+        })
+    };
+    let decoded = [
+        receipt(artifact.clone()),
+        receipt(serde_json::Value::Null),
+        receipt(serde_json::json!({"artifact": artifact, "sha256": ([4u8; 32])})),
+    ]
+    .map(|value| Receipt::decode(value).unwrap().is_some());
+    assert_eq!(decoded, [false, true, true]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
     let local = tempfile::tempdir().unwrap();

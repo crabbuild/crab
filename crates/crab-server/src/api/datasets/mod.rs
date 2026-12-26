@@ -21,12 +21,20 @@ use crate::{app, auth::Principal, repository::Repository, server::Server};
 mod discovery;
 mod exports;
 mod external;
+#[expect(
+    dead_code,
+    reason = "Viewer and Hub dataset handlers that read this facade are not mounted yet"
+)]
+pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;
 mod queries;
 mod rows;
 mod sharded;
-pub(crate) use index::{IndexService, run};
+pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
+// Hub router tests prepare Splits the way the worker does.
+#[cfg(test)]
+pub(crate) use index::prepare_due;
 #[cfg(test)]
 mod qualification;
 #[cfg(test)]
@@ -55,14 +63,17 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
-struct Configuration {
-    name: String,
-    splits: Vec<Split>,
+pub(crate) struct Configuration {
+    pub(crate) name: String,
+    /// Builder_Options with the Dataset_Card keys. Manifests may omit them.
+    #[serde(default)]
+    options: serde_yaml::Mapping,
+    pub(crate) splits: Vec<Split>,
 }
 
 #[derive(Deserialize)]
-struct Split {
-    name: String,
+pub(crate) struct Split {
+    pub(crate) name: String,
     #[serde(flatten)]
     source: Source,
 }
@@ -80,7 +91,7 @@ struct Inline {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Problem {
+pub(crate) enum Problem {
     #[error(transparent)]
     Api(Box<ApiError>),
     #[error(transparent)]
@@ -101,6 +112,8 @@ enum Problem {
     Unsupported,
     #[error("This dataset capability is unavailable for the selected split")]
     Capability,
+    #[error(transparent)]
+    Builder(#[from] index::OptionError),
     #[error("Prepare this split in Data Studio before loading its Parquet conversion")]
     ParquetPending,
     #[error("{0}")]
@@ -138,11 +151,11 @@ impl IntoResponse for Problem {
             Self::Manifest(_) | Self::Layout(_) | Self::Card(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest")
             }
-            Self::Unsupported => (
+            Self::Unsupported | Self::Index(index::Error::Features(_)) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "unsupported_dataset_format",
             ),
-            Self::Capability => (
+            Self::Capability | Self::Builder(_) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_capability_unavailable",
             ),
@@ -234,7 +247,6 @@ impl Manifest {
                         if files.is_empty()
                             || files.len() > 128
                             || files.iter().collect::<HashSet<_>>().len() != files.len()
-                            || files.len() > 1 && !files.iter().all(|file| parquet_path(file))
                         {
                             return Err(Problem::Manifest(None));
                         }
@@ -254,7 +266,10 @@ impl Manifest {
 
     fn splits(&self) -> impl Iterator<Item = SplitView<'_>> {
         self.configurations.iter().flat_map(|config| {
-            config.splits.iter().map(|split| {
+            // Splits with unsupported options stay listed without the viewer, so
+            // the worker never admits them and selection reports the key.
+            let supported = index::Options::parse(&config.options).is_ok();
+            config.splits.iter().map(move |split| {
                 let (files, inventory) = match &split.source {
                     Source::Inline(inline) => (inline.files.as_slice(), None),
                     Source::Inventory(declaration) => (&[][..], Some(declaration)),
@@ -262,10 +277,11 @@ impl Manifest {
                 SplitView {
                     config: &config.name,
                     split: &split.name,
-                    viewer: inventory.is_some() || index::format(files).is_some(),
+                    viewer: supported && (inventory.is_some() || index::format(files).is_ok()),
                     files,
                     sharded: inventory.map(|_| true),
                     inventory,
+                    options: &config.options,
                 }
             })
         })
@@ -282,6 +298,14 @@ struct SplitView<'a> {
     sharded: Option<bool>,
     #[serde(skip_serializing)]
     inventory: Option<&'a sharded::Declaration>,
+    #[serde(skip_serializing)]
+    options: &'a serde_yaml::Mapping,
+}
+
+impl SplitView<'_> {
+    fn options(&self) -> Result<index::Options, Problem> {
+        Ok(index::Options::parse(self.options)?)
+    }
 }
 
 struct Dataset {
@@ -437,6 +461,55 @@ struct CatalogItem {
     commit: String,
     configurations: usize,
     splits: usize,
+}
+
+/// The root Dataset_Card and resolved layout of a pinned snapshot, for Hub
+/// repository info.
+pub(crate) struct Card {
+    /// The root README.md, when it is an ordinary UTF-8 blob within the
+    /// inline text limit.
+    pub(crate) readme: Option<String>,
+    /// The `datasets` builder of each resolved Split with one supported
+    /// format, in layout order. `None` when no Configuration resolves.
+    pub(crate) builders: Option<Vec<&'static str>>,
+}
+
+/// Reads the card and resolves the layout of `snapshot`, reading README.md
+/// once. A layout the Discovery_Resolver rejects or cannot find sets
+/// `builders` to `None`; storage failures return the error.
+pub(crate) async fn card(
+    snapshot: &crab_remote_git::RemoteGitSnapshot,
+    op: &OperationContext,
+) -> Result<Card, Problem> {
+    let (readme, manifest) = discovery::with_card(snapshot, op).await?;
+    let manifest = match manifest {
+        Ok(manifest) => Some(manifest),
+        Err(Problem::Manifest(_) | Problem::Card(_) | Problem::Layout(_)) => None,
+        Err(problem) if missing_manifest(&problem) => None,
+        Err(problem) => return Err(problem),
+    };
+    let builders = manifest.map(|manifest| {
+        manifest
+            .configurations
+            .iter()
+            .flat_map(|config| &config.splits)
+            .filter_map(|split| match &split.source {
+                Source::Inventory(_) => Some("parquet"),
+                Source::Inline(inline) => {
+                    index::format(&inline.files)
+                        .ok()
+                        .map(|(format, _)| match format {
+                            index::Format::Parquet => "parquet",
+                            index::Format::Delimited(_) => "csv",
+                            index::Format::Json | index::Format::JsonLines => "json",
+                            index::Format::Text => "text",
+                            index::Format::Arrow => "arrow",
+                        })
+                }
+            })
+            .collect()
+    });
+    Ok(Card { readme, builders })
 }
 
 fn missing_manifest(problem: &Problem) -> bool {

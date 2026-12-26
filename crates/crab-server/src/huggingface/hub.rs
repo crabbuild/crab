@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// Entries per listing page, as the Hub pages unexpanded trees.
-const PAGE_ENTRIES: usize = 1000;
+pub(super) const PAGE_ENTRIES: usize = 1000;
 /// Pointer reads in flight while describing one listing page.
 const DESCRIBE_CONCURRENCY: usize = 16;
 /// Children read per directory page.
@@ -375,6 +375,18 @@ async fn info(
             .await?;
         entries.retain(|entry| entry.kind == EntryKind::Blob);
         entries.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        // Discovery reads README.md once and lists trees this listing
+        // already loaded, so the card adds at most the README blob reads.
+        let card = if kind == "datasets" {
+            let card = crate::api::datasets::card(&snapshot, &pinned.operation).await;
+            let paths: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| std::str::from_utf8(entry.path.as_bytes()).ok())
+                .collect();
+            Some(card.map(|card| dataset_card(&card, &paths)))
+        } else {
+            None
+        };
         let siblings = if blobs {
             describe_all(&snapshot, &entries, &pinned.operation)
                 .await?
@@ -392,6 +404,7 @@ async fn info(
             snapshot.commit_oid(),
             commit.committer.seconds,
             siblings,
+            card,
         )))
     }
     .await;
@@ -423,12 +436,284 @@ async fn info(
     if kind == "models" {
         value["modelId"] = json!(id);
     }
-    if let Some((commit, seconds, siblings)) = read {
+    if let Some((commit, seconds, siblings, card)) = read {
         value["sha"] = json!(commit.to_string());
         value["lastModified"] = json!(timestamp(seconds));
         value["siblings"] = Value::Array(siblings);
+        if let Some(card) = card {
+            let (card_data, tags) =
+                card.map_err(|problem| HubError::from_response(&problem.into_response()))?;
+            if let Some(card_data) = card_data {
+                value["cardData"] = Value::Object(card_data);
+            }
+            value["tags"] = json!(tags);
+        }
     }
     Ok(Json(value))
+}
+
+/// A dataset's `cardData`, omitted when its YAML header does not parse,
+/// and its Hub `tags`.
+fn dataset_card(
+    card: &crate::api::datasets::Card,
+    paths: &[&str],
+) -> (Option<serde_json::Map<String, Value>>, Vec<String>) {
+    let card_data = card.readme.as_deref().and_then(super::card::card_data);
+    let tags = super::card::tags(card_data.as_ref(), card.builders.as_deref(), paths);
+    (card_data, tags)
+}
+
+/// A dataset listing order. Download, like and trending counters are always
+/// 0 here, so those sorts tie on every dataset and fall back to the id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListSort {
+    Id,
+    Counter,
+    Created,
+    Modified,
+}
+
+/// A dataset's place in a listing: its sort time, then `owner/name`.
+struct ListKey {
+    time: Option<u64>,
+    address: String,
+}
+
+/// A `GET /api/datasets` request. Hub options Crab cannot answer from the
+/// catalog alone, such as `filter`, `expand` and `full`, are ignored so a
+/// listing never reads repository contents.
+struct Listing {
+    search: Vec<String>,
+    author: Option<String>,
+    gated: bool,
+    sort: ListSort,
+    descending: bool,
+    limit: usize,
+    after: Option<ListKey>,
+}
+
+impl Listing {
+    fn parse(query: &str) -> Result<Self, HubError> {
+        let invalid = |message: &str| HubError::bad_request(message);
+        let mut listing = Self {
+            search: Vec::new(),
+            author: None,
+            gated: false,
+            sort: ListSort::Id,
+            descending: false,
+            limit: PAGE_ENTRIES,
+            after: None,
+        };
+        let (mut direction, mut cursor) = (None, None);
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "search" | "author"
+                    if value.chars().count() > 200 || value.contains(char::is_control) =>
+                {
+                    return Err(invalid("Search for at most 200 printable characters"));
+                }
+                "search" if listing.search.len() == 8 => {
+                    return Err(invalid("Search for at most 8 terms"));
+                }
+                "search" => listing.search.push(value.to_lowercase()),
+                "author" => listing.author = Some(value.into_owned()),
+                "gated" => listing.gated = flag(Some(&value)),
+                "sort" => {
+                    listing.sort = match value.as_ref() {
+                        "id" => ListSort::Id,
+                        "downloads" | "likes" | "trendingScore" => ListSort::Counter,
+                        "createdAt" => ListSort::Created,
+                        "lastModified" => ListSort::Modified,
+                        _ => {
+                            return Err(invalid(
+                                "Sort by id, createdAt, lastModified, downloads, likes or trendingScore",
+                            ));
+                        }
+                    }
+                }
+                "direction" => direction = Some(value == "-1"),
+                "limit" => {
+                    listing.limit = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|limit| *limit > 0)
+                        .ok_or_else(|| invalid("The limit must be a positive integer"))?
+                        .min(PAGE_ENTRIES);
+                }
+                "cursor" => cursor = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        // The Hub ranks by date or counter newest and highest first; huggingface_hub
+        // no longer sends `direction`, so only an explicit one changes that.
+        listing.descending = direction.unwrap_or(listing.sort != ListSort::Id);
+        listing.after = cursor.map(|cursor| listing.decode(&cursor)).transpose()?;
+        Ok(listing)
+    }
+
+    /// Whether a repository's address matches the search and author.
+    fn selects(&self, repository: &Repository) -> bool {
+        let owner = &repository.config.owner;
+        let address = format!("{owner}/{}", repository.config.name).to_lowercase();
+        self.author
+            .as_ref()
+            .is_none_or(|author| author.eq_ignore_ascii_case(owner))
+            && self.search.iter().all(|term| address.contains(term))
+    }
+
+    fn key(&self, visible: &crate::api::catalog::VisibleRepository) -> ListKey {
+        let repository = &visible.repository;
+        let time = match self.sort {
+            ListSort::Id | ListSort::Counter => None,
+            ListSort::Created => repository.created_at_ms,
+            // The catalog's update time, as the browser's `sort:updated`; the
+            // head commit's time would cost a Git read per repository.
+            ListSort::Modified => visible.metadata_updated_at_ms.or(repository.created_at_ms),
+        };
+        ListKey {
+            time,
+            address: format!("{}/{}", repository.config.owner, repository.config.name),
+        }
+    }
+
+    /// Orders two keys. Addresses are unique, so the order is total and a
+    /// cursor at one key continues with exactly the keys after it.
+    fn order(&self, left: &ListKey, right: &ListKey) -> std::cmp::Ordering {
+        let time = left.time.cmp(&right.time);
+        let address = left.address.cmp(&right.address);
+        match (self.descending, self.sort) {
+            (false, _) => time.then(address),
+            (true, ListSort::Id) => time.then(address.reverse()),
+            (true, _) => time.reverse().then(address),
+        }
+    }
+
+    /// Ties a cursor to its order, so a cursor from another order is refused
+    /// instead of skipping or repeating datasets.
+    fn tag(&self) -> String {
+        let sort = match self.sort {
+            ListSort::Id => "id",
+            ListSort::Counter => "counter",
+            ListSort::Created => "created",
+            ListSort::Modified => "modified",
+        };
+        format!("{sort}{}", if self.descending { '-' } else { '+' })
+    }
+
+    fn encode(&self, key: &ListKey) -> String {
+        use base64::Engine as _;
+        let time = key.time.map(|time| time.to_string()).unwrap_or_default();
+        let plain = format!("{}:{time}:{}", self.tag(), key.address);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(plain)
+    }
+
+    fn decode(&self, cursor: &str) -> Result<ListKey, HubError> {
+        use base64::Engine as _;
+        let invalid = || HubError::bad_request("The listing cursor is invalid");
+        if cursor.len() > 512 {
+            return Err(invalid());
+        }
+        let plain = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cursor)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(invalid)?;
+        let mut parts = plain.splitn(3, ':');
+        let (Some(tag), Some(time), Some(address)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid());
+        };
+        if tag != self.tag() || !address.contains('/') {
+            return Err(invalid());
+        }
+        let time = match time {
+            "" => None,
+            time => Some(time.parse().map_err(|_| invalid())?),
+        };
+        Ok(ListKey {
+            time,
+            address: address.to_owned(),
+        })
+    }
+}
+
+/// Lists Readable repositories as Hub datasets, a page at a time. The page
+/// reads only the catalog: one snapshot and current grants, never Git. The
+/// next page's URL repeats the request with a cursor in a `Link` header,
+/// because `huggingface_hub` follows it without resending parameters.
+pub(super) async fn list_datasets(
+    State(hub): State<Hub>,
+    Caller(mut reader): Caller,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, HubError> {
+    let query = uri.query().unwrap_or_default();
+    let listing = Listing::parse(query)?;
+    let _admission =
+        read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
+    // No Crab dataset is gated.
+    let visible = if listing.gated {
+        Vec::new()
+    } else {
+        reader.allow_public_reads();
+        crate::api::catalog::visible_matching(&hub.server, &reader, None, |repository| {
+            listing.selects(repository)
+        })
+        .await
+        .map_err(|error| HubError::from_response(&error.into_response()))?
+    };
+    let mut rows: Vec<_> = visible
+        .iter()
+        .map(|visible| (listing.key(visible), visible))
+        .filter(|(key, _)| {
+            listing
+                .after
+                .as_ref()
+                .is_none_or(|after| listing.order(key, after).is_gt())
+        })
+        .collect();
+    rows.sort_by(|left, right| listing.order(&left.0, &right.0));
+    let more = rows.len() > listing.limit;
+    rows.truncate(listing.limit);
+    let items = rows
+        .iter()
+        .map(|(key, visible)| {
+            let repository = &visible.repository;
+            let mut item = json!({
+                "_id": repository.id,
+                "id": key.address,
+                "author": repository.config.owner,
+                "private": !visible.principal.reads_public(repository.id),
+                "disabled": false,
+                "gated": false,
+                "downloads": 0,
+                "likes": 0,
+                "trendingScore": 0,
+            });
+            if let Some(created) = repository
+                .created_at_ms
+                .and_then(|ms| i64::try_from(ms / 1000).ok())
+                .and_then(timestamp)
+            {
+                item["createdAt"] = json!(created);
+            }
+            item
+        })
+        .collect();
+    let mut response = Json(Value::Array(items)).into_response();
+    if let Some((last, _)) = rows.last().filter(|_| more) {
+        let mut url = url::Url::parse(&format!("{}{}", hub.base(&headers), uri.path()))
+            .map_err(|_| HubError::internal("The next page's address is invalid"))?;
+        url.query_pairs_mut()
+            .extend_pairs(
+                url::form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "cursor"),
+            )
+            .append_pair("cursor", &listing.encode(last));
+        if let Ok(value) = HeaderValue::from_str(&format!("<{url}>; rel=\"next\"")) {
+            response.headers_mut().insert(header::LINK, value);
+        }
+    }
+    Ok(response)
 }
 
 /// A commit time as the Hub writes dates.
@@ -503,14 +788,20 @@ async fn list(
     query: &TreeQuery,
     listing: &str,
 ) -> Result<Response, HubError> {
+    let recursive = flag(query.recursive.as_deref());
+    let after = query.cursor.as_deref().map(str::as_bytes);
+    if super::convert::is_revision(&kind, &revision_name) {
+        let address = (owner.as_str(), name.as_str());
+        let (items, next) =
+            super::convert::tree(hub, principal, address, &path, recursive, after).await?;
+        return paged(items, next, query, listing);
+    }
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
     let (repository, _) = hub.admit(principal, &kind, &owner, &name).await?;
     let revision = super::pulls::revision(hub, &repository, &revision_name).await?;
     let folder = GitPath::new(Bytes::from(path.trim_matches('/').to_owned()))
         .map_err(|_| HubError::entry_not_found())?;
-    let recursive = flag(query.recursive.as_deref());
-    let after = query.cursor.as_deref().map(str::as_bytes);
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
     let revision = pinned.hub_revision(&repository, revision);
     let read = async {
@@ -559,6 +850,17 @@ async fn list(
         .finish(read)
         .await
         .map_err(HubError::read)?;
+    paged(items, next, query, listing)
+}
+
+/// A listing page, with the next page's URL in a `Link` header.
+fn paged(
+    items: Vec<Value>,
+    next: Option<Vec<u8>>,
+    query: &TreeQuery,
+    listing: &str,
+) -> Result<Response, HubError> {
+    let recursive = flag(query.recursive.as_deref());
     let mut response = Json(Value::Array(items)).into_response();
     if let Some(next) = next {
         let mut url = url::Url::parse(listing)
@@ -608,10 +910,6 @@ pub(super) async fn paths_info(
     Path((kind, owner, name, revision_name)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<Json<Value>, HubError> {
-    let admission =
-        read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
-    let (repository, reader) = hub.admit(&principal, &kind, &owner, &name).await?;
-    let revision = super::pulls::revision(&hub, &repository, &revision_name).await?;
     let mut paths = Vec::new();
     for (key, value) in url::form_urlencoded::parse(&body) {
         if key == "paths" {
@@ -621,6 +919,15 @@ pub(super) async fn paths_info(
             paths.push(value.trim_matches('/').to_owned());
         }
     }
+    if super::convert::is_revision(&kind, &revision_name) {
+        let address = (owner.as_str(), name.as_str());
+        let items = super::convert::paths_info(&hub, &principal, address, &paths).await?;
+        return Ok(Json(Value::Array(items)));
+    }
+    let admission =
+        read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
+    let (repository, reader) = hub.admit(&principal, &kind, &owner, &name).await?;
+    let revision = super::pulls::revision(&hub, &repository, &revision_name).await?;
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
     let revision = pinned.hub_revision(&repository, revision);
     let read = async {
@@ -820,6 +1127,12 @@ pub(super) async fn resolve(
         ));
     }
     let headers = request.headers().clone();
+    if super::convert::is_revision(address.kind, &address.revision) {
+        let repository = (address.owner.as_str(), address.name.as_str());
+        let path = address.path.as_str();
+        let request = (path, &method, &headers);
+        return super::convert::download(&hub, &principal, repository, None, request).await;
+    }
     let admission = if method == Method::HEAD {
         read_admission::acquire_metadata(&hub.server)
     } else {
@@ -848,11 +1161,24 @@ pub(super) async fn resolve(
         Ok((snapshot.commit_oid(), file, content))
     }
     .await;
-    let (commit, file, content) = pinned
-        .operation
-        .finish(read)
-        .await
-        .map_err(HubError::read)?;
+    let (commit, file, content) = match pinned.operation.finish(read).await {
+        Ok(read) => read,
+        // Pinned parquet listings name conversion files by the source commit.
+        // The commit's own files win, so pinning changes no existing download.
+        Err(error) => {
+            let error = HubError::read(error);
+            if error.code != Some("EntryNotFound")
+                || !super::convert::is_commit(address.kind, &address.revision)
+            {
+                return Err(error);
+            }
+            drop(admission);
+            let repository = (address.owner.as_str(), address.name.as_str());
+            let request = (address.path.as_str(), &method, &headers);
+            let revision = Some(address.revision.as_str());
+            return super::convert::download(&hub, &principal, repository, revision, request).await;
+        }
+    };
     let etag = file.etag();
     let mut response = match (content, &file.stored, method == Method::HEAD) {
         (_, _, true) => Body::empty().into_response(),
@@ -917,7 +1243,7 @@ pub(super) async fn resolve(
 }
 
 /// A Git blob's bytes, or the one range a request names.
-fn blob_response(headers: &HeaderMap, bytes: Bytes, etag: &str) -> Response {
+pub(super) fn blob_response(headers: &HeaderMap, bytes: Bytes, etag: &str) -> Response {
     let size = bytes.len() as u64;
     let range: Option<Range<u64>> = match crate::git::lfs::requested_range(headers, size, etag) {
         Ok(range) => range,

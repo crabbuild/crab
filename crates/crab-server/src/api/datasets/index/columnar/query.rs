@@ -2,25 +2,62 @@ use super::*;
 use arrow_json::writer::{JsonArray, WriterBuilder};
 use arrow_schema::DataType;
 use parquet::arrow::{ProjectionMask, arrow_reader::RowSelection};
-use rows::{Operator, Predicate, Row, Selection};
+use rows::{Condition, Operator, Predicate, Row, Selection};
 
 const MAX_PAGE_BYTES: usize = (4 << 20) - 1024;
 const SCAN_BYTES: u64 = 32 << 20;
 const SCAN_BLOCKS: usize = 16;
+// File indexes a counting scan may read, the sharded interactive metadata
+// object budget.
+const SCAN_FILES: usize = 48;
+// Sort keys a sorted `Where` window may hold, the scan's byte budget.
+const SORT_BYTES: usize = SCAN_BYTES as usize;
 
 fn possible(block: &Block, selection: &Selection) -> bool {
     if !block.hints.possible(selection) {
         return false;
     }
-    let Selection::Filter { predicates, .. } = selection else {
-        return true;
-    };
-    predicates
-        .iter()
-        .all(|p| match (block.bounds.get(&p.column), p.value.as_i64()) {
-            (Some(&(lo, hi)), Some(n)) => p.op.intersects(lo, hi, n),
-            _ => true,
-        })
+    match selection {
+        Selection::Filter { predicates, .. } => {
+            predicates
+                .iter()
+                .all(|p| match (block.bounds.get(&p.column), p.value.as_i64()) {
+                    (Some(&(lo, hi)), Some(n)) => p.op.intersects(lo, hi, n),
+                    _ => true,
+                })
+        }
+        Selection::Where {
+            condition: Some(condition),
+            ..
+        } => may(condition, &block.bounds, true),
+        _ => true,
+    }
+}
+
+/// Whether some row of a block with integer `bounds` may evaluate to
+/// `want`. Bounds cover every non-null value, and a null makes a
+/// comparison unknown, so a block outside them cannot match.
+fn may(condition: &Condition, bounds: &BTreeMap<String, (i64, i64)>, want: bool) -> bool {
+    match condition {
+        Condition::And(a, b) if want => may(a, bounds, true) && may(b, bounds, true),
+        Condition::Or(a, b) if !want => may(a, bounds, false) && may(b, bounds, false),
+        Condition::And(a, b) | Condition::Or(a, b) => may(a, bounds, want) || may(b, bounds, want),
+        Condition::Not(inner) => may(inner, bounds, !want),
+        Condition::Compare { column, op, value } => {
+            let op = if want { *op } else { op.negated() };
+            match (bounds.get(column), value.as_i64()) {
+                (Some(&(lo, hi)), Some(n)) => op.intersects(lo, hi, n),
+                _ => true,
+            }
+        }
+        Condition::In { column, values } if want => match bounds.get(column) {
+            Some(&(lo, hi)) => values
+                .iter()
+                .any(|v| v.as_i64().is_none_or(|n| lo <= n && n <= hi)),
+            None => true,
+        },
+        Condition::In { .. } | Condition::IsNull(_) | Condition::Like { .. } => true,
+    }
 }
 
 fn root_field(column: &str, field: &str) -> bool {
@@ -58,8 +95,14 @@ fn matches_row(row: &Value, selection: &Selection) -> bool {
                     .is_some_and(|actual| op.matches(actual, value))
             })
         }
+        Selection::Where { condition, .. } => {
+            condition.as_ref().is_none_or(|c| c.eval(row) == Some(true))
+        }
     }
 }
+
+/// A row's `Where` sort keys, from `rows::cell`.
+type Keys = Vec<Option<(i64, Vec<u8>)>>;
 
 struct Scan {
     selection: Selection,
@@ -83,14 +126,14 @@ fn json_rows(batch: &RecordBatch) -> Result<Vec<Value>, Error> {
 impl Scan {
     // Apply the predicate to its own columns first. Only materialize wide
     // rows for the small set of matching ordinals that can fit this page.
+    // With `keys`, also records each match's `Where` sort keys.
     fn ordinals(
         &self,
         reader: Reader<Bytes>,
-        offset: usize,
-        count: usize,
+        (offset, count, limit): (usize, usize, usize),
+        mut keys: Option<&mut Vec<Keys>>,
         cancel: &CancellationToken,
     ) -> Result<Vec<usize>, Error> {
-        let limit = self.length - self.rows.len();
         if matches!(self.selection, Selection::Rows) {
             return Ok((offset..count).take(limit).collect());
         }
@@ -121,6 +164,14 @@ impl Scan {
                     Selection::Filter { predicates, .. } => predicates
                         .iter()
                         .any(|p| root_field(&p.column, field.name())),
+                    Selection::Where { condition, order } => {
+                        let mut columns: Vec<&str> =
+                            order.iter().map(|s| s.column.as_str()).collect();
+                        if let Some(condition) = condition {
+                            condition.columns(&mut columns);
+                        }
+                        columns.contains(&field.name().as_str())
+                    }
                     Selection::Rows => true,
                 };
                 keep.then_some(i)
@@ -173,6 +224,11 @@ impl Scan {
             for row in json_rows(&batch)? {
                 if matches_row(&row, &self.selection) {
                     result.push(current);
+                    if let (Some(keys), Selection::Where { order, .. }) =
+                        (keys.as_mut(), &self.selection)
+                    {
+                        keys.push(order.iter().map(|s| rows::cell(&row, &s.column)).collect());
+                    }
                 }
                 current += 1;
                 if result.len() == limit {
@@ -199,43 +255,177 @@ impl Scan {
             return Err(Error::Invalid);
         }
         let offset = (self.offset - start) as usize;
-        let ordinals = self.ordinals(reader, offset, count, cancel)?;
-        if !ordinals.is_empty() {
-            let pick =
-                RowSelection::from_consecutive_ranges(ordinals.iter().map(|&i| i..i + 1), count);
-            let reader = Reader::try_new(body)?
-                .with_row_selection(pick)
-                .with_batch_size(32)
-                .build()?;
-            let mut positions = ordinals.into_iter();
-            for batch in reader {
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                for row in json_rows(&batch?)? {
-                    let row_idx = start + positions.next().ok_or(Error::Invalid)? as u64;
-                    let size = serde_json::to_vec(&row)?.len() + 64;
-                    if size > MAX_PAGE_BYTES {
-                        return Err(Error::Input("Row exceeds the page size limit"));
-                    }
-                    if self.bytes + size > MAX_PAGE_BYTES {
-                        self.offset = row_idx;
-                        return Ok(self);
-                    }
-                    self.bytes += size;
-                    self.rows.push(Row { row_idx, row });
-                    if self.rows.len() == self.length {
-                        self.offset = row_idx + 1;
-                        return Ok(self);
-                    }
-                }
+        let limit = self.length - self.rows.len();
+        let ordinals = self.ordinals(reader, (offset, count, limit), None, cancel)?;
+        self.offset = self
+            .materialize(body, start, count, ordinals, cancel)?
+            .unwrap_or(end);
+        Ok(self)
+    }
+
+    /// Like `decode`, but counts every match in the block and keeps only the
+    /// matches at positions `[skip, skip + length)` of the whole Split, where
+    /// `seen` matches precede this block. Returns the block's match count.
+    fn tally(
+        mut self,
+        body: Bytes,
+        (start, end): (u64, u64),
+        (skip, seen): (u64, u64),
+        cancel: &CancellationToken,
+    ) -> Result<(Self, u64), Error> {
+        let reader = Reader::try_new(body.clone())?;
+        let count = (end - start) as usize;
+        if reader.metadata().file_metadata().num_rows() != count as i64 || count > BLOCK_ROWS {
+            return Err(Error::Invalid);
+        }
+        let hits = self.ordinals(reader, (0, count, usize::MAX), None, cancel)?;
+        let matched = hits.len() as u64;
+        let first = usize::try_from(skip.saturating_sub(seen)).unwrap_or(usize::MAX);
+        let wanted = hits
+            .into_iter()
+            .skip(first)
+            .take(self.length - self.rows.len())
+            .collect();
+        if self
+            .materialize(body, start, count, wanted, cancel)?
+            .is_some()
+        {
+            // Freeze a window the byte limit stopped, so later blocks cannot
+            // append rows after the gap. The caller sees a short window.
+            self.length = self.rows.len();
+        }
+        Ok((self, matched))
+    }
+
+    /// Appends the rows at `ordinals` of a block that starts at `start`.
+    /// Returns the next source row when the page fills or its byte limit stops it.
+    fn materialize(
+        &mut self,
+        body: Bytes,
+        start: u64,
+        count: usize,
+        ordinals: Vec<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<u64>, Error> {
+        if ordinals.is_empty() {
+            return Ok(None);
+        }
+        let pick = RowSelection::from_consecutive_ranges(ordinals.iter().map(|&i| i..i + 1), count);
+        let reader = Reader::try_new(body)?
+            .with_row_selection(pick)
+            .with_batch_size(32)
+            .build()?;
+        let mut positions = ordinals.into_iter();
+        for batch in reader {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            if positions.next().is_some() {
-                return Err(Error::Invalid);
+            for row in json_rows(&batch?)? {
+                let row_idx = start + positions.next().ok_or(Error::Invalid)? as u64;
+                let size = serde_json::to_vec(&row)?.len() + 64;
+                if size > MAX_PAGE_BYTES {
+                    return Err(Error::Input("Row exceeds the page size limit"));
+                }
+                if self.bytes + size > MAX_PAGE_BYTES {
+                    return Ok(Some(row_idx));
+                }
+                self.bytes += size;
+                self.rows.push(Row { row_idx, row });
+                if self.rows.len() == self.length {
+                    return Ok(Some(row_idx + 1));
+                }
             }
         }
-        self.offset = end;
-        Ok(self)
+        if positions.next().is_some() {
+            return Err(Error::Invalid);
+        }
+        Ok(None)
+    }
+
+    /// Sorts every match of a `Where` across `blocks` of `(body, start, end)`
+    /// and keeps matches `[skip, skip + length)`. Returns the match count, or
+    /// `None` when the sort keys exceed `SORT_BYTES`.
+    fn sorted(
+        mut self,
+        blocks: &[(Bytes, u64, u64)],
+        skip: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(Self, u64)>, Error> {
+        let mut hits: Vec<(Keys, u64, usize)> = Vec::new();
+        let mut bytes = 0usize;
+        for (block, (body, start, end)) in blocks.iter().enumerate() {
+            let reader = Reader::try_new(body.clone())?;
+            let count = (end - start) as usize;
+            if reader.metadata().file_metadata().num_rows() != count as i64 || count > BLOCK_ROWS {
+                return Err(Error::Invalid);
+            }
+            let mut keys = Vec::new();
+            let found = self.ordinals(reader, (0, count, usize::MAX), Some(&mut keys), cancel)?;
+            if found.len() != keys.len() {
+                return Err(Error::Invalid);
+            }
+            for (ordinal, keys) in found.into_iter().zip(keys) {
+                bytes += 32
+                    + keys
+                        .iter()
+                        .flatten()
+                        .map(|(_, v)| v.len() + 32)
+                        .sum::<usize>();
+                if bytes > SORT_BYTES {
+                    return Ok(None);
+                }
+                hits.push((keys, start + ordinal as u64, block));
+            }
+        }
+        let Selection::Where { order, .. } = &self.selection else {
+            return Err(Error::Invalid);
+        };
+        hits.sort_by(|a, b| rows::order(order, &a.0, &b.0).then(a.1.cmp(&b.1)));
+        let total = hits.len() as u64;
+        let first = usize::try_from(skip).unwrap_or(usize::MAX);
+        let window: Vec<(u64, usize)> = hits
+            .into_iter()
+            .skip(first)
+            .take(self.length)
+            .map(|(_, row_idx, block)| (row_idx, block))
+            .collect();
+        let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(row_idx, block) in &window {
+            let start = blocks.get(block).ok_or(Error::Invalid)?.1;
+            by_block
+                .entry(block)
+                .or_default()
+                .push((row_idx - start) as usize);
+        }
+        self.length = window.len();
+        for (block, mut ordinals) in by_block {
+            let (body, start, end) = &blocks[block];
+            ordinals.sort_unstable();
+            let count = (end - start) as usize;
+            if self
+                .materialize(body.clone(), *start, count, ordinals, cancel)?
+                .is_some()
+            {
+                break;
+            }
+        }
+        // Rows arrive in block order. Keep the longest prefix of the sorted
+        // window, so a page the byte limit stopped stays short, not gapped.
+        let rank: BTreeMap<u64, usize> = window
+            .iter()
+            .enumerate()
+            .map(|(rank, &(row_idx, _))| (row_idx, rank))
+            .collect();
+        self.rows
+            .sort_by_key(|row| rank.get(&row.row_idx).copied().unwrap_or(usize::MAX));
+        let prefix = self
+            .rows
+            .iter()
+            .enumerate()
+            .take_while(|(i, row)| rank.get(&row.row_idx) == Some(i))
+            .count();
+        self.rows.truncate(prefix);
+        Ok(Some((self, total)))
     }
 }
 
@@ -248,6 +438,7 @@ pub(in crate::api::datasets::index) async fn page(
     if query.cursor.is_some()
         || query.columns.is_some()
         || matches!(selection, Selection::Filter { sort: Some(_), .. })
+        || matches!(&selection, Selection::Where { order, .. } if !order.is_empty())
     {
         return Err(Problem::Capability);
     }
@@ -318,6 +509,102 @@ pub(in crate::api::datasets::index) async fn page(
         next_offset: next,
         next_cursor: None,
     })
+}
+
+/// Returns matches `[skip, skip + length)` of a search, an unsorted filter or
+/// a `Where`, and the number of matches. Counting scans every block that
+/// block bounds and hints cannot exclude, so a Split whose scan exceeds the
+/// interactive read budget returns `Problem::Budget` instead of a partial
+/// count. A sorted `Where` ranks all matches within the same budget.
+pub(in crate::api::datasets::index) async fn window(
+    reader: &sharded::Reader<'_>,
+    artifact: &Artifact,
+    selection: Selection,
+    skip: u64,
+    length: usize,
+) -> Result<(Vec<Row>, u64), Problem> {
+    if matches!(
+        selection,
+        Selection::Rows | Selection::Filter { sort: Some(_), .. }
+    ) {
+        return Err(Problem::Capability);
+    }
+    let sorting = matches!(&selection, Selection::Where { order, .. } if !order.is_empty());
+    let root = load(reader.server, reader.repo, artifact).await?;
+    if root.files.len() > SCAN_FILES {
+        return Err(Problem::Budget);
+    }
+    // A sort ranks every match before the window, so it keeps the bodies of
+    // the blocks it reads. The scan budget bounds them, and their keys stay
+    // under `SORT_BYTES`.
+    let mut kept = Vec::new();
+    let cache = &reader.server.dataset_indexes.sharded;
+    let mut scan = Scan {
+        selection,
+        offset: 0,
+        length,
+        bytes: 0,
+        rows: Vec::new(),
+    };
+    let (mut total, mut reads, mut bytes) = (0u64, 0, 0);
+    let mut base = 0u64;
+    for entry in &root.files {
+        let file: FileIndex = cache
+            .json(reader.repo, &entry.artifact, PROFILE_BYTES)
+            .await?;
+        if base.checked_add(file.stats.rows) != Some(entry.end) {
+            return Err(Error::Invalid.into());
+        }
+        let mut start = base;
+        for block in &file.blocks {
+            let end = base
+                .checked_add(block.end)
+                .filter(|&n| n > start && n <= entry.end)
+                .ok_or(Error::Invalid)?;
+            let range = (start, end);
+            start = end;
+            if !possible(block, &scan.selection) {
+                continue;
+            }
+            if reads >= SCAN_BLOCKS || bytes + block.data.bytes > SCAN_BYTES {
+                return Err(Problem::Budget);
+            }
+            let body = cache.read(reader.repo, &block.data, BLOCK_BYTES).await?;
+            reads += 1;
+            bytes += block.data.bytes;
+            if sorting {
+                kept.push((body, range.0, range.1));
+                continue;
+            }
+            let cancel = reader.cancel.clone();
+            let seen = total;
+            let matched;
+            (scan, matched) =
+                tokio::task::spawn_blocking(move || scan.tally(body, range, (skip, seen), &cancel))
+                    .await
+                    .map_err(Error::from)??;
+            total += matched;
+        }
+        if start != entry.end {
+            return Err(Error::Invalid.into());
+        }
+        base = entry.end;
+    }
+    if base != root.stats.rows {
+        return Err(Error::Invalid.into());
+    }
+    let metrics = reader.server.metrics.datasets();
+    metrics.blocks.increment(reads as u64);
+    metrics.block_bytes.increment(bytes);
+    if sorting {
+        let cancel = reader.cancel.clone();
+        let sorted = tokio::task::spawn_blocking(move || scan.sorted(&kept, skip, &cancel))
+            .await
+            .map_err(Error::from)??;
+        let (scan, matched) = sorted.ok_or(Problem::Budget)?;
+        return Ok((scan.rows, matched));
+    }
+    Ok((scan.rows, total))
 }
 
 #[derive(Deserialize)]
@@ -541,7 +828,74 @@ pub(in crate::api::datasets) async fn sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::datasets::rows::where_fixture;
     use arrow_array::Int64Array;
+
+    /// Runs `window`'s block steps over the fixture split into two blocks.
+    fn blocks_window(selection: Selection, skip: u64, length: usize) -> (Vec<u64>, u64) {
+        let batch = where_fixture::batch();
+        let blocks: Vec<_> = [(0, 3), (3, batch.num_rows())]
+            .into_iter()
+            .map(|(start, end)| {
+                let body = where_fixture::parquet(&batch.slice(start, end - start));
+                (body, start as u64, end as u64)
+            })
+            .collect();
+        let sorting = matches!(&selection, Selection::Where { order, .. } if !order.is_empty());
+        let cancel = CancellationToken::new();
+        let mut scan = Scan {
+            selection,
+            offset: 0,
+            length,
+            bytes: 0,
+            rows: Vec::new(),
+        };
+        let mut total = 0;
+        if sorting {
+            (scan, total) = scan.sorted(&blocks, skip, &cancel).unwrap().unwrap();
+        } else {
+            for (body, start, end) in blocks {
+                let matched;
+                (scan, matched) = scan
+                    .tally(body, (start, end), (skip, total), &cancel)
+                    .unwrap();
+                total += matched;
+            }
+        }
+        (scan.rows.iter().map(|row| row.row_idx).collect(), total)
+    }
+
+    #[test]
+    fn where_windows_match_the_model_for_every_operator_and_order() {
+        let mut wrong = Vec::new();
+        for case in where_fixture::cases() {
+            let found = blocks_window(case.selection, case.skip, case.length);
+            if found != case.expected {
+                wrong.push((case.name, found, case.expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn integer_bounds_exclude_blocks_only_when_no_row_can_match() {
+        let bounds = BTreeMap::from([("n".to_owned(), (10, 20))]);
+        let compare = |op, n: i64| Condition::Compare {
+            column: "n".into(),
+            op,
+            value: json!(n),
+        };
+        let not = |c| Condition::Not(Box::new(c));
+        let checks = [
+            may(&compare(Operator::Gt, 20), &bounds, true),
+            may(&not(compare(Operator::Le, 20)), &bounds, true),
+            may(&not(compare(Operator::Ge, 10)), &bounds, true),
+            may(&compare(Operator::Eq, 15), &bounds, true),
+            may(&compare(Operator::Gt, 30), &bounds, false),
+            may(&Condition::IsNull("n".into()), &bounds, true),
+        ];
+        assert_eq!(checks, [false, false, false, true, true, true]);
+    }
 
     #[test]
     fn filtered_aggregates_require_one_complete_histogram_and_ignore_nulls() {

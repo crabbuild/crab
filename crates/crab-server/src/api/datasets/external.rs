@@ -102,8 +102,8 @@ async fn file_page(
             return Err(input("Invalid dataset inventory page"));
         }
         match index::format(split.files) {
-            Some(index::Format::Parquet) => (split.files.to_vec(), false),
-            Some(_) if params.offset == 0 => {
+            Ok((index::Format::Parquet, index::Compression::None)) => (split.files.to_vec(), false),
+            Ok(_) if params.offset == 0 => {
                 let key = index::Key::new(repo, commit, &split);
                 match index::observe(server, repo, &key).await? {
                     Some(Status::Complete(Receipt::Ready {

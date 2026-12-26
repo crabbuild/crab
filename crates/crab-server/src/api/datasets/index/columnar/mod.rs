@@ -15,8 +15,8 @@ mod hints;
 mod query;
 use hints::Hints;
 
-pub(super) use query::page;
 pub(in crate::api::datasets) use query::sql;
+pub(super) use query::{page, window};
 
 pub(super) const SMALL_BYTES: u64 = 16 << 20;
 const BLOCK_ROWS: usize = 65_536;

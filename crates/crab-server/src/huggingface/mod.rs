@@ -37,7 +37,9 @@ use crate::{
 };
 
 mod admission;
+mod card;
 mod commit;
+mod convert;
 mod copies;
 mod dedup;
 mod hub;
@@ -47,6 +49,7 @@ mod pulls;
 mod refs;
 mod repos;
 mod staging;
+mod viewer;
 mod xet;
 
 #[cfg(test)]
@@ -79,6 +82,7 @@ struct Hub {
     cas: Arc<xet::Cas>,
     staging: Arc<staging::Queues>,
     dedup: Arc<dedup::Dedup>,
+    viewer: Arc<viewer::Cache>,
 }
 
 /// Builds the Hub router. `public` is the server's public router, which
@@ -90,6 +94,7 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         cas: Arc::default(),
         staging: Arc::default(),
         dedup: Arc::default(),
+        viewer: Arc::default(),
     };
     let routes = Router::new()
         .route("/livez", get(crate::server::http::livez))
@@ -109,8 +114,18 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
             get(pulls::typed_url),
         )
         .route("/api/validate-yaml", post(repos::validate_yaml))
+        .route("/api/datasets", get(hub::list_datasets))
         .route("/api/{kind}/{owner}/{name}", get(hub::repository))
         .route("/api/{kind}/{owner}/{name}/refs", get(refs::list))
+        .route("/api/{kind}/{owner}/{name}/parquet", get(convert::parquet))
+        .route(
+            "/api/{kind}/{owner}/{name}/parquet/{config}",
+            get(convert::parquet_config),
+        )
+        .route(
+            "/api/{kind}/{owner}/{name}/parquet/{config}/{split}",
+            get(convert::parquet_split),
+        )
         .route(
             "/api/{kind}/{owner}/{name}/commits/{*revision}",
             get(refs::commits),
@@ -178,6 +193,7 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
         )
         .merge(xet::routes())
         .merge(staging::routes())
+        .merge(viewer::routes())
         .fallback(hub::resolve)
         .with_state(hub);
     Router::new().fallback_service(tower::service_fn(move |mut request: Request| {
@@ -222,7 +238,8 @@ pub(crate) fn router(server: Arc<Server>, public: Router) -> Router {
             let observed = (!peer).then(|| server.metrics.start_request(request.method()));
             let started = Instant::now();
             let response = async {
-                let repository = match repository_of(&server, request.uri().path()).await {
+                let uri = request.uri();
+                let repository = match repository_of(&server, uri.path(), uri.query()).await {
                     Ok(repository) => repository,
                     Err(error) => return error.into_response(),
                 };
@@ -268,7 +285,12 @@ pub(crate) async fn serve(
 }
 
 /// The repository a request addresses, so its owner node serves it.
-async fn repository_of(server: &Server, path: &str) -> Result<Option<Uuid>, HubError> {
+/// Viewer endpoints name it in the `dataset` query parameter.
+async fn repository_of(
+    server: &Server,
+    path: &str,
+    query: Option<&str>,
+) -> Result<Option<Uuid>, HubError> {
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let address = match segments.as_slice() {
         ["xet", id, ..] => {
@@ -287,8 +309,15 @@ async fn repository_of(server: &Server, path: &str) -> Result<Option<Uuid>, HubE
         }
         [owner, name, "info", "lfs", ..] => (*owner, name.strip_suffix(".git")),
         ["api", kind, owner, name, ..] if KINDS.contains(kind) => (*owner, Some(*name)),
+        ["assets", owner, name, "--", ..] => (*owner, Some(*name)),
         [kind, owner, name, "resolve", ..] if KINDS[1..].contains(kind) => (*owner, Some(*name)),
         [owner, name, "resolve", ..] => (*owner, Some(*name)),
+        [endpoint] if viewer::serves(endpoint) => {
+            let Some(key) = viewer::dataset(query) else {
+                return Ok(None);
+            };
+            return named(server, key).await;
+        }
         _ => return Ok(None),
     };
     let Some(name) = address.1 else {
@@ -297,7 +326,11 @@ async fn repository_of(server: &Server, path: &str) -> Result<Option<Uuid>, HubE
     let (Ok(owner), Ok(name)) = (urlencoding::decode(address.0), urlencoding::decode(name)) else {
         return Ok(None);
     };
-    let key = (owner.into_owned(), name.into_owned());
+    named(server, (owner.into_owned(), name.into_owned())).await
+}
+
+/// The repository at `key`, hydrating a route this node has not seen yet.
+async fn named(server: &Server, key: (String, String)) -> Result<Option<Uuid>, HubError> {
     if let Some(repository) = server.repositories.get(&key) {
         return Ok(Some(repository.id));
     }

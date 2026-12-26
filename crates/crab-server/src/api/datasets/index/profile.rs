@@ -224,6 +224,72 @@ impl Extrema {
     }
 }
 
+/// Reads and verifies a Ready Split's profile artifact with one bounded `GET`.
+async fn load(
+    repo: &Repository,
+    key: &Key,
+    artifact: &Artifact,
+    rows: u64,
+) -> Result<Profile, Problem> {
+    if artifact.bytes == 0 || artifact.bytes > PROFILE_BYTES {
+        return Err(Error::Invalid.into());
+    }
+    let path = repo.layout.repo_path(&artifact.path(key));
+    let body = repo
+        .store
+        .get_immutable_bounded(&path, artifact.bytes)
+        .await
+        .map_err(Error::from)?;
+    if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest {
+        return Err(Error::Invalid.into());
+    }
+    let profile: Profile = serde_json::from_slice(&body).map_err(Error::from)?;
+    if profile.rows != rows {
+        return Err(Error::Invalid.into());
+    }
+    Ok(profile)
+}
+
+/// Returns the profile columns of a prepared Split in the Data Studio
+/// `/profile` shape, and whether the profile leaves anything out.
+///
+/// Every profile covers all rows. A Ready profile is partial when it stopped
+/// adding columns at its column limit. A sharded inventory prepared without
+/// field statistics has only its row count.
+pub(in crate::api::datasets) async fn statistics(
+    server: &Server,
+    repo: &Repository,
+    key: &Key,
+    receipt: &Receipt,
+) -> Result<(Vec<Value>, bool), Problem> {
+    match receipt {
+        Receipt::Ready { profile, rows, .. } => {
+            let profile = load(repo, key, profile, *rows).await?;
+            let columns = profile
+                .columns
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()
+                .map_err(Error::from)?;
+            Ok((columns, profile.truncated))
+        }
+        Receipt::Columnar { root, rows } => {
+            let summary = columnar::load(server, repo, root).await?.stats;
+            if summary.rows != *rows {
+                return Err(Error::Invalid.into());
+            }
+            Ok((summary.profile(), false))
+        }
+        Receipt::Sharded { root, rows, .. } => {
+            let summary =
+                sharded::summary(&server.dataset_indexes.sharded, repo, root, *rows).await?;
+            let partial = summary.fields.is_empty() && *rows > 0;
+            Ok((summary.profile(), partial))
+        }
+        Receipt::Failed { message } => Err(Problem::Conversion(message.clone())),
+    }
+}
+
 pub(in crate::api::datasets) async fn read(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -265,23 +331,7 @@ pub(in crate::api::datasets) async fn read(
             Some(Status::Complete(Receipt::Failed { message })) => return Ok(failed(message)),
             waiting => return Ok(pending(waiting)),
         };
-        if artifact.bytes == 0 || artifact.bytes > PROFILE_BYTES {
-            return Err(Error::Invalid.into());
-        }
-        let path = repo.layout.repo_path(&artifact.path(&key));
-        let body = repo
-            .store
-            .get_immutable_bounded(&path, artifact.bytes)
-            .await
-            .map_err(Error::from)?;
-        if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest
-        {
-            return Err(Error::Invalid.into());
-        }
-        let profile: Profile = serde_json::from_slice(&body).map_err(Error::from)?;
-        if profile.rows != rows {
-            return Err(Error::Invalid.into());
-        }
+        let profile = load(&repo, &key, &artifact, rows).await?;
         app::membership(&server, &principal, &repo).await?;
         Ok::<_, Problem>(no_store(Json(json!({
             "state": "ready", "commit": key.commit.to_string(), "config": key.config, "split": key.split,

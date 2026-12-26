@@ -13,9 +13,9 @@ use crate::api::{
 
 const MAX_INLINE: u64 = 1024 * 1024;
 
-pub(super) struct Source {
-    pub(super) metadata: BlobMetadata,
-    pub(super) size: u64,
+pub(in crate::api::datasets) struct Source {
+    pub(in crate::api::datasets) metadata: BlobMetadata,
+    pub(in crate::api::datasets) size: u64,
     inline: Option<Bytes>,
     lfs_oid: Option<[u8; 32]>,
     ranges: Option<crab_lfs::object_store::VerifiedRanges>,
@@ -23,7 +23,10 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) async fn resolve(data: &Dataset, path: &str) -> Result<Self, Problem> {
+    pub(in crate::api::datasets) async fn resolve(
+        data: &Dataset,
+        path: &str,
+    ) -> Result<Self, Problem> {
         let path = dataset_path(path)?;
         let metadata = data.snapshot.blob_metadata(&path, &data.operation).await?;
         let size = metadata
@@ -50,7 +53,7 @@ impl Source {
         })
     }
 
-    pub(super) async fn read(
+    pub(in crate::api::datasets) async fn read(
         &mut self,
         context: &Reader<'_>,
         range: Range<u64>,
@@ -119,6 +122,11 @@ impl Source {
             .await
             .map_err(ApiError::from)?;
         Ok(bytes)
+    }
+
+    /// The LFS object ID (its SHA-256) once a read has parsed the pointer.
+    pub(in crate::api::datasets) fn lfs_oid(&self) -> Option<[u8; 32]> {
+        self.lfs_oid
     }
 
     async fn lfs_range(

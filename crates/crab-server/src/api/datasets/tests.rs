@@ -937,6 +937,32 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .await
         .unwrap();
     assert_eq!(export, converted);
+    use crate::cells::repository::dataset_jobs::{self, Receipt, Status};
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let target = dataset_jobs::Target {
+        scope: super::index::scope(&repo),
+        split: dataset_jobs::Split {
+            commit: commit.to_string(),
+            config: "default".into(),
+            split: "train".into(),
+        },
+    };
+    let Some(Status::Complete(Receipt::Ready {
+        parquet: Some(file),
+        ..
+    })) = cell
+        .client
+        .query::<dataset_jobs::Get>(cell.target, None, target)
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("converted split has no Parquet receipt");
+    };
+    assert_eq!(
+        (file.sha256, file.artifact.bytes),
+        (Sha256::digest(&export).into(), export.len() as u64)
+    );
     let parquet = SerializedFileReader::new(export).unwrap();
     assert_eq!(
         parquet
@@ -2450,6 +2476,76 @@ async fn layout_prepares_without_a_manifest_and_sorts_filtered_source_ordinals()
     let second = h.json(&format!("{filter}&offset=1"), &cookie).await;
     assert_eq!(second["rows"][0]["row_idx"], 1);
     assert_eq!(second["next_offset"], Value::Null);
+    worker.abort();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let card = b"---\nconfigs:\n- config_name: typed\n  data_files: typed.jsonl\n  features:\n  - name: id\n    dtype: int32\n  - name: label\n    dtype: string\n- config_name: tuned\n  data_files: tuned.csv\n  num_proc: 4\n---\n";
+    let history = git::history_with_entries(&[
+        ("README.md", 0o100644, card),
+        (
+            "typed.jsonl",
+            0o100644,
+            b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"b\"}\n",
+        ),
+        ("tuned.csv", 0o100644, b"id,label\n1,a\n"),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let cookie = h.login().await;
+    let root = "/api/repos/team/private/datasets";
+    let splits = h
+        .json(&format!("{root}/splits?rev={commit}"), &cookie)
+        .await;
+    assert_eq!(splits["splits"][1]["config"], "tuned");
+    assert_eq!(splits["splits"][1]["viewer"], false);
+    let tuned = format!("rev={commit}&config=tuned&split=train");
+    let rejected = request_preparation(&h, root, &tuned, &cookie).await;
+    assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error = rejected.json::<Value>().await.unwrap();
+    assert_eq!(error["error"]["code"], "dataset_capability_unavailable");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`num_proc`")
+    );
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    let typed = format!("rev={commit}&config=typed&split=train");
+    assert_eq!(ready(&h, root, &typed, &cookie).await["rows"], 2);
+    let export = h
+        .http
+        .get(format!("{}{root}/parquet?{typed}", h.origin))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let schema = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(export)
+        .unwrap()
+        .schema()
+        .clone();
+    assert_eq!(
+        schema.field_with_name("id").unwrap().data_type(),
+        &arrow_schema::DataType::Int32
+    );
     worker.abort();
     h.close().await;
 }

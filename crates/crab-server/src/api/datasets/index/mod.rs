@@ -10,6 +10,7 @@ use axum::{
 };
 use crab_storage::StorageError;
 use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
 use tokio::{
     io::AsyncWriteExt,
     sync::{Mutex, Notify},
@@ -30,18 +31,30 @@ mod convert;
 pub(super) use columnar::sql;
 mod db;
 pub(super) use db::scalar;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Viewer types and cardData adopt the remaining feature conversions next"
+    )
+)]
+mod features;
+pub(crate) use features::{Feature, FeatureError, Features};
+mod options;
+pub(super) use options::{OptionError, Options};
 mod profile;
 mod stats;
 mod worker;
 pub(super) use stats::Stats;
 const MAX_COLUMN_COUNT: usize = 128;
-pub(super) use profile::read as read_profile;
+pub(super) use profile::{read as read_profile, statistics};
 pub(super) use worker::PreparationLease;
 #[cfg(test)]
-pub(super) use worker::prepare_due;
+pub(crate) use worker::prepare_due;
 pub(crate) use worker::run;
 
 const SOURCE_BYTES: u64 = 384 * 1024 * 1024;
+const SOURCE_LIMIT: &str = "Split exceeds the background source size limit";
 const INDEX_BYTES: u64 = 512 * 1024 * 1024;
 const PARQUET_BYTES: u64 = 384 * 1024 * 1024;
 const PROFILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -49,24 +62,66 @@ const PART_BYTES: usize = 8 * 1024 * 1024;
 const RECEIPT_BYTES: u64 = 4096;
 const PREFIX: &str = "v2/derived/dataset-index-v2";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Format {
     Parquet,
     Delimited(u8),
     Json,
     JsonLines,
+    Text,
+    Arrow,
 }
 
-pub(super) fn format(files: &[String]) -> Option<Format> {
-    if !files.is_empty() && files.iter().all(|file| parquet_path(file)) {
-        return Some(Format::Parquet);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Compression {
+    None,
+    Gzip,
+    Zstd,
+    Bzip2,
+}
+
+/// Returns the one format and compression shared by up to 128 Data_Files.
+/// Mixed or unknown formats return `Problem::Unsupported`, so the Split stays
+/// listed and reports `unsupported_dataset_format`.
+pub(super) fn format(files: &[String]) -> Result<(Format, Compression), Problem> {
+    let (first, rest) = files
+        .split_first()
+        .filter(|_| files.len() <= 128)
+        .ok_or(Problem::Unsupported)?;
+    let kind = file_format(first).ok_or(Problem::Unsupported)?;
+    // Native Parquet splits are read by range and served as their own
+    // conversion, so a compressed Parquet file has no path through either.
+    if matches!(kind, (Format::Parquet, compression) if compression != Compression::None) {
+        return Err(Problem::Unsupported);
     }
-    let [file] = files else { return None };
-    match file.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+    rest.iter()
+        .all(|file| file_format(file) == Some(kind))
+        .then_some(kind)
+        .ok_or(Problem::Unsupported)
+}
+
+// fsspec `infer_compression` reads the lowercased last suffix, and the format
+// comes from the suffix before it.
+fn file_format(file: &str) -> Option<(Format, Compression)> {
+    let (stem, extension) = file.rsplit_once('.')?;
+    let compression = match extension.to_ascii_lowercase().as_str() {
+        "gz" => Compression::Gzip,
+        "zst" => Compression::Zstd,
+        "bz2" => Compression::Bzip2,
+        _ => return Some((data_format(extension)?, Compression::None)),
+    };
+    Some((data_format(stem.rsplit_once('.')?.1)?, compression))
+}
+
+fn data_format(extension: &str) -> Option<Format> {
+    match extension.to_ascii_lowercase().as_str() {
+        "parquet" => Some(Format::Parquet),
         "csv" => Some(Format::Delimited(b',')),
         "tsv" => Some(Format::Delimited(b'\t')),
         "json" => Some(Format::Json),
         "jsonl" | "ndjson" => Some(Format::JsonLines),
+        "txt" => Some(Format::Text),
+        "arrow" => Some(Format::Arrow),
         _ => None,
     }
 }
@@ -103,6 +158,9 @@ pub(crate) enum Error {
     Worker(#[from] tokio::task::JoinError),
     #[error("Dataset content read failed")]
     Content(#[from] axum::Error),
+    /// A conversion column has no Hugging Face feature type.
+    #[error(transparent)]
+    Features(#[from] FeatureError),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -153,7 +211,7 @@ impl Key {
 }
 
 impl Artifact {
-    fn path(&self, key: &Key) -> String {
+    pub(super) fn path(&self, key: &Key) -> String {
         format!("{}/{}", key.prefix(), blake3::Hash::from_bytes(self.digest))
     }
 }
@@ -263,9 +321,11 @@ pub(super) async fn observe(
         .layout
         .repo_path(&format!("{}/ready.json", key.prefix()));
     match repo.store.get_with_etag_bounded(&path, RECEIPT_BYTES).await {
-        Ok((body, _)) => Ok(Some(Status::Complete(
-            serde_json::from_slice(&body).map_err(Error::from)?,
-        ))),
+        Ok((body, _)) => Ok(
+            Receipt::decode(serde_json::from_slice(&body).map_err(Error::from)?)
+                .map_err(Error::from)?
+                .map(Status::Complete),
+        ),
         Err(StorageError::NotFound { .. }) => Ok(None),
         Err(error) => Err(Error::from(error).into()),
     }
@@ -279,7 +339,9 @@ pub(super) fn scope(repo: &Repository) -> dataset_jobs::Scope {
     }
 }
 
-async fn admit(server: &Server, repo: &Repository, key: &Key) -> Result<bool, Problem> {
+/// Queues preparation of `key`. Returns `false` when admission is full and
+/// `true` when the job was queued now or already existed.
+pub(super) async fn admit(server: &Server, repo: &Repository, key: &Key) -> Result<bool, Problem> {
     let cell = app::repository_cell(server, repo)?;
     let queued = cell
         .client
@@ -299,12 +361,12 @@ async fn upload(
     filename: &str,
     maximum: u64,
     cancel: &CancellationToken,
-) -> Result<Artifact, Error> {
+) -> Result<(Artifact, [u8; 32]), Error> {
     let path = staging.path().join(filename);
     let hash_path = path.clone();
     let owner = Arc::clone(staging);
     let cancel_hash = cancel.clone();
-    let artifact = tokio::task::spawn_blocking(move || {
+    let (artifact, sha256) = tokio::task::spawn_blocking(move || {
         let _owner = owner;
         let mut file = std::fs::File::open(hash_path)?;
         let bytes = file.metadata()?.len();
@@ -314,6 +376,9 @@ async fn upload(
             ));
         }
         let mut hash = blake3::Hasher::new();
+        // The same local pass yields the SHA-256 that Hub ETags need, so
+        // serving them never reads the object back from storage.
+        let mut sha256 = Sha256::new();
         let mut buffer = vec![0; 128 * 1024];
         loop {
             if cancel_hash.is_cancelled() {
@@ -324,11 +389,13 @@ async fn upload(
                 break;
             }
             hash.update(&buffer[..read]);
+            sha256.update(&buffer[..read]);
         }
-        Ok(Artifact {
+        let artifact = Artifact {
             bytes,
             digest: *hash.finalize().as_bytes(),
-        })
+        };
+        Ok((artifact, sha256.finalize().into()))
     })
     .await??;
     let object = repo.layout.repo_path(&artifact.path(key));
@@ -343,7 +410,7 @@ async fn upload(
             None,
         )
         .await?;
-    Ok(artifact)
+    Ok((artifact, sha256))
 }
 
 pub(super) async fn resolve(
@@ -369,8 +436,11 @@ pub(super) async fn resolve_open(
         .splits()
         .find(|split| split.config == params.config && split.split == params.split)
     {
-        Some(split) if split.viewer => Ok(Key::new(repo, data.snapshot.commit_oid(), &split)),
-        Some(_) => Err(Problem::Unsupported),
+        Some(split) => match split.options() {
+            Err(problem) => Err(problem),
+            Ok(_) if split.viewer => Ok(Key::new(repo, data.snapshot.commit_oid(), &split)),
+            Ok(_) => Err(Problem::Unsupported),
+        },
         None => Err(app::Error::NotFound.into()),
     };
     match key {
@@ -488,7 +558,7 @@ pub(super) async fn download(
         Some(Status::Complete(Receipt::Ready {
             parquet: Some(file),
             ..
-        })) => file,
+        })) => file.artifact,
         Some(Status::Complete(
             Receipt::Ready { .. } | Receipt::Sharded { .. } | Receipt::Columnar { .. },
         )) => {
@@ -611,6 +681,68 @@ pub(super) async fn page(
     })
 }
 
+/// Returns matches `[skip, skip + length)` of `selection` in a prepared Split
+/// and the number of matches. A window may stop short at the page byte limit.
+/// Sharded inventories and sorted columnar `Filter`s return
+/// `Problem::Capability`.
+pub(super) async fn window(
+    reader: &sharded::Reader<'_>,
+    key: &Key,
+    receipt: &Receipt,
+    selection: rows::Selection,
+    skip: u64,
+    length: usize,
+) -> Result<(Vec<rows::Row>, u64), Problem> {
+    let sharded::Reader {
+        server,
+        repo,
+        cancel,
+        ..
+    } = *reader;
+    match (receipt, selection) {
+        (Receipt::Ready { index, .. }, selection) => {
+            let staging = match server.dataset_indexes.cached(key).await {
+                Some(staging) => staging,
+                None => {
+                    server
+                        .dataset_indexes
+                        .load(server, repo, key, index, cancel)
+                        .await?
+                }
+            };
+            let cancel = cancel.clone();
+            Ok(tokio::task::spawn_blocking(move || {
+                db::window(
+                    &staging.path().join("rows.sqlite"),
+                    selection,
+                    skip,
+                    length,
+                    cancel,
+                )
+            })
+            .await
+            .map_err(Error::from)??)
+        }
+        // Plain rows need no counting scan, since the receipt records the total.
+        (Receipt::Columnar { root, rows }, selection @ rows::Selection::Rows) => {
+            let query = sharded::Query {
+                offset: Some(skip),
+                columns: None,
+                cursor: None,
+                length,
+            };
+            match columnar::page(reader, root, selection, query).await? {
+                rows::Page::Ready { rows: page, .. } => Ok((page, *rows)),
+                rows::Page::Pending(_) => Err(Error::Invalid.into()),
+            }
+        }
+        (Receipt::Columnar { root, .. }, selection) => {
+            columnar::window(reader, root, selection, skip, length).await
+        }
+        (Receipt::Sharded { .. } | Receipt::Failed { .. }, _) => Err(Problem::Capability),
+    }
+}
+
 async fn copy_source(
     server: &Server,
     repo: &Repository,
@@ -674,10 +806,11 @@ async fn stage(
     key: &Key,
     data: &Dataset,
     files: &[String],
+    options: Options,
     lease: &PreparationLease<'_>,
     cancel: &CancellationToken,
 ) -> Result<Prepared, Problem> {
-    let format = format(files).ok_or(Problem::Unsupported)?;
+    let (format, compression) = format(files)?;
     let mut sources = Vec::new();
     let mut size = 0u64;
     for file in files {
@@ -698,9 +831,7 @@ async fn stage(
         size = size
             .checked_add(logical)
             .filter(|value| *value <= SOURCE_BYTES)
-            .ok_or(Error::Input(
-                "Split exceeds the background source size limit",
-            ))?;
+            .ok_or(Error::Input(SOURCE_LIMIT))?;
         sources.push((path, metadata, logical));
     }
     let generated = if matches!(format, Format::Parquet) {
@@ -736,11 +867,23 @@ async fn stage(
                 .map(Prepared::Sharded);
         }
     }
-    Ok(Prepared::Staged(staging, paths, format))
+    Ok(Prepared::Staged(
+        staging,
+        paths,
+        format,
+        compression,
+        options,
+    ))
 }
 
 enum Prepared {
-    Staged(Arc<StagingDirectory>, Vec<PathBuf>, Format),
+    Staged(
+        Arc<StagingDirectory>,
+        Vec<PathBuf>,
+        Format,
+        Compression,
+        Options,
+    ),
     Sharded(dataset_jobs::Update),
 }
 
@@ -762,41 +905,58 @@ async fn prepare(
             let update = sharded::build(server, repo, &data, declaration, lease, cancel).await?;
             Ok::<_, Problem>(Prepared::Sharded(update))
         } else {
-            stage(server, repo, key, &data, split.files, lease, cancel).await
+            let options = split.options()?;
+            stage(
+                server,
+                repo,
+                key,
+                &data,
+                split.files,
+                options,
+                lease,
+                cancel,
+            )
+            .await
         }
     }
     .await;
     data.operation.finish(Ok(())).await?;
     let result = match result {
         Ok(Prepared::Sharded(update)) => Ok(update),
-        Ok(Prepared::Staged(staging, paths, format)) => {
+        Ok(Prepared::Staged(staging, paths, format, compression, options)) => {
             let directory = Arc::clone(&staging);
             let worker_cancel = cancel.clone();
             match tokio::task::spawn_blocking(move || {
-                db::build(directory.path(), &paths, format, &worker_cancel)
+                db::build(
+                    directory.path(),
+                    &paths,
+                    format,
+                    compression,
+                    &options,
+                    &worker_cancel,
+                )
             })
             .await
             .map_err(Error::from)?
             {
                 Ok(rows) => {
-                    let index =
+                    let (index, _) =
                         upload(repo, key, &staging, "rows.sqlite", INDEX_BYTES, cancel).await?;
-                    let profile =
+                    let (profile, _) =
                         upload(repo, key, &staging, "profile.json", PROFILE_BYTES, cancel).await?;
                     let parquet = if matches!(format, Format::Parquet) {
                         None
                     } else {
-                        Some(
-                            upload(
-                                repo,
-                                key,
-                                &staging,
-                                "converted.parquet",
-                                PARQUET_BYTES,
-                                cancel,
-                            )
-                            .await?,
+                        let (artifact, sha256) = upload(
+                            repo,
+                            key,
+                            &staging,
+                            "converted.parquet",
+                            PARQUET_BYTES,
+                            cancel,
                         )
+                        .await?;
+                        Some(dataset_jobs::Converted { artifact, sha256 })
                     };
                     Ok(dataset_jobs::Update::Publish(Receipt::Ready {
                         rows,

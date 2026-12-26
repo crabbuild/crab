@@ -1,5 +1,5 @@
 //! Resolve one immutable Git tree for the catalog, worker, viewer and Python source API.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crab_remote_git::{PageRequest, RemoteGitSnapshot};
 
@@ -20,6 +20,8 @@ struct Config {
     default: bool,
     data_dir: Option<String>,
     data_files: Option<Files>,
+    #[serde(flatten)]
+    options: serde_yaml::Mapping,
 }
 
 #[derive(Deserialize)]
@@ -72,29 +74,127 @@ fn configs(readme: &str) -> Result<Option<Vec<Config>>, Problem> {
     Ok(None)
 }
 
-// The datasets library gives generated data/<split>-NNNNN-of-NNNNN files
-// precedence over keyword matches, including custom splits like "holdout".
-fn shard_split(local: &str) -> Option<&str> {
-    let stem = local.strip_prefix("data/")?.rsplit_once('.')?.0;
-    let (prefix, count) = stem.rsplit_once("-of-")?;
-    let (name, ordinal) = prefix.rsplit_once('-')?;
-    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(count)
-        && digits(ordinal)
-        && name
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c == '_' || c.is_alphanumeric())))
-    .then_some(name)
+// Default data file patterns of `datasets==5.2.0` `data_files.py`. Inferred
+// configurations take splits from the first tier that matches any file and only
+// then drop unsupported files, so a tier never falls through to a later one.
+const SHARDED: &str = "data/*-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9]*.*";
+
+const SPLIT_KEYWORDS: [(&str, &[&str]); 3] = [
+    ("train", &["train", "training"]),
+    ("validation", &["validation", "valid", "dev", "val"]),
+    ("test", &["test", "testing", "eval", "evaluation"]),
+];
+
+const KEYWORD_DIRECTORIES: [&str; 4] = [
+    "**/{keyword}/**",
+    "**/{keyword}[-._ 0-9]*/**",
+    "**/*[-._ 0-9]{keyword}/**",
+    "**/*[-._ 0-9]{keyword}[-._ 0-9]*/**",
+];
+
+const KEYWORD_FILES: [&str; 2] = ["**/{keyword}[-._ 0-9]*", "**/*[-._ 0-9]{keyword}[-._ 0-9]*"];
+
+const FILES_TO_IGNORE: [&str; 6] = [
+    "README.md",
+    "config.json",
+    "dataset_info.json",
+    "dataset_infos.json",
+    "dataset_dict.json",
+    "dummy_data.zip",
+];
+
+type Tier = Vec<(&'static str, Vec<String>)>;
+
+fn tiers() -> [Tier; 5] {
+    let keywords = |bases: &[&str]| {
+        SPLIT_KEYWORDS
+            .iter()
+            .map(|(split, words)| {
+                let patterns = words
+                    .iter()
+                    .flat_map(|word| {
+                        bases
+                            .iter()
+                            .map(move |base| base.replace("{keyword}", word))
+                    })
+                    .collect();
+                (*split, patterns)
+            })
+            .collect()
+    };
+    [
+        vec![("logs", vec!["**/*.eval".into()])],
+        vec![(
+            "test",
+            vec!["**/task.toml".into(), "**/instruction.md".into()],
+        )],
+        keywords(&KEYWORD_DIRECTORIES),
+        keywords(&KEYWORD_FILES),
+        vec![("train", vec!["**".into()])],
+    ]
 }
 
-fn keyword(name: &str) -> Option<&'static str> {
-    name.split(|c: char| "-._ ".contains(c) || c.is_ascii_digit())
-        .find_map(|word| match word.to_ascii_lowercase().as_str() {
-            "train" | "training" => Some("train"),
-            "dev" | "val" | "valid" | "validation" => Some("validation"),
-            "test" | "testing" | "eval" | "evaluation" => Some("test"),
-            _ => None,
+/// Splits of an inferred configuration from paths relative to its directory,
+/// with files in pattern order and repeats, like `DataFilesList.from_patterns`.
+fn inferred<'a>(locals: &[&'a str]) -> Result<Vec<(String, Vec<&'a str>)>, Problem> {
+    let mut shards = BTreeMap::<&str, Vec<&str>>::new();
+    for &local in locals.iter().filter(|local| resolves(SHARDED, local)) {
+        let name = shard_split(local).ok_or(Problem::Layout(
+            "Name generated data/<split>-NNNNN-of-NNNNN files with letters, digits, underscores and dots.",
+        ))?;
+        shards.entry(name).or_default().push(local);
+    }
+    if !shards.is_empty() {
+        let mut splits = Vec::new();
+        for name in ["train", "validation", "test"] {
+            if let Some(files) = shards.remove(name) {
+                splits.push((name.to_owned(), files));
+            }
+        }
+        splits.extend(
+            shards
+                .into_iter()
+                .map(|(name, files)| (name.to_owned(), files)),
+        );
+        return Ok(splits);
+    }
+    for tier in tiers() {
+        let splits: Vec<_> = tier
+            .into_iter()
+            .filter_map(|(name, patterns)| {
+                let files: Vec<_> = patterns
+                    .iter()
+                    .flat_map(|pattern| {
+                        locals
+                            .iter()
+                            .copied()
+                            .filter(|local| resolves(pattern, local))
+                    })
+                    .collect();
+                (!files.is_empty()).then(|| (name.to_owned(), files))
+            })
+            .collect();
+        if !splits.is_empty() {
+            return Ok(splits);
+        }
+    }
+    Ok(Vec::new())
+}
+
+// `string_to_dict` reads the split with a greedy `(.+)` before
+// `-NNNNN-of-NNNN`, then `load_dataset` rejects names that are not `\w+(\.\w+)*`.
+fn shard_split(local: &str) -> Option<&str> {
+    let base = local.strip_prefix("data/")?.as_bytes();
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    let at = (1..base.len()).rev().find(|&i| {
+        base.get(i..i + 14).is_some_and(|tail| {
+            tail[0] == b'-' && digits(&tail[1..6]) && &tail[6..10] == b"-of-" && digits(&tail[10..])
         })
+    })?;
+    let name = local.get(5..5 + at)?;
+    name.split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c == '_' || c.is_alphanumeric()))
+        .then_some(name)
 }
 
 fn matches(pattern: &str, path: &str) -> bool {
@@ -105,16 +205,194 @@ fn matches(pattern: &str, path: &str) -> bool {
     )
 }
 
+// `resolve_pattern` drops FILES_TO_IGNORE names unless the pattern names the
+// file, and paths with more hidden parts or `__` parent directories than the
+// pattern spells out. Path and pattern share any data_dir prefix.
+fn resolves(pattern: &str, path: &str) -> bool {
+    let name = basename(path);
+    matches(pattern, path)
+        && (!FILES_TO_IGNORE.contains(&name) || basename(pattern) == name)
+        && special(parent(path)) == special(parent(pattern))
+        && hidden(path) == hidden(pattern)
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn hidden(path: &str) -> usize {
+    path.split('/')
+        .filter(|part| part.starts_with('.') && !part.bytes().all(|b| b == b'.'))
+        .count()
+}
+
+fn special(dir: &str) -> usize {
+    dir.split('/').filter(|part| part.starts_with("__")).count()
+}
+
+// `resolve_pattern` keeps a file when any suffix of its name is an allowed
+// extension, so `a.csv.gz` is CSV and `a.CSV` is not. These are the
+// `BUILDER_EXTENSIONS` of the Supported_Formats.
 fn supported(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
+    basename(path).split('.').skip(1).any(|suffix| {
         matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "parquet" | "csv" | "tsv" | "json" | "jsonl" | "ndjson"
+            suffix,
+            "parquet" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "txt" | "arrow"
         )
     })
 }
 
+// `_ALL_ALLOWED_EXTENSIONS` of `datasets==5.2.0`, which filters card
+// `data_files`. Folder formats also match in upper case. Crab keeps every file
+// `load_dataset` keeps, so a split with an unsupported format stays visible.
+const BUILDER_EXTENSIONS: &[&str] = &[
+    "csv",
+    "tsv",
+    "json",
+    "jsonl",
+    "ndjson",
+    "parquet",
+    "geoparquet",
+    "gpq",
+    "arrow",
+    "txt",
+    "conll",
+    "conllu",
+    "tar",
+    "xml",
+    "hdf5",
+    "h5",
+    "eval",
+    "toml",
+    "md",
+    "lance",
+    "tsfile",
+    "vortex",
+    "fa",
+    "fasta",
+    "fna",
+    "ffn",
+    "faa",
+    "frn",
+    "afa",
+    "gb",
+    "gbk",
+    "genbank",
+    "fq",
+    "fastq",
+    "cif",
+    "mmcif",
+    "zip",
+    "idx",
+    "manifest",
+    "txn",
+];
+
+const FOLDER_EXTENSIONS: &[&str] = &[
+    "pdb", "ent", "blp", "bmp", "dib", "bufr", "cur", "pcx", "dcx", "dds", "ps", "eps", "fit",
+    "fits", "fli", "flc", "ftc", "ftu", "gbr", "gif", "grib", "png", "apng", "jp2", "j2k", "jpc",
+    "jpf", "jpx", "j2c", "icns", "ico", "im", "iim", "tif", "tiff", "jfif", "jpe", "jpg", "jpeg",
+    "mpg", "mpeg", "msp", "pcd", "pxr", "pbm", "pgm", "ppm", "pnm", "psd", "bw", "rgb", "rgba",
+    "sgi", "ras", "tga", "icb", "vda", "vst", "webp", "wmf", "emf", "xbm", "xpm", "aiff", "au",
+    "avr", "caf", "flac", "htk", "svx", "mat4", "mat5", "mpc2k", "ogg", "paf", "pvf", "raw",
+    "rf64", "sd2", "sds", "ircam", "voc", "w64", "wav", "nist", "wavex", "wve", "xi", "mp3",
+    "opus", "3gp", "3g2", "avi", "asf", "flv", "mp4", "mov", "m4v", "mkv", "webm", "f4v", "wmv",
+    "wma", "ogm", "mxf", "nut", "glb", "gltf", "ply", "stl", "pdf", "nii",
+];
+
+fn loadable(path: &str) -> bool {
+    basename(path).split('.').skip(1).any(|suffix| {
+        BUILDER_EXTENSIONS.contains(&suffix)
+            || FOLDER_EXTENSIONS.iter().any(|ext| {
+                suffix.eq_ignore_ascii_case(ext)
+                    && (suffix == *ext || !suffix.bytes().any(|b| b.is_ascii_lowercase()))
+            })
+    })
+}
+
+// fsspec globs read classes like fnmatch: `^` is a member and a `[` without a
+// `]` in its component is literal. wildmatch negates on `^` and spans or fails
+// on such a `[`, so escape both to keep card globs matching the Hub's files.
+// wildmatch still matches bytes, so `?` and classes miss non-ASCII characters.
+fn fnmatch_classes(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        i += 1;
+        if c != '[' {
+            out.push(c);
+            continue;
+        }
+        let start = i + usize::from(chars.get(i) == Some(&'!'));
+        // A class never spans path components, and its first member may be `]`.
+        let close = chars
+            .get(start)
+            .filter(|&&c| c != '/')
+            .and_then(|_| {
+                chars[start + 1..]
+                    .iter()
+                    .position(|&c| c == ']' || c == '/')
+            })
+            .map(|at| start + 1 + at)
+            .filter(|&at| chars[at] == ']');
+        let Some(close) = close else {
+            out.push_str("\\[");
+            continue;
+        };
+        let members = &chars[start..close];
+        let mut class = String::new();
+        let push = |class: &mut String, c: char| {
+            if c == '^' {
+                class.push('\\');
+            }
+            class.push(c);
+        };
+        let mut j = 0;
+        while let Some(&member) = members.get(j) {
+            match (members.get(j + 1), members.get(j + 2)) {
+                // fnmatch drops a reversed range; wildmatch would match its start.
+                (Some('-'), Some(&end)) => {
+                    if member <= end {
+                        push(&mut class, member);
+                        class.push('-');
+                        push(&mut class, end);
+                    }
+                    j += 3;
+                }
+                _ => {
+                    push(&mut class, member);
+                    j += 1;
+                }
+            }
+        }
+        let negated = start > i;
+        out.push_str(&match (class.is_empty(), negated) {
+            // An empty fnmatch class matches nothing, or any one character when
+            // negated. wildmatch never matches `/` with a class.
+            (true, false) => "[/]".to_owned(),
+            (true, true) => "?".to_owned(),
+            (false, _) => format!("[{}{class}]", if negated { "!" } else { "" }),
+        });
+        i = close + 1;
+    }
+    out
+}
+
 fn mapping_path(dir: &str, path: &str) -> Result<String, Problem> {
+    let path = fnmatch_classes(relative(path)?);
+    Ok(if dir.is_empty() {
+        path
+    } else {
+        format!("{dir}/{path}")
+    })
+}
+
+fn relative(path: &str) -> Result<&str, Problem> {
     let path = path.strip_prefix("./").unwrap_or(path);
     if path.is_empty()
         || path.starts_with('/')
@@ -129,24 +407,21 @@ fn mapping_path(dir: &str, path: &str) -> Result<String, Problem> {
             "Use repository-relative data_files paths without parent directories or URLs.",
         ));
     }
-    Ok(if dir.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{dir}/{path}")
-    })
+    Ok(path)
 }
 
 struct Plan {
     name: String,
     dir: String,
     mappings: Vec<(String, Vec<String>)>,
+    options: serde_yaml::Mapping,
 }
 
 impl Plan {
     fn new(config: Config) -> Result<Self, Problem> {
         let dir = match config.data_dir.as_deref() {
             None | Some(".") => String::new(),
-            Some(dir) => mapping_path("", dir.trim_end_matches('/'))?,
+            Some(dir) => relative(dir.trim_end_matches('/'))?.to_owned(),
         };
         let entries = match config.data_files {
             Some(Files::Paths(path)) => vec![Mapping {
@@ -156,7 +431,7 @@ impl Plan {
             Some(Files::Splits(splits)) => splits,
             None => Vec::new(),
         };
-        let mut mappings = Vec::new();
+        let mut mappings: Vec<(String, Vec<String>)> = Vec::new();
         for entry in entries {
             let paths = match entry.path {
                 Paths::One(path) => vec![path],
@@ -166,6 +441,9 @@ impl Plan {
                 return Err(Problem::Layout(
                     "Each README split needs at least one path.",
                 ));
+            }
+            if mappings.iter().any(|(name, _)| *name == entry.split) {
+                return Err(Problem::Layout("Name each README data_files split once."));
             }
             let patterns = paths
                 .iter()
@@ -177,25 +455,48 @@ impl Plan {
             name: config.config_name,
             dir,
             mappings,
+            options: config.options,
         })
     }
 
-    fn visit(&self, folder: &str) -> bool {
-        if self.mappings.is_empty() {
-            if !self.dir.is_empty() {
-                if self.dir == folder || self.dir.starts_with(&format!("{folder}/")) {
-                    return true;
-                }
-                if !folder.starts_with(&format!("{}/", self.dir)) {
-                    return false;
-                }
-            }
-            let leaf = folder.rsplit('/').next().unwrap_or(folder);
-            return leaf == "data" || keyword(leaf).is_some();
+    /// The path relative to `data_dir`, or `None` outside it.
+    fn local<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.dir.is_empty() {
+            return Some(path);
         }
+        path.strip_prefix(self.dir.as_str())?.strip_prefix('/')
+    }
+
+    /// Whether to list `folder`, given the blob paths listed so far.
+    fn visit(&self, folder: &str, paths: &[String]) -> bool {
+        if self.mappings.is_empty() {
+            if self.dir == folder || self.dir.starts_with(&format!("{folder}/")) {
+                return true;
+            }
+            let Some(local) = self.local(folder) else {
+                return false;
+            };
+            // Default patterns spell out no hidden or `__` part, so nothing
+            // below such a directory can resolve.
+            if hidden(local) > 0 || special(local) > 0 {
+                return false;
+            }
+            // Any other tree can hold files of a keyword or `**` tier. Sharded
+            // files sit directly in `data/`, which is listed first, and decide
+            // the splits alone, so stop listing once one is found.
+            return !paths
+                .iter()
+                .filter_map(|path| self.local(path))
+                .any(|local| resolves(SHARDED, local));
+        }
+        // Hidden and `__` parts only accumulate with depth, so skip trees that
+        // already hold more than a pattern requests instead of listing them.
         self.mappings
             .iter()
             .flat_map(|(_, paths)| paths)
+            .filter(|pattern| {
+                hidden(folder) <= hidden(pattern) && special(folder) <= special(parent(pattern))
+            })
             .any(|pattern| {
                 let mut parts = pattern.split('/');
                 for component in folder.split('/') {
@@ -212,55 +513,59 @@ impl Plan {
     fn resolve(self, paths: &[String], explicit: bool) -> Result<Configuration, Problem> {
         let mut splits = Vec::new();
         if self.mappings.is_empty() {
-            let mut groups = BTreeMap::<&str, Vec<String>>::new();
-            let mut generated = BTreeMap::<&str, Vec<String>>::new();
-            let mut unnamed = Vec::new();
-            let prefix = format!("{}/", self.dir);
-            for path in paths {
-                let local = if self.dir.is_empty() {
-                    path.as_str()
-                } else if let Some(local) = path.strip_prefix(&prefix) {
-                    local
-                } else {
-                    continue;
-                };
-                if !supported(local) {
-                    continue;
-                }
-                if let Some(name) = shard_split(local) {
-                    generated.entry(name).or_default().push(path.clone());
-                } else if let Some(name) = local.split('/').find_map(keyword) {
-                    groups.entry(name).or_default().push(path.clone());
-                } else if explicit || parquet_path(local) {
-                    unnamed.push(path.clone());
-                }
+            let locals: Vec<_> = paths.iter().filter_map(|path| self.local(path)).collect();
+            let groups: Vec<(String, Vec<String>)> = inferred(&locals)?
+                .into_iter()
+                .map(|(name, files)| {
+                    let files = files
+                        .into_iter()
+                        .filter(|local| supported(local))
+                        .map(|local| {
+                            if self.dir.is_empty() {
+                                local.to_owned()
+                            } else {
+                                format!("{}/{local}", self.dir)
+                            }
+                        })
+                        .collect();
+                    (name, files)
+                })
+                .collect();
+            // load_dataset fails when any inferred split has no supported file,
+            // instead of listing the others.
+            if groups.iter().any(|(_, files)| !files.is_empty())
+                && groups.iter().any(|(_, files)| files.is_empty())
+            {
+                return Err(Problem::Layout(
+                    "An inferred split has no supported dataset files. Move other files out of split-named paths or declare configs in README.md.",
+                ));
             }
-            if !generated.is_empty() {
-                groups = generated;
-            }
-            // Unnamed files form a train split only when no split names matched.
-            if groups.is_empty() && !unnamed.is_empty() {
-                groups.insert("train", unnamed);
-            }
-            for name in ["train", "validation", "test"] {
-                if let Some(files) = groups.remove(name) {
-                    splits.push(split(name.into(), files)?);
-                }
-            }
-            for (name, files) in groups {
-                splits.push(split(name.into(), files)?);
+            for (name, files) in groups.into_iter().filter(|(_, files)| !files.is_empty()) {
+                splits.push(split(name, files)?);
             }
         } else {
             for (name, patterns) in self.mappings {
+                let missing = Problem::Layout(
+                    "A README data_files path matched no supported files. Check the glob and data_dir at this commit.",
+                );
                 let mut files = Vec::new();
                 for pattern in patterns {
                     let before = files.len();
-                    files.extend(paths.iter().filter(|path| matches(&pattern, path)).cloned());
-                    if files.len() == before {
-                        return Err(Problem::Layout(
-                            "A README data_files path matched no supported files. Check the glob and data_dir at this commit.",
-                        ));
+                    files.extend(
+                        paths
+                            .iter()
+                            .filter(|path| resolves(&pattern, path) && loadable(path))
+                            .cloned(),
+                    );
+                    // `DataFilesPatternsList.resolve` only fails for a literal
+                    // path; a glob that matches nothing adds no files.
+                    if files.len() == before && !pattern.contains(['*', '?', '[']) {
+                        return Err(missing);
                     }
+                }
+                // Crab cannot list a split without files to convert.
+                if files.is_empty() {
+                    return Err(missing);
                 }
                 splits.push(split(name, files)?);
             }
@@ -276,19 +581,17 @@ impl Plan {
         }
         Ok(Configuration {
             name: self.name,
+            options: self.options,
             splits,
         })
     }
 }
 
+// Mixed or unknown formats stay listed. `Manifest::splits` reports them as
+// `unsupported_dataset_format` instead of hiding the configuration.
 fn split(name: String, files: Vec<String>) -> Result<Split, Problem> {
     if files.len() > 128 {
         return Err(Problem::Layout(TOO_LARGE));
-    }
-    if index::format(&files).is_none() {
-        return Err(Problem::Layout(
-            "Group files in README.md by split. Each split needs one CSV, TSV, JSON or JSON Lines file, or up to 128 Parquet shards.",
-        ));
     }
     Ok(Split {
         name,
@@ -328,6 +631,19 @@ async fn text(
     ))
 }
 
+// `MetadataConfigs.get_default_config_name`: a sole configuration, one named
+// `default`, or one with `default: true` is the default, and two conflict.
+fn default_first(mut configs: Vec<Config>) -> Result<Vec<Config>, Problem> {
+    let default = |c: &Config| c.default || c.config_name == "default";
+    if configs.len() > 1 && configs.iter().filter(|c| default(c)).count() > 1 {
+        return Err(Problem::Layout(
+            "Only one README dataset configuration can be the default.",
+        ));
+    }
+    configs.sort_by_key(|c| !default(c));
+    Ok(configs)
+}
+
 pub(super) async fn resolve(
     snapshot: &RemoteGitSnapshot,
     op: &OperationContext,
@@ -336,23 +652,47 @@ pub(super) async fn resolve(
         return Manifest::parse(&raw);
     }
     let readme = text(snapshot, README, op).await?;
-    let configs = configs(readme.as_deref().unwrap_or_default())?;
+    from_readme(snapshot, op, readme.as_deref()).await
+}
+
+/// The root README.md, read once, and the layout this snapshot resolves.
+/// The outer error is a README storage failure; layout problems, including
+/// an unreadable README, stay in the inner result.
+pub(super) async fn with_card(
+    snapshot: &RemoteGitSnapshot,
+    op: &OperationContext,
+) -> Result<(Option<String>, Result<Manifest, Problem>), Problem> {
+    let readme = match text(snapshot, README, op).await {
+        Ok(readme) => Ok(readme),
+        Err(Problem::Layout(message)) => Err(message),
+        Err(problem) => return Err(problem),
+    };
+    let manifest = match (text(snapshot, MANIFEST, op).await, &readme) {
+        (Ok(Some(raw)), _) => Manifest::parse(&raw),
+        (Ok(None), Ok(readme)) => from_readme(snapshot, op, readme.as_deref()).await,
+        (Ok(None), Err(message)) => Err(Problem::Layout(message)),
+        (Err(problem), _) => Err(problem),
+    };
+    Ok((readme.ok().flatten(), manifest))
+}
+
+async fn from_readme(
+    snapshot: &RemoteGitSnapshot,
+    op: &OperationContext,
+    readme: Option<&str>,
+) -> Result<Manifest, Problem> {
+    let configs = configs(readme.unwrap_or_default())?;
     let explicit = configs.is_some();
-    let mut configs = configs.unwrap_or_else(|| {
+    let configs = configs.unwrap_or_else(|| {
         vec![Config {
             config_name: "default".into(),
             default: true,
             data_dir: None,
             data_files: None,
+            options: Default::default(),
         }]
     });
-    if configs.iter().filter(|c| c.default).count() > 1 {
-        return Err(Problem::Layout(
-            "Only one README dataset configuration can be the default.",
-        ));
-    }
-    configs.sort_by_key(|c| (!c.default, c.config_name != "default"));
-    let plans = configs
+    let plans = default_first(configs)?
         .into_iter()
         .map(Plan::new)
         .collect::<Result<Vec<_>, _>>()?;
@@ -367,13 +707,17 @@ pub(super) async fn resolve(
         return Err(Problem::Layout(TOO_LARGE));
     }
 
-    // Only open relevant Git trees. Discovery runs on ordinary repositories too,
-    // so never stat each data blob or recursively traverse unrelated directories.
-    let mut pending = vec![GitPath::root()];
+    // Discovery runs on ordinary repositories too, so never stat a data blob and
+    // list at most 32 trees. Plans decide at dequeue time, after earlier
+    // listings, so a sharded `data/` stops further listing for inferred plans.
+    let mut pending = VecDeque::from([(GitPath::root(), String::new())]);
     let mut directories = 0;
     let mut paths = Vec::new();
     let mut remaining = 5000;
-    while let Some(dir) = pending.pop() {
+    while let Some((dir, folder)) = pending.pop_front() {
+        if !folder.is_empty() && !plans.iter().any(|p| p.visit(&folder, &paths)) {
+            continue;
+        }
         directories += 1;
         if directories > 32 || remaining == 0 {
             return Err(Problem::Layout(TOO_LARGE));
@@ -386,15 +730,16 @@ pub(super) async fn resolve(
         }
         remaining -= page.items.len();
         for entry in page.items {
-            let Ok(path) = std::str::from_utf8(entry.path.as_bytes()) else {
+            let Ok(path) = std::str::from_utf8(entry.path.as_bytes()).map(str::to_owned) else {
                 continue;
             };
-            if path.split('/').any(|s| s.starts_with('.')) {
-                continue;
-            }
             match entry.kind {
-                EntryKind::Tree if plans.iter().any(|p| p.visit(path)) => pending.push(entry.path),
-                EntryKind::Blob if explicit || supported(path) => paths.push(path.to_owned()),
+                EntryKind::Tree if basename(&path) == "data" => {
+                    pending.push_front((entry.path, path))
+                }
+                EntryKind::Tree => pending.push_back((entry.path, path)),
+                // Tier selection sees unsupported files too; resolve filters them.
+                EntryKind::Blob => paths.push(path),
                 _ => (),
             }
         }
@@ -418,72 +763,5 @@ pub(super) async fn resolve(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn readme_patterns_preserve_declared_order_within_a_config() {
-        let yaml = "---\r\nconfigs:\r\n- config_name: en\r\n  data_dir: reviews\r\n  data_files:\r\n  - split: holdout\r\n    path: [last.parquet, 'test/*.parquet']\r\n---\r\n# Card";
-        let plan = Plan::new(configs(yaml).unwrap().unwrap().remove(0)).unwrap();
-        assert!(plan.visit("reviews/test"));
-        assert!(!plan.visit("reviews/private"));
-        let paths = [
-            "reviews/test/a.parquet",
-            "reviews/test/b.parquet",
-            "reviews/last.parquet",
-        ]
-        .map(String::from);
-        let config = plan.resolve(&paths, true).unwrap();
-        let Source::Inline(ref source) = config.splits[0].source else {
-            panic!("expected inline files")
-        };
-        assert_eq!(
-            source.files,
-            [paths[2].clone(), paths[0].clone(), paths[1].clone()]
-        );
-    }
-
-    #[test]
-    fn generated_shards_preserve_custom_splits_and_ignore_other_files() {
-        let plan = Plan {
-            name: "default".into(),
-            dir: String::new(),
-            mappings: Vec::new(),
-        };
-        let files = [
-            "data/holdout-00000-of-00001.parquet",
-            "data/train-00000-of-00001.parquet",
-            "test.json",
-        ]
-        .map(String::from);
-        let config = plan.resolve(&files, false).unwrap();
-        assert_eq!(
-            config
-                .splits
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            ["train", "holdout"]
-        );
-    }
-
-    #[test]
-    fn invalid_explicit_mappings_never_infer_a_different_split() {
-        for mapping in [
-            "../train.csv",
-            "https://example.org/train.csv",
-            "missing-*.csv",
-            "[]",
-        ] {
-            let yaml =
-                format!("---\nconfigs:\n- config_name: default\n  data_files: {mapping}\n---");
-            let cfg = configs(&yaml).unwrap().unwrap().remove(0);
-            assert!(
-                Plan::new(cfg)
-                    .and_then(|p| p.resolve(&["train.csv".into()], true))
-                    .is_err(),
-                "{mapping}"
-            );
-        }
-    }
-}
+#[path = "discovery_tests.rs"]
+mod tests;
