@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertCircleIcon, RotateCwIcon } from "lucide-react";
+import { AlertCircleIcon, RotateCwIcon, ArrowDown, Search } from "lucide-react";
 import { endpoint, type Repository } from "@/lib/api";
 import { RequestWidget } from "@/components/request/result";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { OverlayVisibility } from "@/components/ui/use-overlay-state";
 import { Spinner } from "@/components/ui/spinner";
@@ -10,7 +11,8 @@ import { ActivityItem } from "./activity";
 import { CommentCard } from "./comment";
 import { ReviewCard } from "./review";
 import { useConversation } from "./history";
-import { entryId, entryKey, type Comment } from "./model";
+import { useCommentVisibility } from "./comment-visibility";
+import { entryId, entryKey, type Comment, type Entry } from "./model";
 import { useContributionFocus, useDiscussionPermalink } from "../permalink";
 import { useMutation } from "../mutations";
 
@@ -18,6 +20,7 @@ const filters = [
   ["all", "All"],
   ["comment", "Comments"],
   ["review", "Reviews"],
+  ["decision", "Decisions"],
   ["activity", "Activity"],
 ] as const;
 const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "long" });
@@ -90,12 +93,52 @@ export function Conversation({
   const history = useConversation(repo, target, focus, active);
   const isPull = target.startsWith("pulls/");
   const [filter, setFilter] = useState<(typeof filters)[number][0]>("all");
-  useEffect(() => setFilter("all"), [focus?.id, target]);
+  const [query, setQuery] = useState("");
+  const visibility = useCommentVisibility();
+  function resetFilters() {
+    setFilter("all");
+    setQuery("");
+  }
+  useEffect(resetFilters, [focus?.id, target]);
   const loaded = history.entries.filter((entry) =>
     history.window.has(entryKey(entry)),
   );
-  const matches = (kind: string) =>
-    !isPull || filter === "all" || filter === kind;
+  const term = query.trim().toLowerCase();
+  function includesTerm(entry: Entry) {
+    if (!term) return true;
+    const author =
+      entry.kind === "activity" ? entry.value.actor : entry.value.author;
+    const values = [author.name, author.profile?.handle];
+    if (entry.kind === "activity") {
+      values.push(
+        entry.value.action.kind.replaceAll("_", " "),
+        entry.value.title,
+      );
+    } else {
+      const path = `${target}/${entry.kind}s/${entry.value.number}`;
+      if (!visibility.current(path, entry.value.minimization)?.reason)
+        values.push(entry.value.body);
+      if (entry.kind === "review")
+        values.push(
+          entry.value.state.replaceAll("_", " "),
+          entry.value.commit_oid,
+        );
+    }
+    return values.some((value) => value?.toLowerCase().includes(term));
+  }
+  function matches(entry: Entry, kind: typeof filter) {
+    if (kind === "decision")
+      return (
+        entry.kind === "review" &&
+        (entry.value.state === "approved" ||
+          entry.value.state === "changes_requested")
+      );
+    return kind === "all" || kind === entry.kind;
+  }
+  const results = loaded.filter(includesTerm);
+  const visible = results.filter((entry) => matches(entry, filter));
+  const visibleKeys = new Set(visible.map(entryKey));
+  const latest = visible.at(-1);
   let previousDay = "";
   const continuation = useRef<HTMLHeadingElement>(null);
   const paging = useRef(false);
@@ -109,9 +152,7 @@ export function Conversation({
     !history.loading &&
     history.entries.some(
       (entry) =>
-        matches(entry.kind) &&
-        history.window.has(entryKey(entry)) &&
-        entryId(entry) === focus?.id,
+        visibleKeys.has(entryKey(entry)) && entryId(entry) === focus?.id,
     );
   useContributionFocus(focus?.id, ready);
   const observed = useRef({ revision, liveRevision });
@@ -161,12 +202,54 @@ export function Conversation({
               >
                 {label}{" "}
                 <span className="pull-tab-count">
-                  {value === "all"
-                    ? loaded.length
-                    : loaded.filter((entry) => entry.kind === value).length}
+                  {results.filter((entry) => matches(entry, value)).length}
                 </span>
               </Button>
             ))}
+            <div className="ml-auto flex min-w-0 flex-1 basis-64 items-center gap-1">
+              <div className="relative min-w-0 flex-1">
+                <Search
+                  className="absolute top-2 left-2 size-4 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <Input
+                  type="search"
+                  className="pl-8"
+                  aria-label="Search loaded timeline"
+                  placeholder="Text, author or commit"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") setQuery("");
+                  }}
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!latest}
+                title="Jump to latest visible entry"
+                onClick={() => {
+                  if (!latest) return;
+                  const card = document.getElementById(entryId(latest));
+                  card?.scrollIntoView({ block: "center" });
+                  card?.focus({ preventScroll: true });
+                }}
+              >
+                <ArrowDown aria-hidden="true" />
+                Latest
+              </Button>
+            </div>
+            {term && (
+              <div className="flex w-full items-center gap-2 text-sm text-muted-foreground">
+                <span role="status">
+                  {visible.length} of {loaded.length} loaded entries
+                </span>
+                <Button size="sm" variant="link" onClick={resetFilters}>
+                  Clear search and filters
+                </Button>
+              </div>
+            )}
             {(history.older || history.newer) && (
               <span className="ml-2 text-xs text-muted-foreground">
                 Loaded entries only
@@ -224,23 +307,26 @@ export function Conversation({
             </AlertDescription>
           </Alert>
         )}
-        {isPull &&
-          !history.loading &&
-          loaded.length > 0 &&
-          !loaded.some((entry) => matches(entry.kind)) && (
-            <p role="status" className="text-sm text-muted-foreground">
-              No{" "}
-              {filters.find(([value]) => value === filter)?.[1].toLowerCase()}{" "}
-              in this part of the timeline.
-            </p>
-          )}
+        {isPull && !history.loading && loaded.length > 0 && !visible.length && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {term ? (
+              "No matching entries in this part of the timeline."
+            ) : (
+              <>
+                No{" "}
+                {filters.find(([value]) => value === filter)?.[1].toLowerCase()}{" "}
+                in this part of the timeline.
+              </>
+            )}
+          </p>
+        )}
         <ol
           className="conversation-events discussion-thread pull-timeline"
           aria-label="Conversation, oldest first"
         >
           {history.entries.map((entry) => {
             const key = entryKey(entry),
-              hidden = !history.window.has(key) || !matches(entry.kind);
+              hidden = !visibleKeys.has(key);
             const day =
               isPull && !hidden ? dayFormat.format(entry.value.created_at) : "";
             const heading = day && day !== previousDay && (
@@ -335,7 +421,7 @@ export function Conversation({
         )}
         {history.initialized &&
           children(history.loading, (comment) => {
-            setFilter("all");
+            resetFilters();
             history.posted(comment);
           })}
       </section>

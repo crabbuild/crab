@@ -185,3 +185,61 @@ test("workspace search shares its query, sort, and scope across pages", async ({
     390,
   );
 });
+
+test("review queues remember pins and wake snoozed requests on the next PR update", async ({
+  page,
+}) => {
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: { authenticated: true, mode: "local", user: null, csrf: "fixture" },
+    }),
+  );
+  let updated = 1_700_000_000_000;
+  await page.route("**/api/personal-work?**", (route) =>
+    route.fulfill({
+      json: {
+        items: ["First", "Second"].map((title, index) => ({
+          repository: {
+            id: "00000000-0000-4000-8000-00000000000a",
+            owner: "team",
+            name: "demo",
+          },
+          kind: "pull",
+          title,
+          number: index + 1,
+          draft: false,
+          state: "open",
+          created_at: 1_700_000_000_000,
+          updated_at: updated + index,
+        })),
+        next: null,
+      },
+    }),
+  );
+  await page.goto("/-/work?kind=pull&relation=review_requested&state=open");
+  const rows = page
+    .getByRole("list", { name: "Matching work" })
+    .getByRole("listitem");
+  await expect(rows.first()).toContainText("Second");
+  await page.getByRole("button", { name: "Pin First" }).click();
+  await page.reload();
+  await expect(rows.first()).toContainText("First");
+  await page
+    .getByRole("button", { name: "Snooze until updated Second" })
+    .click();
+  await expect(rows).toHaveCount(1);
+  await page.reload();
+  await page.getByRole("button", { name: "Snoozed 1" }).click();
+  await expect(rows.first()).toContainText("Second");
+  await page.getByRole("button", { name: "Restore Second" }).click();
+  await page.getByRole("button", { name: "Active 2" }).click();
+  await page
+    .getByRole("button", { name: "Snooze until updated Second" })
+    .click();
+  updated += 1000;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  await page.getByRole("button", { name: "Pinned 1" }).click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("First");
+});

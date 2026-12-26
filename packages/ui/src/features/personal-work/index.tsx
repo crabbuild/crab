@@ -4,6 +4,7 @@ import { inboxHref } from "../notifications/filters";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import { useRequest } from "@/lib/api";
+import { useReviewQueue } from "./review-queue";
 import { WorkResults, type Kind, type WorkPage } from "./results";
 
 type State = "open" | "closed" | "all";
@@ -60,23 +61,20 @@ export function PersonalWork({ url }: { url: URL }) {
   const [oldest, setOldest] = useState(false);
   const page = result.data;
   const term = search.trim().toLowerCase();
-  const items =
+  const matches =
     review && page
-      ? page.items
-          .filter(({ repository, number, title, author }) =>
-            [
-              repository.owner + "/" + repository.name,
-              "#" + number,
-              title,
-              author?.name,
-              author?.profile?.handle,
-            ].some((value) => value?.toLowerCase().includes(term)),
-          )
-          .sort((a, b) =>
-            oldest ? a.updated_at - b.updated_at : b.updated_at - a.updated_at,
-          )
-      : undefined;
-  const repositories = new Set(items?.map((item) => item.repository.id)).size;
+      ? page.items.filter(({ repository, number, title, author }) =>
+          [
+            repository.owner + "/" + repository.name,
+            "#" + number,
+            title,
+            author?.name,
+            author?.profile?.handle,
+          ].some((value) => value?.toLowerCase().includes(term)),
+        )
+      : [];
+  const { visible, controls, actions, queue } = useReviewQueue(matches, oldest);
+  const repositories = new Set(visible.map((item) => item.repository.id)).size;
   return (
     <section
       className="mx-auto grid w-full min-w-0 max-w-5xl gap-5 p-4 md:p-6"
@@ -200,8 +198,9 @@ export function PersonalWork({ url }: { url: URL }) {
                   {oldest ? "↑ Least recently updated" : "↓ Recently updated"}
                 </Button>
               </div>
+              {controls}
               <p className="text-sm text-muted-foreground" role="status">
-                {items?.length} of {page.items.length} outstanding on this page
+                {visible.length} of {page.items.length} outstanding on this page
                 · {repositories}{" "}
                 {repositories === 1 ? "repository" : "repositories"}
               </p>
@@ -210,17 +209,21 @@ export function PersonalWork({ url }: { url: URL }) {
         </section>
       )}
       <WorkResults
-        review={review}
+        reviewActions={review ? actions : undefined}
         sort={review ? "updated" : "created"}
         result={
-          items && page ? { ...result, data: { ...page, items } } : result
+          review && page
+            ? { ...result, data: { ...page, items: visible } }
+            : result
         }
         after={after}
         href={(cursor) => href(filter, cursor)}
         emptyMessage={
           review
             ? page?.items.length
-              ? "No requests match this filter."
+              ? !matches.length
+                ? "No requests match this filter."
+                : "No " + queue.toLowerCase() + " requests on this page."
               : "No outstanding review requests."
             : kind === "pull"
               ? "No matching pull requests."

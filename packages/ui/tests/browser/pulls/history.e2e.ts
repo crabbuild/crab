@@ -655,3 +655,27 @@ test("unresolved links skip resolved comments and wrap around the loaded threads
   await next.click();
   await expect(page.locator("#review-thread-1")).toBeFocused();
 });
+
+test("timeline search combines decisions, author and commit filters without fetching history", async ({
+  page,
+}) => {
+  const model = await historyFixture(page);
+  await page.goto("/team/project/pull/1");
+  const input = page.getByRole("searchbox", { name: "Search loaded timeline" });
+  await expect(input).toBeVisible();
+  const reads = model.reads.length;
+  const cards = page.locator(".pull-timeline article:visible");
+  await input.fill("ALICE");
+  await expect(cards).toHaveCount(15);
+  await page.getByRole("button", { name: /^Decisions/ }).click();
+  await expect(cards).toHaveCount(0);
+  await input.fill("bbbbbbb");
+  await expect(cards).toHaveCount(15);
+  await input.fill("Submitted review 65");
+  await expect(cards).toHaveCount(1);
+  await page.getByRole("button", { name: "Latest", exact: true }).click();
+  await expect(page.locator("#pullrequestreview-65")).toBeFocused();
+  await page.getByRole("button", { name: "Clear search and filters" }).click();
+  await expect(cards).toHaveCount(30);
+  expect(model.reads).toHaveLength(reads);
+});

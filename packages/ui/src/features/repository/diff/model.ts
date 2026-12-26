@@ -39,13 +39,14 @@ export interface DiffReviewFileSummary {
 
 export interface DiffTarget {
   pathHex: string;
-  thread: number;
+  thread?: number;
 }
 
 export interface DiffReviewState {
   preferenceScope: string;
   threads: InlineDiffThread[];
   target?: DiffTarget;
+  initialUnviewed?: boolean;
   isViewed?: (file: Change) => boolean;
   viewedVersion?: string;
   markViewed?: (file: Change, viewed: boolean) => Promise<boolean>;

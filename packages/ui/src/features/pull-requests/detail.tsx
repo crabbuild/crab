@@ -130,6 +130,7 @@ export function PullDetail({
   const reviewButton = useRef<HTMLButtonElement>(null);
   const [reviewDraft, setReviewDraft] = useState<ReviewDraft>();
   const [mergeJumpTick, setMergeJumpTick] = useState(0);
+  const [inspecting, setInspecting] = useState(false);
   const [reviewProgress, setReviewProgress] = useState<string>();
   const [filesCount, setFilesCount] = useState<number>();
   const [commitsCount, setCommitsCount] = useState<string>();
@@ -240,6 +241,7 @@ export function PullDetail({
   const canShowStack = data.state === "open" && !!data.head_ref;
   const checksCount = data.merge_requirements.checks.length;
   const canShowDescriptionDrawer =
+    !inspecting &&
     tab === "files" &&
     !publicReader &&
     !linkedThread &&
@@ -270,6 +272,7 @@ export function PullDetail({
     conversationLock?.lock?.can_post === false;
   const reviewAction =
     tab === "files" &&
+    !inspecting &&
     !publicReader &&
     (reviewDraft?.attempt ||
       (data.branches_available && data.state === "open" && !repo.archived)) ? (
@@ -545,6 +548,9 @@ export function PullDetail({
                   <span>Description</span>
                 </Button>
               )}
+              {inspecting && tab === "files" && (
+                <Badge variant="secondary">Read-only comparison</Badge>
+              )}
               {reviewAction}
             </PullActionBar>
           )}
@@ -646,6 +652,7 @@ export function PullDetail({
                       pendingComments={pendingComments}
                       onFilesCount={setFilesCount}
                       onProgress={setReviewProgress}
+                      onInspect={setInspecting}
                       showDescriptionPanel={showDescriptionPanel}
                       onCloseDescriptionPanel={() =>
                         setShowDescriptionPanel(false)

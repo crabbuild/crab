@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   CommentIcon,
   GitMergeIcon,
@@ -35,9 +36,9 @@ export type WorkPage = { items: WorkItem[]; next: string | null };
 function WorkRow({
   item,
   sort,
-  review,
+  reviewActions,
 }: {
-  review?: boolean;
+  reviewActions?: (item: WorkItem) => ReactNode;
   item: WorkItem;
   sort: WorkSort;
 }) {
@@ -117,7 +118,8 @@ function WorkRow({
             </>
           )}
         </p>
-        {review && (
+        {reviewActions?.(item)}
+        {reviewActions && (
           <Button asChild variant="outline" size="sm">
             <Link
               href={repoHref(repository, {
@@ -149,7 +151,7 @@ export function WorkResults({
   after,
   href,
   emptyMessage,
-  review,
+  reviewActions,
   sort = "created",
 }: {
   result: ReturnType<typeof useRequest<WorkPage>>;
@@ -157,7 +159,7 @@ export function WorkResults({
   href: (after?: string) => string;
   emptyMessage: string;
   sort?: WorkSort;
-  review?: boolean;
+  reviewActions?: (item: WorkItem) => ReactNode;
 }) {
   return (
     <>
@@ -173,7 +175,7 @@ export function WorkResults({
                   <WorkRow
                     key={`${item.repository.id}:${item.kind}:${item.number}`}
                     sort={sort}
-                    review={review}
+                    reviewActions={reviewActions}
                     item={item}
                   />
                 ))}

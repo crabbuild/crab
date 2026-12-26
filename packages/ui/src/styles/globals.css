@@ -1707,6 +1707,10 @@ html:has(.change-workspace-full) {
   margin-top: --spacing(6);
   scroll-margin-top: --spacing(4);
 }
+.change-workspace-full .diff-panel:focus {
+  outline: 2px solid var(--info);
+  outline-offset: -2px;
+}
 .change-workspace-full .diff-panel,
 .change-workspace-full [data-thread-number] {
   scroll-margin-top: calc(var(--pull-context-h, 45px) + 64px);

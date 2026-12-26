@@ -617,3 +617,193 @@ test("the file header can reveal a conversation again after collapsing the diff"
     await expect(page.locator("#review-thread-1")).toBeFocused();
   }
 });
+
+test("incremental review finds my earlier review and resumes only the updated PR files", async ({
+  page,
+}) => {
+  const { fixture, changes } = await setupMultiFilePull(page, [
+    "src/app.ts",
+    "docs/help.md",
+    "tests/app.ts",
+  ]);
+  const old = "1".repeat(40);
+  let comparisons = 0;
+  await page.route("**/pulls/1/reviews?**", (route) => {
+    const mine =
+      new URL(route.request().url()).searchParams.get("before") === "50";
+    return route.fulfill({
+      json: {
+        head_oid: fixture.lifecycle.head,
+        next: mine ? null : 50,
+        items: [
+          {
+            can_edit: mine,
+            commit_oid: mine ? old : fixture.lifecycle.head,
+            created_at: 1_700_000_000_000,
+          },
+        ],
+      },
+    });
+  });
+  await page.route("**/project/changes?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("base") !== old) return route.fallback();
+    comparisons++;
+    return route.fulfill({
+      json: {
+        base: old,
+        base_tip: old,
+        commit: fixture.lifecycle.head,
+        changes: [changes[0]],
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1/files");
+  const panels = page.locator(".diff-panel");
+  await expect(panels).toHaveCount(3);
+  await page.getByRole("button", { name: "Since my last review" }).click();
+  await page.getByRole("button", { name: "Check older reviews" }).click();
+  await expect(panels).toHaveCount(1);
+  expect(comparisons).toBe(1);
+  await expect(
+    page.getByRole("button", { name: "Review changes", exact: true }),
+  ).toBeHidden();
+  await expect(page.getByRole("checkbox", { name: /Viewed src/ })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("link", { name: /View discussion/ }),
+  ).toHaveAttribute("href", /files\?thread=1$/);
+  await page.getByRole("button", { name: "Resume review (1)" }).click();
+  await expect(
+    page.getByRole("button", { name: "Review changes", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("checkbox", { name: "Viewed src/app.ts" }).click();
+  await expect(
+    page.getByText("1 of 3 files viewed", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "All changes", exact: true }).click();
+  await expect(panels).toHaveCount(3);
+  await expect(
+    page.getByRole("checkbox", { name: "Viewed src/app.ts" }),
+  ).toBeChecked();
+});
+
+test("incremental review retains the previous visit after refresh and never substitutes a shared ancestor", async ({
+  page,
+}) => {
+  const { fixture, changes } = await setupMultiFilePull(page, [
+    "src/app.ts",
+    "docs/help.md",
+  ]);
+  const old = fixture.lifecycle.head;
+  await page.goto("/team/project/pull/1/files");
+  const visit = page.getByRole("button", {
+    name: "Since last visit",
+    exact: true,
+  });
+  await visit.click();
+  await expect(page.getByText(/No earlier revision recorded/)).toBeVisible();
+  fixture.lifecycle.head = "2".repeat(40);
+  await page.reload();
+  await expect(page.getByText(/New since last visit/)).toBeVisible();
+  await page.reload();
+  let attempts = 0;
+  await page.route("**/project/changes?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("base") !== old || params.has("merge_base"))
+      return route.fallback();
+    if (++attempts === 1)
+      return route.fulfill({
+        status: 404,
+        json: { message: "Commit unavailable" },
+      });
+    return route.fulfill({
+      json: {
+        base: old,
+        commit: fixture.lifecycle.head,
+        changes: [changes[1]],
+      },
+    });
+  });
+  await visit.click();
+  await expect(page.getByText(/History changed/)).toBeVisible();
+  await expect(page.getByText(/Could not compare/)).toBeVisible();
+  await expect(page.locator(".diff-panel")).toHaveCount(0);
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator(".diff-panel h4")).toHaveText("docs/help.md");
+});
+
+test("incremental review isolates the selected commit using its first parent", async ({
+  page,
+}) => {
+  const { fixture, changes } = await setupMultiFilePull(page, [
+    "src/app.ts",
+    "docs/help.md",
+  ]);
+  await page.route("**/project/changes?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.has("merge_base")) return route.fallback();
+    expect(params.get("base")).toBe(fixture.pull().base_oid);
+    expect(params.get("rev")).toBe(fixture.lifecycle.head);
+    return route.fulfill({
+      json: {
+        base: fixture.pull().base_oid,
+        commit: fixture.lifecycle.head,
+        changes: [changes[0]],
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1/files");
+  await page.getByRole("button", { name: "Compare revisions" }).click();
+  await page.getByRole("combobox", { name: "Compare from" }).click();
+  await page.getByRole("option", { name: /first parent/ }).click();
+  await page.getByRole("button", { name: "Compare", exact: true }).click();
+  await expect(page.locator(".diff-panel h4")).toHaveText("src/app.ts");
+  await page.getByRole("button", { name: "Back to current PR" }).click();
+  await expect(page.locator(".diff-panel")).toHaveCount(2);
+});
+
+test("change overview groups paths on demand and opens a file beyond the first batch", async ({
+  page,
+}) => {
+  const paths = [
+    ...Array.from({ length: 43 }, (_, i) => "src/source-" + i + ".ts"),
+    "docs/guide.md",
+    "tests/source.test.ts",
+    "Cargo.lock",
+  ];
+  await setupMultiFilePull(page, paths, { withThreadOnFirst: false });
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/project/changes?")) reads.push(request.url());
+  });
+  await page.goto("/team/project/pull/1");
+  const overview = page.getByRole("button", { name: "Change overview" });
+  await expect(overview).toBeVisible();
+  expect(reads).toHaveLength(0);
+  await overview.click();
+  const categories = page.getByRole("group", {
+    name: "Filter files by path category",
+  });
+  await expect(
+    categories.getByRole("button", { name: "Source 43" }),
+  ).toBeVisible();
+  await categories.getByRole("button", { name: "Tests 1" }).click();
+  await expect(page.getByRole("link", { name: /docs\/guide.md/ })).toHaveCount(
+    0,
+  );
+  expect(reads).toHaveLength(1);
+  await page.getByRole("link", { name: /tests\/source.test.ts/ }).click();
+  await expect(page).toHaveURL(/\/files#changed-file-/);
+  await expect(
+    page.locator('[data-change-path="tests/source.test.ts"]'),
+  ).toBeFocused();
+  await page.keyboard.press("j");
+  await expect(
+    page.locator('[data-change-path="tests/source.test.ts"]'),
+  ).not.toBeFocused();
+  await expect(
+    page.locator('[data-change-path="Cargo.lock"]'),
+  ).toBeInViewport();
+});
