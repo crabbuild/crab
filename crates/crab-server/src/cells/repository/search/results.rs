@@ -1,6 +1,10 @@
 use super::index::{self, Labelled, Page, SearchInput};
 use crate::cells::application::{Read, Transaction};
-use crate::cells::repository::{IssueSummary, PullSummary, collaboration::SubjectKind};
+use crate::cells::repository::{
+    IssueSummary, PullSummary,
+    collaboration::{SubjectKind, lifecycle::LifecycleStatus},
+    projects,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -31,13 +35,19 @@ impl Read for ListDiscussions {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        // Project preparation is independent of discussion search. Omit
+        // relationships during migration and for public read-only access.
+        let include_hierarchy = !input.public_reader
+            && projects::preparation::GetState::execute(context, ())? == LifecycleStatus::Ready;
         index::page(
             context,
             input,
             None,
             |context, subject, metrics| match subject.kind {
-                SubjectKind::Issue => IssueSummary::load(context, subject.number, metrics)
-                    .map(DiscussionSummary::Issue),
+                SubjectKind::Issue => {
+                    IssueSummary::load(context, subject.number, metrics, include_hierarchy)
+                        .map(DiscussionSummary::Issue)
+                }
                 SubjectKind::Pull => {
                     PullSummary::load(context, subject.number, metrics).map(DiscussionSummary::Pull)
                 }

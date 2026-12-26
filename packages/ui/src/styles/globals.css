@@ -4679,11 +4679,11 @@ body:has([data-discussion-filter]) {
   align-self: center;
   gap: --spacing(1);
 }
-.issue-list[data-pulls] li:has(.issue-link:focus-visible) {
+.issue-list li:has(.issue-link:focus-visible) {
   background: color-mix(in srgb, var(--info) 6%, transparent);
   box-shadow: inset 3px 0 var(--info);
 }
-.pull-tree-lines {
+.discussion-tree-lines {
   position: relative;
   display: flex;
   align-self: stretch;
@@ -4693,29 +4693,29 @@ body:has([data-discussion-filter]) {
   pointer-events: none;
   --joint: calc(var(--row-y) + var(--discussion-title-line) / 2);
 }
-.pull-tree-lines > span {
+.discussion-tree-lines > span {
   position: relative;
   width: var(--indent);
 }
-.pull-tree-lines > [data-more]::before,
-.pull-tree-lines > :last-child::after,
-.pull-tree-lines[data-children]::after {
+.discussion-tree-lines > [data-more]::before,
+.discussion-tree-lines > :last-child::after,
+.discussion-tree-lines[data-children]::after {
   content: "";
   border-inline-start: 1px solid var(--input);
 }
-.pull-tree-lines > [data-more]::before,
-.pull-tree-lines > :last-child::after {
+.discussion-tree-lines > [data-more]::before,
+.discussion-tree-lines > :last-child::after {
   position: absolute;
   inset-block: 0;
   inset-inline-start: --spacing(2);
 }
-.pull-tree-lines > :last-child::after {
+.discussion-tree-lines > :last-child::after {
   height: var(--joint);
   width: calc(var(--indent) - --spacing(3));
   border-bottom: 1px solid var(--input);
   border-end-start-radius: var(--radius-md);
 }
-.pull-tree-lines[data-children]::after {
+.discussion-tree-lines[data-children]::after {
   position: absolute;
   inset-inline-start: calc(100% + --spacing(2));
   top: calc(var(--joint) + --spacing(3));
@@ -4723,7 +4723,7 @@ body:has([data-discussion-filter]) {
 }
 
 @container discussion-list (max-width: 40rem) {
-  .issue-list[data-pulls] li {
+  .issue-list li {
     --indent: --spacing(5);
   }
   .issue-list[data-pulls] .discussion-row-main {
@@ -4755,7 +4755,7 @@ body:has([data-discussion-filter]) {
     align-items: center;
     overflow: hidden;
   }
-  .issue-list[data-density="compact"] .pull-tree-lines {
+  .issue-list[data-density="compact"] .discussion-tree-lines {
     --joint: 50%;
   }
 }
@@ -11730,25 +11730,27 @@ html:has(.mobile-file-tree[data-state="open"]) {
 .project-sub-issues {
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: --spacing(4);
   margin-block: --spacing(5);
+  font-size: var(--text-sm);
+  container-type: inline-size;
 }
 .project-sub-issues header,
-.project-sub-issues header > div,
-.project-parent-row {
+.project-sub-issues header > div {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: --spacing(2.5);
+  gap: --spacing(2);
 }
 .project-sub-issues header {
-  margin-bottom: --spacing(4);
+  justify-content: space-between;
+  padding: --spacing(2.5) --spacing(4);
+  background: var(--muted);
+  border-radius: var(--radius) var(--radius) 0 0;
 }
 .project-sub-issues .notice {
   min-height: 0;
-  padding: --spacing(2) 0;
+  padding: --spacing(3);
   justify-content: flex-start;
-  text-align: left;
   font-size: var(--text-sm);
   color: var(--muted-foreground);
 }
@@ -11760,27 +11762,32 @@ html:has(.mobile-file-tree[data-state="open"]) {
   width: 16px;
   height: 16px;
 }
-.project-parent-row {
-  font-size: var(--text-xs);
-  flex-wrap: wrap;
-  margin-bottom: --spacing(2.5);
-}
 .project-sub-issues ul {
   list-style: none;
   padding: 0;
   margin: 0;
 }
-.project-sub-issues li {
+.issue-tree-row {
+  --row-y: --spacing(2);
+  --row-gap: --spacing(2);
+  --indent: clamp(1rem, 5cqi, 1.75rem);
+  --discussion-title-line: 1.75rem;
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: --spacing(4);
-  padding: --spacing(3) 0;
+  align-items: flex-start;
+  gap: var(--row-gap);
+  padding: var(--row-y) --spacing(3);
   border-top: 1px solid var(--border);
 }
-.project-sub-issues li a {
-  min-width: 0;
-  overflow-wrap: anywhere;
+.issue-tree-row > .issue-status-icon {
+  margin-top: --spacing(1.5);
+}
+.issue-tree-row > a,
+.issue-tree-row > [data-slot="badge"] {
+  margin-top: --spacing(1);
+}
+.issue-tree-row:has([aria-current]) {
+  background: color-mix(in srgb, var(--info) 6%, transparent);
+  box-shadow: inset 3px 0 var(--info);
 }
 @container project-items (width < 800px) {
   .project-table,
@@ -11899,9 +11906,6 @@ html:has(.mobile-file-tree[data-state="open"]) {
   }
   .project-roadmap-controls {
     align-items: flex-start;
-    flex-wrap: wrap;
-  }
-  .project-sub-issues > header {
     flex-wrap: wrap;
   }
 }

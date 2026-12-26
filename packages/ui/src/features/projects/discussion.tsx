@@ -1,3 +1,5 @@
+import { IssuePath, SubIssue, type Tree } from "@/features/issues/hierarchy";
+import type { Issue } from "@/features/issues/model";
 import { Progress } from "@/components/ui/progress";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -32,7 +34,6 @@ import { WorkPicker } from "./item";
 import {
   blankItem,
   projectHref,
-  workHref,
   type Work,
   type Project,
   type Item,
@@ -240,22 +241,22 @@ function AddMembership({
     </Dialog>
   );
 }
-interface Tree {
-  parent: Work | null;
-  version: number;
-  progress: { total: number; closed: number };
-  children: Work[];
-  order_token?: string;
-}
+
 export function SubIssues({
   repo,
-  number,
+  issue,
+  refresh,
 }: {
   repo: Repository;
-  number: number;
+  issue: Issue;
+  refresh: number;
 }) {
+  const { number } = issue;
   const resource = useRequest<{ hierarchy: Tree; can_manage: boolean }>(
     endpoint(repo, `issues/${number}/hierarchy`, { limit: "100" }),
+    repo.id,
+    undefined,
+    { revision: refresh },
   );
   const [mode, setMode] = useState<"parent" | "child">();
   const commands = useProjectCommands();
@@ -305,11 +306,17 @@ export function SubIssues({
       <header>
         <div>
           <ListTreeIcon />
-          <h2>Sub-issues</h2>
-          {headerTree && (
-            <Badge variant="secondary">
-              {headerTree.progress.closed}/{headerTree.progress.total}
-            </Badge>
+          <h2>Issue hierarchy</h2>
+          {headerTree && headerTree.progress.total > 0 && (
+            <div className="flex items-center gap-2 text-xs tabular-nums text-muted-foreground">
+              <Progress
+                className="w-16 bg-border [&>div]:bg-done"
+                max={headerTree.progress.total}
+                value={headerTree.progress.closed}
+                aria-label="Closed sub-issues"
+              />
+              {headerTree.progress.closed}/{headerTree.progress.total} closed
+            </div>
           )}
         </div>
         {canManageHeader && !repo.archived && (
@@ -327,103 +334,93 @@ export function SubIssues({
       <Result state={resource} timingLabel="Sub-issues">
         {({ hierarchy: tree, can_manage }) => (
           <>
-            {!!tree.progress.total && (
-              <Progress
-                className="mb-3"
-                max={tree.progress.total}
-                value={tree.progress.closed}
-                aria-label="Closed sub-issues"
-              />
+            {tree.parent || tree.children.length ? (
+              <nav key={refresh} aria-label="Issue hierarchy">
+                <IssuePath repo={repo} issue={issue} tree={tree} />
+                <ul ref={list} aria-label="Sub-issues">
+                  {tree.children.map((work, index) => {
+                    const child = work.subject.number;
+                    const order = tree.order_token;
+                    return (
+                      <SubIssue
+                        key={child}
+                        parent={number}
+                        work={work}
+                        repo={repo}
+                        tree={tree}
+                        index={index}
+                      >
+                        {can_manage &&
+                          !repo.archived &&
+                          order &&
+                          tree.children.length > 1 &&
+                          (["before", "after"] as const).map((position) => {
+                            const before = position === "before";
+                            const sibling =
+                              tree.children[index + (before ? -1 : 1)];
+                            return (
+                              <Button
+                                key={position}
+                                type="button"
+                                size="icon-sm"
+                                variant="ghost"
+                                data-position={position}
+                                aria-label={`Move #${child} ${before ? "up" : "down"}`}
+                                disabled={!sibling}
+                                aria-disabled={commands.locked || !sibling}
+                                onClick={() => {
+                                  if (sibling && !commands.locked)
+                                    void move(
+                                      child,
+                                      sibling.subject.number,
+                                      position,
+                                      order,
+                                    );
+                                }}
+                              >
+                                {before ? <ArrowUpIcon /> : <ArrowDownIcon />}
+                              </Button>
+                            );
+                          })}
+                      </SubIssue>
+                    );
+                  })}
+                </ul>
+              </nav>
+            ) : (
+              <p className="px-4 py-3 text-sm text-muted-foreground">
+                No parent or sub-issues.
+              </p>
             )}
-            <div className="project-parent-row">
-              {tree.parent ? (
-                <span>
-                  Parent:{" "}
-                  <Link href={workHref(repo, tree.parent.subject)}>
-                    #{tree.parent.subject.number} {tree.parent.title}
-                  </Link>
-                </span>
-              ) : (
-                <span className="muted">No parent issue</span>
-              )}
-              {can_manage && !repo.archived && (
-                <div className="flex gap-1">
+            {can_manage && !repo.archived && (
+              <div className="flex flex-wrap gap-1 border-t px-2 py-1">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setMode("parent")}
+                  disabled={commands.locked}
+                >
+                  {tree.parent ? "Change parent" : "Set parent"}
+                </Button>
+                {tree.parent && (
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => setMode("parent")}
                     disabled={commands.locked}
+                    onClick={() =>
+                      void commands.submit(repo, {
+                        kind: "parent",
+                        child: number,
+                        parent: null,
+                        version: tree.version,
+                      })
+                    }
                   >
-                    {tree.parent ? "Change parent" : "Set parent"}
+                    Remove parent
                   </Button>
-                  {tree.parent && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={commands.locked}
-                      onClick={() =>
-                        void commands.submit(repo, {
-                          kind: "parent",
-                          child: number,
-                          parent: null,
-                          version: tree.version,
-                        })
-                      }
-                    >
-                      Remove parent
-                    </Button>
-                  )}
-                </div>
-              )}
-            </div>
-            <ul ref={list} aria-label="Sub-issues">
-              {tree.children.map((work, index) => {
-                const child = work.subject.number;
-                const order = tree.order_token;
-                return (
-                  <li key={child} data-sub-issue={child}>
-                    <Link href={workHref(repo, work.subject)}>
-                      #{child} {work.title}
-                    </Link>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Badge variant="outline">{work.state}</Badge>
-                      {can_manage &&
-                        !repo.archived &&
-                        order &&
-                        tree.children.length > 1 &&
-                        (["before", "after"] as const).map((position) => {
-                          const before = position === "before";
-                          const sibling =
-                            tree.children[index + (before ? -1 : 1)];
-                          return (
-                            <Button
-                              key={position}
-                              type="button"
-                              size="icon-sm"
-                              variant="ghost"
-                              data-position={position}
-                              aria-label={`Move #${child} ${before ? "up" : "down"}`}
-                              disabled={!sibling}
-                              aria-disabled={commands.locked || !sibling}
-                              onClick={() => {
-                                if (sibling && !commands.locked)
-                                  void move(
-                                    child,
-                                    sibling.subject.number,
-                                    position,
-                                    order,
-                                  );
-                              }}
-                            >
-                              {before ? <ArrowUpIcon /> : <ArrowDownIcon />}
-                            </Button>
-                          );
-                        })}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                )}
+              </div>
+            )}
             {mode && (
               <HierarchyEditor
                 repo={repo}
@@ -460,6 +457,7 @@ function HierarchyEditor({
     work && mode === "child"
       ? endpoint(repo, `issues/${work.subject.number}/hierarchy`)
       : null,
+    repo.id,
   );
   async function link() {
     if (!work) return;
@@ -559,7 +557,12 @@ function HierarchyEditor({
           </TabsContent>
           <TabsContent value="existing">
             {!work ? (
-              <WorkPicker repo={repo} kind="issue" onSelect={setWork} />
+              <WorkPicker
+                repo={repo}
+                kind="issue"
+                excludeIssue={number}
+                onSelect={setWork}
+              />
             ) : (
               <div className="flex flex-col gap-4">
                 <p>

@@ -8,7 +8,7 @@ import {
   EmptyDescription,
 } from "@/components/ui/empty";
 import { Link } from "@/components/navigation/link";
-import { useStackList } from "@/features/pull-requests/stack-list";
+import { useDiscussionTree } from "./tree";
 import { Result, RequestWidget } from "@/components/request/result";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
@@ -46,7 +46,7 @@ export function DiscussionResults({
     endpoint(repo, view, { ...filters, before }),
   );
   const scope = url.pathname + url.search;
-  const layout = useStackList(
+  const layout = useDiscussionTree(
     page.data?.items ?? [],
     view === "pulls",
     repo.id + scope,
@@ -69,7 +69,9 @@ export function DiscussionResults({
         bulk={bulk}
         count={layout.visible.length}
         filtered={
-          layout.tree && layout.visible.length !== page.data?.items.length
+          layout.tree &&
+          layout.visible.length !== page.data?.items.length &&
+          view
         }
         disabled={!selectable || page.loading}
         loading={page.loading}
@@ -128,17 +130,19 @@ export function DiscussionResults({
                     data-density={density}
                     data-pulls={view === "pulls" || undefined}
                     aria-label={
-                      layout.tree ? "Stacked pull requests" : undefined
+                      layout.tree
+                        ? view === "pulls"
+                          ? "Stacked pull requests"
+                          : "Issue hierarchy"
+                        : undefined
                     }
                   >
                     {layout.visible.map((item) => (
                       <DiscussionRow
                         key={`${item.kind}:${item.number}`}
                         item={item}
-                        stack={
-                          layout.tree
-                            ? layout.positions.get(item.number)
-                            : undefined
+                        position={
+                          layout.tree ? layout.positions.get(item) : undefined
                         }
                         selecting={!!bulk.selected.length}
                         pullList={view === "pulls"}

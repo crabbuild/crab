@@ -63,6 +63,7 @@ pub(super) fn summary(
         "title": issue.title,
         "state": state_name(issue.state),
         "blocked": issue.blocked,
+        "hierarchy": issue.hierarchy,
         "issue_type": issue_type,
         "state_reason": issue.lifecycle.state_reason,
         "closed_at": issue.lifecycle.closed_at_ms,

@@ -1,11 +1,15 @@
 import { PullRollups } from "@/features/pull-requests/rollups";
-import {
-  StackToggle,
-  type StackPosition,
-} from "@/features/pull-requests/stack-list";
+import { TreeLines, StackToggle, type TreePosition } from "./tree";
 import { PullRowActions } from "@/features/pull-requests/row-actions";
 import { Badge } from "@/components/ui/badge";
-import { ArrowRight, CircleSlashIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  CircleSlashIcon,
+} from "lucide-react";
 import { IssueClosedIcon, IssueOpenedIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { LabelBadges } from "@/features/labels/selection";
@@ -32,11 +36,11 @@ export function DiscussionRow({
   item,
   repo,
   selection,
-  stack,
+  position,
   selecting,
   pullList,
 }: {
-  stack?: StackPosition;
+  position?: TreePosition;
   selecting?: boolean;
   pullList?: boolean;
   item: DiscussionItem;
@@ -62,13 +66,14 @@ export function DiscussionRow({
           ? CircleSlashIcon
           : IssueClosedIcon;
   const pull = pullList && item.kind === "pull" ? item : undefined;
+  const hierarchy = item.kind === "issue" && item.hierarchy;
   const href = repoHref(
     repo,
     item.kind === "pull"
       ? {
           view: "pulls",
           pull: String(item.number),
-          stack: stack ? "1" : undefined,
+          stack: position ? "1" : undefined,
         }
       : { view: "issues", issue: String(item.number) },
   );
@@ -89,16 +94,8 @@ export function DiscussionRow({
           }}
         />
       )}
-      {stack && (
-        <span
-          className="pull-tree-lines"
-          data-children={stack.expanded || undefined}
-          aria-hidden="true"
-        >
-          {stack.lines.map((more, index) => (
-            <span key={index} data-more={more || undefined} />
-          ))}
-        </span>
+      {position && (
+        <TreeLines lines={position.lines} expanded={position.expanded} />
       )}
       <span
         className={`discussion-row-status ${item.kind === "pull" ? "pull" : "issue"}-status-icon ${status}`}
@@ -113,9 +110,33 @@ export function DiscussionRow({
             <Link className="issue-link" href={href} title={item.title}>
               {item.title}
             </Link>
-            {stack?.size && (
+            {hierarchy && hierarchy.progress.total > 0 && (
+              <span className="ms-2 inline-flex items-center gap-1.5 align-middle text-xs tabular-nums text-muted-foreground">
+                <Progress
+                  className="w-10 bg-border [&>div]:bg-done"
+                  value={hierarchy.progress.closed}
+                  max={hierarchy.progress.total}
+                  aria-label={`Closed sub-issues of #${item.number}`}
+                />
+                {hierarchy.progress.closed}/{hierarchy.progress.total}
+              </span>
+            )}
+            {item.kind === "issue" && position?.toggle && (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="ms-1.5 h-5 px-1.5 align-middle text-muted-foreground"
+                aria-label={`Sub-issues of #${item.number} on this page`}
+                aria-expanded={position.expanded}
+                disabled={!!selecting}
+                onClick={position.toggle}
+              >
+                {position.expanded ? <ChevronDown /> : <ChevronRight />}
+              </Button>
+            )}
+            {item.kind === "pull" && position?.size && (
               <StackToggle
-                position={stack}
+                position={position}
                 number={item.number}
                 disabled={!!selecting}
               />
@@ -157,6 +178,22 @@ export function DiscussionRow({
                   />
                 </>
               )}
+              {hierarchy && hierarchy.parent && (
+                <>
+                  {" "}
+                  ·{" "}
+                  <Link
+                    className="underline underline-offset-2"
+                    aria-label={`Parent issue #${hierarchy.parent}`}
+                    href={repoHref(repo, {
+                      view: "issues",
+                      issue: String(hierarchy.parent),
+                    })}
+                  >
+                    Parent #{hierarchy.parent}
+                  </Link>
+                </>
+              )}
               {item.kind === "pull" && !pull && item.draft && " · Draft"}
               {!pull && item.kind === "pull" && item.rollup && (
                 <span className="ml-2 inline-flex flex-wrap items-center gap-2">
@@ -180,17 +217,17 @@ export function DiscussionRow({
                   <span>into</span>
                 )}
                 <code>{branch(item.base_ref)}</code>
-                {stack?.parent && (
+                {position?.parent && (
                   <Link
                     className="text-muted-foreground hover:underline"
-                    aria-label={`Parent pull request #${stack.parent}`}
+                    aria-label={`Parent pull request #${position.parent}`}
                     href={repoHref(repo, {
                       view: "pulls",
-                      pull: String(stack.parent),
+                      pull: String(position.parent),
                       stack: "1",
                     })}
                   >
-                    #{stack.parent}
+                    #{position.parent}
                   </Link>
                 )}
               </p>
