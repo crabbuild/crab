@@ -1,6 +1,8 @@
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, Circle, CircleDot, ArrowRight } from "lucide-react";
+import { branch } from "./presentation";
 import { ClockIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { repoHref } from "@/lib/repository-route";
@@ -48,6 +50,8 @@ interface Status {
   can_enqueue?: boolean;
   can_wait_for_queue?: boolean;
   queue_method?: MergeMethod;
+  queue_builds?: number;
+  queue_timeout_minutes?: number;
   can_disable: boolean;
   request: {
     request_id: string;
@@ -63,6 +67,53 @@ interface Status {
 }
 
 type Mode = "auto" | "queue" | "when_ready";
+
+function QueueProgress({
+  testing,
+  first,
+  base,
+}: {
+  testing: boolean;
+  first: boolean;
+  base: string;
+}) {
+  return (
+    <div className="grid gap-2 rounded-lg border bg-background p-3 text-sm">
+      <ol
+        aria-label="Merge queue progress"
+        className="m-0 flex list-none flex-wrap items-center gap-2 p-0"
+      >
+        <li className="flex items-center gap-1.5 text-success-foreground">
+          <CheckCircle2 className="size-4 text-success" />
+          Queued
+        </li>
+        <li
+          aria-current="step"
+          className="flex items-center gap-1.5 font-medium text-info-foreground"
+        >
+          <ArrowRight className="me-1 size-3.5 text-muted-foreground" />
+          <CircleDot className="size-4 text-info" />
+          {testing
+            ? "Checking candidate"
+            : first
+              ? "Preparing candidate"
+              : "Waiting for a build"}
+        </li>
+        <li className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+          <ArrowRight className="me-1 size-3.5 shrink-0" />
+          <Circle className="size-4 shrink-0" />
+          Merge into{" "}
+          <code className="min-w-0 wrap-anywhere">{branch(base)}</code>
+        </li>
+      </ol>
+      <span className="text-xs text-muted-foreground">
+        {first
+          ? "First in line. Crab will merge once the candidate passes and the PR still meets branch rules."
+          : "Earlier pull requests must merge first. If the order changes, Crab may rebuild this candidate."}
+      </span>
+    </div>
+  );
+}
 
 export function AutoMerge({
   repo,
@@ -214,6 +265,13 @@ export function AutoMerge({
       }
       className="merge-footer grid gap-2"
     >
+      {active && scheduled.queue && !pull.merge_pending && (
+        <QueueProgress
+          testing={!!scheduled.testing}
+          first={!!scheduled.first}
+          base={pull.base_ref}
+        />
+      )}
       {scheduled &&
         (active ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -247,6 +305,7 @@ export function AutoMerge({
                       view: "pulls",
                       action: "queue",
                       branch: pull.base_ref,
+                      focus: String(pull.number),
                     })}
                   >
                     View merge queue
@@ -290,16 +349,27 @@ export function AutoMerge({
           </div>
         ) : (
           scheduled.stopped && (
-            <p role="status">
-              {scheduled.waiting_for_queue && scheduled.stopped === "canceled"
-                ? "Merge when ready canceled."
-                : scheduled.queue && scheduled.stopped === "canceled"
-                  ? "Removed from the merge queue."
-                  : scheduled.queue && scheduled.stopped === "disabled"
-                    ? "The merge queue was disabled in repository settings."
-                    : scheduled.queue && scheduled.stopped === "method_disabled"
-                      ? "The queue merge method changed. Add the pull request again to test it."
-                      : stoppedReasons[scheduled.stopped]}
+            <p
+              role="status"
+              className={
+                scheduled.queue && scheduled.stopped === "checks_failed"
+                  ? "merge-blocked-note"
+                  : undefined
+              }
+            >
+              {scheduled.queue && scheduled.stopped === "checks_failed"
+                ? "Removed from the merge queue because a required candidate check failed."
+                : scheduled.waiting_for_queue &&
+                    scheduled.stopped === "canceled"
+                  ? "Merge when ready canceled."
+                  : scheduled.queue && scheduled.stopped === "canceled"
+                    ? "Removed from the merge queue."
+                    : scheduled.queue && scheduled.stopped === "disabled"
+                      ? "The merge queue was disabled in repository settings."
+                      : scheduled.queue &&
+                          scheduled.stopped === "method_disabled"
+                        ? "The queue merge method changed. Add the pull request again to test it."
+                        : stoppedReasons[scheduled.stopped]}
             </p>
           )
         ))}
@@ -392,6 +462,13 @@ export function AutoMerge({
                   verified updates from people with Write access and checks each
                   new head against the current requirements.
                 </>
+              )}
+              {enqueue && value.queue_builds && value.queue_timeout_minutes && (
+                <span className="mt-2 block">
+                  Up to {value.queue_builds} concurrent{" "}
+                  {value.queue_builds === 1 ? "build" : "builds"} ·{" "}
+                  {value.queue_timeout_minutes} min check timeout
+                </span>
               )}
             </DialogDescription>
           </DialogHeader>

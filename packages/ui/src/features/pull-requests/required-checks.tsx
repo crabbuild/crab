@@ -95,6 +95,7 @@ export function RequiredChecks({
   oid,
   checks,
   candidate,
+  queue,
   source,
   refresh,
 }: {
@@ -103,6 +104,7 @@ export function RequiredChecks({
   oid: string | null;
   checks: Checks;
   candidate?: boolean;
+  queue?: boolean;
   source?: PullRequest["head_repository"];
   refresh?: () => void;
 }) {
@@ -132,7 +134,9 @@ export function RequiredChecks({
               ? "Required checks failed"
               : pending
                 ? "Required checks are waiting"
-                : "All required checks have passed"}
+                : queue
+                  ? "Required checks passed on the PR head"
+                  : "All required checks have passed"}
           </strong>
           {testedOid && (
             <p className="m-0 text-xs text-muted-foreground">
