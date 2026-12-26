@@ -61,14 +61,21 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     .execute(&billing.pool)
     .await
     .unwrap();
-    query(
-        "INSERT INTO crab_billing_webhooks (event,kind,stripe_object,processed,retry_after,received_at)
-         VALUES ($1,'invoice.paid','in_fixture',false,NOW()+interval '3 days',NOW()-interval '20 minutes'),
-                ($2,'invoice.paid','in_fixture',true,NOW(),NOW()-interval '3 days')",
+    use crate::cells::billing::webhooks::{Event, Import};
+    let ms = now() * 1000;
+    let event = || Event {
+        id: Uuid::now_v7().to_string(),
+        kind: "invoice.paid".into(),
+        object: "in_fixture".into(),
+        created: now(),
+    };
+    super::super::write::<Import>(
+        &billing.cells,
+        vec![
+            (event(), ms - 1_200_000, ms + 259_200_000, false),
+            (event(), ms - 259_200_000, ms, true),
+        ],
     )
-    .bind(Uuid::now_v7().to_string())
-    .bind(Uuid::now_v7().to_string())
-    .execute(&billing.pool)
     .await
     .unwrap();
     query(

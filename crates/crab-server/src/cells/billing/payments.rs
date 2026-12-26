@@ -1,4 +1,4 @@
-//! Native Stripe event receipts, sealed usage and outbound idempotency records.
+//! Native sealed usage and outbound idempotency records.
 use super::*;
 use crate::billing::{RECOVERY_SECONDS, UsageRow};
 use SqlValue::{Integer, Null, Text};
@@ -32,61 +32,22 @@ impl Mutation for BindMerchant {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Event {
-    pub id: String,
-    pub kind: String,
-    pub object: String,
-    pub created: i64,
-    pub processed: bool,
+#[derive(Deserialize)]
+struct ImportedPeriod {
+    period_end: i64,
+    active_start: i64,
+    active_end: i64,
+    // Deserialize the PostgreSQL numeric token directly. Going through a
+    // JSON Value would round large byte-second counts to floating point.
+    stored_byte_seconds: i128,
+    downloaded_bytes: i64,
+    measured_through: i64,
+    coverage_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct ImportedEvent {
-    kind: String,
-    stripe_object: String,
-    event_created_at: i64,
-    processed: bool,
-}
-
-pub(crate) struct RecordEvent;
-
-impl Mutation for RecordEvent {
-    const CLASS: &'static str = CLASS;
-    const ID: u32 = 13;
-    type Input = Event;
-    type Output = bool;
-
-    fn execute(ctx: &mut Transaction<'_>, mut input: Event) -> Result<MutationResult<bool>> {
-        let key = serde_json::to_string(&[&input.id])?;
-        if let Some(old) = ledger::prior::<ImportedEvent>(ctx, "crab_billing_webhooks", key)? {
-            if old.kind != input.kind
-                || old.stripe_object != input.object
-                || old.event_created_at != input.created
-            {
-                return Ok(MutationResult::Success(false));
-            }
-            input.processed |= old.processed;
-        }
-        // Event IDs outlive the Cell request replay window. A second delivery
-        // must never clear completion or change the object being reconciled.
-        let result = ctx.query(
-            "INSERT INTO billing_events(event,kind,stripe_object,created,received_ms,processed)
-             VALUES(?,?,?,?,?,?) ON CONFLICT(event) DO UPDATE
-             SET processed=max(processed,excluded.processed)
-             WHERE kind=excluded.kind AND stripe_object=excluded.stripe_object
-               AND created=excluded.created RETURNING processed",
-            &[
-                Text(input.id),
-                Text(input.kind),
-                Text(input.object),
-                Integer(input.created),
-                Integer(ctx.now_ms()),
-                Integer(i64::from(input.processed)),
-            ],
-        )?;
-        Ok(MutationResult::Success(!result.rows.is_empty()))
-    }
+struct ImportedAccount {
+    stripe_customer: Option<String>,
 }
 
 pub(crate) struct Seal;
@@ -101,6 +62,25 @@ impl Mutation for Seal {
         ctx: &mut Transaction<'_>,
         (payer, customer, evidence, usage): Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
+        let period = format!(r#"["{payer}", {}]"#, usage.period_start);
+        if let Some(old) = ledger::prior::<ImportedPeriod>(ctx, "crab_billing_periods", period)?
+            && let Some(digest) = old.coverage_digest
+            && (digest != evidence
+                || old.period_end != usage.period_end
+                || old.active_start != usage.active_start
+                || old.active_end != usage.active_end
+                || old.stored_byte_seconds.to_string() != usage.stored_byte_seconds
+                || old.downloaded_bytes != usage.downloaded_bytes
+                || old.measured_through != usage.measured_through)
+        {
+            return Ok(MutationResult::Success(None));
+        }
+        let account = format!(r#"["{payer}"]"#);
+        if let Some(old) = ledger::prior::<ImportedAccount>(ctx, "crab_billing_accounts", account)?
+            && old.stripe_customer.is_some_and(|id| id != customer)
+        {
+            return Ok(MutationResult::Success(None));
+        }
         let identity = [
             key(payer)?,
             Integer(usage.period_start),
@@ -246,52 +226,5 @@ impl Mutation for Reconcile {
               Text(p.status),p.next.map_or(Null,Integer),p.issue.map_or(Null,Text),Integer(p.issue_at)],
         )?;
         Ok(MutationResult::Success(!result.rows.is_empty()))
-    }
-}
-
-pub(crate) struct Pending;
-
-impl Read for Pending {
-    const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
-    type Input = (i64, String, i64);
-    type Output = Vec<(i64, Event)>;
-
-    fn execute(
-        ctx: &mut Transaction<'_>,
-        (after, event, until): Self::Input,
-    ) -> Result<Self::Output> {
-        let rows = ctx
-            .query(
-                "SELECT received_ms,event,kind,stripe_object,created FROM billing_events
-             WHERE processed=0 AND (received_ms,event)>(?,?) AND received_ms<=?
-             ORDER BY received_ms,event LIMIT 128",
-                &[Integer(after), Text(event), Integer(until)],
-            )?
-            .rows;
-        rows.into_iter()
-            .map(|row| {
-                let [
-                    Integer(received),
-                    Text(id),
-                    Text(kind),
-                    Text(object),
-                    Integer(created),
-                ] = <[_; 5]>::try_from(row).map_err(|_| Error::SchemaUnavailable)?
-                else {
-                    return Err(Error::SchemaUnavailable);
-                };
-                Ok((
-                    received,
-                    Event {
-                        id,
-                        kind,
-                        object,
-                        created,
-                        processed: false,
-                    },
-                ))
-            })
-            .collect()
     }
 }

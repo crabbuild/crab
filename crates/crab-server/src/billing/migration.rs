@@ -1,7 +1,13 @@
 //! Copy one consistent ledger while PostgreSQL remains the billing authority.
 
+use crate::cells::billing::{
+    ImportEgress, Ticket,
+    custody::{ImportUploads, Imported},
+    webhooks,
+};
 use futures_util::TryStreamExt;
 use sqlx_core::{query::query, query_as::query_as, sql_str::AssertSqlSafe};
+use uuid::Uuid;
 
 use super::{Billing, Error, write};
 use crate::cells::{
@@ -80,6 +86,158 @@ impl Import<'_> {
 }
 
 impl Billing {
+    // Drain older writers before the one-time copy. The last page and the
+    // readiness marker commit together. An interrupted copy can start over.
+    pub(super) async fn import_traffic(&self, receipt: crate::cells::Receipt) -> Result<(), Error> {
+        if self
+            .cells
+            .query::<webhooks::InspectQueue>(Address::Billing, Some(receipt), ())
+            .await?
+            .output
+            .imported
+        {
+            return Ok(());
+        }
+        self.import_uploads().await?;
+        let mut payer: Option<Uuid> = None;
+        loop {
+            let rows = query_as::<_, (Uuid, i64, i64, i64)>(
+                "SELECT organization,bytes_per_second,epoch_second,reserved_bytes
+                 FROM crab_billing_egress WHERE $1::uuid IS NULL OR organization>$1
+                 ORDER BY organization LIMIT $2",
+            )
+            .bind(payer)
+            .bind(webhooks::PAGE as i64)
+            .fetch_all(&self.pool)
+            .await?;
+            let last = rows.len() < webhooks::PAGE;
+            payer = rows.last().map(|row| row.0);
+            if !rows.is_empty() {
+                write::<ImportEgress>(&self.cells, rows).await?;
+            }
+            if last {
+                break;
+            }
+        }
+        let mut cursor: Option<String> = None;
+        loop {
+            let rows = query_as::<_, (String, String, String, i64, i64, i64, bool)>(
+                "SELECT event, kind, stripe_object, event_created_at,
+                        floor(extract(epoch FROM received_at)*1000)::bigint,
+                        ceil(extract(epoch FROM retry_after)*1000)::bigint, processed
+                   FROM crab_billing_webhooks WHERE $1::text IS NULL OR event>$1
+                  ORDER BY event LIMIT $2",
+            )
+            .bind(&cursor)
+            .bind(webhooks::PAGE as i64)
+            .fetch_all(&self.pool)
+            .await?;
+            let last = rows.len() < webhooks::PAGE;
+            cursor = rows.last().map(|row| row.0.clone());
+            let page = rows
+                .into_iter()
+                .map(|(id, kind, object, created, received, retry, done)| {
+                    (
+                        webhooks::Event {
+                            id,
+                            kind,
+                            object,
+                            created,
+                        },
+                        received,
+                        retry,
+                        done,
+                    )
+                })
+                .collect();
+            super::write::<webhooks::Import>(&self.cells, page).await?;
+            if last {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn import_uploads(&self) -> Result<(), Error> {
+        // Parent policies and sessions must be durable before importing a
+        // ticket. Keep one bounded page in memory, including recovery history.
+        let mut rows = query_as::<_, (Uuid, i32, i64)>(
+            "SELECT organization,max_concurrent,staging_bytes FROM crab_billing_upload_limits",
+        )
+        .fetch(&self.pool);
+        let mut page = Vec::new();
+        while let Some((payer, slots, limit)) = rows.try_next().await? {
+            page.push(Imported::Limits(payer, slots, limit));
+            if page.len() == 128 {
+                write::<ImportUploads>(&self.cells, std::mem::take(&mut page)).await?;
+            }
+        }
+        let mut rows = query_as::<_, (Uuid, Uuid, Uuid, i64, bool)>(
+            "SELECT upload,organization,repository,initiated,closing FROM crab_billing_multipart",
+        )
+        .fetch(&self.pool);
+        while let Some((parent, payer, repo, started, closing)) = rows.try_next().await? {
+            page.push(Imported::Session(parent, payer, repo, started, closing));
+            if page.len() == 128 {
+                write::<ImportUploads>(&self.cells, std::mem::take(&mut page)).await?;
+            }
+        }
+        let mut rows=query_as::<_,(Uuid,Uuid,Uuid,Uuid,i64,i64,Option<Uuid>,Option<String>,bool,Option<String>,Option<i64>)>(
+            "SELECT attempt,organization,repository,worker,floor(extract(epoch FROM started_at)*1000)::bigint,
+                    reserved_bytes,multipart,part_key,stored,NULL::text,NULL::bigint FROM crab_billing_uploads
+             UNION ALL SELECT attempt,organization,repository,worker,floor(extract(epoch FROM started_at)*1000)::bigint,
+                    reserved_bytes,multipart,part_key,false,audit_digest,floor(extract(epoch FROM recovered_at)*1000)::bigint
+                    FROM crab_billing_upload_recoveries"
+        ).fetch(&self.pool);
+        while let Some((
+            attempt,
+            payer,
+            repository,
+            worker,
+            started,
+            bytes,
+            parent,
+            part,
+            stored,
+            digest,
+            recovered,
+        )) = rows.try_next().await?
+        {
+            let ticket = Ticket {
+                payer,
+                repository,
+                worker,
+                attempt,
+            };
+            page.push(match (digest, recovered) {
+                (Some(digest), Some(recovered)) => Imported::Recovery {
+                    ticket,
+                    started,
+                    bytes,
+                    parent,
+                    part,
+                    digest,
+                    recovered,
+                },
+                (None, None) => Imported::Reservation {
+                    ticket,
+                    started,
+                    bytes,
+                    parent,
+                    part,
+                    stored,
+                },
+                _ => return Err(Error::Reconcile),
+            });
+            if page.len() == 128 {
+                write::<ImportUploads>(&self.cells, std::mem::take(&mut page)).await?;
+            }
+        }
+        if !page.is_empty() {
+            write::<ImportUploads>(&self.cells, page).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn stage_cellar(&self) -> Result<Manifest, Error> {
         let cells = &self.cells;
         // Hold the merchant lock until publication. Resuming collection cannot

@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Duration};
 use sqlx_core as sqlx;
 use uuid::Uuid;
 
-use crate::cells::billing::payments::{self, RecordEvent};
+use crate::cells::{
+    Address,
+    billing::{payments, webhooks},
+};
 use crate::server::Server;
 
 use super::{
@@ -85,39 +88,6 @@ impl Billing {
         Ok(())
     }
 
-    // Cellar may have persisted the signed event before a worker lost its
-    // PostgreSQL transaction. Rebuild only missing work at startup. Existing
-    // rows retain their backoff and another worker's completion.
-    pub(super) async fn restore_pending(
-        &self,
-        mut receipt: crate::cells::Receipt,
-    ) -> Result<(), Error> {
-        let until = crate::cells::unix_now_ms()?;
-        let mut cursor = (0, String::new(), until);
-        loop {
-            let page = self
-                .cells
-                .query::<payments::Pending>(crate::cells::Address::Billing, Some(receipt), cursor)
-                .await?;
-            let Some((time, last)) = page.output.last() else {
-                return Ok(());
-            };
-            cursor = (*time, last.id.clone(), until);
-            receipt = page.receipt;
-            let events = serde_json::to_string(&page.output).map_err(Error::StripeResponse)?;
-            sqlx::query::query(
-                "INSERT INTO crab_billing_webhooks(event,kind,stripe_object,event_created_at,received_at)
-                 SELECT e->1->>'id',e->1->>'kind',e->1->>'object',(e->1->>'created')::bigint,
-                        to_timestamp((e->>0)::bigint / 1000.0)
-                 FROM jsonb_array_elements($1::text::jsonb) AS e
-                 ON CONFLICT(event) DO NOTHING",
-            ).bind(events).execute(&self.pool).await?;
-            if page.output.len() < 128 {
-                return Ok(());
-            }
-        }
-    }
-
     pub(super) async fn enqueue(&self, header: &str, body: &[u8]) -> Result<(), Error> {
         let event: Event = self.stripe.event(header, body)?;
         let expected = match event.kind.as_str() {
@@ -137,48 +107,43 @@ impl Billing {
         if !valid_id(&event.data.object.id, expected) {
             return Err(Error::StripeMismatch);
         }
-        let mut tx = self.pool.begin().await?;
-        let saved: Option<bool> = sqlx::query_scalar::query_scalar(
-            "INSERT INTO crab_billing_webhooks AS saved (event, kind, stripe_object, event_created_at)
-             VALUES ($1, $2, $3, $4) ON CONFLICT (event) DO UPDATE SET event=EXCLUDED.event
-             WHERE saved.kind=EXCLUDED.kind AND saved.stripe_object=EXCLUDED.stripe_object
-               AND saved.event_created_at=EXCLUDED.event_created_at RETURNING processed",
-        )
-        .bind(&event.id)
-        .bind(&event.kind)
-        .bind(&event.data.object.id)
-        .bind(event.created)
-        .fetch_optional(&mut *tx)
-        .await?;
-        // Acknowledge only after Cellar has the signed event's identity and
-        // the existing consumer can see its work. Both writes are replayable.
-        let input = payments::Event {
+        let input = webhooks::Event {
             id: event.id,
             kind: event.kind,
             object: event.data.object.id,
             created: event.created,
-            processed: saved.ok_or(Error::StripeMismatch)?,
         };
-        if !super::write::<RecordEvent>(&self.cells, input)
+        if !super::write::<webhooks::RecordEvent>(&self.cells, input)
             .await?
             .output
         {
             return Err(Error::StripeMismatch);
         }
-        tx.commit().await?;
         Ok(())
     }
 
     pub(super) async fn consume_event(&self, server: &Server) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let event: Option<(String, String, String, i64)> = sqlx::query_as::query_as(
-            "SELECT event, kind, stripe_object, event_created_at FROM crab_billing_webhooks
-                WHERE NOT processed AND retry_after <= NOW()
-                ORDER BY retry_after, event LIMIT 1 FOR UPDATE SKIP LOCKED",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((event, kind, object, created)) = event else {
+        // Idle ticks must not append durable command receipts. The mutation
+        // rechecks eligibility if several workers observe the same head.
+        if !self
+            .cells
+            .query::<webhooks::InspectQueue>(Address::Billing, None, ())
+            .await?
+            .output
+            .due
+        {
+            return Ok(());
+        }
+        let claim = Uuid::now_v7();
+        let Some(webhooks::Event {
+            id,
+            kind,
+            object,
+            created,
+        }) = super::write::<webhooks::Claim>(&self.cells, claim)
+            .await?
+            .output
+        else {
             return Ok(());
         };
         let result = match kind.as_str() {
@@ -202,35 +167,12 @@ impl Billing {
         if kind != "checkout.session.completed" && matches!(result, Err(Error::StripeMismatch)) {
             server.metrics.billing().invoice_mismatch();
         }
-        if result.is_ok() {
-            let input = payments::Event {
-                id: event.clone(),
-                kind,
-                object,
-                created,
-                processed: true,
-            };
-            if !super::write::<RecordEvent>(&self.cells, input)
-                .await?
-                .output
-            {
-                return Err(Error::StripeMismatch);
-            }
-            sqlx::query::query(
-                "UPDATE crab_billing_webhooks SET processed = true WHERE event = $1",
-            )
-            .bind(&event)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query::query(
-                "UPDATE crab_billing_webhooks SET retry_after = NOW() + INTERVAL '1 minute' WHERE event = $1",
-            )
-            .bind(&event)
-            .execute(&mut *tx)
-            .await?;
+        if !super::write::<webhooks::Finish>(&self.cells, (id, claim, result.is_ok()))
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
         }
-        tx.commit().await?;
         result
     }
 

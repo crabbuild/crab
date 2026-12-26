@@ -243,16 +243,23 @@ public_url = "http://{public}"
         wait_for("native listener", live)
         return server
 
+    # Provision a verified merchant on a separate root, then simulate a
+    # pre-cutover backlog. The new root must import it exactly once.
+    stop(launch("postgres"))
+    config = work / "server.toml"
+    (work / "recovery").mkdir()
+    config.write_text(config.read_text().replace("s3://billing/qualification", "s3://billing/recovery")
+                      .replace(str(work / "cells"), str(work / "recovery")))
+    sql("""INSERT INTO crab_billing_webhooks(event,kind,stripe_object,retry_after,received_at)
+           VALUES('evt_historical','checkout.session.completed','cs_test_historical',
+                  NOW()+interval '7 minutes',NOW()-interval '20 minutes')""")
     server = launch("postgres")
     if not json.loads(run(*cli, "billing", "collection", "pause"))["paused"]:
         raise RuntimeError("Collection did not pause")
-    # Defer the consumer before delivery, so the acknowledged event must survive a crash.
-    sql("ALTER TABLE crab_billing_webhooks ALTER COLUMN retry_after SET DEFAULT NOW()+interval '1 hour'")
     event = {"id": "evt_" + uuid.uuid4().hex, "livemode": False, "created": int(time.time()),
              "type": "checkout.session.completed", "data": {"object": {"id": "cs_test_" + uuid.uuid4().hex}}}
-    body = json.dumps(event).encode()
-
-    def deliver():
+    def deliver(payload):
+        body = json.dumps(payload).encode()
         timestamp = str(int(time.time()))
         digest = hmac.digest(signing.encode(), timestamp.encode() + b"." + body, "sha256").hex()
         request = urllib.request.Request(f"http://{public}/api/billing/stripe/webhook", data=body,
@@ -262,29 +269,32 @@ public_url = "http://{public}"
             if response.status != 204:
                 raise RuntimeError("Webhook was not acknowledged")
 
-    deliver()
+    deliver(event)
     server.kill()
     server.wait(timeout=10)
     run(*pg, "pg_dump", "-U", "postgres", "-Fc", "-f", "/ledger.dump", "postgres")
     sql("CREATE DATABASE restored")
     run(*pg, "pg_restore", "--exit-on-error", "-U", "postgres", "-d", "restored", "/ledger.dump")
-    sql("ALTER TABLE crab_billing_webhooks ALTER COLUMN retry_after SET DEFAULT NOW()", "restored")
-    sql("UPDATE crab_billing_webhooks SET received_at=NOW()-interval '20 minutes'", "restored")
-    if sql("SELECT count(*) FROM crab_billing_webhooks WHERE NOT processed", "restored") != "1":
-        raise RuntimeError("Restore lost the pending event")
+    # Prove both deliveries survive independently of the database backup.
+    sql("TRUNCATE crab_billing_webhooks", "restored")
     launch("restored")
     if not json.loads(run(*cli, "billing", "collection", "status"))["paused"]:
         raise RuntimeError("Collection hold lost on restore")
-    deliver()
-    if sql("SELECT count(*) FROM crab_billing_webhooks", "restored") != "1":
-        raise RuntimeError("Duplicate event after recovery")
-    print("Restored pending event and collection hold after SIGKILL, duplicate acknowledged", flush=True)
+    try:
+        deliver(event | {"data": {"object": {"id": "cs_test_conflicting"}}})
+    except urllib.error.HTTPError as error:
+        if error.code != 400:
+            raise
+    else:
+        raise RuntimeError("Cellar lost the signed receipt across SIGKILL")
+    deliver(event)
+    if sql("SELECT count(*) FROM crab_billing_webhooks", "restored") != "0":
+        raise RuntimeError("Redelivery wrote to the retired queue")
+    print("Recovered Cellar receipt and collection hold after SIGKILL", flush=True)
     messages, age = monitoring(start, stack, args.rules, private, work)
     fingerprint = notification(messages, "firing", 390)
-    sql("UPDATE crab_billing_webhooks SET retry_after=NOW()", "restored")
-    wait_for("billing consumer", lambda: sql("SELECT processed FROM crab_billing_webhooks", "restored") == "t")
     # A vanished scrape target can also resolve an alert. Require a fresh zero.
-    wait_for("scraped empty queue", lambda: age() == 0)
+    wait_for("scraped empty queue", lambda: age() == 0, seconds=210)
     if notification(messages, "resolved", 130) != fingerprint:
         raise RuntimeError("Alert resolution does not match the firing notification")
     if json.loads(run(*cli, "billing", "collection", "resume"))["paused"]:

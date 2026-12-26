@@ -59,16 +59,7 @@ async fn forwarded(
                 listener.try_wait().unwrap().is_none(),
                 "Stripe listener exited"
             );
-            let received: bool = query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM crab_billing_webhooks
-                 WHERE kind=$2 AND stripe_object=$1 AND NOT processed)",
-            )
-            .bind(object)
-            .bind(kind)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-            if received {
+            if receipts(billing, "", kind, object).await.contains(&false) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;

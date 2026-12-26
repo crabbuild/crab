@@ -13,13 +13,15 @@ use super::{
 
 #[cfg(test)]
 pub(super) mod batch;
+pub(crate) mod custody;
 mod egress;
 pub(crate) mod ledger;
 pub(crate) mod payments;
 mod uploads;
+pub(crate) mod webhooks;
 
-pub(crate) use egress::{ReserveEgress, SetEgress};
-pub(crate) use uploads::{ConfigureUploads, Release, Reserve, Resize};
+pub(crate) use egress::{ImportEgress, ReserveEgress, SetEgress, Window};
+pub(crate) use uploads::{ConfigureUploads, Release, Reserve, Resize, Ticket};
 
 pub(in crate::cells) const CLASS: &str = "Billing";
 pub(in crate::cells) const NAMESPACE: &str = "BILLING";
@@ -38,13 +40,32 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
             "INSERT INTO billing_identity(singleton, format) VALUES (1, 1)",
             &[],
         )?;
-        return Ok(());
     }
     let rows = context.query("SELECT format FROM billing_identity WHERE singleton=1", &[])?;
     match rows.rows.first().map(Vec::as_slice) {
-        Some([SqlValue::Integer(1)]) => Ok(()),
-        _ => Err(Error::SchemaUnavailable),
+        Some([SqlValue::Integer(1)]) => {}
+        _ => return Err(Error::SchemaUnavailable),
     }
+    // A staged ledger can already hold acknowledged events. Upgrade it
+    // in the initialization transaction without discarding those receipts.
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='billing_due'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("custody.sql"))?;
+        context.install_schema(
+            "ALTER TABLE billing_import ADD COLUMN traffic_ready INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE billing_events ADD COLUMN retry_ms INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE billing_events ADD COLUMN claim BLOB;
+             CREATE INDEX billing_due ON billing_events(retry_ms) WHERE processed=0;",
+        )?;
+    }
+    Ok(())
 }
 
 fn key(payer: Uuid) -> Result<SqlValue> {
@@ -63,6 +84,7 @@ pub(crate) struct Capacity {
     pub staging_bytes: Option<i64>,
     pub active: i64,
     pub reserved: i64,
+    pub stored: i64,
 }
 
 impl Read for Inspect {
@@ -74,7 +96,8 @@ impl Read for Inspect {
     fn execute(context: &mut Transaction<'_>, payer: Uuid) -> Result<Capacity> {
         let result = context.query(
             "SELECT bytes_per_second, max_concurrent, staging_bytes,
-             (SELECT count(*) FROM billing_uploads WHERE organization=?1),
+             (SELECT count(*) FROM billing_uploads WHERE organization=?1 AND stored=0),
+             (SELECT coalesce(sum(reserved_bytes),0) FROM billing_uploads WHERE organization=?1 AND stored=1),
              (SELECT coalesce(sum(reserved_bytes),0) FROM billing_uploads WHERE organization=?1)
              FROM (SELECT ?1 AS organization) LEFT JOIN billing_payers USING(organization)",
             &[key(payer)?],
@@ -85,6 +108,7 @@ impl Read for Inspect {
                 slots,
                 bytes,
                 SqlValue::Integer(active),
+                SqlValue::Integer(stored),
                 SqlValue::Integer(reserved),
             ],
         ) = result.rows.first().map(Vec::as_slice)
@@ -102,6 +126,7 @@ impl Read for Inspect {
             staging_bytes: limit(bytes)?,
             active: *active,
             reserved: *reserved,
+            stored: *stored,
         })
     }
 }
@@ -112,9 +137,14 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
-        payments::Pending::ID => invoke_read::<payments::Pending>(context, input),
+        webhooks::InspectQueue::ID => invoke_read::<webhooks::InspectQueue>(context, input),
+        #[cfg(test)]
+        webhooks::Receipts::ID => invoke_read::<webhooks::Receipts>(context, input),
         ledger::Verify::ID => invoke_read::<ledger::Verify>(context, input),
         ledger::Current::ID => invoke_read::<ledger::Current>(context, input),
+        custody::Outstanding::ID => invoke_read::<custody::Outstanding>(context, input),
+        custody::Sessions::ID => invoke_read::<custody::Sessions>(context, input),
+        Window::ID => invoke_read::<Window>(context, input),
         Inspect::ID => invoke_read::<Inspect>(context, input),
         _ => Err(Error::Invalid("unknown billing query")),
     }
@@ -131,10 +161,17 @@ pub(in crate::cells) fn dispatch_mutation(
         ledger::Publish::ID => invoke_mutation::<ledger::Publish>(context, input),
         ledger::Prune::ID => invoke_mutation::<ledger::Prune>(context, input),
         payments::BindMerchant::ID => invoke_mutation::<payments::BindMerchant>(context, input),
-        payments::RecordEvent::ID => invoke_mutation::<payments::RecordEvent>(context, input),
+        webhooks::RecordEvent::ID => invoke_mutation::<webhooks::RecordEvent>(context, input),
+        webhooks::Import::ID => invoke_mutation::<webhooks::Import>(context, input),
+        webhooks::Claim::ID => invoke_mutation::<webhooks::Claim>(context, input),
+        webhooks::Finish::ID => invoke_mutation::<webhooks::Finish>(context, input),
         payments::Seal::ID => invoke_mutation::<payments::Seal>(context, input),
         payments::Reconcile::ID => invoke_mutation::<payments::Reconcile>(context, input),
         payments::Journal::ID => invoke_mutation::<payments::Journal>(context, input),
+        custody::Multipart::ID => invoke_mutation::<custody::Multipart>(context, input),
+        custody::Recover::ID => invoke_mutation::<custody::Recover>(context, input),
+        custody::ImportUploads::ID => invoke_mutation::<custody::ImportUploads>(context, input),
+        ImportEgress::ID => invoke_mutation::<ImportEgress>(context, input),
         SetEgress::ID => invoke_mutation::<SetEgress>(context, input),
         ReserveEgress::ID => invoke_mutation::<ReserveEgress>(context, input),
         ConfigureUploads::ID => invoke_mutation::<ConfigureUploads>(context, input),

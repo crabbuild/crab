@@ -94,3 +94,50 @@ impl Mutation for ReserveEgress {
         })))
     }
 }
+
+pub(crate) struct ImportEgress;
+
+impl Mutation for ImportEgress {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 20;
+    type Input = Vec<(Uuid, i64, i64, i64)>;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, rows: Self::Input) -> Result<MutationResult<()>> {
+        // A restart or a concurrent bootstrap must not replenish a window
+        // that already served traffic or revert a more recent policy change.
+        for (payer, limit, epoch, used) in rows {
+            ctx.query("INSERT INTO billing_payers(organization,bytes_per_second,epoch_second,reserved_bytes)
+                VALUES(?,?,?,?) ON CONFLICT(organization) DO UPDATE SET
+                bytes_per_second=excluded.bytes_per_second,epoch_second=excluded.epoch_second,
+                reserved_bytes=excluded.reserved_bytes WHERE bytes_per_second IS NULL",
+                &[key(payer)?,SqlValue::Integer(limit),SqlValue::Integer(epoch),SqlValue::Integer(used)])?;
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
+pub(crate) struct Window;
+
+impl Read for Window {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6;
+    type Input = Uuid;
+    type Output = Option<(i64, i64, i64)>;
+
+    fn execute(ctx: &mut Transaction<'_>, payer: Uuid) -> Result<Self::Output> {
+        use SqlValue::Integer;
+        let result = ctx.query(
+            "SELECT bytes_per_second,epoch_second,reserved_bytes FROM billing_payers
+            WHERE organization=? AND bytes_per_second IS NOT NULL",
+            &[key(payer)?],
+        )?;
+        match result.rows.first().map(Vec::as_slice) {
+            None => Ok(None),
+            Some([Integer(limit), Integer(epoch), Integer(used)]) => {
+                Ok(Some((*limit, *epoch, *used)))
+            }
+            _ => Err(Error::SchemaUnavailable),
+        }
+    }
+}

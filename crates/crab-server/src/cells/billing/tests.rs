@@ -924,23 +924,37 @@ async fn signed_event_identity_and_paid_invoices_survive_replay() {
     let client = &runtime.client;
     let target = Address::Billing;
     client.initialize(target).await.unwrap();
-    let event = |created, processed| {
-        client.command::<payments::RecordEvent>(
+    let event = |created| {
+        client.command::<webhooks::RecordEvent>(
             target,
             identity(),
-            payments::Event {
+            webhooks::Event {
                 id: "evt_test".into(),
                 kind: "invoice.paid".into(),
                 object: "in_test".into(),
                 created,
-                processed,
             },
         )
     };
-    assert!(event(1, false).await.unwrap().output);
-    assert!(event(1, true).await.unwrap().output);
-    assert!(event(1, false).await.unwrap().output);
-    assert!(!event(2, false).await.unwrap().output);
+    assert!(event(1).await.unwrap().output);
+    let token = Uuid::now_v7();
+    let claim = |id| client.command::<webhooks::Claim>(target, identity(), id);
+    let other = Uuid::now_v7();
+    let (one, two) = tokio::join!(claim(token), claim(other));
+    let first = one.unwrap().output;
+    let second = two.unwrap().output;
+    let token = if first.is_some() { token } else { other };
+    assert_ne!(first.is_some(), second.is_some());
+    assert_eq!(first.or(second).unwrap().id, "evt_test");
+    assert!(event(1).await.unwrap().output);
+    assert!(claim(Uuid::now_v7()).await.unwrap().output.is_none());
+    let finish =
+        |id| client.command::<webhooks::Finish>(target, identity(), ("evt_test".into(), id, true));
+    assert!(!finish(Uuid::now_v7()).await.unwrap().output);
+    assert!(finish(token).await.unwrap().output);
+    assert!(event(1).await.unwrap().output);
+    assert!(claim(Uuid::now_v7()).await.unwrap().output.is_none());
+    assert!(!event(2).await.unwrap().output);
     let payer = Uuid::now_v7();
     let pay = |status: &str, total| {
         client.command::<payments::Reconcile>(

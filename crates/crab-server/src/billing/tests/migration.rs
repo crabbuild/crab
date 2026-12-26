@@ -78,7 +78,9 @@ async fn signed_checkout_redelivery_keeps_one_completed_event() {
     };
     assert!(send("invalid").await.unwrap().status().is_client_error());
     send(&signature).await.unwrap().error_for_status().unwrap();
-    query("DELETE FROM crab_billing_webhooks WHERE event='evt_fixture'")
+    assert_eq!(receipts(billing, "evt_fixture", "", "").await, [false]);
+    // No queue table is available even on restart after the import marker.
+    query("DROP TABLE crab_billing_webhooks")
         .execute(&billing.pool)
         .await
         .unwrap();
@@ -87,26 +89,12 @@ async fn signed_checkout_redelivery_keeps_one_completed_event() {
             .await
             .unwrap();
     worker.consume_event(&h.server).await.unwrap();
-    let pending = billing
-        .cells
-        .query::<crate::cells::billing::payments::Pending>(
-            Address::Billing,
-            None,
-            (0, String::new(), i64::MAX),
-        )
-        .await
-        .unwrap();
-    assert!(pending.output.is_empty());
+    assert_eq!(receipts(billing, "evt_fixture", "", "").await, [true]);
     for _ in 0..2 {
         send(&signature).await.unwrap().error_for_status().unwrap();
         billing.consume_event(&h.server).await.unwrap();
     }
-    let rows: Vec<bool> =
-        query_scalar("SELECT processed FROM crab_billing_webhooks WHERE event='evt_fixture'")
-            .fetch_all(&billing.pool)
-            .await
-            .unwrap();
-    assert_eq!(rows, [true]);
+    assert_eq!(receipts(billing, "evt_fixture", "", "").await, [true]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -151,6 +139,9 @@ async fn restored_postgres_cannot_restart_a_staged_invoice_attempt() {
             (payer, "cus_test".into(), "b".repeat(64), row),
         )
     };
+    let mut stale = usage.clone();
+    stale.stored_byte_seconds = "9".repeat(37) + "8";
+    assert_eq!(seal(stale).await.unwrap().output, None);
     assert_eq!(
         seal(usage.clone()).await.unwrap().output.as_ref(),
         Some(&usage)
@@ -173,4 +164,116 @@ async fn restored_postgres_cannot_restart_a_staged_invoice_attempt() {
     };
     assert_eq!(dispatch("c".repeat(64)).await.unwrap().output, None);
     assert_eq!(dispatch("a".repeat(64)).await.unwrap().output, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn cutover_preserves_history_deadlines_and_spent_egress() {
+    use crate::cells::billing::{Window, webhooks::InspectQueue};
+    let old = restoration::billing_harness().await;
+    let pool = &old.server.billing.as_ref().unwrap().pool;
+    let payer = Uuid::now_v7();
+    query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,created_at,plan_revision)
+           VALUES($1,$1,$1,0,1)").bind(payer).execute(pool).await.unwrap();
+    let epoch = now();
+    query(
+        "INSERT INTO crab_billing_egress(organization,bytes_per_second,epoch_second,reserved_bytes)
+           VALUES($1,12,$2,10)",
+    )
+    .bind(payer)
+    .bind(epoch)
+    .execute(pool)
+    .await
+    .unwrap();
+    query("INSERT INTO crab_billing_webhooks(event,kind,stripe_object,processed,received_at,retry_after)
+           SELECT 'evt_'||i,'invoice.paid','in_'||i,i<>259,
+                    NOW()-interval '20 minutes',NOW()+interval '1 hour' FROM generate_series(1,260) i")
+        .execute(pool).await.unwrap();
+    let parent = Uuid::now_v7();
+    let attempt = Uuid::now_v7();
+    let worker = Uuid::now_v7();
+    query("INSERT INTO crab_billing_upload_limits VALUES($1,2,1000)")
+        .bind(payer)
+        .execute(pool)
+        .await
+        .unwrap();
+    query(
+        "INSERT INTO crab_billing_multipart(upload,organization,repository,initiated,closing)
+           VALUES($1,$2,$2,10,true)",
+    )
+    .bind(parent)
+    .bind(payer)
+    .execute(pool)
+    .await
+    .unwrap();
+    query("INSERT INTO crab_billing_uploads(attempt,organization,repository,worker,reserved_bytes,multipart,part_key,stored)
+           VALUES($1,$2,$2,$3,90,$4,'part',true)")
+        .bind(attempt).bind(payer).bind(worker).bind(parent).execute(pool).await.unwrap();
+    query("INSERT INTO crab_billing_upload_recoveries(attempt,organization,repository,worker,reserved_bytes,multipart,part_key,started_at,audit_digest)
+           SELECT attempt,organization,repository,worker,reserved_bytes,multipart,part_key,started_at,repeat('a',64)
+           FROM crab_billing_uploads WHERE attempt=$1").bind(attempt).execute(pool).await.unwrap();
+    old.close().await;
+
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    let queue = billing
+        .cells
+        .query::<InspectQueue>(Address::Billing, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert!(queue.imported && !queue.due && queue.age_seconds >= 1200);
+    assert_eq!(receipts(billing, "evt_259", "", "").await, [false]);
+    assert_eq!(receipts(billing, "evt_260", "", "").await, [true]);
+    let window = || billing.cells.query::<Window>(Address::Billing, None, payer);
+    assert_eq!(window().await.unwrap().output, Some((12, epoch, 10)));
+    billing.set_egress_limit(payer, 20).await.unwrap();
+    let restarted =
+        crate::billing::Billing::open(&restoration::billing_config(), billing.cells.clone())
+            .await
+            .unwrap();
+    assert_eq!(restarted.egress_limit(payer).await.unwrap(), Some(20));
+    assert_eq!(window().await.unwrap().output, Some((20, epoch, 10)));
+    let status = restarted.upload_limits(payer).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            status.active,
+            status.reserved_bytes,
+            status.stored_part_bytes
+        ),
+        (0, 90, 90)
+    );
+    assert_eq!(
+        restarted
+            .multipart_sessions(&[parent])
+            .await
+            .unwrap()
+            .get(&parent),
+        Some(&true)
+    );
+    restarted.release_multipart(parent).await.unwrap();
+    assert_eq!(
+        restarted
+            .upload_limits(payer)
+            .await
+            .unwrap()
+            .unwrap()
+            .reserved_bytes,
+        0
+    );
+    restarted
+        .recover_upload(
+            payer,
+            crate::billing::uploads::Review {
+                worker,
+                attempt,
+                reserved_bytes: 90,
+                multipart: Some(parent),
+                audit_digest: "a".repeat(64),
+            },
+        )
+        .await
+        .unwrap();
+    restarted.pool.close().await;
+    h.close().await;
 }

@@ -2,7 +2,7 @@ use sqlx_core::row::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{Billing, Error, rating::Period};
+use super::{Billing, Error, UsageRow, rating::Period};
 
 impl Billing {
     pub(super) async fn seal_ready_period(&self) -> Result<(), Error> {
@@ -16,7 +16,7 @@ impl Billing {
             "SELECT r.organization, r.period_start, r.active_start, r.active_end,
                 r.quantity::text AS storage, e.quantity::text AS downloads,
                 r.evidence_digest AS retention_proof, e.evidence_digest AS delivery_proof,
-                r.measured_through AS period_end
+                r.measured_through AS period_end, a.stripe_customer
              FROM crab_billing_period_sources r JOIN crab_billing_period_sources e
                ON e.organization = r.organization AND e.period_start = r.period_start
              JOIN crab_billing_accounts a ON a.organization = r.organization
@@ -119,7 +119,7 @@ impl Billing {
         evidence.update(retention_proof.as_bytes());
         evidence.update(delivery_proof.as_bytes());
         let digest = evidence.finalize().to_hex().to_string();
-        sqlx_core::query::query(
+        let updated = sqlx_core::query::query(
             "INSERT INTO crab_billing_periods
               (organization, period_start, period_end, active_start, active_end, stored_byte_seconds,
                downloaded_bytes, measured_through, coverage_digest)
@@ -131,7 +131,29 @@ impl Billing {
                coverage_digest = EXCLUDED.coverage_digest WHERE crab_billing_periods.coverage_digest IS NULL",
         )
         .bind(organization).bind(start).bind(end).bind(active_start).bind(active_end)
-        .bind(storage).bind(downloads).bind(digest).execute(&mut *tx).await?;
+        .bind(&storage).bind(downloads).bind(&digest).execute(&mut *tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::Reconcile);
+        }
+        // Publish only after Cellar accepts the certified evidence. If the
+        // SQL commit is lost, the next close must reproduce the same seal.
+        let usage = UsageRow {
+            period_start: start,
+            period_end: end,
+            active_start,
+            active_end,
+            stored_byte_seconds: storage,
+            downloaded_bytes: downloads,
+            measured_through: end,
+        };
+        let customer = row.try_get::<String, _>("stripe_customer")?;
+        super::write::<crate::cells::billing::payments::Seal>(
+            &self.cells,
+            (organization, customer, digest, usage),
+        )
+        .await?
+        .output
+        .ok_or(Error::Reconcile)?;
         tx.commit().await?;
         Ok(())
     }

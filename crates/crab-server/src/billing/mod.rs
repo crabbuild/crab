@@ -176,12 +176,12 @@ struct Account {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct UsageRow {
     pub(crate) period_start: i64,
-    period_end: i64,
-    active_start: i64,
-    active_end: i64,
-    stored_byte_seconds: String,
-    downloaded_bytes: i64,
-    measured_through: i64,
+    pub(crate) period_end: i64,
+    pub(crate) active_start: i64,
+    pub(crate) active_end: i64,
+    pub(crate) stored_byte_seconds: String,
+    pub(crate) downloaded_bytes: i64,
+    pub(crate) measured_through: i64,
 }
 
 #[derive(Serialize)]
@@ -365,7 +365,7 @@ impl Billing {
             stripe,
             public_url: config.public_url.clone(),
         };
-        billing.restore_pending(bound.receipt).await?;
+        billing.import_traffic(bound.receipt).await?;
         Ok(billing)
     }
 

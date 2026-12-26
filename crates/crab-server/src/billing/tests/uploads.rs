@@ -604,14 +604,41 @@ async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
     let crashed = Billing::open(&restoration::billing_config(), billing.cells.clone())
         .await
         .unwrap();
-    let reserve = |size| crashed.reserve_upload(&h.server.receives, payer, repo.id, size);
-    let plain = reserve(10).await.unwrap().unwrap();
-    let part = reserve(20).await.unwrap().unwrap();
-    part.bind_part(upload, "uncertain").await.unwrap();
+    // Simulate losing the worker after its durable writes, before it
+    // receives the guards that schedule automatic release on drop.
+    use crate::cells::billing::{
+        Reserve, Ticket,
+        custody::{Multipart, Part},
+    };
     let worker = crashed.worker;
-    // Lose the worker's database connection before either drop can release a slot.
+    let ticket = || Ticket {
+        payer,
+        repository: repo.id,
+        worker,
+        attempt: Uuid::now_v7(),
+    };
+    let plain = ticket();
+    let part = ticket();
+    for input in [(plain, 10), (part, 20)] {
+        assert_eq!(
+            crate::billing::write::<Reserve>(&crashed.cells, input)
+                .await
+                .unwrap()
+                .output,
+            Some(true)
+        );
+    }
+    assert!(
+        crate::billing::write::<Multipart>(
+            &crashed.cells,
+            Part::Bind(part, upload, "uncertain".into())
+        )
+        .await
+        .unwrap()
+        .output
+    );
     crashed.pool.close().await;
-    drop((plain, part));
+    drop(crashed);
     let private = crate::server::management::router(h.server.clone(), axum::Router::new());
     let path = |org| format!("/internal/organizations/{org}/billing/recover-upload");
     let endpoint = path(payer);

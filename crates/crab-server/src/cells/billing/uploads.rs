@@ -39,7 +39,7 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    fn keys(self) -> Result<[SqlValue; 4]> {
+    pub(super) fn keys(self) -> Result<[SqlValue; 4]> {
         let keys = [self.attempt, self.repository, self.worker, self.payer];
         if keys.iter().any(Uuid::is_nil) {
             return Err(Error::Invalid("invalid upload identity"));
@@ -69,7 +69,7 @@ impl Mutation for Reserve {
         let write = context.query(
             "INSERT INTO billing_uploads(attempt,repository,worker,organization,started_at_ms,reserved_bytes)
              SELECT ?1,?2,?3,?4,?5,?6 FROM billing_payers p WHERE p.organization=?4 AND
-               (SELECT count(*) < p.max_concurrent AND coalesce(sum(reserved_bytes),0) <= p.staging_bytes-?6
+               (SELECT count(*) FILTER (WHERE stored=0) < p.max_concurrent AND coalesce(sum(reserved_bytes),0) <= p.staging_bytes-?6
                 FROM billing_uploads WHERE organization=?4)
              ON CONFLICT(organization,attempt) DO NOTHING",
             &[
@@ -114,7 +114,7 @@ impl Mutation for Resize {
         // A lowered budget blocks growth but cannot prevent an existing writer shrinking.
         let write = context.query(
             "UPDATE billing_uploads SET reserved_bytes=?1
-             WHERE attempt=?2 AND repository=?3 AND worker=?4 AND organization=?5 AND (reserved_bytes>=?1 OR
+             WHERE attempt=?2 AND repository=?3 AND worker=?4 AND organization=?5 AND multipart IS NULL AND (reserved_bytes>=?1 OR
               ?1 <= (SELECT staging_bytes FROM billing_payers WHERE organization=?5)
                - (SELECT coalesce(sum(reserved_bytes),0) FROM billing_uploads WHERE organization=?5 AND attempt<>?2))",
             &[SqlValue::Integer(bytes), attempt, repo, worker, payer],
@@ -136,7 +136,7 @@ impl Mutation for Release {
 
     fn execute(context: &mut Transaction<'_>, ticket: Ticket) -> Result<MutationResult<bool>> {
         let write = context.query(
-            "DELETE FROM billing_uploads WHERE attempt=? AND repository=? AND worker=? AND organization=?",
+            "DELETE FROM billing_uploads WHERE attempt=? AND repository=? AND worker=? AND organization=? AND multipart IS NULL",
             &ticket.keys()?,
         )?;
         if write.rows_affected != 1 {

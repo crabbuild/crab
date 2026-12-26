@@ -45,8 +45,5 @@ SELECT floor(extract(epoch FROM clock.sampled_at))::bigint,
        CASE WHEN oldest_delivery.checkpointed_at < clock.sampled_at - $1::bigint * interval '1 second'
             THEN floor(extract(epoch FROM clock.sampled_at - oldest_delivery.checkpointed_at))::bigint
             ELSE 0 END,
-       GREATEST(0, floor(extract(epoch FROM clock.sampled_at - (
-           SELECT min(received_at) FROM crab_billing_webhooks WHERE NOT processed
-       )))::bigint),
        GREATEST(0, floor(extract(epoch FROM clock.sampled_at - oldest_invoice.started_at))::bigint)
 FROM clock CROSS JOIN outstanding CROSS JOIN oldest_delivery CROSS JOIN oldest_invoice

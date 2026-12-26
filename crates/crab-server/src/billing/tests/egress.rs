@@ -105,11 +105,7 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
     let git = second
         .observe(target(), Surface::Git, Response::new(Body::from(payload)))
         .await;
-    let first_window: i64 =
-        query_scalar("SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint")
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let first_window = now();
     let (http, catalog, git) = tokio::join!(
         transfer::download(&harness, &owner, &repo, "payload.txt"),
         range,
@@ -120,13 +116,13 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
     assert_eq!(git.unwrap().to_bytes(), payload);
     // Both edge windows can be partial. Measure the ledger's UTC windows
     // rather than treating them as five full seconds on the client clock.
-    let (last_window, reserved): (i64, i64) = query_as(
-        "SELECT epoch_second,reserved_bytes FROM crab_billing_egress WHERE organization=$1",
-    )
-    .bind(payer)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let (_, last_window, reserved) = billing
+        .cells
+        .query::<crate::cells::billing::Window>(crate::cells::Address::Billing, None, payer)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
     let windows = last_window - first_window + 1;
     assert!(windows >= 5);
     assert_eq!(reserved, 12);
@@ -211,7 +207,6 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
                VALUES ($1,$2,$3,$4,1,true,$4)")
             .bind(org).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(now()-60)
             .execute(&billing.pool).await.unwrap();
-        billing.set_egress_limit(org, 1).await.unwrap();
     }
     let target = |organization| Delivery {
         organization,
@@ -220,13 +215,15 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
         placement_generation: 1,
         repository_name: "cutover".into(),
     };
-    let mut fence = billing.pool.begin().await.unwrap();
-    query("SELECT organization FROM crab_billing_egress WHERE organization=$1 FOR UPDATE")
-        .bind(payer)
-        .fetch_one(&mut *fence)
-        .await
-        .unwrap();
     let cutoff = now() + 2;
+    // Restore an exhausted window through the first export second. This queues
+    // the response across the cutoff while another payer continues to read.
+    super::super::write::<crate::cells::billing::ImportEgress>(
+        &billing.cells,
+        vec![(payer, 1, cutoff, 1), (peer, 1, 0, 0)],
+    )
+    .await
+    .unwrap();
     query("UPDATE crab_billing_accounts SET cancellation_at=$2,export_ends_at=$3 WHERE organization=$1")
         .bind(payer).bind(cutoff).bind(cutoff+4).execute(&billing.pool).await.unwrap();
     let mut response = billing
@@ -251,9 +248,8 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
         tokio::select! {
             _ = &mut first => panic!("unreserved bytes left the payer"),
             slept = query("SELECT pg_sleep(GREATEST(0, $1::bigint - EXTRACT(epoch FROM clock_timestamp()) + 0.05))")
-                .bind(cutoff).execute(&mut *fence) => { slept.unwrap(); }
+                .bind(cutoff).execute(&billing.pool) => { slept.unwrap(); }
         }
-        fence.commit().await.unwrap();
         first.await.unwrap().unwrap().to_vec()
     };
     loop {

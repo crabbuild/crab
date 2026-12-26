@@ -412,8 +412,7 @@ crab-server --config server.toml billing egress --organization "$organization" \
   --bytes-per-second "$bytes_per_second"
 ```
 
-All replicas using this ledger share one allocation per payer per PostgreSQL
-UTC second. Git pack responses, LFS downloads, browser payloads and catalog
+The Billing Cell grants one shared allocation per payer per UTC second. Git pack responses, LFS downloads, browser payloads and catalog
 S3 downloads consume it together, including free exports.
 
 A fixed window can
@@ -433,9 +432,9 @@ Crab cannot grant more capacity. A client may need to resume a partial download.
 On a disposable ledger with the Stripe test setup below, run the shared
 rate tests. They use an authenticated browser API download and signed S3
 range read through local listeners, plus a Git data stream at the common
-delivery boundary on a second PostgreSQL pool.
+delivery boundary on a second worker.
 
-Another test holds the payer row across cancellation and verifies that
+Another test restores an exhausted window across cancellation and verifies that
 traffic resumes as free export and ends at expiry. Repeat the exercise
 through the deployed listeners on separate replicas.
 
@@ -520,9 +519,8 @@ crab-server --config server.toml billing uploads --organization "$organization" 
 
 The read reports `max_concurrent`, `staging_bytes`, `active` and
 `reserved_bytes`, plus `stored_part_bytes` already included in that total.
-All replicas share one PostgreSQL budget per organization.
-Keep the database at Read Committed. A policy change preserves active
-reservations.
+The Billing Cell shares one budget per organization across replicas.
+A policy change preserves active reservations.
 
 Lowering a limit can temporarily leave usage above the new
 limit. Existing requests can shrink or finish. New reservations require
@@ -603,8 +601,8 @@ crab-server --config server.toml billing recover-upload \
 crab-server --config server.toml billing uploads --organization "$organization"
 ```
 
-Recovery commits the original reservation and audit digest to
-`crab_billing_upload_recoveries` with the capacity change. An ordinary
+The Billing Cell commits the original reservation and audit digest
+with the capacity change. An ordinary
 attempt returns its slot and bytes. A bound part returns only its slot.
 Its bytes stay reserved until normal part reconciliation or provider
 cleanup.
@@ -930,10 +928,11 @@ python3 crates/crab-server/tests/qualify_billing_alerts.py \
 The drill pauses collection through management, submits a locally signed
 Checkout event for an unrelated session and kills the server after HTTP 204.
 It restores a PostgreSQL backup into a second database, checks the hold and
-redelivers the same event.
+empties the restored SQL webhook table. The server must reject a conflicting
+object for the original event ID and accept an identical redelivery.
 
-The fixture delays processing and sets the receipt
-age to 20 minutes. Prometheus scrapes the restarted server over mutual TLS
+The fixture also imports a 20-minute-old pending event with a seven-minute
+retry delay before the crash. Prometheus scrapes the restarted server over mutual TLS
 with a separate client identity. After the chart's five-minute hold,
 Alertmanager sends a firing notification to a loopback receiver. The worker
 then drains the event.
@@ -946,13 +945,21 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 ## Stage the billing ledger in Cellar
 
 Keep PostgreSQL configured and backed up. It still owns billing accounts,
-usage capture, reservations, settlement, worker locks and owner queries.
+usage capture, settlement and owner queries.
 The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
-A webhook needs both stores before acknowledgment. At startup the worker
-restores missing pending events from Cellar without resetting existing retries.
+
+Drain all older servers before the first start. Startup imports egress limits,
+spent windows, upload policies, multipart sessions, reservations, recovery
+receipts and Stripe deliveries in pages of 128. Keep the old writers offline. An interrupted copy restarts on the next launch. After the last
+page, the Cell owns egress, upload admission, multipart cleanup, signed
+webhook receipts, retries and queue age. A worker claims one event for five minutes. Failed reconciliation
+retries after one minute. Duplicate deliveries preserve the original deadline.
+
+PostgreSQL backups alone cannot restore this state. Restore the Cellar root
+with the database. Never roll back to a worker that reads the SQL queue.
+Period close saves certified quantities in Cellar before the SQL commit.
 Collection checks sealed usage, request digests and original attempt times
 in Cellar before dispatch. A conflicting receipt or invoice holds the operation.
-Keep the Cellar root with the ledger through a restore.
 
 Use the private management listener to stage one consistent snapshot.
 Staging replaces the previous snapshot after verification, including its

@@ -36,6 +36,19 @@ mod s3_clock;
 mod transfer;
 mod uploads;
 
+async fn receipts(billing: &super::Billing, id: &str, kind: &str, object: &str) -> Vec<bool> {
+    billing
+        .cells
+        .query::<crate::cells::billing::webhooks::Receipts>(
+            crate::cells::Address::Billing,
+            None,
+            (id.into(), kind.into(), object.into()),
+        )
+        .await
+        .unwrap()
+        .output
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
 async fn stripe_test_clock_collects_crab_invoice() {
@@ -1757,13 +1770,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     let signature = format!("t={timestamp},v1={:x}", mac.finalize().into_bytes());
     billing.enqueue(&signature, &body).await.unwrap();
     billing.enqueue(&signature, &body).await.unwrap();
-    let persisted: i64 =
-        query_scalar("SELECT count(*) FROM crab_billing_webhooks WHERE event = $1")
-            .bind(event_id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-    assert_eq!(persisted, 1);
+    assert_eq!(receipts(billing, event_id, "", "").await.len(), 1);
 
     let refund_credit: super::credit_notes::CreditNote = billing
         .stripe
@@ -2151,13 +2158,7 @@ async fn replay_stripe_event(
             .unwrap();
     }
     billing.consume_event(&harness.server).await.unwrap();
-    let processed: bool =
-        query_scalar("SELECT processed FROM crab_billing_webhooks WHERE event = $1")
-            .bind(event_id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-    assert!(processed);
+    assert_eq!(receipts(billing, event_id, "", "").await, [true]);
 }
 
 async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target: &Delivery) {
