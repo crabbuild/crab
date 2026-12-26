@@ -2,6 +2,8 @@
 
 These Terraform roots create dedicated versioned object storage and one workload identity for an existing EKS, GKE, or AKS cluster. They output the values needed by the portable Helm chart. They don’t create a Kubernetes cluster, ingress controller, DNS record, TLS certificate, container registry, or OIDC client.
 
+The AWS root can also provision a [private staging runner for Crab Actions qualification](aws/actions.md). It is disabled by default.
+
 ## Choose one root
 
 Each provider root owns the same boundary:
@@ -30,10 +32,11 @@ The runtime identities contain data-plane permissions only:
 | GKE | `roles/storage.objectUser` | Dedicated bucket |
 | AKS | `Storage Blob Data Contributor` | Dedicated container |
 
-Do not grant the same storage boundary to cluster node, VM, or default
-Kubernetes identities. The live gate proves the Crab pods carry the selected
-provider's workload-identity wiring; removing ambient node access ensures a
-successful storage probe cannot silently use broader fallback authority.
+Reserve the storage grant for Crab pods and their dedicated staging runner.
+Keep it off cluster nodes, unrelated VMs and default Kubernetes identities.
+The live gate checks the selected provider's workload identity on Crab pods.
+Removing ambient node access ensures a successful storage probe cannot
+silently use broader fallback authority.
 
 The S3 bucket policy rejects non-AWS-service requests made without TLS. Azure
 Storage likewise requires HTTPS. Storage data remains private to authorized

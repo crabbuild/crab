@@ -1,0 +1,91 @@
+name: Crab Actions AWS qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Seed once, verify, or verify and restart the dedicated staging runner
+        type: choice
+        required: true
+        default: verify
+        options:
+          - verify
+          - seed
+          - restart
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: crab-actions-staging
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/main'
+    environment: actions-staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MODE: ${{ inputs.mode }}
+      CRAB_AWS_ACCOUNT: ${{ vars.CRAB_AWS_ACCOUNT }}
+      CRAB_CLUSTER: ${{ vars.CRAB_CLUSTER }}
+      CRAB_NAMESPACE: ${{ vars.CRAB_NAMESPACE }}
+      CRAB_RELEASE: ${{ vars.CRAB_RELEASE }}
+      CRAB_IMAGE_DIGEST: ${{ vars.CRAB_IMAGE_DIGEST }}
+      CRAB_STORAGE: ${{ vars.CRAB_STORAGE }}
+      CRAB_SOURCE: ${{ vars.CRAB_SOURCE }}
+      CRAB_INSTANCE: ${{ vars.CRAB_INSTANCE }}
+      CRAB_ORIGIN: ${{ vars.CRAB_ORIGIN }}
+      CRAB_ISSUER: ${{ vars.CRAB_ISSUER }}
+      CRAB_REPOSITORY: ${{ vars.CRAB_REPOSITORY }}
+      CRAB_REPOSITORY_ID: ${{ vars.CRAB_REPOSITORY_ID }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Prepare verifier
+        run: |
+          mkdir evidence
+          npm ci --prefix packages/ui --ignore-scripts
+          packages/ui/node_modules/.bin/playwright install --with-deps chromium
+          node --test packages/ui/scripts/test-qualify-actions.mjs
+          python3 -m unittest discover -s crates/crab-server/deploy/terraform/aws -p test_qualify.py
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.CRAB_QUALIFICATION_ROLE }}
+          aws-region: ${{ vars.CRAB_AWS_REGION }}
+          allowed-account-ids: ${{ vars.CRAB_AWS_ACCOUNT }}
+          role-session-name: actions-qualification-${{ github.run_id }}
+      - name: Check staging deployment
+        run: |
+          operation=check
+          if [[ "$MODE" == seed ]]; then operation=seed; fi
+          python3 crates/crab-server/deploy/terraform/aws/qualify.py "$operation" evidence
+      - name: Seed repository or verify push, dispatch, rerun and PR
+        env:
+          CRAB_USERNAME: ${{ secrets.CRAB_USERNAME }}
+          CRAB_PASSWORD: ${{ secrets.CRAB_PASSWORD }}
+        run: |
+          operation=verify
+          if [[ "$MODE" == seed ]]; then operation=seed; fi
+          node packages/ui/scripts/qualify-actions.mjs "$operation" evidence
+      - name: Restart dedicated staging runner
+        if: inputs.mode == 'restart'
+        run: python3 crates/crab-server/deploy/terraform/aws/qualify.py restart evidence
+      - name: Recheck persisted proof and dispatch after restart
+        if: inputs.mode == 'restart'
+        env:
+          CRAB_USERNAME: ${{ secrets.CRAB_USERNAME }}
+          CRAB_PASSWORD: ${{ secrets.CRAB_PASSWORD }}
+        run: node packages/ui/scripts/qualify-actions.mjs recover evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: actions-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/*.json
+          retention-days: 7
