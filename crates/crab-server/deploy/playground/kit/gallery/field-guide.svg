@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480" width="800" height="480" role="img" aria-labelledby="title">
+  <title id="title">Shore crab with two claws at the waterline</title>
+  <rect width="800" height="480" fill="#073843"/>
+  <circle cx="400" cy="232" r="192" fill="#125360"/>
+  <path d="M0 356Q202 278 390 350T800 319V480H0Z" fill="#248483"/>
+  <path d="M0 394Q202 316 390 388T800 357" fill="none" stroke="#71caba" stroke-width="3"/>
+  <ellipse cx="400" cy="336" rx="150" ry="19" fill="#052f3b" opacity=".44"/>
+  <g id="side" fill="none" stroke="#fc805a" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M323 243L266 215L234 243M318 258L259 258L224 299M323 275L276 298L258 333M322 225L275 178L275 147"/>
+    <path d="M278 174Q214 172 225 103L273 138L302 85Q345 154 278 174" fill="#ffad6a" stroke="none"/>
+  </g>
+  <use href="#side" transform="translate(800) scale(-1 1)"/>
+  <path d="M279 214Q400 144 521 214L503 272Q400 354 297 272Z" fill="#ff9460"/>
+  <path d="M307 224Q400 178 493 224" fill="none" stroke="#ffd895" stroke-width="9" stroke-linecap="round"/>
+  <g fill="#092e3c" stroke="#ffe3b3" stroke-width="6">
+    <circle cx="363" cy="191" r="16"/><circle cx="437" cy="191" r="16"/>
+  </g>
+  <path d="M379 259Q400 274 421 259" fill="none" stroke="#923f38" stroke-width="5" stroke-linecap="round"/>
+  <g id="labels" font-family="sans-serif" font-size="21" font-weight="bold" fill="#fff5d2">
+    <path d="M264 155L210 108H114M469 253L568 233H681" fill="none" stroke="#fff5d2" stroke-width="2"/>
+    <text x="114" y="98">Claw</text><text x="622" y="223">Shell</text>
+  </g>
+</svg>

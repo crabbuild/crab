@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "card": "DATA_CARD.md",
+  "configurations": [
+    {
+      "name": "survey",
+      "splits": [
+        {"name": "train", "files": ["survey.parquet"]},
+        {"name": "csv", "files": ["survey.csv"]}
+      ]
+    },
+    {
+      "name": "expedition",
+      "splits": [
+        {"name": "train", "files": ["expedition/train.parquet"]},
+        {"name": "validation", "files": ["expedition/validation.parquet"]},
+        {"name": "test", "files": ["expedition/test.parquet"]}
+      ]
+    }
+  ]
+}
