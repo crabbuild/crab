@@ -204,25 +204,39 @@ export function BranchUpdate({
       ref={panel}
       aria-label="Update pull request branch"
       tabIndex={-1}
-      className="grid gap-2 rounded-md border p-4 sm:grid-cols-[1fr_auto] sm:items-start"
+      className="grid gap-2 border-t p-4 sm:grid-cols-[1fr_auto] sm:items-center"
     >
       <div className="min-w-0 text-sm">
-        {update && (
-          <p className="break-words">
-            Bring changes from <code>{baseName}</code> at{" "}
-            <code>{short(update.base_oid)}</code> into <code>{headName}</code>.
-          </p>
+        {update && conflict === "conflict" ? (
+          <span>
+            Resolve conflicting files here or push a resolution with Git.
+          </span>
+        ) : (
+          update && (
+            <p className="[overflow-wrap:anywhere]">
+              Bring changes from <code>{baseName}</code> at{" "}
+              <code>{short(update.base_oid)}</code> into <code>{headName}</code>
+              .
+            </p>
+          )
         )}
         {changed && (
           <p role="alert">The comparison changed. Refresh before updating.</p>
         )}
-        {update && !changed && !rebaseBlocked && !failure && !retry && (
-          <p className="mt-1 text-muted-foreground">
-            For linear history, select Update with rebase from Branch update
-            options.
-          </p>
+        {update &&
+          !conflict &&
+          !changed &&
+          !rebaseBlocked &&
+          !failure &&
+          !retry && (
+            <p className="mt-1 text-muted-foreground">
+              For linear history, select Update with rebase from Branch update
+              options.
+            </p>
+          )}
+        {update && !conflict && rebaseBlocked && (
+          <p>A branch rule blocks rebasing here.</p>
         )}
-        {update && rebaseBlocked && <p>A branch rule blocks rebasing here.</p>}
         {failure && (
           <p role="alert" className="text-destructive">
             {failure}

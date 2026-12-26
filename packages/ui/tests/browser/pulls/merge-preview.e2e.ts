@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mockPullRequest } from "./fixture";
 
-async function setup(page: Page) {
+async function setup(page: Page, methods?: string[]) {
   const fixture = await mockPullRequest(page);
   const pull = fixture.pull();
   const root = "/api/repos/team/project";
@@ -13,6 +13,7 @@ async function setup(page: Page) {
       route.fulfill({
         json: {
           ...pull,
+          merge_methods: methods ?? pull.merge_methods,
           base_ref: "refs/heads/docs",
           can_merge: true,
           can_update_branch: true,
@@ -46,6 +47,10 @@ async function setup(page: Page) {
       });
     },
   );
+  await page.route(
+    (url) => url.pathname === path + "/update-branch",
+    (route) => route.fulfill({ json: { update: null, conflicts: [] } }),
+  );
   const panel = page.getByRole("region", { name: "Merge status" });
   return {
     panel,
@@ -64,11 +69,7 @@ async function setup(page: Page) {
 test("confirmation rechecks a parent merged in another tab and requires an explicit target", async ({
   page,
 }) => {
-  const { panel, path, start, mergeParent } = await setup(page);
-  await page.route(
-    (url) => url.pathname === path + "/update-branch",
-    (route) => route.fulfill({ json: { update: null, conflicts: [] } }),
-  );
+  const { panel, start, mergeParent } = await setup(page);
   const checked = page.waitForResponse((r) =>
     new URL(r.url()).pathname.endsWith("/branches/deletion"),
   );
@@ -145,10 +146,6 @@ test("merge confirmation describes the selected method and shows both branch tip
   page,
 }) => {
   const { panel, start, pull } = await setup(page);
-  await page.route(
-    (url) => url.pathname.endsWith("/pulls/1/update-branch"),
-    (route) => route.fulfill({ json: { update: null, conflicts: [] } }),
-  );
   await page.goto("/team/project/pull/1");
   await expect(start).toBeEnabled();
   await panel.getByRole("button", { name: "Select merge method" }).click();
@@ -167,3 +164,123 @@ test("merge confirmation describes the selected method and shows both branch tip
   await panel.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(panel.locator("form")).toHaveCount(0);
 });
+
+test("inspecting commits loads one bounded page at the reviewed tips on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const { panel, pull, start } = await setup(page);
+  const queries: URLSearchParams[] = [];
+  const subject = "a".repeat(150);
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/commits",
+    (route) => {
+      queries.push(new URL(route.request().url()).searchParams);
+      return route.fulfill({
+        json: {
+          items: [{ oid: pull.head_oid, message: subject + "\n\nBody" }],
+          next: "older",
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/pull/1");
+  await expect(start).toBeEnabled();
+  expect(queries).toHaveLength(0);
+  await panel.getByRole("button", { name: "Inspect commits" }).click();
+  await expect(panel.getByText(subject, { exact: true })).toBeVisible();
+  await expect(
+    panel.getByRole("link", { name: "View all commits" }),
+  ).toHaveAttribute("href", /\/pull\/1\/commits$/);
+  expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  await start.click();
+  await expect(
+    panel.getByRole("button", { name: "Confirm merge" }),
+  ).toBeEnabled();
+  expect(queries.map((q) => Object.fromEntries(q))).toEqual([
+    { rev: pull.head_oid, base: pull.base_oid, limit: "5" },
+  ]);
+});
+
+test("the composer keeps separate drafts and counts Unicode characters", async ({
+  page,
+}) => {
+  const { panel, pull, start } = await setup(page);
+  await page.goto("/team/project/pull/1");
+  await start.click();
+  const message = panel.getByRole("textbox", { name: "Merge commit message" });
+  const confirm = panel.getByRole("button", { name: "Confirm merge" });
+  const cancel = panel.getByRole("button", { name: "Cancel", exact: true });
+  await panel.getByRole("button", { name: "Use PR title" }).click();
+  await expect(message).toHaveValue(pull.title + " (#1)");
+  await panel.getByRole("button", { name: "Reset message" }).click();
+  await expect(message).toHaveValue("Merge pull request #1 from feature/docs");
+  await message.fill("  ");
+  await expect(confirm).toBeDisabled();
+  await message.fill("🦀".repeat(257));
+  await expect(confirm).toBeDisabled();
+  await message.fill("🦀".repeat(256));
+  await expect(confirm).toBeEnabled();
+  const draft = "Update docs\n\nExplain the new workflow.";
+  await message.fill(draft);
+  await cancel.click();
+  const choose = panel.getByRole("button", { name: "Select merge method" });
+  await choose.click();
+  await page.getByRole("menuitemradio", { name: /^Squash/ }).click();
+  await panel
+    .getByRole("button", { name: "Squash and merge", exact: true })
+    .click();
+  await expect(
+    panel.getByRole("textbox", { name: "Squash commit message" }),
+  ).toHaveValue(pull.title + " (#1)");
+  await cancel.click();
+  await choose.click();
+  await page
+    .getByRole("menuitemradio", { name: /^Create a merge commit/ })
+    .click();
+  await start.click();
+  await expect(message).toHaveValue(draft);
+});
+
+for (const only of [true, false]) {
+  test(`a behind branch blocks fast-forward ${only ? "as the only method" : "without blocking merge commits"}`, async ({
+    page,
+  }) => {
+    const { panel, path, pull, start } = await setup(
+      page,
+      only ? ["fast_forward"] : undefined,
+    );
+    await page.route(
+      (url) => url.pathname === path + "/update-branch",
+      (route) =>
+        route.fulfill({
+          json: {
+            update: {
+              base_oid: pull.base_oid,
+              head_oid: pull.head_oid,
+              version: pull.version,
+              request_id: "preview",
+            },
+            conflicts: [],
+          },
+        }),
+    );
+    await page.goto("/team/project/pull/1");
+    await expect(
+      panel.getByRole("button", { name: "Update branch", exact: true }),
+    ).toBeEnabled();
+    if (only) {
+      await expect(
+        page.getByRole("region", { name: "Pull request status summary" }),
+      ).toContainText("Update required");
+      await expect(panel).toContainText("Fast-forward needs an updated branch");
+      await expect(start).toBeDisabled();
+    } else {
+      await expect(start).toBeEnabled();
+      await panel.getByRole("button", { name: "Select merge method" }).click();
+      await expect(
+        page.getByRole("menuitemradio", { name: /^Fast-forward only/ }),
+      ).toBeDisabled();
+    }
+  });
+}

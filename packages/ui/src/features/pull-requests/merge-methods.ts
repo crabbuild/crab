@@ -1,4 +1,14 @@
-import type { MergeMethod } from "./model";
+import type { MergeMethod, PullRequest } from "./model";
+import type { BranchPreview } from "./branch-update";
+
+// Only a preview captured at these tips establishes ancestry. Leave unknown
+// cases (including read-only forks) to the server's publication check.
+export function behindBase(pull: PullRequest, comparison: BranchPreview) {
+  return (
+    (!!comparison.update && !comparison.changed) ||
+    pull.merge_requirements.head_up_to_date === false
+  );
+}
 
 const presentation = {
   merge_commit: {

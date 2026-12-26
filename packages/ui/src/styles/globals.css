@@ -3789,7 +3789,6 @@ html:has(.change-workspace-full) {
   background: color-mix(in srgb, var(--done) 5%, var(--background));
 }
 .merge-route,
-.merge-preview,
 .pull-merge-note .merge-route code {
   display: flex;
   align-items: center;
@@ -3813,16 +3812,16 @@ html:has(.change-workspace-full) {
   width: 15px;
   height: 15px;
 }
-.merge-preview {
-  align-items: flex-start;
-  flex-wrap: nowrap;
+.merge-strategy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: --spacing(3);
+  padding: --spacing(3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--background);
   overflow-wrap: anywhere;
-}
-.merge-preview > svg {
-  flex-shrink: 0;
-}
-.merge-method-row .text-muted-foreground {
-  flex: 1 1 16rem;
 }
 .merge-summary {
   display: flex;
@@ -3864,6 +3863,7 @@ html:has(.change-workspace-full) {
 }
 .merge-controls form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: --spacing(3);
 }
 .merge-method-row {
@@ -3871,11 +3871,6 @@ html:has(.change-workspace-full) {
   align-items: center;
   flex-wrap: wrap;
   gap: --spacing(2);
-}
-.merge-message {
-  display: grid;
-  gap: --spacing(2);
-  font-weight: 600;
 }
 .protected-branch-note {
   display: flex;

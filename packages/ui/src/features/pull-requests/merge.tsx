@@ -5,21 +5,16 @@ import {
 } from "@/features/home/playground-progress";
 import { Author } from "@/components/discussion/author";
 import { endpoint, useLocation, type Repository } from "@/lib/api";
-import type { BranchPreview } from "./branch-update";
+import { BranchUpdate, type BranchPreview } from "./branch-update";
 import { Checkbox } from "@/components/ui/checkbox";
 import { PullReadinessControl } from "./readiness";
 import { Failure } from "@/components/discussion/failure";
 import { useSubmission } from "@/components/discussion/hooks";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
+import { CopyButton } from "@/features/packages/copy-button";
+import { MergeContents, MergePreview, MergeStrategy } from "./merge-plan";
+import { Textarea } from "@/components/ui/textarea";
 import { repoHref } from "@/lib/repository-route";
 import { Link } from "@/components/navigation/link";
 import { short } from "@/lib/format";
@@ -31,12 +26,17 @@ import {
   GitPullRequestDraftIcon,
   ShieldLockIcon,
 } from "@primer/octicons-react";
-import { ArrowRightIcon, ChevronDownIcon, GitBranchIcon } from "lucide-react";
+import {
+  ArrowRightIcon,
+  GitBranchIcon,
+  FileDiff,
+  GitCommitHorizontal,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { RelativeTime } from "@/components/discussion/time";
 import type { MergeMethod, PullRequest, RulesetId } from "./model";
-import { mergeMethod, mergeMethods } from "./merge-methods";
+import { behindBase, mergeMethod } from "./merge-methods";
 import { branch } from "./presentation";
 import { AutoMerge } from "./auto-merge";
 import { RequiredChecks } from "./required-checks";
@@ -110,9 +110,12 @@ export function MergePanel({
   >({});
   const bypassMethods = pull.bypass_merge_methods ?? pull.merge_methods;
   const availableMethods = pull.can_merge ? pull.merge_methods : bypassMethods;
+  const behind = behindBase(pull, comparison);
   const selectedMethod = availableMethods.includes(preferredMethod)
     ? preferredMethod
-    : (availableMethods[0] ?? "fast_forward");
+    : (availableMethods.find(
+        (option) => !behind || option !== "fast_forward",
+      ) ?? "fast_forward");
   const method = confirmation?.method ?? selectedMethod;
   const bypassOptions = pull.merge_requirements.bypass_options ?? [];
   const bypassIds = bypassOptions.map(({ id }) => id);
@@ -120,8 +123,13 @@ export function MergePanel({
     comparison;
   const [accepted, setAccepted] = useState<string>();
   const needsReview = parent?.token ?? (baseError ? pull.base_ref : undefined);
+  const needsUpdate =
+    behind && method === "fast_forward" && availableMethods.includes(method);
   const blocked =
-    !!conflict || checkingBase || (!!needsReview && accepted !== needsReview);
+    !!conflict ||
+    checkingBase ||
+    needsUpdate ||
+    (!!needsReview && accepted !== needsReview);
   const bypassing = Boolean(confirmation?.bypass_rulesets?.length);
   const staleConfirmation =
     confirmation &&
@@ -137,13 +145,20 @@ export function MergePanel({
           JSON.stringify(bypassIds)));
   const createsMessage = method === "merge_commit" || method === "squash";
   const suffix = ` (#${pull.number})`;
+  const titleMessage =
+    Array.from(pull.title)
+      .slice(0, 256 - suffix.length)
+      .join("") + suffix;
   const defaultMessage =
     method === "squash"
-      ? Array.from(pull.title)
-          .slice(0, 256 - suffix.length)
-          .join("") + suffix
+      ? titleMessage
       : `Merge pull request #${pull.number} from ${branch(pull.head_ref)}`;
   const message = messages[method] ?? defaultMessage;
+  const length = Array.from(message).length;
+  const invalidMessage = createsMessage && (!message.trim() || length > 256);
+  function editMessage(value: string) {
+    setMessages({ ...messages, [method]: value });
+  }
   const requirements = pull.merge_requirements;
   const unresolved = requirements.unresolved_conversations;
   const reviewsSatisfied =
@@ -152,6 +167,16 @@ export function MergePanel({
       !requirements.last_push_approval) ||
     (requirements.changes_requested === 0 &&
       requirements.approvals >= requirements.required_approvals);
+  const branchUpdate = pull.can_update_branch && (
+    <BranchUpdate
+      key={`${pull.version}:${pull.base_oid}:${pull.head_oid}`}
+      comparison={comparison}
+      repo={repo}
+      pull={pull}
+      csrf={csrf}
+      refresh={refresh}
+    />
+  );
   const headBranch = pull.state !== "open" && (
     <HeadBranch repo={repo} pull={pull} csrf={csrf} onChanged={refresh} />
   );
@@ -171,7 +196,11 @@ export function MergePanel({
   async function merge() {
     // A pending publication must replay the exact original submission, even if
     // current branch tips or the form have changed since the first attempt.
-    if (!pending && (!confirmation || staleConfirmation || blocked)) return;
+    if (
+      !pending &&
+      (!confirmation || staleConfirmation || blocked || invalidMessage)
+    )
+      return;
     const input = pending
       ? {
           version: pending.pull_version,
@@ -210,7 +239,7 @@ export function MergePanel({
       >
         <div className="merge-summary">
           <GitMergeIcon className="merge-status-icon" size={24} />
-          <div>
+          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
             <strong>Pull request merged</strong>
             <p>
               <Author author={pull.merge.author} />{" "}
@@ -233,6 +262,40 @@ export function MergePanel({
             {!!pull.merge.bypass_rulesets?.length && (
               <p>Ruleset bypass used.</p>
             )}
+            {pull.merge.message && (
+              <p className="whitespace-pre-wrap text-sm">
+                {pull.merge.message}
+              </p>
+            )}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button asChild variant="outline" size="sm">
+                <Link
+                  href={repoHref(repo, {
+                    view: "commit",
+                    rev: pull.merge.commit_oid,
+                  })}
+                >
+                  <GitCommitHorizontal />
+                  View commit
+                </Link>
+              </Button>
+              <CopyButton
+                label="Copy commit SHA"
+                value={pull.merge.commit_oid}
+              />
+              <Button asChild variant="ghost" size="sm">
+                <Link
+                  href={repoHref(repo, {
+                    view: "pulls",
+                    pull: String(pull.number),
+                    pull_tab: "files",
+                  })}
+                >
+                  <FileDiff />
+                  Review merged files
+                </Link>
+              </Button>
+            </div>
             {headBranch}
           </div>
         </div>
@@ -280,6 +343,7 @@ export function MergePanel({
             </p>
           </div>
         </div>
+        {branchUpdate}
         <PullReadinessControl
           repo={repo}
           pull={pull}
@@ -314,6 +378,7 @@ export function MergePanel({
     requirements.satisfied &&
     !conflict &&
     !needsReview &&
+    (!needsUpdate || queueRequired) &&
     !staleConfirmation &&
     !unavailable &&
     (queueRequired ||
@@ -359,6 +424,8 @@ export function MergePanel({
               "Review the base branch before merging"
             ) : staleConfirmation ? (
               "Review the updated merge requirements"
+            ) : needsUpdate && !queueRequired ? (
+              "Fast-forward needs an updated branch"
             ) : queueRequired ? (
               "Merge queue required"
             ) : ready ? (
@@ -377,12 +444,21 @@ export function MergePanel({
             ) : conflict === "conflict" ? (
               preview.data?.conflicts?.length ? (
                 <>
-                  <span className="break-all">
-                    {preview.data.conflicts.map((file) => file.path).join(", ")}
-                  </span>{" "}
-                  {preview.data.conflicts.length === 1 ? "has" : "have"}{" "}
-                  conflicts. Choose Resolve conflicts below or update the branch
-                  with Git.
+                  {preview.data.conflicts.length === 1
+                    ? "1 conflicting file"
+                    : `${preview.data.conflicts.length} conflicting files`}{" "}
+                  between <code>{branch(pull.head_ref)}</code> and{" "}
+                  <code>{branch(pull.base_ref)}</code>.
+                  <span className="mt-2 flex flex-wrap gap-1.5">
+                    {preview.data.conflicts.slice(0, 3).map((file) => (
+                      <code key={file.path} className="break-all">
+                        {file.path}
+                      </code>
+                    ))}
+                    {preview.data.conflicts.length > 3 && (
+                      <span>+{preview.data.conflicts.length - 3} more</span>
+                    )}
+                  </span>
                 </>
               ) : (
                 "Resolve the conflicts with Git and push the updated branch."
@@ -414,9 +490,33 @@ export function MergePanel({
                     <span>{short(pull.base_oid)}</span>
                   </code>
                 </span>
+                {pull.can_update_branch &&
+                  preview.data &&
+                  !conflict &&
+                  !checkingBase &&
+                  !staleConfirmation &&
+                  (pull.can_merge || bypassIds.length > 0) && (
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-success-foreground">
+                      <CheckCircleFillIcon />
+                      No conflicts detected
+                    </span>
+                  )}
               </span>
             )}
           </p>
+          {needsUpdate &&
+            !conflict &&
+            !pending &&
+            !queued &&
+            !queueRequired && (
+              <p className="merge-blocked-note">
+                <code>{branch(pull.head_ref)}</code> must include the latest
+                commit on <code>{branch(pull.base_ref)}</code>. Update the
+                branch
+                {availableMethods.length > 1 ? " or choose another method" : ""}
+                .
+              </p>
+            )}
           {parent ? (
             <p className="merge-blocked-note" role="alert">
               <Link
@@ -496,6 +596,7 @@ export function MergePanel({
           )}
           {!queued &&
             !unavailable &&
+            !needsUpdate &&
             requirements.head_up_to_date === false && (
               <p className="merge-blocked-note">
                 The head branch is behind the base branch.{" "}
@@ -571,76 +672,56 @@ export function MergePanel({
           required
         />
       )}
+      {branchUpdate}
+      {!unavailable &&
+        !pending &&
+        !queued &&
+        !staleConfirmation &&
+        (pull.can_merge || bypassIds.length > 0) && (
+          <MergeContents
+            key={`${pull.base_oid}:${pull.head_oid}`}
+            repo={repo}
+            pull={pull}
+          />
+        )}
       {!unavailable && (
         <div className="merge-footer">
           {pull.can_merge ||
           (!pending && (confirmation || bypassIds.length)) ? (
             <div className="merge-controls">
               {!pending && !confirmation && (
-                <div className="merge-method-row">
-                  <Button
-                    className={pull.can_merge ? "pull-review-cta" : undefined}
-                    variant="default"
-                    disabled={!!conflict}
-                    onClick={() => confirm(selectedMethod, !pull.can_merge)}
-                  >
-                    {pull.can_merge
-                      ? mergeMethod(method).action
-                      : "Merge with ruleset bypass"}
-                  </Button>
-                  {availableMethods.length > 1 && (
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          variant="outline"
-                          aria-label="Select merge method"
-                        >
-                          {mergeMethod(method).label}
-                          <ChevronDownIcon data-icon="inline-end" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent className="w-80">
-                        <DropdownMenuRadioGroup
-                          value={method}
-                          onValueChange={(value) => {
-                            const selected = availableMethods.find(
-                              (option) => option === value,
-                            );
-                            if (selected) setMethod(selected);
-                          }}
-                        >
-                          {mergeMethods
-                            .filter(({ value }) =>
-                              availableMethods.includes(value),
-                            )
-                            .map(({ value, label, description }) => (
-                              <DropdownMenuRadioItem key={value} value={value}>
-                                <div>
-                                  <div>{label}</div>
-                                  <p className="text-xs text-muted-foreground">
-                                    {description}
-                                  </p>
-                                </div>
-                              </DropdownMenuRadioItem>
-                            ))}
-                        </DropdownMenuRadioGroup>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
+                <div className="grid gap-3">
+                  {!conflict && (
+                    <MergeStrategy
+                      method={method}
+                      methods={availableMethods}
+                      select={setMethod}
+                      behind={behind}
+                    />
                   )}
-                  {pull.can_merge && (
-                    <span className="text-sm text-muted-foreground">
-                      {mergeMethod(method).description}
-                    </span>
-                  )}
-                  {pull.can_merge && bypassOnly && bypassIds.length > 0 && (
+                  <div className="merge-method-row">
                     <Button
-                      variant="outline"
-                      disabled={!!conflict}
-                      onClick={() => confirm(bypassOnly, true)}
+                      className={pull.can_merge ? "pull-review-cta" : undefined}
+                      disabled={!!conflict || needsUpdate}
+                      onClick={() => confirm(selectedMethod, !pull.can_merge)}
                     >
-                      Merge with ruleset bypass
+                      {pull.can_merge
+                        ? mergeMethod(method).action
+                        : "Merge with ruleset bypass"}
                     </Button>
-                  )}
+                    {pull.can_merge && bypassOnly && bypassIds.length > 0 && (
+                      <Button
+                        variant="outline"
+                        disabled={
+                          !!conflict ||
+                          (bypassOnly === "fast_forward" && behind)
+                        }
+                        onClick={() => confirm(bypassOnly, true)}
+                      >
+                        Merge with ruleset bypass
+                      </Button>
+                    )}
+                  </div>
                 </div>
               )}
               {(pending || confirmation) && (
@@ -651,22 +732,22 @@ export function MergePanel({
                   }}
                 >
                   {confirmation && !pending && !staleConfirmation && (
-                    <div className="merge-preview">
-                      <GitMergeIcon size={20} />
-                      <div>
-                        <strong>
-                          {method === "merge_commit"
-                            ? "Create a merge commit on"
-                            : method === "fast_forward"
-                              ? "Fast-forward"
-                              : `${mergeMethod(method).label} into`}{" "}
-                          <code>{branch(pull.base_ref)}</code>
-                        </strong>
-                        <p>
-                          {mergeMethod(method).description} Crab will recheck
-                          both branches before merging.
-                        </p>
-                      </div>
+                    <MergePreview method={method} base={pull.base_ref} />
+                  )}
+                  {pending && (
+                    <div className="grid gap-1 text-sm [overflow-wrap:anywhere]">
+                      <strong>Original merge request</strong>
+                      <span>
+                        {mergeMethod(pending.method).label} ·{" "}
+                        <code title={pending.head_oid}>
+                          {short(pending.head_oid)}
+                        </code>{" "}
+                        into{" "}
+                        <code title={pending.base_oid}>
+                          {short(pending.base_oid)}
+                        </code>
+                      </span>
+                      {pending.message && <span>{pending.message}</span>}
                     </div>
                   )}
                   {bypassing && !pending && !staleConfirmation && (
@@ -676,26 +757,61 @@ export function MergePanel({
                     </p>
                   )}
                   {!pending && createsMessage && (
-                    <label className="merge-message">
-                      Commit message
-                      <Input
+                    <div className="grid min-w-0 gap-2 [overflow-wrap:anywhere]">
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <label className="font-medium" htmlFor="merge-message">
+                          Commit message
+                        </label>
+                        <span className="me-auto text-xs text-muted-foreground">
+                          {length}/256
+                        </span>
+                        {message !== titleMessage && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={mutation.pending}
+                            onClick={() => editMessage(titleMessage)}
+                          >
+                            Use PR title
+                          </Button>
+                        )}
+                        {message !== defaultMessage && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={mutation.pending}
+                            onClick={() => editMessage(defaultMessage)}
+                          >
+                            Reset message
+                          </Button>
+                        )}
+                      </div>
+                      <Textarea
+                        className="max-h-44 min-h-10 resize-y"
+                        rows={2}
                         autoFocus
+                        id="merge-message"
                         aria-label={
                           method === "squash"
                             ? "Squash commit message"
                             : "Merge commit message"
                         }
                         value={message}
-                        maxLength={256}
+                        aria-invalid={invalidMessage}
                         disabled={mutation.pending}
-                        onChange={(event) =>
-                          setMessages({
-                            ...messages,
-                            [method]: event.target.value,
-                          })
-                        }
+                        onChange={(event) => editMessage(event.target.value)}
                       />
-                    </label>
+                      {invalidMessage && (
+                        <span
+                          role="status"
+                          className="text-sm text-destructive"
+                        >
+                          {length > 256
+                            ? "Shorten the message to 256 characters."
+                            : "Enter a commit message."}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {staleConfirmation && !pending && (
                     <p role="status">
@@ -727,9 +843,7 @@ export function MergePanel({
                       disabled={
                         mutation.pending ||
                         (!pending &&
-                          (blocked ||
-                            staleConfirmation ||
-                            (createsMessage && !message.trim())))
+                          (blocked || staleConfirmation || invalidMessage))
                       }
                     >
                       {mutation.pending
