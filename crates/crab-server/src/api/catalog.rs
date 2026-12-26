@@ -272,7 +272,7 @@ pub(crate) struct VisibleRepository {
     pub(super) homepage: String,
     pub(super) license: String,
     pub(super) is_template: bool,
-    pub(super) metadata_updated_at_ms: Option<u64>,
+    pub(crate) metadata_updated_at_ms: Option<u64>,
     pub(super) team_access: Option<RepositoryAccess>,
     pub(super) team_access_inherited: bool,
     pub(crate) principal: Principal,

@@ -119,7 +119,7 @@ impl Hints {
                         .get(&p.column)
                         .is_none_or(|values| values.binary_search(&p.value.to_string()).is_ok())
             }),
-            Selection::Rows => true,
+            Selection::Rows | Selection::Where { .. } => true,
         }
     }
 }

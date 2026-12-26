@@ -12,13 +12,19 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use crab_remote_git::{Commit, OperationKind, PageRequest};
+use gix_hash::ObjectId;
 use gix_object::{Kind, TagRef, WriteTo as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Caller, Hub, HubError, hub};
+use super::{Caller, Hub, HubError, convert, hub};
 use crate::{
-    api::{decode_cursor, encode_cursor, read_admission},
+    api::{
+        datasets::{self, Problem},
+        decode_cursor, encode_cursor, read_admission,
+    },
+    app,
+    auth::Principal,
     git::{objects::commit_identity, receive},
 };
 
@@ -33,7 +39,7 @@ pub(super) async fn list(
     Path((kind, owner, name)): Path<(String, String, String)>,
     Query(query): Query<RefsQuery>,
 ) -> Result<Json<Value>, HubError> {
-    let _permit =
+    let permit =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
     let (repository, _) = hub.admit(&principal, &kind, &owner, &name).await?;
     let pinned = hub.pin(&repository, OperationKind::Repository).await?;
@@ -42,7 +48,14 @@ pub(super) async fn list(
     let mut converts = Vec::new();
     let mut pull_requests = Vec::new();
     let include_prs = query.include_prs == Some(1);
+    let default_branch = format!("refs/heads/{}", repository.config.default_branch);
+    let has_head = pinned.git.refs().find(&default_branch).is_some();
     for reference in &pinned.git.refs().entries {
+        // Dataset reads resolve this name to the virtual conversion, so a
+        // pushed ref of the same name would list a commit nobody serves.
+        if convert::is_revision(&kind, &reference.name) {
+            continue;
+        }
         let (prefix, group) = if reference.name.starts_with("refs/heads/") {
             ("refs/heads/", &mut branches)
         } else if reference.name.starts_with("refs/tags/") {
@@ -65,11 +78,48 @@ pub(super) async fn list(
         .finish(Ok(()))
         .await
         .map_err(HubError::read)?;
+    // The dataset read takes its own metadata slot.
+    drop(permit);
+    if kind == "datasets"
+        && has_head
+        && let Some(head) = conversion_head(&hub, &principal, &owner, &name).await?
+    {
+        converts.push(json!({
+            "name": "parquet",
+            "ref": "refs/convert/parquet",
+            "targetCommit": head.to_string(),
+        }));
+    }
     let mut response = json!({"branches": branches, "tags": tags, "converts": converts});
     if include_prs {
         response["pullRequests"] = json!(pull_requests);
     }
     Ok(Json(response))
+}
+
+/// The default branch head when at least one of its Splits has a Parquet
+/// conversion. Reads job records and ready receipts only, and queues nothing.
+/// A dataset without a resolvable layout has no conversion to list.
+async fn conversion_head(
+    hub: &Hub,
+    principal: &Principal,
+    owner: &str,
+    name: &str,
+) -> Result<Option<ObjectId>, HubError> {
+    let hub_error = |problem: Problem| match problem {
+        Problem::Access(app::Error::NotFound) => HubError::repository_not_found(),
+        problem => HubError::from_response(&problem.into_response()),
+    };
+    let snapshot = match datasets::hub::open(&hub.server, principal, owner, name, None).await {
+        Ok(snapshot) => snapshot,
+        Err(Problem::Manifest(_) | Problem::Layout(_) | Problem::Card(_)) => return Ok(None),
+        Err(problem) => return Err(hub_error(problem)),
+    };
+    let converted = snapshot
+        .has_conversion(&hub.server)
+        .await
+        .map_err(hub_error)?;
+    Ok(converted.then(|| snapshot.commit()))
 }
 
 #[derive(Deserialize)]

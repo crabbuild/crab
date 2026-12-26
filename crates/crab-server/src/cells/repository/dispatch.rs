@@ -101,7 +101,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == projection::tests::Historical::ID
         || id == search::index::tests::IndexFixture::ID
         || id == file_commands::Unprepare::ID
-        || id == dataset_jobs::ExpireLease::ID;
+        || id == dataset_jobs::ExpireLease::ID
+        || id == dataset_jobs::RetireReceipt::ID;
     if !maintenance {
         search::index::ensure_ready(context)?;
     }
@@ -430,6 +431,10 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::Admit::ID => invoke_mutation::<actions::Admit>(context, input),
         actions::CancelRun::ID => invoke_mutation::<actions::CancelRun>(context, input),
         actions::Finish::ID => invoke_mutation::<actions::Finish>(context, input),
+        #[cfg(test)]
+        dataset_jobs::RetireReceipt::ID => {
+            invoke_mutation::<dataset_jobs::RetireReceipt>(context, input)
+        }
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
         file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),

@@ -8,9 +8,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tests::http::Harness;
 
+mod convert;
 #[cfg(unix)]
 mod hub_clients;
+mod listing;
 mod parity;
+mod refs;
+mod viewer;
+mod viewer_parquet;
+mod viewer_size;
+mod viewer_splits;
 
 /// A Hub listener for one harness, stopped when dropped.
 struct Listener {
