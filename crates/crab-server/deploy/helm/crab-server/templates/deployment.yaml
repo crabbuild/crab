@@ -27,6 +27,23 @@
     {{- fail "billing.existingSecret must name a dedicated Secret" }}
   {{- end }}
 {{- end }}
+{{- if .Values.actions.enabled }}
+  {{- if .Values.config.existingConfigMap }}
+    {{- fail "actions.enabled requires chart-managed configuration" }}
+  {{- end }}
+  {{- if ne (index .Values.nodeSelector "kubernetes.io/arch") "arm64" }}
+    {{- fail "Actions staging requires nodeSelector kubernetes.io/arch=arm64" }}
+  {{- end }}
+  {{- if not .Values.actions.runnerCIDRs }}
+    {{- fail "actions.runnerCIDRs must identify the private runner peers" }}
+  {{- end }}
+  {{- if eq .Values.actions.issuer .Values.actions.releaseKey }}
+    {{- fail "actions.issuer and actions.releaseKey must differ" }}
+  {{- end }}
+  {{- if has .Values.actions.existingSecret (list .Values.secrets.existingSecret .Values.cells.existingSecret .Values.billing.existingSecret .Values.metrics.podMonitor.existingSecret .Values.ingress.tlsSecretName) }}
+    {{- fail "actions.existingSecret must name a dedicated Secret" }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -165,6 +182,11 @@ spec:
             - name: secrets
               mountPath: /run/secrets/crab
               readOnly: true
+            {{- if .Values.actions.enabled }}
+            - name: actions-approvals
+              mountPath: /etc/crab/actions-approvals
+              readOnly: true
+            {{- end }}
             {{- if .Values.billing.existingSecret }}
             - name: billing-secrets
               mountPath: /run/secrets/crab-billing
@@ -222,6 +244,13 @@ spec:
                     - key: {{ .Values.secrets.stateKeyKey }}
                       path: state-key
               {{- include "crab-server.peerSecretProjection" . | nindent 14 }}
+        {{- if .Values.actions.enabled }}
+              {{- include "crab-server.actionsProjection" . | nindent 14 }}
+        - name: actions-approvals
+          configMap:
+            name: {{ required "actions.approvalsConfigMap is required" .Values.actions.approvalsConfigMap | quote }}
+            defaultMode: 0440
+        {{- end }}
         {{- with .Values.billing.existingSecret }}
         - name: billing-secrets
           secret:

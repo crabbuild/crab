@@ -48,6 +48,17 @@ app.kubernetes.io/instance: {{ .Release.Name }}
         path: peer/ca.crt
 {{- end }}
 
+{{/* The storage test also starts Cellar and reads the enrollment. */}}
+{{- define "crab-server.actionsProjection" -}}
+- secret:
+    name: {{ required "actions.existingSecret is required" .Values.actions.existingSecret | quote }}
+    items:
+      {{- range list "catalog.json" "catalog.sig" "executor.der" }}
+      - key: {{ . }}
+        path: actions/{{ . }}
+      {{- end }}
+{{- end }}
+
 {{- define "crab-server.image" -}}
 {{- $repository := required "image.repository is required" .Values.image.repository -}}
 {{- if contains "@" $repository -}}
@@ -86,6 +97,20 @@ peer_tls_server_name = {{ required "cells.tlsServerName is required" .Values.cel
 peer_certificate = "/run/secrets/crab/peer/tls.crt"
 peer_private_key = "/run/secrets/crab/peer/tls.key"
 peer_ca = "/run/secrets/crab/peer/ca.crt"
+
+{{- if .Values.actions.enabled }}
+
+[cells.actions_executor]
+placement = "remote"
+slots = {{ .Values.actions.slots }}
+server_source = {{ required "actions.serverSource is required" .Values.actions.serverSource | toJson }}
+release_key = {{ required "actions.releaseKey is required" .Values.actions.releaseKey | toJson }}
+issuer = {{ required "actions.issuer is required" .Values.actions.issuer | toJson }}
+catalog = "/run/secrets/crab/actions/catalog.json"
+catalog_signature = "/run/secrets/crab/actions/catalog.sig"
+signing_key = "/run/secrets/crab/actions/executor.der"
+approvals = "/etc/crab/actions-approvals"
+{{- end }}
 
 [auth]
 {{- if eq .Values.config.auth.provider "github" }}

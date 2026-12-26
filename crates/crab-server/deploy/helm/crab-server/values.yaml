@@ -26,6 +26,17 @@ config:
     clientId: ""
     publicUrl: ""
 
+# Staging only. API pods route jobs to private ARM64 peers.
+actions:
+  enabled: false
+  slots: 1
+  serverSource: ""
+  releaseKey: ""
+  issuer: ""
+  existingSecret: ""
+  approvalsConfigMap: ""
+  runnerCIDRs: []
+
 billing:
   existingSecret: ""
   stripeAccount: ""
