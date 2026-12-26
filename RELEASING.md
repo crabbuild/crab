@@ -25,6 +25,41 @@ The CLI and repository HTTP server have separate release workflows.
   For isolated runner trials, [package and authenticate offline Actions media](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
   A CLI release does not require a server tag or a server version bump.
 
+## Crab Actions staging media
+
+Use a trusted ARM64 Linux build of the server with its full commit in
+`GIT_SHA`. Keep public release publication disabled during qualification.
+
+1. Run **Crab Actions staging media** on the reviewed server revision.
+   The manual workflow checks the runner, network fence and pinned inputs,
+   rehearses signing with disposable keys and retains only the unsigned
+   candidate for seven days. For a local build on native Linux with
+   Docker Buildx (OCI exporter), Python 3.11+, jq and curl, run
+   `crab/scripts/release/build-actions-media.sh "$(git rev-parse HEAD)" "$(date -d '+14 days' +%s)" candidate`
+   in a clean checkout. The media is in `candidate/media`.
+2. Check the run's source, platform, image inputs, expiry and provenance.
+   Record the approved catalog SHA-256 separately from the download.
+   A digest alone cannot establish who built an image. Transfer the reviewed
+   data files to an offline signer with OpenSSL 3 and Python 3.11+.
+3. From a trusted checkout of the same commit on the signer, set `media`
+   to the directory containing `catalog.json`, `digest` to the approved
+   SHA-256 and the key paths to distinct offline Ed25519 private keys.
+   Use a new output directory.
+
+   ```sh
+   python3 -B crab/scripts/release/sign_actions.py "$media" \
+     --source "$(git rev-parse HEAD)" --platform linux/arm64 --sha256 "$digest" \
+     --release-key "$release_key" --installer-key "$installer_key" \
+     --output dist-actions > receipt.json
+   ```
+
+4. Retain the receipt. Deliver only `crab-actions.pyz`, `installer.sig` and
+   `media.tar` from `dist-actions`. Distribute the two public keys separately.
+   Follow [offline installation](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation)
+   and compare the installed catalog and image IDs with the receipt.
+   The signed catalog expires 14 days after the CI build. Drain, replace
+   the media and reapprove plans before expiry.
+
 The steps below apply to the CLI. Local release tooling only builds artifacts.
 
 ## CLI release contract
