@@ -19,7 +19,11 @@ The CLI and repository HTTP server have separate release workflows.
   alpha rebuilds leave it unchanged. The same gates apply to
   \`:playground-team-<version>\` and \`:playground-team\`. The team package embeds
   only the reviewed local realm and theme files. Both rolling tags wait for
-  anonymous startup and the team browser and Git checks across a restart.
+  anonymous startup, the Git, Data and AI browser walkthroughs on a fresh
+  project and the team browser and Git checks across a restart. A failure
+  leaves the previous rolling packages in place. After promotion, the workflow checks
+  each rolling manifest against the versioned digest and resolves its images
+  from an empty directory.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
   Qualified server releases are disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
   For isolated runner trials, [package and authenticate offline Actions media](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).

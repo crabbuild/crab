@@ -93,8 +93,8 @@ local seed script.
 
 ### Explore the sample repositories
 
-Fresh **Blue Planet** samples in a locally built image connect four repositories.
-The original alpha.3 samples have a smaller survey and one model. Rebuilding does
+Fresh **Blue Planet** samples in a local build or the forthcoming alpha.4 package connect four repositories.
+Alpha.3 includes the same six visits and one model, without the expedition splits. Rebuilding does
 not modify existing repositories. Use replay to try new materials after upgrading.
 
 | Repository | Investigation | Check your result |
@@ -105,9 +105,9 @@ not modify existing repositories. Use replay to try new materials after upgradin
 | [crab/gallery](http://127.0.0.1:8788/crab/gallery) | Compare `draft-v1` and `main`. Check the chart against the survey. | Harbour leads Reef by two for the full day. |
 
 On the dashboard, choose **Git** (5 min), **Data** (10 min) or **AI** (15 min).
-Complete the Git checklist to earn the Contributor badge. In the other two
+Run the supplied query, save the issue, merge the sample and create a repository from the checklist to earn the Contributor badge. Progress is specific to this browser and sample set. In the other two
 paths, open the evidence and return to enter your counts. **Retry this path**
-clears only its answers in this browser. The server keeps your issues and edits.
+asks before clearing its correct answers in this browser. The server keeps your issues and edits.
 Older samples keep the original checklist until replay.
 
 The browser exercises use bundled synthetic data. To reproduce the scores in
