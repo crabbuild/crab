@@ -15,6 +15,7 @@ import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import type { PullRequest } from "./model";
 import type { BranchPreview } from "./branch-update";
+import { AddToStack } from "./stack-switcher";
 import { checkFailed } from "./required-checks";
 import { branch, pullIcons, pullStatus } from "./presentation";
 import { localHead, stackLoader, stacks, type StackNode } from "./stack";
@@ -73,6 +74,7 @@ function order(node: StackNode): StackNode[] {
 }
 
 interface StackProps {
+  tab: string;
   repo: Repository;
   pull: PullRequest;
   comparison: BranchPreview;
@@ -82,13 +84,14 @@ interface StackProps {
 
 function StackTree({
   repo,
-  root,
+  tab,
+  nodes,
   partial,
   pull: current,
   comparison,
   refresh,
   onMerge,
-}: StackProps & { root: StackNode; partial: boolean }) {
+}: StackProps & { nodes: StackNode[]; partial: boolean }) {
   const [snapshots, setSnapshots] = useState<
     Record<number, Snapshot | "Checking…">
   >({});
@@ -97,7 +100,7 @@ function StackTree({
   const report = useCallback((number: number, result: Snapshot) => {
     setSnapshots((previous) => ({ ...previous, [number]: result }));
   }, []);
-  const nodes = order(root);
+  const root = nodes[0];
   const selected = nodes.find((node) => node.pull.number === current.number)!;
   const first = root.pull.number;
   const publicReader = repo.public_read_only;
@@ -153,8 +156,13 @@ function StackTree({
       if (node.children.some((child) => visible.has(child))) visible.add(node);
     }
   }
-  function href(number: number) {
-    return repoHref(repo, { view: "pulls", pull: String(number), stack: "1" });
+  function href(number: number, pull_tab = tab) {
+    return repoHref(repo, {
+      view: "pulls",
+      pull: String(number),
+      pull_tab,
+      stack: "1",
+    });
   }
   function row(node: StackNode, parentNumber?: number) {
     const { pull, children } = node;
@@ -269,6 +277,9 @@ function StackTree({
             <GitBranch className="size-4" aria-hidden="true" />
             <strong>{partial ? "Partial stack" : "Stack overview"}</strong>
             <Badge variant="secondary">{nodes.length} PRs</Badge>
+            <span className="min-w-0 text-xs text-muted-foreground wrap-anywhere">
+              Base <code>{branch(root.pull.base_ref)}</code>
+            </span>
           </div>
           {!publicReader && (
             <div
@@ -334,6 +345,7 @@ function StackTree({
               )}
             </>
           )}
+          <AddToStack repo={repo} pull={current} />
           <Button
             variant="ghost"
             size="icon-sm"
@@ -369,7 +381,10 @@ function StackTree({
           ) : (
             <Link
               className="underline"
-              href={href(first) + (publicReader ? "" : "#merge-requirements")}
+              href={
+                href(first, "conversation") +
+                (publicReader ? "" : "#merge-requirements")
+              }
             >
               Review #{first} first
             </Link>
@@ -457,25 +472,27 @@ export function usePullStack(repo: Repository, pull?: PullRequest) {
       : { loading: true, retry: result.retry, data: undefined };
   const others =
     state.data?.items.filter((item) => item.number !== pull?.number) ?? [];
-  const root =
-    pull &&
-    stacks([pull, ...others]).find((node) =>
-      order(node).some((item) => item.pull.number === pull.number),
-    );
-  const parent =
-    root && !state.data?.partial
-      ? order(root).find((node) =>
-          node.children.some((child) => child.pull.number === pull?.number),
-        )?.pull.number
-      : undefined;
-  return { state, root, parent, refresh, ambiguous: others.length > 0 };
+  const nodes = pull
+    ? (stacks([pull, ...others])
+        .map(order)
+        .find((group) =>
+          group.some((node) => node.pull.number === pull.number),
+        ) ?? [])
+    : [];
+  const parent = !state.data?.partial
+    ? nodes.find((node) =>
+        node.children.some((child) => child.pull.number === pull?.number),
+      )?.pull.number
+    : undefined;
+  return { state, nodes, parent, refresh, ambiguous: others.length > 0 };
 }
 
 export function PullStack({
   stack,
   ...props
 }: StackProps & { stack: ReturnType<typeof usePullStack> }) {
-  const { comparison } = props;
+  const { comparison, repo, pull } = props;
+  const { parent } = comparison;
   function refresh() {
     stack.refresh();
     props.refresh();
@@ -486,21 +503,40 @@ export function PullStack({
     <div className="mt-3 rounded-lg border">
       <Result state={stack.state} timingLabel="Pull request stack">
         {({ partial }) =>
-          stack.root ? (
+          stack.nodes.length ? (
             <StackTree
               {...props}
-              root={stack.root}
+              nodes={stack.nodes}
               partial={partial}
               refresh={refresh}
             />
           ) : (
-            <p className="p-3 text-sm text-muted-foreground">
-              {partial
-                ? "Could not load the full stack."
-                : stack.ambiguous
-                  ? "These branches form a cycle or have more than one possible parent."
-                  : "No related open pull requests found."}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm text-muted-foreground">
+              {partial ? (
+                "Could not load the full stack."
+              ) : stack.ambiguous ? (
+                "These branches form a cycle or have more than one possible parent."
+              ) : parent ? (
+                <span className="min-w-0 wrap-anywhere">
+                  <Link
+                    className="underline"
+                    href={repoHref(repo, {
+                      view: "pulls",
+                      pull: String(parent.pull),
+                    })}
+                  >
+                    #{parent.pull}
+                  </Link>{" "}
+                  merged into <code>{branch(parent.base_ref)}</code>. Check the
+                  base before continuing.
+                </span>
+              ) : (
+                "No related open pull requests found."
+              )}
+              {!partial && !stack.ambiguous && (
+                <AddToStack repo={repo} pull={pull} />
+              )}
+            </div>
           )
         }
       </Result>

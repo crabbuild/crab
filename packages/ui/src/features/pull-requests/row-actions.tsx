@@ -17,7 +17,11 @@ import { branch } from "./presentation";
 
 type Props = { repo: Repository; number: number };
 
-export function PullRowActions({ repo, number }: Props) {
+export function PullRowActions({
+  repo,
+  number,
+  stacked,
+}: Props & { stacked?: boolean }) {
   const label = `Preview pull request #${number}`;
   return (
     <div className="pull-row-actions">
@@ -51,6 +55,7 @@ export function PullRowActions({ repo, number }: Props) {
             view: "pulls",
             pull: String(number),
             pull_tab: "files",
+            stack: stacked ? "compact" : undefined,
           })}
           aria-label={`Files changed in pull request #${number}`}
           title="Files changed"

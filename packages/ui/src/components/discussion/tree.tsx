@@ -59,6 +59,7 @@ export interface TreePosition {
   // Each level with a later sibling needs a continuous vertical line.
   lines: boolean[];
   size?: number;
+  step?: string;
   expanded?: boolean;
   toggle?: () => void;
 }
@@ -89,6 +90,7 @@ export function useDiscussionTree(
   const [pullView, setPullView] = useBrowserPreference("crab-pull-layout", [
     "tree",
     "list",
+    "stacks",
   ]);
   const view = workspace?.value.mode ?? pullView;
   const [restore] = useState(() => {
@@ -214,7 +216,12 @@ export function useDiscussionTree(
       }
       return size;
     }
-    visit(root, [], false);
+    const total = visit(root, [], false);
+    if (pulls && view === "stacks") {
+      group.forEach((item, index) => {
+        positions.get(item)!.step = `${index + 1}/${total}`;
+      });
+    }
   }
   // The first matching row anchors the group in the current sort, even
   // when that row is hidden. Keyboard and bulk actions share visible order.
@@ -225,11 +232,12 @@ export function useDiscussionTree(
     workspace && issues.length && view !== "list" && view !== "tree"
       ? issueTable(issues, workspace)
       : undefined;
-  const tree = roots.length > 0 && view === "tree";
+  const stacksOnly = pulls && view === "stacks" && items.length > 0;
+  const tree = stacksOnly || (roots.length > 0 && view === "tree");
   const visible = tree
     ? items.flatMap((item) => {
         const group = groups.get(item);
-        if (!group) return [item];
+        if (!group) return stacksOnly ? [] : [item];
         if (seen.has(group)) return [];
         seen.add(group);
         return group;
@@ -239,7 +247,7 @@ export function useDiscussionTree(
     roots.length > 0 ||
     (!pulls && items.some((item) => item.kind === "issue" && item.hierarchy));
   const toolbar = (selecting: boolean) =>
-    (showTree || issues.length > 0) && (
+    (showTree || stacksOnly || issues.length > 0) && (
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-xs text-muted-foreground">
         <ToggleGroup
           className="discussion-segments max-w-full flex-wrap text-foreground"
@@ -247,10 +255,13 @@ export function useDiscussionTree(
           size="sm"
           spacing={0}
           aria-label={pulls ? "Pull request layout" : "Issue layout"}
-          value={table ? view : view === "tree" && showTree ? "tree" : "list"}
+          value={
+            table || stacksOnly || (view === "tree" && showTree) ? view : "list"
+          }
           onValueChange={(value) => {
             if (pulls) {
-              if (value === "tree" || value === "list") setPullView(value);
+              if (value === "tree" || value === "list" || value === "stacks")
+                setPullView(value);
             } else if (
               value === "list" ||
               value === "tree" ||
@@ -271,6 +282,12 @@ export function useDiscussionTree(
             <ToggleGroupItem value="tree">
               <ListTree />
               Tree
+            </ToggleGroupItem>
+          )}
+          {pulls && (
+            <ToggleGroupItem value="stacks">
+              <Layers />
+              Stacks
             </ToggleGroupItem>
           )}
           {issues.length > 0 && (
@@ -321,16 +338,18 @@ export function useDiscussionTree(
             {folded.length ? "Expand all" : "Collapse all"}
           </Button>
         )}
-        <span className="ml-auto hidden items-center gap-1.5 lg:flex [&_kbd]:rounded-sm [&_kbd]:border [&_kbd]:bg-muted [&_kbd]:px-1">
-          <kbd>J</kbd>
-          <kbd>K</kbd> Navigate{" "}
-          {!pulls && (
-            <>
-              <kbd className="ml-2">Space</kbd> Preview
-            </>
-          )}{" "}
-          <kbd className="ml-2">Enter</kbd> Open
-        </span>
+        {visible.length > 0 && (
+          <span className="ml-auto hidden items-center gap-1.5 lg:flex [&_kbd]:rounded-sm [&_kbd]:border [&_kbd]:bg-muted [&_kbd]:px-1">
+            <kbd>J</kbd>
+            <kbd>K</kbd> Navigate{" "}
+            {!pulls && (
+              <>
+                <kbd className="ml-2">Space</kbd> Preview
+              </>
+            )}{" "}
+            <kbd className="ml-2">Enter</kbd> Open
+          </span>
+        )}
       </div>
     );
   return {
@@ -339,6 +358,7 @@ export function useDiscussionTree(
     setEditing,
     treeView: view === "tree" && showTree && !pulls,
     visible,
+    stackGroups: stacksOnly ? [...seen] : undefined,
     positions,
     tree,
     list,

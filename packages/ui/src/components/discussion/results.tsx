@@ -5,7 +5,8 @@ import { IssueTable, type Workspace } from "@/features/issues/table";
 import { IssuePreview } from "@/features/issues/preview";
 import type { IssueListItem } from "@/features/issues/model";
 import { useBrowserPreference } from "@/lib/browser-preference";
-import { CircleDotIcon, GitPullRequestIcon } from "lucide-react";
+import { branch } from "@/features/pull-requests/presentation";
+import { CircleDotIcon, FileDiff, GitPullRequestIcon } from "lucide-react";
 import {
   Empty,
   EmptyHeader,
@@ -14,7 +15,7 @@ import {
   EmptyDescription,
 } from "@/components/ui/empty";
 import { Link } from "@/components/navigation/link";
-import { useDiscussionTree } from "./tree";
+import { StackToggle, useDiscussionTree } from "./tree";
 import { Result, RequestWidget } from "@/components/request/result";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
@@ -131,7 +132,7 @@ export function DiscussionResults({
     !bulk.locked &&
     !bulk.selected.length;
   const issues = layout.visible.filter((item) => item.kind === "issue");
-  const rows = layout.visible.map((item) => (
+  const row = (item: DiscussionItem) => (
     <DiscussionRow
       key={`${item.kind}:${item.number}`}
       item={item}
@@ -179,7 +180,7 @@ export function DiscussionResults({
           : undefined
       }
     />
-  ));
+  );
   const Icon = view === "issues" ? CircleDotIcon : GitPullRequestIcon;
   return (
     <>
@@ -262,7 +263,66 @@ export function DiscussionResults({
                 )}
                 {editable && editor.status}
                 {layout.table ? (
-                  <IssueTable layout={layout.table}>{rows}</IssueTable>
+                  <IssueTable layout={layout.table}>
+                    {layout.visible.map(row)}
+                  </IssueTable>
+                ) : layout.stackGroups?.length === 0 ? (
+                  <Empty className="min-h-48">
+                    <EmptyHeader>
+                      <EmptyTitle role="heading" aria-level={3}>
+                        No stacks on this page
+                      </EmptyTitle>
+                      <EmptyDescription>
+                        Choose List to see all matching pull requests, or open
+                        another results page.
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
+                ) : layout.stackGroups ? (
+                  layout.stackGroups.map((group) => {
+                    const pull = group[0];
+                    if (pull.kind !== "pull") return null;
+                    const position = layout.positions.get(pull)!;
+                    return (
+                      <section key={pull.number}>
+                        <header className="flex flex-wrap items-center gap-2 border-y bg-muted px-4 py-2.5">
+                          <h3 className="m-0 text-sm font-semibold">
+                            Stack from #{pull.number}
+                          </h3>
+                          <StackToggle
+                            position={position}
+                            number={pull.number}
+                            disabled={!!bulk.selected.length}
+                          />
+                          <span className="min-w-0 flex-1 basis-28 text-xs text-muted-foreground wrap-anywhere">
+                            Base <code>{branch(pull.base_ref)}</code>
+                          </span>
+                          <Button variant="outline" size="sm" asChild>
+                            <Link
+                              aria-label={`Review stack from #${pull.number} in Files changed`}
+                              href={repoHref(repo, {
+                                view: "pulls",
+                                pull: String(pull.number),
+                                pull_tab: "files",
+                                stack: "compact",
+                              })}
+                            >
+                              <FileDiff /> Review stack
+                            </Link>
+                          </Button>
+                        </header>
+
+                        <ul
+                          className="issue-list"
+                          data-density={density}
+                          data-pulls
+                          aria-label={`Stack from #${pull.number}`}
+                        >
+                          {group.map(row)}
+                        </ul>
+                      </section>
+                    );
+                  })
                 ) : data.items.length ? (
                   <ul
                     className="issue-list"
@@ -276,7 +336,7 @@ export function DiscussionResults({
                         : undefined
                     }
                   >
-                    {rows}
+                    {layout.visible.map(row)}
                   </ul>
                 ) : (
                   <Empty className="min-h-64 py-12">

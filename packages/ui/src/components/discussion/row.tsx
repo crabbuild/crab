@@ -12,6 +12,7 @@ import {
   ChevronRight,
   CircleSlashIcon,
   Eye,
+  Layers,
 } from "lucide-react";
 import { IssueClosedIcon, IssueOpenedIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
@@ -199,12 +200,20 @@ export function DiscussionRow({
                 {position.expanded ? <ChevronDown /> : <ChevronRight />}
               </Button>
             )}
-            {item.kind === "pull" && position?.size && (
-              <StackToggle
-                position={position}
-                number={item.number}
-                disabled={!!selecting}
-              />
+            {position?.step ? (
+              <span className="ms-2 inline-flex items-center gap-1 align-middle text-xs tabular-nums text-muted-foreground">
+                <Layers className="size-3.5" aria-hidden="true" />
+                {position.step}
+              </span>
+            ) : (
+              item.kind === "pull" &&
+              position?.size && (
+                <StackToggle
+                  position={position}
+                  number={item.number}
+                  disabled={!!selecting}
+                />
+              )
             )}
             {pull?.draft && (
               <Badge className="ms-2 align-middle" variant="secondary">
@@ -308,7 +317,13 @@ export function DiscussionRow({
       <AssigneeAvatars assignees={item.assignees} />
       <DiscussionCommentCount count={item.comment_count} href={href} />
       {preview}
-      {pull?.head_ref && <PullRowActions repo={repo} number={pull.number} />}
+      {pull?.head_ref && (
+        <PullRowActions
+          repo={repo}
+          number={pull.number}
+          stacked={!!position?.step}
+        />
+      )}
     </li>
   );
 }

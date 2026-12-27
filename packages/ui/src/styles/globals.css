@@ -3133,6 +3133,26 @@ html:has(.change-workspace-full) {
 .pull-status-icon.merged {
   color: var(--done);
 }
+.stack-choice {
+  --row-y: --spacing(2);
+  --row-gap: --spacing(2);
+  --discussion-title-line: --spacing(5);
+  --indent: clamp(1rem, 5vw, 1.5rem);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--row-gap);
+  padding: var(--row-y) --spacing(2.5);
+  color: var(--foreground);
+  border-radius: var(--radius-md);
+}
+.stack-choice:hover {
+  background: var(--muted);
+  text-decoration: none;
+}
+.stack-choice[aria-current] {
+  background: color-mix(in srgb, var(--info) 8%, transparent);
+  box-shadow: inset 3px 0 var(--info);
+}
 .pull-stack {
   --indent: --spacing(7);
   --joint: --spacing(5);

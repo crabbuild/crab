@@ -27,14 +27,14 @@ import { reviewInboxHref } from "../personal-work";
 
 export function PullCommands({
   repo,
-  number,
+  route,
   stack,
   onStack,
   onReview,
   onMerge,
 }: {
   repo: Repository;
-  number: number;
+  route: { view: string; pull: string; stack?: string };
   stack: boolean;
   onStack?: () => void;
   onReview?: () => void;
@@ -78,7 +78,6 @@ export function PullCommands({
     document.addEventListener("keydown", shortcut);
     return () => document.removeEventListener("keydown", shortcut);
   }, []);
-  const route = { view: "pulls", pull: String(number) };
   const go = (pull_tab: string) => () =>
     navigate(repoHref(repo, { ...route, pull_tab }));
   const commands = [
