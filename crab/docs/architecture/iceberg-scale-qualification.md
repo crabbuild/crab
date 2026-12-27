@@ -533,7 +533,8 @@ Unix worker CPU and 660 seconds per peer RPC. The owner renews a
 coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
 [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
-retains only 64 KiB per background result. The
+retains up to 4 MiB per background SQL result and 16 MiB per comparison.
+Each account has 24 slots per repository, including up to six favorites. The
 [UI client](../../../packages/ui/src/features/repository/table-query.ts)
 buffers the response.
 
@@ -601,6 +602,44 @@ against one hot table and independent tables. Inject a lost commit response,
 branch advance, permission change and process death after staging. Require
 one visible commit per successful operation, no lost updates, explicit
 conflicts, unchanged tagged reads and eventual cleanup of unreferenced files.
+
+### Concurrent append check
+
+Start a fresh [disposable demo server](iceberg-query.md#reproducing-the-integrated-check)
+and export its environment. Run from the repository root. This phase creates
+33 test tables on `dev` and writes 82 one-row appends after seeding them.
+It can leave unreferenced files from conflicting attempts in the test store.
+
+```sh
+CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" PYICEBERG_MAX_WORKERS=3 \
+  python3 crates/crab-server/tests/qualify_iceberg.py writers
+```
+
+The [writer check](../../../crates/crab-server/tests/qualify_iceberg.py)
+loads each writer's table before releasing a barrier. Waves of 1, 8 and 32
+clients append to the same table, then to independent tables on one branch.
+Each wave checks exact values, one snapshot per append, and the original
+snapshot's contents. Times include retries and exclude setup and verification.
+The test tables allow PyIceberg up to 32 commit retries on conflicts.
+Keep unknown publication outcomes separate from explicit conflicts.
+
+One run of this check on a single Mac used a debug Crab Server, RustFS and
+PyIceberg 0.12.0 with three internal workers on an isolated branch. All 82
+appends passed the row and snapshot checks. Retry counts are totals across
+each wave, taken from the PyIceberg conflict log.
+
+| Writers | Shared table | Shared retries | Independent tables | Independent retries |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.23 s | 0 | 2.74 s | 0 |
+| 8 | 48.64 s | 28 | 18.85 s | 0 |
+| 32 | 673.53 s | 489 | 75.43 s | 0 |
+
+One writer needed 31 retries. Across the two contended waves, PyIceberg
+reported 1,034 failed cleanup deletes. [Crab refuses client deletes](iceberg-tables.md#decisions)
+to protect retained Git history. This check did not verify reclamation of
+unreferenced files. Measure cleanup after the grace period and reduce
+conflicts before increasing writer concurrency. These single trials do
+not establish a production throughput target.
 
 ## Evidence required before promotion
 

@@ -162,6 +162,9 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
    Exercise mixed versions, null versions, routing changes, shared vectors
    and eviction against each deployment. Measure repeated position and
    equality delete projections and SQLite contention during publication.
+   Bound the cost of conflicting appends. Count rewritten manifests and
+   rejected cleanup requests per committed row. Only retry confirmed
+   conflicts, and keep schema edits separate from append retries.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around catalog publication and after scheduled
@@ -214,7 +217,8 @@ distributed joins and shuffles.
 ## Proposed release measurements
 
 Run the same seeded workload cold and warm with one and two replicas. Start
-with 1, 8 and 32 writers on one hot table and on independent tables, then
+with the [1, 8 and 32 writer check](iceberg-scale-qualification.md#concurrent-append-check)
+on one hot table and on independent tables, then
 repeat with 64 range readers and 16 simultaneous uploads. Sweep history depth
 and file count up to the admission boundary and one step beyond.
 

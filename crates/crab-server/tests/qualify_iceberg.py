@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -17,7 +18,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import boto3
-import duckdb
 import pyarrow as pa
 import requests
 from botocore.config import Config
@@ -1270,6 +1270,8 @@ def transaction_gate(tables):
 
 
 def duckdb_gate():
+    import duckdb
+
     with duckdb.connect() as db:
         extensions = Path(os.environ["CRAB_ICEBERG_DUCKDB_EXTENSIONS"])
         for name in ("httpfs", "aws", "iceberg"):
@@ -1393,9 +1395,54 @@ s3.aws-secret-key={SECRET}
     print("Trino REST v2 and v3 scans, defaults and nanosecond write passed", flush=True)
 
 
+def writer_gate(tables):
+    """Exercise concurrent appends and read the original snapshot after every wave."""
+    tables.properties["s3.request-timeout"] = "60"
+    for shared in (True, False):
+        mode = "shared" if shared else "independent"
+        names = [f"qualification.{mode}_{i}" for i in range(1 if shared else 32)]
+        initial = {}
+        expected = {}
+        for name in names:
+            # Let PyIceberg rebase a conflicting append. Never replay a write
+            # with an unknown outcome or count a rejected operation as success.
+            table = tables.create_table(name, schema=SCHEMA, properties={
+                "commit.retry.num-retries": "32", "commit.retry.max-wait-ms": "2000",
+            })
+            table.append(rows(0))
+            initial[name] = table.current_snapshot().snapshot_id
+            expected[name] = [0]
+        for width in (1, 8, 32):
+            start = threading.Barrier(width)
+            jobs = []
+            for i in range(width):
+                name = names[i % len(names)]
+                value = width * 100 + i
+                expected[name].append(value)
+                jobs.append((tables.load_table(name), value))
+
+            def append(job):
+                current, value = job
+                start.wait(timeout=60)
+                current.append(rows(value))
+
+            began = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=width) as pool:
+                list(pool.map(append, jobs))
+            elapsed = time.monotonic() - began
+            for name in names[:width]:
+                current = tables.load_table(name)
+                assert_ids(current, expected[name])
+                assert len(current.snapshots()) == len(expected[name])
+                original = current.scan(snapshot_id=initial[name]).to_arrow()
+                assert original["id"].to_pylist() == [0]
+            print(f"Verified {width} {mode} writers in {elapsed:.2f}s", flush=True)
+
+
 def native_scale(tables):
     """Run on fleet_demo_server only. About 1.2 GiB in the test object store."""
     import random
+    import duckdb
 
     endpoint = f"{SERVER}/api/repos/team/private/tables"
     # A local debug server can spend over three seconds completing a
@@ -1564,7 +1611,7 @@ def native_scale(tables):
 
 def main():
     phase = sys.argv[1]
-    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle"):
+    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle", "writers"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1573,6 +1620,9 @@ def main():
         s3_client(S3).put_object(Bucket="team", Key="private/dev/README.md", Body=b"iceberg")
         tables = catalog("dev")
         tables.create_namespace("qualification")
+        if phase == "writers":
+            writer_gate(tables)
+            return
         if phase in ("native-scale", "wide-shuffle"):
             native_scale(tables)
             return
