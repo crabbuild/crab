@@ -308,6 +308,21 @@ Select a line and choose **Add to review** to save private feedback.
 **Review changes** shows the current progress and pending comments before
 you submit.
 
+#### Compare assets
+
+In a mixed PR, select **Assets** to filter the file tree and diffs. Open
+**Compare** for both revisions or **Preview** for an added or deleted file.
+The revision links open the original files. Previews request missing bytes
+on demand, up to 50 MiB per revision, including Git LFS and Crab payloads.
+
+- **Images** — compare side by side at fit or actual size. Drag the **Swipe**
+  divider or use its arrow keys. Adjust **Overlay** opacity to check alignment.
+  **Difference** shows matching displayed colors in black after fitting both
+  images against white. It does not compare the underlying bytes.
+- **PDFs** — page and zoom each revision independently.
+- **Audio and video** — play one revision, then use **Sync** to pause both at
+  that time, limited by the shorter clip. Playback depends on browser codecs.
+
 #### Review follow-up changes
 
 On an open PR, use the range controls in **Files changed**.
