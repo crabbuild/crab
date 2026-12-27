@@ -1326,7 +1326,7 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 | Endpoint | Additional query parameters | Result |
 | --- | --- | --- |
 | `GET /splits` | None | Commit, `definition` (manifest, readme or layout), `imported` indicating a provenance file, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
-| `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, and whether a converted Parquet file is available |
+| `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, `converted_parquet` and, when converted, the file size in `converted_bytes` |
 | `GET /profile` | `config`, `split` | Whole-split column summaries for the exact commit |
 | `GET /rows` | `config`, `split`, optional `offset` and `length` | Rows in manifest shard order |
 | `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in indexed string values |
@@ -1457,8 +1457,10 @@ attempt fence. Browser mutations use the current CSRF token and repository ID.
 The Repository Cell persists preparation before the work begins. Workers use
 renewable leases. An expired claim can be picked up after a restart and only
 the current claim can publish. Verified Parquet, indexes and summaries stay
-in repository object storage. Previously published dataset receipts remain
-readable. Stop old dataset workers before upgrading to Cell-owned publication.
+in repository object storage. Stop old dataset workers before upgrading. Version-1 splits whose receipts
+lack file sizes or SHA-256 digests need preparation again. Budget for a
+one-time reread of the sources. New receipts let the Hub list Parquet files
+without fetching shard footers.
 
 Each managed organization admits one active dataset preparation across its
 repositories and server replicas. Each replica rotates its dispatch order
@@ -1477,11 +1479,14 @@ After an interrupted attempt, the
 Organization Cell allows time for cleanup and returns capacity once the
 Repository Cell fences the previous reservation.
 
-The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
-array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
-JSON conversion preserves consistently typed scalars and uses Parquet's JSON
-logical type for nested or mixed columns. Row JSON retains the original shapes
-for indexing and pagination.
+The worker indexes native Parquet and converts CSV, TSV, JSON, JSON Lines,
+text and Arrow IPC streams to Parquet. Use up to 128 files per version-1
+split with one format and compression. For non-Parquet inputs, optional
+`.gz`, `.zst` or `.bz2` compression counts against the source budget after
+decompression. Delimited columns default to strings. Declared feature casts
+apply before indexing and profiling. Without declared features, IPC streams
+retain their Arrow schema and metadata. Inferred JSON uses Parquet’s JSON
+logical type for nested or mixed columns.
 
 The SQLite worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB

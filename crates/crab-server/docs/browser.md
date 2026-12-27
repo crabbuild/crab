@@ -520,7 +520,9 @@ revisions can differ from the local Git commit.
 
 Without README mappings, Crab recognizes conventional names such as
 `data/train-00000-of-00002.parquet`, `validation.jsonl`, and `test/data.csv`.
-If no split names match, loose Parquet files form a single train split.
+If no split names match, discoverable files form a single train split.
+Discovery examines at most 32 directories and 5,000 entries. For larger trees,
+use explicit paths in a manifest.
 Use the file browser for individual files. To override discovery, commit a
 root `crab-datasets.json`. Its optional `card` names a committed file.
 
@@ -544,9 +546,9 @@ root `crab-datasets.json`. Its optional `card` names a committed file.
 }
 ```
 
-Each version-1 split can use one supported file or up to 128 distinct Parquet shards.
-Paths are exact repository-relative UTF-8 names. Crab resolves every file at
-the selected commit.
+For version 1, list up to 128 distinct files of the same format and compression
+per split. Use exact repository-relative UTF-8 paths. Crab resolves every file
+at the selected commit. A single SQLite file opens in the browser only.
 
 For larger collections, use a [version-2 inventory](repository-apis.md#browse-sharded-parquet).
 It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
@@ -621,10 +623,14 @@ observed column types, see which values are null or absent, and inspect
 numeric distributions and top values. **Filter rows** opens the row filter
 with the selected column and an observed type filled in.
 
-In the workbench, DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
-Arrow IPC as `data`. A Parquet split reads all its shards through the same view,
-matching columns by name and filling missing columns with NULL. SQLite opens
-its existing tables and views.
+In **Browser SQL**, query `data` to read the whole split. DuckDB reads native
+Parquet shards by column name and fills missing columns with NULL. For CSV,
+TSV, JSON, JSON Lines, text and Arrow IPC, wait for preparation. Check the
+row and file counts above the editor or select **Download Parquet** to save
+the same conversion that SQL reads. SQLite opens its existing tables and views.
+
+For a mixed or unsupported split, expand **Source files** to check its paths.
+Select **Browse files** to inspect individual files.
 
 Use the schema browser, query editor, column profiles, or result charts to
 explore the split. Workbench search and sorting apply to loaded results. Use a
