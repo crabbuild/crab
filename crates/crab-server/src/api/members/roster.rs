@@ -33,7 +33,7 @@ pub(in crate::api) async fn members(
             access: crate::RepositoryAccess::Admin,
         }]);
     }
-    membership.durable_members(server).await
+    membership.durable_members(server, None).await
 }
 
 pub(in crate::api) fn identities(
@@ -146,10 +146,14 @@ impl Roster {
         let current = app::membership(server, principal, repo).await?;
         let mut items = Vec::new();
         let mut identities = BTreeMap::new();
+        let positions: BTreeMap<_, _> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.subject.as_str(), i))
+            .collect();
         for member in members(server, &current).await? {
-            let position = initial_members
-                .iter()
-                .position(|m| m.subject == member.subject)
+            let &position = positions
+                .get(member.subject.as_str())
                 .ok_or(Error::Conflict)?;
             let id = ids[position].ok_or(Error::CellContract("Registered account is missing"))?;
             let profile = profiles.get(&id).cloned();

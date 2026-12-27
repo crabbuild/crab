@@ -826,6 +826,7 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
                             crate::RepositoryAccess::Admin
                         },
                         None,
+                        None,
                     )
                     .await?,
                 );
@@ -838,6 +839,7 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
                         &[],
                         crate::catalog::RepositoryBaseline::None,
                         crate::RepositoryAccess::Admin,
+                        None,
                         None,
                     )
                     .await?,

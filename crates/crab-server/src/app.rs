@@ -1135,6 +1135,7 @@ impl Membership {
     pub(crate) async fn durable_members(
         &self,
         server: &Server,
+        inherited_ids: Option<&std::collections::BTreeSet<uuid::Uuid>>,
     ) -> Result<Vec<crate::RepositoryMember>> {
         let mut members = self.members.clone();
         let source_owner_access = if self.fork_destination.is_some() {
@@ -1152,6 +1153,7 @@ impl Membership {
                     self.baseline,
                     source_owner_access,
                     Some(&self.principal),
+                    inherited_ids,
                 )
                 .await?,
             );
@@ -1165,6 +1167,7 @@ impl Membership {
                     crate::catalog::RepositoryBaseline::None,
                     crate::RepositoryAccess::Admin,
                     Some(&self.principal),
+                    inherited_ids,
                 )
                 .await?,
             );
@@ -1189,11 +1192,21 @@ impl Membership {
                 access: crate::RepositoryAccess::Write,
             });
         }
+        if inherited.is_empty() {
+            return Ok(members);
+        }
+        // Preserve direct names and stable roster order even when the same
+        // member inherits grants from both sides of a fork.
+        let mut positions: std::collections::HashMap<_, _> = members
+            .iter()
+            .enumerate()
+            .map(|(i, member)| (member.subject.clone(), i))
+            .collect();
         for inherited in inherited {
-            if let Some(member) = members
-                .iter_mut()
-                .find(|member| member.subject == inherited.subject)
-            {
+            let index = *positions
+                .entry(inherited.subject.clone())
+                .or_insert(members.len());
+            if let Some(member) = members.get_mut(index) {
                 member.access = member.access.max(inherited.access);
             } else {
                 members.push(inherited);
@@ -1223,7 +1236,7 @@ impl Membership {
         // Only a current durable Write or Admin grant can qualify another
         // actor. OIDC group claims are evidence local to their own session.
         let mut subjects = self
-            .durable_members(server)
+            .durable_members(server, None)
             .await?
             .into_iter()
             .filter(|member| member.access >= crate::RepositoryAccess::Write)

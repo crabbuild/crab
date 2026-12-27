@@ -36,6 +36,57 @@ async fn write(
 }
 
 #[tokio::test]
+async fn selected_names_are_issuer_qualified_across_directory_batches() {
+    use crate::cells::{
+        Address,
+        directory::{IdentityKey, RegisterAccounts},
+        repository::assignments::Assignee,
+    };
+    use crate::tests::server as fixtures;
+    let server = fixtures::fixture().await;
+    let client = server.cells().unwrap();
+    client.initialize(Address::Directory).await.unwrap();
+    let principal = crate::auth::Principal::local();
+    let operator = crate::app::actor(&principal).unwrap();
+    let keys = [operator.issuer, "https://other.test".into()].map(|issuer| IdentityKey {
+        issuer,
+        subject: operator.subject.clone(),
+    });
+    let ids = client
+        .command::<RegisterAccounts>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            keys.to_vec(),
+        )
+        .await
+        .unwrap()
+        .output;
+    let mut selected: Vec<_> = (1..=100)
+        .map(|n| Assignee {
+            id: uuid::Uuid::from_u128(n),
+            name: "Historical".into(),
+        })
+        .collect();
+    selected.extend(ids.into_iter().map(|id| Assignee {
+        id,
+        name: "Saved".into(),
+    }));
+    let repo = server.repositories.values()[0].clone();
+    let selection = super::Selection::load(&server, &principal, &repo, selected.iter())
+        .await
+        .unwrap();
+    let views = selection.view(&selected[99..]);
+    assert_eq!(
+        views
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Historical", "Local operator", "Saved"]
+    );
+    fixtures::close(&server).await;
+}
+
+#[tokio::test]
 async fn repository_members_are_assignable_by_writers() {
     let h = Harness::new(false).await;
     h.initialize_directory().await;
