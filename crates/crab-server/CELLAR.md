@@ -2624,7 +2624,7 @@ domain data.
 | `cells prepare-review-state` | Empty review dismissal relation | Version zero | Private route `review-state`. |
 | `cells prepare-projection-state` | Git browse projection | Format 2, batches of 256 keys | Discards and repopulates the derived projection. |
 | `cells assignment-inventory`, `cells migrate-assignments`, then `cells rebuild-search` | Repository assignments | Assignment format 2 | Needs an operator mapping file. See [Assignment preparation](#assignment-preparation). |
-| `cells rebuild-search --owner OWNER --name REPO` | Derived discussion index | Formats 2 to 18 | See the next table. |
+| `cells rebuild-search --owner OWNER --name REPO` | Derived discussion index | Formats 2 to 21 | See the next table. |
 | `cells prepare-file-commands` | Browser file command ledger | | See [Browser file command persistence](#browser-file-command-persistence). |
 | `cells prepare-release-assets` | Release asset request ledger | | See [Release asset recovery](docs/repository-apis.md#recover-uploads-and-prepare-existing-release-asset-ledgers). |
 | `cells prepare-organization-membership` | Organization membership sources | Frames of eight | Prepare teams first. See [Membership source preparation](#membership-source-preparation). |
@@ -2651,8 +2651,11 @@ Discussion index formats prepared by `cells rebuild-search`:
 | 16 | Sparse issue type assignment index | Format-15 indexes copy only assignments. |
 | 17 | One commit check summary per commit with CI reports | Format-16 indexes backfill summaries. |
 | 18 | Search membership for active merge queue entries | Format-17 indexes backfill admissions. |
+| 19 | Active issue dependency edges | Copies eight forward edges per batch. |
+| 20 | Issue totals and ordering by state | Copies up to 64 headers per batch. |
+| 21 | Incremental issue comment and reaction counts | Ready format-20 indexes replace comment triggers in one transaction. |
 
-Repository assignment format 2 and discussion index format 18 both require
+Repository assignment format 2 and discussion index format 21 both require
 explicit preparation. Other canonical records keep their formats.
 
 ### Preparation details
@@ -3138,6 +3141,15 @@ OWNER --name REPO` on existing repositories.
   queue admissions in bounded batches.
 - Queue membership and the discussion search revision change in the same
   Repository Cell transaction as entry or removal.
+
+**Issue search upgrades through format 21**
+
+Update serving peers together. Run `cells rebuild-search --owner OWNER --name REPO`
+for each existing repository before serving discussion searches and writes.
+The command resumes interrupted preparation. A ready format-19 index keeps
+its text and dependency projections. Preparation copies issue headers in
+number order and installs the new comment triggers. A ready format-20 index
+already has the header projection and needs only the trigger change.
 
 ### Assignment preparation
 

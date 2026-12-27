@@ -67,6 +67,24 @@ fn numbers(page: &Page<DiscussionSummary>) -> Vec<u64> {
         .collect()
 }
 
+async fn comment_on_first_issue(cell: &RepositoryCell) {
+    assert!(matches!(
+        write::<CreateComment>(
+            cell,
+            CreateCommentInput {
+                can_mark_duplicate: false,
+                can_post_locked: false,
+                submission_id: *Uuid::now_v7().as_bytes(),
+                issue: 1,
+                author: actor(),
+                body: "Comment".into()
+            }
+        )
+        .await,
+        CreateCommentOutcome::Created(_)
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn counts_and_matches_cover_large_bodies_beyond_the_old_scan_limit() {
     let server = fixtures::fixture().await;
@@ -219,21 +237,7 @@ async fn comments_reactions_and_rejected_edits_keep_index_totals_consistent() {
         create(&cell, "Discussion", "").await;
     }
     write::<IndexFixture>(&cell, IndexFixtureInput::PreventIssueReplacement).await;
-    assert!(matches!(
-        write::<CreateComment>(
-            &cell,
-            CreateCommentInput {
-                can_mark_duplicate: false,
-                can_post_locked: false,
-                submission_id: *Uuid::now_v7().as_bytes(),
-                issue: 1,
-                author: actor(),
-                body: "Comment".into()
-            }
-        )
-        .await,
-        CreateCommentOutcome::Created(_)
-    ));
+    comment_on_first_issue(&cell).await;
     for kind in [reactions::Kind::Heart, reactions::Kind::ThumbsUp] {
         assert!(matches!(
             write::<reactions::SetReaction>(
@@ -577,6 +581,7 @@ pub(in crate::cells::repository) enum IndexFixtureInput {
     Format17,
     Format18,
     Format19,
+    Format20,
     PreventIssueReplacement,
     ShortDeadline { number: u64 },
 }
@@ -597,6 +602,18 @@ impl Mutation for IndexFixture {
                     "CREATE TRIGGER reject_issue_replacement
                     BEFORE DELETE ON discussion_index WHEN OLD.kind=0 BEGIN
                     SELECT RAISE(ABORT,'replaced issue document'); END;",
+                )?;
+                None
+            }
+            IndexFixtureInput::Format20 => {
+                let mut current = state(context)?.unwrap();
+                current.format = 20;
+                context.put_document(STATE_KEY, &current)?;
+                context.install_schema(
+                    "DROP TRIGGER discussion_issue_comment_insert;
+                    CREATE TRIGGER discussion_issue_comment_insert AFTER INSERT ON repository_issue_comments BEGIN
+                        INSERT INTO discussion_index_dirty VALUES (0, NEW.issue_number) ON CONFLICT DO NOTHING;
+                    END;",
                 )?;
                 None
             }
@@ -1287,5 +1304,44 @@ async fn format_19_backfills_issue_order_without_counting_replayed_steps_twice()
             (1..=15).rev().collect::<Vec<_>>()
         );
     }
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn format_20_replaces_comment_triggers_without_rebuilding_issue_text() {
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    create(&cell, "Searchable", "").await;
+    write::<IndexFixture>(&cell, IndexFixtureInput::PreventIssueReplacement).await;
+    write::<IndexFixture>(&cell, IndexFixtureInput::Format20).await;
+    let SearchIndexStatus::Outdated { generation, .. } = cell
+        .client
+        .query::<GetSearchIndexStatus>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("expected outdated index")
+    };
+    let result = write::<RebuildIndex>(
+        &cell,
+        RebuildSearchInput::Begin {
+            expected: Some(generation),
+            generation: Uuid::now_v7(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        RebuildSearchOutcome::Progress {
+            status: SearchIndexStatus::Ready { .. }
+        }
+    ));
+    comment_on_first_issue(&cell).await;
+    let input = SearchInput {
+        query: Some("Searchable comments:1".into()),
+        ..Default::default()
+    };
+    assert_eq!(numbers(&page(&cell, input).await), [1]);
     fixtures::close(&server).await;
 }
