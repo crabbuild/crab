@@ -207,6 +207,53 @@ fn index(schema: &Value) -> Result<Fields<'_>, CatalogError> {
     }
     let mut fields = Fields::new();
     members(&mut fields, None, schema)?;
+    if let Some(ids) = schema.get("identifier-field-ids") {
+        let mut seen = BTreeSet::new();
+        for value in ids
+            .as_array()
+            .ok_or_else(|| invalid("Expected identifier field IDs"))?
+        {
+            let id = value
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| invalid("Invalid Iceberg identifier field ID"))?;
+            if !seen.insert(id) {
+                return Err(invalid("Duplicate Iceberg identifier field ID"));
+            }
+            let mut field = fields
+                .get(&id)
+                .ok_or_else(|| invalid("Unknown Iceberg identifier field ID"))?;
+            if matches!(
+                field.ty,
+                Type::Primitive(Kind::Float | Kind::Double)
+                    | Type::Other("variant" | "unknown")
+                    | Type::List(_)
+                    | Type::Map(..)
+                    | Type::Struct
+            ) {
+                return Err(invalid(
+                    "Expected a non-floating primitive Iceberg identifier",
+                ));
+            }
+            // An identifier must yield exactly one non-null value per row.
+            loop {
+                let Slot::Member(parent) = field.slot else {
+                    return Err(invalid(
+                        "Iceberg identifiers cannot be nested in lists or maps",
+                    ));
+                };
+                if !field.required {
+                    return Err(invalid(
+                        "Iceberg identifiers and enclosing structs must be required",
+                    ));
+                }
+                let Some(parent) = parent else { break };
+                field = fields
+                    .get(&parent)
+                    .ok_or_else(|| invalid("Missing identifier parent"))?;
+            }
+        }
+    }
     Ok(fields)
 }
 
@@ -236,6 +283,99 @@ impl Field<'_> {
         }
         Err(invalid("Iceberg initial-default cannot change"))
     }
+}
+
+// Iceberg Java assigns sibling IDs before descending into nested types.
+// Only create requests have provisional IDs. Registration, evolution and
+// the commit of a staged table must preserve already written field IDs.
+pub(super) fn assign_ids(
+    schema: &mut Value,
+    spec: &mut Value,
+    order: &mut Value,
+) -> Result<(), CatalogError> {
+    let mut ids = BTreeMap::new();
+    assign_type(schema, &mut ids)?;
+    if schema["type"] != "struct" {
+        return Err(invalid("An Iceberg schema must be a struct"));
+    }
+    schema["schema-id"] = 0.into();
+    let rebind = |source: &mut Value| {
+        let original = source.as_i64().and_then(|v| i32::try_from(v).ok());
+        let fresh = original
+            .and_then(|v| ids.get(&v))
+            .ok_or_else(|| invalid("Unknown source field ID in table creation"))?;
+        *source = (*fresh).into();
+        Ok::<_, CatalogError>(())
+    };
+    if let Some(identifiers) = schema.get_mut("identifier-field-ids") {
+        for source in identifiers
+            .as_array_mut()
+            .ok_or_else(|| invalid("Expected identifier field IDs"))?
+        {
+            rebind(source)?;
+        }
+    }
+    for (layout, key, initial) in [(spec, "spec-id", 0), (order, "order-id", 1)] {
+        let fields = layout
+            .get_mut("fields")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| invalid("Expected a fields list"))?;
+        let layout_id = if fields.is_empty() { 0 } else { initial };
+        for field in fields {
+            let field = field
+                .as_object_mut()
+                .ok_or_else(|| invalid("Expected a layout field"))?;
+            rebind(
+                field
+                    .get_mut("source-id")
+                    .ok_or_else(|| invalid("Missing source field ID"))?,
+            )?;
+            if key == "spec-id" {
+                // Let the initial spec allocate IDs in field order. Supplied
+                // IDs may belong to another table's partition history.
+                field.remove("field-id");
+            }
+        }
+        layout[key] = layout_id.into();
+    }
+    Ok(())
+}
+
+fn assign_type(ty: &mut Value, ids: &mut BTreeMap<i32, i32>) -> Result<(), CatalogError> {
+    let mut assign = |field: &mut Value, key: &str| {
+        let old = id(field, key)?;
+        let next = i32::try_from(ids.len() + 1).map_err(|_| invalid("Too many Iceberg fields"))?;
+        if old > i32::MAX - 200 || ids.insert(old, next).is_some() {
+            return Err(invalid("Reserved or duplicate Iceberg field ID"));
+        }
+        field[key] = next.into();
+        Ok(())
+    };
+    match kind(ty)? {
+        Type::Struct => {
+            let fields = ty["fields"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("Expected a struct with fields"))?;
+            for field in &mut *fields {
+                assign(field, "id")?;
+            }
+            for field in fields {
+                assign_type(&mut field["type"], ids)?;
+            }
+        }
+        Type::List(_) => {
+            assign(ty, "element-id")?;
+            assign_type(&mut ty["element"], ids)?;
+        }
+        Type::Map(..) => {
+            assign(ty, "key-id")?;
+            assign(ty, "value-id")?;
+            assign_type(&mut ty["key"], ids)?;
+            assign_type(&mut ty["value"], ids)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) fn columns(schema: &Value) -> Result<Vec<i32>, CatalogError> {
