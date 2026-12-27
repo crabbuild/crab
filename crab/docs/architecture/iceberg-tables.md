@@ -137,10 +137,22 @@ Not yet:
 
 `crates/crab-server/src/iceberg/tests/mod.rs` covers the catalog through real
 listeners. `crates/crab-server/tests/demo_iceberg.py` runs the workflow with
-PyIceberg against a running server. The architecture CI job runs the pinned
-Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
-RustFS. GCS and Azure each need their own provider run before they can be
-qualified for tables.
+PyIceberg against a running server. The [Iceberg CI job](../../../.github/workflows/architecture.yml)
+runs the pinned Spark, PyIceberg, DuckDB and Trino suite with RustFS. It
+reports catalog, Java compatibility, transaction recovery, engine,
+coordinator loss, lifecycle, compaction, repository GC and index checks
+separately. GCS and Azure require their own provider runs.
+
+The [catalog probe](../../../crates/crab-server/tests/qualify_iceberg.py)
+checks each advertised method, path and response status against Apache
+Iceberg 1.11.0. It checks selected response bodies, pagination across a Git
+update, staged and two-table retries, transaction conflicts and purge refusal.
+It compares PyIceberg appends with DuckDB rows and the Git pointer read
+through S3. It checks the earlier Iceberg tag after re-registration.
+A separate Java REST Compatibility Kit case runs 16 catalog and four view
+tests on disposable branches. Full compatibility remains open. For example, Apache’s
+`testLoadTable` requests an external location and `renameView` selects a
+mixed-case name. Crab rejects both under its location and naming rules.
 
 ## Spark operator jobs
 
@@ -662,6 +674,18 @@ supplies access to referenced tables.
   `s3://<repository-id>--tables/<table-uuid>` and accepts `stage-create`,
   which Spark's CTAS needs. A requested `location` other than the assigned one
   answers 400.
+- **Initial field IDs.** Use the IDs returned by the catalog before writing
+  files. Direct and staged creation assign schema ID zero and number columns
+  from one, assigning siblings before nested fields. Identifier, partition
+  and sort sources follow the assigned IDs. A new table starts with spec
+  ID zero and partition field IDs from 1000. An unsorted table uses order
+  zero and a sorted table starts at order one. Registering an existing
+  table, committing a staged table or evolving a schema preserves assigned
+  IDs. New partition specs reserve explicit IDs before assigning omitted ones.
+- **[Identifier fields](https://iceberg.apache.org/spec/#identifier-field-ids).**
+  Each retained schema must use distinct IDs of required primitive fields
+  other than float or double. Every enclosing field must be a required
+  struct. Engines remain responsible for row uniqueness.
 - **Staged creates.** Iceberg Java and PyIceberg commit a staged table with
   `assign-uuid` and `set-location` updates
   ([Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java),
@@ -706,6 +730,10 @@ supplies access to referenced tables.
   must carry data and file sequences unless the manifest predates both
   fields. Added entries can inherit from the manifest. Crab checks that
   data sequence ≤ file sequence ≤ manifest sequence.
+- **Snapshot refs.** An omitted or null refs map implies a main branch at
+  the current snapshot. An explicit main branch must agree with that
+  snapshot. Retention values must be positive. Tags support only
+  `max-ref-age-ms` as a retention setting.
 - **Snapshots.** Publication reads each retained snapshot's manifest list and
   manifests. Live data files, position and equality delete files, and
   statistics must resolve inside that table's storage with matching sizes.
@@ -772,7 +800,8 @@ supplies access to referenced tables.
   again in a retained data file. A vector can cover the prior matches.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
   checks each live data and non-vector delete file against its declarations
-  across retained snapshots. Parquet footer, row group totals and
+  across retained snapshots. Parquet field IDs must be unique across groups
+  and leaves, including unprojected columns. Parquet footer, row group totals and
   decoded row and level counts must agree with the manifest and column
   metadata. Crab rejects external chunks and invalid ranges. Cold validation
   reads the file magic and a 64 KiB tail, then scans all Parquet columns
@@ -860,8 +889,14 @@ supplies access to referenced tables.
   entire retained prefix and confirms every list and manifest version and
   size with up to 16 concurrent HEADs. Only the suffix needs a new walk.
   Changed versions, reordered history or expiration require fresh verification.
-  The same 4 MiB cache entry limit applies. This saves parsing and merging
-  repeated descriptors. HEAD costs still grow with distinct metadata objects.
+  Local receipts cover up to 16,384 snapshots, manifests and files combined.
+  A root stores the last partial page and references content-addressed pages
+  of up to 512 entries per collection. An append extends only the inline
+  tail and writes new pages after the current inventory passes. Each row
+  retains the 4 MiB limit. A missing or corrupt page invalidates the
+  entire receipt. A rebuild may
+  still reuse individually verified manifests. HEAD costs still grow with
+  distinct metadata objects.
   Statistics and current file inventory are always checked. V3 uses the
   complete lineage verifier.
 - **Physical verification reuse.** The same index stores compressed row
@@ -894,8 +929,10 @@ supplies access to referenced tables.
 - **Formats.** Tables default to v2. Clients can create v3 tables or upgrade
   v2 to v3. The catalog accepts wrapped key metadata, but rejects activating
   manifest encryption because publication requires readable metadata.
-- **Dropping** a table removes its pointer. `purgeRequested` deletes nothing,
-  because tags and history may still reach the files.
+- **Dropping** a table without `purgeRequested` or with `purgeRequested=false`
+  removes only its branch pointer. Tags and history may still reach the files.
+  Explicit purge, malformed flags and duplicate flags return 400 before any
+  pointer change.
 
 ### Errors
 
@@ -927,10 +964,15 @@ API do.
 
 ### Limits
 
-Milestone 2 sets these limits and answers 400 beyond each: the request body,
-the metadata file size, the number of tables in one transaction, and the
-depth of nested namespaces. Namespace and table lists are returned whole,
-because a namespace is one Git tree.
+Catalog requests are limited to 8 MiB, table metadata files to 50 MiB and
+namespaces to 16 levels. Transactions require at least one table and reject
+duplicate identifiers. The request size limits the number of changes.
+There is no separate aggregate limit on the metadata of all changed tables.
+
+Unpaginated namespace, table and view listings allow 10,000 results. Start
+with an empty `pageToken` for pages of 100 results by default. A positive
+`pageSize` can request up to 1,000. Continuation tokens pin the original
+Git commit and listing scope.
 
 ## Commit protocol
 
@@ -940,7 +982,11 @@ and `transactions/commit` share one path:
 1. **Admit.** Verify the signature, resolve the prefix to a repository and
    ref, and require write access, capped by the key's scope. Tags and commit
    IDs are read-only.
-2. **Reserve.** With an `Idempotency-Key`, read or create the Repository Cell
+2. **Take a turn.** Queue writers per branch before acquiring the storage
+   lease. A timeout answers 409. Recheck repository identity, membership,
+   organization S3 policy and writable status after the wait. The native
+   compare-and-swap in step 8 protects against concurrent Git changes.
+3. **Reserve.** With an `Idempotency-Key`, read or create the Repository Cell
    reservation for it, bound to the key, repository, ref, account, and request
    digest. A key reused with a different request answers 400. The reservation
    holds metadata only, as browser file reservations do
@@ -953,14 +999,10 @@ and `transactions/commit` share one path:
      (`crates/crab-server/src/git/receive/publish.rs:1605`). If the plan
      committed, the replay object supplies the original answer. Otherwise
      native receive retries the frozen attempt.
-3. **Take a turn.** The owning replica runs catalog commits to one branch one
-   at a time, in arrival order. A commit that waits longer than a bound
-   answers 409. The turn is an in-memory queue that is taken before any
-   publication lease, so it adds no lease ordering. It is not what makes
-   commits safe; the compare-and-swap in step 8 is. Without it, writers to
-   different tables would race for the branch head and use up their four
-   attempts under modest concurrency. A retry that arrives while its first
-   attempt is running waits behind it and then finds the reservation resolved.
+   - If the Cell selects the digest of this request’s verified upload,
+     use the in-memory result. A competing winner or a later retry requires
+     a bounded GET and digest verification. Failure to load a frozen commit
+     returns an unknown outcome. Retry with the same key.
 4. **Read.** Open the current repository, take the branch head `H`, read each
    affected pointer and namespace marker at `H`, and load each current
    metadata file. Metadata files are immutable, so they are cached by
@@ -969,8 +1011,10 @@ and `transactions/commit` share one path:
    then apply every `TableUpdate` and the [table rules](#table-rules). A
    failed requirement answers 409. Name checks run against `H`: the table or
    namespace exists, or the new name is free.
-6. **Write metadata.** Write `metadata/<version>-<uuid>.metadata.json` for
-   each changed table with a create-only write.
+6. **Write metadata.** After every table passes step 5, write
+   `metadata/<version>-<uuid>.metadata.json` for each changed table with a
+   create-only write. A stale requirement on the last table therefore
+   leaves no metadata uploads from earlier tables in this attempt.
 7. **Build.** Edit the affected pointer and namespace files on `H` and build
    one commit, authored by the account. Its message names the operation and
    each table, and records each new snapshot ID and its operation, so history
@@ -989,8 +1033,9 @@ and `transactions/commit` share one path:
    metadata. Stop after four attempts, as S3 writes do
    (`crates/crab-server/src/s3/writes.rs:48`), and answer 409. A keyed request
    returns 409 for the frozen attempt that lost the race.
-10. **Answer.** Return the new `metadata-location` and metadata. Nothing more
-    is recorded, because the receipt already proves the publication.
+10. **Answer.** Recheck current write access before returning a keyed
+    result, including staged creates, no-ops and saved refusals. Check
+    current read and write grants before issuing delegated credentials.
 
 A metadata file written by an attempt that does not publish is unreferenced,
 and cleanup removes it. `transactions/commit` runs steps 4-6 for every table
