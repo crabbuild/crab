@@ -339,6 +339,7 @@ pub(crate) async fn organization_members(
     baseline: RepositoryBaseline,
     owner_access: RepositoryAccess,
     principal: Option<&Principal>,
+    selected: Option<&BTreeSet<Uuid>>,
 ) -> Result<Vec<RepositoryMember>> {
     let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -375,7 +376,13 @@ pub(crate) async fn organization_members(
         grants.insert(owner, owner_access);
     }
 
-    let ids: Vec<_> = grants.keys().copied().collect();
+    // Presentation reads only need the requested actors. Apply this after
+    // combining all grants so team, baseline and owner precedence is unchanged.
+    let ids: Vec<_> = grants
+        .keys()
+        .copied()
+        .filter(|id| selected.is_none_or(|ids| ids.contains(id)))
+        .collect();
     let current = principal.and_then(Principal::identity);
     let mut members = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(100) {

@@ -1,8 +1,12 @@
 use crate::{
-    api::members::roster::{Roster, accounts, identities, members, profiles},
+    api::members::roster::{Roster, members, profiles},
     app::{self, Error, Result},
     auth::Principal,
-    cells::{directory::ActorSummary, repository::assignments::Assignee},
+    cells::{
+        Address,
+        directory::{ActorSummary, LookupIdentities},
+        repository::assignments::Assignee,
+    },
     repository::Repository,
     server::Server,
 };
@@ -13,6 +17,32 @@ pub(crate) struct Selection {
     profiles: BTreeMap<Uuid, ActorSummary>,
     names: BTreeMap<Uuid, String>,
     pub principal: Principal,
+}
+
+async fn selected_subjects(
+    server: &Server,
+    issuer: &str,
+    ids: &BTreeSet<Uuid>,
+) -> Result<BTreeMap<String, Uuid>> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let ids: Vec<_> = ids.iter().copied().collect();
+    let mut subjects = BTreeMap::new();
+    for chunk in ids.chunks(100) {
+        let keys = app::query_output(
+            cells
+                .query::<LookupIdentities>(Address::Directory, None, chunk.to_vec())
+                .await,
+        )?;
+        if keys.len() != chunk.len() {
+            return Err(Error::CellContract("Assignee identity count is invalid"));
+        }
+        for (&id, key) in chunk.iter().zip(keys) {
+            if let Some(key) = key.filter(|key| key.issuer == issuer) {
+                subjects.insert(key.subject, id);
+            }
+        }
+    }
+    Ok(subjects)
 }
 
 impl Selection {
@@ -40,23 +70,29 @@ impl Selection {
                 principal: current.principal,
             });
         }
-        let initial_members = members(server, &initial).await?;
-        let keys = identities(principal, &initial_members)?;
-        let (bound, profiles) = tokio::try_join!(accounts(server, &keys), profiles(server, &ids))?;
+        let issuer = app::actor(principal)?.issuer;
+        let (subjects, profiles) = tokio::try_join!(
+            selected_subjects(server, &issuer, &ids),
+            profiles(server, &ids)
+        )?;
         let current = app::membership(server, principal, repo).await?;
-        let current_members = members(server, &current).await?;
-        // Profiles and names are presentation only. Final current membership
-        // decides visibility and capabilities after the separate Directory reads.
-        let names = initial_members
-            .iter()
-            .zip(bound)
-            .filter_map(|(member, id)| {
-                let current = current_members
-                    .iter()
-                    .find(|current| current.subject == member.subject)?;
-                Some((id?, current.name.clone()))
-            })
-            .collect();
+        // Directory identities select display names only. Recheck grants after
+        // those reads, including a downgrade to public-only access.
+        let mut names = BTreeMap::new();
+        if !current.principal.is_public_reader(repo.id) && profiles.len() < ids.len() {
+            let roster = if current.principal.is_local() {
+                members(server, &current).await?
+            } else if current.organization.is_none() && current.fork_destination.is_none() {
+                current.members
+            } else {
+                current.durable_members(server, Some(&ids)).await?
+            };
+            for member in roster {
+                if let Some(&id) = subjects.get(&member.subject) {
+                    names.insert(id, member.name);
+                }
+            }
+        }
         Ok(Self {
             profiles,
             names,
