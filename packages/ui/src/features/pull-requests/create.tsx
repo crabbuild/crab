@@ -89,13 +89,29 @@ export function NewPull({
     ref.name.startsWith("refs/heads/"),
   );
   const route = repositoryRoute(url);
-  const requestedBase = route?.base;
+  const stackBase =
+    !fork && !route?.base ? url.searchParams.get("stack_base") : null;
+  const requestedBase = stackBase || route?.base;
   const initialBase = requestedBase
     ? (branches.find(
         (ref) =>
-          ref.name === requestedBase || branch(ref.name) === requestedBase,
+          ref.name === requestedBase ||
+          (!stackBase && branch(ref.name) === requestedBase),
       )?.name ?? "")
     : (refs.head?.name ?? branches[0]?.name ?? "");
+  // A stacked comparison has a known base only. Wait for an explicit
+  // source instead of comparing the default branch back into this PR.
+  const initialHead = stackBase
+    ? ""
+    : (fork?.requestedHead ??
+      route?.head ??
+      (fork
+        ? (fork.refs.head?.name ??
+          fork.refs.refs.find((ref) => ref.name.startsWith("refs/heads/"))
+            ?.name ??
+          "")
+        : (branches.find((ref) => ref.name !== initialBase)?.name ??
+          initialBase)));
   const run = useWalkthrough();
   const creation = useCreateSubmission<PullRequest>({
     repo,
@@ -113,16 +129,7 @@ export function NewPull({
         base: initialBase,
         fork: null,
         heads: {
-          [fork?.repo.id ?? repo.id]:
-            fork?.requestedHead ??
-            route?.head ??
-            (fork
-              ? (fork.refs.head?.name ??
-                fork.refs.refs.find((ref) => ref.name.startsWith("refs/heads/"))
-                  ?.name ??
-                "")
-              : (branches.find((ref) => ref.name !== initialBase)?.name ??
-                initialBase)),
+          [fork?.repo.id ?? repo.id]: initialHead,
         },
         description: url.searchParams.get("body"),
         draft: false,
@@ -132,7 +139,11 @@ export function NewPull({
       const sample = run?.id === repo.id && isSamplePull(created);
       if (sample && run) recordStep(run, "pull", created.number);
       navigate(
-        repoHref(repo, { view: "pulls", pull: String(created.number) }),
+        repoHref(repo, {
+          view: "pulls",
+          pull: String(created.number),
+          stack: stackBase && created.base_ref === stackBase ? "1" : undefined,
+        }),
         sample,
       );
     },
@@ -499,6 +510,13 @@ export function NewPull({
           <h3>Two branches are required</h3>
           <p>Push another branch before creating a pull request.</p>
         </div>
+      ) : stackBase && base && selectedHead === "" ? (
+        <div className="notice" role="status">
+          <h3>Choose a branch to compare</h3>
+          <p>
+            Select the branch that builds on <code>{branch(base)}</code>.
+          </p>
+        </div>
       ) : !base || !head ? (
         <div className="notice" role="status">
           <h3>A branch in this comparison is unavailable</h3>
@@ -528,6 +546,7 @@ export function NewPull({
                   href={repoHref(repo, {
                     view: "pulls",
                     pull: String(existingPull),
+                    stack: stackBase === base ? "1" : undefined,
                     repository_id: repo.id,
                   })}
                 >

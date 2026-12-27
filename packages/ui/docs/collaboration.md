@@ -333,25 +333,36 @@ The first page shows merge positions. Stage counts describe the current page.
 
 ### Follow a stack
 
-To stack two pull requests, open the first from `docs` into `main`. Open the
-second from `guide` into `docs`. The second PR now builds on the first.
+1. Open a PR from `docs` into `main`. Push a branch called `guide` that
+   builds on `docs`.
+2. On the first PR, choose **View stack** → **Add to stack**. Check that
+   the base is `docs`, then choose `guide` as the compare branch. A saved
+   creation draft keeps its original branches.
+3. Review the diff and create the PR. The new PR opens with **Current**
+   beside its title in the stack and **After #** pointing to its parent.
 
-1. Open **Pull requests**. When results on this page form a stack,
-   **Tree** groups each parent with its children. **List** restores the
-   original sort order. The browser remembers your choice.
-2. Select the PR count beside a root to collapse or expand that stack.
-   Bulk selection and **J** / **K** navigation follow visible rows.
-3. Press **Enter** on a title to open the PR. In the tree, the number
-   after a target branch opens its parent. **Current** marks the selected
-   PR on the detail page. Choose **View stack** there to reopen the tree.
+**Add to stack** targets the current PR’s local source branch. A PR from
+a fork can build on a local PR, but its branch cannot serve as a local base.
+
+When the results page contains related PRs, choose **Stacks** to see only
+those groups, **Tree** to include standalone PRs or **List** to restore the
+original sort. The browser remembers your choice. Select a group's PR count
+to fold it. Bulk selection and **J** / **K** follow visible rows.
+
+**Review stack** opens the first listed PR’s **Files changed** tab. The
+[stack switcher](../src/features/pull-requests/stack-switcher.tsx) shows
+your position in review order, starting with the parent. Use **Shift + J**
+for the next PR or **Shift + K** for the previous one. The review tab stays
+open. On branching stacks, check the guides and target branch to see which
+PR each change depends on. **View stack** opens the full overview.
 
 Check and review badges describe the source commit. To check merge
 requirements, use the eye button to preview one PR. **Files** opens its
 diff directly. Public read-only views omit the merge preview.
 
 The [tree](../src/features/pull-requests/stack-tree.tsx) matches target
-branches to unique local source branches. Forks can be children. Cycles
-and ambiguous parent links are omitted. PR details search beyond the list
+branches of open PRs to unique local source branches. Cycles and
+ambiguous parent links are omitted. PR details search beyond the list
 page in up to four batches of 50 results. A partial stack means the search
 hit a limit. See the [navigation tests](../tests/browser/pulls/stack.e2e.ts).
 

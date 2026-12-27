@@ -11,7 +11,7 @@ import { OverlayVisibility } from "@/components/ui/use-overlay-state";
 import { useSubmission } from "@/components/discussion/hooks";
 import { Author } from "@/components/discussion/author";
 import { RelativeTime } from "@/components/discussion/time";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { PullChecks } from "./candidate-checks";
 import { waitingForChecks } from "./required-checks";
 import { ChangeBase } from "./change-base";
@@ -42,6 +42,7 @@ import {
   LinkIcon,
 } from "@primer/octicons-react";
 import { Layers, PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
+import { StackSwitcher } from "./stack-switcher";
 import { PullStack, usePullStack } from "./stack-tree";
 
 import { PullActionBar } from "./action-bar";
@@ -137,12 +138,8 @@ export function PullDetail({
   const [showDescriptionPanel, setShowDescriptionPanel] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedBranch, setCopiedBranch] = useState(false);
-  const stackLink = url.searchParams.get("stack") === "1";
-  const [showStack, setShowStack] = useState(stackLink);
-  // A stack link can return to a PR whose editor is still mounted.
-  useEffect(() => {
-    if (stackLink) setShowStack(true);
-  }, [stackLink]);
+  const mode = url.searchParams.get("stack");
+  const stackMode = mode === "1" || mode === "compact" ? mode : undefined;
   const reviewSubmission = useSubmission();
   useEffect(() => {
     setFilesCount(undefined);
@@ -201,7 +198,7 @@ export function PullDetail({
   const canShowStack = data?.state === "open" && !!data.head_ref;
   const stack = usePullStack(
     repo,
-    showStack && canShowStack ? data : undefined,
+    stackMode && canShowStack ? data : undefined,
   );
   const comparison = {
     ...useBranchPreview(repo, publicReader ? undefined : data),
@@ -272,7 +269,19 @@ export function PullDetail({
     />
   );
   const jumpToMerge = () => setMergeJumpTick((value) => value + 1);
-  const toggleStack = () => setShowStack((value) => !value);
+  const showStack =
+    stackMode === "1" ||
+    (stackMode === "compact" &&
+      !stack.nodes.length &&
+      !!(stack.state.error || stack.state.data));
+  function toggleStack() {
+    const next = new URL(url);
+    if (!showStack) next.searchParams.set("stack", "1");
+    else if (stack.nodes.length) next.searchParams.set("stack", "compact");
+    else next.searchParams.delete("stack");
+    navigate(next.pathname + next.search + next.hash, true);
+  }
+  const pullRoute = { view: "pulls", pull: String(number), stack: stackMode };
   const reviewDisabled =
     pull.loading ||
     Boolean(pull.error) ||
@@ -350,6 +359,27 @@ export function PullDetail({
                 />
               </div>
               <div className="pull-summary">
+                {stack.nodes.length > 0 ? (
+                  <StackSwitcher
+                    repo={repo}
+                    nodes={stack.nodes}
+                    current={number}
+                    partial={!!stack.state.data?.partial}
+                    tab={tab}
+                  />
+                ) : (
+                  canShowStack &&
+                  stackMode &&
+                  stack.state.loading && (
+                    <span
+                      role="status"
+                      className="inline-flex h-7 w-44 items-center gap-2 text-xs"
+                    >
+                      <Layers className="size-4" aria-hidden="true" /> Loading
+                      stack…
+                    </span>
+                  )
+                )}
                 {data.merge ? (
                   <span>
                     <strong>
@@ -424,7 +454,7 @@ export function PullDetail({
                   {!publicReader && (
                     <PullCommands
                       repo={repo}
-                      number={number}
+                      route={pullRoute}
                       stack={showStack}
                       onStack={canShowStack ? toggleStack : undefined}
                       onReview={
@@ -462,15 +492,18 @@ export function PullDetail({
                   )}
                 </div>
               </div>
-              {canShowStack && showStack && (
-                <PullStack
-                  stack={stack}
-                  repo={repo}
-                  pull={data}
-                  comparison={comparison}
-                  onMerge={tab === "conversation" ? jumpToMerge : undefined}
-                  refresh={pull.retry}
-                />
+              {canShowStack && stackMode && (
+                <div hidden={!showStack}>
+                  <PullStack
+                    tab={tab}
+                    stack={stack}
+                    repo={repo}
+                    pull={data}
+                    comparison={comparison}
+                    onMerge={tab === "conversation" ? jumpToMerge : undefined}
+                    refresh={pull.retry}
+                  />
+                </div>
               )}
             </header>
             <ConversationLockStatus />
@@ -478,10 +511,7 @@ export function PullDetail({
               <Link
                 className={tab === "conversation" ? "active" : ""}
                 aria-current={tab === "conversation" ? "page" : undefined}
-                href={repoHref(repo, {
-                  view: "pulls",
-                  pull: String(number),
-                })}
+                href={repoHref(repo, pullRoute)}
               >
                 <CommentIcon aria-hidden="true" /> Conversation
               </Link>
@@ -489,8 +519,7 @@ export function PullDetail({
                 className={tab === "commits" ? "active" : ""}
                 aria-current={tab === "commits" ? "page" : undefined}
                 href={repoHref(repo, {
-                  view: "pulls",
-                  pull: String(number),
+                  ...pullRoute,
                   pull_tab: "commits",
                 })}
               >
@@ -506,8 +535,7 @@ export function PullDetail({
                   className={tab === "checks" ? "active" : ""}
                   aria-current={tab === "checks" ? "page" : undefined}
                   href={repoHref(repo, {
-                    view: "pulls",
-                    pull: String(number),
+                    ...pullRoute,
                     pull_tab: "checks",
                   })}
                 >
@@ -523,8 +551,7 @@ export function PullDetail({
                 className={tab === "files" ? "active" : ""}
                 aria-current={tab === "files" ? "page" : undefined}
                 href={repoHref(repo, {
-                  view: "pulls",
-                  pull: String(number),
+                  ...pullRoute,
                   pull_tab: "files",
                 })}
               >

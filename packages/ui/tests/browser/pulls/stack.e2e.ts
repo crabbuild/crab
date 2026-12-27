@@ -1,3 +1,4 @@
+import { chooseSelectOption } from "../select";
 import { expect, test, type Page } from "@playwright/test";
 import { mockPullRequest } from "./fixture";
 import {
@@ -497,4 +498,269 @@ test("a child links to its parent and previews a single rebase with dependent PR
   await dialog.getByRole("button", { name: "Rebase branch" }).click();
   await expect.poll(() => writes).toEqual([{ ...update, method: "rebase" }]);
   await expect(review).toBeHidden();
+});
+
+test("Stacks focuses the page on related pulls and starts a compact file review", async ({
+  page,
+}) => {
+  const { searches } = await setup(page, true);
+  await page.goto("/team/project/pulls");
+  const stacks = page.getByRole("radio", { name: "Stacks" });
+  await stacks.click();
+  await page.reload();
+  await expect(stacks).toHaveAttribute("aria-checked", "true");
+  const rows = page.locator(".issue-list .issue-link");
+  await expect(rows).toHaveText([
+    "Build the docs layout",
+    "Write the setup guide",
+    "Add copyable examples",
+    "Document the CLI",
+  ]);
+  await expect(
+    page.getByRole("checkbox", { name: "Select all visible pull requests" }),
+  ).toBeVisible();
+  const fold = page.getByRole("button", { name: /Stack of 4 pull requests/ });
+  await fold.click();
+  await expect(rows).toHaveCount(1);
+  await fold.click();
+  await page.setViewportSize({ width: 320, height: 800 });
+  await expectNoAccessibilityViolations(page);
+  expect(searches).toEqual([]);
+  await page.getByRole("link", { name: /Review stack from #1/ }).click();
+  await expect(page).toHaveURL(/\/pull\/1\/files\?stack=compact$/);
+  await expect(
+    page.getByRole("button", { name: "Previous pull request in stack" }),
+  ).toBeDisabled();
+  await page
+    .getByRole("button", { name: "Next pull request in stack" })
+    .click();
+  await expect(page).toHaveURL(/\/pull\/2\/files\?stack=compact$/);
+  await expect(
+    page.getByRole("button", { name: /Switch pull request in stack, 2\/4/ }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("navigation", { name: "Pull request stack" }),
+  ).toBeHidden();
+});
+
+test("the switcher keeps the review tab, drops thread context and respects editor focus", async ({
+  page,
+}) => {
+  const { searches, pulls } = await setup(page);
+  pulls[1].title = "Very long title ".repeat(14);
+  await page.goto("/team/project/pull/2?stack=1");
+  const trigger = page.getByRole("button", {
+    name: /Switch pull request in stack, 2\/4/,
+  });
+  await expect(trigger).toBeVisible();
+  const count = searches.length;
+  await page.getByRole("button", { name: "Hide stack" }).click();
+  await page.locator("#pull-comment").press("Shift+j");
+  await expect(page).toHaveURL(/\/pull\/2\?stack=compact$/);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await selectDarkTheme(page);
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Switch pull request" });
+  await expect(dialog.locator('[aria-current="page"]')).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    dialog.getByRole("link", { name: /Add copyable examples/ }),
+  ).toBeFocused();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await expectNoAccessibilityViolations(page);
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+  expect(searches).toHaveLength(count);
+  await page.goto(
+    "/team/project/pull/2/files?stack=compact&threads=unresolved",
+  );
+  await trigger.click();
+  await dialog.getByRole("link", { name: /Add copyable examples/ }).click();
+  await expect(page).toHaveURL(/\/pull\/3\/files\?stack=compact$/);
+  await expect(
+    page.getByRole("button", { name: /Switch pull request in stack, 3\/4/ }),
+  ).toBeVisible();
+  await page.keyboard.press("Shift+k");
+  await expect(trigger).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "Pull request", exact: true })
+    .getByRole("link", { name: "Conversation" })
+    .click();
+  await expect(page).toHaveURL(/\/pull\/2\?stack=compact$/);
+  await trigger.press("Shift+j");
+  await expect(page).toHaveURL(/\/pull\/3\?stack=compact$/);
+});
+
+test("Add to stack proposes the selected local branch and waits for a new head", async ({
+  page,
+}) => {
+  const { pulls } = await setup(page);
+  const base = "refs/heads/guide";
+  const head = "refs/heads/guide-next";
+  const parent = pulls.find((p) => p.number === 2)!;
+  const child = {
+    ...parent,
+    number: 6,
+    title: "Extend the guide",
+    base_ref: base,
+    head_ref: head,
+    base_oid: parent.head_oid,
+    head_oid: "c".repeat(40),
+  };
+  await page.route(
+    (url) => url.pathname.endsWith("/project/refs"),
+    (route) =>
+      route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid: parent.base_oid },
+          generation: 2,
+          refs: [
+            { name: "refs/heads/main", oid: parent.base_oid },
+            { name: base, oid: child.base_oid },
+            { name: head, oid: child.head_oid },
+          ],
+        },
+      }),
+  );
+  const comparisons: string[] = [];
+  await page.route("**/project/changes?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const rev = params.get("rev");
+    if (rev === parent.head_oid) return route.fallback();
+    if (rev !== child.head_oid) {
+      comparisons.push(rev!);
+      expect(params.get("base")).toBe(base);
+    }
+    return route.fulfill({
+      json: {
+        base: child.base_oid,
+        base_tip: child.base_oid,
+        commit: child.head_oid,
+        changes: [],
+        generation: 2,
+      },
+    });
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/project/pulls"),
+    (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      expect(route.request().postDataJSON()).toMatchObject({
+        base_ref: base,
+        head_ref: head,
+        expected: { base_oid: child.base_oid, head_oid: child.head_oid },
+      });
+      pulls.push(child);
+      return route.fulfill({ status: 201, json: child });
+    },
+  );
+  await page.goto("/team/project/pull/2?stack=1");
+  await page.getByRole("link", { name: "Add to stack" }).click();
+  await expect(page.getByLabel("base:")).toHaveText("guide");
+  const compare = page.getByLabel("compare:");
+  await expect(compare).toHaveText("Choose a branch");
+  expect(comparisons).toEqual([]);
+  await chooseSelectOption(compare, head);
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill(child.title);
+  await page
+    .getByRole("button", { name: "Create pull request", exact: true })
+    .click();
+  await expect(page).toHaveURL(/\/pull\/6\?stack=1$/);
+  await expect(
+    page
+      .getByRole("navigation", { name: "Pull request stack" })
+      .locator('[aria-current="page"]'),
+  ).toContainText("After #2");
+  expect(comparisons).toEqual([head]);
+});
+
+test("a saved Stacks layout keeps unrelated results out of bulk selection", async ({
+  page,
+}) => {
+  const { pulls } = await setup(page, true);
+  await page.goto("/team/project/pulls");
+  await page.getByRole("radio", { name: "Stacks" }).click();
+  pulls.splice(1);
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "No stacks on this page" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("checkbox", { name: "Select all visible pull requests" }),
+  ).toBeDisabled();
+  await page.getByRole("radio", { name: "List" }).click();
+  await expect(page.locator(".issue-link")).toHaveText(
+    "Update the landing page",
+  );
+});
+
+test("a fork can join a stack but cannot be proposed as a local base", async ({
+  page,
+}) => {
+  const { pulls } = await setup(page);
+  const pull = pulls.find((item) => item.number === 3)!;
+  Object.assign(pull, {
+    head_repository: { id: "fork", owner: "alice", name: "example" },
+  });
+  await page.goto("/team/project/pull/3?stack=1");
+  const tree = page.getByRole("navigation", { name: "Pull request stack" });
+  await expect(tree.locator('[aria-current="page"]')).toContainText(
+    "alice/example:examples",
+  );
+  await expect(page.getByRole("link", { name: "Add to stack" })).toHaveCount(0);
+  await page
+    .getByRole("button", { name: /Switch pull request in stack/ })
+    .click();
+  await expect(
+    page.getByRole("dialog", { name: "Switch pull request" }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: "Add to stack" })).toHaveCount(0);
+});
+
+test("the last open child links to the merged parent confirmed by the base check", async ({
+  page,
+}) => {
+  const { pulls } = await setup(page);
+  const child = pulls.find((pull) => pull.number === 3)!;
+  pulls.splice(0, pulls.length, child);
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/3"),
+    (route) =>
+      route.fulfill({
+        json: { ...child, can_merge: true, can_update_branch: true },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/pulls/3/update-branch"),
+    (route) => route.fulfill({ json: { update: null } }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/branches/deletion"),
+    (route) =>
+      route.fulfill({
+        json: {
+          retarget: {
+            pull: 2,
+            base_ref: "refs/heads/docs",
+            pulls: [3],
+            token: "matched",
+          },
+        },
+      }),
+  );
+  await page.goto("/team/project/pull/3?stack=compact");
+  const header = page.locator(".pull-header-shell");
+  await expect(
+    header.getByRole("link", { name: "#2", exact: true }),
+  ).toHaveAttribute("href", "/team/project/pull/2");
+  await expect(header).toContainText(
+    "#2 merged into docs. Check the base before continuing.",
+  );
+  await expect(
+    header.getByRole("group", { name: "Stack navigation" }),
+  ).toHaveCount(0);
 });
