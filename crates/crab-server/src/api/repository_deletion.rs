@@ -224,6 +224,8 @@ async fn delete(
             .install_catalog(document.as_ref().clone())
             .await
             .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+        // The first attempt may have committed just now.
+        settings::Authority::settled().await;
         return Ok(Json(Deleted { organization }));
     }
     let record = document

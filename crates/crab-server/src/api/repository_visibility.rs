@@ -189,6 +189,8 @@ async fn write(
         .install_catalog(next)
         .await
         .map_err(|error| Error::RepositorySetup(Box::new(error)))?;
+    // Fetches can still start with the public access that they read earlier.
+    settings::Authority::settled().await;
     Ok(Json(setting))
 }
 

@@ -198,6 +198,8 @@ async fn native_managed_retirement_denies_existing_browser_and_git_before_catalo
             let retained_pending = document
                 .pending_membership_changes
                 .contains_key(&organization);
+            // Only after this wait does the provisioning worker report the removal.
+            crate::repository::settings::Authority::settled().await;
             let denied = (refs().await, git().await);
             Ok::<_, app::Error>((prepared, denied, retained_pending))
         },
