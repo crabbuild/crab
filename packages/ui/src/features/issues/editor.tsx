@@ -1,5 +1,5 @@
-import { useState, type DragEvent } from "react";
-import { GripVertical, Undo2, Pencil } from "lucide-react";
+import { useState } from "react";
+import { Undo2, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useMutation } from "@/components/discussion/mutations";
@@ -8,6 +8,7 @@ import { useRequestLifetime } from "@/lib/request-lifetime";
 import { useProjectCommands } from "@/features/projects/commands";
 import type { Command } from "@/features/projects/model";
 import type { Issue, IssueListItem } from "./model";
+import { MoveHandle } from "./move-handle";
 import type { Tree } from "./hierarchy";
 import { planOrder, type Placement } from "./ordering";
 
@@ -28,7 +29,6 @@ type StateChange = {
   reason?: "completed" | "not_planned";
 };
 type Undo = Parent | Reorder | Rename | StateChange;
-type Target = { number: number; mode: "inside" | "before" | "after" };
 
 export function useIssueEditor(
   repo: Repository,
@@ -43,19 +43,12 @@ export function useIssueEditor(
   const [undo, setUndo] = useState<Undo>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string>();
-  const [drag, setDrag] = useState<IssueListItem>();
-  const [target, setTarget] = useState<Target>();
   const commands = useProjectCommands();
   const mutation = useMutation(csrf, repo);
-  function endDrag() {
-    setDrag(undefined);
-    setTarget(undefined);
-  }
   function cancel() {
     setEditor(undefined);
     mutation.reset();
     setMessage(undefined);
-    endDrag();
   }
   const capture = useRequestLifetime({
     scope,
@@ -193,52 +186,22 @@ export function useIssueEditor(
     const id = item.number;
     const parent = item.hierarchy?.parent;
     const editing = editor?.number === id;
-    const siblings = parent
-      ? items.filter((i) => i.hierarchy?.parent === parent)
-      : [];
+    // Only the active move form needs neighbors in the visible page order.
+    const siblings =
+      editing && editor.mode === "move" && parent
+        ? items.filter((i) => i.hierarchy?.parent === parent)
+        : [];
     const index = siblings.indexOf(item);
     const previous = siblings[index - 1],
       next = siblings[index + 1];
-    function drop(event: DragEvent, save: boolean) {
-      if (!drag || drag.number === id || locked) return;
-      const box = event.currentTarget.getBoundingClientRect();
-      const y = (event.clientY - box.top) / box.height;
-      const sibling = parent && drag.hierarchy?.parent === parent;
-      const mode =
-        sibling && y < 0.28
-          ? "before"
-          : sibling && y > 0.72
-            ? "after"
-            : "inside";
-      if (mode === "inside" && drag.hierarchy?.parent === id) return;
-      event.preventDefault();
-      if (!save) {
-        setTarget({ number: id, mode });
-        return;
-      }
-      endDrag();
-      if (mode === "inside") move(drag, id);
-      else reorder(drag, { sibling: id, position: mode });
-    }
     const handle = organizing && (
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        className="cursor-grab text-muted-foreground"
-        aria-label={"Move issue #" + id}
-        title="Drag or click to move"
+      <MoveHandle
+        item={item}
         disabled={locked || !!editor}
-        draggable={!locked && !editor}
-        onDragStart={(event) => {
-          event.dataTransfer.effectAllowed = "move";
-          event.dataTransfer.setData("text/plain", "#" + id);
-          setDrag(item);
-        }}
-        onDragEnd={endDrag}
-        onClick={() => setEditor({ number: id, mode: "move" })}
-      >
-        <GripVertical />
-      </Button>
+        open={() => setEditor({ number: id, mode: "move" })}
+        move={move}
+        reorder={reorder}
+      />
     );
     const rename = item.can_edit && (
       <Button
@@ -382,50 +345,17 @@ export function useIssueEditor(
       state,
       field,
       dropProps: organizing
-        ? {
-            "data-drop": target?.number === id ? target.mode : undefined,
-            onDragOver: (e: DragEvent) => drop(e, false),
-            onDrop: (e: DragEvent) => drop(e, true),
-          }
+        ? { "data-issue-drop": id, "data-parent": parent ?? undefined }
         : undefined,
     };
   }
   const feedback = mutation.error || message;
-  const status = (drag || feedback || undo || busy) && (
+  const status = (feedback || undo || busy) && (
     <div
       role="status"
       className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2 text-xs"
     >
-      {drag ? (
-        <>
-          <span>
-            {target
-              ? "Move #" +
-                drag.number +
-                " " +
-                (target.mode === "inside" ? "under" : target.mode) +
-                " #" +
-                target.number
-              : "Drop on an issue to nest it, or on a sibling’s edge to reorder."}
-          </span>
-          {drag.hierarchy?.parent && (
-            <span
-              className="rounded border border-dashed px-4 py-2"
-              onDragOver={(event) => {
-                event.preventDefault();
-                setTarget(undefined);
-              }}
-              onDrop={(event) => {
-                event.preventDefault();
-                move(drag, null);
-                endDrag();
-              }}
-            >
-              Drop to make root
-            </span>
-          )}
-        </>
-      ) : busy ? (
+      {busy ? (
         "Saving…"
       ) : (
         <>
