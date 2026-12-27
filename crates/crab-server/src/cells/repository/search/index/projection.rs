@@ -71,21 +71,13 @@ pub(super) fn refresh(context: &Transaction<'_>, subject: Subject) -> crate::cel
                 "discussion reaction total exceeds its count range",
             ))
     })?;
-    let comment_rows = context.sql(&SqlBatch {
-        statements: vec![statement(
-            &format!("SELECT COUNT(*) FROM {comments} WHERE {foreign} = ?"),
-            vec![integer(subject.number)?],
-        )],
-    })?;
-    let comments = result_u64(&comment_rows, 0, 0)?;
-    // Folded text and all metadata rows commit with the domain mutation. FTS5
-    // contentless-delete avoids triggers that require trusted-schema access.
-    // Reviewer rows attach to canonical PRs and survive this replacement.
-    // Tying them to these disposable documents would erase review relationships.
-    let reuse_text = subject.kind == SubjectKind::Issue
-        && !context
+    // Issue comment triggers have already applied this transaction's delta.
+    // Pulls still use dirty markers. New and rebuilt documents have no prior
+    // count, so those paths must read the canonical comments.
+    let previous = if subject.kind == SubjectKind::Issue {
+        context
             .query(
-                "SELECT 1 FROM discussion_index WHERE rowid=? AND title=? AND body=?",
+                "SELECT comments, title=?2 AND body=?3 FROM discussion_index WHERE rowid=?1",
                 &[
                     integer(id)?,
                     SqlValue::Text(title.clone()),
@@ -93,7 +85,26 @@ pub(super) fn refresh(context: &Transaction<'_>, subject: Subject) -> crate::cel
                 ],
             )?
             .rows
-            .is_empty();
+            .pop()
+    } else {
+        None
+    };
+    let (comments, reuse_text) = if let Some(row) = previous {
+        (
+            result_u64_from_row(&row, 0)?,
+            result_u64_from_row(&row, 1)? == 1,
+        )
+    } else {
+        let rows = context.sql(&SqlBatch {
+            statements: vec![statement(
+                &format!("SELECT COUNT(*) FROM {comments} WHERE {foreign} = ?"),
+                vec![integer(subject.number)?],
+            )],
+        })?;
+        (result_u64(&rows, 0, 0)?, false)
+    };
+    // Reviewer rows attach to canonical PRs and survive this replacement.
+    // Tying them to these disposable documents would erase review relationships.
     if reuse_text {
         // FTS is contentless and independent of the disposable metadata rows.
         context.query(

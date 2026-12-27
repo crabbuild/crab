@@ -320,6 +320,43 @@ async fn comments_reactions_and_rejected_edits_keep_index_totals_consistent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn issue_text_and_state_edits_preserve_incremental_comment_counts() {
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    create(&cell, "Initial", "").await;
+    for (version, title, state) in [(1, Some("Renamed".into()), None), (2, None, Some(1))] {
+        comment_on_first_issue(&cell).await;
+        let update = UpdateIssueInput {
+            number: 1,
+            actor: actor(),
+            can_triage: true,
+            can_moderate: false,
+            version,
+            title,
+            body: None,
+            state,
+            state_reason: None,
+            label_ids: None,
+            assignees: None,
+        };
+        assert!(matches!(
+            write::<UpdateIssue>(&cell, update).await,
+            UpdateIssueOutcome::Updated(_)
+        ));
+        let result = page(
+            &cell,
+            SearchInput {
+                query: Some(format!("Renamed comments:{version}")),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(numbers(&result), [1]);
+    }
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bounded_rebuild_blocks_fresh_writes_preserves_replays_and_invalidates_cursors() {
     let server = fixtures::fixture().await;
     let cell = cell(&server);
@@ -332,6 +369,7 @@ async fn bounded_rebuild_blocks_fresh_writes_preserves_replays_and_invalidates_c
     for _ in 0..10 {
         create(&cell, "Other", "").await;
     }
+    comment_on_first_issue(&cell).await;
     let old = page(
         &cell,
         SearchInput {
@@ -436,7 +474,7 @@ async fn bounded_rebuild_blocks_fresh_writes_preserves_replays_and_invalidates_c
     let found = page(
         &cell,
         SearchInput {
-            query: Some("needle".into()),
+            query: Some("needle comments:1".into()),
             ..Default::default()
         },
     )
