@@ -629,8 +629,10 @@ TSV, JSON, JSON Lines, text and Arrow IPC, wait for preparation. Check the
 row and file counts above the editor or select **Download Parquet** to save
 the same conversion that SQL reads. SQLite opens its existing tables and views.
 
-For a mixed or unsupported split, expand **Source files** to check its paths.
-Select **Browse files** to inspect individual files.
+For a single unindexed file supported by the browser, **Source file only**
+opens the raw file without applying card settings. For a mixed or unsupported
+split, expand **Source files** to check its paths. Select **Browse files**
+to inspect individual files.
 
 Use the schema browser, query editor, column profiles, or result charts to
 explore the split. Workbench search and sorting apply to loaded results. Use a

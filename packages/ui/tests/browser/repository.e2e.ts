@@ -1,5 +1,5 @@
 import { chooseSelectOption } from "./select";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import type { FilePreview } from "@/lib/contracts";
 import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { strToU8, zipSync } from "fflate";
@@ -6788,6 +6788,33 @@ test("Data Studio runs Python on the pinned split in a stoppable browser worker"
   await expectNoAccessibilityViolations(page);
 });
 
+function fulfillParquet(route: Route, bytes: Buffer) {
+  const range = /^bytes=(\d+)-(\d*)$/.exec(
+    route.request().headers().range ?? "",
+  );
+  const start = Number(range?.[1] ?? 0);
+  const end = range?.[2]
+    ? Math.min(Number(range[2]) + 1, bytes.length)
+    : bytes.length;
+  return route.fulfill({
+    status: range ? 206 : 200,
+    headers: {
+      "accept-ranges": "bytes",
+      "content-length": String(end - start),
+      ...(range
+        ? {
+            "content-range":
+              "bytes " + start + "-" + (end - 1) + "/" + bytes.length,
+          }
+        : {}),
+    },
+    body:
+      route.request().method() === "HEAD"
+        ? undefined
+        : bytes.subarray(start, end),
+  });
+}
+
 test("Data Studio waits for the complete converted split before running browser SQL", async ({
   page,
 }) => {
@@ -6837,30 +6864,7 @@ test("Data Studio waits for the complete converted split before running browser 
       split: "train",
     });
     reads++;
-    const range = /^bytes=(\d+)-(\d*)$/.exec(
-      route.request().headers().range ?? "",
-    );
-    const start = Number(range?.[1] ?? 0);
-    const end = range?.[2]
-      ? Math.min(Number(range[2]) + 1, bytes.length)
-      : bytes.length;
-    return route.fulfill({
-      status: range ? 206 : 200,
-      headers: {
-        "accept-ranges": "bytes",
-        "content-length": String(end - start),
-        ...(range
-          ? {
-              "content-range":
-                "bytes " + start + "-" + (end - 1) + "/" + bytes.length,
-            }
-          : {}),
-      },
-      body:
-        route.request().method() === "HEAD"
-          ? undefined
-          : bytes.subarray(start, end),
-    });
+    return fulfillParquet(route, bytes);
   });
   await page.goto("/team/project/datasets/main?panel=sql");
   const studio = page.getByRole("region", { name: "Data Studio" });
@@ -7478,6 +7482,18 @@ test("Data Studio recovers SQL drafts after panel changes and reloads without ru
   page,
 }) => {
   await routeSurvey(page, true);
+  const bytes = Buffer.from(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "site", data: ["Harbour", "Reef", "Harbour"] },
+        { name: "period", data: ["morning", "morning", "evening"] },
+        { name: "sightings", data: ["12", "7", "8"] },
+      ],
+    }),
+  );
+  await page.route("**/datasets/parquet?*", (route) =>
+    fulfillParquet(route, bytes),
+  );
   await page.route(/datasets\/(profile|index)\?/, (route) =>
     route.fulfill({
       json: {
@@ -7485,6 +7501,8 @@ test("Data Studio recovers SQL drafts after panel changes and reloads without ru
         commit: oid,
         config: "survey",
         split: "train",
+        converted_parquet: true,
+        converted_bytes: bytes.length,
         columns: [],
         rows: 3,
       },

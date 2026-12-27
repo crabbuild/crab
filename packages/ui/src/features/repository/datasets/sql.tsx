@@ -202,10 +202,11 @@ export function SplitSql(props: SplitProps) {
         !native && result.state === "pending" ? preparationPoll(result) : null,
     },
   );
-  // SQLite has its own browser engine and does not need a server index.
-  const sqlite =
-    files.length === 1 && queryFormat(displayHex(files[0])) === "sqlite";
-  if (!viewer && !sqlite) {
+  // The file workbench can open a single unindexed source (including
+  // SQLite). It cannot apply card options or combine mixed shards.
+  if (!viewer) {
+    if (files.length === 1 && queryFormat(displayHex(files[0])))
+      return <SqlEngines {...props} />;
     return (
       <div className="space-y-2 rounded-lg border p-4 text-sm" role="status">
         <p className="font-medium">
@@ -220,8 +221,8 @@ export function SplitSql(props: SplitProps) {
             Source files ({files.length.toLocaleString()})
           </summary>
           <ul className="mt-2 max-h-48 overflow-auto font-mono text-xs">
-            {files.map((file) => (
-              <li className="break-all" key={file}>
+            {files.map((file, index) => (
+              <li className="break-all" key={index}>
                 {displayHex(file)}
               </li>
             ))}
@@ -230,8 +231,7 @@ export function SplitSql(props: SplitProps) {
       </div>
     );
   }
-  if (native || sharded || sqlite)
-    return <SqlEngines {...props} data={state.data} />;
+  if (native || sharded) return <SqlEngines {...props} data={state.data} />;
   // Only the prepared file combines every shard with the card's dialect,
   // compression and declared types. Never query the first raw file alone.
   return (
@@ -271,6 +271,7 @@ export function SplitSql(props: SplitProps) {
 
 function SqlEngines({
   view,
+  viewer,
   files,
   sharded,
   params,
@@ -333,10 +334,11 @@ function SqlEngines({
           ) : (
             <>
               <span className="max-sm:sr-only">
-                Full source · up to 1,000 result rows
+                {viewer ? "Full source" : "Source file only · no card settings"}{" "}
+                · up to 1,000 result rows
               </span>
               <span className="sm:hidden" aria-hidden="true">
-                1,000 row cap
+                {!viewer && "Source file only · "}1,000 row cap
               </span>
             </>
           )}
