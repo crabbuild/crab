@@ -1562,7 +1562,7 @@ async fn repository_gc_retains_reader_metadata_until_release_then_reclaims_aged_
             Duration::from_secs(3600),
             std::time::Instant::now(),
             None,
-            Vec::new(),
+            Default::default(),
         )
     };
     collect().await.unwrap();
@@ -1628,7 +1628,7 @@ async fn missing_reader_capture_aborts_both_gc_marks_before_deleting_orphans() {
         Duration::from_secs(3600),
         std::time::Instant::now(),
         None,
-        Vec::new(),
+        Default::default(),
     )
     .await;
     assert!(result.is_err());
