@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use super::{CLASS, Read, Transaction, iceberg_query::Attempt};
 use crate::cells::{Error, Result};
+use crate::iceberg::query::Request;
 
 const KEY: &str = "iceberg-history";
 // One metadata page per repository. Keep IPC separate so refresh never reads rows.
@@ -12,6 +13,8 @@ pub(crate) const MAX_BACKGROUND_BYTES: usize = 64 << 10;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Submission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<Box<Request>>,
     pub owner: String,
     pub background: bool,
     pub statement_hash: String,
@@ -32,6 +35,9 @@ pub(crate) enum State {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub statement: Option<Box<Request>>,
     pub id: Uuid,
     pub request_id: Uuid,
     pub commit: Option<String>,
@@ -46,6 +52,8 @@ pub(crate) struct IcebergRun {
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
+    #[serde(default)]
+    recoverable: bool,
     owner: String,
     run: IcebergRun,
     until: i64,
@@ -61,6 +69,10 @@ pub(crate) struct Completion {
 
 fn result_key(id: Uuid) -> String {
     format!("iceberg-result/{id}")
+}
+
+fn statement_key(id: Uuid) -> String {
+    format!("iceberg-statement/{id}")
 }
 
 fn receipts(cx: &Transaction<'_>) -> Result<Vec<Receipt>> {
@@ -109,15 +121,25 @@ impl Page {
                 .iter()
                 .position(|e| e.run.state != State::Running)
                 .ok_or(Error::Unavailable)?;
-            let old = entries.remove(index).run;
+            let receipt = entries.remove(index);
+            let old = receipt.run;
+            if receipt.recoverable {
+                cx.delete_document(&statement_key(old.id))?;
+            }
             if old.background && old.state == State::Completed {
                 cx.delete_document(&result_key(old.id))?;
             }
         }
+        // Keep potentially large statements off the shared 128 KiB page.
+        if let Some(statement) = &submission.statement {
+            cx.put_document(&statement_key(attempt.lease), statement)?;
+        }
         entries.push(Receipt {
+            recoverable: submission.statement.is_some(),
             owner: submission.owner,
             until,
             run: IcebergRun {
+                statement: None,
                 id: attempt.lease,
                 request_id: attempt.request,
                 commit,
@@ -188,16 +210,27 @@ pub(crate) struct History;
 impl Read for History {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 525;
-    type Input = (String, Option<Uuid>);
+    type Input = (String, Option<Uuid>, bool);
     type Output = (Vec<IcebergRun>, Option<String>);
 
-    fn execute(cx: &mut Transaction<'_>, (owner, result): Self::Input) -> Result<Self::Output> {
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (owner, result, statements): Self::Input,
+    ) -> Result<Self::Output> {
         let runs = receipts(cx)?
             .into_iter()
             .rev()
             .filter(|e| e.owner == owner && result.is_none_or(|id| id == e.run.id))
-            .map(|e| e.run)
-            .collect::<Vec<_>>();
+            .map(|mut e| {
+                if statements && result.is_none() && e.recoverable {
+                    e.run.statement = Some(
+                        cx.document(&statement_key(e.run.id))?
+                            .ok_or(Error::Unavailable)?,
+                    );
+                }
+                Ok(e.run)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let bytes = if let Some(id) = result
             && runs
                 .first()

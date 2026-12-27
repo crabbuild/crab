@@ -56,6 +56,58 @@ The synchronous response is an Arrow IPC stream with `Cache-Control: no-store`.
 a JSON array with each alias, table UUID, schema ID and snapshot ID as a
 string or null. Read the Arrow schema before decoding numeric results.
 
+### Preview a query
+
+POST the same body to `tables/query?explain=true` with foreground compute
+access. Omit `recover` and `background`. The server returns no-store JSON
+with the Git commit, a preorder list of `[depth, operator]` pairs and the
+bound inputs. The worker creates the physical plan without opening a stream.
+Runtime filters, distributed stages and retries can change execution.
+Cancelling the request releases the worker and read pin. Planning never
+creates a query receipt or saves SQL.
+
+Each input reports projected fields, filter hints, selected and total
+manifests, and whole data file counts, bytes and physical rows after
+manifest and partition pruning. Bytes and rows are decimal strings.
+The estimate excludes delete processing, column and row group pruning,
+storage request charges and compute. A successful preview cannot guarantee
+that a query will fit the execution budgets.
+
+Beyond the normal Git pin and access checks, budget one cold GET per
+metadata object, manifest list and selected manifest. One input with one
+manifest costs three GETs, or 1,002 with 1,000 selected manifests, before
+provider retries. Immutable cache hits replace a GET with a HEAD. A changed
+version costs both. The data-only manifest budget is 128 MiB per input.
+No data or delete file reads, LISTs, object writes or idle polling are
+needed for the estimate. Editing the price runs entirely in the browser.
+
+### Server row comparison
+
+`POST /api/repos/{owner}/{name}/tables/compare` takes a UUIDv7 `request_id`,
+namespace components, a table name, `from` and `to` versions, and an ordered
+array of key field IDs in `keys`. Each version specifies a full Git commit
+and an optional decimal snapshot string. One foreground lease covers both
+read pins. The server checks the Iceberg table UUID before scanning.
+
+The [worker](../../../crates/crab-server/src/sql_worker/compare.rs) sorts
+each live input by key, then merges in order. Duplicate or null keys fail
+the comparison. Matched rows compare shared field IDs. Added or removed
+columns appear in the schema diff. The worker returns complete changes
+or a limit error. There is no sampling or distributed join.
+
+Budget two full projected scans, including manifest and delete planning.
+The local limit is 16,384 logical reads and 1 GiB per side. Sorting uses
+the existing worker memory and spill budgets. A replica holds at most four
+active comparisons or cached results. Each result allows 250,000 changes,
+16 MiB of encoded data, 64 KiB per row and two 32-bit offsets per change.
+
+Use GET with `id` for progress or add a zero-based `page` and optional
+`filter` (`Added`, `Removed` or `Modified`) for 25 changes. The browser
+polls only while the POST is running. Status, pages and DELETE recheck
+compute and repository access. They perform no additional table object
+reads or writes. DELETE cancels the request or releases its result. The
+owner drops pages after five minutes, on restart or at shutdown.
+
 ### Background requests and retention
 
 Append `?background=true` to the same POST. HTTP 202 returns `{"id":"…"}`
@@ -71,7 +123,15 @@ result has already rotated out. Start a new request for a fresh execution.
   newest first, inside the repository's 24-entry window. Active attempts
   survive rollover. The response includes statement digests, timestamps,
   execution status and successful input profiles. SQL text stays out of
-  the receipts. Distributed checkpoints can contain the original request.
+  the default response. Distributed checkpoints can contain the original request.
+- POST with `recover=true` to retain the original SQL, including literals,
+  and input bindings alongside the receipt. This option participates in
+  retry identity. The SQL editor enables it by default. Previews, profiles,
+  dashboard refreshes and comparisons do not request statement storage.
+  GET history with `statements=true` to include each retained `statement`
+  for the current actor, ownership epoch and repository placement. Use
+  the receipt's bound commit and a fresh request ID when reopening.
+  A digest alone cannot recover old SQL.
 - GET the same URL with `?result=<id>` for one completed background Arrow
   stream with the original commit and input headers. Both reads recheck
   compute and repository access. An inaccessible or rotated result returns
@@ -88,7 +148,18 @@ result has already rotated out. Start a new request for a fresh execution.
 For a single local query, admission and completion still use two Cell mutations.
 Each touches one metadata page. Completion adds at most one encoded result
 document. The per-repository live result budget is 1.5 MiB raw or about 2 MiB
-base64 plus a metadata document bounded by 128 KiB.
+base64 plus a metadata document bounded by 128 KiB. Recovery adds one
+document per opted-in run, up to 64 KiB encoded or 1.5 MiB per repository.
+It is written on admission and deleted with the receipt. A statement list
+reads one extra Cell document per matching recoverable run, at most 24.
+Ordinary lists and result downloads do not load these documents.
+
+The worker traces output positions through the validated DataFusion plan
+before sum widening. Arrow schema metadata `crab.lineage` lists direct
+source pairs (alias, column) for each output and a separate set for filters,
+joins, grouping and sorting. A literal or row count has no direct column.
+Omit the graph if unresolved or larger than 32 KiB. Metadata counts against
+the existing Arrow result limits.
 
 This excludes Cell
 replication, journal and backup overhead. Opening history makes one HTTP

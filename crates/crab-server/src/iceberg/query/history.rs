@@ -56,6 +56,8 @@ pub(super) fn completion(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::iceberg) struct Selection {
+    #[serde(default)]
+    statements: bool,
     result: Option<Uuid>,
 }
 
@@ -80,7 +82,12 @@ pub(in crate::iceberg) async fn read(
     let actor = app::actor(&principal).map_err(super::super::app_failure)?;
     let key = owner(&repo, &actor)?;
     let checked = std::time::Instant::now();
-    let (runs, ipc) = super::read::<History>(&server, &repo, (key, selection.result)).await?;
+    let (runs, ipc) = super::read::<History>(
+        &server,
+        &repo,
+        (key, selection.result, selection.statements),
+    )
+    .await?;
     let loaded = std::time::Instant::now();
     authorize(&Catalog {
         server,

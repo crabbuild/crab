@@ -159,11 +159,15 @@ async fn one_retained_view_survives_a_drop_between_table_lookups() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug crab-server binary first"]
 async fn native_join_replays_the_pinned_revision_after_a_drop() {
+    use crate::iceberg::dependencies::versions::Provider;
     use datafusion::arrow::{
         array::{Decimal128Array, Int64Array},
         ipc::reader::StreamReader,
     };
-    let (h, s3, key, alice, path) = setup().await;
+    let provider = Arc::new(Provider::tables(None));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-query-plan", store).await).await;
     let put = async |location: &str, bytes: &[u8]| {
         let url = location.replacen("s3://", &format!("{}/", s3.endpoint), 1);
         let (status, body) = text(signed(&h, Method::PUT, &url, bytes, &key)).await;
@@ -218,6 +222,49 @@ async fn native_join_replays_the_pinned_revision_after_a_drop() {
     let original = h
         .json("/api/repos/team/private/tables?rev=dev", &alice)
         .await;
+    provider.take_requests();
+    let preview = h
+        .write(
+            Method::POST,
+            "/api/repos/team/private/tables/query?explain=true",
+            &alice,
+            request.clone(),
+        )
+        .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(preview.headers()["cache-control"], "no-store");
+    assert_eq!(provider.take_requests(), (0, 0), "planning read data files");
+    let plan = preview.json::<Value>().await.unwrap();
+    assert_eq!(plan["commit"], original["commit"]);
+    assert!(
+        plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step[1].as_str().unwrap().contains("Join"))
+    );
+    assert_eq!(plan["inputs"].as_array().unwrap().len(), 2);
+    for input in plan["inputs"].as_array().unwrap() {
+        assert_eq!(input["columns"], json!(["id"]));
+        assert_eq!(input["estimate"]["rows"], "2");
+        assert_eq!(input["estimate"]["files"], 1);
+        assert!(
+            input["estimate"]["bytes"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+    }
+    assert_eq!(
+        h.json(
+            "/api/repos/team/private/tables/queries?statements=true",
+            &alice
+        )
+        .await,
+        json!([])
+    );
     for attempt in 0..2 {
         let response = submit(&request).await;
         let status = response.status();
@@ -234,6 +281,10 @@ async fn native_join_replays_the_pinned_revision_after_a_drop() {
             original["commit"].as_str().unwrap()
         );
         let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        let lineage: Value =
+            serde_json::from_str(&rows.schema().metadata()["crab.lineage"]).unwrap();
+        assert_eq!(lineage["outputs"], json!([[], [["a", "id"]]]));
+        assert_eq!(lineage["controls"], json!([["a", "id"], ["b", "id"]]));
         let row = rows.next().unwrap().unwrap();
         let count = row
             .column(0)
@@ -392,6 +443,79 @@ pub(super) async fn publish_files(
     put(list, &manifest_list(&descriptors, false, 1, 0)).await;
     let (status, body) = call(h, key, Method::POST, url, Some(change)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-server binary first"]
+async fn comparison_pages_changes_beyond_preview_limit_and_releases_results() {
+    let (h, s3, key, alice, path) = setup().await;
+    let browse = "/api/repos/team/private/tables?rev=dev&namespace=analytics&table=first";
+    let base = h.json(browse, &alice).await;
+    let ids = (1..=100_001_i64).rev().collect::<Vec<_>>();
+    publish_files(
+        &h,
+        &s3,
+        &key,
+        &format!("{path}/first"),
+        vec![parquet_rows(&ids)],
+        100_001,
+        1,
+    )
+    .await;
+    let target = h.json(browse, &alice).await;
+    let session = h.json("/api/session", &alice).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let url = format!("{}/api/repos/team/private/tables/compare", h.origin);
+    let id = Uuid::now_v7();
+    let send = |request: reqwest::RequestBuilder| {
+        request
+            .header("cookie", &alice)
+            .header("origin", &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", repo.id.to_string())
+    };
+    let response = send(h.http.post(&url))
+        .json(&json!({
+            "request_id":id,"namespace":["analytics"],"table":"first","keys":[1],
+            "from":{"commit":base["commit"]},"to":{"commit":target["commit"],"snapshot":"1"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let summary: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(
+        summary["counts"],
+        json!({"Added":100001,"Modified":0,"Removed":0,"Unchanged":0})
+    );
+    let page = format!("{url}?id={id}&page=4000&filter=Added");
+    let last: Value = send(h.http.get(&page))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        last["rows"],
+        json!([[0, ["100001"], [[1, null, "100001"], [2, null, null]]]])
+    );
+    let close = send(h.http.delete(format!("{url}?id={id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(close.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        send(h.http.get(&page)).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
 }
 
 #[cfg(unix)]
@@ -1299,7 +1423,7 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
         .await
         .unwrap();
     let history = format!("{root}/queries");
-    let url = format!("{root}/query?background=true");
+    let url = format!("{root}/query?background=true&recover=true");
     let body = json!({"request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"data","namespace":["analytics"],"table":"first"}],"sql":"SELECT count(*) FROM data"});
     let first = h.write(Method::POST, &url, &bob, body.clone()).await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
@@ -1319,6 +1443,11 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
     .unwrap();
     assert_eq!(rows[0]["state"], "completed", "{rows}");
     assert!(!rows.to_string().contains("SELECT"));
+    let recovery = format!("{history}?statements=true");
+    let statements = h.json(&recovery, &bob).await;
+    assert_eq!(statements[0]["statement"]["sql"], body["sql"]);
+    assert_eq!(statements[0]["statement"]["inputs"][0]["table"], "first");
+    assert_eq!(h.json(&recovery, &alice).await, json!([]));
     let result_url = format!("{}{history}?result={id}", h.origin);
     let download = |cookie: &str| h.http.get(&result_url).header("cookie", cookie).send();
     let response = download(&bob).await.unwrap().error_for_status().unwrap();
@@ -1376,6 +1505,16 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
         download(&bob).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        h.http
+            .get(format!("{}{recovery}", h.origin))
+            .header("cookie", &bob)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     h.close().await;
 }
 
@@ -1412,6 +1551,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
             commit: Some("pin".into()),
             submission: Submission {
                 background: true,
+                statement: None,
                 owner: "actor".into(),
                 statement_hash: "hash".into(),
             },
@@ -1460,7 +1600,11 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     let cell = app::repository_cell(&h.server, &repo).unwrap();
     let (runs, bytes) = app::query_output(
         cell.client
-            .query::<History>(&cell.target, None, ("actor".into(), Some(original.lease)))
+            .query::<History>(
+                &cell.target,
+                None,
+                ("actor".into(), Some(original.lease), false),
+            )
             .await,
     )
     .unwrap();
@@ -1490,17 +1634,32 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
         lease: Uuid::now_v7(),
     };
     let (a, b) = (new_attempt(), new_attempt());
-    let begin = |attempt| Input {
-        attempt,
-        action: Action::Begin {
-            digest: "digest".into(),
-            commit: Some("pin".into()),
-            submission: Submission {
-                owner: "actor".into(),
-                background: false,
-                statement_hash: "hash".into(),
+    let begin = |attempt: Attempt| {
+        let statement = serde_json::from_value(json!({
+            "request_id": attempt.request,
+            "rev": "dev",
+            "sql": "SELECT id FROM data",
+            "inputs": [{
+                "alias": "data",
+                "namespace": ["sales"],
+                "table": "orders",
+                "snapshot": "9223372036854775806"
+            }]
+        }))
+        .unwrap();
+        Input {
+            attempt,
+            action: Action::Begin {
+                digest: "digest".into(),
+                commit: Some("pin".into()),
+                submission: Submission {
+                    owner: "actor".into(),
+                    statement: Some(statement),
+                    background: false,
+                    statement_hash: "hash".into(),
+                },
             },
-        },
+        }
     };
     let finish = |attempt| Input {
         attempt,
@@ -1539,13 +1698,28 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
     );
     let (runs, _) = cell
         .client
-        .query::<History>(&cell.target, None, ("actor".into(), None))
+        .query::<History>(&cell.target, None, ("actor".into(), None, false))
         .await
         .unwrap()
         .output;
     assert_eq!(runs.len(), 2);
     assert!(runs[0].id == b.lease && runs[0].state == State::Running);
     assert!(runs[1].id == a.lease && runs[1].state == State::Completed);
+    assert!(runs.iter().all(|run| run.statement.is_none()));
+    for (owner, count) in [("other", 0), ("actor", 2)] {
+        let (runs, _) = cell
+            .client
+            .query::<History>(&cell.target, None, (owner.into(), None, true))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(runs.len(), count);
+        for run in runs {
+            let statement = serde_json::to_value(run.statement).unwrap();
+            assert_eq!(statement["sql"], "SELECT id FROM data");
+            assert_eq!(statement["inputs"][0]["snapshot"], "9223372036854775806");
+        }
+    }
     h.close().await;
 }
 

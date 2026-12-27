@@ -435,6 +435,22 @@ panels keeps your SQL editor and loaded rows in memory for that table version.
   **Table actions** on a writable branch.
 - **SQL** opens the workbench. Choose **Run on server** to execute a query.
   See [native SQL limits](../../../crab/docs/architecture/iceberg-query.md#native-worker-preview).
+- **Profile** measures a supported scalar column at the selected snapshot.
+  **Profile column** requests up to two server scans. Repeated values count
+  non-null occurrences after the first. Shares include rows with nulls.
+- **Compare** matches columns by field ID across commits and snapshots.
+  Choose **Rows**, select a unique non-null key, then **Compare rows**.
+  **Server** requires compute access and compares two versions of the same
+  Iceberg table. **Browser** downloads both snapshots for local processing.
+
+Server comparisons run in the foreground with a 45-second deadline, up to
+1 GiB of reads per version and the native worker memory and spill limits.
+Results must fit 250,000 changes, 16 MiB total and 64 KiB per change.
+Exceeding a limit fails the comparison without publishing partial counts.
+**Cancel** stops the scan. Keep **Compare** open to review results.
+Filtered pages contain up to 25 changes each. They expire after five minutes
+or when the repository owner changes or restarts. **New comparison**
+releases the result immediately.
 
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
@@ -448,6 +464,11 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   this browser for the signed-in account and table. On a writable branch,
   **Commit new SQL file** adds a new `queries/<name>.sql` at the displayed
   head. Check the statement before sharing it with repository readers.
+- **Explain** previews the physical plan without running SQL or adding
+  history. **Scan cost** uses your USD rate per decimal TB of selected
+  data files. It excludes metadata, delete files, requests and compute.
+  Column and row group pruning can reduce actual reads. After a run,
+  reopen **Explain** on unchanged SQL to compare the recorded read volume.
 - **Query profile** shows the executed SQL and each input's schema, snapshot,
   manifests, files, row groups, physical rows and storage reads. Elapsed time
   includes network transfer and decoding. Chart the result or export CSV or
@@ -458,7 +479,21 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   size. **View result** opens a completed background result up to 64 KiB.
   Reduce larger outputs or run them interactively. History shows your own
   runs from the repository's 24-entry window. Active runs keep their slots.
-  Keep SQL separately if you need to rerun it.
+  **Reopen** copies a retained statement into a fresh tab. For a different
+  binding, use **Open original revision** first. Edit and run explicitly.
+  SQL includes literal values. Clear **Keep SQL in my private server history**
+  before running to omit recovery. This preference stays in this browser
+  per account and repository. Save important SQL before its receipt rotates.
+- **Column lineage** traces an executed result to its input fields. Choose
+  a source to filter direct outputs. Columns used to decide which rows,
+  groups or ordering appear are listed separately.
+- **Team library** reads SQL and dashboard definitions under `queries/` at
+  the displayed commit. On a writable branch, select **New dashboard**,
+  name it, choose query tabs and set each to chart or table. **Commit
+  dashboard** publishes those statements and bindings to repository readers.
+  Copy the shared link to open that revision. **Refresh dashboard** runs
+  one server query per panel, sequentially, with the viewer's permissions.
+  **Stop refresh** cancels the active query and skips remaining panels.
 - Copy **Pinned revision** to share the commit and table selections. The link
   excludes SQL and results. A historical selection keeps its snapshot ID and
   recorded schema. The default selection uses the current schema and snapshot

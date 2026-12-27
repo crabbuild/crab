@@ -30,13 +30,17 @@ const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 const QUERY: &str = "/api/repos/{owner}/{name}/tables/query";
+const COMPARE: &str = "/api/repos/{owner}/{name}/tables/compare";
 
 pub(crate) fn is_query(request: &Request) -> bool {
-    request.method() == axum::http::Method::POST
-        && request
-            .extensions()
-            .get::<MatchedPath>()
-            .is_some_and(|path| path.as_str() == QUERY)
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| {
+            (request.method() == axum::http::Method::POST
+                && matches!(path.as_str(), QUERY | COMPARE))
+                || (request.method() == axum::http::Method::DELETE && path.as_str() == COMPARE)
+        })
 }
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
@@ -47,6 +51,12 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
             get(super::preview::fetch),
         );
     let routes = routes.route(QUERY, axum::routing::post(super::query::execute));
+    let routes = routes.route(
+        COMPARE,
+        get(super::query::compare::read)
+            .post(super::query::compare::start)
+            .delete(super::query::compare::read),
+    );
     let routes = routes.route(
         "/api/repos/{owner}/{name}/tables/compute",
         get(super::query::access::manage).put(super::query::access::manage),

@@ -1,5 +1,7 @@
 //! One isolated SQL execution over server-selected Parquet groups.
+mod compare;
 mod exchange;
+mod lineage;
 mod partial;
 mod planner;
 mod projection;
@@ -123,15 +125,15 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
         out.flush()?;
         receive(kind.transfer_limit())
     });
-    let query = prepare(&sql, &aliases, &schemas, fetch, kind).await?;
-    let hints = serde_json::to_vec(&query.plans)?;
-    {
-        let mut out = std::io::stdout().lock();
-        out.write_all(&(hints.len() as u32).to_le_bytes())?;
-        out.write_all(&hints)?;
-        out.flush()?;
+    if kind == InputKind::Compare {
+        return compare::run(&schemas, &sql, fetch).await;
     }
+    let query = prepare(&sql, &aliases, &schemas, fetch, kind).await?;
+    send_plans(&query.plans)?;
     let operation: Operation = serde_json::from_slice(&receive(1024)?)?;
+    if matches!(operation, Operation::Explain) {
+        return explain(query).await;
+    }
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
     }
@@ -140,6 +142,15 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
         _ => MAX_RESULT,
     };
     exchange::run(query, &sql, &aliases, operation, || receive(limit)).await
+}
+
+fn send_plans(plans: &[ScanPlan]) -> Result<()> {
+    let hints = serde_json::to_vec(plans)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&(hints.len() as u32).to_le_bytes())?;
+    out.write_all(&hints)?;
+    out.flush()?;
+    Ok(())
 }
 
 fn frame(input: &mut Bytes) -> Result<Bytes> {
@@ -161,13 +172,7 @@ struct Query {
     dataset: bool,
 }
 
-async fn prepare(
-    sql: &str,
-    aliases: &[String],
-    schemas: &[Bytes],
-    fetch: Fetch,
-    kind: InputKind,
-) -> Result<Query> {
+fn context(kind: InputKind) -> Result<SessionContext> {
     let disk = if matches!(kind, InputKind::FullDataset { .. } | InputKind::Iceberg) {
         DiskManagerBuilder::default()
             .with_mode(DiskManagerMode::Directories(vec![std::env::current_dir()?]))
@@ -190,7 +195,17 @@ async fn prepare(
                 .with_batch_size(BATCH_SIZE),
         )
         .build();
-    let ctx = SessionContext::new_with_state(state);
+    Ok(SessionContext::new_with_state(state))
+}
+
+async fn prepare(
+    sql: &str,
+    aliases: &[String],
+    schemas: &[Bytes],
+    fetch: Fetch,
+    kind: InputKind,
+) -> Result<Query> {
+    let ctx = context(kind)?;
     let dataset = kind != InputKind::Iceberg;
     let bounds = Arc::new(Default::default());
     for (i, (alias, schema)) in aliases.iter().zip(schemas).enumerate() {
@@ -271,10 +286,42 @@ async fn logical(
     Ok(plan)
 }
 
+async fn explain(query: Query) -> Result<Vec<u8>> {
+    use datafusion::physical_plan::ExecutionPlan;
+
+    // Display strings can include literals and engine paths. Export only
+    // operator names and tree structure, without opening an execution stream.
+    fn visit(
+        node: &dyn ExecutionPlan,
+        depth: usize,
+        steps: &mut Vec<(usize, String)>,
+    ) -> Result<()> {
+        if steps.len() >= 256 {
+            return Err("plan too large".into());
+        }
+        steps.push((depth, node.name().to_owned()));
+        for child in node.children() {
+            visit(child.as_ref(), depth + 1, steps)?;
+        }
+        Ok(())
+    }
+
+    let plan = widen_sums(query.plan)?;
+    let physical = query.ctx.state().create_physical_plan(&plan).await?;
+    let mut steps = Vec::new();
+    visit(physical.as_ref(), 0, &mut steps)?;
+    Ok(serde_json::to_vec(&steps)?)
+}
+
 async fn execute(query: Query) -> Result<Vec<u8>> {
     let Query {
         ctx, plan, dataset, ..
     } = query;
+    let lineage = if dataset {
+        None
+    } else {
+        lineage::metadata(&plan)
+    };
     let plan = widen_sums(plan)?;
     let stream = ctx
         .execute_logical_plan(plan)
@@ -284,15 +331,22 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
     if dataset {
         return dataset_rows(stream).await;
     }
-    encode(stream).await
+    encode(stream, lineage).await
 }
 
 async fn encode(
     mut stream: datafusion::physical_plan::SendableRecordBatchStream,
+    lineage: Option<String>,
 ) -> Result<Vec<u8>> {
     let mut output = vec![0; MAX_RESULT];
     let mut remaining = &mut output[..];
-    let mut writer = StreamWriter::try_new(&mut remaining, stream.schema().as_ref())?;
+    let mut schema = stream.schema();
+    if let Some(lineage) = lineage {
+        Arc::make_mut(&mut schema)
+            .metadata
+            .insert("crab.lineage".into(), lineage);
+    }
+    let mut writer = StreamWriter::try_new(&mut remaining, &schema)?;
     let mut rows = 0;
     while let Some(batch) = stream.try_next().await? {
         rows += batch.num_rows();

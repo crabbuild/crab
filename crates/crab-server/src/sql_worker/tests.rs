@@ -54,6 +54,30 @@ fn input(sql: &str, values: &[Option<i64>], deleted: &[u32]) -> Bytes {
     input.into()
 }
 
+#[tokio::test]
+async fn physical_plan_omits_literals_and_never_fetches_groups() {
+    let sql = "SELECT sum(renamed) FROM t WHERE renamed > 12345";
+    let mut bytes = input(sql, &[], &[]);
+    frame(&mut bytes).unwrap();
+    let schema = frame(&mut frame(&mut bytes).unwrap()).unwrap();
+    let query = prepare(
+        sql,
+        &["t".to_owned()],
+        &[schema],
+        Arc::new(|_, _| panic!("unexpected scan")),
+        InputKind::Iceberg,
+    )
+    .await
+    .unwrap();
+    let output = String::from_utf8(explain(query).await.unwrap()).unwrap();
+    assert!(
+        output.contains("AggregateExec")
+            && output.contains("FilterExec")
+            && !output.contains("12345"),
+        "{output}"
+    );
+}
+
 async fn fixture(mut bytes: Bytes, planning: bool) -> Result<Vec<u8>> {
     use std::sync::atomic::{AtomicU8, Ordering};
     let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&frame(&mut bytes)?)?;
@@ -641,4 +665,41 @@ async fn streaming_aggregate_counts_live_rows_across_many_files() {
         .unwrap()
         .value(0);
     assert_eq!((count, total), (20 * 65_533, 40 * 65_533));
+}
+
+#[tokio::test]
+async fn lineage_resolves_join_aliases_and_keeps_row_controls_separate() {
+    let sql = "SELECT count(*) AS n, sum(a.renamed) AS total FROM t a JOIN t b ON a.renamed=b.renamed WHERE b.reused > 0";
+    let output = fixture(input(sql, &[Some(1), Some(2)], &[]), false)
+        .await
+        .unwrap();
+    let rows = StreamReader::try_new(output.as_slice(), None).unwrap();
+    let graph: serde_json::Value =
+        serde_json::from_str(&rows.schema().metadata()["crab.lineage"]).unwrap();
+    assert_eq!(
+        graph,
+        json!({"outputs":[[],[["t","renamed"]]],"controls":[["t","renamed"],["t","reused"]]})
+    );
+}
+
+#[tokio::test]
+async fn column_profile_counts_live_repetitions_and_excludes_nulls_from_frequencies() {
+    let data = &[Some(1), Some(2), Some(2), None, Some(3)];
+    let summary = first(input("SELECT count(*) AS total_rows, count(renamed) AS present_rows, count(DISTINCT renamed) AS distinct_values, min(renamed) AS low_value, max(renamed) AS high_value FROM t", data,&[4])).await;
+    let counts = summary
+        .columns()
+        .iter()
+        .map(|c| c.as_any().downcast_ref::<Int64Array>().unwrap().value(0))
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [4, 3, 2, 1, 2]);
+    let distribution = first(input("SELECT renamed AS field_value, count(*) AS frequency FROM t WHERE renamed IS NOT NULL GROUP BY renamed ORDER BY frequency DESC, field_value LIMIT 8", data,&[4])).await;
+    assert_eq!(
+        distribution
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values(),
+        &[2, 1]
+    );
 }
