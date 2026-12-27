@@ -279,7 +279,15 @@ With compute access, **Rows** defaults to **Server**. **Compare rows**
 starts a foreground scan. Watch row groups and bytes processed, or choose
 **Cancel** to stop. Use the arrows or enter a page number to load 25
 changes at a time. Filter by change type without repeating the scan.
-Server pages expire after five minutes and are released by **New comparison**.
+Foreground pages expire after five minutes. Select **Run in background**
+to retain the comparison. Navigate away, reopen **Saved comparisons** and
+verify the last page and **Download changes** without a second scan.
+
+In a PR, expand **Iceberg table changes** to check field IDs, renames and
+snapshot totals. Choose **Check impact** to inspect the team library. Choose
+**Quality** to check row count, null rate and non-null uniqueness on a pinned
+target. The [server guide](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+describes Git rules and CI setup.
 See the [server limits](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench).
 
 **Browser** downloads both snapshots, including deleted records still
@@ -308,7 +316,9 @@ Search **Query history** by SQL, table, run ID, status, commit or snapshot.
 **This commit** limits the list and totals to the displayed Git revision.
 With statement recovery enabled, run SQL, reload and choose **Reopen**.
 Edit the new tab and rerun to see a fresh result. The original tab stays
-intact. SQL literals remain in private history until the receipt rotates.
+intact. SQL literals remain in private history until deletion or rollover.
+Mark a run as a favorite, then filter by **Favorites**. Delete the finished
+run and confirm that a reload no longer offers the result or statement.
 
 Open **Column lineage** on a result to inspect sources. Use **Profile**
 to check a field's completeness and most common values. **Team library**

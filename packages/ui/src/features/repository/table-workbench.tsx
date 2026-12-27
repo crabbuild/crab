@@ -448,6 +448,7 @@ export default function ServerSQL(props: Props) {
       </header>
       <div className="grid grid-cols-2 has-[details[open]]:grid-cols-1">
         <QueryHistory
+          csrf={csrf}
           repo={repo}
           commit={commit}
           inputs={inputs}
@@ -621,7 +622,7 @@ export default function ServerSQL(props: Props) {
               {!busy && (
                 <Button
                   variant="outline"
-                  title="Run after leaving this page. Results up to 64 KiB are retained."
+                  title="Run after leaving this page. Results up to 4 MiB are retained."
                   disabled={!ready || !!running || !tab.sql.trim()}
                   onClick={() => void execute(true)}
                 >

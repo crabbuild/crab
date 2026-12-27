@@ -1,3 +1,5 @@
+import type { IcebergRun, IcebergQuery } from "@/lib/contracts";
+import { repoHref } from "@/lib/repository-route";
 import { endpoint } from "@/lib/api";
 import type { RequestLifetime } from "@/lib/request-lifetime";
 import type { Version } from "./table-compare";
@@ -38,6 +40,41 @@ async function body(response: Response, lifetime: RequestLifetime) {
   return payload;
 }
 
+export function savedComparison(run: IcebergRun) {
+  if (!run.comparison) return;
+  const [spec, request] = JSON.parse(run.comparison) as [
+    { base: string; keys: number[] },
+    IcebergQuery,
+  ];
+  const [a, b] = request.inputs;
+  return {
+    id: run.request_id,
+    run: run.id,
+    keys: spec.keys,
+    table: a.table,
+    namespace: a.namespace.join("."),
+    from: { commit: spec.base, snapshot: a.snapshot ?? undefined },
+    to: { commit: request.rev, snapshot: b.snapshot ?? undefined },
+  };
+}
+export function comparisonHref(
+  repo: Pick<TableSource["repo"], "owner" | "name">,
+  job: NonNullable<ReturnType<typeof savedComparison>>,
+) {
+  return repoHref(repo, {
+    view: "tables",
+    rev: job.to.commit,
+    namespace: job.namespace,
+    table: job.table,
+    panel: "compare",
+    from_commit: job.from.commit,
+    from_snapshot: job.from.snapshot,
+    to_commit: job.to.commit,
+    to_snapshot: job.to.snapshot,
+    comparison: job.run,
+  });
+}
+
 export async function serverComparison(
   source: TableSource,
   from: Version,
@@ -48,33 +85,41 @@ export async function serverComparison(
   signal: AbortSignal,
   progress: (p: Progress) => void,
   stopped: (confirmed: boolean) => void,
+  background: boolean,
+  saved?: ReturnType<typeof savedComparison>,
 ) {
   const { repo, csrf, namespace, table } = source;
-  const id = queryId();
+  const id = saved?.id ?? queryId();
+  let run = saved?.run;
   const path = endpoint(repo, "tables/compare");
-  const job = endpoint(repo, "tables/compare", { id });
+  const job = () => endpoint(repo, "tables/compare", { id, run });
   const headers = { "X-Crab-Repository-Id": repo.id };
   const writeHeaders = { ...headers, "X-CSRF-Token": csrf };
+  let completed = false;
   const release = () => {
+    // Keep an unfinished background job alive. After completion DELETE
+    // releases only the in-memory index, leaving the private receipt intact.
+    if (background && !completed && signal.reason !== "cancel") return;
     // The POST may have disconnected behind a proxy. Explicitly cancel the
     // owner task or release its cached pages even when this view unmounts.
-    const acknowledged = fetch(job, {
+    const acknowledged = fetch(job(), {
       method: "DELETE",
       headers: writeHeaders,
       keepalive: true,
       signal: AbortSignal.timeout(5000),
     }).then(
-      (response) => response.ok || response.status === 404,
+      // A background job may still be running on a different replica.
+      (response) => response.ok || (!background && response.status === 404),
       () => false,
     );
     if (signal.reason === "cancel") void acknowledged.then(stopped);
   };
   signal.addEventListener("abort", release, { once: true });
   const status = new AbortController();
-  let timer: number;
+  let timer: number | undefined;
   async function poll() {
     try {
-      const response = await lifetime.fetch(job, {
+      const response = await lifetime.fetch(job(), {
         signal: AbortSignal.any([signal, status.signal]),
         headers,
       });
@@ -96,23 +141,49 @@ export async function serverComparison(
         timer = window.setTimeout(poll, 1500);
     }
   }
-  timer = window.setTimeout(poll, 750);
+  if (!background) timer = window.setTimeout(poll, 750);
   const start = performance.now();
   try {
-    const response = await lifetime.fetch(path, {
-      method: "POST",
-      signal,
-      headers: { ...writeHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        request_id: id,
-        namespace: namespace.split("."),
-        table,
-        from,
-        to,
-        keys: keys.map((k) => k.id),
-      }),
-    });
-    const result = await body(response, lifetime);
+    let result;
+    if (!saved) {
+      const response = await lifetime.fetch(path, {
+        method: "POST",
+        signal,
+        headers: { ...writeHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          background: background || undefined,
+          request_id: id,
+          namespace: namespace.split("."),
+          table,
+          from,
+          to,
+          keys: keys.map((k) => k.id),
+        }),
+      });
+      result = await body(response, lifetime);
+      if (background) {
+        if (response.status !== 202 || typeof result?.id !== "string")
+          throw new Error("Check history to confirm submission.");
+        run = result.id;
+      }
+    }
+    if (background) {
+      while (true) {
+        signal.throwIfAborted();
+        const response = await lifetime.fetch(job(), { signal, headers });
+        result = await body(response, lifetime);
+        if (result?.id !== id) throw new Error("Unexpected comparison ID.");
+        if (result.counts) break;
+        if (
+          !Object.hasOwn(stages, result.stage) ||
+          !valid(result.bytes) ||
+          !valid(result.groups)
+        )
+          throw new Error("Invalid comparison progress.");
+        progress(result);
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      }
+    }
     const counts: Counts = result?.counts;
     if (
       result?.id !== id ||
@@ -131,6 +202,7 @@ export async function serverComparison(
     ) {
       const url = endpoint(repo, "tables/compare", {
         id,
+        run,
         page: String(index),
         filter,
       });
@@ -170,11 +242,30 @@ export async function serverComparison(
         return { change, key, columns };
       });
     }
+    async function download() {
+      const response = await lifetime.fetch(
+        endpoint(repo, "tables/compare", { id, run, download: "true" }),
+        { headers, signal },
+      );
+      if (!response.ok)
+        throw new Error(
+          "Download unavailable. Reopen the comparison and try again.",
+        );
+      const blob = await lifetime.read(() => response.blob());
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = table + "-changes.ndjson";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    }
+    completed = true;
     return {
+      download,
+      retained: !!run,
       counts,
       page,
       bytes: result.bytes as number,
-      elapsed: performance.now() - start,
+      elapsed: saved ? undefined : performance.now() - start,
     };
   } catch (error) {
     signal.removeEventListener("abort", release);

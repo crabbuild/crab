@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { compareSchema } from "./table-diff";
+import { compareSchema, risks } from "./table-diff";
 
 const id = { id: 1, name: "id", type: "long", required: true };
 const label = { id: 2, name: "label", type: "string", required: false };
@@ -61,4 +61,12 @@ it.each([
   { fields: [{ name: "id", type: "int" }] },
 ])("rejects unavailable or ambiguous schemas %#", (schema) => {
   expect(compareSchema(base, schema)).toBeUndefined();
+});
+
+it("warns on name-bound references but allows a widening numeric change", () => {
+  const changes = compareSchema(
+    { fields: [{ ...id, type: "int" }, label] },
+    { fields: [id, { ...label, name: "channel", required: true }] },
+  );
+  expect(changes?.fields.map(risks)).toEqual([[], ["Renamed", "Now required"]]);
 });

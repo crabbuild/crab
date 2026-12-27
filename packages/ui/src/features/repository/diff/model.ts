@@ -2,7 +2,7 @@ import { type CommentMinimization } from "@/components/discussion/conversation/c
 import type { DiscussionAuthor } from "@/components/discussion/author";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { type ReactNode } from "react";
-import type { Change } from "@/lib/api";
+import type { Change, Repository } from "@/lib/api";
 
 export function changePanelId(pathHex: string) {
   return `changed-file-${pathHex}`;
@@ -43,6 +43,7 @@ export interface DiffTarget {
 }
 
 export interface DiffReviewState {
+  tableAccess?: { repo: Repository; csrf: string };
   preferenceScope: string;
   threads: InlineDiffThread[];
   target?: DiffTarget;

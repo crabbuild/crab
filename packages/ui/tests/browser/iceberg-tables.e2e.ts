@@ -492,7 +492,12 @@ test("compares retained snapshots with position deletes and exact 64-bit keys", 
   const region = page.getByRole("region", { name: "Compare versions" });
   const button = (name: string | RegExp) =>
     region.getByRole("button", { name, exact: typeof name === "string" });
-  await expect(region.getByText('order "number"')).toBeVisible();
+  await expect(
+    region.getByText('order "number"', { exact: true }),
+  ).toBeVisible();
+  await expect(
+    region.getByText('order "number" → event_id', { exact: true }),
+  ).toBeVisible();
   await button("Rows").click();
   await expect(button("Compare rows")).toBeVisible();
   expect(requests).toEqual([]);
@@ -563,7 +568,10 @@ test("pins Git comparisons on phones and stops at ambiguous keys", async ({
   await dialog
     .getByRole("button", { name: /Rename the payload field/ })
     .click();
-  await expect(region.getByText("message")).toBeVisible();
+  await expect(region.getByText("message", { exact: true })).toBeVisible();
+  await expect(
+    region.getByText("message → payload", { exact: true }),
+  ).toBeVisible();
   await expect(page).toHaveURL(new RegExp("from_commit=" + commit));
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await region.getByRole("button", { name: "Copy link" }).click();
@@ -576,7 +584,10 @@ test("pins Git comparisons on phones and stops at ambiguous keys", async ({
   expect(link.searchParams.get("to_commit")).toBe(lifecycle.head);
   await page.goto(link.href);
   await page.reload();
-  await expect(region.getByText("message")).toBeVisible();
+  await expect(region.getByText("message", { exact: true })).toBeVisible();
+  await expect(
+    region.getByText("message → payload", { exact: true }),
+  ).toBeVisible();
   await expectNoAccessibilityViolations(page);
   await region.getByRole("button", { name: "Rows", exact: true }).click();
   await region.getByRole("button", { name: "Compare rows" }).click();
@@ -2075,4 +2086,100 @@ test("Explain pins the current SQL, rejects stale plans and estimates cost witho
   await dialog.getByRole("button", { name: "Edit SQL" }).click();
   await expect(editor).toContainText("SELECT count(*) FROM data");
   expect(attempts).toBe(2);
+});
+
+test("background comparison survives navigation and reopens without resubmission", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  const run = "0195fae0-fa1d-778f-af4e-abcdfedcba98";
+  const starts: string[] = [];
+  let cancelled = false;
+  let finished = false;
+  await page.route("**/tables/compare*", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const body = request.postDataJSON();
+      expect(body.background).toBe(true);
+      starts.push(body.request_id);
+      return route.fulfill({ status: 202, json: { id: run } });
+    }
+    if (request.method() === "DELETE") {
+      cancelled = true;
+      return route.fulfill({ status: 204 });
+    }
+    const params = new URL(request.url()).searchParams;
+    expect(params.get("run")).toBe(run);
+    const id = starts[0];
+    expect(params.get("id")).toBe(id);
+    if (!finished)
+      return route.fulfill({
+        json: { id, stage: "reading", groups: 12, bytes: 1024 },
+      });
+    if (params.has("page"))
+      return route.fulfill({
+        json: { id, page: 0, rows: [[0, ["901"], [[2, null, "Saved row"]]]] },
+      });
+    return route.fulfill({
+      json: {
+        id,
+        counts: { Added: 1, Removed: 0, Modified: 0, Unchanged: 42 },
+        bytes: 1024,
+      },
+    });
+  });
+  await page.route("**/tables/queries*", (route) =>
+    route.fulfill({
+      json: [
+        {
+          id: run,
+          request_id: starts[0],
+          state: "completed",
+          background: true,
+          started_ms: Date.now(),
+          comparison: JSON.stringify([
+            { base: lifecycle.head, keys: [1] },
+            {
+              rev: lifecycle.head,
+              inputs: [
+                {
+                  namespace: ["analytics"],
+                  table: "events",
+                  snapshot: "9007199254740995",
+                },
+                { namespace: ["analytics"], table: "events", snapshot: null },
+              ],
+            },
+          ]),
+        },
+      ],
+    }),
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=compare",
+  );
+  const area = page.getByRole("region", { name: "Compare versions" });
+  const button = (name: string) =>
+    area.getByRole("button", { name, exact: true }).first();
+  await button("Rows").click();
+  await area.getByRole("checkbox", { name: "Run in background" }).check();
+  await button("Compare rows").click();
+  await expect(area.getByText(/12 groups/)).toBeVisible();
+  await page.reload();
+  finished = true;
+  await button("Rows").click();
+  await button("Saved comparisons").click();
+  await button("Open result").click();
+  await expect(area.getByText("Saved row")).toBeVisible();
+  await expect(area.getByText("Reopened saved comparison")).toBeVisible();
+  expect(starts).toHaveLength(1);
+  expect(cancelled).toBe(false);
+  await expectNoAccessibilityViolations(page);
+  await button("New comparison").click();
+  await expect.poll(() => cancelled).toBe(true);
+  await button("Saved comparisons").click();
+  await button("Open result").click();
+  await expect(area.getByText("Saved row")).toBeVisible();
+  expect(starts).toHaveLength(1);
 });

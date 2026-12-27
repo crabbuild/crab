@@ -33,11 +33,14 @@ import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
+import { Quality } from "./table-quality";
+import { Review } from "./table-review";
 import { compareSchema } from "./table-diff";
 import { SchemaDiff, RowDiff } from "./table-diff-view";
 import type { TableSource } from "./table-rows";
 
 type Props = TableSource & {
+  reference: string;
   detail: IcebergTableView;
   refs: Refs;
   url: URL;
@@ -375,7 +378,9 @@ export default function Compare(props: Props) {
   };
   const left = useVersion(props, from),
     right = useVersion(props, to);
-  const [rows, setRows] = useState(false);
+  const [rows, setRows] = useState(
+    params.has("comparison") || params.has("rows"),
+  );
   const schema = useMemo(
     () => compareSchema(left.detail?.schema, right.detail?.schema),
     [left.detail, right.detail],
@@ -390,6 +395,7 @@ export default function Compare(props: Props) {
   }
   function select(a: Version, b: Version) {
     const next = new URL(url);
+    next.searchParams.delete("comparison");
     for (const [name, value] of Object.entries(versions(a, b))) {
       if (value === undefined) next.searchParams.delete(name);
       else next.searchParams.set(name, value);
@@ -491,12 +497,30 @@ export default function Compare(props: Props) {
               </span>
             )}
           </div>
-          <div hidden={rows}>
+          <div hidden={rows} className="space-y-3">
+            <Review
+              repo={repo}
+              commit={to.commit}
+              table={namespace + "." + table}
+              fields={schema.fields}
+            />
             <SchemaDiff {...schema} />
+            {props.canCompute && (
+              <Quality
+                source={props}
+                branch={props.reference}
+                fields={schema.fields}
+                from={from}
+                to={to}
+                left={left.detail.current_snapshot}
+                right={right.detail.current_snapshot}
+              />
+            )}
           </div>
           <div hidden={!rows}>
             <RowDiff
               key={String(props.canCompute)}
+              recovery={params.get("comparison") ?? undefined}
               canCompute={props.canCompute}
               source={props}
               from={from}

@@ -1,4 +1,6 @@
 import {
+  DownloadIcon,
+  HistoryIcon,
   ArrowRightIcon,
   CheckCircle2Icon,
   ChevronDownIcon,
@@ -23,9 +25,13 @@ import {
   PopoverTrigger,
   PopoverContent,
 } from "@/components/ui/popover";
-import { endpoint } from "@/lib/api";
+import { Link } from "@/components/navigation/link";
+import type { IcebergRun } from "@/lib/contracts";
+import { endpoint, useRequest } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import {
+  savedComparison,
+  comparisonHref,
   stages,
   serverComparison,
   type Progress,
@@ -505,12 +511,14 @@ function RowPage({
 }
 
 export function RowDiff({
+  recovery,
   canCompute,
   source,
   from,
   to,
   fields,
 }: {
+  recovery?: string;
   canCompute: boolean;
   source: TableSource;
   from: Version;
@@ -518,6 +526,12 @@ export function RowDiff({
   fields: Pair[];
 }) {
   const { repo, namespace, table } = source;
+  const [background, setBackground] = useState(!!recovery);
+  const [showRuns, setShowRuns] = useState(!!recovery);
+  const saved = useRequest<IcebergRun[]>(
+    showRuns && canCompute ? endpoint(repo, "tables/queries") : null,
+    repo.id,
+  );
   const choices = fields.filter(shared).filter(compatible);
   const [ids, setIds] = useState(() => {
     const identifiers = choices.filter(
@@ -541,7 +555,18 @@ export function RowDiff({
   const session = useRef<QuerySession | undefined>(undefined);
   const controller = useRef<AbortController | null>(null);
   const capture = useRequestLifetime({ reset: resetRun });
-  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    // Full page navigation can bypass React cleanup. Preserve live views
+    // in the back-forward cache, otherwise free the replica's comparison slot.
+    const leave = (event: PageTransitionEvent) => {
+      if (!event.persisted) controller.current?.abort();
+    };
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      controller.current?.abort();
+    };
+  }, []);
   function cancel(requested = false) {
     controller.current?.abort(requested ? "cancel" : undefined);
     controller.current = null;
@@ -555,8 +580,22 @@ export function RowDiff({
     setError(undefined);
     setCancelled(undefined);
   }
-  async function run() {
-    if (busy || !keys.length) return;
+  async function run(job?: ReturnType<typeof savedComparison>) {
+    if (busy) return;
+    const match = job
+      ? job.keys
+          .map((id) => choices.find((c) => c.id === id))
+          .filter((c) => c !== undefined)
+      : keys;
+    if (!match.length || (job && match.length !== job.keys.length)) {
+      setError("The original key is unavailable.");
+      return;
+    }
+    if (job) {
+      setIds(job.keys);
+      setBackground(true);
+      setShowRuns(false);
+    }
     const abort = controller.current ?? new AbortController();
     controller.current = abort;
     const signal = abort.signal;
@@ -598,7 +637,7 @@ export function RowDiff({
           from,
           to,
           fields,
-          keys,
+          match,
           lifetime,
           signal,
           setProgress,
@@ -612,6 +651,8 @@ export function RowDiff({
                   : old,
               );
           },
+          !!job || background,
+          job,
         );
         if (lifetime.current()) setResult(compared);
         return;
@@ -773,7 +814,7 @@ export function RowDiff({
               size="sm"
               className="ml-auto"
               disabled={!keys.length || unsupported}
-              onClick={run}
+              onClick={() => void run()}
             >
               <GitCompareArrowsIcon />
               Compare rows
@@ -798,6 +839,116 @@ export function RowDiff({
           )
         )}
       </div>
+      {server && !busy && !result && (
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-sm font-medium">
+            <Checkbox
+              checked={background}
+              onCheckedChange={(v) => setBackground(v === true)}
+            />
+            Run in background
+          </label>
+          <Button
+            className="ml-auto"
+            variant="outline"
+            size="sm"
+            aria-expanded={showRuns}
+            onClick={() => setShowRuns(!showRuns)}
+          >
+            <HistoryIcon />
+            Saved comparisons
+          </Button>
+        </div>
+      )}
+      {server && showRuns && !busy && !result && (
+        <div className="rounded-lg border px-4 py-2">
+          <div className="flex items-center justify-between">
+            <strong>Private comparisons</strong>
+            <Button size="sm" variant="ghost" onClick={saved.retry}>
+              Refresh
+            </Button>
+          </div>
+          {saved.loading ? (
+            "Loading comparisons…"
+          ) : saved.error ? (
+            <p role="alert">Could not load history.</p>
+          ) : !saved.data?.some((r) => r.comparison) ? (
+            <p className="py-2 text-muted-foreground">
+              Background comparisons will appear here.
+            </p>
+          ) : (
+            saved.data.map((r) => {
+              const j = savedComparison(r);
+              if (!j) return null;
+              const here =
+                j.namespace === namespace &&
+                j.table === table &&
+                from.commit === j.from.commit &&
+                to.commit === j.to.commit &&
+                from.snapshot === j.from.snapshot &&
+                to.snapshot === j.to.snapshot;
+              return (
+                <div
+                  key={j.run}
+                  className={cn(
+                    "flex flex-wrap items-center gap-2 border-t py-3 text-xs",
+                    j.run === recovery && "font-semibold",
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="wrap-anywhere font-medium">
+                      {j.namespace}.{j.table}
+                    </div>
+                    <div className="mt-1 text-muted-foreground">
+                      {j.from.commit.slice(0, 7)} → {j.to.commit.slice(0, 7)} ·{" "}
+                      {new Date(r.started_ms).toLocaleString()}
+                    </div>
+                  </div>
+                  <span className="capitalize">{r.state}</span>
+                  {here ? (
+                    r.state === "completed" || r.state === "running" ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void run(j)}
+                      >
+                        {r.state === "running"
+                          ? "Track progress"
+                          : "Open result"}
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setIds(j.keys);
+                          setBackground(true);
+                          setShowRuns(false);
+                        }}
+                      >
+                        Reuse key
+                      </Button>
+                    )
+                  ) : (
+                    <Link
+                      className="text-info underline"
+                      href={comparisonHref(repo, j)}
+                    >
+                      Open versions
+                    </Link>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+      {busy && server && background && (
+        <p role="status" className="text-xs text-muted-foreground">
+          You can leave this page. Return to Saved comparisons to check
+          progress.
+        </p>
+      )}
       {busy &&
         (progress ? (
           <Comparing progress={progress} />
@@ -813,10 +964,27 @@ export function RowDiff({
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <CheckCircle2Icon className="size-4 text-success-foreground" />
           <span>
-            Compared on server in {(result.elapsed / 1000).toFixed(1)}s
+            {result.elapsed === undefined
+              ? "Reopened saved comparison"
+              : `Compared on server in ${(result.elapsed / 1000).toFixed(1)}s`}
           </span>
           <span>· {formatBytes(result.bytes)} processed</span>
-          <span className="sm:ml-auto">Results available for 5 minutes</span>
+          <span>
+            {result.retained
+              ? "Saved in private history"
+              : "Results available for 5 minutes"}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="sm:ml-auto"
+            onClick={() =>
+              void result.download().catch((e) => setError(e.message))
+            }
+          >
+            <DownloadIcon />
+            Download changes
+          </Button>
         </div>
       )}
       {error && (
@@ -837,8 +1005,10 @@ export function RowDiff({
               browser, 25 at a time.
             </p>
             <p className="m-0 text-xs leading-5 text-muted-foreground">
-              Up to 1 GiB of reads per version · 45 seconds · 250,000 changes or
-              16 MiB of results
+              {background
+                ? "Up to 4 GiB per version · 12 minutes · Saved in your private history"
+                : "Up to 1 GiB of reads per version · 45 seconds"}{" "}
+              · 250,000 changes or 16 MiB of results
             </p>
           </div>
         ) : unsupported ? (

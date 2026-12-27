@@ -184,3 +184,25 @@ export async function compareRows(
   }
   return { counts, page };
 }
+
+// Name-bound readers can break on a rename even when Iceberg's field ID
+// keeps the stored values readable.
+export function risks({ before, after }: Pair) {
+  if (!after) return ["Column removed"];
+  if (!before) return after.required ? ["Required column added"] : [];
+  const reasons: string[] = [];
+  if (before.name !== after.name) reasons.push("Renamed");
+  if (
+    before.definition !== after.definition &&
+    !(
+      (before.type === "int" && after.type === "long") ||
+      (before.type === "float" && after.type === "double")
+    )
+  )
+    reasons.push("Type changed");
+  if (before.required !== after.required)
+    reasons.push(after.required ? "Now required" : "Now nullable");
+  if (before.identifier && !after.identifier)
+    reasons.push("Identifier removed");
+  return reasons;
+}
