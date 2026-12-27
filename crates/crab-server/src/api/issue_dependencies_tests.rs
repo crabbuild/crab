@@ -204,6 +204,45 @@ async fn dependencies_share_versions_activity_and_live_issue_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn concurrent_triagers_observe_one_close_and_the_same_unblocked_issue() {
+    let (h, alice, bob) = issues(&["Ship", "Blocker"]).await;
+    triage(&h, &alice).await;
+    update(&h, &alice, &format!("{BLOCKED}/2"), true, 0)
+        .await
+        .error_for_status()
+        .unwrap();
+    let path = format!("{REPO}/issues/2");
+    let blocker = h.json(&path, &bob).await;
+    let version = blocker["version"].as_u64().unwrap();
+    let change = |reason: &str| json!({"version":version,"state":"closed","state_reason":reason});
+    let (a, b) = tokio::join!(
+        h.write(Method::PATCH, &path, &alice, change("completed")),
+        h.write(Method::PATCH, &path, &bob, change("not_planned")),
+    );
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let expected = if a.status() == StatusCode::OK {
+        "completed"
+    } else {
+        "not_planned"
+    };
+    for viewer in [&alice, &bob] {
+        let confirmed = h.json(&path, viewer).await;
+        assert_eq!(confirmed["version"], version + 1);
+        assert_eq!(confirmed["state_reason"], expected);
+        let page = h.json(&format!("{REPO}/issues"), viewer).await;
+        assert_eq!(page["counts"]["open"], 1);
+        assert_eq!(page["counts"]["closed"], 1);
+        assert_eq!(page["items"][0]["number"], 1);
+        assert_eq!(page["items"][0]["blocked"], false);
+        let blocked = h.json(&format!("{REPO}/issues?q=is:blocked"), viewer).await;
+        assert_eq!(blocked["matching"], 0);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dependency_cycle_checks_serialize_competing_edges() {
     let (h, alice, _) = issues(&["First", "Second", "Third", "Fourth", "Fifth"]).await;
     let first = format!("{BLOCKED}/2");
@@ -344,15 +383,13 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
         .await;
     browser.sign_in().await;
     browser.run(&["wait", "--text", "Ship the release"]).await;
-    browser
-        .run(&["click", "details.linked-work > summary"])
-        .await;
     let click = async |name: &str| {
         browser.run(&["wait", "--text", name]).await;
         browser
             .run(&["find", "role", "button", "click", "--name", name, "--exact"])
             .await;
     };
+    click("Issue dependencies").await;
     click("Add blocker").await;
     browser
         .run(&[
@@ -380,15 +417,14 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
         ])
         .await;
     click("Add dependency").await;
-    browser
-        .run(&["wait", "--fn", "!document.querySelector('[role=dialog]')"])
-        .await;
+    let closed = "!document.querySelector('[role=dialog]')";
+    browser.run(&["wait", "--fn", closed]).await;
+    let blocked_badge = "Array.from(document.querySelectorAll('[data-slot=badge]')).some(e => e.textContent.trim() === 'Blocked')";
+    browser.run(&["wait", "--fn", blocked_badge]).await;
     assert_eq!(
         h.json(BLOCKED, &bob).await["items"][0]["work"]["title"],
         "Prepare release notes"
     );
-    let blocked_badge = "Array.from(document.querySelectorAll('[data-slot=badge]')).some(e => e.textContent.trim() === 'Blocked')";
-    browser.run(&["wait", "--fn", blocked_badge]).await;
     let list = format!("{}/team/private/issues", h.origin);
     browser.run(&["open", &list]).await;
     browser.run(&["wait", "--fn", blocked_badge]).await;
@@ -401,12 +437,13 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
     browser
         .run(&["wait", "--text", "Prepare release notes"])
         .await;
-    browser
-        .run(&["click", "details.linked-work > summary"])
-        .await;
+    click("Issue dependencies").await;
     let remove = "[aria-label='Remove dependency #1']";
     browser.run(&["wait", remove]).await;
     browser.run(&["click", remove]).await;
+    // The detail refresh unmounts the popover. Reopen it to check the saved edge list.
+    browser.run(&["wait", "--fn", closed]).await;
+    click("Issue dependencies").await;
     browser
         .run(&[
             "wait",

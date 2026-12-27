@@ -236,6 +236,16 @@ async fn browser_prioritizes_a_sub_issue_and_reloads_the_saved_order() {
             r#"[role="dialog"] a[aria-label="Open full issue"][href$="/issues/1"]"#,
         ])
         .await;
+    // The drawer header appears before its body and can still be sliding
+    // when the browser computes the click coordinates.
+    browser.run(&["wait", "--text", "Browse hierarchy"]).await;
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            "document.querySelector('[role=dialog]')?.getAnimations().every(a => a.playState === 'finished')",
+        ])
+        .await;
     browser
         .run(&[
             "find",

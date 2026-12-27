@@ -1115,6 +1115,42 @@ serialized summary bytes and whether this was a continuation. Query text, cursor
 contents and issue titles are excluded. These timings end before label and HTTP
 enrichment. Cell reads do not correspond one-to-one to object store requests.
 
+### Qualify Issues at repository scale
+
+From the workspace root, use Python 3.12+, native RustFS, AWS CLI, OpenSSL
+and a release build of Crab Server. Keep the artifact directory private.
+Each run starts two loopback servers and a fresh local RustFS bucket, then
+leaves the synthetic data, test keys, logs and `results.json` in that directory.
+
+```sh
+python3 crates/crab-server/tests/benchmark_issues.py \
+  --server target/release/crab-server --artifacts "$HOME/Workspace/issue-qualification" \
+  --size 1000 --concurrency 8 --samples 100 --enforce-budgets
+```
+
+Start with 100 issues for a smoke test. Compare identical runs at 1,000,
+10,000 and 100,000 issues on an idle host. Check disk and time before going
+larger. At the one-million limit, setup alone issues a million creates and
+900,000 closes. The cluster uses a 32 GiB local limit per node and one-day
+peer certificates. Use `--max-load` to reject runs exceeding a chosen
+one-minute load average at either end.
+
+The runner times warm reads with one client and again at the requested
+concurrency across both listeners. It records latency percentiles for valid
+responses, throughput, response bytes, statuses and failures. Incorrect
+results always fail the run. With `--enforce-budgets`, provisional p95 limits
+are 100 ms for lists, continuations and details, 75 ms for hierarchy,
+200 ms for subtree and blocked queries, and 150 ms for dependency impact.
+
+Clients share the local operator. They compete to rename one issue and each
+post a comment. Both listeners must agree on the winner, persisted comments,
+search counts and rejection of the old cursor. Run the separate two-account
+test to race an administrator and a triager closing the last blocker.
+
+```sh
+cargo test --locked -p crab-server --lib concurrent_triagers_observe_one_close_and_the_same_unblocked_issue
+```
+
 ## Search issue relationships
 
 Repository members can combine these filters with other search terms.
