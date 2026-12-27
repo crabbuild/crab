@@ -298,7 +298,7 @@ impl Billing {
         let event = cutover.event;
         let row = query(
             "SELECT t.source,t.outgoing_epoch,t.old_payload,t.old_asset,t.git_sequence,t.root_record,t.root_etag,t.root_version,
-                    t.asset_sequence,t.asset_digest,t.new_payload,t.prepared_revision
+                    t.asset_sequence,t.asset_digest,t.new_payload,t.prepared_revision,t.ref_names,t.ref_records
              FROM crab_billing_repository_transfers t
              WHERE (t.event,t.repository,t.destination,t.incoming_epoch,t.placement_generation,t.provider_namespace,t.prefix)
                  = ($1,$2,$3,$4,$5,$6,$7)",
@@ -399,7 +399,10 @@ impl Billing {
         if new.is_some() {
             return Ok(true);
         }
-        if !cut.record_verified(&mut tx, old_payload, old_asset).await? {
+        if !cut
+            .record_verified(self, &mut tx, old_payload, old_asset)
+            .await?
+        {
             return Ok(false);
         }
         let old_step: i64 =
@@ -431,25 +434,41 @@ impl Billing {
                     $4,view_digest,git_sequence,root_record,frontier_digest,statement_timestamp(),
                     git_sequence,git_sequence,$4,$5 FROM crab_billing_repository_transfers WHERE event=$3
                 RETURNING id
-             ), asset AS (
+             )
                 INSERT INTO crab_billing_asset_baselines
                     (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
                      head_sequence,head_digest,completed_at,retirement_event)
                 SELECT $2,repository,destination,incoming_epoch,placement_generation,provider_namespace,prefix,
                     asset_sequence,asset_digest,statement_timestamp(),$5 FROM crab_billing_repository_transfers WHERE event=$3
-             )
-             INSERT INTO crab_billing_payload_baseline_heads (baseline,ref_name,head_record)
-             SELECT payload.id,head.* FROM payload CROSS JOIN crab_billing_repository_transfers t
-             CROSS JOIN LATERAL UNNEST(t.ref_names,t.ref_records) AS head(ref_name,head_record) WHERE t.event=$3",
+             ",
         ).bind(payload).bind(asset).bind(event).bind(cut.root.record().digest()).bind(retirement)
          .execute(&mut *tx).await?;
-        query(include_str!("restoration_capture.sql"))
-            .bind(old_payload)
-            .bind(old_asset)
-            .bind(payload)
-            .bind(asset)
-            .execute(&mut *tx)
-            .await?;
+
+        let names: Vec<String> = row.try_get("ref_names")?;
+        let records: Vec<Vec<u8>> = row.try_get("ref_records")?;
+        if names.len() != records.len() {
+            return Err(Error::Reconcile);
+        }
+        self.save_heads(
+            payload,
+            crate::cells::billing::payload::INITIAL,
+            names.into_iter().zip(records).collect(),
+        )
+        .await?;
+        let fork = (old_payload, old_step, payload, cut.git);
+        if !super::write::<crate::cells::billing::payload::Fork>(&self.cells, fork)
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        let fork = (old_asset, asset, (cut.assets, cut.asset_digest.clone()));
+        if !super::write::<crate::cells::billing::assets::Fork>(&self.cells, fork)
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
         let identical: bool = query_scalar(include_str!("storage_coverage/restored_inventory.sql"))
             .bind(old_payload)
             .bind(old_asset)
@@ -459,12 +478,13 @@ impl Billing {
             .bind(cut.assets)
             .bind(0_i64)
             .bind(event)
+            .bind(&cut.asset_digest)
             .fetch_one(&mut *tx)
             .await?;
         if !identical {
             return Err(Error::Reconcile);
         }
-        verify_custody(&mut tx, &layout, payload, asset, cut.git).await?;
+        verify_custody(self, &layout, payload, asset, cut.git).await?;
         query("UPDATE crab_billing_repository_transfers SET new_payload=$2,new_asset=$3 WHERE event=$1")
             .bind(event).bind(payload).bind(asset).execute(&mut *tx).await?;
         tx.commit().await?;

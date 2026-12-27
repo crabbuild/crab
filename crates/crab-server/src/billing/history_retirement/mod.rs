@@ -478,12 +478,13 @@ impl Billing {
         job: &Job,
         after: &str,
     ) -> Result<bool, Error> {
-        Ok(query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_root_transitions
-             WHERE repository = $1 AND organization = $2 AND ownership_epoch = $3
-               AND placement_generation = $4 AND after_digest = $5 AND provider_last_modified_ms IS NOT NULL)",
-        ).bind(repository).bind(job.organization).bind(job.epoch).bind(job.placement).bind(after)
-        .fetch_one(&self.pool).await?)
+        let scope = crate::cells::billing::physical::Target {
+            repository,
+            organization: job.organization,
+            epoch: job.epoch,
+            generation: job.placement,
+        };
+        Ok(self.confirmed_root(scope, after).await?.is_some())
     }
 
     async fn supersede_history_job(&self, repository: Uuid, before: &str) -> Result<(), Error> {
@@ -502,13 +503,29 @@ impl Billing {
         &self,
         repository: Uuid,
     ) -> Result<(), Error> {
-        query("UPDATE crab_billing_history_retirements j SET state = 'applied'
-               WHERE j.repository = $1 AND j.state = 'queued' AND EXISTS (
-                 SELECT 1 FROM crab_billing_payload_baselines b JOIN crab_billing_payload_steps s ON s.baseline = b.id
-                 WHERE (b.repository,b.organization,b.ownership_epoch,b.placement_generation) =
-                       (j.repository,j.organization,j.ownership_epoch,j.placement_generation)
-                   AND s.source = 'root' AND s.after_digest = j.released_digest AND s.applied)")
-            .bind(repository).execute(&self.pool).await?;
+        let queued: Vec<(Uuid, i64, String)> = query_as(
+            "SELECT b.id,b.projected_step,j.released_digest
+            FROM crab_billing_history_retirements j JOIN crab_billing_payload_baselines b
+                USING(repository,organization,ownership_epoch,placement_generation)
+            WHERE j.repository=$1 AND j.state='queued' AND b.projected_step IS NOT NULL",
+        )
+        .bind(repository)
+        .fetch_all(&self.pool)
+        .await?;
+        for (baseline, through, digest) in queued {
+            if self
+                .read::<crate::cells::billing::payload::AppliedRoot>((
+                    baseline,
+                    digest.clone(),
+                    through,
+                ))
+                .await?
+                .is_some()
+            {
+                query("UPDATE crab_billing_history_retirements SET state='applied' WHERE repository=$1 AND released_digest=$2 AND state='queued'")
+                    .bind(repository).bind(digest).execute(&self.pool).await?;
+            }
+        }
         Ok(())
     }
 }

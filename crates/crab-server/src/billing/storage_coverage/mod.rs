@@ -276,13 +276,20 @@ impl Billing {
             .await?;
         if let Some(r) = prior {
             if r.certified
-                || source_clocks_fit(&mut tx, payer, &r.manifest.to_string(), &history).await?
+                || source_clocks_fit(
+                    &self.cells,
+                    &mut tx,
+                    payer,
+                    &r.manifest.to_string(),
+                    &history,
+                )
+                .await?
             {
                 return Err(Error::Conflict);
             }
             replace = Some(r.approved_ms);
         }
-        if !source_clocks_fit(&mut tx, payer, &offered.to_string(), &history).await? {
+        if !source_clocks_fit(&self.cells, &mut tx, payer, &offered.to_string(), &history).await? {
             return Err(Error::Conflict);
         }
         tx.commit().await?;
@@ -354,7 +361,7 @@ impl Billing {
         let history = self
             .lifecycle(super::lifecycle::Scope::Payer(payer))
             .await?;
-        if !source_clocks_fit(&mut tx, payer, &body, &history).await? {
+        if !source_clocks_fit(&self.cells, &mut tx, payer, &body, &history).await? {
             return Err(Error::Reconcile);
         }
         while !super::write::<Project>(&self.cells, (writer, Change::Clear))
@@ -445,6 +452,7 @@ pub(super) fn valid_digest(digest: &str) -> bool {
 }
 
 async fn source_clocks_fit(
+    cells: &CellClient,
     connection: &mut PgConnection,
     payer: Uuid,
     body: &str,
@@ -456,6 +464,24 @@ async fn source_clocks_fit(
         return Ok(false);
     };
     for scope in &manifest.scopes {
+        if let (Some(first), Some(last)) = (scope.asset_clocks.first(), scope.asset_clocks.last()) {
+            let receipts = super::assets::clocks(
+                cells,
+                scope.repository,
+                first.sequence.saturating_sub(1),
+                last.sequence,
+            )
+            .await?;
+            if receipts.len() != scope.asset_clocks.len()
+                || receipts.iter().zip(&scope.asset_clocks).any(|(r, c)| {
+                    r.sequence != c.sequence
+                        || r.digest != c.receipt_digest
+                        || !(r.recorded_at_ms..=r.observed_by_ms).contains(&c.committed_at_ms)
+                })
+            {
+                return Ok(false);
+            }
+        }
         let records = history.epoch(scope.repository, scope.ownership_epoch);
         let witnessed = |id: Uuid, at: i64, action: Option<&str>| {
             records.iter().any(|r| {
@@ -530,12 +556,26 @@ async fn project_scope(
     proof: &mut blake3::Hasher,
 ) -> Result<(), Error> {
     let retired = scope.retirement.as_ref().map(|r| r.event);
+    use crate::cells::{
+        Address,
+        billing::assets::{Intervals, Position},
+    };
+    let (sequence, digest) = window
+        .cells
+        .query::<Position>(Address::Billing, None, scope.asset_baseline)
+        .await?
+        .output
+        .ok_or(Error::Reconcile)?;
+    if sequence < scope.asset_sequence
+        || (retired.is_some() && (sequence != scope.asset_sequence || digest != scope.asset_digest))
+    {
+        return Err(Error::Reconcile);
+    }
     type ScopeBaselines = (String, i64, String, i64, Option<String>, Option<i64>);
     let baselines: Option<ScopeBaselines> = query_as(
         "SELECT p.provider_namespace,p.source_sequence,p.root_digest,a.head_sequence,a.head_digest,
                 floor(EXTRACT(epoch FROM inception.verified_at)*1000)::bigint
          FROM crab_billing_payload_baselines p CROSS JOIN crab_billing_asset_baselines a
-         JOIN crab_billing_asset_projections projection ON projection.baseline=a.id
          LEFT JOIN crab_billing_repository_inceptions inception ON inception.asset_baseline=a.id
          LEFT JOIN crab_billing_repository_imports imported ON imported.payload_baseline=p.id
          LEFT JOIN crab_billing_repository_transfers transferred ON transferred.new_payload=p.id AND transferred.new_asset=a.id
@@ -555,27 +595,52 @@ async fn project_scope(
                    AND inception.payload_baseline=p.id AND p.ownership_epoch=0 AND p.placement_generation=1
                    AND p.source_sequence=0 AND a.head_sequence=0
                    AND GREATEST(p.completed_at,a.completed_at)<=inception.verified_at
-                   AND NOT EXISTS(SELECT 1 FROM crab_billing_payload_objects object
-                                  WHERE object.baseline=p.id AND object.capture_sequence=0)
-                   AND NOT EXISTS(SELECT 1 FROM crab_billing_asset_baseline_objects object WHERE object.baseline=a.id)
-                   AND NOT EXISTS(SELECT 1 FROM crab_billing_asset_intervals i
-                                  WHERE i.baseline=a.id AND i.opened_sequence=0)))
+                   ))
            AND p.source_sequence <= $8 AND p.projected_step >= $8
-           AND a.head_sequence <= $9 AND projection.sequence >= $9
+           AND a.head_sequence <= $9
            AND ($10::uuid IS NULL OR (p.retirement_event=$10 AND a.retirement_event=$10
-                     AND p.projected_step=$8 AND projection.sequence=$9
+                     AND p.projected_step=$8
                      AND (witness.asset_baseline,witness.event,witness.git_sequence,witness.root_digest,witness.asset_sequence)=
-                         (a.id,$10,p.projected_sequence,p.projected_root_digest,projection.sequence)
-                     AND witness.asset_digest IS NOT DISTINCT FROM projection.digest))",
+                         (a.id,$10,p.projected_sequence,p.projected_root_digest,$9)
+                     AND witness.asset_digest IS NOT DISTINCT FROM $14))",
     ).bind(scope.payload_baseline).bind(scope.asset_baseline).bind(window.payer).bind(scope.repository)
      .bind(scope.ownership_epoch).bind(scope.placement_generation).bind(window.start)
      .bind(scope.payload_step).bind(scope.asset_sequence).bind(retired).bind(scope.restoration.is_some())
-     .bind(scope.import_committed_at_ms).bind(scope.transfer.as_ref().map(|cut| cut.event)).fetch_optional(&mut *tx).await?;
+     .bind(scope.import_committed_at_ms).bind(scope.transfer.as_ref().map(|cut| cut.event)).bind(digest).fetch_optional(&mut *tx).await?;
     let Some((namespace, payload_base, root_digest, asset_base, asset_digest, inception)) =
         baselines
     else {
         return Err(Error::Reconcile);
     };
+    use crate::cells::billing::payload::{Page, View};
+    if inception.is_some()
+        && !window
+            .cells
+            .query::<Page>(
+                Address::Billing,
+                None,
+                (scope.payload_baseline, View::Cut(0), None),
+            )
+            .await?
+            .output
+            .is_empty()
+    {
+        return Err(Error::Reconcile);
+    }
+    if inception.is_some()
+        && !window
+            .cells
+            .query::<Intervals>(
+                Address::Billing,
+                None,
+                (scope.asset_baseline, 0, None, false),
+            )
+            .await?
+            .output
+            .is_empty()
+    {
+        return Err(Error::Reconcile);
+    }
     let events = window
         .history
         .epoch(scope.repository, scope.ownership_epoch);
@@ -603,8 +668,8 @@ async fn project_scope(
         }
         window.approved_at_ms
     };
-    let payload = payload_clocks(&mut *tx, scope, payload_base, &root_digest, finish).await?;
-    let assets = asset_clocks(&mut *tx, scope, asset_base, asset_digest, finish).await?;
+    let payload = payload_clocks(window, scope, payload_base, &root_digest, finish).await?;
+    let assets = asset_clocks(&window.cells, scope, asset_base, asset_digest, finish).await?;
     let restored_at = if let Some(restoration) = &scope.restoration {
         let previous = restoration
             .predecessor(scope, scopes)
@@ -654,7 +719,6 @@ async fn project_scope(
         .or(scope.import_committed_at_ms)
         .map_or(window.start, |at| window.start.max(at / 1000));
     project_intervals(
-        &mut *tx,
         window,
         scope,
         placement,
@@ -666,7 +730,6 @@ async fn project_scope(
     )
     .await?;
     project_intervals(
-        &mut *tx,
         window,
         scope,
         placement,
@@ -709,28 +772,33 @@ async fn verify_transfer_clock(
 }
 
 async fn payload_clocks(
-    tx: &mut PgConnection,
+    window: &Window,
     scope: &Scope,
     base: i64,
     anchor: &str,
     finish: i64,
 ) -> Result<BTreeMap<i64, i64>, Error> {
-    type PayloadClock = (i64, String, Option<i64>, Option<String>, Option<String>);
-    let events: Vec<PayloadClock> = query_as(
-        "SELECT step,evidence_digest,observed_at_ms,provider_etag,provider_version
-         FROM crab_billing_applied_payload_clocks
-         WHERE baseline=$1 AND step > $2 AND step <= $3 ORDER BY step",
+    let target = crate::cells::billing::physical::Target {
+        repository: scope.repository,
+        organization: window.payer,
+        epoch: scope.ownership_epoch,
+        generation: scope.placement_generation,
+    };
+    let events = super::payloads::clocks(
+        &window.cells,
+        target,
+        scope.payload_baseline,
+        base,
+        scope.payload_step,
     )
-    .bind(scope.payload_baseline)
-    .bind(base)
-    .bind(scope.payload_step)
-    .fetch_all(tx)
     .await?;
     let mut position = base;
     let mut latest = None;
     let mut previous = 0;
     let mut points = BTreeMap::new();
-    for (step, digest, time, tag, version) in events {
+    for r in events {
+        let (step, digest, time, tag, version) =
+            (r.step, r.digest, r.observed_at_ms, r.etag, r.version);
         let time = time.ok_or(Error::Reconcile)?;
         position = position.checked_add(1).ok_or(Error::Reconcile)?;
         if step != position
@@ -753,21 +821,14 @@ async fn payload_clocks(
 }
 
 async fn asset_clocks(
-    tx: &mut PgConnection,
+    cells: &CellClient,
     scope: &Scope,
     base: i64,
     anchor: Option<String>,
     finish: i64,
 ) -> Result<BTreeMap<i64, i64>, Error> {
-    let receipts: Vec<(i64, String)> = query_as(
-        "SELECT sequence, digest FROM crab_billing_asset_receipts
-         WHERE repository=$1 AND sequence > $2 AND sequence <= $3 ORDER BY sequence",
-    )
-    .bind(scope.repository)
-    .bind(base)
-    .bind(scope.asset_sequence)
-    .fetch_all(tx)
-    .await?;
+    let receipts =
+        super::assets::clocks(cells, scope.repository, base, scope.asset_sequence).await?;
     if receipts.len() != scope.asset_clocks.len() {
         return Err(Error::Reconcile);
     }
@@ -775,7 +836,8 @@ async fn asset_clocks(
     let mut latest = anchor;
     let mut previous = 0;
     let mut points = BTreeMap::new();
-    for ((sequence, digest), clock) in receipts.into_iter().zip(&scope.asset_clocks) {
+    for (r, clock) in receipts.into_iter().zip(&scope.asset_clocks) {
+        let (sequence, digest) = (r.sequence, r.digest);
         position = position.checked_add(1).ok_or(Error::Reconcile)?;
         if position != sequence
             || sequence != clock.sequence
@@ -801,12 +863,79 @@ pub(super) fn has_origin_token(etag: Option<&str>, version: Option<&str>) -> boo
         || version.is_some_and(|value| !value.is_empty() && value != "null")
 }
 
+pub(super) type StorageInterval = (
+    String,
+    String,
+    i64,
+    Option<i64>,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+pub(super) async fn interval_page(
+    cells: &CellClient,
+    baseline: Uuid,
+    through: i64,
+    assets: bool,
+    after: Option<(String, i64)>,
+) -> Result<Vec<StorageInterval>, Error> {
+    Ok(if assets {
+        let input = (baseline, through, after, false);
+        cells
+            .query::<crate::cells::billing::assets::Intervals>(
+                crate::cells::Address::Billing,
+                None,
+                input,
+            )
+            .await?
+            .output
+            .into_iter()
+            .map(|i| {
+                let o = i.metadata;
+                (
+                    i.reference,
+                    i.object_key,
+                    i.opened_sequence,
+                    i.closed_sequence,
+                    o.encoded_bytes,
+                    o.provider_etag,
+                    o.provider_version,
+                )
+            })
+            .collect()
+    } else {
+        use crate::cells::billing::payload::{Page, View};
+        cells
+            .query::<Page>(
+                crate::cells::Address::Billing,
+                None,
+                (baseline, View::Cut(through), after),
+            )
+            .await?
+            .output
+            .into_iter()
+            .map(|o| {
+                let m = o.metadata;
+                (
+                    o.object_key.clone(),
+                    o.object_key,
+                    o.opened,
+                    o.closed,
+                    m.encoded,
+                    m.etag,
+                    m.version,
+                )
+            })
+            .collect()
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one bounded projection binds the scope, clock and physical placement"
 )]
 async fn project_intervals(
-    tx: &mut PgConnection,
     window: &Window,
     scope: &Scope,
     placement: Uuid,
@@ -818,40 +947,15 @@ async fn project_intervals(
 ) -> Result<(), Error> {
     // A later closure may already be present in the shadow interval. It
     // belongs beyond this review's verified cut and contributes no boundary.
-    let (baseline, through, sql) = if assets {
-        (scope.asset_baseline, scope.asset_sequence,
-         "SELECT i.reference, i.object_key, i.opened_sequence, i.closed_sequence,
-                 o.encoded_bytes, o.provider_etag, o.provider_version
-          FROM crab_billing_asset_intervals i JOIN crab_billing_asset_projected_objects o USING (baseline,object_key)
-          WHERE i.baseline=$1 AND i.opened_sequence <= $2 AND ($3::text IS NULL OR
-                (i.reference,i.opened_sequence) > ($3,$4)) ORDER BY i.reference,i.opened_sequence LIMIT 256")
+    let (baseline, through) = if assets {
+        (scope.asset_baseline, scope.asset_sequence)
     } else {
-        (scope.payload_baseline, scope.payload_step,
-         "SELECT i.object_key, i.object_key, i.opened_sequence, i.closed_sequence,
-                 o.encoded_bytes, o.provider_etag, o.provider_version
-          FROM crab_billing_payload_intervals i JOIN crab_billing_payload_objects o
-               ON (i.baseline,i.object_key,i.opened_sequence)=(o.baseline,o.object_key,o.capture_sequence)
-          WHERE i.baseline=$1 AND i.opened_sequence <= $2 AND ($3::text IS NULL OR
-                (i.object_key,i.opened_sequence) > ($3,$4)) ORDER BY i.object_key,i.opened_sequence LIMIT 256")
+        (scope.payload_baseline, scope.payload_step)
     };
     let mut cursor = (None::<String>, 0i64);
     loop {
-        type StorageInterval = (
-            String,
-            String,
-            i64,
-            Option<i64>,
-            i64,
-            Option<String>,
-            Option<String>,
-        );
-        let page: Vec<StorageInterval> = query_as(sql)
-            .bind(baseline)
-            .bind(through)
-            .bind(&cursor.0)
-            .bind(cursor.1)
-            .fetch_all(&mut *tx)
-            .await?;
+        let after = cursor.0.clone().map(|s| (s, cursor.1));
+        let page = interval_page(&window.cells, baseline, through, assets, after).await?;
         if page.is_empty() {
             return Ok(());
         }

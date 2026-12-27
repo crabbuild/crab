@@ -90,21 +90,24 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
          WHERE p.id=$1 AND p.completed_at IS NOT NULL",
     ).bind(payload).fetch_one(&billing.pool).await.unwrap();
     assert_eq!((base, step, availability), (0, 1, published));
-    let bytes: i64 = query_scalar(
-        "SELECT SUM(encoded_bytes)::bigint FROM crab_billing_payload_objects
-         WHERE baseline=$1 AND capture_sequence=$2",
-    )
-    .bind(payload)
-    .bind(base)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let bytes: i64 = billing
+        .payload_objects(payload, crate::cells::billing::payload::View::Cut(base))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.opened == base)
+        .map(|r| r.metadata.encoded)
+        .sum();
     assert!(bytes > 0);
     assert_eq!(reserved, bytes);
-    let digest: String = query_scalar(
-        "SELECT evidence_digest FROM crab_billing_payload_steps WHERE baseline=$1 AND step=$2 AND applied",
-    ).bind(payload).bind(step).fetch_one(&billing.pool).await.unwrap();
-
+    let digest = billing
+        .payload_steps(payload)
+        .await
+        .into_iter()
+        .find(|(s, ok)| *ok && s.step == step)
+        .unwrap()
+        .0
+        .evidence_digest;
     // Place the genuine import publication evidence in an already closed
     // month. The later native push keeps its observed current-month clock.
     let cut = previous.start + 3600;

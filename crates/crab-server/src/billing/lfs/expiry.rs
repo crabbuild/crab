@@ -4,7 +4,7 @@ use crab_coordination::{CoordinationError, DEFAULT_GC_FENCE_TTL, GcFenceHeartbea
 use crab_metadata::capsule_protocol::load_root;
 use crab_remote::repository_gc;
 use crab_storage::StorageError;
-use sqlx_core::query_as::query_as;
+use sqlx_core::query_scalar::query_scalar;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -130,22 +130,28 @@ impl Billing {
         if keys.is_empty() {
             return Ok(());
         }
-        let candidates: Vec<(String, i64, bool)> = query_as(include_str!("upload_expiry.sql"))
+        let baselines: Vec<uuid::Uuid> = query_scalar(include_str!("upload_expiry.sql"))
             .bind(repository.id)
             .bind(scope.generation)
-            .bind(&keys)
             .bind(&catalog.root().provider_namespace)
             .bind(layout.repo_prefix())
             .bind(repository.owning_organization())
             .bind(i64::from(repository.ownership_epoch))
             .bind(snapshot.record().digest())
             .bind(sequence)
-            .bind(&tokens)
             .fetch_all(&self.pool)
             .await?;
-        if candidates.is_empty() || cancel.is_cancelled() {
+        if baselines.is_empty() || cancel.is_cancelled() {
             return Ok(());
         }
+        let scopes = baselines.into_iter().map(|id| (id, -1)).collect();
+        let linked = self
+            .read::<crate::cells::billing::payload::Linked>((scopes, keys.clone()))
+            .await?;
+        let candidates = keys.into_iter().zip(tokens).map(|(key, token)| {
+            let retained = linked.binary_search(&key).is_ok();
+            (key, token, retained)
+        });
         let provider_time = lease
             .read_retention_time()
             .await

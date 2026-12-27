@@ -1,5 +1,9 @@
-SELECT item.family, item.object_key, item.encoded_bytes, item.provider_etag, item.provider_version,
-       item.provider_last_modified_ms
+SELECT previous.id,previous.projected_step,retire.retired_digest,ARRAY(
+    SELECT later.id FROM crab_billing_payload_baselines later
+    WHERE (later.repository,later.placement_generation,later.provider_namespace,later.prefix) =
+          (previous.repository,previous.placement_generation,previous.provider_namespace,previous.prefix)
+      AND later.ownership_epoch > previous.ownership_epoch
+)
 FROM crab_billing_history_retirements retire
 JOIN crab_billing_payload_baselines previous
   ON (previous.repository,previous.organization,previous.ownership_epoch,previous.placement_generation) =
@@ -9,22 +13,4 @@ JOIN crab_billing_payload_baselines current
      (previous.repository,previous.placement_generation,previous.provider_namespace,previous.prefix)
  AND current.organization=$4 AND current.ownership_epoch=$5
  AND current.completed_at IS NOT NULL AND current.retirement_event IS NULL
-JOIN crab_billing_payload_steps step ON step.baseline=previous.id
- AND step.source='root' AND step.after_digest=retire.retired_digest AND step.applied
-JOIN crab_billing_payload_intervals lifetime
-  ON (lifetime.baseline,lifetime.closed_sequence) = (previous.id,step.step)
-JOIN crab_billing_payload_objects item
-  ON (item.baseline,item.capture_sequence,item.object_key) =
-     (lifetime.baseline,lifetime.opened_sequence,lifetime.object_key)
 WHERE retire.repository=$1 AND retire.placement_generation=$2 AND retire.before_digest=$3
-  AND item.family IN ('lfs','xet')
-  AND NOT EXISTS (
-      SELECT 1 FROM crab_billing_payload_baselines later
-      JOIN crab_billing_payload_intervals retained
-        ON retained.baseline=later.id AND retained.object_key=item.object_key
-      WHERE (later.repository,later.placement_generation,later.provider_namespace,later.prefix) =
-            (previous.repository,previous.placement_generation,previous.provider_namespace,previous.prefix)
-        AND ((later.id=previous.id AND retained.opened_sequence > step.step)
-             OR later.ownership_epoch > previous.ownership_epoch)
-  )
-ORDER BY item.object_key

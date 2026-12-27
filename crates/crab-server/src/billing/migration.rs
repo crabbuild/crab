@@ -153,6 +153,7 @@ impl Billing {
         if !queue.meter_ready {
             self.import_meter().await?;
         }
+        self.import_inventory().await?;
         if queue.imported {
             return Ok(());
         }
@@ -213,6 +214,344 @@ impl Billing {
                 return Ok(());
             }
         }
+    }
+
+    async fn import_assets(
+        &self,
+        baseline: Uuid,
+        head: crate::cells::billing::assets::Cursor,
+        projected: bool,
+        completed: bool,
+    ) -> Result<(), Error> {
+        use crate::cells::billing::assets::{Interval, Metadata};
+        let sql = if projected {
+            "SELECT i.reference,i.object_key,i.opened_sequence,i.closed_sequence,o.sha256,o.encoded_bytes,
+                o.provider_etag,o.provider_version,o.provider_last_modified_ms
+             FROM crab_billing_asset_intervals i JOIN crab_billing_asset_projected_objects o USING(baseline,object_key)
+             WHERE i.baseline=$1 AND ($2::text IS NULL OR (i.reference,i.opened_sequence)>($2,$3))
+             ORDER BY i.reference,i.opened_sequence LIMIT 128"
+        } else {
+            "SELECT i.reference,i.object_key,$3::bigint,NULL::bigint,o.sha256,o.encoded_bytes,
+                o.provider_etag,o.provider_version,o.provider_last_modified_ms
+             FROM crab_billing_asset_baseline_references i JOIN crab_billing_asset_baseline_objects o USING(baseline,object_key)
+             WHERE i.baseline=$1 AND ($2::text IS NULL OR i.reference>$2)
+             ORDER BY i.reference LIMIT 128"
+        };
+        let mut after = None::<String>;
+        let mut sequence = head.0;
+        loop {
+            type Row = (
+                String,
+                String,
+                i64,
+                Option<i64>,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+                i64,
+            );
+            let rows: Vec<Row> = query_as(sql)
+                .bind(baseline)
+                .bind(&after)
+                .bind(sequence)
+                .fetch_all(&self.pool)
+                .await?;
+            let done = rows.len() < 128;
+            let mut page = Vec::with_capacity(rows.len());
+            for (
+                reference,
+                object_key,
+                opened_sequence,
+                closed_sequence,
+                sha256,
+                encoded_bytes,
+                provider_etag,
+                provider_version,
+                provider_last_modified_ms,
+            ) in rows
+            {
+                after = Some(reference.clone());
+                sequence = opened_sequence;
+                let metadata = Metadata {
+                    sha256,
+                    encoded_bytes,
+                    provider_etag,
+                    provider_version,
+                    provider_last_modified_ms,
+                };
+                page.push(Interval {
+                    reference,
+                    object_key,
+                    opened_sequence,
+                    closed_sequence,
+                    metadata,
+                });
+            }
+            self.save_assets(baseline, page, (done && completed).then(|| head.clone()))
+                .await?;
+            if done {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn import_payloads(&self) -> Result<(), Error> {
+        use crate::cells::billing::payload::{Import, Metadata, Object};
+        use sqlx_core::row::Row;
+        let mut baselines =
+            query("SELECT id,projected_step FROM crab_billing_payload_baselines ORDER BY id")
+                .fetch(&self.pool);
+        while let Some(b) = baselines.try_next().await? {
+            let id: Uuid = b.try_get("id")?;
+            let step: Option<i64> = b.try_get("projected_step")?;
+            let mut steps=query("SELECT step,source,native_sequence,before_digest,after_digest,evidence_digest,applied
+                FROM crab_billing_payload_steps WHERE baseline=$1 ORDER BY step").bind(id).fetch(&self.pool);
+            while let Some(row) = steps.try_next().await? {
+                use crate::cells::billing::payload::{Begin, Step};
+                let receipt = Step {
+                    step: row.try_get("step")?,
+                    source: row.try_get("source")?,
+                    native_sequence: row.try_get("native_sequence")?,
+                    before_digest: row.try_get("before_digest")?,
+                    after_digest: row.try_get("after_digest")?,
+                    evidence_digest: row.try_get("evidence_digest")?,
+                };
+                if row.try_get::<bool, _>("applied")? != step.is_some_and(|n| receipt.step <= n)
+                    || !write::<Begin>(&self.cells, (id, receipt)).await?.output
+                {
+                    return Err(Error::Reconcile);
+                }
+            }
+
+            let mut heads=query_as::<_,(String,Vec<u8>,i64)>("SELECT ref_name,head_record,-1::bigint FROM crab_billing_payload_baseline_heads WHERE baseline=$1
+                UNION ALL SELECT ref_name,head_record,$2::bigint FROM crab_billing_payload_replay_heads WHERE baseline=$1").bind(id).bind(step).fetch(&self.pool);
+            while let Some((name, record, at)) = heads.try_next().await? {
+                self.save_heads(id, at, vec![(name, record)]).await?;
+            }
+
+            let mut cursor = (None::<String>, 0_i64);
+            loop {
+                let rows=query("SELECT o.object_key,o.capture_sequence,o.family,o.payload_bytes,o.encoded_bytes,
+                    o.provider_etag,o.provider_version,o.provider_last_modified_ms,i.opened_sequence,i.closed_sequence
+                    FROM crab_billing_payload_objects o LEFT JOIN crab_billing_payload_intervals i
+                      ON (i.baseline,i.object_key,i.opened_sequence)=(o.baseline,o.object_key,o.capture_sequence)
+                    WHERE o.baseline=$1 AND ($2::text IS NULL OR (o.object_key,o.capture_sequence)>($2,$3))
+                    ORDER BY o.object_key,o.capture_sequence LIMIT 128").bind(id).bind(&cursor.0).bind(cursor.1).fetch_all(&self.pool).await?;
+                let done = rows.len() < 128;
+                let mut page = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let object_key: String = r.try_get("object_key")?;
+                    let opened = r.try_get("capture_sequence")?;
+                    let closed: Option<i64> = r.try_get("closed_sequence")?;
+                    let visible: Option<i64> = r.try_get("opened_sequence")?;
+                    if visible.is_some() != step.is_some_and(|n| opened <= n) || closed > step {
+                        return Err(Error::Reconcile);
+                    }
+                    cursor = (Some(object_key.clone()), opened);
+                    let metadata = Metadata {
+                        family: r.try_get("family")?,
+                        payload: r.try_get("payload_bytes")?,
+                        encoded: r.try_get("encoded_bytes")?,
+                        etag: r.try_get("provider_etag")?,
+                        version: r.try_get("provider_version")?,
+                        modified_ms: r.try_get("provider_last_modified_ms")?,
+                    };
+                    page.push(Object {
+                        object_key,
+                        opened,
+                        closed,
+                        metadata,
+                    });
+                }
+                if !write::<Import>(&self.cells, (id, step, page, done))
+                    .await?
+                    .output
+                {
+                    return Err(Error::Reconcile);
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn import_inventory(&self) -> Result<(), Error> {
+        use crate::cells::billing::publication as git;
+        use sqlx_core::row::Row;
+        if self.read::<git::Imported>(()).await? {
+            return Ok(());
+        }
+        // Old writers are drained at cutover. Replaying an interrupted copy
+        // must compare every part and must not replace a newer observation.
+        let mut frontiers=query("SELECT repository,activation,organization,ownership_epoch,placement_generation,
+            transaction_id,root_digest,root_record,ref_count FROM crab_billing_git_frontiers ORDER BY repository,activation").fetch(&self.pool);
+        while let Some(row) = frontiers.try_next().await? {
+            let repository = row.try_get("repository")?;
+            let activation: String = row.try_get("activation")?;
+            let identity = git::Identity {
+                repository,
+                organization: row.try_get("organization")?,
+                epoch: row.try_get("ownership_epoch")?,
+                generation: row.try_get("placement_generation")?,
+                transaction: row.try_get("transaction_id")?,
+                root: row.try_get("root_digest")?,
+            };
+            let mut capture = super::publication::Capture::new(self, identity, activation.clone());
+            capture
+                .append(row.try_get::<&[u8], _>("root_record")?)
+                .await?;
+            let mut heads = query_as::<_, (String, Vec<u8>)>(
+                "SELECT ref_name,head_record FROM crab_billing_git_frontier_heads
+                WHERE repository=$1 AND activation=$2 ORDER BY ref_name COLLATE \"C\"",
+            )
+            .bind(repository)
+            .bind(activation)
+            .fetch(&self.pool);
+            let mut count = 0;
+            while let Some((name, bytes)) = heads.try_next().await? {
+                if crab_metadata::capsule_protocol::CapsuleRefHead::decode(&bytes)
+                    .map_err(Error::PublicationRecord)?
+                    .ref_name()
+                    != name
+                {
+                    return Err(Error::Reconcile);
+                }
+                capture.append(&bytes).await?;
+                count += 1;
+            }
+            if count != row.try_get::<i32, _>("ref_count")? {
+                return Err(Error::Reconcile);
+            }
+            capture.seal(i64::from(count)).await?;
+        }
+        drop(frontiers);
+        let mut rows=query("SELECT p.*,a.activation,a.record,a.provider_version,a.provider_etag,
+            a.provider_last_modified_ms,a.marker_last_modified_ms FROM crab_billing_git_publications p
+            LEFT JOIN crab_billing_git_activations a USING(repository,sequence) ORDER BY p.repository,p.sequence").fetch(&self.pool);
+        while let Some(row) = rows.try_next().await? {
+            let identity = git::Identity {
+                repository: row.try_get("repository")?,
+                organization: row.try_get("organization")?,
+                epoch: row.try_get("ownership_epoch")?,
+                generation: row.try_get("placement_generation")?,
+                transaction: row.try_get("transaction_id")?,
+                root: row.try_get("base_root")?,
+            };
+            let receipt = git::Receipt {
+                identity,
+                sequence: row.try_get("sequence")?,
+                acknowledged_ms: row.try_get("acknowledged_at_ms")?,
+                run_hash: row.try_get("run_hash")?,
+                run_size: row.try_get("run_size")?,
+            };
+            let observation =
+                if let Some(activation) = row.try_get::<Option<String>, _>("activation")? {
+                    Some(git::Observation {
+                        activation,
+                        record: row.try_get("record")?,
+                        version: row.try_get("provider_version")?,
+                        etag: row.try_get("provider_etag")?,
+                        modified_ms: row.try_get("provider_last_modified_ms")?,
+                        marker_ms: row.try_get("marker_last_modified_ms")?,
+                    })
+                } else {
+                    None
+                };
+            self.save_publication(receipt, observation).await?;
+        }
+        use crate::cells::billing::assets::{Capture, Evidence};
+        use crate::cells::repository::asset_retention::Receipt;
+        let mut rows = query(
+            "SELECT repository,sequence,digest,receipt::text,observed_by_ms
+            FROM crab_billing_asset_receipts ORDER BY repository,sequence",
+        )
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await? {
+            let receipt: Receipt = serde_json::from_str(row.try_get("receipt")?)
+                .map_err(Error::AssetReceiptEncoding)?;
+            let sequence = row.try_get("sequence")?;
+            let digest: String = row.try_get("digest")?;
+            if receipt.sequence != sequence || receipt.digest()? != digest {
+                return Err(Error::Reconcile);
+            }
+            let e = Evidence {
+                sequence,
+                digest,
+                receipt: serde_json::to_value(&receipt).map_err(Error::AssetReceiptEncoding)?,
+                observed_ms: Some(row.try_get("observed_by_ms")?),
+            };
+            if !write::<Capture>(
+                &self.cells,
+                (row.try_get("repository")?, receipt.previous, vec![e]),
+            )
+            .await?
+            .output
+            {
+                return Err(Error::Reconcile);
+            }
+        }
+        let mut projections=query("SELECT a.id,coalesce(p.sequence,a.head_sequence) AS sequence,coalesce(p.digest,a.head_digest) AS digest,
+            p.baseline IS NOT NULL AS projected,a.completed_at IS NOT NULL AS completed
+            FROM crab_billing_asset_baselines a LEFT JOIN crab_billing_asset_projections p ON p.baseline=a.id ORDER BY a.id").fetch(&self.pool);
+        while let Some(row) = projections.try_next().await? {
+            let cursor = (row.try_get("sequence")?, row.try_get("digest")?);
+            self.import_assets(
+                row.try_get("id")?,
+                cursor,
+                row.try_get("projected")?,
+                row.try_get("completed")?,
+            )
+            .await?;
+        }
+        use crate::cells::billing::{physical::Target, roots};
+        let mut roots=query("SELECT repository,organization,ownership_epoch,placement_generation,before_digest,after_digest,
+            before_record,after_record,before_etag,before_version,prepared_sequence,observed_sequence,
+            provider_etag,provider_version,provider_last_modified_ms,recovered,superseded_at IS NOT NULL AS superseded
+            FROM crab_billing_root_transitions ORDER BY repository,ownership_epoch,placement_generation,after_digest").fetch(&self.pool);
+        while let Some(row) = roots.try_next().await? {
+            let scope = Target {
+                repository: row.try_get("repository")?,
+                organization: row.try_get("organization")?,
+                epoch: row.try_get("ownership_epoch")?,
+                generation: row.try_get("placement_generation")?,
+            };
+            let before: &[u8] = row.try_get("before_record")?;
+            let after: &[u8] = row.try_get("after_record")?;
+            let proposal = roots::Proposal {
+                scope,
+                before: row.try_get("before_digest")?,
+                after: row.try_get("after_digest")?,
+                before_size: before.len() as i64,
+                after_size: after.len() as i64,
+                etag: row.try_get("before_etag")?,
+                version: row.try_get("before_version")?,
+            };
+            let observation =
+                if let Some(observed_at_ms) = row.try_get("provider_last_modified_ms")? {
+                    Some(roots::Observation {
+                        observed_at_ms,
+                        prepared: row.try_get("prepared_sequence")?,
+                        observed: row.try_get("observed_sequence")?,
+                        provider_etag: row.try_get("provider_etag")?,
+                        provider_version: row.try_get("provider_version")?,
+                        recovered: row.try_get("recovered")?,
+                    })
+                } else {
+                    None
+                };
+            let receipt = roots::Receipt {
+                proposal,
+                observation,
+                superseded: row.try_get("superseded")?,
+            };
+            self.prepare_root(receipt, before, after).await?;
+        }
+        self.import_payloads().await?;
+        write::<git::FinishImport>(&self.cells, ()).await?;
+        Ok(())
     }
 
     async fn import_meter(&self) -> Result<(), Error> {

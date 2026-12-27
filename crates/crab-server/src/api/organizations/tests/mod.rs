@@ -330,7 +330,14 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .await
         .unwrap();
     backend.capture_payloads(&h.server).await.unwrap();
-    asset_intervals::verify_payload_intervals(&repository, &original_oid, replacement, &pool).await;
+    asset_intervals::verify_payload_intervals(
+        backend,
+        &repository,
+        &original_oid,
+        replacement,
+        &pool,
+    )
+    .await;
 
     let asset = b"retained attachment fixture";
     let attachment = Uuid::now_v7();
@@ -363,10 +370,18 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .await
         .unwrap();
     let link = uploaded["url"].as_str().unwrap();
-    let receipts = || {
-        sqlx_core::query_scalar::query_scalar::<_, String>(
-            "SELECT receipt::text FROM crab_billing_asset_receipts WHERE repository = $1 ORDER BY sequence",
-        ).bind(id).fetch_all(&pool)
+    let receipts = async || {
+        h.server
+            .cells()
+            .unwrap()
+            .query::<crate::cells::billing::assets::Receipts>(
+                crate::cells::Address::Billing,
+                None,
+                (id, 0, None),
+            )
+            .await
+            .unwrap()
+            .output
     };
     let routed = h.server.cells().unwrap().repository(id).unwrap();
     let before = routed
@@ -408,11 +423,28 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .unwrap();
     backend.capture_assets(&h.server).await.unwrap();
     assert_eq!(baseline_state().await.unwrap(), (baseline, 1, true));
-    let captured: Vec<(String, String, String, i64)> = sqlx_core::query_as::query_as(
-        "SELECT reference, object_key, sha256, encoded_bytes FROM crab_billing_asset_baseline_references
-         JOIN crab_billing_asset_baseline_objects USING (baseline, object_key)
-         WHERE baseline = $1",
-    ).bind(baseline).fetch_all(&pool).await.unwrap();
+    let captured = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::billing::assets::Intervals>(
+            crate::cells::Address::Billing,
+            None,
+            (baseline, sequence, None, false),
+        )
+        .await
+        .unwrap()
+        .output
+        .into_iter()
+        .map(|r| {
+            (
+                r.reference,
+                r.object_key,
+                r.metadata.sha256,
+                r.metadata.encoded_bytes,
+            )
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         captured,
         vec![(
@@ -422,11 +454,11 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
             asset.len() as i64
         )]
     );
-    let first = receipts().await.unwrap();
+    let first = receipts().await;
     let [receipt] = first.as_slice() else {
         panic!("The published attachment must have one mirrored receipt");
     };
-    let record: serde_json::Value = serde_json::from_str(receipt).unwrap();
+    let record = &receipt.receipt;
     assert_eq!(
         record["asset"],
         json!({"kind":"discussion", "id": attachment})
@@ -434,12 +466,12 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     assert_eq!(record["sha256"], asset_digest);
     assert_eq!(record["size"], asset.len() as u64);
     backend.capture_assets(&h.server).await.unwrap();
-    assert_eq!(receipts().await.unwrap(), first);
+    assert_eq!(receipts().await, first);
     assert_eq!(baseline_state().await.unwrap(), (baseline, 1, true));
-    asset_intervals::verify(&h, &repository, &owner, &commit, baseline, &pool).await;
+    asset_intervals::verify(&h, &repository, &owner, &commit, baseline).await;
     asset_intervals::verify_restoration(&h, &repository, &owner, baseline, &pool).await;
     let restored = h.server.repositories.by_id(id).unwrap();
-    asset_intervals::verify_checkpoint_receipt(&h, &restored, &pool, None).await;
+    asset_intervals::verify_checkpoint_receipt(&h, &restored, None).await;
     let later = format!(
         "{}/{namespace}/billing-meter/main/after-checkpoint",
         s3.endpoint
@@ -456,12 +488,11 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     asset_intervals::verify_checkpoint_receipt(
         &h,
         &restored,
-        &pool,
         Some(asset_intervals::CheckpointFault::AfterWrite),
     )
     .await;
     backend.capture_payloads(&h.server).await.unwrap();
-    asset_intervals::verify_checkpoint_replay(&restored, &pool).await;
+    asset_intervals::verify_checkpoint_replay(backend, &restored, &pool).await;
     let (status, response) = text(signed(
         &h,
         Method::PUT,
@@ -474,7 +505,6 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     asset_intervals::verify_checkpoint_receipt(
         &h,
         &restored,
-        &pool,
         Some(asset_intervals::CheckpointFault::BeforeWrite),
     )
     .await;

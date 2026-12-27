@@ -1,14 +1,19 @@
+use crate::cells::billing::payload::View;
 use axum::http::header;
 use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx_core::{query_as::query_as, query_scalar::query_scalar};
+use sqlx_core::query_as::query_as;
 use sqlx_postgres::PgPool;
 use uuid::Uuid;
 
 use crate::{repository::Repository, tests::http::Harness};
 
-pub(super) async fn verify_checkpoint_replay(repository: &Repository, pool: &PgPool) {
+pub(super) async fn verify_checkpoint_replay(
+    billing: &crate::billing::Billing,
+    repository: &Repository,
+    pool: &PgPool,
+) {
     let (baseline, initial, current, step, digest): (Uuid, i64, i64, i64, String) = query_as(
         "SELECT id, source_sequence, projected_sequence, projected_step, projected_root_digest
          FROM crab_billing_payload_baselines
@@ -19,14 +24,21 @@ pub(super) async fn verify_checkpoint_replay(repository: &Repository, pool: &PgP
     .fetch_one(pool)
     .await
     .unwrap();
-    let rows: Vec<(String, i64, i64, String, String, bool)> = query_as(
-        "SELECT source, native_sequence, step, before_digest, after_digest, applied
-         FROM crab_billing_payload_steps WHERE baseline = $1 ORDER BY step",
-    )
-    .bind(baseline)
-    .fetch_all(pool)
-    .await
-    .unwrap();
+    let rows = billing
+        .payload_steps(baseline)
+        .await
+        .into_iter()
+        .map(|(s, ok)| {
+            (
+                s.source,
+                s.native_sequence,
+                s.step,
+                s.before_digest,
+                s.after_digest,
+                ok,
+            )
+        })
+        .collect::<Vec<_>>();
     let [checkpoint, publication, recovered] = rows.as_slice() else {
         panic!("expected a checkpoint, a Git publication and the recovered checkpoint: {rows:?}");
     };
@@ -50,15 +62,13 @@ pub(super) async fn verify_checkpoint_replay(repository: &Repository, pool: &PgP
         (initial + 1, initial + 3, &recovered.4)
     );
     assert!(rows.iter().all(|row| row.5));
-    let git_changes: i64 = query_scalar(
-        "SELECT count(*) FROM crab_billing_payload_intervals
-         WHERE baseline = $1 AND (opened_sequence = $2 OR closed_sequence = $2)",
-    )
-    .bind(baseline)
-    .bind(publication.2)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let git_changes = billing
+        .payload_objects(baseline, View::Cut(step))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.opened == publication.2 || o.closed == Some(publication.2))
+        .count();
     assert!(
         git_changes > 0,
         "expected the intervening Git publication to change retained intervals"
@@ -74,7 +84,6 @@ pub(super) enum CheckpointFault {
 pub(super) async fn verify_checkpoint_receipt(
     h: &Harness,
     repository: &Repository,
-    pool: &PgPool,
     fault: Option<CheckpointFault>,
 ) {
     use std::{future::Future, pin::Pin};
@@ -249,29 +258,53 @@ pub(super) async fn verify_checkpoint_receipt(
             .digest()
             .to_owned()
     };
-    let recorded = || {
-        query_as::<
-            _,
-            (
-                Vec<u8>,
-                Vec<u8>,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<bool>,
-            ),
-        >(
-            "SELECT before_record, after_record, prepared_sequence, observed_sequence,
-                    provider_last_modified_ms, recovered FROM crab_billing_root_transitions
-             WHERE repository = $1 AND ownership_epoch = $2 AND after_digest = $3",
+    let recorded = async || {
+        use crate::cells::billing::{
+            physical::Target,
+            roots::{Find, Lookup},
+        };
+        let scope = Target {
+            repository: repository.id,
+            organization: repository.owning_organization().unwrap(),
+            epoch: i64::from(repository.ownership_epoch),
+            generation: repository
+                .identity
+                .placement_generation()
+                .try_into()
+                .unwrap(),
+        };
+        let r = cells
+            .query::<Lookup>(
+                crate::cells::Address::Billing,
+                None,
+                (scope, Find::After(after_digest.clone())),
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+        let p = r.proposal;
+        let billing = h.server.billing.as_ref().unwrap();
+        let old = billing
+            .root_bytes(repository.id, &p.before, p.before_size)
+            .await
+            .unwrap();
+        let new = billing
+            .root_bytes(repository.id, &p.after, p.after_size)
+            .await
+            .unwrap();
+        let o = r.observation;
+        (
+            old,
+            new,
+            o.as_ref().and_then(|r| r.prepared),
+            o.as_ref().and_then(|r| r.observed),
+            o.as_ref().map(|r| r.observed_at_ms),
+            o.map(|r| r.recovered),
         )
-        .bind(repository.id)
-        .bind(i64::from(repository.ownership_epoch))
-        .bind(&after_digest)
-        .fetch_one(pool)
     };
     if fault.is_some() {
-        let unconfirmed = recorded().await.unwrap();
+        let unconfirmed = recorded().await;
         assert_eq!(
             (unconfirmed.3, unconfirmed.4, unconfirmed.5),
             (None, None, None)
@@ -305,7 +338,7 @@ pub(super) async fn verify_checkpoint_receipt(
     }
     let after = load_root(&repository.layout).await.unwrap();
     assert_eq!(after.record().digest(), after_digest);
-    let (old, new, prepared, observed, modified, recovered) = recorded().await.unwrap();
+    let (old, new, prepared, observed, modified, recovered) = recorded().await;
     let origin = repository
         .store
         .head(&repository.layout.capsule_root_path())
@@ -332,7 +365,6 @@ pub(super) async fn verify(
     owner: &str,
     commit: &str,
     baseline: Uuid,
-    pool: &PgPool,
 ) {
     let session = h.json("/api/session", owner).await;
     let request = |method, tail: &str| {
@@ -371,14 +403,21 @@ pub(super) async fn verify(
     let key = repository
         .layout
         .repo_path(&crate::api::release_asset_path(&sha));
-    let cursor = || {
-        query_scalar::<_, i64>(
-            "SELECT sequence FROM crab_billing_asset_projections WHERE baseline = $1",
-        )
-        .bind(baseline)
-        .fetch_one(pool)
+    use crate::cells::{
+        Address,
+        billing::assets::{Intervals, Position},
     };
-    assert_eq!(cursor().await.unwrap(), 1);
+    let cells = h.server.cells().unwrap();
+    let cursor = async || {
+        cells
+            .query::<Position>(Address::Billing, None, baseline)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .0
+    };
+    assert_eq!(cursor().await, 1);
     let uploads = [Uuid::now_v7(), Uuid::now_v7()];
     let path = format!("releases/{number}/assets");
     for (version, upload) in (1..=2).zip(uploads) {
@@ -407,32 +446,34 @@ pub(super) async fn verify(
     // must leave both publications pending at the original cursor.
     repository.store.delete(&key).await.unwrap();
     capture().await.unwrap();
-    assert_eq!(cursor().await.unwrap(), 1);
+    assert_eq!(cursor().await, 1);
     repository
         .store
         .put(&key, bytes::Bytes::from_static(body))
         .await
         .unwrap();
     capture().await.unwrap();
-    assert_eq!(cursor().await.unwrap(), 3);
+    assert_eq!(cursor().await, 3);
 
-    let footprint = || {
-        query_as::<_, (i64, i64)>(
-            "SELECT (SELECT count(*) FROM crab_billing_asset_intervals
-                  WHERE baseline = $1 AND object_key = $2 AND closed_sequence IS NULL),
-                COALESCE(sum(encoded_bytes), 0)::bigint
-         FROM crab_billing_asset_projected_objects object
-         WHERE baseline = $1 AND object_key = $2 AND EXISTS (
-             SELECT 1 FROM crab_billing_asset_intervals lifetime
-             WHERE lifetime.baseline = object.baseline AND lifetime.object_key = object.object_key
-               AND lifetime.closed_sequence IS NULL
-         )",
-        )
-        .bind(baseline)
-        .bind(key.as_ref())
-        .fetch_one(pool)
+    let references = async |live| {
+        cells
+            .query::<Intervals>(Address::Billing, None, (baseline, i64::MAX, None, live))
+            .await
+            .unwrap()
+            .output
+            .into_iter()
+            .filter(|i| i.object_key == key.as_ref())
+            .collect::<Vec<_>>()
     };
-    assert_eq!(footprint().await.unwrap(), (2, body.len() as i64));
+    let footprint = async || {
+        let rows = references(true).await;
+        assert!(rows.windows(2).all(|w| w[0].metadata == w[1].metadata));
+        (
+            rows.len(),
+            rows.first().map_or(0, |i| i.metadata.encoded_bytes),
+        )
+    };
+    assert_eq!(footprint().await, (2, body.len() as i64));
 
     request(Method::DELETE, &format!("{path}/{}", uploads[0]))
         .json(&json!({"version": 3}))
@@ -442,7 +483,7 @@ pub(super) async fn verify(
         .error_for_status()
         .unwrap();
     capture().await.unwrap();
-    assert_eq!(footprint().await.unwrap(), (1, body.len() as i64));
+    assert_eq!(footprint().await, (1, body.len() as i64));
 
     request(Method::DELETE, &format!("releases/{number}"))
         .json(&json!({"version": 4}))
@@ -453,25 +494,23 @@ pub(super) async fn verify(
         .unwrap();
     capture().await.unwrap();
     capture().await.unwrap();
-    assert_eq!(cursor().await.unwrap(), 5);
-    assert_eq!(footprint().await.unwrap(), (0, 0));
+    assert_eq!(cursor().await, 5);
+    assert_eq!(footprint().await, (0, 0));
     assert_eq!(
         repository.store.head(&key).await.unwrap().size,
         body.len() as u64
     );
-    let intervals: Vec<(i64, Option<i64>)> = query_as(
-        "SELECT opened_sequence, closed_sequence FROM crab_billing_asset_intervals
-         WHERE baseline = $1 AND object_key = $2 ORDER BY opened_sequence",
-    )
-    .bind(baseline)
-    .bind(key.as_ref())
-    .fetch_all(pool)
-    .await
-    .unwrap();
+    let mut intervals = references(false)
+        .await
+        .into_iter()
+        .map(|i| (i.opened_sequence, i.closed_sequence))
+        .collect::<Vec<_>>();
+    intervals.sort_unstable();
     assert_eq!(intervals, [(2, Some(4)), (3, Some(5))]);
 }
 
 pub(super) async fn verify_payload_intervals(
+    billing: &crate::billing::Billing,
     repository: &Repository,
     original: &[u8; 32],
     replacement: &[u8],
@@ -491,12 +530,15 @@ pub(super) async fn verify_payload_intervals(
         crab_lfs::LfsObjectStore::object_path_for_prefix(repository.layout.repo_prefix(), oid)
             .to_string()
     };
-    let intervals: Vec<(String, i64, Option<i64>)> = query_as(
-        "SELECT i.object_key, i.opened_sequence, i.closed_sequence FROM crab_billing_payload_intervals i
-         JOIN crab_billing_payload_objects o ON (o.baseline, o.capture_sequence, o.object_key) =
-                                               (i.baseline, i.opened_sequence, i.object_key)
-         WHERE i.baseline = $1 AND o.family = 'lfs' ORDER BY i.opened_sequence",
-    ).bind(baseline).fetch_all(pool).await.unwrap();
+    let mut intervals = billing
+        .payload_objects(baseline, View::Cut(i64::MAX))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.metadata.family == "lfs")
+        .map(|o| (o.object_key, o.opened, o.closed))
+        .collect::<Vec<_>>();
+    intervals.sort_by_key(|o| o.1);
     assert_eq!(intervals, [(key(original), 1, None), (key(&oid), 2, None)]);
 }
 
@@ -518,20 +560,38 @@ pub(super) async fn verify_restoration(
     let id = repository.id;
     let organization = repository.owning_organization().unwrap();
     let epoch = i64::from(repository.ownership_epoch);
-    let (payload_baseline, sequence, root, committed_head, transaction): (_, i64, Vec<u8>, Vec<u8>, String) = query_as(
-        "SELECT b.id, b.source_sequence, b.root_record, h.head_record, p.transaction_id
-         FROM crab_billing_payload_baselines b
-         JOIN crab_billing_payload_baseline_heads h ON h.baseline = b.id
-         JOIN crab_billing_git_publications p ON p.repository = b.repository AND p.sequence = b.source_sequence
-         JOIN crab_billing_git_activations a ON a.repository = p.repository AND a.sequence = p.sequence
-         WHERE b.repository = $1 AND b.ownership_epoch = $2 AND b.completed_at IS NOT NULL
-           AND h.ref_name = 'refs/heads/main'",
+    let (payload_baseline, sequence, root): (Uuid, i64, Vec<u8>) = query_as(
+        "SELECT id,source_sequence,root_record FROM crab_billing_payload_baselines
+         WHERE repository=$1 AND ownership_epoch=$2 AND completed_at IS NOT NULL",
     )
     .bind(id)
     .bind(epoch)
     .fetch_one(pool)
     .await
     .unwrap();
+    let committed_head = billing
+        .payload_heads(payload_baseline, crate::cells::billing::payload::INITIAL)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "refs/heads/main")
+        .unwrap()
+        .1;
+    let (publication, observed) = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::billing::publication::Lookup>(
+            crate::cells::Address::Billing,
+            None,
+            (id, sequence),
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(observed.is_some());
+    let transaction = publication.identity.transaction;
     assert_eq!(sequence, 1);
     let root = RootRecord::decode(root.into()).unwrap();
     assert_eq!(

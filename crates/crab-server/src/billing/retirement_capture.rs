@@ -231,7 +231,7 @@ impl Billing {
         if !caught_up {
             return Ok(());
         }
-        let mut projected = Projection::heads(self, payload).await?;
+        let mut projected = Projection::heads(self, payload, i64::MAX).await?;
         for head in captured.committed_ref_heads() {
             let head = head?;
             if projected.remove(head.ref_name()).as_ref() != Some(&head) {
@@ -242,7 +242,8 @@ impl Billing {
             return Err(Error::Reconcile);
         }
         let mut connection = self.pool.acquire().await?;
-        cut.record_verified(&mut connection, payload, asset).await?;
+        cut.record_verified(self, &mut connection, payload, asset)
+            .await?;
         Ok(())
     }
 
@@ -275,10 +276,18 @@ impl Billing {
 impl RetirementCut {
     pub(super) async fn record_verified(
         &self,
+        billing: &Billing,
         connection: &mut PgConnection,
         payload: Uuid,
         asset: Uuid,
     ) -> Result<bool, Error> {
+        if billing
+            .read::<crate::cells::billing::assets::Position>(asset)
+            .await?
+            != Some((self.assets, self.asset_digest.clone()))
+        {
+            return Ok(false);
+        }
         // Persist the exact terminal cut after both projections reach it.
         // The independent audit still supplies the billing clock.
         let saved = query(
@@ -286,10 +295,8 @@ impl RetirementCut {
                 (payload_baseline,asset_baseline,event,git_sequence,root_digest,asset_sequence,asset_digest)
              SELECT p.id,a.id,$3,$4,$5,$6,$7 FROM crab_billing_payload_baselines p
              CROSS JOIN crab_billing_asset_baselines a
-             JOIN crab_billing_asset_projections ap ON ap.baseline=a.id
              WHERE p.id=$1 AND a.id=$2 AND p.retirement_event=$3 AND a.retirement_event=$3
                AND p.projected_sequence=$4 AND p.projected_root_digest=$5
-               AND ap.sequence=$6 AND ap.digest IS NOT DISTINCT FROM $7
              ON CONFLICT (payload_baseline) DO UPDATE SET event=EXCLUDED.event
              WHERE (saved.asset_baseline,saved.event,saved.git_sequence,saved.root_digest,
                     saved.asset_sequence,saved.asset_digest) IS NOT DISTINCT FROM

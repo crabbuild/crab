@@ -111,14 +111,13 @@ impl Billing {
                     (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
                      head_sequence,completed_at)
                 VALUES ($2,$3,$4,0,1,$5,$6,0,statement_timestamp()) RETURNING id
-             ), asset_cursor AS (
-                INSERT INTO crab_billing_asset_projections (baseline,sequence) SELECT id,0 FROM asset
              ) INSERT INTO crab_billing_repository_imports (payload_baseline,asset_baseline,root_etag,root_version)
                SELECT payload.id,asset.id,$12,$13 FROM payload CROSS JOIN asset",
         ).bind(payload).bind(asset).bind(repository).bind(organization).bind(provider).bind(layout.repo_prefix())
          .bind(view.root().digest()).bind(view.state_digest()).bind(git).bind(view.root().bytes().as_ref()).bind(&frontier)
          .bind(&tag.e_tag).bind(&tag.version).execute(&mut *tx).await?;
-        save_frontier(payload, &capture, &mut tx).await?;
+        save_frontier(self, payload, &capture).await?;
+        self.save_assets(asset, Vec::new(), Some((0, None))).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -163,7 +162,10 @@ impl Billing {
             return Err(Error::Reconcile);
         }
         let layout = catalog.root().repository_layout(prefix);
-        let heads: Vec<_> = Projection::heads(self, id).await?.into_values().collect();
+        let heads: Vec<_> = Projection::heads(self, id, crate::cells::billing::payload::INITIAL)
+            .await?
+            .into_values()
+            .collect();
         let view = open_view_from_committed_frontier(&layout, root, &heads, read_limits()).await?;
         if view.state_digest() != row.try_get::<&str, _>("view_digest")? {
             return Err(Error::Reconcile);

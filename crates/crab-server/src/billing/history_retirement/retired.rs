@@ -1,14 +1,13 @@
+use crate::cells::billing::payload::{Linked, Page, View};
 use crab_read::ReadError;
 use crab_storage::{StorageError, content_hash_from_path};
-use futures_util::TryStreamExt;
 use object_store::ObjectMeta;
 use sqlx_core::query_as::query_as;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{Billing, Error, Repository};
 use crate::billing::{lfs::object_path, root_transitions::placement};
-
-type Retired = (String, String, i64, Option<String>, Option<String>, i64);
 
 #[derive(Default)]
 pub(super) struct Candidates {
@@ -26,63 +25,95 @@ impl Billing {
         cancel: &CancellationToken,
     ) -> Result<Candidates, Error> {
         let layout = &repository.layout;
-        let mut retired = query_as::<_, Retired>(include_str!("retired.sql"))
+        let context = query_as::<_, (Uuid, i64, String, Vec<Uuid>)>(include_str!("retired.sql"))
             .bind(repository.id)
             .bind(placement(repository)?)
             .bind(job)
             .bind(repository.owning_organization().ok_or(Error::Reconcile)?)
             .bind(i64::from(repository.ownership_epoch))
-            .fetch(&self.pool);
+            .fetch_optional(&self.pool)
+            .await?;
         let mut candidates = Candidates::default();
         let scope = crate::billing::capacity::target(repository)?;
         let mut xet = Vec::new();
-        while let Some((family, key, size, etag, version, modified)) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ReadError::Cancelled.into()),
-            item = retired.try_next() => item?,
-        } {
-            // Only the repository claim can expire here. Global content must
-            // never enter the repository-local provider deletion plan.
-            if family == "xet" {
-                let path = content_hash_from_path(&key, "shards")
-                    .map(|hash| layout.shard_path(hash))
-                    .or_else(|| {
-                        content_hash_from_path(&key, "xorbs").map(|hash| layout.xorb_path(hash))
-                    })
-                    .ok_or(Error::Reconcile)?;
-                if path.as_ref() != key {
+        let Some((baseline, through, digest, later)) = context else {
+            return Ok(candidates);
+        };
+        let step = self
+            .read::<crate::cells::billing::payload::AppliedRoot>((baseline, digest, through))
+            .await?
+            .ok_or(Error::Reconcile)?;
+        let mut scopes: Vec<_> = later.into_iter().map(|id| (id, -1)).collect();
+        scopes.push((baseline, step));
+        let mut cursor = None;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ReadError::Cancelled.into());
+            }
+            let page = self
+                .read::<Page>((baseline, View::Retired(step), cursor))
+                .await?;
+            let Some(last) = page.last() else { break };
+            cursor = Some((last.object_key.clone(), last.opened));
+            let keys = page.iter().map(|o| o.object_key.clone()).collect();
+            let linked = self.read::<Linked>((scopes.clone(), keys)).await?;
+            for row in page {
+                if cancel.is_cancelled() {
+                    return Err(ReadError::Cancelled.into());
+                }
+                let key = row.object_key;
+                if linked.binary_search(&key).is_ok() {
+                    continue;
+                }
+                let m = row.metadata;
+                let (family, size, etag, version, modified) =
+                    (m.family, m.encoded, m.etag, m.version, m.modified_ms);
+                if !matches!(family.as_str(), "lfs" | "xet") {
+                    continue;
+                }
+                // Only the repository claim can expire here. Global content must
+                // never enter the repository-local provider deletion plan.
+                if family == "xet" {
+                    let path = content_hash_from_path(&key, "shards")
+                        .map(|hash| layout.shard_path(hash))
+                        .or_else(|| {
+                            content_hash_from_path(&key, "xorbs").map(|hash| layout.xorb_path(hash))
+                        })
+                        .ok_or(Error::Reconcile)?;
+                    if path.as_ref() != key {
+                        return Err(Error::Reconcile);
+                    }
+                    xet.push((key, size, modified));
+                    continue;
+                }
+                let path = object_path(repository, &key)?;
+                let size = u64::try_from(size).map_err(|_| Error::Reconcile)?;
+                if etag.is_none() && version.is_none() {
                     return Err(Error::Reconcile);
                 }
-                xet.push((key, size, modified));
-                continue;
-            }
-            let path = object_path(repository, &key)?;
-            let size = u64::try_from(size).map_err(|_| Error::Reconcile)?;
-            if etag.is_none() && version.is_none() {
-                return Err(Error::Reconcile);
-            }
-            let origin = match layout.store().head(&path).await {
-                Ok(origin) => origin,
-                Err(StorageError::NotFound { .. }) => continue,
-                Err(error) => return Err(Error::AssetStorage(error)),
-            };
-            // Reclamation follows the exact incarnation captured by billing.
-            // A repaired or newly uploaded incarnation is a different candidate.
-            if origin.size != size
-                || origin.last_modified.timestamp_millis() != modified
-                || etag
-                    .as_ref()
-                    .is_some_and(|etag| origin.e_tag.as_ref() != Some(etag))
-                || version
-                    .as_ref()
-                    .is_some_and(|version| origin.version.as_ref() != Some(version))
-            {
-                continue;
-            }
-            if modified >= cutoff_ms {
-                candidates.deferred = true;
-            } else {
-                candidates.lfs.push(origin);
+                let origin = match layout.store().head(&path).await {
+                    Ok(origin) => origin,
+                    Err(StorageError::NotFound { .. }) => continue,
+                    Err(error) => return Err(Error::AssetStorage(error)),
+                };
+                // Reclamation follows the exact incarnation captured by billing.
+                // A repaired or newly uploaded incarnation is a different candidate.
+                if origin.size != size
+                    || origin.last_modified.timestamp_millis() != modified
+                    || etag
+                        .as_ref()
+                        .is_some_and(|etag| origin.e_tag.as_ref() != Some(etag))
+                    || version
+                        .as_ref()
+                        .is_some_and(|version| origin.version.as_ref() != Some(version))
+                {
+                    continue;
+                }
+                if modified >= cutoff_ms {
+                    candidates.deferred = true;
+                } else {
+                    candidates.lfs.push(origin);
+                }
             }
         }
         let origins = std::mem::take(&mut candidates.lfs);

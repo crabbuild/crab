@@ -315,6 +315,20 @@ impl Billing {
         {
             return Err(Error::Config("billing public URL must be an origin"));
         }
+        use crate::cells::billing::payments::{BindMerchant, Startup};
+        cells.initialize(Address::Billing).await?;
+        let merchant = cells
+            .query::<Startup>(Address::Billing, None, ())
+            .await?
+            .output;
+        if merchant
+            .as_ref()
+            .is_some_and(|m| m.account != config.stripe_account)
+        {
+            return Err(Error::Config(
+                "billing Cell belongs to another Stripe account",
+            ));
+        }
         let database_url = secret(&config.database_url_file).await?;
         let stripe = Stripe::new(
             secret(&config.stripe_key_file).await?,
@@ -355,18 +369,15 @@ impl Billing {
             .execute(&pool)
             .await?;
         }
-        let merchant: String =
+        let inventory_merchant: String =
             sqlx::query_scalar::query_scalar("SELECT stripe_account FROM crab_billing_merchant")
                 .fetch_one(&pool)
                 .await?;
-        if merchant != config.stripe_account {
+        if inventory_merchant != config.stripe_account {
             return Err(Error::Config(
                 "billing database belongs to another Stripe account",
             ));
         }
-        cells.initialize(crate::cells::Address::Billing).await?;
-        let bound =
-            write::<crate::cells::billing::payments::BindMerchant>(&cells, merchant).await?;
         let worker = Uuid::now_v7();
         tracing::info!(%worker, "Started managed billing worker");
         let billing = Self {
@@ -376,7 +387,12 @@ impl Billing {
             stripe,
             public_url: config.public_url.clone(),
         };
-        billing.import_traffic(bound.receipt).await?;
+        // A restart after an interrupted copy resumes at the first unsealed
+        // source. A fully imported Cell needs no write or replay on restart.
+        if !merchant.is_some_and(|m| m.ready) {
+            let bound = write::<BindMerchant>(&billing.cells, inventory_merchant).await?;
+            billing.import_traffic(bound.receipt).await?;
+        }
         Ok(billing)
     }
 

@@ -114,14 +114,14 @@ impl Billing {
                      (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
                       head_sequence,completed_at)
                  VALUES ($2,$3,$4,0,1,$5,$6,0,statement_timestamp()) RETURNING id
-             ), asset_cursor AS (
-                 INSERT INTO crab_billing_asset_projections (baseline, sequence) SELECT id,0 FROM asset
              ) INSERT INTO crab_billing_repository_inceptions (repository,organization,payload_baseline,asset_baseline)
                 SELECT $3,$4,payload.id,asset.id FROM payload CROSS JOIN asset",
         ).bind(payload).bind(asset).bind(repository).bind(organization)
             .bind(&catalog.root().provider_namespace).bind(capture.layout().repo_prefix())
             .bind(view.root().digest()).bind(view.state_digest()).bind(view.root().bytes().as_ref())
             .bind(frontier).execute(&mut *tx).await?;
+        self.publish_payload(payload, None, 0).await?;
+        self.save_assets(asset, Vec::new(), Some((0, None))).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -388,11 +388,13 @@ impl Billing {
         sweep: &Sweep,
         digest: &str,
     ) -> Result<bool, Error> {
-        Ok(query_scalar("SELECT EXISTS (SELECT 1 FROM crab_billing_root_transitions
-            WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND placement_generation=$4
-              AND after_digest=$5 AND provider_last_modified_ms IS NOT NULL)")
-            .bind(repository.id).bind(sweep.organization).bind(i64::from(sweep.epoch)).bind(placement(repository)?)
-            .bind(digest).fetch_one(&self.pool).await?)
+        let scope = crate::cells::billing::physical::Target {
+            repository: repository.id,
+            organization: sweep.organization,
+            epoch: i64::from(sweep.epoch),
+            generation: placement(repository)?,
+        };
+        Ok(self.confirmed_root(scope, digest).await?.is_some())
     }
 
     async fn delete_retired_history(
@@ -411,14 +413,23 @@ impl Billing {
             .checked_sub(grace)
             .ok_or(Error::Reconcile)?;
         let cutoff_ms = i64::try_from(cutoff.as_millis()).map_err(|_| Error::Reconcile)?;
-        let aged: bool = query_scalar("SELECT NOT EXISTS (SELECT 1 FROM crab_billing_history_retirements j
-            LEFT JOIN crab_billing_root_transitions r ON (r.repository,r.organization,r.ownership_epoch,r.placement_generation,r.after_digest)
-                = (j.repository,j.organization,j.ownership_epoch,j.placement_generation,j.retired_digest)
-            WHERE j.repository=$1 AND j.placement_generation=$2 AND j.state='applied'
-              AND (r.provider_last_modified_ms IS NULL OR r.provider_last_modified_ms > $3))")
-            .bind(repository.id).bind(placement(repository)?).bind(cutoff_ms).fetch_one(&self.pool).await?;
-        if !aged {
-            return Ok(());
+        let generation = placement(repository)?;
+        let jobs:Vec<(uuid::Uuid,i64,String)>=query_as("SELECT organization,ownership_epoch,retired_digest FROM crab_billing_history_retirements
+            WHERE repository=$1 AND placement_generation=$2 AND state='applied'").bind(repository.id).bind(generation).fetch_all(&self.pool).await?;
+        for (organization, epoch, after) in jobs {
+            let scope = crate::cells::billing::physical::Target {
+                repository: repository.id,
+                organization,
+                epoch,
+                generation,
+            };
+            if self
+                .confirmed_root(scope, &after)
+                .await?
+                .is_none_or(|r| r.observed_at_ms > cutoff_ms)
+            {
+                return Ok(());
+            }
         }
         let digest = live.record().digest().to_owned();
         let layout = &repository.layout;

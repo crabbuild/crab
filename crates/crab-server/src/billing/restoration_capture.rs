@@ -4,7 +4,6 @@ use crab_storage::{ETag, Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
-use sqlx_postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -166,7 +165,7 @@ impl Billing {
             .bind(provider).bind(prefix).bind(&root_digest).bind(view.state_digest()).bind(git)
             .bind(view.root().bytes().as_ref()).bind(&frontier).bind(assets).bind(&asset_digest)
             .bind(event).bind(&token.e_tag).bind(&token.version).execute(&mut *tx).await?;
-            save_frontier(payload, &capture, &mut tx).await?;
+            save_frontier(self, payload, &capture).await?;
             tx.commit().await?;
         }
         Ok(())
@@ -276,7 +275,10 @@ impl Billing {
         if unfinished.is_none() {
             return Ok(true);
         }
-        if !cut.record_verified(&mut tx, old_payload, old_asset).await? {
+        if !cut
+            .record_verified(self, &mut tx, old_payload, old_asset)
+            .await?
+        {
             return Ok(false);
         }
         let old_step: i64 =
@@ -284,13 +286,21 @@ impl Billing {
                 .bind(old_payload)
                 .fetch_one(&mut *tx)
                 .await?;
-        query(include_str!("restoration_capture.sql"))
-            .bind(old_payload)
-            .bind(old_asset)
-            .bind(payload)
-            .bind(asset)
-            .execute(&mut *tx)
-            .await?;
+
+        let fork = (old_payload, old_step, payload, git);
+        if !super::write::<crate::cells::billing::payload::Fork>(&self.cells, fork)
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        let fork = (old_asset, asset, (cut.assets, cut.asset_digest.clone()));
+        if !super::write::<crate::cells::billing::assets::Fork>(&self.cells, fork)
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
         let identical: bool = query_scalar(include_str!("storage_coverage/restored_inventory.sql"))
             .bind(old_payload)
             .bind(old_asset)
@@ -300,12 +310,13 @@ impl Billing {
             .bind(assets)
             .bind(Option::<i64>::None)
             .bind(event)
+            .bind(&cut.asset_digest)
             .fetch_one(&mut *tx)
             .await?;
         if !identical {
             return Err(Error::Reconcile);
         }
-        verify_custody(&mut tx, &layout, payload, asset, git).await?;
+        verify_custody(self, &layout, payload, asset, git).await?;
         query(
             "WITH ready AS (
                 UPDATE crab_billing_payload_baselines SET completed_at=statement_timestamp(),
@@ -329,31 +340,54 @@ impl Billing {
 // rewrite at the same key. Verify the frozen inventory's physical identities
 // before exposing either baseline to certification.
 pub(super) async fn verify_custody(
-    tx: &mut PgConnection,
+    billing: &Billing,
     layout: &StoreLayout<Store>,
     payload: Uuid,
     asset: Uuid,
     git: i64,
 ) -> Result<(), Error> {
-    let mut after = (String::new(), 0_i32);
+    use crate::cells::billing::payload::{Page, View};
+    let mut after = None;
+    let mut assets = false;
     loop {
-        type CustodyObject = (String, i32, i64, Option<String>, Option<String>, i64);
-        let page: Vec<CustodyObject> = query_as(
-            "SELECT object_key,1 AS source,encoded_bytes,provider_etag,provider_version,provider_last_modified_ms
-             FROM crab_billing_payload_objects
-             WHERE baseline=$1 AND capture_sequence=$3 AND (object_key,1)>($4,$5)
-             UNION ALL
-             SELECT object_key,2 AS source,encoded_bytes,provider_etag,provider_version,provider_last_modified_ms
-             FROM crab_billing_asset_baseline_objects WHERE baseline=$2 AND (object_key,2)>($4,$5)
-             ORDER BY object_key,source LIMIT 64",
-        )
-        .bind(payload).bind(asset).bind(git).bind(&after.0).bind(after.1).fetch_all(&mut *tx).await?;
-        let Some(last) = page.last() else {
-            return Ok(());
+        type CustodyObject = (String, i64, Option<String>, Option<String>, i64);
+        let page: Vec<CustodyObject> = if assets {
+            billing
+                .read::<crate::cells::billing::assets::Objects>((asset, after))
+                .await?
+                .into_iter()
+                .map(|(key, m)| {
+                    (
+                        key,
+                        m.encoded_bytes,
+                        m.provider_etag,
+                        m.provider_version,
+                        m.provider_last_modified_ms,
+                    )
+                })
+                .collect()
+        } else {
+            let cursor = after.map(|s| (s, git));
+            billing
+                .read::<Page>((payload, View::Cut(git), cursor))
+                .await?
+                .into_iter()
+                .map(|row| {
+                    let m = row.metadata;
+                    (row.object_key, m.encoded, m.etag, m.version, m.modified_ms)
+                })
+                .collect()
         };
-        after = (last.0.clone(), last.1);
+        after = page.last().map(|o| o.0.clone());
+        if after.is_none() {
+            if assets {
+                return Ok(());
+            }
+            assets = true;
+            continue;
+        }
         stream::iter(page)
-            .map(|(key, _, size, tag, version, modified)| async move {
+            .map(|(key, size, tag, version, modified)| async move {
                 let key = Path::parse(key).map_err(|_| Error::Reconcile)?;
                 let current = layout
                     .store()

@@ -244,9 +244,9 @@ reconcile concurrent checkpoint transitions and project the retained objects.
 
 The billing worker also builds an initial Git, Xet and LFS object inventory
 for enrolled repositories. It records the current committed view and each
-retained checkpoint from one root, and resumes at the next source in
-PostgreSQL. The baseline preserves the canonical root and the committed side
-of each ref head.
+retained checkpoint from one root. PostgreSQL tracks the baseline and the
+next source to scan. Cellar preserves the original refs, staged observations,
+and the interval during which each physical object was retained.
 
 It uses the Repository Cell's publication sequence only
 while the Cell has no pending write and the matching provider observation is
@@ -953,10 +953,19 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 
 ## Stage the billing ledger in Cellar
 
-Keep PostgreSQL configured and backed up. Startup, repository baselines,
-inventory projection, history retirement jobs, provisional storage estimates
-and verification of storage manifests still use PostgreSQL.
-The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
+Keep PostgreSQL configured and back up both stores together. The
+[Billing Cell](../src/cells/billing/mod.rs) checks its Stripe merchant on
+startup and skips completed imports. PostgreSQL still coordinates repository
+baselines, ownership changes, the catalog cursor and history retirement jobs.
+Activation, provisional estimates and storage reviews still use that metadata.
+
+Cellar now stores [Git publication evidence](../src/cells/billing/publication.rs),
+[checkpoint transitions](../src/cells/billing/roots.rs),
+[Git, LFS and Xet inventory](../src/cells/billing/payload.rs) and
+[asset references](../src/cells/billing/assets.rs). An inventory step exposes
+its ref changes and object intervals together. Recovery can retry that step
+after losing an acknowledgement. A missing provider observation prevents
+certification.
 
 Drain all older servers before the first start. Startup imports egress limits,
 spent windows, upload policies, multipart sessions, reservations, recovery
@@ -973,7 +982,7 @@ offline. An interrupted copy restarts on the next launch.
 [Lifecycle capture](../src/billing/lifecycle.rs) reads up to 64 audit
 entries per page. Cellar commits the events, cursor and observation time
 together. Inventory workers replay missed pages from Cellar in cursor order.
-The PostgreSQL inventory copy still serializes retirement with new baselines.
+The PostgreSQL baseline rows still serialize retirement with new captures.
 Large publications stage reservation pages below the 4 MiB request limit.
 One decision applies all claims and LFS grace updates under the current
 quota and custody fence. Rejected quota checks discard the staged pages.

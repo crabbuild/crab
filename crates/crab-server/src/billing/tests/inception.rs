@@ -74,31 +74,43 @@ async fn mid_month_creation_rates_the_first_native_publication() {
     let pending = overview().await;
     assert!(pending["current_usage"]["storage_gib_months"].is_null());
     assert!(pending["current_usage"]["estimate_cents"].is_null());
-    let (payload, asset, initial, before_first_write): (Uuid, Uuid, String, bool) = sqlx_core::query_as::query_as(
+    let (payload, asset, initial, verified_ms): (Uuid, Uuid, String, i64) = sqlx_core::query_as::query_as(
         "SELECT p.id,a.id,p.root_digest,
-                floor(EXTRACT(epoch FROM i.verified_at)*1000)::bigint <= (
-                    SELECT MIN(acknowledged_at_ms) FROM crab_billing_git_publications g WHERE g.repository=i.repository)
+                floor(EXTRACT(epoch FROM i.verified_at)*1000)::bigint
          FROM crab_billing_repository_inceptions i JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline
          JOIN crab_billing_asset_baselines a ON a.id=i.asset_baseline
          WHERE i.repository=$1 AND p.source_sequence=0 AND a.head_sequence=0",
     ).bind(repository_id).fetch_one(&billing.pool).await.unwrap();
-    assert!(before_first_write);
+    use crate::cells::billing::publication;
+    let (receipt, o) = billing
+        .read::<publication::Lookup>((repository_id, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(verified_ms <= receipt.acknowledged_ms);
     billing
         .capture_retained_payloads(&harness.server, &repository, &harness.server.cancellation)
         .await
         .unwrap();
-    let (step, digest, encoded): (i64, String, i64) = sqlx_core::query_as::query_as(
-        "SELECT s.step,s.evidence_digest,SUM(o.encoded_bytes)::bigint FROM crab_billing_payload_steps s
-         JOIN crab_billing_payload_objects o ON o.baseline=s.baseline AND o.capture_sequence=s.step
-         WHERE s.baseline=$1 AND s.before_digest=$2 AND s.native_sequence=1 AND s.applied
-         GROUP BY s.step,s.evidence_digest",
-    ).bind(payload).bind(&initial).fetch_one(&billing.pool).await.unwrap();
+    let (s, _) = billing
+        .payload_steps(payload)
+        .await
+        .into_iter()
+        .find(|(s, applied)| *applied && s.native_sequence == 1 && s.before_digest == initial)
+        .unwrap();
+    let (step, digest) = (s.step, s.evidence_digest);
+    let encoded: i64 = billing
+        .payload_objects(payload, crate::cells::billing::payload::View::Cut(step))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.opened == step)
+        .map(|r| r.metadata.encoded)
+        .sum();
     assert_eq!(step, 1);
     assert!(encoded > 0);
     let through = now();
-    let recorded_ms: i64 = query_scalar(
-        "SELECT provider_last_modified_ms FROM crab_billing_git_activations WHERE repository=$1 AND sequence=1",
-    ).bind(repository_id).fetch_one(&billing.pool).await.unwrap();
+    let recorded_ms = o.unwrap().modified_ms;
     let mut tx = billing.pool.begin().await.unwrap();
     query(
         "INSERT INTO crab_billing_deliveries
@@ -164,9 +176,15 @@ async fn mid_month_creation_rates_the_first_native_publication() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    query("UPDATE crab_billing_git_activations SET provider_last_modified_ms=$2,marker_last_modified_ms=$2
-             WHERE repository=$1 AND sequence=1")
-        .bind(repository_id).bind(published * 1000).execute(&mut *tx).await.unwrap();
+    assert!(
+        crate::billing::write::<publication::Backdate>(
+            &billing.cells,
+            (repository_id, 1, published * 1000)
+        )
+        .await
+        .unwrap()
+        .output
+    );
     tx.commit().await.unwrap();
 
     let manifest = json!({"period_start":previous.start,"audit_digest":"a".repeat(64),"scopes":[{

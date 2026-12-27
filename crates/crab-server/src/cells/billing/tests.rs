@@ -1306,3 +1306,330 @@ async fn physical_capacity() {
     }
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_is_invisible_until_sealed_and_rejects_conflicting_retries() {
+    use publication::{Frontier, Manifest, Part, Seal, Stage};
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let repository = Uuid::now_v7();
+    let activation = "c".repeat(64);
+    let part = |index, byte| Part {
+        repository,
+        activation: activation.clone(),
+        index,
+        contents: vec![byte; publication::PART_BYTES],
+    };
+    let seal = || Frontier {
+        identity: publication::Identity {
+            repository,
+            organization: Uuid::now_v7(),
+            epoch: 0,
+            generation: 1,
+            transaction: "a".repeat(64),
+            root: "b".repeat(64),
+        },
+        activation: activation.clone(),
+        refs: 1,
+        parts: 2,
+    };
+    let manifest = async || {
+        client
+            .query::<Manifest>(target, None, (repository, activation.clone()))
+            .await
+            .unwrap()
+            .output
+    };
+    assert!(
+        client
+            .command::<Stage>(target, identity(), part(1, 9))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        !client
+            .command::<Seal>(target, identity(), seal())
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(manifest().await.is_none());
+    assert!(
+        client
+            .command::<Stage>(target, identity(), part(0, 7))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        client
+            .command::<Seal>(target, identity(), seal())
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        !client
+            .command::<Stage>(target, identity(), part(0, 1))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        !client
+            .command::<Stage>(target, identity(), part(2, 1))
+            .await
+            .unwrap()
+            .output
+    );
+    assert_eq!(manifest().await.unwrap().parts, 2);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_asset_release_rolls_back_the_whole_page_and_cursor() {
+    use assets::{Apply, Capture, Change, Evidence, Interval, Intervals, Metadata, Position, Seed};
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let repo = Uuid::now_v7();
+    let baseline = Uuid::now_v7();
+    let evidence = |n: i64| Evidence {
+        sequence: n,
+        digest: format!("{n:064x}"),
+        observed_ms: None,
+        receipt: serde_json::json!({"sequence":n,"recorded_at_ms":1,"previous":(n>1).then(||format!("{:064x}",n-1))}),
+    };
+    assert!(
+        client
+            .command::<Capture>(
+                target,
+                identity(),
+                (repo, None, vec![evidence(1), evidence(2)])
+            )
+            .await
+            .unwrap()
+            .output
+    );
+    let row = |name: &str, opened_sequence| Interval {
+        reference: name.into(),
+        object_key: "shared".into(),
+        opened_sequence,
+        closed_sequence: None,
+        metadata: Metadata {
+            sha256: "a".repeat(64),
+            encoded_bytes: 12,
+            provider_etag: Some("immutable".into()),
+            provider_version: None,
+            provider_last_modified_ms: 12,
+        },
+    };
+    let seed = (baseline, vec![row("first", 0)], Some((0, None)));
+    assert!(
+        client
+            .command::<Seed>(target, identity(), seed)
+            .await
+            .unwrap()
+            .output
+    );
+    let page = |encoded_bytes| {
+        let retain = Change::Retain(row("second", 1));
+        let release = Change::Release {
+            reference: "first".into(),
+            object_key: "shared".into(),
+            sha256: "a".repeat(64),
+            encoded_bytes,
+        };
+        (
+            repo,
+            baseline,
+            (0, None),
+            vec![(evidence(1).digest, retain), (evidence(2).digest, release)],
+        )
+    };
+    let live = async |through| {
+        client
+            .query::<Intervals>(target, None, (baseline, through, None, true))
+            .await
+            .unwrap()
+            .output
+    };
+    assert_eq!(
+        client
+            .command::<Apply>(target, identity(), page(13))
+            .await
+            .unwrap()
+            .output,
+        Some(false)
+    );
+    assert_eq!(
+        client
+            .query::<Position>(target, None, baseline)
+            .await
+            .unwrap()
+            .output,
+        Some((0, None))
+    );
+    assert_eq!(live(2).await, vec![row("first", 0)]);
+    assert_eq!(
+        client
+            .command::<Apply>(target, identity(), page(12))
+            .await
+            .unwrap()
+            .output,
+        Some(true)
+    );
+    assert_eq!(
+        client
+            .command::<Apply>(target, identity(), page(12))
+            .await
+            .unwrap()
+            .output,
+        None
+    );
+    assert_eq!(live(1).await, vec![row("first", 0), row("second", 1)]);
+    assert_eq!(live(2).await, vec![row("second", 1)]);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_publishes_heads_and_objects_together_and_preserves_missing_clocks() {
+    use payload::{
+        Begin, Clocks, Heads, INITIAL, Metadata, Page, Publish, SaveHeads, Stage, Step, View,
+    };
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let baseline = Uuid::now_v7();
+    let scope = physical::Target {
+        organization: Uuid::now_v7(),
+        repository: Uuid::now_v7(),
+        generation: 1,
+        epoch: 0,
+    };
+    let heads = |step, byte| (baseline, step, vec![("refs/heads/main".into(), vec![byte])]);
+    let current = async |cut| {
+        client
+            .query::<Heads>(target, None, (baseline, cut, None))
+            .await
+            .unwrap()
+            .output
+    };
+    let objects = async |cut| {
+        client
+            .query::<Page>(target, None, (baseline, View::Cut(cut), None))
+            .await
+            .unwrap()
+            .output
+    };
+    let page = |key: &str| {
+        (
+            key.to_owned(),
+            Metadata {
+                family: "lfs".into(),
+                payload: 8,
+                encoded: 8,
+                version: None,
+                etag: Some("v1".into()),
+                modified_ms: 1,
+            },
+        )
+    };
+    assert!(
+        client
+            .command::<SaveHeads>(target, identity(), heads(INITIAL, 1))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        client
+            .command::<Stage>(
+                target,
+                identity(),
+                (baseline, 7, vec![page("keep"), page("close")])
+            )
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        client
+            .command::<Publish>(target, identity(), (baseline, None, 7))
+            .await
+            .unwrap()
+            .output
+    );
+    let step = Step {
+        step: 8,
+        source: "git".into(),
+        native_sequence: 8,
+        before_digest: "a".repeat(64),
+        after_digest: "a".repeat(64),
+        evidence_digest: "b".repeat(64),
+    };
+    assert!(
+        client
+            .command::<Begin>(target, identity(), (baseline, step))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        client
+            .command::<SaveHeads>(target, identity(), heads(8, 2))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        client
+            .command::<Stage>(
+                target,
+                identity(),
+                (baseline, 8, vec![page("keep"), page("new")])
+            )
+            .await
+            .unwrap()
+            .output
+    );
+    assert_eq!(current(8).await, heads(INITIAL, 1).2);
+    assert_eq!(objects(8).await, objects(7).await);
+    for _ in 0..2 {
+        assert!(
+            client
+                .command::<Publish>(target, identity(), (baseline, Some(7), 8))
+                .await
+                .unwrap()
+                .output
+        );
+    }
+    assert_eq!(current(7).await, heads(INITIAL, 1).2);
+    assert_eq!(current(8).await, heads(8, 2).2);
+    let spans = objects(8)
+        .await
+        .into_iter()
+        .map(|r| (r.object_key, r.opened, r.closed))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        vec![
+            ("close".into(), 7, Some(8)),
+            ("keep".into(), 7, None),
+            ("new".into(), 8, None)
+        ]
+    );
+    let clocks = client
+        .query::<Clocks>(target, None, (scope, baseline, 7, 8))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(clocks.len(), 1);
+    assert_eq!(clocks[0].observed_at_ms, None);
+    runtime.shutdown().await.unwrap();
+}

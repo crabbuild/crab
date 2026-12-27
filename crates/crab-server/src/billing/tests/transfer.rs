@@ -346,17 +346,19 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         .fetch_one(&billing.pool)
         .await
         .unwrap();
-    let retained_asset: (i64, Option<String>, Option<String>) = query_as(
-        "SELECT o.encoded_bytes,o.provider_version,o.provider_etag
-         FROM crab_billing_asset_intervals i JOIN crab_billing_asset_projected_objects o
-           USING (baseline,object_key)
-         WHERE i.baseline=$1 AND i.object_key=$2 AND i.closed_sequence IS NULL",
-    )
-    .bind(in_asset)
-    .bind(asset_key.as_ref())
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let object = billing
+        .read::<crate::cells::billing::assets::Intervals>((in_asset, i64::MAX, None, true))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.object_key == asset_key.as_ref())
+        .unwrap()
+        .metadata;
+    let retained_asset = (
+        object.encoded_bytes,
+        object.provider_version,
+        object.provider_etag,
+    );
     assert_eq!(
         retained_asset,
         (note.len() as i64, asset_meta.version, asset_meta.e_tag)
@@ -380,26 +382,32 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     expected.sort_unstable();
     assert_eq!(amounts, expected);
 
-    let latest_asset: (i64, String, i64) = query_as(
-        "SELECT sequence,digest,(receipt->>'recorded_at_ms')::bigint
-         FROM crab_billing_asset_receipts WHERE repository=$1 ORDER BY sequence DESC LIMIT 1",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let (seq, _) = billing
+        .read::<crate::cells::billing::assets::Tail>(id)
+        .await
+        .unwrap();
+    let clock = billing
+        .read::<crate::cells::billing::assets::Clocks>((id, seq - 1, seq))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let latest_asset = (clock.sequence, clock.digest, clock.recorded_at_ms);
     assert_in_window(latest_asset.2, asset_started, asset_finished);
-    let pos = |baseline| {
-        query_as::<_, (i64, String, i64)>(
-            "SELECT p.projected_step,s.evidence_digest,p.projected_sequence
-         FROM crab_billing_payload_baselines p JOIN crab_billing_payload_steps s
-           ON s.baseline=p.id AND s.step=p.projected_step AND s.applied WHERE p.id=$1",
-        )
-        .bind(baseline)
-        .fetch_one(&billing.pool)
+    let pos = async |baseline: Uuid| {
+        let (step,git):(i64,i64)=query_as("SELECT projected_step,projected_sequence FROM crab_billing_payload_baselines WHERE id=$1").bind(baseline).fetch_one(&billing.pool).await.unwrap();
+        let digest = billing
+            .payload_steps(baseline)
+            .await
+            .into_iter()
+            .find(|(s, ok)| *ok && s.step == step)
+            .unwrap()
+            .0
+            .evidence_digest;
+        (step, digest, git)
     };
-    let (old_step, old_digest, old_git) = pos(out_payload).await.unwrap();
-    let (new_step, new_digest, new_git) = pos(in_payload).await.unwrap();
+    let (old_step, old_digest, old_git) = pos(out_payload).await;
+    let (new_step, new_digest, new_git) = pos(in_payload).await;
     assert_eq!((old_git, new_git, latest_asset.0), (1, 2, 1));
     // Keep real provider and HTTP proof above. Replay those identities and
     // byte counts on a closed fixture calendar without waiting for month-end.
@@ -419,19 +427,17 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             .await
             .unwrap();
     }
-    let changed = query(
-        "UPDATE crab_billing_git_activations
-           SET provider_last_modified_ms=CASE WHEN sequence=1 THEN $2 ELSE $3 END,
-               marker_last_modified_ms=CASE WHEN sequence=1 THEN $2 ELSE $3 END
-           WHERE repository=$1 AND sequence IN (1,2)",
-    )
-    .bind(id)
-    .bind(first * 1000)
-    .bind(second * 1000)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 2);
+    for (seq, ms) in [(1, first * 1000), (2, second * 1000)] {
+        assert!(
+            crate::billing::write::<crate::cells::billing::publication::Backdate>(
+                &billing.cells,
+                (id, seq, ms)
+            )
+            .await
+            .unwrap()
+            .output
+        );
+    }
     let changed = crate::billing::write::<crate::cells::billing::lifecycle::Backdate>(
         &billing.cells,
         (event, cut * 1000, 1000),

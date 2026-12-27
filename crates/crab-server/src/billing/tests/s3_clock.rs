@@ -210,11 +210,29 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     ));
     assert!(lfs.head(pending).await.is_ok());
     assert_eq!(expiry_due().await.unwrap(), None);
-    let counts: (i64, i64) = query_as(
-       "SELECT (SELECT count(*) FROM crab_billing_history_retirements WHERE repository=$1),
-               (SELECT count(*) FROM crab_billing_payload_objects p
-                JOIN crab_billing_payload_baselines b ON b.id=p.baseline WHERE b.repository=$1 AND p.family='lfs')")
-       .bind(id).fetch_one(&billing.pool).await.unwrap();
+    let jobs: i64 =
+        query_scalar("SELECT count(*) FROM crab_billing_history_retirements WHERE repository=$1")
+            .bind(id)
+            .fetch_one(&billing.pool)
+            .await
+            .unwrap();
+    let baselines: Vec<Uuid> =
+        query_scalar("SELECT id FROM crab_billing_payload_baselines WHERE repository=$1")
+            .bind(id)
+            .fetch_all(&billing.pool)
+            .await
+            .unwrap();
+    let mut lfs_count = 0;
+    for baseline in baselines {
+        lfs_count += billing
+            .payload_objects(baseline, crate::cells::billing::payload::View::Captured)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.metadata.family == "lfs")
+            .count();
+    }
+    let counts = (jobs, lfs_count);
     assert_eq!(counts, (0, 0));
     assert_eq!(
         load_root(layout).await.unwrap().record().digest(),
@@ -333,16 +351,17 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
 
     let (recovered_root, recovery_started, recovery_finished) =
         checkpoint(&WithoutAcknowledgement(observer.as_ref())).await;
-    let awaiting: bool = query_scalar(
-        "SELECT provider_last_modified_ms IS NULL FROM crab_billing_root_transitions
-         WHERE repository=$1 AND after_digest=$2",
-    )
-    .bind(id)
-    .bind(recovered_root.record().digest())
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert!(awaiting);
+    use crate::cells::billing::roots::{Find, Lookup};
+    let target = crate::billing::capacity::target(&repository).unwrap();
+    let pending = billing
+        .read::<Lookup>((
+            target,
+            Find::After(recovered_root.record().digest().to_owned()),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.observation.is_none() && !pending.superseded);
     // Separate recovery from publication at S3's one-second precision.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let recovery_ack = clock().await;
@@ -450,15 +469,19 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
         .unwrap();
     assert_eq!(downloaded, "Current write");
 
-    let applied: Vec<(String, i64)> = query_as(
-        "SELECT s.source,s.native_sequence FROM crab_billing_payload_steps s
-         JOIN crab_billing_payload_baselines p ON p.id=s.baseline
-         WHERE p.repository=$1 AND s.applied ORDER BY s.step",
-    )
-    .bind(id)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    let baseline: Uuid =
+        query_scalar("SELECT id FROM crab_billing_payload_baselines WHERE repository=$1")
+            .bind(id)
+            .fetch_one(&billing.pool)
+            .await
+            .unwrap();
+    let applied = billing
+        .payload_steps(baseline)
+        .await
+        .into_iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(s, _)| (s.source, s.native_sequence))
+        .collect::<Vec<_>>();
     assert_eq!(
         applied,
         [
@@ -488,15 +511,27 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
     };
 
     type GitActivation = (i64, String, Vec<u8>, String, String, i64, i64);
-    let activations: Vec<GitActivation> = query_as(
-        "SELECT sequence,activation,record,provider_version,provider_etag,
-                provider_last_modified_ms,marker_last_modified_ms
-         FROM crab_billing_git_activations WHERE repository=$1 ORDER BY sequence",
-    )
-    .bind(id)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::publication;
+    let mut activations: Vec<GitActivation> = Vec::new();
+    let (last, observed) = billing.read::<publication::Position>(id).await.unwrap();
+    assert!(observed);
+    for sequence in 1..=last {
+        let (_, o) = billing
+            .read::<publication::Lookup>((id, sequence))
+            .await
+            .unwrap()
+            .unwrap();
+        let o = o.unwrap();
+        activations.push((
+            sequence,
+            o.activation,
+            o.record,
+            o.version.unwrap(),
+            o.etag.unwrap(),
+            o.modified_ms,
+            o.marker_ms,
+        ));
+    }
     assert_eq!(
         activations
             .iter()
@@ -575,24 +610,23 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
             3,
         ),
     ] {
-        let (bytes, version, etag, clock, was_recovered, prepared, observed): (
-            Vec<u8>,
-            String,
-            String,
-            i64,
-            bool,
-            i64,
-            i64,
-        ) = query_as(
-            "SELECT after_record,provider_version,provider_etag,provider_last_modified_ms,
-                    recovered,prepared_sequence,observed_sequence
-             FROM crab_billing_root_transitions WHERE repository=$1 AND after_digest=$2",
-        )
-        .bind(id)
-        .bind(digest)
-        .fetch_one(&billing.pool)
-        .await
-        .unwrap();
+        let receipt = billing
+            .read::<Lookup>((target, Find::After(digest.to_owned())))
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = billing
+            .root_bytes(id, digest, receipt.proposal.after_size)
+            .await
+            .unwrap();
+        let r = receipt.observation.unwrap();
+        let (version, etag, clock) = (
+            r.provider_version.unwrap(),
+            r.provider_etag.unwrap(),
+            r.observed_at_ms,
+        );
+        let (was_recovered, prepared, observed) =
+            (r.recovered, r.prepared.unwrap(), r.observed.unwrap());
         assert_eq!(
             (was_recovered, prepared, observed),
             (recovered, position, position)

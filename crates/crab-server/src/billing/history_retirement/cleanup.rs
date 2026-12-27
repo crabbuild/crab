@@ -59,14 +59,11 @@ impl Billing {
             async {
                 verify_placement(server, repository).await?;
                 let live = root(repository).await?;
-                let job: Option<(String, String, Vec<u8>)> = query_as(
-                    "SELECT job.before_digest, job.retired_digest, receipt.after_record
+                let job:Option<(String,String,uuid::Uuid,i64)>=query_as(
+                    "SELECT job.before_digest,job.retired_digest,job.organization,job.ownership_epoch
                      FROM crab_billing_history_retirements job
-                     JOIN crab_billing_root_transitions receipt
-                       ON (receipt.repository,receipt.organization,receipt.ownership_epoch,receipt.placement_generation,receipt.after_digest)
-                        = (job.repository,job.organization,job.ownership_epoch,job.placement_generation,job.retired_digest)
                      WHERE job.repository=$1 AND job.placement_generation=$2 AND job.state='applied'
-                       AND job.captures_pruned_at IS NULL AND receipt.provider_last_modified_ms IS NOT NULL
+                       AND job.captures_pruned_at IS NULL
                        AND EXISTS (SELECT 1 FROM crab_billing_payload_baselines b
                            WHERE b.repository=$1 AND b.placement_generation=$2 AND b.organization=$3
                              AND b.ownership_epoch=$4 AND b.retirement_event IS NULL
@@ -76,9 +73,11 @@ impl Billing {
                 .bind(repository.id).bind(placement).bind(repository.owning_organization())
                 .bind(i64::from(repository.ownership_epoch)).bind(live.record().digest())
                 .fetch_optional(&self.pool).await?;
-                let Some((before, retired_digest, retired_record)) = job else {
-                    return Ok(());
-                };
+                let Some((before,retired_digest,organization,epoch))=job else{return Ok(())};
+                let scope=crate::cells::billing::physical::Target{repository:repository.id,organization,epoch,generation:placement};
+                use crate::cells::billing::roots::{Lookup,Find};
+                let Some(receipt)=self.read::<Lookup>((scope,Find::After(retired_digest.clone()))).await?.filter(|r|r.observation.is_some()) else{return Ok(())};
+                let retired_record=self.root_bytes(repository.id,&retired_digest,receipt.proposal.after_size).await?;
                 let retired = RootRecord::decode(retired_record.into()).map_err(Error::PublicationRecord)?;
                 if retired.digest() != retired_digest
                     || retired.root().repository_id() != live.record().root().repository_id()

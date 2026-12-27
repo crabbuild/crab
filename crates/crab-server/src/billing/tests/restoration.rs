@@ -43,18 +43,28 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
             .await
             .unwrap();
     }
-    let active_cut = |epoch| {
-        query_as::<_, (Uuid,Uuid,i64,String,i64,String)>(
-            "SELECT p.id,a.id,p.projected_step,p.projected_root_digest,projection.sequence,projection.digest
+    let active_cut = async |epoch: i64| {
+        let (p, a, step, root): (Uuid, Uuid, i64, String) = query_as(
+            "SELECT p.id,a.id,p.projected_step,p.projected_root_digest
                FROM crab_billing_payload_baselines p JOIN crab_billing_asset_baselines a
                USING (organization,repository,ownership_epoch,placement_generation)
-               JOIN crab_billing_asset_projections projection ON projection.baseline=a.id
               WHERE p.repository=$1 AND p.ownership_epoch=$2",
-        ).bind(id).bind(epoch).fetch_one(&billing.pool)
+        )
+        .bind(id)
+        .bind(epoch)
+        .fetch_one(&billing.pool)
+        .await
+        .unwrap();
+        let (sequence, digest) = billing
+            .read::<crate::cells::billing::assets::Position>(a)
+            .await
+            .unwrap()
+            .unwrap();
+        (p, a, step, root, sequence, digest.unwrap())
     };
     let outgoing_epoch = i64::from(repository.ownership_epoch);
     let (old_payload, old_asset, old_step, old_digest, asset_step, asset_digest) =
-        active_cut(outgoing_epoch).await.unwrap();
+        active_cut(outgoing_epoch).await;
     assert_eq!((old_step, asset_step), (1, 1));
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
@@ -123,7 +133,7 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
         .await
         .unwrap();
     let (payload, asset, step, root_digest, new_asset_step, new_asset_digest) =
-        active_cut(incoming_epoch).await.unwrap();
+        active_cut(incoming_epoch).await;
     assert_eq!(
         (payload, asset, step, root_digest, new_asset_step),
         (
@@ -134,20 +144,22 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
             asset_step + 1
         )
     );
-    let digest: String = query_scalar(
-        "SELECT evidence_digest FROM crab_billing_payload_steps WHERE baseline=$1 AND step=$2 AND applied",
-    )
-    .bind(new_payload).bind(step).fetch_one(&billing.pool).await.unwrap();
-    let (asset_clock, asset_observation): (i64, i64) = query_as(
-        "SELECT (receipt->>'recorded_at_ms')::bigint,observed_by_ms FROM crab_billing_asset_receipts
-         WHERE repository=$1 AND sequence=$2 AND digest=$3",
-    )
-    .bind(id)
-    .bind(new_asset_step)
-    .bind(&new_asset_digest)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let digest = billing
+        .payload_steps(new_payload)
+        .await
+        .into_iter()
+        .find(|(s, ok)| *ok && s.step == step)
+        .unwrap()
+        .0
+        .evidence_digest;
+    let clock = billing
+        .read::<crate::cells::billing::assets::Clocks>((id, new_asset_step - 1, new_asset_step))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(clock.digest, new_asset_digest);
+    let (asset_clock, asset_observation) = (clock.recorded_at_ms, clock.observed_by_ms);
     use crate::billing::lifecycle::Scope;
     let events = billing
         .lifecycle(Scope::Repository(organization, id))
@@ -163,13 +175,13 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
     };
     let deleted = event("deleted");
     let resumed = event("restored");
-    let bytes: i64 = query_scalar(
-        "SELECT SUM(encoded_bytes)::bigint FROM crab_billing_payload_objects WHERE baseline=$1",
-    )
-    .bind(old_payload)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let bytes: i64 = billing
+        .payload_objects(old_payload, crate::cells::billing::payload::View::Captured)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.metadata.encoded)
+        .sum();
     assert!(bytes > 0);
 
     let retired_at = previous.start + 600;
@@ -256,14 +268,23 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
 async fn deletion_replays_unprojected_git_and_assets_while_tombstoned() {
     let (harness, owner, organization, id, operation) = delete_with_unprojected_writes().await;
     let billing = harness.server.billing.as_ref().unwrap();
-    let cut = || {
-        query_as::<_, (i64, i64)>(
-        "SELECT p.projected_sequence,ap.sequence FROM crab_billing_repository_inceptions i
-         JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline
-         JOIN crab_billing_asset_projections ap ON ap.baseline=i.asset_baseline WHERE i.repository=$1",
-    ).bind(id).fetch_one(&billing.pool)
+    let cut = async || {
+        let (sequence, asset): (i64, Uuid) = query_as(
+            "SELECT p.projected_sequence,i.asset_baseline FROM crab_billing_repository_inceptions i
+         JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline WHERE i.repository=$1",
+        )
+        .bind(id)
+        .fetch_one(&billing.pool)
+        .await
+        .unwrap();
+        let position = billing
+            .read::<crate::cells::billing::assets::Position>(asset)
+            .await
+            .unwrap()
+            .unwrap();
+        (sequence, position.0)
     };
-    assert_eq!(cut().await.unwrap(), (0, 0));
+    assert_eq!(cut().await, (0, 0));
     let replacement: Value = harness
         .write(
             reqwest::Method::POST,
@@ -298,9 +319,9 @@ async fn deletion_replays_unprojected_git_and_assets_while_tombstoned() {
     .unwrap();
     assert!(pinned);
     billing.capture_assets(&harness.server).await.unwrap();
-    assert_eq!(cut().await.unwrap(), (0, 0));
+    assert_eq!(cut().await, (0, 0));
     billing.capture_payloads(&harness.server).await.unwrap();
-    assert_eq!(cut().await.unwrap(), (1, 1));
+    assert_eq!(cut().await, (1, 1));
     let terminal: (Uuid, i64, i64) = query_as(
         "SELECT r.event,r.git_sequence,r.asset_sequence FROM crab_billing_repository_retirements r
          JOIN crab_billing_repository_inceptions i ON i.payload_baseline=r.payload_baseline
@@ -359,7 +380,7 @@ async fn deletion_replays_unprojected_git_and_assets_while_tombstoned() {
     assert_eq!(restored, (1, 1));
     billing.capture_assets(&harness.server).await.unwrap();
     billing.capture_payloads(&harness.server).await.unwrap();
-    assert_eq!(cut().await.unwrap(), (1, 1));
+    assert_eq!(cut().await, (1, 1));
     harness.close().await;
 }
 
@@ -398,15 +419,20 @@ async fn immediate_restore_replays_both_epochs_after_new_writes() {
     .await;
     billing.capture_assets(&harness.server).await.unwrap();
     billing.capture_payloads(&harness.server).await.unwrap();
+    let sequence = billing
+        .read::<crate::cells::billing::assets::Position>(anchor.1)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
     let settled: (i64, i64, i64, i64, i64, i64) = query_as(
-        "SELECT p.source_sequence,a.head_sequence,p.projected_sequence,ap.sequence,r.git_sequence,r.asset_sequence
+        "SELECT p.source_sequence,a.head_sequence,p.projected_sequence,$3::bigint,r.git_sequence,r.asset_sequence
          FROM crab_billing_restoration_captures c JOIN crab_billing_payload_baselines p ON p.id=c.payload_baseline
          JOIN crab_billing_asset_baselines a ON a.id=c.asset_baseline
-         JOIN crab_billing_asset_projections ap ON ap.baseline=a.id
          JOIN crab_billing_repository_retirements r ON r.event=c.deletion_event
          JOIN crab_billing_payload_baselines old ON old.id=r.payload_baseline AND old.repository=p.repository
          WHERE p.id=$1 AND a.id=$2 AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL",
-    ).bind(anchor.0).bind(anchor.1).fetch_one(&billing.pool).await.unwrap();
+    ).bind(anchor.0).bind(anchor.1).bind(sequence).fetch_one(&billing.pool).await.unwrap();
     assert_eq!(settled, (1, 1, 2, 2, 1, 1));
     harness.close().await;
 }

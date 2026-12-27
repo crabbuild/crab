@@ -70,8 +70,49 @@ impl Restoration {
             .bind(previous.asset_sequence)
             .bind(self.committed_at_ms)
             .bind(terminal.event)
-            .fetch_one(tx)
+            .bind(&previous.asset_digest)
+            .fetch_one(&mut *tx)
             .await?;
+        let assets = (
+            previous.asset_baseline,
+            scope.asset_baseline,
+            (previous.asset_sequence, previous.asset_digest.clone()),
+        );
+        if !window
+            .cells
+            .query::<crate::cells::billing::assets::Equivalent>(
+                crate::cells::Address::Billing,
+                None,
+                assets,
+            )
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        let source: i64 =
+            query_scalar("SELECT source_sequence FROM crab_billing_payload_baselines WHERE id=$1")
+                .bind(scope.payload_baseline)
+                .fetch_one(&mut *tx)
+                .await?;
+        let input = (
+            previous.payload_baseline,
+            previous.payload_step,
+            scope.payload_baseline,
+            source,
+        );
+        if !window
+            .cells
+            .query::<crate::cells::billing::payload::Equivalent>(
+                crate::cells::Address::Billing,
+                None,
+                input,
+            )
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
         if !identical {
             return Err(Error::Reconcile);
         }

@@ -228,12 +228,11 @@ impl Billing {
             }
             let generation =
                 i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
-            type ActivationBaseline = (Uuid, i64, i64, String, Uuid, i64, Option<String>);
+            type ActivationBaseline = (Uuid, i64, i64, String, Uuid);
             let baseline: Option<ActivationBaseline> = query_as(
-                "SELECT p.id,p.projected_sequence,p.projected_step,p.projected_root_digest,a.id,asset.sequence,asset.digest
+                "SELECT p.id,p.projected_sequence,p.projected_step,p.projected_root_digest,a.id
                    FROM crab_billing_payload_baselines p JOIN crab_billing_asset_baselines a
                    USING (organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix)
-                   JOIN crab_billing_asset_projections asset ON asset.baseline=a.id
                   WHERE p.organization=$1 AND p.repository=$2 AND p.ownership_epoch=$3 AND p.placement_generation=$4
                     AND p.provider_namespace=$5 AND p.prefix=$6 AND p.retirement_event IS NULL AND a.retirement_event IS NULL
                     AND GREATEST(p.completed_at,a.completed_at)<=date_trunc('second',clock_timestamp())
@@ -241,15 +240,14 @@ impl Billing {
             ).bind(organization).bind(record.id).bind(i64::from(record.ownership_epoch)).bind(generation)
                 .bind(&catalog.root().provider_namespace).bind(repository.layout.repo_prefix())
                 .fetch_optional(&self.pool).await?;
-            let Some((
-                git_baseline,
-                git_sequence,
-                git_step,
-                root_digest,
-                asset_baseline,
-                asset_sequence,
-                asset_digest,
-            )) = baseline
+            let Some((git_baseline, git_sequence, git_step, root_digest, asset_baseline)) =
+                baseline
+            else {
+                return Ok(());
+            };
+            let Some((asset_sequence, asset_digest)) = self
+                .read::<crate::cells::billing::assets::Position>(asset_baseline)
+                .await?
             else {
                 return Ok(());
             };

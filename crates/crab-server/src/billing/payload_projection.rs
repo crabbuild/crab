@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crab_metadata::capsule_protocol::{
-    CapsuleRefHead, CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_REF_HEADS,
-    RepositoryRoot, RootRecord, RootSnapshot, load_root, materialize_ref_tips,
+    CapsuleRefHead, CapsuleTransactionRecord, CapsuleTransactionStatus, RepositoryRoot, RootRecord,
+    RootSnapshot, load_root, materialize_ref_tips,
 };
 use crab_read::{
     ReadError,
@@ -16,12 +16,17 @@ use sqlx_postgres::PgRow;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::cells::billing::{
+    physical::Target,
+    roots::{Find, Lookup},
+};
 use crate::{catalog::CatalogStore, integrity, repository::Repository};
 
 use super::{
     Billing, Error,
     assets::matches_placement,
     payloads::{PayloadWriter, check_cancel, history},
+    publication::Publication,
     retirement_capture::RetirementCut,
     root_transitions::validate_successor,
 };
@@ -29,6 +34,7 @@ use super::{
 const STEPS_PER_SWEEP: usize = 4;
 
 pub(super) struct Projection {
+    scope: Target,
     id: Uuid,
     initialized: bool,
     retirement_event: Option<Uuid>,
@@ -37,14 +43,6 @@ pub(super) struct Projection {
     root_digest: String,
     root_record: Vec<u8>,
     root_token: ETag,
-}
-
-struct Publication {
-    activation: String,
-    transaction_id: String,
-    record: Vec<u8>,
-    root_record: Vec<u8>,
-    ref_count: i32,
 }
 
 struct RootReceipt {
@@ -68,6 +66,12 @@ struct Step {
 impl FromRow<'_, PgRow> for Projection {
     fn from_row(row: &PgRow) -> Result<Self, sqlx_core::error::Error> {
         Ok(Self {
+            scope: Target {
+                repository: row.try_get("repository")?,
+                organization: row.try_get("organization")?,
+                epoch: row.try_get("ownership_epoch")?,
+                generation: row.try_get("placement_generation")?,
+            },
             id: row.try_get("id")?,
             initialized: row.try_get("initialized")?,
             retirement_event: row.try_get("retirement_event")?,
@@ -83,38 +87,6 @@ impl FromRow<'_, PgRow> for Projection {
     }
 }
 
-impl FromRow<'_, PgRow> for RootReceipt {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx_core::error::Error> {
-        Ok(Self {
-            before_record: row.try_get("before_record")?,
-            before_token: ETag {
-                e_tag: row.try_get("before_etag")?,
-                version: row.try_get("before_version")?,
-            },
-            after_digest: row.try_get("after_digest")?,
-            after_record: row.try_get("after_record")?,
-            after_token: ETag {
-                e_tag: row.try_get("provider_etag")?,
-                version: row.try_get("provider_version")?,
-            },
-            prepared_sequence: row.try_get("prepared_sequence")?,
-            observed_sequence: row.try_get("observed_sequence")?,
-        })
-    }
-}
-
-impl FromRow<'_, PgRow> for Publication {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx_core::error::Error> {
-        Ok(Self {
-            activation: row.try_get("activation")?,
-            transaction_id: row.try_get("transaction_id")?,
-            record: row.try_get("record")?,
-            root_record: row.try_get("root_record")?,
-            ref_count: row.try_get("ref_count")?,
-        })
-    }
-}
-
 impl Projection {
     pub(super) async fn load(
         billing: &Billing,
@@ -124,16 +96,13 @@ impl Projection {
         retirement_event: Option<Uuid>,
     ) -> Result<Option<Self>, Error> {
         let mut tx = billing.pool.begin().await?;
-        let projection = query_as::<_, Self>(
-            "SELECT b.id, b.retirement_event, b.projected_step IS NOT NULL AS initialized,
+        let mut projection = query_as::<_, Self>(
+            "SELECT b.repository,b.organization,b.ownership_epoch,b.placement_generation,b.id, b.retirement_event, b.projected_step IS NOT NULL AS initialized,
                     COALESCE(b.projected_sequence, b.source_sequence) AS git_sequence,
                     COALESCE(b.projected_step, b.source_sequence) AS step,
                     COALESCE(b.projected_root_digest, b.root_digest) AS root_digest,
-                    COALESCE(r.after_record, b.root_record) AS root_record,
-                    CASE WHEN r.after_record IS NULL THEN COALESCE(capture.root_etag,i.root_etag,t.root_etag)
-                        ELSE r.provider_etag END AS provider_etag,
-                    CASE WHEN r.after_record IS NULL THEN COALESCE(capture.root_version,i.root_version,t.root_version)
-                        ELSE r.provider_version END AS provider_version
+                    b.root_record,COALESCE(capture.root_etag,i.root_etag,t.root_etag) AS provider_etag,
+                    COALESCE(capture.root_version,i.root_version,t.root_version) AS provider_version
              FROM crab_billing_payload_baselines b
              LEFT JOIN crab_billing_restoration_captures capture
                ON capture.payload_baseline=b.id AND b.projected_root_digest=b.root_digest
@@ -141,10 +110,6 @@ impl Projection {
                ON i.payload_baseline=b.id AND b.projected_root_digest=b.root_digest
              LEFT JOIN crab_billing_repository_transfers t
                ON t.new_payload=b.id AND b.projected_root_digest=b.root_digest
-             LEFT JOIN crab_billing_root_transitions r
-               ON (r.repository, r.organization, r.ownership_epoch, r.placement_generation, r.after_digest) =
-                  (b.repository, b.organization, b.ownership_epoch, b.placement_generation, b.projected_root_digest)
-                  AND r.provider_last_modified_ms IS NOT NULL
              WHERE b.repository = $1 AND b.organization = $2 AND b.ownership_epoch = $3
                AND b.placement_generation = $4 AND b.provider_namespace = $5 AND b.prefix = $6
                AND b.completed_at IS NOT NULL AND b.retirement_event IS NOT DISTINCT FROM $7
@@ -160,18 +125,31 @@ impl Projection {
         .bind(retirement_event)
         .fetch_optional(&mut *tx)
         .await?;
+        if let Some(p) = &mut projection
+            && p.initialized
+            && let Some(receipt) = billing
+                .read::<Lookup>((p.scope, Find::After(p.root_digest.clone())))
+                .await?
+            && let Some(observed) = receipt.observation
+        {
+            p.root_record = billing
+                .root_bytes(
+                    p.scope.repository,
+                    &p.root_digest,
+                    receipt.proposal.after_size,
+                )
+                .await?;
+            p.root_token = ETag {
+                e_tag: observed.provider_etag,
+                version: observed.provider_version,
+            };
+        }
         if let Some(projection) = &projection
             && !projection.initialized
         {
-            query(
-                "INSERT INTO crab_billing_payload_intervals (baseline, object_key, opened_sequence)
-                 SELECT baseline, object_key, capture_sequence FROM crab_billing_payload_objects
-                 WHERE baseline = $1 AND capture_sequence = $2",
-            )
-            .bind(projection.id)
-            .bind(projection.step)
-            .execute(&mut *tx)
-            .await?;
+            billing
+                .publish_payload(projection.id, None, projection.step)
+                .await?;
             query("UPDATE crab_billing_payload_baselines SET projected_sequence = source_sequence,
                      projected_step = source_sequence, projected_root_digest = root_digest WHERE id = $1")
                 .bind(projection.id).execute(&mut *tx).await?;
@@ -210,7 +188,7 @@ impl Projection {
                 return Ok(());
             }
 
-            let mut heads = Self::heads(billing, self.id).await?;
+            let mut heads = Self::heads(billing, self.id, self.step).await?;
             let step = if let Some(receipt) = transition.as_ref()
                 && receipt.prepared_sequence == Some(self.git_sequence)
                 && receipt.observed_sequence == Some(self.git_sequence)
@@ -222,7 +200,7 @@ impl Projection {
                     return Err(Error::Reconcile);
                 }
                 self.root_step(receipt, &heads)?
-            } else if let Some(publication) = publication {
+            } else if let Some(mut publication) = publication {
                 if publication.root_record != self.root_record {
                     return Err(Error::Reconcile);
                 }
@@ -230,7 +208,7 @@ impl Projection {
                     .previous_root(repository, transition.as_ref(), retired)
                     .await?;
                 let replacements = publication
-                    .apply(billing, repository, root.record().root(), &mut heads)
+                    .apply(repository, root.record().root(), &mut heads)
                     .await?;
                 Step {
                     source: "git",
@@ -294,20 +272,35 @@ impl Projection {
     }
 
     async fn root_transition(&self, billing: &Billing) -> Result<Option<RootReceipt>, Error> {
-        let mut receipts: Vec<RootReceipt> = query_as(
-            "SELECT r.before_record, r.before_etag, r.before_version, r.after_digest, r.after_record,
-                    r.provider_etag, r.provider_version, r.prepared_sequence, r.observed_sequence
-             FROM crab_billing_payload_baselines b
-             JOIN crab_billing_root_transitions r
-                ON (r.repository, r.organization, r.ownership_epoch, r.placement_generation) =
-                   (b.repository, b.organization, b.ownership_epoch, b.placement_generation)
-             WHERE b.id = $1 AND b.retirement_event IS NOT DISTINCT FROM $3 AND r.before_digest = $2
-               AND r.provider_last_modified_ms IS NOT NULL LIMIT 2",
-        ).bind(self.id).bind(&self.root_digest).bind(self.retirement_event).fetch_all(&billing.pool).await?;
-        if receipts.len() > 1 {
-            return Err(Error::Reconcile);
-        }
-        Ok(receipts.pop())
+        let Some(r) = billing
+            .read::<Lookup>((self.scope, Find::Successor(self.root_digest.clone())))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let p = r.proposal;
+        let o = r.observation.ok_or(Error::Reconcile)?;
+        let before_record = billing
+            .root_bytes(self.scope.repository, &p.before, p.before_size)
+            .await?;
+        let after_record = billing
+            .root_bytes(self.scope.repository, &p.after, p.after_size)
+            .await?;
+        Ok(Some(RootReceipt {
+            before_record,
+            after_record,
+            after_digest: p.after,
+            before_token: ETag {
+                e_tag: p.etag,
+                version: p.version,
+            },
+            after_token: ETag {
+                e_tag: o.provider_etag,
+                version: o.provider_version,
+            },
+            prepared_sequence: o.prepared,
+            observed_sequence: o.observed,
+        }))
     }
 
     async fn previous_root(
@@ -409,17 +402,21 @@ impl Projection {
         }
         // Unfinished object rows belong to one immutable event. A retry or
         // competing worker cannot finish an inventory from two sources.
-        let saved = query(
-            "INSERT INTO crab_billing_payload_steps AS saved
-              (baseline, step, source, native_sequence, before_digest, after_digest, evidence_digest)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (baseline, step) DO UPDATE SET step = EXCLUDED.step
-             WHERE NOT saved.applied
-               AND (saved.source, saved.native_sequence, saved.before_digest, saved.after_digest, saved.evidence_digest)
-                 = (EXCLUDED.source, EXCLUDED.native_sequence, EXCLUDED.before_digest, EXCLUDED.after_digest, EXCLUDED.evidence_digest)",
-        ).bind(self.id).bind(sequence).bind(step.source).bind(step.git_sequence).bind(&self.root_digest)
-         .bind(step.root.record().digest()).bind(&step.evidence).execute(&mut *tx).await?;
-        if saved.rows_affected() != 1 {
+        let receipt = crate::cells::billing::payload::Step {
+            step: sequence,
+            source: step.source.into(),
+            native_sequence: step.git_sequence,
+            before_digest: self.root_digest.clone(),
+            after_digest: step.root.record().digest().to_owned(),
+            evidence_digest: step.evidence.clone(),
+        };
+        if !super::write::<crate::cells::billing::payload::Begin>(
+            &billing.cells,
+            (self.id, receipt),
+        )
+        .await?
+        .output
+        {
             return Err(Error::Reconcile);
         }
         tx.commit().await?;
@@ -431,35 +428,27 @@ impl Projection {
         billing: &Billing,
         sequence: i64,
     ) -> Result<Option<Publication>, Error> {
-        Ok(query_as(
-            "SELECT a.activation, p.transaction_id, a.record, f.root_record, f.ref_count
-             FROM crab_billing_payload_baselines b
-             JOIN crab_billing_git_publications p
-               ON (p.repository, p.organization, p.ownership_epoch, p.placement_generation) =
-                  (b.repository, b.organization, b.ownership_epoch, b.placement_generation)
-             JOIN crab_billing_git_activations a ON (a.repository, a.sequence) = (p.repository, p.sequence)
-             JOIN crab_billing_git_frontiers f
-               ON (f.repository, f.organization, f.ownership_epoch, f.placement_generation, f.transaction_id, f.activation) =
-                  (p.repository, p.organization, p.ownership_epoch, p.placement_generation, p.transaction_id, a.activation)
-             WHERE b.id = $1 AND b.retirement_event IS NOT DISTINCT FROM $3 AND p.sequence = $2",
-        ).bind(self.id).bind(sequence).bind(self.retirement_event).fetch_optional(&billing.pool).await?)
+        let scope:Option<(Uuid,Uuid,i64,i64)>=query_as("SELECT repository,organization,ownership_epoch,placement_generation
+            FROM crab_billing_payload_baselines WHERE id=$1 AND retirement_event IS NOT DISTINCT FROM $2")
+            .bind(self.id).bind(self.retirement_event).fetch_optional(&billing.pool).await?;
+        let Some((repo, org, epoch, generation)) = scope else {
+            return Ok(None);
+        };
+        let Some(publication) = billing.publication(repo, sequence).await? else {
+            return Ok(None);
+        };
+        if publication.owner != (org, epoch, generation) {
+            return Ok(None);
+        }
+        Ok(Some(publication))
     }
 
     pub(super) async fn heads(
         billing: &Billing,
         baseline: Uuid,
+        through: i64,
     ) -> Result<BTreeMap<String, CapsuleRefHead>, Error> {
-        let rows: Vec<(String, Vec<u8>)> = query_as(
-            "SELECT ref_name, head_record FROM crab_billing_payload_replay_heads WHERE baseline = $1
-             UNION ALL
-             SELECT b.ref_name, b.head_record FROM crab_billing_payload_baseline_heads b WHERE b.baseline = $1
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_payload_replay_heads r
-                               WHERE (r.baseline, r.ref_name) = (b.baseline, b.ref_name))
-             LIMIT $2",
-        ).bind(baseline).bind(MAX_CAPSULE_REF_HEADS as i64 + 1).fetch_all(&billing.pool).await?;
-        if rows.len() > MAX_CAPSULE_REF_HEADS {
-            return Err(Error::Reconcile);
-        }
+        let rows = billing.payload_heads(baseline, through).await?;
         rows.into_iter()
             .map(|(name, bytes)| {
                 let head = decode_head(&name, &bytes)?;
@@ -488,30 +477,20 @@ impl Projection {
         if claimed.rows_affected() == 0 {
             return Ok(false);
         }
-        apply_intervals(self.id, sequence, &mut tx).await?;
-        query(
-            "INSERT INTO crab_billing_payload_replay_heads (baseline, ref_name, head_record)
-             SELECT $1::uuid, item.ref_name, item.head_record
-             FROM UNNEST($2::text[], $3::bytea[]) AS item(ref_name, head_record)
-             ON CONFLICT (baseline, ref_name) DO UPDATE SET head_record = EXCLUDED.head_record",
-        )
-        .bind(self.id)
-        .bind(&step.replacements.0)
-        .bind(&step.replacements.1)
-        .execute(&mut *tx)
-        .await?;
-        let applied = query(
-            "UPDATE crab_billing_payload_steps SET applied = true WHERE baseline = $1 AND step = $2
-             AND evidence_digest = $3 AND NOT applied",
-        )
-        .bind(self.id)
-        .bind(sequence)
-        .bind(&step.evidence)
-        .execute(&mut *tx)
-        .await?;
-        if applied.rows_affected() != 1 {
-            return Err(Error::Reconcile);
-        }
+
+        let heads = step
+            .replacements
+            .0
+            .iter()
+            .cloned()
+            .zip(step.replacements.1.iter().cloned())
+            .collect();
+        billing.save_heads(self.id, sequence, heads).await?;
+        // Publish the Cell before making the corresponding inventory step
+        // readable. A lost commit acknowledgement reuses the same cut.
+        billing
+            .publish_payload(self.id, Some(self.step), sequence)
+            .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -527,8 +506,7 @@ fn has_token(token: &ETag) -> bool {
 
 impl Publication {
     async fn apply(
-        &self,
-        billing: &Billing,
+        &mut self,
         repository: &Repository,
         root: &RepositoryRoot,
         heads: &mut BTreeMap<String, CapsuleRefHead>,
@@ -541,18 +519,7 @@ impl Publication {
         {
             return Err(Error::Reconcile);
         }
-        let changes: Vec<(String, Vec<u8>)> = query_as(
-            "SELECT ref_name, head_record FROM crab_billing_git_frontier_heads
-             WHERE repository = $1 AND activation = $2 LIMIT $3",
-        )
-        .bind(repository.id)
-        .bind(&self.activation)
-        .bind(i64::from(self.ref_count) + 1)
-        .fetch_all(&billing.pool)
-        .await?;
-        if changes.len() != self.ref_count as usize {
-            return Err(Error::Reconcile);
-        }
+        let changes = std::mem::take(&mut self.heads);
         let inactive = BTreeSet::new();
         let active = BTreeSet::from([self.activation.clone()]);
         let mut updated = Vec::with_capacity(changes.len());
@@ -607,47 +574,4 @@ fn decode_head(name: &str, bytes: &[u8]) -> Result<CapsuleRefHead, Error> {
         return Err(Error::Reconcile);
     }
     Ok(head)
-}
-
-async fn apply_intervals(
-    baseline: Uuid,
-    sequence: i64,
-    tx: &mut sqlx_postgres::PgConnection,
-) -> Result<(), Error> {
-    let changed_identity: bool = query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM crab_billing_payload_intervals i
-            JOIN crab_billing_payload_objects first ON (first.baseline, first.capture_sequence, first.object_key)
-                                                     = (i.baseline, i.opened_sequence, i.object_key)
-            JOIN crab_billing_payload_objects next ON (next.baseline, next.object_key) = (i.baseline, i.object_key)
-            WHERE i.baseline = $1 AND i.closed_sequence IS NULL AND next.capture_sequence = $2
-              AND (first.family, first.payload_bytes, first.encoded_bytes, first.provider_etag,
-                   first.provider_version, first.provider_last_modified_ms) IS DISTINCT FROM
-                  (next.family, next.payload_bytes, next.encoded_bytes, next.provider_etag,
-                   next.provider_version, next.provider_last_modified_ms))",
-    ).bind(baseline).bind(sequence).fetch_one(&mut *tx).await?;
-    if changed_identity {
-        return Err(Error::Reconcile);
-    }
-    query(
-        "UPDATE crab_billing_payload_intervals i SET closed_sequence = $2
-         WHERE i.baseline = $1 AND i.closed_sequence IS NULL AND NOT EXISTS (
-             SELECT 1 FROM crab_billing_payload_objects o
-             WHERE (o.baseline, o.capture_sequence, o.object_key) = (i.baseline, $2, i.object_key))",
-    ).bind(baseline).bind(sequence).execute(&mut *tx).await?;
-    query(
-        "INSERT INTO crab_billing_payload_intervals (baseline, object_key, opened_sequence)
-         SELECT o.baseline, o.object_key, o.capture_sequence FROM crab_billing_payload_objects o
-         WHERE o.baseline = $1 AND o.capture_sequence = $2 AND NOT EXISTS (
-             SELECT 1 FROM crab_billing_payload_intervals i
-             WHERE (i.baseline, i.object_key) = (o.baseline, o.object_key) AND i.closed_sequence IS NULL)",
-    ).bind(baseline).bind(sequence).execute(&mut *tx).await?;
-    // The frozen opening observation is sufficient for an object that stayed
-    // retained. Discard only the exact duplicate from this completed capture.
-    query(
-        "DELETE FROM crab_billing_payload_objects o WHERE o.baseline = $1 AND o.capture_sequence = $2
-         AND NOT EXISTS (SELECT 1 FROM crab_billing_payload_intervals i
-                         WHERE (i.baseline, i.opened_sequence, i.object_key) = (o.baseline, o.capture_sequence, o.object_key))",
-    ).bind(baseline).bind(sequence).execute(tx).await?;
-    Ok(())
 }

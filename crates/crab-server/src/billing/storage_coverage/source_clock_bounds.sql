@@ -8,17 +8,6 @@ WITH scopes AS MATERIALIZED (
 )
 SELECT NOT EXISTS (
     SELECT 1 FROM scopes scope
-    CROSS JOIN LATERAL jsonb_to_recordset(scope.asset_clocks) AS clock(
-        sequence bigint, receipt_digest text, committed_at_ms bigint
-    )
-    WHERE NOT EXISTS (
-        SELECT 1 FROM crab_billing_asset_receipts receipt
-        WHERE (receipt.repository,receipt.sequence,receipt.digest) =
-                  (scope.repository,clock.sequence,clock.receipt_digest)
-          AND clock.committed_at_ms BETWEEN (receipt.receipt->>'recorded_at_ms')::bigint AND receipt.observed_by_ms
-    )
-) AND NOT EXISTS (
-    SELECT 1 FROM scopes scope
     WHERE scope.import_committed_at_ms IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM crab_billing_repository_imports imported
         JOIN crab_billing_payload_baselines payload ON payload.id=imported.payload_baseline

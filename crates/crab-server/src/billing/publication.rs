@@ -1,3 +1,7 @@
+use super::write;
+use crate::cells::billing::publication::{
+    self as git, Frontier, Identity, Observation, Part, Receipt,
+};
 use crab_metadata::capsule_protocol::{
     CapsuleTransactionRecord, CapsuleTransactionStatus, MAX_CAPSULE_TRANSACTION_RECORD_BYTES,
 };
@@ -5,14 +9,160 @@ use crab_storage::{Store, StoreLayout};
 use crab_write::capsule_protocol::ActivationFrontier;
 use futures_util::TryStreamExt;
 use object_store::{ObjectMeta, path::Path};
-use sqlx_core::{query::query, query_scalar::query_scalar};
 use uuid::Uuid;
 
 use crate::cells::repository::git_publication::{BillingCommit, BillingOwner};
 
 use super::{Billing, Error};
 
+// The base root can exceed a Cell request and the head set is unbounded
+// in bytes. Frame the canonical root followed by ref heads in name order.
+// Only the immutable seal makes staged parts visible to projection.
+pub(super) struct Capture<'a> {
+    billing: &'a Billing,
+    manifest: Frontier,
+    buffer: Vec<u8>,
+}
+
+impl<'a> Capture<'a> {
+    pub(super) fn new(billing: &'a Billing, identity: Identity, activation: String) -> Self {
+        Self {
+            billing,
+            manifest: Frontier {
+                identity,
+                activation,
+                refs: 0,
+                parts: 0,
+            },
+            buffer: Vec::new(),
+        }
+    }
+
+    pub(super) async fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let size = u32::try_from(bytes.len()).map_err(|_| Error::Reconcile)?;
+        for mut input in [size.to_le_bytes().as_slice(), bytes] {
+            while !input.is_empty() {
+                let n = (git::PART_BYTES - self.buffer.len()).min(input.len());
+                self.buffer.extend_from_slice(&input[..n]);
+                input = &input[n..];
+                if self.buffer.len() == git::PART_BYTES {
+                    self.flush().await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), Error> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let part = Part {
+            repository: self.manifest.identity.repository,
+            activation: self.manifest.activation.clone(),
+            index: self.manifest.parts,
+            contents: std::mem::take(&mut self.buffer),
+        };
+        if !write::<git::Stage>(&self.billing.cells, part).await?.output {
+            return Err(Error::Reconcile);
+        }
+        self.manifest.parts += 1;
+        Ok(())
+    }
+
+    pub(super) async fn seal(mut self, count: i64) -> Result<(), Error> {
+        self.flush().await?;
+        self.manifest.refs = count;
+        if !write::<git::Seal>(&self.billing.cells, self.manifest)
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Publication {
+    pub owner: (Uuid, i64, i64),
+    pub activation: String,
+    pub transaction_id: String,
+    pub record: Vec<u8>,
+    pub root_record: Vec<u8>,
+    pub heads: Vec<(String, Vec<u8>)>,
+}
+
 impl Billing {
+    pub(super) async fn publication(
+        &self,
+        repository: Uuid,
+        sequence: i64,
+    ) -> Result<Option<Publication>, Error> {
+        let Some((r, Some(o))) = self.read::<git::Lookup>((repository, sequence)).await? else {
+            return Ok(None);
+        };
+        let Some(f) = self
+            .read::<git::Manifest>((repository, o.activation.clone()))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let id = &f.identity;
+        if id.repository != repository
+            || (id.organization, id.epoch, id.generation, &id.transaction)
+                != (
+                    r.identity.organization,
+                    r.identity.epoch,
+                    r.identity.generation,
+                    &r.identity.transaction,
+                )
+        {
+            return Err(Error::Reconcile);
+        }
+        let mut buffer = Vec::new();
+        let mut root = None;
+        let mut heads = Vec::new();
+        for index in 0..f.parts {
+            let bytes = self
+                .read::<git::Contents>((repository, o.activation.clone(), index))
+                .await?;
+            buffer.extend_from_slice(&bytes);
+            let mut rest = buffer.as_slice();
+            while let Some((size, data)) = rest.split_first_chunk::<4>() {
+                let size = u32::from_le_bytes(*size) as usize;
+                let Some((body, tail)) = data.split_at_checked(size) else {
+                    break;
+                };
+                if root.is_none() {
+                    let decoded =
+                        crab_metadata::capsule_protocol::RootRecord::decode(body.to_vec().into())
+                            .map_err(Error::PublicationRecord)?;
+                    if decoded.digest() != id.root {
+                        return Err(Error::Reconcile);
+                    }
+                    root = Some(decoded.bytes().to_vec());
+                } else {
+                    let head = crab_metadata::capsule_protocol::CapsuleRefHead::decode(body)
+                        .map_err(Error::PublicationRecord)?;
+                    heads.push((head.ref_name().to_owned(), body.to_vec()));
+                }
+                rest = tail;
+            }
+            buffer.drain(..buffer.len() - rest.len());
+        }
+        if !buffer.is_empty() || heads.len() as i64 != f.refs {
+            return Err(Error::Reconcile);
+        }
+        Ok(Some(Publication {
+            owner: (id.organization, id.epoch, id.generation),
+            activation: o.activation,
+            transaction_id: id.transaction.clone(),
+            record: o.record,
+            root_record: root.ok_or(Error::Reconcile)?,
+            heads,
+        }))
+    }
+
     pub(crate) async fn record_git_frontier(
         &self,
         repository: Uuid,
@@ -20,81 +170,29 @@ impl Billing {
         placement: u64,
         frontier: ActivationFrontier<'_>,
     ) -> Result<(), Error> {
-        let mut heads = frontier.heads();
-        let ref_count = i32::try_from(heads.len()).map_err(|_| Error::Reconcile)?;
-        let mut transaction = self.pool.begin().await?;
-        let persisted = query(
-            "INSERT INTO crab_billing_git_frontiers AS saved
-               (repository, activation, organization, ownership_epoch, placement_generation,
-                transaction_id, root_digest, root_record, ref_count)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (repository, activation) DO UPDATE SET activation = EXCLUDED.activation
-             WHERE (saved.organization, saved.ownership_epoch, saved.placement_generation,
-                saved.transaction_id, saved.root_digest, saved.root_record, saved.ref_count)
-                = (EXCLUDED.organization, EXCLUDED.ownership_epoch, EXCLUDED.placement_generation,
-                EXCLUDED.transaction_id, EXCLUDED.root_digest, EXCLUDED.root_record, EXCLUDED.ref_count)",
-        )
-        .bind(repository)
-        .bind(frontier.activation)
-        .bind(owner.organization)
-        .bind(i64::from(owner.ownership_epoch))
-        .bind(i64::try_from(placement).map_err(|_| Error::Reconcile)?)
-        .bind(frontier.transaction)
-        .bind(frontier.base.digest())
-        .bind(frontier.base.bytes().as_ref())
-        .bind(ref_count)
-        .execute(&mut *transaction)
-        .await?;
-        if persisted.rows_affected() != 1 {
+        let identity = Identity {
+            organization: owner.organization,
+            repository,
+            epoch: i64::from(owner.ownership_epoch),
+            generation: i64::try_from(placement).map_err(|_| Error::Reconcile)?,
+            transaction: frontier.transaction.to_owned(),
+            root: frontier.base.digest().to_owned(),
+        };
+        let mut capture = Capture::new(self, identity, frontier.activation.to_owned());
+        capture.append(frontier.base.bytes().as_ref()).await?;
+        let mut heads = frontier.heads().collect::<Vec<_>>();
+        heads.sort_unstable_by_key(|head| head.ref_name());
+        if heads
+            .windows(2)
+            .any(|pair| pair[0].ref_name() == pair[1].ref_name())
+        {
             return Err(Error::Reconcile);
         }
-
-        // Keep the checkpoint and all prepared heads atomic. A crash during
-        // capture must leave no partial frontier for a later activation to adopt.
-        loop {
-            let (names, records) = heads
-                .by_ref()
-                .take(8)
-                .map(|head| {
-                    head.encode()
-                        .map(|body| (head.ref_name(), body.to_vec()))
-                        .map_err(Error::PublicationRecord)
-                })
-                .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
-            if names.is_empty() {
-                break;
-            }
-            let persisted = query(
-                "INSERT INTO crab_billing_git_frontier_heads AS saved
-                   (repository, activation, ref_name, head_record)
-                 SELECT $1, $2, item.ref_name, item.head_record
-                 FROM UNNEST($3::text[], $4::bytea[]) AS item(ref_name, head_record)
-                 ON CONFLICT (repository, activation, ref_name) DO UPDATE SET ref_name = EXCLUDED.ref_name
-                 WHERE saved.head_record = EXCLUDED.head_record",
-            )
-            .bind(repository)
-            .bind(frontier.activation)
-            .bind(&names)
-            .bind(&records)
-            .execute(&mut *transaction)
-            .await?;
-            if persisted.rows_affected() != names.len() as u64 {
-                return Err(Error::Reconcile);
-            }
+        for head in &heads {
+            let bytes = head.encode().map_err(Error::PublicationRecord)?;
+            capture.append(&bytes).await?;
         }
-        let saved_count = query_scalar::<_, i64>(
-            "SELECT count(*) FROM crab_billing_git_frontier_heads
-             WHERE repository = $1 AND activation = $2",
-        )
-        .bind(repository)
-        .bind(frontier.activation)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if saved_count != i64::from(ref_count) {
-            return Err(Error::Reconcile);
-        }
-        transaction.commit().await?;
-        Ok(())
+        capture.seal(heads.len() as i64).await
     }
 
     pub(crate) async fn record_git_publication(
@@ -104,50 +202,43 @@ impl Billing {
         receipt: &BillingCommit,
     ) -> Result<(), Error> {
         let capsule = &receipt.capsule;
-        // Match the full original record on replay. A reused sequence with a
-        // different receipt keeps the repository publication pin in recovery.
-        let persisted = query(
-            "INSERT INTO crab_billing_git_publications AS saved
-               (organization, repository, ownership_epoch, placement_generation,
-                sequence, acknowledged_at_ms, base_root, transaction_id, run_hash, run_size)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (repository, sequence) DO UPDATE SET sequence = EXCLUDED.sequence
-             WHERE (saved.organization, saved.ownership_epoch, saved.placement_generation,
-                saved.acknowledged_at_ms, saved.base_root, saved.transaction_id, saved.run_hash, saved.run_size)
-                = (EXCLUDED.organization, EXCLUDED.ownership_epoch, EXCLUDED.placement_generation,
-                EXCLUDED.acknowledged_at_ms, EXCLUDED.base_root, EXCLUDED.transaction_id,
-                EXCLUDED.run_hash, EXCLUDED.run_size)",
-        )
-        .bind(receipt.owner.organization)
-        .bind(repository)
-        .bind(i64::from(receipt.owner.ownership_epoch))
-        .bind(i64::try_from(receipt.placement).map_err(|_| Error::InvalidPeriod)?)
-        .bind(receipt.sequence)
-        .bind(receipt.acknowledged_at_ms)
-        .bind(&capsule.base_root_digest)
-        .bind(&capsule.transaction_id)
-        .bind(&capsule.run_hash)
-        .bind(i64::try_from(capsule.run_size).map_err(|_| Error::InvalidPeriod)?)
-        .execute(&self.pool)
-        .await?;
-        if persisted.rows_affected() != 1 {
-            return Err(Error::Reconcile);
+        let evidence = Receipt {
+            identity: Identity {
+                organization: receipt.owner.organization,
+                repository,
+                epoch: i64::from(receipt.owner.ownership_epoch),
+                generation: i64::try_from(receipt.placement).map_err(|_| Error::InvalidPeriod)?,
+                transaction: capsule.transaction_id.clone(),
+                root: capsule.base_root_digest.clone(),
+            },
+            sequence: receipt.sequence,
+            acknowledged_ms: receipt.acknowledged_at_ms,
+            run_hash: capsule.run_hash.clone(),
+            run_size: i64::try_from(capsule.run_size).map_err(|_| Error::InvalidPeriod)?,
+        };
+        // Recovery can run after pin retirement reclaimed both provider versions.
+        // Check the entire original receipt before reusing the durable observation.
+        if let Some((prior, observation)) = self
+            .read::<git::Lookup>((repository, receipt.sequence))
+            .await?
+        {
+            if prior != evidence {
+                return Err(Error::Reconcile);
+            }
+            if let Some(observation) = observation {
+                return if Some(&observation.activation) == receipt.activation.as_ref() {
+                    Ok(())
+                } else {
+                    Err(Error::Reconcile)
+                };
+            }
+        } else {
+            // Persist the pending receipt before provider I/O. A failed observation
+            // must still prevent estimates from claiming complete coverage.
+            self.save_publication(evidence.clone(), None).await?;
         }
-
-        let recorded = query_scalar::<_, String>(
-            "SELECT activation FROM crab_billing_git_activations
-             WHERE repository = $1 AND sequence = $2",
-        )
-        .bind(repository)
-        .bind(receipt.sequence)
-        .fetch_optional(&self.pool)
-        .await?;
-        // A pin cleanup can replay after the provider versions it protected
-        // were reclaimed. Use the first durable observation in that case.
-        let activation = match (recorded.as_deref(), receipt.activation.as_deref()) {
-            (None, Some(activation)) => activation,
-            (saved, expected) if saved == expected => return Ok(()),
-            _ => return Err(Error::Reconcile),
+        let Some(activation) = receipt.activation.as_deref() else {
+            return Ok(());
         };
         let (record, observed) =
             read_transaction(layout.store(), &layout.capsule_transaction_path(activation)).await?;
@@ -169,29 +260,23 @@ impl Billing {
         }
         // Both bodies were verified before pin retirement. These clocks and
         // versions remain observations until the deployment qualifies them.
-        let persisted = query(
-            "INSERT INTO crab_billing_git_activations AS saved
-               (repository, sequence, activation, record, provider_version, provider_etag,
-                provider_last_modified_ms, marker_last_modified_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (repository, sequence) DO UPDATE SET sequence = EXCLUDED.sequence
-             WHERE (saved.activation, saved.record, saved.provider_version, saved.provider_etag,
-                saved.provider_last_modified_ms, saved.marker_last_modified_ms)
-               IS NOT DISTINCT FROM
-               (EXCLUDED.activation, EXCLUDED.record, EXCLUDED.provider_version, EXCLUDED.provider_etag,
-                EXCLUDED.provider_last_modified_ms, EXCLUDED.marker_last_modified_ms)",
-        )
-        .bind(repository)
-        .bind(receipt.sequence)
-        .bind(activation)
-        .bind(record)
-        .bind(observed.version)
-        .bind(observed.e_tag)
-        .bind(observed.last_modified.timestamp_millis())
-        .bind(marker_meta.last_modified.timestamp_millis())
-        .execute(&self.pool)
-        .await?;
-        if persisted.rows_affected() != 1 {
+        let observed = Observation {
+            activation: activation.to_owned(),
+            record,
+            version: observed.version,
+            etag: observed.e_tag,
+            modified_ms: observed.last_modified.timestamp_millis(),
+            marker_ms: marker_meta.last_modified.timestamp_millis(),
+        };
+        self.save_publication(evidence, Some(observed)).await
+    }
+
+    pub(super) async fn save_publication(
+        &self,
+        r: Receipt,
+        o: Option<Observation>,
+    ) -> Result<(), Error> {
+        if !write::<git::Record>(&self.cells, (r, o)).await?.output {
             return Err(Error::Reconcile);
         }
         Ok(())

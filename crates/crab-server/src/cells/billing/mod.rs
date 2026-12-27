@@ -11,6 +11,7 @@ use super::{
     },
 };
 
+pub(crate) mod assets;
 #[cfg(test)]
 pub(super) mod batch;
 pub(crate) mod checkout;
@@ -22,10 +23,13 @@ pub(crate) mod ledger;
 pub(crate) mod lfs;
 pub(crate) mod lifecycle;
 pub(crate) mod meter;
+pub(crate) mod payload;
 pub(crate) mod payments;
 pub(crate) mod physical;
+pub(crate) mod publication;
 pub(crate) mod retention;
 pub(crate) mod review;
+pub(crate) mod roots;
 pub(crate) mod service;
 pub(crate) mod settlement;
 pub(crate) mod sources;
@@ -114,6 +118,20 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
         context.install_schema(include_str!("physical.sql"))?;
         context.install_schema(include_str!("lifecycle.sql"))?;
         context.install_schema(include_str!("review.sql"))?;
+    }
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_git_frontiers'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("publication.sql"))?;
+        context.install_schema(include_str!("assets.sql"))?;
+        context.install_schema(include_str!("roots.sql"))?;
+        context.install_schema(include_str!("payload.sql"))?;
     }
     Ok(())
 }
@@ -204,6 +222,30 @@ pub(in crate::cells) fn dispatch_read(
         lfs::Protected::ID => invoke_read::<lfs::Protected>(context, input),
         lfs::Due::ID => invoke_read::<lfs::Due>(context, input),
         physical::Completed::ID => invoke_read::<physical::Completed>(context, input),
+        assets::Tail::ID => invoke_read::<assets::Tail>(context, input),
+        assets::Receipts::ID => invoke_read::<assets::Receipts>(context, input),
+        assets::Clocks::ID => invoke_read::<assets::Clocks>(context, input),
+        assets::Position::ID => invoke_read::<assets::Position>(context, input),
+        assets::Intervals::ID => invoke_read::<assets::Intervals>(context, input),
+        payments::Startup::ID => invoke_read::<payments::Startup>(context, input),
+        roots::Part::ID => invoke_read::<roots::Part>(context, input),
+        roots::Lookup::ID => invoke_read::<roots::Lookup>(context, input),
+        #[cfg(test)]
+        payload::Steps::ID => invoke_read::<payload::Steps>(context, input),
+        payload::Page::ID => invoke_read::<payload::Page>(context, input),
+        payload::Linked::ID => invoke_read::<payload::Linked>(context, input),
+        payload::Equivalent::ID => invoke_read::<payload::Equivalent>(context, input),
+        assets::Objects::ID => invoke_read::<assets::Objects>(context, input),
+        assets::Equivalent::ID => invoke_read::<assets::Equivalent>(context, input),
+        payload::AppliedRoot::ID => invoke_read::<payload::AppliedRoot>(context, input),
+        payload::Pending::ID => invoke_read::<payload::Pending>(context, input),
+        payload::Clocks::ID => invoke_read::<payload::Clocks>(context, input),
+        payload::Heads::ID => invoke_read::<payload::Heads>(context, input),
+        publication::Imported::ID => invoke_read::<publication::Imported>(context, input),
+        publication::Manifest::ID => invoke_read::<publication::Manifest>(context, input),
+        publication::Contents::ID => invoke_read::<publication::Contents>(context, input),
+        publication::Lookup::ID => invoke_read::<publication::Lookup>(context, input),
+        publication::Position::ID => invoke_read::<publication::Position>(context, input),
         physical::Balance::ID => invoke_read::<physical::Balance>(context, input),
         physical::Pending::ID => invoke_read::<physical::Pending>(context, input),
         physical::Held::ID => invoke_read::<physical::Held>(context, input),
@@ -273,6 +315,27 @@ pub(in crate::cells) fn dispatch_mutation(
         lfs::Age::ID => invoke_mutation::<lfs::Age>(context, input),
         lfs::Expire::ID => invoke_mutation::<lfs::Expire>(context, input),
         physical::SetLimit::ID => invoke_mutation::<physical::SetLimit>(context, input),
+        #[cfg(test)]
+        publication::Backdate::ID => invoke_mutation::<publication::Backdate>(context, input),
+        publication::FinishImport::ID => {
+            invoke_mutation::<publication::FinishImport>(context, input)
+        }
+        assets::Capture::ID => invoke_mutation::<assets::Capture>(context, input),
+        assets::Seed::ID => invoke_mutation::<assets::Seed>(context, input),
+        assets::Apply::ID => invoke_mutation::<assets::Apply>(context, input),
+        roots::Stage::ID => invoke_mutation::<roots::Stage>(context, input),
+        roots::Prepare::ID => invoke_mutation::<roots::Prepare>(context, input),
+        roots::Resolve::ID => invoke_mutation::<roots::Resolve>(context, input),
+        payload::Stage::ID => invoke_mutation::<payload::Stage>(context, input),
+        payload::Begin::ID => invoke_mutation::<payload::Begin>(context, input),
+        payload::Publish::ID => invoke_mutation::<payload::Publish>(context, input),
+        payload::Fork::ID => invoke_mutation::<payload::Fork>(context, input),
+        payload::Import::ID => invoke_mutation::<payload::Import>(context, input),
+        assets::Fork::ID => invoke_mutation::<assets::Fork>(context, input),
+        payload::SaveHeads::ID => invoke_mutation::<payload::SaveHeads>(context, input),
+        publication::Stage::ID => invoke_mutation::<publication::Stage>(context, input),
+        publication::Seal::ID => invoke_mutation::<publication::Seal>(context, input),
+        publication::Record::ID => invoke_mutation::<publication::Record>(context, input),
         physical::Apply::ID => invoke_mutation::<physical::Apply>(context, input),
         physical::Transfer::ID => invoke_mutation::<physical::Transfer>(context, input),
         #[cfg(test)]

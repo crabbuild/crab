@@ -481,14 +481,23 @@ async fn exercise_retired_payloads(
         baseline().await.unwrap(),
         (capture, (history.len() + 1) as i32, true)
     );
-    let usage: Vec<(String, i64, i64)> = sqlx_core::query_as::query_as(
-        "SELECT family, count(*), sum(payload_bytes)::bigint
-           FROM crab_billing_payload_objects WHERE baseline = $1 GROUP BY family ORDER BY family",
-    )
-    .bind(capture)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::payload::View;
+    let inventory = billing
+        .payload_objects(capture, View::Captured)
+        .await
+        .unwrap();
+    let mut summary = std::collections::BTreeMap::new();
+    for row in &inventory {
+        let entry = summary
+            .entry(row.metadata.family.clone())
+            .or_insert((0_i64, 0_i64));
+        entry.0 += 1;
+        entry.1 += row.metadata.payload;
+    }
+    let usage: Vec<_> = summary
+        .into_iter()
+        .map(|(name, (count, size))| (name, count, size))
+        .collect();
     let [git, lfs, xet] = usage.as_slice() else {
         panic!("expected Git, Xet, and LFS physical payloads: {usage:?}");
     };
@@ -496,9 +505,12 @@ async fn exercise_retired_payloads(
     assert!(git.1 > 0 && git.2 > 0);
     assert_eq!(lfs, &("lfs".into(), 2, (body.len() + live.len()) as i64));
     assert_eq!(xet, &("xet".into(), expected_xet_count, expected_xet_bytes));
-    let key: String = query_scalar(
-        "SELECT object_key FROM crab_billing_payload_objects WHERE baseline = $1 AND family = 'lfs' AND payload_bytes=$2",
-    ).bind(capture).bind(body.len() as i64).fetch_one(&billing.pool).await.unwrap();
+    let key = inventory
+        .iter()
+        .find(|r| r.metadata.family == "lfs" && r.metadata.payload == body.len() as i64)
+        .unwrap()
+        .object_key
+        .clone();
     assert_eq!(
         key,
         crab_lfs::LfsObjectStore::object_path_for_prefix(layout.repo_prefix(), &oid).to_string()
@@ -601,29 +613,27 @@ async fn exercise_retired_payloads(
     .await
     .unwrap();
 
-    let interval = || {
-        sqlx_core::query_as::query_as::<_, (i64, Option<i64>)>(
-            "SELECT opened_sequence, closed_sequence FROM crab_billing_payload_intervals
-             WHERE baseline = $1 AND object_key = $2",
-        )
-        .bind(capture)
-        .bind(&key)
-        .fetch_one(&billing.pool)
+    let interval = async || {
+        let rows = billing
+            .payload_objects(capture, View::Cut(i64::MAX))
+            .await
+            .unwrap();
+        let row = rows.iter().find(|o| o.object_key == key).unwrap();
+        (row.opened, row.closed)
     };
-    assert_eq!(interval().await.unwrap(), (0, None));
+    assert_eq!(interval().await, (0, None));
     for _ in 0..2 {
         billing
             .capture_retained_payloads(&h.server, &repository, &cancel)
             .await
             .unwrap();
-        let steps: Vec<(i64, String, bool)> = sqlx_core::query_as::query_as(
-            "SELECT step, after_digest, applied FROM crab_billing_payload_steps
-             WHERE baseline = $1 AND source = 'root' ORDER BY step",
-        )
-        .bind(capture)
-        .fetch_all(&billing.pool)
-        .await
-        .unwrap();
+        let steps = billing
+            .payload_steps(capture)
+            .await
+            .into_iter()
+            .filter(|(s, _)| s.source == "root")
+            .map(|(s, ok)| (s.step, s.after_digest, ok))
+            .collect::<Vec<_>>();
         assert_eq!(
             steps,
             [
@@ -632,7 +642,7 @@ async fn exercise_retired_payloads(
                 (3, released_digest.clone(), true),
             ]
         );
-        assert_eq!(interval().await.unwrap(), (0, Some(2)));
+        assert_eq!(interval().await, (0, Some(2)));
     }
     let retained_sources = || async {
         crab_metadata::capsule_protocol::load_retained_capsule_sources(
@@ -734,8 +744,11 @@ async fn exercise_retired_payloads(
             .unwrap()
             .certified
     );
-    let encoded: i64 = query_scalar("SELECT SUM(encoded_bytes)::bigint FROM crab_billing_payload_objects WHERE baseline=$1 AND capture_sequence=0")
-        .bind(capture).fetch_one(&billing.pool).await.unwrap();
+    let encoded: i64 = inventory
+        .iter()
+        .filter(|o| o.opened == 0)
+        .map(|r| r.metadata.encoded)
+        .sum();
     let retained = certificate(billing, organization, prior.start, "retention")
         .await
         .0;
@@ -1097,41 +1110,67 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
                   (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,head_sequence,completed_at)
                VALUES ($1,$2,$3,1,1,$4,'fixture',0,to_timestamp($5))")
             .bind(a).bind(repo).bind(payer).bind(namespace).bind(period.start).execute(&billing.pool).await.unwrap();
-        query("INSERT INTO crab_billing_asset_projections (baseline,sequence,digest) VALUES ($1,$2,$3)")
-            .bind(a).bind(asset_tip).bind((!payload).then_some(asset_receipt.as_str())).execute(&billing.pool).await.unwrap();
+        let mut intervals = Vec::new();
         let encoded = (1250 * GIB) as i64;
         if payload {
-            query("INSERT INTO crab_billing_payload_objects
-                      (baseline,capture_sequence,object_key,family,payload_bytes,encoded_bytes,provider_etag,provider_last_modified_ms)
-                   VALUES ($1,0,'fixture/object','xet',$2,$2,'immutable',17)")
-                .bind(p).bind(encoded).execute(&billing.pool).await.unwrap();
-            query(
-                "INSERT INTO crab_billing_payload_intervals (baseline,object_key,opened_sequence)
-                   VALUES ($1,'fixture/object',0)",
-            )
-            .bind(p)
-            .execute(&billing.pool)
-            .await
-            .unwrap();
+            use crate::cells::billing::payload::{Metadata, Stage};
+            let object = Metadata {
+                family: "xet".into(),
+                payload: encoded,
+                encoded,
+                etag: Some("immutable".into()),
+                version: None,
+                modified_ms: 17,
+            };
+            let page = (p, 0, vec![("fixture/object".into(), object)]);
+            assert!(
+                crate::billing::write::<Stage>(&billing.cells, page)
+                    .await
+                    .unwrap()
+                    .output
+            );
         } else {
-            query("INSERT INTO crab_billing_asset_projected_objects
-                      (baseline,object_key,sha256,encoded_bytes,provider_etag,provider_last_modified_ms)
-                   VALUES ($1,'fixture/object',repeat('d',64),$2,'immutable',17)")
-                .bind(a).bind(encoded).execute(&billing.pool).await.unwrap();
-            query(
-                "INSERT INTO crab_billing_asset_receipts (repository,sequence,digest,receipt)
-                   VALUES ($1,1,$2,jsonb_build_object('recorded_at_ms',$3::bigint))",
+            use crate::cells::billing::assets::{Capture, Evidence};
+            let receipt = serde_json::json!({"sequence":1,"recorded_at_ms":period.start*1000+1000});
+            let e = Evidence {
+                sequence: 1,
+                digest: asset_receipt.clone(),
+                receipt,
+                observed_ms: None,
+            };
+            assert!(
+                crate::billing::write::<Capture>(&billing.cells, (repo, None, vec![e]))
+                    .await
+                    .unwrap()
+                    .output
+            );
+            use crate::cells::billing::assets::{Interval, Metadata};
+            let metadata = Metadata {
+                sha256: "d".repeat(64),
+                encoded_bytes: encoded,
+                provider_etag: Some("immutable".into()),
+                provider_version: None,
+                provider_last_modified_ms: 17,
+            };
+            for (reference, opened_sequence) in [("first", 0), ("second", 1)] {
+                intervals.push(Interval {
+                    reference: reference.into(),
+                    object_key: "fixture/object".into(),
+                    metadata: metadata.clone(),
+                    opened_sequence,
+                    closed_sequence: None,
+                });
+            }
+        }
+        billing.publish_payload(p, None, 0).await.unwrap();
+        billing
+            .save_assets(
+                a,
+                intervals,
+                Some((asset_tip, (!payload).then(|| asset_receipt.clone()))),
             )
-            .bind(repo)
-            .bind(&asset_receipt)
-            .bind(period.start * 1000 + 1000)
-            .execute(&billing.pool)
             .await
             .unwrap();
-            query("INSERT INTO crab_billing_asset_intervals (baseline,reference,object_key,opened_sequence)
-                   VALUES ($1,'first','fixture/object',0), ($1,'second','fixture/object',1)")
-                .bind(a).execute(&billing.pool).await.unwrap();
-        }
         let clocks = if payload {
             vec![]
         } else {
@@ -2193,7 +2232,6 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
         prepare_coordinated_publication,
     };
     use object_store::memory::InMemory;
-    use sqlx_core::query_as::query_as;
 
     let repository = target.repository;
     let layout = StoreLayout::new(
@@ -2268,15 +2306,21 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
         .await
         .unwrap();
 
-    let stored: (String, Option<String>, Option<String>, i64, i64) = query_as(
-        "SELECT activation, provider_version, provider_etag, provider_last_modified_ms,
-            marker_last_modified_ms FROM crab_billing_git_activations
-         WHERE repository = $1 AND sequence = 1",
-    )
-    .bind(repository)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let (_, Some(observed)) = billing
+        .read::<crate::cells::billing::publication::Lookup>((repository, 1))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("missing activation")
+    };
+    let stored = (
+        observed.activation,
+        observed.version,
+        observed.etag,
+        observed.modified_ms,
+        observed.marker_ms,
+    );
     assert_eq!(
         stored,
         (
@@ -2288,21 +2332,14 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
         )
     );
 
-    let (root, ref_count, head): (Vec<u8>, i32, Vec<u8>) = query_as(
-        "SELECT frontier.root_record, frontier.ref_count, head.head_record
-         FROM crab_billing_git_frontiers frontier
-         JOIN crab_billing_git_frontier_heads head USING (repository, activation)
-         WHERE frontier.repository = $1 AND frontier.activation = $2
-             AND head.ref_name = 'refs/heads/main'",
-    )
-    .bind(repository)
-    .bind(activation)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let frontier = billing.publication(repository, 1).await.unwrap().unwrap();
+    let root = frontier.root_record;
+    let ref_count = frontier.heads.len();
+    let (name, head) = &frontier.heads[0];
+    assert_eq!(name, "refs/heads/main");
     assert_eq!(root.as_slice(), base.record().bytes().as_ref());
     assert_eq!(ref_count, 1);
-    let head = CapsuleRefHead::decode(&head).unwrap();
+    let head = CapsuleRefHead::decode(head).unwrap();
     assert_eq!(head.prepared_activation_id(), Some(activation));
     assert_eq!(head.visible(&BTreeSet::new()).oid(), None);
     let committed = BTreeSet::from([activation.to_owned()]);
