@@ -383,15 +383,13 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
         .await;
     browser.sign_in().await;
     browser.run(&["wait", "--text", "Ship the release"]).await;
-    browser
-        .run(&["click", "details.linked-work > summary"])
-        .await;
     let click = async |name: &str| {
         browser.run(&["wait", "--text", name]).await;
         browser
             .run(&["find", "role", "button", "click", "--name", name, "--exact"])
             .await;
     };
+    click("Issue dependencies").await;
     click("Add blocker").await;
     browser
         .run(&[
@@ -419,15 +417,14 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
         ])
         .await;
     click("Add dependency").await;
-    browser
-        .run(&["wait", "--fn", "!document.querySelector('[role=dialog]')"])
-        .await;
+    let closed = "!document.querySelector('[role=dialog]')";
+    browser.run(&["wait", "--fn", closed]).await;
+    let blocked_badge = "Array.from(document.querySelectorAll('[data-slot=badge]')).some(e => e.textContent.trim() === 'Blocked')";
+    browser.run(&["wait", "--fn", blocked_badge]).await;
     assert_eq!(
         h.json(BLOCKED, &bob).await["items"][0]["work"]["title"],
         "Prepare release notes"
     );
-    let blocked_badge = "Array.from(document.querySelectorAll('[data-slot=badge]')).some(e => e.textContent.trim() === 'Blocked')";
-    browser.run(&["wait", "--fn", blocked_badge]).await;
     let list = format!("{}/team/private/issues", h.origin);
     browser.run(&["open", &list]).await;
     browser.run(&["wait", "--fn", blocked_badge]).await;
@@ -440,12 +437,13 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
     browser
         .run(&["wait", "--text", "Prepare release notes"])
         .await;
-    browser
-        .run(&["click", "details.linked-work > summary"])
-        .await;
+    click("Issue dependencies").await;
     let remove = "[aria-label='Remove dependency #1']";
     browser.run(&["wait", remove]).await;
     browser.run(&["click", remove]).await;
+    // The detail refresh unmounts the popover. Reopen it to check the saved edge list.
+    browser.run(&["wait", "--fn", closed]).await;
+    click("Issue dependencies").await;
     browser
         .run(&[
             "wait",
