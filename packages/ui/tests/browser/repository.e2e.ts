@@ -4502,6 +4502,61 @@ test("mobile SQL schema fits long column names and types without horizontal scro
   );
 });
 
+test("SQL charts and exports keep adjacent large integer IDs distinct across engines", async ({
+  page,
+}) => {
+  const SQL = await initSqlJs();
+  const db = new SQL.Database();
+  db.run("CREATE TABLE data(n INTEGER); INSERT INTO data VALUES(1)");
+  const sqlite = db.export();
+  db.close();
+  await routePreviewFiles(page, {
+    "ids.csv": { text: null, bytes: strToU8("n\n1\n") },
+    "ids.sqlite": { text: null, bytes: sqlite },
+  });
+  const ids = ["9007199254740992", "9007199254740993"];
+  for (const extension of ["csv", "sqlite"]) {
+    await page.goto(`/team/project/blob/main/ids.${extension}`);
+    const bench = page.getByRole("region", {
+      name: `ids.${extension} query workbench`,
+    });
+    await expect(
+      bench.getByRole("table", { name: "Query results" }),
+    ).toBeVisible();
+    await bench
+      .getByRole("textbox", { name: "SQL query" })
+      .fill(
+        "SELECT 9007199254740992 AS id, 12 AS n UNION ALL SELECT 9007199254740993, 8",
+      );
+    await bench.getByRole("button", { name: "Run query" }).click();
+    for (const name of ids)
+      await expect(
+        bench.getByRole("cell", { name, exact: true }),
+      ).toBeVisible();
+    const done = page.waitForEvent("download");
+    await bench
+      .getByRole("button", { name: "Download query result as JSON" })
+      .click();
+    const file = await done;
+    expect(JSON.parse(await readFile(await file.path(), "utf8"))).toEqual([
+      { id: ids[0], n: 12 },
+      { id: ids[1], n: 8 },
+    ]);
+    await bench.getByRole("button", { name: "Chart", exact: true }).click();
+    await expect(bench.getByText(/Large integers in id/)).toBeVisible();
+    await expect(
+      bench.getByRole("combobox", { name: "Value", exact: true }),
+    ).toHaveText("n");
+    await bench.getByText("Chart data", { exact: true }).click();
+    const values = bench.getByRole("region", { name: "Chart values" });
+    for (const name of ids)
+      await expect(
+        values.getByRole("cell", { name, exact: true }),
+      ).toBeVisible();
+    await bench.getByRole("button", { name: "Table", exact: true }).click();
+  }
+});
+
 test("Explain preserves query plans and the compact SQL header across engines", async ({
   page,
 }) => {
@@ -4603,6 +4658,11 @@ test("Explain preserves query plans and the compact SQL header across engines", 
       "Query did not run",
     );
     await expect(plan).toBeVisible();
+    await expect(workbench.getByText(/Showing an earlier plan/)).toBeVisible();
+    await workbench.getByRole("button", { name: "Restore SQL" }).click();
+    await expect(editor).toHaveText(join);
+    await expect(workbench.getByRole("alert")).toHaveCount(0);
+    await expect(workbench.getByText("SQL edited.")).toHaveCount(0);
     await workbench
       .getByRole("button", { name: "Count rows", exact: true })
       .click();
@@ -7205,7 +7265,7 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
   await expect(studio.getByRole("cell", { name: "Spanish" })).toBeVisible();
 });
 
-async function routeSurvey(page: Page) {
+async function routeSurvey(page: Page, viewer = false) {
   await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
     route.fulfill({
       json: {
@@ -7214,7 +7274,7 @@ async function routeSurvey(page: Page) {
           {
             config: "survey",
             split: "train",
-            viewer: false,
+            viewer,
             files: ["survey.csv"],
           },
         ],
@@ -7230,6 +7290,94 @@ async function routeSurvey(page: Page) {
     },
   });
 }
+
+test("Data Studio warns when storage is blocked and still runs the SQL draft", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "sessionStorage", {
+      get() {
+        throw new DOMException("Blocked", "SecurityError");
+      },
+    });
+  });
+  await routeSurvey(page);
+  await page.goto(
+    "/team/project/datasets/main?config=survey&split=train&panel=sql",
+  );
+  const bench = page.getByRole("region", {
+    name: "SQL workbench",
+    exact: true,
+  });
+  await expect(
+    bench.getByRole("table", { name: "Query results" }),
+  ).toBeVisible();
+  await bench
+    .getByRole("textbox", { name: "SQL query" })
+    .fill("SELECT 42 AS answer");
+  await expect(bench.getByText(/Draft could not be saved/)).toBeVisible();
+  await bench.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    bench.getByRole("cell", { name: "42", exact: true }),
+  ).toBeVisible();
+  await expect(bench.getByText("SQL edited.")).toHaveCount(0);
+});
+
+test("Data Studio recovers SQL drafts after panel changes and reloads without running them", async ({
+  page,
+}) => {
+  await routeSurvey(page, true);
+  await page.route(/datasets\/(profile|index)\?/, (route) =>
+    route.fulfill({
+      json: {
+        state: "ready",
+        commit: oid,
+        config: "survey",
+        split: "train",
+        columns: [],
+        rows: 3,
+      },
+    }),
+  );
+  const url = "/team/project/datasets/main?config=survey&split=train&panel=sql";
+  await page.goto(url);
+  const bench = page.getByRole("region", {
+    name: "SQL workbench",
+    exact: true,
+  });
+  const editor = bench.getByRole("textbox", { name: "SQL query" });
+  const table = bench.getByRole("table", { name: "Query results" });
+  const restore = bench.getByRole("button", { name: "Restore SQL" });
+  await expect(table).toBeVisible();
+  const draft = "SELECT 1234 AS unsaved";
+  await editor.fill(draft);
+  await expect(bench.getByText("SQL edited.")).toBeVisible();
+  await restore.click();
+  await expect(editor).toContainText("LIMIT 100");
+  await expect(restore).toHaveCount(0);
+  await editor.fill(draft);
+  await page.getByRole("link", { name: "Profile", exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await page.getByRole("link", { name: "SQL workbench", exact: true }).click();
+  await expect(bench.getByText("Ready to run")).toBeVisible();
+  await expect(editor).toHaveText(draft);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await expect(bench.getByText("Ready to run")).toBeVisible();
+  await expect(bench.getByText("Draft restored.")).toBeVisible();
+  await expect(table).toHaveCount(0);
+  await page.goto(url + "&sql=SELECT+42+AS+shared");
+  await expect(editor).toHaveText("SELECT 42 AS shared");
+  await expect(bench.getByText("Ready to run")).toBeVisible();
+  await page.goto(url);
+  await expect(editor).toHaveText(draft);
+  await bench.getByRole("button", { name: "Run query" }).click();
+  await expect(table.getByRole("cell", { name: "1234" })).toBeVisible();
+  await expect(bench.getByText("Draft restored.")).toHaveCount(0);
+  await bench.getByRole("button", { name: "Sample rows" }).click();
+  await page.reload();
+  await expect(table.getByText("Reef")).toBeVisible();
+});
 
 test("Data Studio shares a completed SQL chart with a fresh browser and saves the same view", async ({
   page,
@@ -7376,6 +7524,9 @@ test("Data Studio remembers desktop and mobile SQL layouts across datasets and r
   await expect(schema.getByTitle("Insert site into the query")).toBeVisible();
   await showChart.click();
   await expect(chart).toBeVisible();
+  const editor = page.getByRole("textbox", { name: "SQL query" });
+  await editor.fill("SELECT site FROM data");
+  await expect(page.getByText("SQL edited.")).toBeVisible();
   await page.getByRole("combobox", { name: "Configuration" }).click();
   await page.getByRole("option", { name: "scores" }).click();
   const score = schema.getByTitle("Insert score into the query");
@@ -7398,6 +7549,10 @@ test("Data Studio remembers desktop and mobile SQL layouts across datasets and r
   await expect(chart).toBeVisible();
   await page.setViewportSize(mobile);
   await expect(table).toBeVisible();
+  await page.getByRole("combobox", { name: "Configuration" }).click();
+  await page.getByRole("option", { name: "visits" }).click();
+  await expect(editor).toHaveText("SELECT site FROM data");
+  await expect(page.getByText("Draft restored.")).toBeVisible();
 });
 
 test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file", async ({
@@ -7596,6 +7751,11 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
     sqliteWorkbench.getByRole("cell", { name: "sqlite-run" }),
   ).toBeVisible();
   await expectNoAccessibilityViolations(page);
+  const sql = sqliteWorkbench.getByRole("textbox", { name: "SQL query" });
+  await sql.fill("SELECT run FROM runs");
+  await page.reload();
+  await expect(sql).toHaveText("SELECT run FROM runs");
+  await expect(sqliteWorkbench.getByText("Draft restored.")).toBeVisible();
 });
 
 test("a signed-out Data Studio visitor can browse nested files without a manifest", async ({
@@ -11777,6 +11937,16 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   );
   await studio.getByRole("button", { name: "Run in background" }).click();
   await expect(studio.getByText("background_count")).toBeVisible();
+  await studio
+    .getByRole("textbox", { name: "Server SQL" })
+    .fill("SELECT MAX(key) FROM data");
+  await page.reload();
+  await studio.getByText("Server SQL · Whole-split counts").click();
+  await expect(studio.getByText("background_count")).toBeVisible();
+  await expect(studio.getByText("SQL edited.")).toBeVisible();
+  await expect(
+    studio.getByRole("checkbox", { name: /Scan entire split/ }),
+  ).not.toBeChecked();
   await studio.getByRole("button", { name: "Columns (2)" }).click();
   await page.getByRole("checkbox", { name: "label" }).uncheck();
   await page.keyboard.press("Escape");
@@ -11877,6 +12047,16 @@ test("Data Studio seeks by row and runs revision-pinned server counts on a colum
   await page.getByText("Server SQL · Whole-split counts").click();
   await page.getByRole("button", { name: "Run on server" }).click();
   await expect(page.getByRole("cell", { name: "432,101,963" })).toBeVisible();
+  const editor = page.getByRole("textbox", { name: "Server SQL" });
+  const draft = "SELECT MAX(score) FROM data";
+  await editor.fill(draft);
+  await page.getByRole("button", { name: "Restore SQL" }).click();
+  await expect(editor).toHaveValue("SELECT count(*) AS rows FROM data");
+  await editor.fill(draft);
+  await page.reload();
+  await page.getByText("Server SQL · Whole-split counts").click();
+  await expect(editor).toHaveValue(draft);
+  await expect(page.getByText("Draft restored.")).toBeVisible();
 });
 
 test("Data Studio shares a filtered view, a source row and a pinned Hub example", async ({

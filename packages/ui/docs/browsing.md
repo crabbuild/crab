@@ -147,10 +147,23 @@ schema visibility and the **Table** or **Chart** choice separately for each
 layout across datasets, query runs and page reloads. **Explain** shows the
 query plan without changing your result preference.
 
+Data Studio keeps SQL drafts in this browser tab across reloads and panel
+changes. Each account, repository, commit, split or file and SQL engine has
+its own draft. Shared links open their own SQL first. Review a restored draft
+before running it. In Browser SQL, choose **Sample rows** for the default
+relation to clear the draft.
+
+**SQL edited** means the visible results or plan came from different SQL.
+**Restore SQL** brings back the query that produced them without running it.
+Charts and downloads still use the visible result until a new query succeeds.
+
 **Search loaded rows** filters the completed result across all pages without
 rerunning SQL. Table and Chart share the search and sort order. Switching
 views keeps your table page and chart settings. A new result resets them.
 The chart reports how many matching rows it could plot and how many it omitted.
+Integers outside ±9,007,199,254,740,991 stay exact as text in Browser SQL
+tables and downloads. Use those columns as labels. Charts exclude them from
+numeric axes and warn when an aggregation exceeds the safe integer range.
 
 With a search active, **CSV** and **JSON** let you download the filtered rows
 or all loaded rows in table order. With no search, both download all loaded

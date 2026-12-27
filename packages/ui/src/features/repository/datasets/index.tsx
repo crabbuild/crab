@@ -76,12 +76,18 @@ type Address = { repo: Repository; rev: string };
 type StudioLink = (selection?: Record<string, string | undefined>) => string;
 
 function DatasetFiles({
+  account,
   repo,
   rev,
   folder,
   file,
   href,
-}: Address & { folder: string; file?: string; href: StudioLink }) {
+}: Address & {
+  account: string | null;
+  folder: string;
+  file?: string;
+  href: StudioLink;
+}) {
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const tree = useRequest<Page<Entry>>(
     endpoint(repo, "tree", {
@@ -92,6 +98,7 @@ function DatasetFiles({
     }),
     repo.id,
   );
+  const historyId = JSON.stringify([repo.id, rev, file, account]);
   const selectedFiles = useMemo(() => (file ? [file] : []), [file]);
   return (
     <>
@@ -194,12 +201,12 @@ function DatasetFiles({
             </Button>
           </div>
           <DatasetWorkbench
-            key={file}
+            key={historyId}
             repo={repo}
             rev={rev}
             files={selectedFiles}
             name={displayHex(file)}
-            historyId={JSON.stringify([repo.id, rev, file])}
+            historyId={historyId}
           />
         </section>
       )}
@@ -914,6 +921,7 @@ export default function RepositoryDatasets({
         <>
           {browsing ? (
             <DatasetFiles
+              account={account}
               key={folder}
               repo={repo}
               rev={commit}
