@@ -82,7 +82,27 @@ pub(super) fn refresh(context: &Transaction<'_>, subject: Subject) -> crate::cel
     // contentless-delete avoids triggers that require trusted-schema access.
     // Reviewer rows attach to canonical PRs and survive this replacement.
     // Tying them to these disposable documents would erase review relationships.
-    remove(context, id)?;
+    let reuse_text = subject.kind == SubjectKind::Issue
+        && !context
+            .query(
+                "SELECT 1 FROM discussion_index WHERE rowid=? AND title=? AND body=?",
+                &[
+                    integer(id)?,
+                    SqlValue::Text(title.clone()),
+                    SqlValue::Text(body.clone()),
+                ],
+            )?
+            .rows
+            .is_empty();
+    if reuse_text {
+        // FTS is contentless and independent of the disposable metadata rows.
+        context.query(
+            "DELETE FROM discussion_index WHERE rowid=?",
+            &[integer(id)?],
+        )?;
+    } else {
+        remove(context, id)?;
+    }
     context.sql(&SqlBatch { statements: vec![statement(
         "INSERT INTO discussion_index(rowid, kind, number, state, draft, created_at_ms, updated_at_ms, title, body, comments, reactions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         vec![integer(id)?, SqlValue::Integer(kind(subject.kind)), integer(subject.number)?, integer(state)?, SqlValue::Integer(i64::from(draft)), integer(created)?, integer(updated)?, SqlValue::Text(title.clone()), SqlValue::Text(body.clone()), integer(comments)?, integer(total)?],
@@ -145,10 +165,51 @@ pub(super) fn refresh(context: &Transaction<'_>, subject: Subject) -> crate::cel
             ],
         ));
     }
-    statements.push(statement(
-        "INSERT INTO discussion_fts(rowid, title, body) VALUES (?, ?, ?)",
-        vec![integer(id)?, SqlValue::Text(title), SqlValue::Text(body)],
-    ));
+    if !reuse_text {
+        statements.push(statement(
+            "INSERT INTO discussion_fts(rowid, title, body) VALUES (?, ?, ?)",
+            vec![integer(id)?, SqlValue::Text(title), SqlValue::Text(body)],
+        ));
+    }
     context.sql(&SqlBatch { statements })?;
     Ok(())
+}
+
+pub(in crate::cells::repository) fn issue_reaction(
+    context: &Transaction<'_>,
+    number: u64,
+    reaction: reactions::Kind,
+    count: u64,
+) -> crate::cells::Result<()> {
+    let id = integer(rowid(Subject {
+        kind: SubjectKind::Issue,
+        number,
+    }))?;
+    let key = SqlValue::Text(reaction.key().into());
+    if count == 0 {
+        context.query(
+            "DELETE FROM discussion_index_reaction_counts WHERE document=? AND kind=?",
+            &[id.clone(), key],
+        )?;
+    } else {
+        context.query(
+            "INSERT INTO discussion_index_reaction_counts(document,kind,count) VALUES (?,?,?)
+             ON CONFLICT(document,kind) DO UPDATE SET count=excluded.count",
+            &[id.clone(), key, integer(count)?],
+        )?;
+    }
+    // Sum at most eight projected kinds. No issue body, comments or unrelated
+    // metadata enter this mutation, and a missing document must abort it.
+    let changed = context.query(
+        "UPDATE discussion_index SET reactions=(
+           SELECT COALESCE(SUM(count),0) FROM discussion_index_reaction_counts WHERE document=?1
+         ) WHERE rowid=?1",
+        &[id],
+    )?;
+    if changed.rows_affected != 1 {
+        return Err(crate::cells::Error::Invalid(
+            "indexed reaction target is missing",
+        ));
+    }
+    invalidate_cursors(context)
 }
