@@ -11,7 +11,7 @@ import {
   type Shared,
   type compareRows,
 } from "./table-diff";
-import { queryId } from "./table-query";
+import { confirmBackground, queryId } from "./table-query";
 import type { TableSource } from "./table-rows";
 
 export const stages = {
@@ -24,6 +24,7 @@ export type Progress = {
   stage: keyof typeof stages;
   groups: number;
   bytes: number;
+  reconnecting?: boolean;
 };
 type Row = [number, string[], [number, string | null, string | null][]];
 const kinds = ["Added", "Removed", "Modified"] as const;
@@ -50,6 +51,7 @@ export function savedComparison(run: IcebergRun) {
   return {
     id: run.request_id,
     run: run.id,
+    state: run.state,
     keys: spec.keys,
     table: a.table,
     namespace: a.namespace.join("."),
@@ -146,7 +148,7 @@ export async function serverComparison(
   try {
     let result;
     if (!saved) {
-      const response = await lifetime.fetch(path, {
+      const pending = lifetime.fetch(path, {
         method: "POST",
         signal,
         headers: { ...writeHeaders, "Content-Type": "application/json" },
@@ -160,17 +162,39 @@ export async function serverComparison(
           keys: keys.map((k) => k.id),
         }),
       });
-      result = await body(response, lifetime);
-      if (background) {
-        if (response.status !== 202 || typeof result?.id !== "string")
-          throw new Error("Check history to confirm submission.");
-        run = result.id;
-      }
+      if (background)
+        run = await confirmBackground(
+          "Comparison",
+          repo,
+          id,
+          pending,
+          signal,
+          lifetime,
+        );
+      else result = await body(await pending, lifetime);
     }
     if (background) {
+      let misses = 0;
+      let last: Progress = { stage: "queued", groups: 0, bytes: 0 };
       while (true) {
         signal.throwIfAborted();
-        const response = await lifetime.fetch(job(), { signal, headers });
+        const response = await lifetime
+          .fetch(job(), { signal, headers })
+          .catch(() => undefined);
+        signal.throwIfAborted();
+        lifetime.check();
+        if (!response || response.status >= 500) {
+          if (++misses > 2)
+            throw new Error(
+              "Lost contact with the server. Open Saved comparisons to check this run before starting another.",
+            );
+          progress({ ...last, reconnecting: true });
+          await new Promise((resolve) =>
+            window.setTimeout(resolve, 1500 * misses),
+          );
+          continue;
+        }
+        misses = 0;
         result = await body(response, lifetime);
         if (result?.id !== id) throw new Error("Unexpected comparison ID.");
         if (result.counts) break;
@@ -180,7 +204,8 @@ export async function serverComparison(
           !valid(result.groups)
         )
           throw new Error("Invalid comparison progress.");
-        progress(result);
+        last = result;
+        progress(last);
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
       }
     }
@@ -247,11 +272,27 @@ export async function serverComparison(
         endpoint(repo, "tables/compare", { id, run, download: "true" }),
         { headers, signal },
       );
-      if (!response.ok)
+      if (
+        !response.ok ||
+        response.headers.get("content-type")?.split(";")[0] !==
+          "application/x-ndjson"
+      )
         throw new Error(
           "Download unavailable. Reopen the comparison and try again.",
         );
-      const blob = await lifetime.read(() => response.blob());
+      // Each change ends with a newline, even the last one. A proxy can
+      // truncate an export at a row boundary and still return valid NDJSON.
+      const bytes = new Uint8Array(
+        await lifetime.read(() => response.arrayBuffer()),
+      );
+      let lines = 0;
+      for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lines++;
+      if (
+        lines !== counts.Added + counts.Removed + counts.Modified ||
+        (bytes.length && bytes.at(-1) !== 10)
+      )
+        throw new Error("Incomplete comparison export. Retry the download.");
+      const blob = new Blob([bytes], { type: "application/x-ndjson" });
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = table + "-changes.ndjson";

@@ -282,6 +282,10 @@ changes at a time. Filter by change type without repeating the scan.
 Foreground pages expire after five minutes. Select **Run in background**
 to retain the comparison. Navigate away, reopen **Saved comparisons** and
 verify the last page and **Download changes** without a second scan.
+The download includes every change, even when a filter is active. Retry a
+truncated download from the same result. After a worker interruption, check
+the pinned versions and ordered key before selecting **Retry comparison**.
+This creates a new run and keeps the interrupted receipt.
 
 In a PR, expand **Iceberg table changes** to check field IDs, renames and
 snapshot totals. Choose **Check impact** to inspect the team library. Choose

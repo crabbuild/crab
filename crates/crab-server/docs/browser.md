@@ -447,12 +447,17 @@ Server comparisons default to a 45-second deadline and 1 GiB of reads per
 version. **Run in background** allows 12 minutes and 4 GiB per version with
 the same native worker memory and spill limits. After admission, leave the
 page and use **Saved comparisons** to track progress or open a result.
+If the server becomes unreachable, Tables retries the status read twice.
+If a worker was interrupted, **Retry comparison** starts a new background
+scan with the original commits, snapshots and ordered key. Review these
+inputs before retrying. The earlier receipt stays in history.
 Results must fit 250,000 changes, 16 MiB total and 64 KiB per change.
 Exceeding a limit fails the comparison without publishing partial counts.
 **Cancel** requests cancellation. Keep **Compare** open for foreground work.
 Filtered pages contain up to 25 changes each. Foreground results expire
 after five minutes or a restart. **New comparison** releases the foreground
 result. **Download changes** saves [all changes as NDJSON](../../../crab/docs/architecture/iceberg-query.md#server-row-comparison).
+An incomplete download can be retried without running another scan.
 
 Expand **Iceberg table changes** in a file diff to inspect schema changes.
 Same-repository PRs with compute access also offer **Rows** and **Quality**.
@@ -491,8 +496,10 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   includes network transfer and decoding. Chart the result or export CSV or
   JSON. **Stop query** aborts the request. A retry starts a fresh execution.
 - **Run in background** submits the same pinned inputs. You can leave the
-  page after acknowledgement. Open **Query history** and choose **Refresh
-  history** to see status, commit, input snapshots, scan bytes and retained
+  page after acknowledgement. If the reply is lost, Tables checks private
+  history for the original SQL or comparison request. Check for the run
+  before resubmitting an unconfirmed request. Open **Query history** and choose
+  **Refresh history** to see status, commit, input snapshots, scan bytes and retained
   size. **View result** opens a completed background result up to 4 MiB.
   History keeps up to 24 runs per account and repository. Active runs
   and up to six favorites keep their slots. **Delete run** removes a

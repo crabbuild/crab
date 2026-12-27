@@ -621,6 +621,7 @@ test("server comparisons cancel the pinned request and page without rescanning",
   const cancelled: string[] = [];
   let downloads = 0,
     polls = 0;
+  let exports = 0;
   const pages: string[] = [];
   let finish: () => void;
   const held = new Promise<void>((resolve) => {
@@ -663,6 +664,19 @@ test("server comparisons cancel the pinned request and page without rescanning",
           bytes: 402653184,
           counts: { Added: 1, Removed: 0, Modified: 25, Unchanged: 936490 },
         },
+      });
+    }
+    if (params.has("download")) {
+      const changes = Array.from({ length: 25 }, (_, i) =>
+        JSON.stringify([2, [String(i)], [[2, "before " + i, "after " + i]]]),
+      );
+      if (exports++)
+        changes.push(
+          JSON.stringify([0, ["9007199254740993"], [[2, null, "New record"]]]),
+        );
+      return route.fulfill({
+        contentType: "application/x-ndjson",
+        body: changes.join("\n") + "\n",
       });
     }
     if (!params.has("page")) {
@@ -721,6 +735,12 @@ test("server comparisons cancel the pinned request and page without rescanning",
   await expect(area.getByText("after 0", { exact: true })).toBeVisible();
   await button("Added 1").click();
   await expect(area.getByText("New record")).toBeVisible();
+  await button("Download changes").click();
+  await expect(area.getByText(/Incomplete comparison export/)).toBeVisible();
+  const download = page.waitForEvent("download");
+  await button("Download changes").click();
+  expect((await download).suggestedFilename()).toBe("events-changes.ndjson");
+  await expect(area.getByText(/Incomplete comparison export/)).toHaveCount(0);
   await expectNoAccessibilityViolations(page);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
@@ -2182,4 +2202,163 @@ test("background comparison survives navigation and reopens without resubmission
   await button("Open result").click();
   await expect(area.getByText("Saved row")).toBeVisible();
   expect(starts).toHaveLength(1);
+});
+
+test("lost background SQL acknowledgement recovers the private receipt without posting twice", async ({
+  page,
+}) => {
+  const { head } = await mockSnapshots(page, previewSchema, true);
+  let posts = 0;
+  let request = "";
+  await page.route("**/tables/query?*", (route) => {
+    posts++;
+    request = route.request().postDataJSON().request_id;
+    return route.abort("connectionclosed");
+  });
+  const reads: boolean[] = [];
+  await page.route("**/tables/queries*", (route) => {
+    reads.push(new URL(route.request().url()).searchParams.has("statements"));
+    return route.fulfill({
+      json: [
+        {
+          id: "0195fae0-fa1d-778f-af4e-abcdfedcba98",
+          request_id: request,
+          background: true,
+          state: "running",
+          commit: head,
+          started_ms: Date.now(),
+          finished_ms: null,
+          inputs: null,
+          result_bytes: 0,
+        },
+      ],
+    });
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=sql",
+  );
+  await page.getByRole("button", { name: "Run in background" }).click();
+  await expect(page.getByText("running", { exact: true })).toBeVisible();
+  expect(reads).toEqual([false, true]);
+  expect(posts).toBe(1);
+});
+
+test("unconfirmed background SQL stops after three history reads without resubmission", async ({
+  page,
+}) => {
+  await mockSnapshots(page, previewSchema, true);
+  let posts = 0;
+  let reads = 0;
+  await page.route("**/tables/query?*", (route) => {
+    posts++;
+    return route.fulfill({ status: 503 });
+  });
+  await page.route("**/tables/queries*", (route) => {
+    reads++;
+    if (reads === 1) return route.fulfill({ body: "[" });
+    return route.fulfill({ json: [] });
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=sql",
+  );
+  await page.getByRole("button", { name: "Run in background" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Submission unconfirmed. Check Query history before retrying.",
+  );
+  expect(reads).toBe(3);
+  expect(posts).toBe(1);
+});
+
+test("an interrupted comparison retries the exact snapshots and key and recovers lost replies", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 812 });
+  const { head } = await mockSnapshots(page, previewSchema, true);
+  const original = "0195fae0-fa1d-778f-af4e-abcdfedcba98";
+  const replacement = "0195fae0-fa1d-778f-af4e-abcdfedcba99";
+  const snapshot = "9007199254740995";
+  const input = { namespace: ["analytics"], table: "events" };
+  const interrupted = {
+    id: original,
+    request_id: original,
+    background: true,
+    state: "interrupted",
+    started_ms: Date.now(),
+    comparison: JSON.stringify([
+      { base: head, keys: [3, 1] },
+      {
+        rev: head,
+        inputs: [
+          { ...input, snapshot },
+          { ...input, snapshot: null },
+        ],
+      },
+    ]),
+  };
+  const starts: string[] = [];
+  let polls = 0;
+  await page.route("**/tables/queries*", (route) =>
+    route.fulfill({
+      json: starts.length
+        ? [
+            interrupted,
+            {
+              ...interrupted,
+              id: replacement,
+              request_id: starts[0],
+              state: "running",
+            },
+          ]
+        : [interrupted],
+    }),
+  );
+  await page.route("**/tables/compare*", (route) => {
+    const req = route.request();
+    if (req.method() === "POST") {
+      const body = req.postDataJSON();
+      starts.push(body.request_id);
+      expect(body.request_id).not.toBe(original);
+      expect(body).toMatchObject({
+        ...input,
+        from: { commit: head, snapshot },
+        to: { commit: head },
+        keys: [3, 1],
+        background: true,
+      });
+      return route.fulfill({ status: 502 });
+    }
+    if (req.method() === "DELETE") return route.fulfill({ status: 204 });
+    const params = new URL(req.url()).searchParams;
+    expect(params.get("run")).toBe(replacement);
+    expect(params.get("id")).toBe(starts[0]);
+    if (++polls === 1) return route.fulfill({ status: 503 });
+    return route.fulfill({
+      json: {
+        id: starts[0],
+        counts: { Added: 0, Removed: 0, Modified: 0, Unchanged: 17 },
+        bytes: 1024,
+      },
+    });
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=compare",
+  );
+  const area = page.getByRole("region", { name: "Compare versions" });
+  const click = (name: string) =>
+    area.getByRole("button", { name, exact: true }).click();
+  await click("Rows");
+  await click("Saved comparisons");
+  await expect(area.getByText(/Retry starts a new scan/)).toBeVisible();
+  await expect(area.getByText("Key · quota + event_id")).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth - innerWidth,
+    ),
+  ).toBe(0);
+  expect(starts).toHaveLength(0);
+  await click("Retry comparison");
+  await expect(area.getByText("Reconnecting…")).toBeVisible();
+  await expect(area.getByText("17 unchanged")).toBeVisible();
+  expect(starts).toHaveLength(1);
+  expect(polls).toBe(2);
 });

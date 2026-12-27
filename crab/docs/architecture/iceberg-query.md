@@ -102,31 +102,39 @@ active comparisons or cached results. Each result allows 250,000 changes,
 16 MiB of encoded data, 64 KiB per row and two 32-bit offsets per change.
 
 Use GET with `id` for progress or add a zero-based `page` and optional
-`filter` (`Added`, `Removed` or `Modified`) for 25 changes. The browser
-polls only while the POST is running. Status, pages and DELETE recheck
-compute and repository access. They perform no additional table object
+`filter` (`Added`, `Removed` or `Modified`) for 25 changes. For foreground
+jobs the browser polls while the POST is running. Status, pages and DELETE
+recheck compute and repository access. They perform no additional table object
 reads or writes. DELETE cancels the request or releases its result. Foreground
 results and in-memory indexes expire after five minutes or a restart.
 
 Set `background: true` in the comparison POST body to retain the result.
 The server returns HTTP 202 with the private run ID after admission.
 Poll the comparison URL with `id=<request_id>&run=<run_id>`. Use the same
-pair for pagination. A completed run returns counts. An interrupted run
-needs a new submission. DELETE cancels on the executing replica or closes
-a cached index. Remove the private history entry to discard a saved result.
+pair for pagination. A completed run returns counts. The UI retries a lost
+status read twice with the same IDs. An interrupted run needs explicit
+resubmission with a new UUID and the original inputs. DELETE cancels on
+the executing replica or closes a cached index. Remove the private history
+entry to discard a saved result.
 A cold reopen reads retained blocks once to rebuild the index. Cached pages
 still require a current receipt. An expired grant or deleted run denies access.
 
 Add `download=true` for all changes as newline-delimited JSON. Each line is
 `[kind, key_values, [[field_id, before, after], ...]]`. Kinds 0, 1 and 2
 mean added, removed and modified. Keys follow the submitted field order.
-No export request reruns a scan.
+The UI checks the media type, final newline and total change count before
+saving. No export request reruns a scan.
 
 ### Background requests and retention
 
 Append `?background=true` to the SQL query POST. HTTP 202 returns `{"id":"…"}`
 once the Repository Cell commits a run ID and Git binding together.
 Accepted work continues after the HTTP client leaves.
+
+If the admission response is lost, the browser looks up the request UUID
+in private history up to three times. These metadata reads omit statements
+and do not read table objects or submit more work. They apply to both
+background SQL and row comparisons.
 
 Use the same
 UUIDv7 and body to retry a lost acknowledgement. A changed statement, actor,

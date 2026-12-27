@@ -61,6 +61,14 @@ const colors = {
   Modified: "info",
 } as const;
 const icons = { Added: PlusIcon, Removed: MinusIcon, Modified: ArrowRightIcon };
+const savedStates = {
+  completed: { label: "Open result", tone: "success" },
+  running: { label: "Track progress", tone: "info" },
+  interrupted: { label: "Retry comparison", tone: "warning" },
+  cancelled: { label: "Reuse key", tone: "secondary" },
+  failed: { label: "Reuse key", tone: "destructive" },
+  result_too_large: { label: "Reuse key", tone: "warning" },
+} as const;
 const grid =
   "grid min-w-0 sm:grid-cols-[minmax(8rem,1fr)_minmax(0,2fr)_minmax(0,2fr)]";
 
@@ -80,7 +88,7 @@ function Comparing({ progress }: { progress: Progress }) {
       <div className="flex items-center gap-2">
         <LoaderCircleIcon className="size-4 shrink-0 text-info motion-safe:animate-spin" />
         <strong role="status" className="font-medium">
-          {stages[progress.stage]}
+          {progress.reconnecting ? "Reconnecting…" : stages[progress.stage]}
         </strong>
         <span className="ml-auto text-xs tabular-nums text-muted-foreground">
           {elapsed}s
@@ -545,8 +553,16 @@ export function RowDiff({
         ? [first.id]
         : [];
   });
-  const keys = choices.filter((c) => ids.includes(c.id));
+  // The server emits key values in request order, which can differ from
+  // schema order when reopening a comparison from another client.
+  const fieldsById = new Map(choices.map((field) => [field.id, field]));
+  const resolveKeys = (order: number[]) =>
+    order
+      .map((id) => fieldsById.get(id))
+      .filter((field) => field !== undefined);
+  const keys = resolveKeys(ids);
   const [busy, setBusy] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<RowResult>();
   const [server, setServer] = useState(canCompute);
@@ -576,17 +592,14 @@ export function RowDiff({
   }
   function resetRun() {
     cancel();
+    setDownloading(false);
     setResult(undefined);
     setError(undefined);
     setCancelled(undefined);
   }
   async function run(job?: ReturnType<typeof savedComparison>) {
     if (busy) return;
-    const match = job
-      ? job.keys
-          .map((id) => choices.find((c) => c.id === id))
-          .filter((c) => c !== undefined)
-      : keys;
+    const match = job ? resolveKeys(job.keys) : keys;
     if (!match.length || (job && match.length !== job.keys.length)) {
       setError("The original key is unavailable.");
       return;
@@ -595,6 +608,12 @@ export function RowDiff({
       setIds(job.keys);
       setBackground(true);
       setShowRuns(false);
+      if (
+        job.state === "cancelled" ||
+        job.state === "failed" ||
+        job.state === "result_too_large"
+      )
+        return;
     }
     const abort = controller.current ?? new AbortController();
     controller.current = abort;
@@ -652,7 +671,7 @@ export function RowDiff({
               );
           },
           !!job || background,
-          job,
+          job?.state === "interrupted" ? undefined : job,
         );
         if (lifetime.current()) setResult(compared);
         return;
@@ -887,6 +906,9 @@ export function RowDiff({
                 to.commit === j.to.commit &&
                 from.snapshot === j.from.snapshot &&
                 to.snapshot === j.to.snapshot;
+              const { label, tone } = savedStates[r.state];
+              const matched = here ? resolveKeys(j.keys) : [];
+              const available = matched.length === j.keys.length;
               return (
                 <div
                   key={j.run}
@@ -895,40 +917,52 @@ export function RowDiff({
                     j.run === recovery && "font-semibold",
                   )}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="wrap-anywhere font-medium">
-                      {j.namespace}.{j.table}
+                  <div className="min-w-0 flex-1 basis-full space-y-1 sm:basis-48">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="wrap-anywhere font-medium">
+                        {j.namespace}.{j.table}
+                      </span>
+                      <Badge className="capitalize" variant={tone}>
+                        {r.state.replaceAll("_", " ")}
+                      </Badge>
                     </div>
-                    <div className="mt-1 text-muted-foreground">
-                      {j.from.commit.slice(0, 7)} → {j.to.commit.slice(0, 7)} ·{" "}
-                      {new Date(r.started_ms).toLocaleString()}
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
+                      <span className="font-mono wrap-anywhere">
+                        {j.from.commit.slice(0, 7)}
+                        {j.from.snapshot && " @ " + j.from.snapshot} →{" "}
+                        {j.to.commit.slice(0, 7)}
+                        {j.to.snapshot && " @ " + j.to.snapshot}
+                      </span>
+                      <span>
+                        {new Date(r.started_ms).toLocaleString(undefined, {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        })}
+                      </span>
                     </div>
+                    {here && (
+                      <div className="wrap-anywhere text-muted-foreground">
+                        {available
+                          ? "Key · " +
+                            matched.map((field) => field.after.name).join(" + ")
+                          : "The original key is unavailable."}
+                      </div>
+                    )}
+                    {here && available && r.state === "interrupted" && (
+                      <p className="text-muted-foreground">
+                        Retry starts a new scan with the same versions and key.
+                      </p>
+                    )}
                   </div>
-                  <span className="capitalize">{r.state}</span>
                   {here ? (
-                    r.state === "completed" || r.state === "running" ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void run(j)}
-                      >
-                        {r.state === "running"
-                          ? "Track progress"
-                          : "Open result"}
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => {
-                          setIds(j.keys);
-                          setBackground(true);
-                          setShowRuns(false);
-                        }}
-                      >
-                        Reuse key
-                      </Button>
-                    )
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!available}
+                      onClick={() => void run(j)}
+                    >
+                      {label}
+                    </Button>
                   ) : (
                     <Link
                       className="text-info underline"
@@ -978,12 +1012,31 @@ export function RowDiff({
             variant="outline"
             size="sm"
             className="sm:ml-auto"
-            onClick={() =>
-              void result.download().catch((e) => setError(e.message))
-            }
+            disabled={downloading}
+            onClick={async () => {
+              const active = controller.current;
+              setDownloading(true);
+              setError(undefined);
+              try {
+                await result.download();
+              } catch (reason) {
+                if (active === controller.current)
+                  setError(
+                    reason instanceof Error
+                      ? reason.message
+                      : "Download failed.",
+                  );
+              } finally {
+                if (active === controller.current) setDownloading(false);
+              }
+            }}
           >
-            <DownloadIcon />
-            Download changes
+            {downloading ? (
+              <LoaderCircleIcon className="motion-safe:animate-spin" />
+            ) : (
+              <DownloadIcon />
+            )}
+            {downloading ? "Downloading…" : "Download changes"}
           </Button>
         </div>
       )}
