@@ -61,6 +61,17 @@ impl Mutation for RebuildIndex {
                         "discussion index generation is invalid",
                     ));
                 }
+                context.install_schema(include_str!("issue_order.sql"))?;
+                if current
+                    .as_ref()
+                    .is_some_and(|state| state.format == 19 && state.progress.is_none())
+                {
+                    context.put_document(
+                        STATE_KEY,
+                        &building(generation, SearchIndexPhase::IssueOrder),
+                    )?;
+                    return progress(context);
+                }
                 dependencies::install_index(context)?;
                 if current
                     .as_ref()
@@ -196,6 +207,7 @@ impl Mutation for RebuildIndex {
                         pull_auto_merge::backfill_queue_index(context, &mut build.after, BATCH)?
                     }
                     SearchIndexPhase::IssueDependencies => dependencies::backfill(context, BATCH)?,
+                    SearchIndexPhase::IssueOrder => issue_order(context, build)?,
                     SearchIndexPhase::Reviews => super::super::reviews::reviews(context)?,
                     SearchIndexPhase::ReviewRequests => super::super::reviews::requests(context)?,
                     SearchIndexPhase::Milestones => {
@@ -356,7 +368,13 @@ impl Mutation for RebuildIndex {
                                 current.progress = None;
                             }
                         }
-                        SearchIndexPhase::IssueDependencies => current.progress = None,
+                        SearchIndexPhase::IssueDependencies => {
+                            build.after = 0;
+                            if issue_order(context, build)? {
+                                current.progress = None;
+                            }
+                        }
+                        SearchIndexPhase::IssueOrder => current.progress = None,
                     }
                 }
                 current
@@ -394,7 +412,31 @@ fn begin_dependencies(
 ) -> crate::cells::Result<bool> {
     build.phase = SearchIndexPhase::IssueDependencies;
     build.after = 0;
-    dependencies::backfill(context, BATCH)
+    Ok(dependencies::backfill(context, BATCH)? && issue_order(context, build)?)
+}
+
+fn issue_order(
+    context: &Transaction<'_>,
+    build: &mut SearchIndexProgress,
+) -> crate::cells::Result<bool> {
+    build.phase = SearchIndexPhase::IssueOrder;
+    // Only scalar columns are copied. Count existing rows toward the cursor
+    // too, so restarting a partially populated projection stays bounded.
+    let rows = context.query(
+        "SELECT number FROM repository_issues WHERE number > ? ORDER BY number LIMIT 64",
+        &[integer(build.after)?],
+    )?;
+    if let Some(last) = rows.rows.last() {
+        let end = crate::cells::repository::result_u64_from_row(last, 0)?;
+        context.query(
+            "INSERT INTO discussion_issue_order(number,state,created_at_ms,updated_at_ms)
+             SELECT number,state,created_at_ms,updated_at_ms FROM repository_issues
+             WHERE number > ? AND number <= ? ON CONFLICT(number) DO NOTHING",
+            &[integer(build.after)?, integer(end)?],
+        )?;
+        build.after = end;
+    }
+    Ok(rows.rows.len() < 64)
 }
 
 fn building(generation: Uuid, phase: SearchIndexPhase) -> State {

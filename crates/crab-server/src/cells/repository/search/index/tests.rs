@@ -551,6 +551,7 @@ pub(in crate::cells::repository) enum IndexFixtureInput {
     Format15,
     Format17,
     Format18,
+    Format19,
     ShortDeadline { number: u64 },
 }
 
@@ -565,6 +566,18 @@ impl Mutation for IndexFixture {
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         let deadline = match input {
+            IndexFixtureInput::Format19 => {
+                let mut current = state(context)?.unwrap();
+                current.format = 19;
+                context.put_document(STATE_KEY, &current)?;
+                context.install_schema(
+                    "DROP TRIGGER discussion_issue_order_insert;
+                    DROP TRIGGER discussion_issue_order_update;
+                    DROP TABLE discussion_issue_order;
+                    DROP TABLE discussion_issue_totals;",
+                )?;
+                None
+            }
             IndexFixtureInput::Format18 => {
                 let mut current = state(context)?.unwrap();
                 current.format = 18;
@@ -1169,5 +1182,76 @@ async fn format_18_preserves_open_dependency_filters_across_batches_and_state_ch
         numbers(&page(&cell, search("is:ready")).await),
         [11, 10, 9, 8, 7, 6, 5, 4, 3, 1]
     );
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn format_19_backfills_issue_order_without_counting_replayed_steps_twice() {
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    for _ in 0..65 {
+        create(&cell, "Open", "").await;
+    }
+    let SearchIndexStatus::Ready {
+        generation: previous,
+        ..
+    } = cell
+        .client
+        .query::<GetSearchIndexStatus>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("expected ready index")
+    };
+    write::<IndexFixture>(&cell, IndexFixtureInput::Format19).await;
+    let generation = Uuid::now_v7();
+    let mut result = write::<RebuildIndex>(
+        &cell,
+        RebuildSearchInput::Begin {
+            expected: Some(previous),
+            generation,
+        },
+    )
+    .await;
+    for after in [0, 64] {
+        let RebuildSearchOutcome::Progress {
+            status: SearchIndexStatus::Building { progress, .. },
+        } = result
+        else {
+            panic!("missing issue order batch")
+        };
+        assert_eq!(
+            (progress.phase, progress.after),
+            (SearchIndexPhase::IssueOrder, after)
+        );
+        let step = RebuildSearchInput::Step {
+            generation,
+            version: progress.version,
+        };
+        write::<RebuildIndex>(&cell, step.clone()).await;
+        result = write::<RebuildIndex>(&cell, step).await;
+    }
+    assert!(matches!(
+        result,
+        RebuildSearchOutcome::Progress {
+            status: SearchIndexStatus::Ready { .. }
+        }
+    ));
+    for sort in [Sort::Created, Sort::Updated] {
+        let mut input = SearchInput {
+            query: Some("is:issue is:open".into()),
+            sort,
+            limit: 50,
+            ..Default::default()
+        };
+        let first = page(&cell, input.clone()).await;
+        assert_eq!(first.counts.open, 65);
+        input.before = first.next;
+        assert_eq!(
+            numbers(&page(&cell, input).await),
+            (1..=15).rev().collect::<Vec<_>>()
+        );
+    }
     fixtures::close(&server).await;
 }

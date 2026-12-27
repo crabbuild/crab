@@ -1248,12 +1248,16 @@ Reassigning a handle invalidates its old cursor even without a repository mutati
 queries or index contents return 409 `stale_search_cursor`. Restart at the first
 page to obtain a fresh snapshot. Comment pagination remains numeric.
 
-The current discussion index format is 19. It retains qualified author identities,
+The current discussion index format is 20. It retains qualified author identities,
 milestone catalog entries and stable actor assignment keys, and adds searchable
 assignment name snapshots, transactional reviewer relationships and per-source
 commenter identities, transactional contribution text/FTS, latest-review/decision
 references, chronological conversation references, lock state, issue types,
-check summaries, merge queue membership and dependency edges. Format 18
+check summaries, merge queue membership and dependency edges. Format 20 adds transactional
+issue totals and created/updated ordering by state. Upgrading from format 19
+copies up to 64 issue headers per step without rebuilding full-text content.
+Run the existing discussion index preparation before serving searches.
+Format 18
 upgrades by copying active dependency edges in batches of eight. Issue
 hierarchy filters use the existing Projects relationship indexes.
 
