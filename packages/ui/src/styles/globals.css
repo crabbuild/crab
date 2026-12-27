@@ -12592,5 +12592,9 @@ body:has(dialog.data-results:modal) {
   outline: 2px solid var(--primary);
   outline-offset: -2px;
 }
-.issue-list li[data-drop="before"] { box-shadow: inset 0 3px var(--primary); }
-.issue-list li[data-drop="after"] { box-shadow: inset 0 -3px var(--primary); }
+.issue-list li[data-drop="before"] {
+  box-shadow: inset 0 3px var(--primary);
+}
+.issue-list li[data-drop="after"] {
+  box-shadow: inset 0 -3px var(--primary);
+}

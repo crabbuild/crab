@@ -254,7 +254,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
 
       - name: Verify server and browser contracts
-        run: npm run contracts:check --prefix packages/ui
+        # This builds the full server test binary. Match the main Rust job's
+        # single build slot to limit overlapping compiler and linker work.
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: /usr/bin/time -v npm run contracts:check --prefix packages/ui
 
       - name: Install AWS CLI and TLS proxy
         run: |
