@@ -68,6 +68,7 @@ fn fixture(replies: Vec<IngressResponse>) -> (CellClient, Arc<Script>) {
             generation: "one".into(),
         }),
         recent: Arc::default(),
+        registry_reads: Arc::default(),
         sent: Arc::default(),
     };
     (client, script)
@@ -163,6 +164,34 @@ async fn a_catalog_reader_that_times_out_in_queue_sends_nothing() {
     drop(active);
     read().await.unwrap();
     assert_eq!(script.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_registry_does_not_block_other_registries_or_send_expired_reads() {
+    let (client, script) = fixture(vec![
+        reply(StatusCode::OK, None),
+        reply(StatusCode::OK, None),
+    ]);
+    let target = Address::PackageRegistry(Uuid::from_u128(1));
+    let held = client.registry_reads.queue(target).unwrap().lock().await;
+    let read = |address| {
+        client.call(
+            address,
+            crate::cells::package_registry::GetRegistry::ID,
+            Delivery::Once,
+            (),
+            None,
+            REQUEST_BUDGET,
+        )
+    };
+    read(Address::PackageRegistry(Uuid::from_u128(2)))
+        .await
+        .unwrap();
+    assert!(matches!(read(target).await, Err(Error::Runtime { .. })));
+    assert_eq!(script.bodies.lock().unwrap().len(), 1);
+    drop(held);
+    read(target).await.unwrap();
+    assert_eq!(script.bodies.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]

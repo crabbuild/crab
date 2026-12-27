@@ -28,6 +28,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
+    api::read_admission,
     auth::personal_tokens::Scope as PatScope,
     cells::{
         Address,
@@ -35,13 +36,13 @@ use crate::{
         organization::Role as OrgRole,
         package_registry::RegistryVisibility,
         package_registry::{
-            RegistryRecord,
+            ListSummariesInput, RegistryRecord,
             artifacts::{
                 IndexedFile, IndexedVersion, ListPackageFiles, ListPackageFilesInput,
-                ListPackageNames, ListPackageSummaries, ListPackageSummariesInput,
-                ListRegistryVersions, ListRegistryVersionsInput, MAX_FILE_BYTES, MAX_VERSION_BYTES,
-                PackageSummaryPage, PublishPackageAsset, PublishPackageAssetInput,
-                PublishPackageOutcome, SetPackageYankOutcome,
+                ListPackageNames, ListPackageSummaries, ListRegistryVersions,
+                ListRegistryVersionsInput, MAX_FILE_BYTES, MAX_VERSION_BYTES, PackageSummaryPage,
+                PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome,
+                SetPackageYankOutcome,
             },
             blobs::BlobRecord,
             tokens::TokenScope,
@@ -49,8 +50,8 @@ use crate::{
     },
     huggingface::WriteRefusal,
     packages::{
-        PackageError, cell_identity, cells, get_registry_by_id, oci::auth::owner_role,
-        package_storage, parse_token_secret, resolve_registry, verify_registry_token,
+        PackageError, cell_identity, cells, oci::auth::owner_role, package_storage,
+        parse_token_secret, registry_for_route, resolve_registry, verify_registry_token,
     },
     server::{Server, http::is_local_host},
 };
@@ -275,10 +276,10 @@ pub(crate) async fn authorize_protocol(
     action: ProtocolAction,
 ) -> Result<AuthorizedProtocol, ProtocolError> {
     let registry = match resolve_registry(server, owner, registry_slug).await? {
-        Some(route) => get_registry_by_id(server, route.registry_id)
-            .await?
-            .filter(|registry| registry.ecosystem == expected_ecosystem),
-        None => None,
+        Some(route) if route.ecosystem == expected_ecosystem => {
+            registry_for_route(server, &route).await?
+        }
+        _ => None,
     };
     // Unknown registries answer exactly like ones the caller cannot read, so a
     // response never reveals whether a private registry exists.
@@ -667,16 +668,20 @@ pub(crate) async fn matching_packages(
             .query::<ListPackageSummaries>(
                 Address::PackageRegistry(auth.registry.id),
                 None,
-                ListPackageSummariesInput {
+                ListSummariesInput {
+                    // Only the first read pays the protocol's offset and count.
+                    after: found.packages.last().map(|item| item.package.clone()),
                     name_contains: text.to_owned(),
-                    skip: skip.saturating_add(listed as u64),
+                    skip: if listed == 0 { skip } else { 0 },
                     limit: limit - listed,
                 },
             )
             .await?
             .output;
-        found.total = page.total;
-        let exhausted = page.packages.is_empty();
+        if listed == 0 {
+            found.total = page.total;
+        }
+        let exhausted = !page.more || page.packages.is_empty();
         found.packages.extend(page.packages);
         found.packages.truncate(limit);
         if exhausted || found.packages.len() >= limit {
@@ -771,6 +776,11 @@ pub(crate) async fn stream_blob_response(
         set_blob_headers(&mut response, media_type, &blob.digest, blob.size, None)?;
         return Ok(response);
     }
+    // Keep the bulk slot through the last transmitted bytes. The management
+    // middleware releases its permit as soon as the response is constructed.
+    let transfer = read_admission::acquire_query(server)
+        .await
+        .map_err(|_| ProtocolError::unavailable("package downloads are busy"))?;
     let storage = package_storage(server)?;
     let (total, actual_range, stream) = storage
         .read_blob(
@@ -796,7 +806,7 @@ pub(crate) async fn stream_blob_response(
         total,
         range.map(|_| actual_range),
     )?;
-    Ok(response)
+    Ok(read_admission::retain(response, transfer))
 }
 
 fn parse_single_range(

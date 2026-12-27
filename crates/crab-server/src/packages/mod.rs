@@ -17,8 +17,8 @@ use crate::{
             UpdateRegistryPolicy, UpdateRegistryPolicyInput,
             artifacts::{ListPackageTags, ListPackageTagsInput, PackageTagView},
             tokens::{
-                CreateToken, CreateTokenInput, ListTokens, RevokeToken, RevokeTokenInput,
-                TokenScope, TokenSummary, VerifiedToken, VerifyToken, VerifyTokenInput,
+                CreateToken, CreateTokenInput, RevokeToken, RevokeTokenInput, TokenScope,
+                TokenSummary, VerifiedToken, VerifyToken, VerifyTokenInput,
             },
         },
         package_registry_catalog::{
@@ -362,14 +362,29 @@ pub(crate) async fn get_registry_by_id(
         Err(CellError::NotInitialized) => return Ok(None),
         Err(err) => return Err(PackageError::Cell(err)),
     };
-    if route.is_none() {
+    let Some(route) = route else {
         return Ok(None);
-    }
-    match cells
-        .query::<GetRegistry>(Address::PackageRegistry(registry_id), None, ())
+    };
+    registry_for_route(server, &route).await
+}
+
+/// The catalog already established that the route was active. Bind the
+/// result to its immutable UUID even if its slug has since been reused.
+pub(crate) async fn registry_for_route(
+    server: &Server,
+    route: &RegistryRoute,
+) -> Result<Option<RegistryRecord>, PackageError> {
+    match cells(server)?
+        .query::<GetRegistry>(Address::PackageRegistry(route.registry_id), None, ())
         .await
     {
-        Ok(observed) => Ok(observed.output.filter(|record| !record.retired)),
+        Ok(observed) => Ok(observed.output.filter(|record| {
+            !record.retired
+                && record.id == route.registry_id
+                && record.owner == route.owner
+                && record.slug == route.slug
+                && record.ecosystem == route.ecosystem
+        })),
         Err(CellError::NotInitialized) => Ok(None),
         Err(err) => Err(PackageError::Cell(err)),
     }
@@ -406,7 +421,27 @@ pub(crate) async fn list_owner_registries(
     owner: &str,
     after_slug: Option<String>,
     limit: usize,
+    ecosystem: Option<String>,
+    prefix: String,
 ) -> Result<ListOwnerRegistriesOutput, PackageError> {
+    if ecosystem
+        .as_deref()
+        .is_some_and(|value| !is_supported_ecosystem(value))
+    {
+        return Err(PackageError::Invalid(
+            "unsupported package registry ecosystem",
+        ));
+    }
+    if prefix.len() > 64
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        || after_slug
+            .as_deref()
+            .is_some_and(|slug| !valid_registry_slug(slug))
+    {
+        return Err(PackageError::Invalid("invalid registry prefix or cursor"));
+    }
     if !valid_owner(owner) {
         return Ok(ListOwnerRegistriesOutput {
             items: Vec::new(),
@@ -422,6 +457,8 @@ pub(crate) async fn list_owner_registries(
                 owner: owner.to_owned(),
                 after_slug,
                 limit,
+                ecosystem,
+                prefix,
             },
         )
         .await
@@ -557,17 +594,6 @@ pub(crate) async fn revoke_registry_token(
         return Err(PackageError::NotFound);
     }
     Ok(())
-}
-
-pub(crate) async fn list_registry_tokens(
-    server: &Server,
-    registry_id: Uuid,
-) -> Result<Vec<TokenSummary>, PackageError> {
-    let cells = cells(server)?;
-    Ok(cells
-        .query::<ListTokens>(Address::PackageRegistry(registry_id), None, ())
-        .await?
-        .output)
 }
 
 pub(crate) async fn verify_registry_token(

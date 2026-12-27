@@ -6,6 +6,7 @@ use axum::{
 };
 use cellar::sdk::{IngressHandle, IngressResponse};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{
@@ -27,8 +28,36 @@ pub(crate) struct CellClient {
     publications: Arc<Publications>,
     owner: Arc<application::LocalOwner>,
     recent: Arc<Recent>,
+    registry_reads: Arc<RegistryReads>,
     #[cfg(test)]
     sent: Arc<std::sync::Mutex<Vec<Sent>>>,
+}
+
+// Queue hot registry reads before the Cell's serial execution path.
+// Keep fixed space and release the guard before any retry or transfer.
+struct RegistryReads {
+    catalog: Mutex<()>,
+    registries: [Mutex<()>; 256],
+}
+
+impl Default for RegistryReads {
+    fn default() -> Self {
+        Self {
+            catalog: Mutex::default(),
+            registries: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
+}
+
+impl RegistryReads {
+    fn queue(&self, target: Address) -> Option<&Mutex<()>> {
+        match target {
+            Address::PackageRegistryCatalog => Some(&self.catalog),
+            // The low byte is random even for time-ordered UUIDs.
+            Address::PackageRegistry(id) => Some(&self.registries[usize::from(id.as_bytes()[15])]),
+            _ => None,
+        }
+    }
 }
 
 /// One request that a [`CellClient`] sent. An answer from memory sends none.
@@ -107,6 +136,7 @@ impl CellClient {
             publications,
             owner,
             recent: Arc::default(),
+            registry_reads: Arc::default(),
             #[cfg(test)]
             sent: Arc::default(),
         }
@@ -403,6 +433,12 @@ impl CellClient {
                     .header("content-type", "application/json")
                     .body(Body::from(bytes.clone()))
                     .map_err(Error::sdk)?;
+                // Include queueing in the original deadline. A delayed retry must
+                // release its permit so the other readers can make progress.
+                let slot = match self.registry_reads.queue(target) {
+                    Some(queue) if !is_mutation => Some(queue.lock().await),
+                    _ => None,
+                };
                 let start = timing::mark();
                 let response = self.ingress.call(request).await;
                 let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
@@ -416,6 +452,7 @@ impl CellClient {
                 let bytes = axum::body::to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024)
                     .await
                     .map_err(Error::sdk)?;
+                drop(slot);
                 let result = match status {
                     StatusCode::OK => Ok((serde_json::from_slice(&bytes)?, timing)),
                     StatusCode::CONFLICT => Err(Error::RequestConflict),

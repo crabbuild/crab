@@ -196,25 +196,52 @@ impl Mutation for RevokeToken {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListTokensInput {
+    pub before: Option<(u64, Uuid)>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenPage {
+    pub tokens: Vec<TokenSummary>,
+    pub more: bool,
+}
+
 pub(crate) struct ListTokens;
 
 impl Read for ListTokens {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 12;
-    type Input = ();
-    type Output = Vec<TokenSummary>;
+    type Input = ListTokensInput;
+    type Output = TokenPage;
 
-    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
-        let _ = require_active_metadata(context)?;
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        require_active_metadata(context)?;
+        let limit = input.limit.clamp(1, 200);
+        // The token ID breaks ties when a batch shares its creation millisecond.
+        let (at, id) = input.before.unwrap_or((i64::MAX as u64, Uuid::max()));
         let rows = context.query(
             "SELECT token_id, name, scope, created_by, created_at_ms, expires_at_ms, revoked_at_ms
              FROM registry_tokens
+             WHERE (created_at_ms, token_id) < (?, ?)
              ORDER BY created_at_ms DESC, token_id DESC
-             LIMIT 200",
-            &[],
+             LIMIT ?",
+            &[
+                SqlValue::Integer(
+                    i64::try_from(at).map_err(|_| Error::Invalid("invalid token cursor"))?,
+                ),
+                SqlValue::Blob(id.as_bytes().to_vec()),
+                SqlValue::Integer((limit + 1) as i64),
+            ],
         )?;
-        rows.rows
+        let more = rows.rows.len() > limit;
+        let tokens = rows
+            .rows
             .iter()
+            .take(limit)
             .map(|row| {
                 let [
                     token_id,
@@ -238,7 +265,8 @@ impl Read for ListTokens {
                     revoked_at_ms: opt_u64(revoked_at_ms)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TokenPage { tokens, more })
     }
 }
 

@@ -1152,6 +1152,21 @@ async fn oci_mount_index_referrers_range_tags_rollback_and_delete_restore() {
         .unwrap();
     assert_eq!(hidden_m2.status(), StatusCode::NOT_FOUND);
 
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/package-registries/{}/deleted", registry.id))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = json_body(deleted).await;
+    assert_eq!(page["items"][0]["package"], "app-a");
+    assert_eq!(page["items"][0]["version"], m2_digest);
+
     let restore_m2 = app
         .clone()
         .oneshot(

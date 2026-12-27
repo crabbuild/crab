@@ -18,6 +18,7 @@ use super::{
     path::{OciRepoName, OciRoute, parse_v2_tail},
 };
 use crate::{
+    api::read_admission,
     cells::{
         Address,
         package_registry::{
@@ -606,6 +607,9 @@ async fn handle_blob_get_or_head(
         return Ok(with_v2_header(response));
     }
 
+    let transfer = read_admission::acquire_query(server)
+        .await
+        .map_err(|_| OciError::new(OciErrorCode::Unavailable, "package downloads are busy"))?;
     let storage = package_storage(server)?;
     let (total, actual_range, stream) = storage
         .read_blob(
@@ -629,7 +633,7 @@ async fn handle_blob_get_or_head(
         total,
         range.map(|_| actual_range),
     )?;
-    Ok(with_v2_header(response))
+    Ok(read_admission::retain(with_v2_header(response), transfer))
 }
 
 async fn handle_manifest_put(

@@ -7,7 +7,7 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -23,38 +23,37 @@ use crate::{
     cells::{
         Address,
         package_registry::{
-            RegistryRecord, RegistryVisibility, UpdateRegistryPolicyInput,
+            ListSummariesInput, RegistryRecord, RegistryVisibility, UpdateRegistryPolicyInput,
             artifacts::{
                 GetPackageDetail, GetPackageDetailInput, GetPackageUsage, ListPackageSummaries,
-                ListPackageSummariesInput, ListVersionFiles, ListVersionFilesInput,
-                ListVersionSummaries, ListVersionSummariesInput, PackageAssetRecord, PackageDetail,
-                PackageSummaryPage, PackageTagView, PackageVersionActionInput,
-                PackageVersionRecord, PublishPackageAsset, PublishPackageAssetInput,
-                PublishPackageOutcome, RestorePackageVersion, RestorePackageVersionOutcome,
-                SetPackageTag, SetPackageTagInput, SetPackageTagOutcome, SetPackageYank,
-                SetPackageYankInput, SetPackageYankOutcome, SoftDeletePackageVersion,
-                VersionSummaryPage,
+                ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
+                ListVersionSummariesInput, PackageAssetRecord, PackageDetail, PackageSummaryPage,
+                PackageTagView, PackageVersionActionInput, PackageVersionRecord,
+                ResolvePackageAsset, ResolvePackageAssetInput, RestorePackageVersion,
+                RestorePackageVersionOutcome, SetPackageTag, SetPackageTagInput,
+                SetPackageTagOutcome, SetPackageYank, SetPackageYankInput, SetPackageYankOutcome,
+                SoftDeletePackageVersion, VersionSummaryPage,
             },
             blobs::{BlobRecord, BlobStorageKind},
+            deleted::{DeletedPage, ListDeleted},
             manifests::{
                 ChildKind, ChildManifestMeta, DeleteManifestOrTag, DeleteManifestOrTagInput,
                 DeleteOutcome, GetImageUsage, GetManifestInspectionMeta,
-                GetManifestInspectionMetaInput, ImageSummaryPage, ListImageSummaries,
-                ListImageSummariesInput, ListVersions, ListVersionsInput, ListVersionsOutput,
-                ManifestInspectionMeta, ManifestRecord, RestoreManifest, RestoreManifestInput,
-                RestoreOutcome, SetAliasOutcome, SetTagAlias, SetTagAliasInput, TagAliasView,
-                TagHistoryEntry,
+                GetManifestInspectionMetaInput, ImageSummaryPage, ListImageSummaries, ListVersions,
+                ListVersionsInput, ListVersionsOutput, ManifestInspectionMeta, ManifestRecord,
+                RestoreManifest, RestoreManifestInput, RestoreOutcome, SetAliasOutcome,
+                SetTagAlias, SetTagAliasInput, TagAliasView, TagHistoryEntry,
             },
             retention::{RetentionApplied, RetentionPolicy, RetentionPreview},
-            tokens::{TokenScope, TokenSummary},
+            tokens::{ListTokens, ListTokensInput, TokenPage, TokenScope},
         },
         package_registry_catalog::RegistryRoute,
     },
     packages::{
-        CreatedRegistryToken, ECOSYSTEM_OCI, MAX_YANK_REASON_BYTES, PackageError, cell_identity,
-        cells, create_registry, create_registry_token, get_registry_by_id, list_owner_registries,
-        list_registry_tokens, oci::auth::authorize_owner_management, package_storage, package_tags,
-        protocols, resolve_registry, retention, retire_registry, revoke_registry_token,
+        ECOSYSTEM_OCI, MAX_YANK_REASON_BYTES, PackageError, cell_identity, cells, create_registry,
+        create_registry_token, get_registry_by_id, list_owner_registries,
+        oci::auth::authorize_owner_management, package_storage, package_tags, protocols,
+        registry_for_route, resolve_registry, retention, retire_registry, revoke_registry_token,
         update_registry_policy, valid_image_name, valid_sha256_digest, valid_tag,
         xet::XetRecipeSummary,
     },
@@ -81,6 +80,14 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(get_registry_handler)
                 .patch(update_registry_handler)
                 .delete(delete_registry_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/deleted",
+            get(list_deleted_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/usage",
+            get(registry_usage_handler),
         )
         .route(
             "/api/package-registries/{registry_id}/images",
@@ -131,6 +138,10 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(list_package_files_handler),
         )
         .route(
+            "/api/package-registries/{registry_id}/packages/download",
+            get(download_package_file),
+        )
+        .route(
             "/api/package-registries/{registry_id}/packages/versions/restore",
             post(restore_package_version_handler),
         )
@@ -163,9 +174,13 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         )
         .layer(DefaultBodyLimit::max(MAX_UI_ASSET_UPLOAD_BYTES));
 
+    let readers = Arc::new(tokio::sync::Semaphore::new(32));
     json_routes
         .merge(upload_routes)
-        .route_layer(middleware::from_fn_with_state(server, app::admit))
+        .route_layer(middleware::from_fn_with_state(
+            (server, readers),
+            app::admit_registry,
+        ))
 }
 
 #[derive(Debug)]
@@ -215,6 +230,9 @@ struct ListRegistriesQuery {
     after: Option<String>,
     limit: Option<usize>,
     routes_only: bool,
+    include_usage: Option<bool>,
+    ecosystem: Option<String>,
+    prefix: String,
 }
 
 #[derive(Serialize)]
@@ -243,20 +261,30 @@ struct RegistriesResponse {
     stats: HashMap<Uuid, RegistryUsageSummary>,
 }
 
+async fn registry_usage_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+) -> Result<Json<RegistryUsageSummary>, ApiPkgError> {
+    let registry = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    authorize_owner_management(&server, &principal, &registry.owner, false).await?;
+    Ok(Json(summarize_registry_usage(&server, &registry).await?))
+}
+
 async fn summarize_registry_usage(
     server: &Server,
     record: &RegistryRecord,
-) -> RegistryUsageSummary {
-    let Ok(registry_cells) = cells(server) else {
-        return RegistryUsageSummary::default();
-    };
+) -> Result<RegistryUsageSummary, PackageError> {
+    let registry_cells = cells(server)?;
     let addr = Address::PackageRegistry(record.id);
     if record.ecosystem == ECOSYSTEM_OCI {
-        let Ok(usage) = registry_cells.query::<GetImageUsage>(addr, None, ()).await else {
-            return RegistryUsageSummary::default();
-        };
-        let usage = usage.output;
-        return RegistryUsageSummary {
+        let usage = registry_cells
+            .query::<GetImageUsage>(addr, None, ())
+            .await?
+            .output;
+        return Ok(RegistryUsageSummary {
             package_count: usage.image_count,
             version_count: usage.manifest_count,
             asset_count: usage.tag_count,
@@ -276,17 +304,14 @@ async fn summarize_registry_usage(
                     updated_at_ms: item.updated_at_ms,
                 })
                 .collect(),
-        };
+        });
     }
 
-    let Ok(usage) = registry_cells
+    let usage = registry_cells
         .query::<GetPackageUsage>(addr, None, ())
-        .await
-    else {
-        return RegistryUsageSummary::default();
-    };
-    let usage = usage.output;
-    RegistryUsageSummary {
+        .await?
+        .output;
+    Ok(RegistryUsageSummary {
         package_count: usage.package_count,
         version_count: usage.version_count,
         asset_count: usage.asset_count,
@@ -302,7 +327,7 @@ async fn summarize_registry_usage(
                 updated_at_ms: item.updated_at_ms,
             })
             .collect(),
-    }
+    })
 }
 
 async fn list_registries(
@@ -312,8 +337,15 @@ async fn list_registries(
     Query(query): Query<ListRegistriesQuery>,
 ) -> Result<Json<RegistriesResponse>, ApiPkgError> {
     let _actor = authorize_owner_management(&server, &principal, &owner, false).await?;
-    let page =
-        list_owner_registries(&server, &owner, query.after, query.limit.unwrap_or(50)).await?;
+    let page = list_owner_registries(
+        &server,
+        &owner,
+        query.after,
+        query.limit.unwrap_or(50),
+        query.ecosystem,
+        query.prefix,
+    )
+    .await?;
     // A record and its usage each read the registry's own Cell. Views that
     // only name registries take them from the catalog alone.
     if query.routes_only {
@@ -326,15 +358,18 @@ async fn list_registries(
     }
     // A cold Cell restores from storage first. After a restart, reading a
     // page of cold registries one at a time outlasts the request deadline.
-    let ids: Vec<Uuid> = page.items.iter().map(|item| item.registry_id).collect();
-    let read: Vec<_> = stream::iter(ids)
-        .map(|registry_id| {
+    let read: Vec<_> = stream::iter(page.items.clone())
+        .map(|route| {
             let server = &server;
             async move {
-                let Some(record) = get_registry_by_id(server, registry_id).await? else {
+                let Some(record) = registry_for_route(server, &route).await? else {
                     return Ok(None);
                 };
-                let summary = summarize_registry_usage(server, &record).await;
+                let summary = if query.include_usage.unwrap_or(true) {
+                    Some(summarize_registry_usage(server, &record).await?)
+                } else {
+                    None
+                };
                 Ok::<_, PackageError>(Some((record, summary)))
             }
         })
@@ -345,7 +380,9 @@ async fn list_registries(
     let mut registries = Vec::with_capacity(read.len());
     let mut stats = HashMap::with_capacity(read.len());
     for (record, summary) in read {
-        stats.insert(record.id, summary);
+        if let Some(summary) = summary {
+            stats.insert(record.id, summary);
+        }
         registries.push(record);
     }
     Ok(Json(RegistriesResponse {
@@ -414,7 +451,7 @@ async fn get_owner_registry_handler(
     let route = resolve_registry(&server, &owner, &slug)
         .await?
         .ok_or(PackageError::NotFound)?;
-    let record = get_registry_by_id(&server, route.registry_id)
+    let record = registry_for_route(&server, &route)
         .await?
         .ok_or(PackageError::NotFound)?;
     Ok(Json(record))
@@ -573,11 +610,7 @@ async fn list_images_handler(
         .query::<ListImageSummaries>(
             Address::PackageRegistry(registry_id),
             None,
-            ListImageSummariesInput {
-                name_contains: query.q,
-                skip: query.skip,
-                limit: LIST_PAGE_ROWS,
-            },
+            query.summaries()?,
         )
         .await?
         .output;
@@ -1244,22 +1277,75 @@ async fn restore_version_handler(
     }
 }
 
-#[derive(Serialize)]
-struct TokensListResponse {
-    tokens: Vec<TokenSummary>,
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeletedQuery {
+    before_ms: Option<i64>,
+    before_package: Option<String>,
+    before_version: Option<String>,
+}
+
+async fn list_deleted_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<DeletedQuery>,
+) -> Result<Json<DeletedPage>, ApiPkgError> {
+    let registry = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    authorize_owner_management(&server, &principal, &registry.owner, true).await?;
+    let before = match (query.before_ms, query.before_package, query.before_version) {
+        (None, None, None) => None,
+        (Some(at), Some(name), Some(reference))
+            if at >= 0 && !name.is_empty() && !reference.is_empty() =>
+        {
+            Some((at, name, reference))
+        }
+        _ => return Err(PackageError::Invalid("invalid deleted version cursor").into()),
+    };
+    let page = cells(&server)?
+        .query::<ListDeleted>(Address::PackageRegistry(registry_id), None, before)
+        .await?
+        .output;
+    Ok(Json(page))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TokensQuery {
+    before_ms: Option<u64>,
+    before_id: Option<Uuid>,
+    limit: Option<usize>,
 }
 
 async fn list_tokens_handler(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(registry_id): Path<Uuid>,
-) -> Result<Json<TokensListResponse>, ApiPkgError> {
+    Query(query): Query<TokensQuery>,
+) -> Result<Json<TokenPage>, ApiPkgError> {
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
-    let _actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
-    let tokens = list_registry_tokens(&server, registry_id).await?;
-    Ok(Json(TokensListResponse { tokens }))
+    authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let before = match (query.before_ms, query.before_id) {
+        (Some(at), Some(id)) if i64::try_from(at).is_ok() && !id.is_nil() => Some((at, id)),
+        (None, None) => None,
+        _ => return Err(PackageError::Invalid("provide both before_ms and before_id").into()),
+    };
+    let page = cells(&server)?
+        .query::<ListTokens>(
+            Address::PackageRegistry(registry_id),
+            None,
+            ListTokensInput {
+                before,
+                limit: query.limit.unwrap_or(200),
+            },
+        )
+        .await?
+        .output;
+    Ok(Json(page))
 }
 
 #[derive(Deserialize)]
@@ -1276,11 +1362,14 @@ async fn create_token_handler(
     Extension(principal): Extension<Principal>,
     Path(registry_id): Path<Uuid>,
     Json(input): Json<CreateTokenRequest>,
-) -> Result<(StatusCode, Json<CreatedRegistryToken>), ApiPkgError> {
+) -> Result<Response, ApiPkgError> {
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    if input.name.trim().is_empty() || input.name.len() > 128 {
+        return Err(PackageError::Invalid("token name must be 1 to 128 bytes").into());
+    }
     let created = create_registry_token(
         &server,
         registry_id,
@@ -1290,7 +1379,12 @@ async fn create_token_handler(
         &actor,
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(created)))
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(created),
+    )
+        .into_response())
 }
 
 async fn revoke_token_handler(
@@ -1313,6 +1407,21 @@ struct ListQuery {
     q: String,
     /// How many matches come before the page.
     skip: u64,
+    after: Option<String>,
+}
+
+impl ListQuery {
+    fn summaries(self) -> Result<ListSummariesInput, PackageError> {
+        if self.skip != 0 && self.after.is_some() {
+            return Err(PackageError::Invalid("use either skip or after"));
+        }
+        Ok(ListSummariesInput {
+            name_contains: self.q,
+            skip: self.skip,
+            after: self.after,
+            limit: LIST_PAGE_ROWS,
+        })
+    }
 }
 
 async fn list_packages_handler(
@@ -1329,11 +1438,7 @@ async fn list_packages_handler(
         .query::<ListPackageSummaries>(
             Address::PackageRegistry(registry_id),
             None,
-            ListPackageSummariesInput {
-                name_contains: query.q,
-                skip: query.skip,
-                limit: LIST_PAGE_ROWS,
-            },
+            query.summaries()?,
         )
         .await?
         .output;
@@ -1355,6 +1460,7 @@ struct PackageAssetView {
     storage_kind: BlobStorageKind,
     xet_recipe: Option<XetRecipeSummary>,
     download_path: String,
+    browser_download_path: String,
 }
 
 #[derive(Serialize)]
@@ -1534,6 +1640,13 @@ async fn package_files(
                 .blob
                 .map_or(BlobStorageKind::Whole, |blob| blob.storage_kind),
             xet_recipe,
+            browser_download_path: format!(
+                "/api/package-registries/{}/packages/download?package={}&version={}&filename={}",
+                registry.id,
+                urlencoding::encode(package),
+                urlencoding::encode(version),
+                urlencoding::encode(&file.record.filename),
+            ),
             download_path: build_asset_download_path(
                 registry,
                 package,
@@ -1547,6 +1660,72 @@ async fn package_files(
         files,
         more: page.more,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadQuery {
+    package: String,
+    version: String,
+    filename: String,
+}
+
+// Package managers authenticate separately. A browser session may download
+// only a live file in the registry the member just opened.
+async fn download_package_file(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+    Query(query): Query<DownloadQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiPkgError> {
+    let registry = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    authorize_owner_management(&server, &principal, &registry.owner, false).await?;
+    let file = cells(&server)?
+        .query::<ResolvePackageAsset>(
+            Address::PackageRegistry(registry_id),
+            None,
+            ResolvePackageAssetInput {
+                package: Some(query.package),
+                version: Some(query.version),
+                filename: Some(query.filename),
+            },
+        )
+        .await?
+        .output
+        .ok_or(PackageError::NotFound)?;
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename*=UTF-8''{}",
+        urlencoding::encode(&file.asset.filename)
+    ))
+    .map_err(|_| PackageError::Invalid("invalid download filename"))?;
+    let mut response = match protocols::stream_blob_response(
+        &server,
+        &registry,
+        &file.blob,
+        "application/octet-stream",
+        &headers,
+        method == Method::HEAD,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return Ok(error.into_response()),
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
 }
 
 fn build_asset_download_path(
@@ -1773,111 +1952,76 @@ async fn upload_package_asset_handler(
     Query(query): Query<UploadAssetQuery>,
     headers: HeaderMap,
     body: Body,
-) -> Result<(StatusCode, Json<PublishPackageOutcome>), ApiPkgError> {
+) -> Result<Response, ApiPkgError> {
     let package = query.package.trim().to_owned();
     let version = query.version.trim().to_owned();
     let filename = query.filename.trim().to_owned();
-    if package.is_empty()
-        || version.is_empty()
-        || filename.is_empty()
-        || package.contains("..")
-        || version.contains('/')
-        || filename.contains('/')
-    {
+    if [&package, &version, &filename].iter().any(|part| {
+        matches!(part.as_str(), "" | "." | "..")
+            || part.contains(['/', '\\'])
+            || part.chars().any(char::is_control)
+    }) {
         return Err(PackageError::Invalid("invalid package, version, or filename").into());
     }
     let record = get_registry_by_id(&server, registry_id)
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    // Other ecosystems need their native parser and publication invariants.
+    match record.ecosystem.as_str() {
+        crate::packages::ECOSYSTEM_GENERIC => {}
+        crate::packages::ECOSYSTEM_MAVEN => {
+            protocols::maven::validate_maven_upload(&package, &filename)?
+        }
+        _ => {
+            return Err(
+                PackageError::Invalid("publish through the registry's native client").into(),
+            );
+        }
+    }
     let (_reservation, bytes) =
-        protocols::read_upload(&server, &headers, body, MAX_UI_ASSET_UPLOAD_BYTES)
-            .await
-            .map_err(|error| match error.status {
-                StatusCode::SERVICE_UNAVAILABLE => PackageError::Unavailable,
-                StatusCode::PAYLOAD_TOO_LARGE => {
-                    PackageError::Invalid("uploaded asset exceeds 64 MiB browser upload limit")
-                }
-                _ => PackageError::Invalid("uploaded asset could not be read"),
-            })?;
-    let digests = protocols::asset_digests(bytes.clone())
-        .await
-        .ok_or(PackageError::Unavailable)?;
-    let storage = package_storage(&server)?;
-    let staged = storage
-        .stage_body_to_blob(
-            &server.local_staging,
-            &server.cancellation,
-            record.id,
-            record.storage_generation,
-            Body::from(bytes),
-            Some(&digests.sha256),
-        )
-        .await
-        .map_err(PackageError::from)?;
+        match protocols::read_upload(&server, &headers, body, MAX_UI_ASSET_UPLOAD_BYTES).await {
+            Ok(upload) => upload,
+            Err(error) => return Ok(upload_failure(error)),
+        };
     let tags = query.tag.into_iter().filter(|t| !t.is_empty()).collect();
     let summary = query.summary.unwrap_or_default();
-    let outcome = cells(&server)?
-        .command::<PublishPackageAsset>(
-            Address::PackageRegistry(record.id),
-            cell_identity()?,
-            PublishPackageAssetInput {
-                package: package.clone(),
-                display_name: package,
-                version,
-                summary: summary.clone(),
-                description: summary,
-                license: None,
-                author: Some(actor.clone()),
-                homepage: None,
-                metadata_json: None,
-                filename,
-                digest: staged.digest,
-                sha1: (!digests.sha1.is_empty()).then_some(digests.sha1),
-                sha512_sri: Some(digests.sha512_sri),
-                md5: Some(digests.md5),
-                media_type: "application/octet-stream".to_owned(),
-                size: staged.size,
-                locator_id: staged.locator_id,
-                storage_generation: record.storage_generation,
-                storage_kind: staged.storage_kind,
-                asset_metadata_json: None,
-                tags,
-                allow_multi_asset: true,
-                actor,
-            },
-        )
-        .await?
-        .output;
-    if !matches!(
-        outcome,
-        PublishPackageOutcome::Published {
-            discard_staged_blob: false,
-            ..
-        }
-    ) {
-        storage
-            .delete_blob_best_effort(
-                record.id,
-                record.storage_generation,
-                staged.locator_id,
-                staged.storage_kind,
-            )
-            .await;
+    let params = protocols::CommitAssetParams {
+        package: package.clone(),
+        display_name: package,
+        version,
+        summary: summary.clone(),
+        description: summary,
+        license: None,
+        author: Some(actor.clone()),
+        homepage: None,
+        metadata_json: None,
+        filename,
+        media_type: "application/octet-stream".to_owned(),
+        asset_metadata_json: None,
+        tags,
+        allow_multi_asset: true,
+    };
+    let auth = protocols::AuthorizedProtocol {
+        registry: record,
+        actor,
+    };
+    match protocols::stage_and_commit_asset(&server, &auth, bytes, params).await {
+        Ok((outcome, _, _)) => Ok((StatusCode::CREATED, Json(outcome)).into_response()),
+        Err(error) => Ok(upload_failure(error)),
     }
-    match outcome {
-        PublishPackageOutcome::Published { .. } => Ok((StatusCode::CREATED, Json(outcome))),
-        PublishPackageOutcome::VersionExists
-        | PublishPackageOutcome::AssetConflict
-        | PublishPackageOutcome::VersionDeleted => {
-            Err(PackageError::Conflict("package asset conflicts with existing version").into())
-        }
-        PublishPackageOutcome::FilenameTaken { .. } => Err(PackageError::Conflict(
-            "another package already publishes a file with this name",
-        )
-        .into()),
-        PublishPackageOutcome::TooLarge => {
-            Err(PackageError::Invalid("package metadata is too large").into())
-        }
+}
+
+fn upload_failure(error: protocols::ProtocolError) -> Response {
+    let mut response = (
+        error.status,
+        Json(json!({ "error": { "code": error.code, "message": error.message } })),
+    )
+        .into_response();
+    if error.status == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
+    response
 }

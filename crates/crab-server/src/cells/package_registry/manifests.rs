@@ -853,24 +853,12 @@ pub(crate) struct ImageSummary {
     pub updated_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ListImageSummariesInput {
-    /// Only images whose name contains this text. Image names are lowercase,
-    /// so the text matches lowercased.
-    pub name_contains: String,
-    /// How many matching images, in name order, come before the page.
-    pub skip: u64,
-    /// The most images the page lists, at most [`PAGE_ROWS`].
-    pub limit: usize,
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ImageSummaryPage {
     pub summaries: Vec<ImageSummary>,
-    /// Every matching image, on this page or not.
-    pub total: u64,
+    /// Every match for offset clients. Cursor pages omit the count.
+    pub total: Option<u64>,
     /// Whether matches follow this page.
     pub more: bool,
 }
@@ -881,7 +869,7 @@ pub(crate) struct ListImageSummaries;
 impl Read for ListImageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 39;
-    type Input = ListImageSummariesInput;
+    type Input = super::ListSummariesInput;
     type Output = ImageSummaryPage;
 
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
@@ -890,32 +878,17 @@ impl Read for ListImageSummaries {
             Some(metadata) if !metadata.retired => {}
             _ => return Ok(page),
         }
-        let needle = SqlValue::Text(input.name_contains.to_ascii_lowercase());
-        let matching = "FROM oci_manifests WHERE deleted_at_ms IS NULL AND instr(image, ?) > 0";
-        let total = context.query(
-            &format!("SELECT COUNT(DISTINCT image) {matching}"),
-            std::slice::from_ref(&needle),
-        )?;
-        page.total = match total.rows.first() {
-            Some(row) => req_u64(&row[0])?,
-            None => 0,
-        };
-        let names = context.query(
-            &format!("SELECT DISTINCT image {matching} ORDER BY image LIMIT ? OFFSET ?"),
-            &[
-                needle,
-                SqlValue::Integer(input.limit.clamp(1, PAGE_ROWS) as i64),
-                SqlValue::Integer(i64::try_from(input.skip).unwrap_or(i64::MAX)),
-            ],
-        )?;
+        let found = super::summary_names(context, &input, super::Catalog::Images)?;
+        page.total = found.total;
         let context: &Transaction<'_> = context;
         page.summaries = fill_page(
-            names
-                .rows
+            found
+                .names
                 .iter()
-                .map(|row| image_summary(context, req_text(&row[0])?)),
+                .take(input.limit.clamp(1, PAGE_ROWS))
+                .map(|name| image_summary(context, name.clone())),
         )?;
-        page.more = input.skip.saturating_add(page.summaries.len() as u64) < page.total;
+        page.more = found.names.len() > page.summaries.len();
         Ok(page)
     }
 }

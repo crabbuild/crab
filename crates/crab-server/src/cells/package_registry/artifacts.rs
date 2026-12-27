@@ -14,21 +14,6 @@ use crate::{
     packages::ECOSYSTEM_RUBYGEMS,
 };
 
-/// Registries created before indexes paged through versions in publication
-/// order, downloads looked files up by name alone, and joins read a version's
-/// state without its row, lack these indexes. Each key comparison in WITHOUT
-/// ROWID `pkg_versions` reads a row that spills past its page in full.
-pub(super) const INDEXES_SQL: &str = "
-CREATE INDEX IF NOT EXISTS pkg_assets_by_filename
-ON pkg_assets(filename);
-
-CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
-ON pkg_versions(package, created_at_ms, version);
-
-CREATE INDEX IF NOT EXISTS pkg_versions_state
-ON pkg_versions(package, version, deleted_at_ms, updated_at_ms);
-";
-
 pub(super) const UPGRADE_PKG_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS pkg_versions (
     package TEXT NOT NULL,
@@ -880,24 +865,12 @@ impl Mutation for RestorePackageVersion {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ListPackageSummariesInput {
-    /// Only packages whose name or display name contains this text, ignoring
-    /// ASCII case.
-    pub name_contains: String,
-    /// How many matching packages, in name order, come before the page.
-    pub skip: u64,
-    /// The most packages the page lists, at most [`PAGE_ROWS`].
-    pub limit: usize,
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PackageSummaryPage {
     pub packages: Vec<PackageSummary>,
-    /// Every matching package, on this page or not.
-    pub total: u64,
+    /// Every match for offset clients. Cursor pages omit the count.
+    pub total: Option<u64>,
     /// Whether matches follow this page.
     pub more: bool,
 }
@@ -909,7 +882,7 @@ pub(crate) struct ListPackageSummaries;
 impl Read for ListPackageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 47;
-    type Input = ListPackageSummariesInput;
+    type Input = super::ListSummariesInput;
     type Output = PackageSummaryPage;
 
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
@@ -918,35 +891,17 @@ impl Read for ListPackageSummaries {
             Some(metadata) if !metadata.retired => {}
             _ => return Ok(page),
         }
-        let needle = SqlValue::Text(input.name_contains.to_ascii_lowercase());
-        let matching = "FROM pkg_versions
-                        WHERE deleted_at_ms IS NULL
-                          AND (instr(lower(package), ?) > 0 OR instr(lower(display_name), ?) > 0)";
-        let total = context.query(
-            &format!("SELECT COUNT(DISTINCT package) {matching}"),
-            &[needle.clone(), needle.clone()],
-        )?;
-        page.total = match total.rows.first() {
-            Some(row) => req_u64(&row[0])?,
-            None => 0,
-        };
-        let names = context.query(
-            &format!("SELECT DISTINCT package {matching} ORDER BY package LIMIT ? OFFSET ?"),
-            &[
-                needle.clone(),
-                needle,
-                SqlValue::Integer(input.limit.clamp(1, PAGE_ROWS) as i64),
-                SqlValue::Integer(i64::try_from(input.skip).unwrap_or(i64::MAX)),
-            ],
-        )?;
+        let found = super::summary_names(context, &input, super::Catalog::Packages)?;
+        page.total = found.total;
         let context: &Transaction<'_> = context;
         page.packages = fill_page(
-            names
-                .rows
+            found
+                .names
                 .iter()
-                .map(|row| package_summary(context, &req_text(&row[0])?)),
+                .take(input.limit.clamp(1, PAGE_ROWS))
+                .map(|name| package_summary(context, name)),
         )?;
-        page.more = input.skip.saturating_add(page.packages.len() as u64) < page.total;
+        page.more = found.names.len() > page.packages.len();
         Ok(page)
     }
 }
@@ -1320,6 +1275,11 @@ impl Read for ResolvePackageAsset {
         let Some(version) = load_version(context, &asset.package, &asset.version)? else {
             return Ok(None);
         };
+        // RubyGems withdraws the file itself. Browser and protocol downloads
+        // must agree, while other ecosystems still allow pinned yanked files.
+        if metadata.ecosystem == ECOSYSTEM_RUBYGEMS && version.yanked {
+            return Ok(None);
+        }
         let Some(blob) = load_blob(context, &asset.digest)? else {
             return Ok(None);
         };

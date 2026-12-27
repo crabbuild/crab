@@ -301,6 +301,10 @@ async fn protocols_pypi_xet_simple_api_yank_and_management() {
     assert_eq!(detail_resp.status(), StatusCode::OK);
     let detail = json_body(detail_resp).await;
     assert_eq!(detail["files"]["files"][0]["storage_kind"], "xet");
+    let browser_path = detail["files"]["files"][0]["browser_download_path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(bytes_body(get(&app, browser_path).await).await, wheel_bytes);
     assert!(
         detail["files"]["files"][0]["xet_recipe"]["chunk_count"]
             .as_u64()
@@ -656,6 +660,11 @@ async fn protocols_npm_cargo_maven_and_generic_roundtrip() {
         .unwrap();
     assert_eq!(del_ver.status(), StatusCode::NO_CONTENT);
 
+    let recovery = format!("/api/package-registries/{}/deleted", gen_reg.id);
+    let deleted = json_body(get(&app, &recovery).await).await;
+    assert_eq!(deleted["items"][0]["package"], "crab-cli");
+    assert_eq!(deleted["items"][0]["version"], "1.0.0");
+
     let rest_ver = app
         .clone()
         .oneshot(
@@ -672,6 +681,8 @@ async fn protocols_npm_cargo_maven_and_generic_roundtrip() {
         .await
         .unwrap();
     assert_eq!(rest_ver.status(), StatusCode::OK);
+    let recovered = json_body(get(&app, &recovery).await).await;
+    assert_eq!(recovered["items"], json!([]));
 
     close(&server).await;
 }
@@ -740,8 +751,7 @@ async fn routes_only_list_names_registries_without_their_records_or_usage() {
     close(&server).await;
 }
 
-/// The package list searches names on the server and pages by offset,
-/// counting every match.
+/// Offset clients get an exact total. Cursor clients seek within the same search.
 #[tokio::test(flavor = "multi_thread")]
 async fn package_list_searches_and_pages_every_package() {
     let server = fixture().await;
@@ -763,7 +773,7 @@ async fn package_list_searches_and_pages_every_package() {
         );
     }
     let mut pages = Vec::new();
-    for query in ["?q=ALPHA", "?q=&skip=2"] {
+    for query in ["?q=ALPHA", "?q=&skip=2", "?q=ALPHA&after=alpha"] {
         let uri = format!("/api/package-registries/{}/packages{query}", reg.id);
         let page = json_body(get(&app, &uri).await).await;
         let names: Vec<Value> = page["packages"]
@@ -783,6 +793,7 @@ async fn package_list_searches_and_pages_every_package() {
                 json!(false)
             ),
             (vec![json!("beta")], json!(3), json!(false)),
+            (vec![json!("alphabet")], Value::Null, json!(false)),
         ]
     );
     close(&server).await;
@@ -1564,6 +1575,54 @@ async fn three_generic_versions(app: &Router) -> (RegistryRecord, String) {
     (reg, tok.secret)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn package_reads_wait_for_a_burst_but_writes_fail_fast() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (reg, _) = three_generic_versions(&app).await;
+    let slots = server.app_admission.available_permits() as u32;
+    let held = server.app_admission.acquire_many(slots).await.unwrap();
+    let url = format!("/api/package-registries/{}/packages?after=", reg.id);
+    let read = manage(&app, "GET", &url, Body::empty());
+    tokio::pin!(read);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut read)
+            .await
+            .is_err()
+    );
+    let write = manage(
+        &app,
+        "POST",
+        "/api/owners/acme/package-registries",
+        Body::from("{}"),
+    )
+    .await;
+    drop(held);
+    assert_eq!(
+        (write.status(), read.await.status()),
+        (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK)
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn package_downloads_release_bulk_capacity_when_the_body_is_dropped() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let (_, secret) = three_generic_versions(&app).await;
+    let url = "/pkg/acme/files/generic/tool/1.0.0/tool.bin";
+    let capacity = server.bulk_reads.available_permits();
+    let response = send(&app, "GET", url, &secret, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let held = server.bulk_reads.available_permits();
+    drop(response);
+    assert_eq!(
+        (held, server.bulk_reads.available_permits()),
+        (capacity - 1, capacity)
+    );
+    close(&server).await;
+}
+
 async fn save_retention(app: &Router, reg: &RegistryRecord, retention: Value) -> StatusCode {
     manage(
         app,
@@ -2126,6 +2185,11 @@ async fn rubygems_yank_withdraws_the_version_from_indexes_and_downloads() {
             },
         ));
     }
+    let browser = format!(
+        "/api/package-registries/{}/packages/download?package=crab_probe&version=1.2.0&filename=crab_probe-1.2.0.gem",
+        reg.id
+    );
+    assert_eq!(get(&app, &browser).await.status(), StatusCode::NOT_FOUND);
     let empty_index = b"---\n".to_vec();
     assert_eq!(
         observed,
@@ -2209,4 +2273,372 @@ async fn npm_packument_serves_the_newest_readme_once() {
         (json!("# readme-demo 1.1.0"), vec![None, None])
     );
     close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_registry_serves_only_its_configured_ecosystem() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    create_registry(&app, "acme", "js", "npm", RegistryVisibility::Public).await;
+    for path in [
+        "/v2/acme/js/service/tags/list",
+        "/pkg/acme/js/generic/tool/1/file",
+    ] {
+        assert_eq!(
+            get(&app, path).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_directory_filters_before_paging_and_reads_usage_separately() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    for (slug, ecosystem) in [
+        ("app-web", "npm"),
+        ("app_api", "npm"),
+        ("app_models", "pypi"),
+        ("app_web", "npm"),
+        ("tools", "npm"),
+    ] {
+        create_registry(&app, "acme", slug, ecosystem, RegistryVisibility::Private).await;
+    }
+    let path =
+        "/api/owners/acme/package-registries?ecosystem=npm&prefix=app_&limit=1&include_usage=false";
+    let first = json_body(get(&app, path).await).await;
+    assert_eq!(first["stats"], json!({}));
+    assert_eq!(first["next_slug"], "app_api");
+    let second = json_body(get(&app, &format!("{path}&after=app_api")).await).await;
+    assert_eq!(second["registries"][0]["slug"], "app_web");
+    assert!(second["next_slug"].is_null());
+    let id = second["items"][0]["registry_id"].as_str().unwrap();
+    let usage = json_body(get(&app, &format!("/api/package-registries/{id}/usage")).await).await;
+    assert_eq!(usage["package_count"], 0);
+    for bad in ["ecosystem=unknown", "prefix=app%25"] {
+        let path = format!("/api/owners/acme/package-registries?{bad}");
+        assert_eq!(get(&app, &path).await.status(), StatusCode::BAD_REQUEST);
+    }
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_cursor_reaches_older_credentials_even_after_a_new_issue() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let registry = create_registry(&app, "acme", "js", "npm", RegistryVisibility::Private).await;
+    let path = format!("/api/package-registries/{}/tokens", registry.id);
+    let mut issued = Vec::new();
+    for name in ["deploy", "developer", "preview"] {
+        let token = create_token(&app, registry.id, name, TokenScope::Read).await;
+        issued.push((token.summary.created_at_ms, token.summary.token_id));
+    }
+    issued.sort_unstable();
+    issued.reverse();
+    let first = json_body(get(&app, &format!("{path}?limit=2")).await).await;
+    assert_eq!(first["more"], true);
+    assert_eq!(first["tokens"].as_array().unwrap().len(), 2);
+    let last = &first["tokens"][1];
+    assert_eq!(last["token_id"], issued[1].1.to_string());
+    create_token(&app, registry.id, "new", TokenScope::Read).await;
+    let cursor = format!(
+        "before_ms={}&before_id={}",
+        last["created_at_ms"],
+        last["token_id"].as_str().unwrap()
+    );
+    let older = json_body(get(&app, &format!("{path}?{cursor}")).await).await;
+    assert_eq!(older["tokens"][0]["token_id"], issued[2].1.to_string());
+    assert_eq!(older["more"], false);
+    assert_eq!(
+        get(&app, &format!("{path}?before_ms=1")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_publish_rejects_files_that_need_a_native_client() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    for ecosystem in ["npm", "pypi", "oci", "cargo", "nuget", "rubygems", "maven"] {
+        let registry = create_registry(
+            &app,
+            "acme",
+            ecosystem,
+            ecosystem,
+            RegistryVisibility::Private,
+        )
+        .await;
+        let path = format!(
+            "/api/package-registries/{}/packages/upload?package=tool&version=1&filename=file",
+            registry.id
+        );
+        let result = manage(&app, "PUT", &path, Body::from("payload")).await;
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST, "{ecosystem}");
+    }
+    close(&server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_download_requires_membership_and_streams_only_live_files() {
+    use crate::tests::{
+        http::{Harness, organizations::bootstrap},
+        requests::Requests,
+    };
+
+    let requests = Arc::new(Requests::default());
+    let h =
+        Harness::with_ci_key_store("packages", crab_storage::Store::new(requests.clone())).await;
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let (organization, _, _) = bootstrap(&h).await;
+    let owner = format!("eng-{}", organization.simple());
+    let alice = h.login().await;
+    let registry: RegistryRecord = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &alice,
+            json!({"slug":"files","ecosystem":"generic"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base = format!("/api/package-registries/{}/packages", registry.id);
+    let coordinate = "package=tool&version=1.0.0%2Btest";
+    let session = h.json("/api/session", &alice).await;
+    let publish = h
+        .http
+        .put(format!(
+            "{}{base}/upload?{coordinate}&filename=build%20%231.bin",
+            h.origin
+        ))
+        .header(header::COOKIE, &alice)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .body("build bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(publish.status(), StatusCode::CREATED);
+    requests.take();
+    let detail = h.json(&format!("{base}/detail?{coordinate}"), &alice).await;
+    let path = detail["files"]["files"][0]["browser_download_path"]
+        .as_str()
+        .unwrap();
+    let url = format!("{}{path}", h.origin);
+    let head = h
+        .http
+        .head(&url)
+        .header(header::COOKIE, &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "11");
+    let download = h
+        .http
+        .get(&url)
+        .header(header::COOKIE, &alice)
+        .header(header::RANGE, "bytes=6-10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        download.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename*=UTF-8''build%20%231.bin"
+    );
+    assert_eq!(download.bytes().await.unwrap().as_ref(), b"bytes");
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    h.choose_username(&bob, "bob").await;
+    let denied = h
+        .http
+        .get(&url)
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    h.write(
+        reqwest::Method::DELETE,
+        &format!("{base}/versions?{coordinate}"),
+        &alice,
+        Value::Null,
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let deleted = h
+        .http
+        .get(&url)
+        .header(header::COOKIE, &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
+    let payload_requests: Vec<_> = requests
+        .take()
+        .into_iter()
+        .filter(|(_, path)| path.contains(".crab/packages/"))
+        .map(|(verb, _)| verb)
+        .collect();
+    assert_eq!(payload_requests, ["GET"]);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the matching embedded UI, Node.js and Playwright Chromium"]
+async fn embedded_registry_browser_round_trip() {
+    use crate::tests::http::{Harness, organizations::bootstrap};
+
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let (organization, _, _) = bootstrap(&h).await;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/ui/tests/qualification/package-registry.mjs");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        tokio::process::Command::new("node")
+            .arg(script)
+            .arg(&h.origin)
+            .arg(format!("eng-{}", organization.simple()))
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    h.close().await;
+    let output = output.unwrap().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local registry load qualification with a real HTTP listener and isolated Cells"]
+async fn registry_concurrent_publishes_and_reads_preserve_bytes_and_request_budgets() {
+    use crate::tests::{
+        http::{Harness, organizations::bootstrap},
+        requests::Requests,
+    };
+    use futures_util::{StreamExt, stream};
+    use std::time::Instant;
+
+    let requests = Arc::new(Requests::default());
+    let h = Harness::with_ci_key_store("registry-load", crab_storage::Store::new(requests.clone()))
+        .await;
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let (org, _, _) = bootstrap(&h).await;
+    let owner = format!("eng-{}", org.simple());
+    let alice = h.login().await;
+    let record: RegistryRecord = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &alice,
+            json!({"slug":"files","ecosystem":"generic"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root = format!("/api/package-registries/{}", record.id);
+    let token: CreatedRegistryToken = h
+        .write(
+            reqwest::Method::POST,
+            &format!("{root}/tokens"),
+            &alice,
+            json!({"name":"Load test","scope":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file = |i: u8| {
+        format!(
+            "{}/pkg/{owner}/files/generic/tool-{i:03}/1/file.bin",
+            h.origin
+        )
+    };
+    let started = Instant::now();
+    stream::iter(0_u8..128)
+        .for_each_concurrent(4, |i| {
+            let request = h.http.put(file(i)).bearer_auth(&token.secret);
+            async move {
+                let response = request.body(vec![i; 64 * 1024]).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::CREATED);
+                response.bytes().await.unwrap();
+            }
+        })
+        .await;
+    eprintln!("128 uploads, concurrency 4: {:?}", started.elapsed());
+    requests.take();
+    let started = Instant::now();
+    let mut latencies = stream::iter(0_usize..512)
+        .map(|i| {
+            let h = &h;
+            let alice = &alice;
+            let root = &root;
+            let token = &token;
+            let file = &file;
+            async move {
+                let start = Instant::now();
+                if i % 4 == 0 {
+                    let page = h
+                        .json(&format!("{root}/packages?after=tool-099"), alice)
+                        .await;
+                    assert_eq!(page["packages"].as_array().unwrap().len(), 28);
+                    assert_eq!(page["packages"][0]["package"], "tool-100");
+                } else {
+                    let n = (i % 128) as u8;
+                    let response = h
+                        .http
+                        .get(file(n))
+                        .bearer_auth(&token.secret)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let bytes = response.bytes().await.unwrap();
+                    assert_eq!(bytes.len(), 64 * 1024);
+                    assert!(bytes.iter().all(|byte| *byte == n));
+                }
+                start.elapsed()
+            }
+        })
+        .buffer_unordered(32)
+        .collect::<Vec<_>>()
+        .await;
+    latencies.sort_unstable();
+    eprintln!(
+        "512 mixed reads, concurrency 32: {:?}, p50 {:?}, p95 {:?}, p99 {:?}",
+        started.elapsed(),
+        latencies[255],
+        latencies[486],
+        latencies[506]
+    );
+    let payload: Vec<_> = requests
+        .take()
+        .into_iter()
+        .filter(|(_, path)| path.contains(".crab/packages/"))
+        .map(|(verb, _)| verb)
+        .collect();
+    h.close().await;
+    assert_eq!(payload, vec!["GET"; 384]);
 }

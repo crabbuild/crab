@@ -135,6 +135,12 @@ impl IntoResponse for OciError {
             "docker-distribution-api-version",
             axum::http::HeaderValue::from_static("registry/2.0"),
         );
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
         if let Some(challenge) = self.challenge
             && let Ok(value) = axum::http::HeaderValue::from_str(&challenge)
         {

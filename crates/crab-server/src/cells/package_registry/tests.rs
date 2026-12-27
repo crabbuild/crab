@@ -2,14 +2,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
+    CLASS, ConfigureRegistry, ConfigureRegistryInput, ListSummariesInput, RegistryVisibility,
     artifacts::{
         GetPackageDetail, GetPackageDetailInput, GetPackageUsage, ListPackageFiles,
-        ListPackageFilesInput, ListPackageNames, ListPackageSummaries, ListPackageSummariesInput,
-        ListPackageTags, ListPackageTagsInput, ListPackageVersions, ListPackageVersionsInput,
-        ListRegistryVersions, ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput,
-        ListVersionSummaries, ListVersionSummariesInput, PackageVersionActionInput,
-        PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
+        ListPackageFilesInput, ListPackageNames, ListPackageSummaries, ListPackageTags,
+        ListPackageTagsInput, ListPackageVersions, ListPackageVersionsInput, ListRegistryVersions,
+        ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
+        ListVersionSummariesInput, PackageVersionActionInput, PublishPackageAsset,
+        PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
         ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
         SetPackageYankInput, SetPackageYankOutcome, SoftDeletePackageVersion,
     },
@@ -18,10 +18,9 @@ use super::{
     },
     manifests::{
         ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, GetImageUsage,
-        ListImageSummaries, ListImageSummariesInput, ManifestEdgeInput, PutManifest,
-        PutManifestInput, PutManifestOutcome, ResolveManifest, ResolveManifestInput,
-        RestoreManifest, RestoreManifestInput, RestoreOutcome, SetAliasOutcome, SetTagAlias,
-        SetTagAliasInput,
+        ListImageSummaries, ManifestEdgeInput, PutManifest, PutManifestInput, PutManifestOutcome,
+        ResolveManifest, ResolveManifestInput, RestoreManifest, RestoreManifestInput,
+        RestoreOutcome, SetAliasOutcome, SetTagAlias, SetTagAliasInput,
     },
     tokens::{
         CreateToken, CreateTokenInput, RevokeToken, RevokeTokenInput, TokenScope, VerifyToken,
@@ -251,6 +250,8 @@ async fn catalog_two_phase_reservation_retirement_and_reuse() {
             ListOwnerRegistriesInput {
                 owner: "acme".into(),
                 after_slug: None,
+                ecosystem: None,
+                prefix: String::new(),
                 limit: 10,
             },
         )
@@ -1126,6 +1127,41 @@ async fn soft_delete(node: &runtime::RunningCells, addr: Address, version: &str)
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_versions_page_across_the_last_live_release() {
+    let versions: Vec<_> = (0..55).map(|n| format!("1.0.{n:03}")).collect();
+    let assets = versions.iter().map(|v| asset("crab", v)).collect();
+    let (local, node, addr) = registry_with("generic", assets).await;
+    for version in &versions {
+        soft_delete(&node, addr, version).await;
+    }
+    shutdown(node).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let mut before = None;
+    let mut listed = Vec::new();
+    loop {
+        let page = node
+            .client
+            .query::<super::deleted::ListDeleted>(addr, None, before)
+            .await
+            .unwrap()
+            .output;
+        let last = page.items.last().unwrap();
+        before = Some((
+            last.deleted_at_ms as i64,
+            last.package.clone(),
+            last.version.clone(),
+        ));
+        listed.extend(page.items.into_iter().map(|item| item.version));
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(listed, versions.into_iter().rev().collect::<Vec<_>>());
+    shutdown(node).await;
+}
+
 /// The package page lists every version, newest first and deleted ones
 /// included, a page at a time.
 #[tokio::test(flavor = "multi_thread")]
@@ -1370,7 +1406,8 @@ async fn package_reads_cover_every_package_past_one_page() {
             .query::<ListPackageSummaries>(
                 addr,
                 None,
-                ListPackageSummariesInput {
+                ListSummariesInput {
+                    after: None,
                     name_contains: String::new(),
                     skip: listed.len() as u64,
                     limit: 100,
@@ -1412,7 +1449,7 @@ async fn package_reads_cover_every_package_past_one_page() {
             usage.package_count,
             usage.asset_count
         ),
-        (names.clone(), 501, names, 501, 501)
+        (names.clone(), Some(501), names, 501, 501)
     );
     shutdown(node).await;
 }
@@ -1434,7 +1471,8 @@ async fn package_search_ignores_case_in_names_and_display_names() {
         .query::<ListPackageSummaries>(
             addr,
             None,
-            ListPackageSummariesInput {
+            ListSummariesInput {
+                after: None,
                 name_contains: "SERDE".into(),
                 skip: 0,
                 limit: 10,
@@ -1446,7 +1484,7 @@ async fn package_search_ignores_case_in_names_and_display_names() {
     let found: Vec<String> = page.packages.into_iter().map(|s| s.package).collect();
     assert_eq!(
         (found, page.total),
-        (vec!["extra".into(), "serde-lite".into()], 2)
+        (vec!["extra".into(), "serde-lite".into()], Some(2))
     );
     shutdown(node).await;
 }
@@ -1633,7 +1671,8 @@ async fn image_reads_cover_every_image_past_one_page() {
     for name in &names {
         push_image(&node, addr, name, None, &config, 10).await;
     }
-    let page = |name_contains: &str, skip: usize| ListImageSummariesInput {
+    let page = |name_contains: &str, skip: usize| ListSummariesInput {
+        after: None,
         name_contains: name_contains.into(),
         skip: skip as u64,
         limit: 100,
@@ -1672,7 +1711,7 @@ async fn image_reads_cover_every_image_past_one_page() {
             (searched.summaries.len(), searched.total),
             (usage.image_count, usage.total_size_bytes)
         ),
-        (names, 501, (10, 10), (501, 5010))
+        (names, Some(501), (10, Some(10)), (501, 5010))
     );
     shutdown(node).await;
 }

@@ -11,6 +11,7 @@ use super::{
 
 pub(crate) mod artifacts;
 pub(crate) mod blobs;
+pub(crate) mod deleted;
 pub(crate) mod manifests;
 pub(crate) mod retention;
 #[cfg(test)]
@@ -285,6 +286,107 @@ impl Mutation for RetireRegistry {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListSummariesInput {
+    pub name_contains: String,
+    pub skip: u64,
+    pub limit: usize,
+    /// Browser pages start after this name, empty on the first page.
+    /// Offset-based clients omit it and need the exact match count.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+enum Catalog {
+    Images,
+    Packages,
+}
+
+struct SummaryNames {
+    names: Vec<String>,
+    total: Option<u64>,
+}
+
+// Keep lookahead in the name query. A summary can load many versions, tags
+// and files, so the extra name must never trigger a summary read.
+fn summary_names(
+    context: &Transaction<'_>,
+    input: &ListSummariesInput,
+    catalog: Catalog,
+) -> Result<SummaryNames> {
+    let (table, key, search) = match catalog {
+        Catalog::Images => ("oci_manifests", "image", "instr(image, ?) > 0"),
+        Catalog::Packages => (
+            "pkg_versions",
+            "package",
+            "(instr(lower(package), ?) > 0 OR instr(lower(display_name), ?) > 0)",
+        ),
+    };
+    let mut matching = format!("FROM {table} WHERE deleted_at_ms IS NULL");
+    let mut params = Vec::new();
+    if !input.name_contains.is_empty() {
+        matching.push_str(" AND ");
+        matching.push_str(search);
+        let needle = SqlValue::Text(input.name_contains.to_ascii_lowercase());
+        if matches!(catalog, Catalog::Packages) {
+            params.push(needle.clone());
+        }
+        params.push(needle);
+    }
+    let total = if let Some(after) = &input.after {
+        matching.push_str(&format!(" AND {key} > ?"));
+        params.push(SqlValue::Text(after.clone()));
+        None
+    } else {
+        let counts = context.query(&format!("SELECT COUNT(DISTINCT {key}) {matching}"), &params)?;
+        let row = counts
+            .rows
+            .first()
+            .ok_or(Error::Invalid("missing registry count"))?;
+        Some(req_u64(&row[0])?)
+    };
+    let limit = input.limit.clamp(1, artifacts::PAGE_ROWS);
+    params.push(SqlValue::Integer((limit + 1) as i64));
+    params.push(SqlValue::Integer(
+        i64::try_from(input.skip).unwrap_or(i64::MAX),
+    ));
+    let rows = context.query(
+        &format!("SELECT DISTINCT {key} {matching} ORDER BY {key} LIMIT ? OFFSET ?"),
+        &params,
+    )?;
+    let names = rows
+        .rows
+        .iter()
+        .map(|row| req_text(&row[0]))
+        .collect::<Result<_>>()?;
+    Ok(SummaryNames { names, total })
+}
+
+/// Registries created before indexes paged through versions in publication
+/// order, downloads looked files up by name alone, and joins read a version's
+/// state without its row, lack these indexes. Each key comparison in WITHOUT
+/// ROWID `pkg_versions` reads a row that spills past its page in full.
+const INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS pkg_assets_by_filename
+ON pkg_assets(filename);
+
+CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
+ON pkg_versions(package, created_at_ms, version);
+
+CREATE INDEX IF NOT EXISTS pkg_versions_state
+ON pkg_versions(package, version, deleted_at_ms, updated_at_ms);
+
+CREATE INDEX IF NOT EXISTS registry_tokens_by_creation
+ON registry_tokens(created_at_ms, token_id);
+
+CREATE INDEX IF NOT EXISTS pkg_versions_deleted
+ON pkg_versions(deleted_at_ms, package, version) WHERE deleted_at_ms IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS oci_manifests_deleted
+ON oci_manifests(deleted_at_ms, image, digest) WHERE deleted_at_ms IS NOT NULL;
+";
+
 pub(in crate::cells) fn initialize(
     context: &Transaction<'_>,
     id: Uuid,
@@ -327,12 +429,13 @@ pub(in crate::cells) fn initialize(
     let indexes = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'index'
          AND name IN (
-             'pkg_assets_by_filename', 'pkg_versions_by_publication', 'pkg_versions_state'
+             'pkg_assets_by_filename', 'pkg_versions_by_publication', 'pkg_versions_state',
+             'registry_tokens_by_creation', 'pkg_versions_deleted', 'oci_manifests_deleted'
          )",
         &[],
     )?;
-    if indexes.rows.len() < 3 {
-        context.install_schema(artifacts::INDEXES_SQL)?;
+    if indexes.rows.len() < 6 {
+        context.install_schema(INDEXES_SQL)?;
     }
     let retention_table = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_retention'",
@@ -350,6 +453,7 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        deleted::ListDeleted::ID => invoke_read::<deleted::ListDeleted>(context, input),
         GetRegistry::ID => invoke_read::<GetRegistry>(context, input),
         tokens::ListTokens::ID => invoke_read::<tokens::ListTokens>(context, input),
         tokens::VerifyToken::ID => invoke_read::<tokens::VerifyToken>(context, input),

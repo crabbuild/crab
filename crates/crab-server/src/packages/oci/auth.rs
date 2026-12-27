@@ -25,11 +25,14 @@ use crate::{
         directory::{IdentityKey, organizations::ResolveOrganizationHandle},
         organization::{Caller, GetOrganization, Role as OrgRole},
         package_registry::{
-            GetRegistry, RegistryRecord, RegistryVisibility,
+            RegistryRecord, RegistryVisibility,
             tokens::{TokenScope, VerifyToken, VerifyTokenInput},
         },
     },
-    packages::{PackageError, cells, parse_token_secret, resolve_registry, verify_registry_token},
+    packages::{
+        ECOSYSTEM_OCI, PackageError, cells, parse_token_secret, registry_for_route,
+        resolve_registry, verify_registry_token,
+    },
     server::Server,
 };
 
@@ -681,16 +684,10 @@ async fn load_registry_for_repo(
     let Some(route) = resolve_registry(server, &repo.owner, &repo.registry).await? else {
         return Ok(None);
     };
-    let cells = cells(server)?;
-    let record = match cells
-        .query::<GetRegistry>(Address::PackageRegistry(route.registry_id), None, ())
-        .await
-    {
-        Ok(observed) => observed.output.filter(|r| !r.retired),
-        Err(CellError::NotInitialized) => None,
-        Err(err) => return Err(err.into()),
-    };
-    Ok(record)
+    if route.ecosystem != ECOSYSTEM_OCI {
+        return Ok(None);
+    }
+    registry_for_route(server, &route).await.map_err(Into::into)
 }
 
 async fn verify_claim_package_token(

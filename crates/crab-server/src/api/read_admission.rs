@@ -93,7 +93,7 @@ pub(crate) fn acquire_metadata(server: &Server) -> Result<Admission, TryAcquireE
     reserve(server, false)
 }
 
-pub(super) fn busy() -> Response {
+pub(crate) fn busy() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, "1")],
