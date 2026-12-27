@@ -492,6 +492,31 @@ must reject the reserved shape. `ListBuckets` never lists table storage.
 | DeleteObject, DeleteObjects | `AccessDenied`. Crab removes table files during cleanup. |
 | CopyObject, UploadPartCopy | `NotImplemented` in Milestone 1. No engine needs them to read or write a table. Milestone 4 revisits them for imports. |
 
+An unconditional full GET uses one provider GET. A ranged or conditional
+GET uses one HEAD and, if conditions pass, one streaming GET. Crab rejects
+a mismatch in returned object metadata before sending the body. Retries
+add provider requests.
+
+Each live listing rechecks repository access. V1 uses raw markers. V2
+requires the previous page's token for the same repository, ownership
+epoch, placement, prefix and delimiter. After a scope change, restart
+the listing. A page returns up to 1,000 entries. A cold request scans
+the whole folder, keeping the smallest remaining keys and one lookahead
+in decoded order. Each listener admits four concurrent table listings.
+A busy listener or a listing that exceeds 120 seconds returns `SlowDown`.
+
+After a scan of more than 10,000 objects, V2 continuations can share one
+sorted window per listener with an estimated 64 MiB budget. Reuse requires
+the same storage target and unchanged GC control and writer epochs. A
+writer, sweep, unknown target or busy window forces a fresh scan. The
+window depends on all table writes using the repository writer fence.
+
+At 1,000 keys per provider and client page, a 10,000-object walk costs
+100 LISTs. A stable walk of 100,001 short keys that fit in the window
+costs about 202 LISTs for two scans and 900 validation GETs across 100
+continuations. Repeated cold scans can cost 10,201 LISTs before retries.
+Use a narrow folder prefix where possible.
+
 Writes reuse the storage layer's immutable primitives. Bodies held in memory
 use `Store::put_if_absent` (`crates/crab-storage/src/store/mod.rs:707`), which
 accepts identical bytes and refuses different ones. Larger bodies are staged,
@@ -1117,8 +1142,19 @@ engine tolerates the refusal.
 
 Administrators configure scheduled work in **Tables → Table maintenance**.
 Compaction and snapshot expiration can run together or independently. The
-schedule runs daily on the selected branch, using the repository default when
-no branch is selected.
+daily pass uses the selected branch or the repository default. With compaction
+enabled, a catalog commit adding snapshots to existing tables also queues
+those tables for the selected branch. The first notification sets a deadline
+ten minutes later. Subsequent writes coalesce without delaying the job.
+The worker resolves the name and table UUID against the current branch and
+skips dropped or replaced tables. These runs leave snapshot expiration on
+the repository schedule.
+
+A notification adds one Repository Cell command per publication and may
+load the repository root to resolve the default branch. The pending queue
+uses up to 48 KiB. Overflow advances the next repository pass. Git pushes
+and missed notifications depend on that pass, which supports up to 256
+tables and 256 namespaces. A table job bypasses repository discovery.
 
 The scheduling account must retain its administrator
 grant, and branch rules apply at publication. A Repository Cell lease captures
@@ -1136,16 +1172,27 @@ Settings bind to the repository's ownership and storage placement.
   It preserves the head snapshot, every named Iceberg ref, and any longer
   ref-specific retention window. Older Git commits still name their earlier
   metadata and keep their snapshots.
-- **Compaction** publishes an Iceberg v2 `replace` snapshot. Each run can combine
-  up to 128 Parquet files totaling up to 128 MiB in one unpartitioned table.
+- **Compaction** publishes one Iceberg v2 `replace` snapshot for one
+  unpartitioned table. A run packs up to four groups sequentially, each
+  with at most 128 Parquet files and 128 MiB of input. The scheduler rotates
+  the starting table in sorted order after each repository pass. When
+  four groups succeed and another pair of untouched files fits, the lease
+  holder schedules another table job. A replacement owner resumes the
+  same turn.
   Planning allows one list up to 32 MiB and 32 MiB of manifests combined.
   A bounded pass considers up to 4,096 live files and at most 4,224 records
   in an Avro container. It selects the smallest files first. Files outside
   the batch become existing entries with the original snapshot, data and
   file sequences. The planner skips a partial rewrite if it cannot resolve
   those identities. The new manifest omits optional per-file statistics.
-  A later run can compact the next group.
-  A cold list and two manifests cost three GETs. On a versioned store,
+  Groups with incompatible schemas or Parquet metadata stay untouched
+  if their original identities are known. Replacement paths include a
+  digest of ordered input names and output bytes, so identical groups at
+  different paths preserve duplicate rows and retries reuse staged data.
+  Before retries and publication checks, four full groups cost up to 512
+  data GETs and 512 MiB of input, four data PUTs and up to 512 MiB of
+  output, plus two Avro PUTs and the write marker. A cold list and two
+  manifests cost three GETs. On a versioned store,
   unchanged cached projections cost three HEADs with zero body bytes.
   The planner still reads selected data and publication verifies the result.
   The data files must have matching Parquet schemas and metadata. Tables with
@@ -1158,10 +1205,20 @@ Settings bind to the repository's ownership and storage placement.
   all commits reachable from them. It follows table
   pointers, metadata logs, every retained Iceberg snapshot's manifest closure,
   statistics, and delete files. It checks every referenced path but only
-  retains candidate data paths in memory. Logs distinguish aged bytes pinned
-  by references from orphan bytes in inactive tables, before reader deferral.
+  retains candidate data paths in memory. For bound repositories the
+  `iceberg` field in structured GC output reports pre-sweep bytes.
+  `recent` includes table objects and private staging inside grace.
+  Older objects are classified as `unmarked`, `active_writer`, `history`,
+  `orphan` or `aged_staging`. Shared historical paths count once.
+  Two subsets of orphan and aged staging bytes are reported separately.
+  `reader_deferred` counts bytes held back by live readers. `eligible`
+  counts bytes left after planning filters, before final identity checks.
+  Neither confirms deletion. Dry runs estimate age with local time. Live sweeps require representable provider time.
   A traversal or read failure prevents file collection. An active retained Git
-  reader defers table deletion for that sweep.
+  reader defers table deletion for that sweep. Inventory accounting adds
+  no storage requests. When the plan includes table deletions, each
+  mixed deletion batch rechecks ownership with one control GET and one
+  clock PUT and HEAD before individual identity checks, excluding retries.
 - **Uploads** share the repository GC writer fence at promotion. Each PUT,
   multipart request that writes or completes content, and catalog metadata
   write extends a durable, provider-timestamped table protection window. This
