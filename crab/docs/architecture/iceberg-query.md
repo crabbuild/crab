@@ -35,16 +35,42 @@ route with the repository mutation headers. Reload on a revision conflict.
 The Repository Cell scopes grants to issuer, repository, ownership epoch and
 placement generation. Admission, peer reads and delivery recheck access.
 
-The browser smoke test uses `agent-browser` and headless Chromium. Use the
-CI stack size for the debug HTTP fixtures.
+From the repository root, build the embedded UI and debug worker. The
+focused Unix checks below use the CI stack size and run one test at a
+time. Allow for the real 90-second coordinator lease.
 
 ```sh
 export RUST_MIN_STACK=8388608
 npm run build --prefix packages/ui
 cargo build -p crab-server --locked --bins
 cargo test -p crab-server --locked --bin crab-server sql_worker::
+cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-ignored \
+  cells::repository::iceberg_query::tests iceberg::query::jobs::tests \
+  iceberg::query::admission::tests iceberg::scheduler::tests \
+  sql_phase_duration_includes_failed_attempts \
+  repository_alarm_recovers_sql_after_restart_without_maintenance \
+  issue_transfer_alarm_publishes_the_reserved_number_after_restart \
+  sql_alarm_reopens_the_accepted_commit_after_coordinator_loss \
+  background_retries_keep_one_private_result_and_recheck_access \
+  background_result_survives_foreground_history_rotation_only_for_its_owner \
+  replacement_coordinator_publishes_once_to_the_original_background_run \
+  rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows \
+  two_replicas_reduce_once_after_losing_a_completed_task
+```
+
+The [restart test](../../../crates/crab-server/src/cells/native_tests.rs)
+expects the restored Cell to deliver the original request without a
+maintenance poll. The [HTTP test](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+stops the coordinator just after acceptance and drops the table. An
+identical retry must return the original ID. The recovered Arrow result
+must contain the original average and commit.
+
+The full preview suite also starts a browser and includes scans over
+16 GiB and 32 GiB. Use a qualification host with `agent-browser`,
+headless Chromium and capacity for ten local Cell hosts.
+
+```sh
 cargo test -p crab-server --locked --lib iceberg::tests::preview::query -- --include-ignored
-cargo test -p crab-server --locked --lib cells::repository::iceberg_query
 ```
 
 Send the [request body below](#proposed-http-contract) with a fresh UUIDv7
@@ -854,7 +880,7 @@ or all metadata work by reducers.
 
 #### Fleet qualification
 
-Build `crab-server` first. The focused Unix query tests above include
+Build `crab-server` first. The full Unix preview tests above include
 peer overload, lost completion replies, a constrained peer, a grouped
 join and automatic recovery with the real lease duration. To run the
 local three-host Spark comparison, use the same disposable settings as
