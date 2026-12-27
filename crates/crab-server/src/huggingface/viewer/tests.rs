@@ -235,6 +235,7 @@ fn cache_evicts_the_least_recent_answers_past_its_byte_bound() {
     let key = |index: u8| Key {
         repository: Uuid::nil(),
         commit: ObjectId::null(gix_hash::Kind::Sha1),
+        pinned: false,
         endpoint: Endpoint::Rows,
         owner: "team".into(),
         name: "data".into(),
@@ -249,4 +250,29 @@ fn cache_evicts_the_least_recent_answers_past_its_byte_bound() {
         .map(|index| cache.get(&key(index)).is_some())
         .collect();
     assert_eq!(kept, [true, false, true]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_and_floating_links_at_the_same_commit_do_not_share_a_cache_entry() {
+    let (h, hub, head, _) = hub().await;
+    let calls = Commit(AtomicUsize::new(0));
+    for suffix in [
+        String::new(),
+        format!("&revision={head}"),
+        "&revision=main".into(),
+    ] {
+        let query = format!("dataset=team/private{suffix}");
+        let response = serve(
+            &hub,
+            Endpoint::Parquet,
+            &calls,
+            Ok(Caller(Principal::local())),
+            &HeaderMap::new(),
+            Some(&query),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(calls.0.load(Ordering::SeqCst), 2);
+    h.close().await;
 }

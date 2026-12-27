@@ -222,7 +222,7 @@ async fn size_reads_only_footers_and_a_repeated_settled_request_reads_nothing() 
     let requests = f.counted.requests();
     let derived: Vec<_> = requests
         .iter()
-        .filter(|request| request.location.ends_with("converted.parquet"))
+        .filter(|request| request.location.contains("dataset-index-v2/"))
         .map(|request| request.kind)
         .collect();
     let lfs_full = requests
@@ -244,7 +244,7 @@ async fn size_reads_only_footers_and_a_repeated_settled_request_reads_nothing() 
         .requests()
         .iter()
         .filter(|request| {
-            request.location.ends_with("converted.parquet") || request.location.contains("lfs")
+            request.location.contains("dataset-index-v2/") || request.location.contains("lfs")
         })
         .count();
     assert_eq!(

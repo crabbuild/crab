@@ -22,7 +22,6 @@ use axum::{
     routing::get,
 };
 use bytes::Bytes;
-use crab_remote_git::{Error as ReadError, RevisionError};
 use gix_hash::ObjectId;
 use tracing::Instrument as _;
 use uuid::Uuid;
@@ -30,13 +29,8 @@ use uuid::Uuid;
 use self::error::ViewerError;
 use super::{Caller, Hub, HubError};
 use crate::{
-    api::{
-        ApiError,
-        datasets::{Problem, hub as datasets},
-        revalidation::shared_cause,
-    },
+    api::datasets::{Problem, hub as datasets},
     app,
-    auth::Principal,
 };
 mod croissant;
 
@@ -259,6 +253,8 @@ struct Entries {
 struct Key {
     repository: Uuid,
     commit: ObjectId,
+    // Parquet and Croissant links differ even at the same branch head.
+    pinned: bool,
     endpoint: Endpoint,
     // Bodies name the dataset, so the address is part of the key too.
     owner: String,
@@ -381,59 +377,20 @@ async fn authorize(
     if endpoint.parameters().contains(&"length") {
         rows::window(&query)?;
     }
-    let snapshot = open(hub, &principal, &query).await?;
+    let snapshot = datasets::open(
+        &hub.server,
+        &principal,
+        &query.owner,
+        &query.name,
+        query.revision.as_deref(),
+    )
+    .await?;
     Ok(Request {
         snapshot,
         query,
         base: hub.base(headers),
         credential: encode::Credential::of(&principal),
     })
-}
-
-/// Opens the dataset, applying the Hub's implicit `main` alias for
-/// repositories whose default branch has another name. The alias is tried
-/// only after `open` admitted the caller and found no `main`.
-async fn open(
-    hub: &Hub,
-    principal: &Principal,
-    query: &Query,
-) -> Result<datasets::Snapshot, ViewerError> {
-    let server = &hub.server;
-    let (owner, name) = (query.owner.as_str(), query.name.as_str());
-    let revision = query.revision.as_deref();
-    let problem = match datasets::open(server, principal, owner, name, revision).await {
-        Ok(snapshot) => return Ok(snapshot),
-        Err(problem) => problem,
-    };
-    if revision != Some("main") || !missing_revision(&problem) {
-        return Err(problem.into());
-    }
-    let Some(default) = server
-        .repositories
-        .get(&(query.owner.clone(), query.name.clone()))
-        .map(|repository| repository.config.default_branch.clone())
-        .filter(|branch| branch != "main")
-    else {
-        return Err(problem.into());
-    };
-    let branch = format!("refs/heads/{default}");
-    Ok(datasets::open(server, principal, owner, name, Some(&branch)).await?)
-}
-
-fn missing_revision(problem: &Problem) -> bool {
-    let Problem::Api(error) = problem else {
-        return false;
-    };
-    let (ApiError::Remote(error) | ApiError::Service(crate::Error::Remote(error))) = error.as_ref()
-    else {
-        return false;
-    };
-    matches!(
-        shared_cause(error),
-        ReadError::Revision {
-            reason: RevisionError::NotFound
-        }
-    )
 }
 
 async fn respond(
@@ -453,6 +410,7 @@ async fn respond(
         .map(|repository| Key {
             repository: repository.id,
             commit: request.snapshot.commit(),
+            pinned: query.revision.is_some(),
             endpoint,
             owner: query.owner.clone(),
             name: query.name.clone(),

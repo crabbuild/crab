@@ -242,7 +242,10 @@ impl Manifest {
                         let files = &inline.files;
                         if files.is_empty()
                             || files.len() > 128
-                            || files.iter().collect::<HashSet<_>>().len() != files.len()
+                            // HF patterns preserve repeated matches in order.
+                            // Only a hand-authored Crab manifest requires distinct paths.
+                            || (matches!(manifest.definition, Definition::Manifest)
+                                && files.iter().collect::<HashSet<_>>().len() != files.len())
                         {
                             return Err(Problem::Manifest(None));
                         }
@@ -508,7 +511,7 @@ pub(crate) async fn card(
     Ok(Card { readme, builders })
 }
 
-fn missing_manifest(problem: &Problem) -> bool {
+pub(crate) fn missing_manifest(problem: &Problem) -> bool {
     let Problem::Api(api) = problem else {
         return false;
     };

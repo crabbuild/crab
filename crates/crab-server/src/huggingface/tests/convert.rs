@@ -256,12 +256,22 @@ async fn parquet_native_split_downloads_its_source_files_with_ranges_and_sha256_
         ("native/0000.parquet", &f.ordinary),
         ("native/0001.parquet", &f.stored),
     ] {
+        f.counted.reset();
         let whole = f.download(Method::GET, file, None).await;
         let tagged = whole.headers()[header::ETAG].to_str().unwrap().to_owned();
         let body = whole.bytes().await.unwrap();
         let ranged = f.download(Method::GET, file, Some("bytes=4-9")).await;
         let status = ranged.status();
         let part = ranged.bytes().await.unwrap();
+        // Reading the Git shard must not inspect the other shard's LFS footer.
+        if file == "native/0000.parquet" {
+            assert!(
+                f.counted
+                    .requests()
+                    .iter()
+                    .all(|r| !r.location.contains("lfs"))
+            );
+        }
         observed.push((
             tagged == etag(source),
             body.as_ref() == source.as_slice(),
@@ -416,8 +426,8 @@ async fn pinned_parquet_listing_names_the_commit_and_its_urls_download() {
         .listing(&format!("/default/native?revision={}", f.head))
         .await;
     let expected = [
-        f.url(&f.head, "native/0000.parquet"),
-        f.url(&f.head, "native/0001.parquet"),
+        f.url(&format!("{REVISION}%2F{}", f.head), "native/0000.parquet"),
+        f.url(&format!("{REVISION}%2F{}", f.head), "native/0001.parquet"),
     ];
     let mut downloaded = Vec::new();
     for url in &expected {

@@ -22,13 +22,13 @@ use crate::{
         artifact_content::{self, Kind},
         dataset_timing::Phase,
     },
-    cells::repository::dataset_jobs::{self, Receipt, Status},
+    cells::repository::dataset_jobs::{self, NativeFile, Receipt, Status},
     local_disk::StagingDirectory,
 };
 
 mod columnar;
 mod convert;
-pub(super) use columnar::sql;
+pub(super) use columnar::{SCAN_FILES, sql};
 mod db;
 pub(super) use db::scalar;
 #[cfg_attr(
@@ -354,6 +354,29 @@ pub(super) async fn admit(server: &Server, repo: &Repository, key: &Key) -> Resu
     Ok(queued.output)
 }
 
+// Hash staged bytes in the preparation worker. Listings and HEADs must
+// never hydrate Xet files or probe other shards to discover their ETags.
+fn native_file(path: &FsPath, cancel: &CancellationToken) -> Result<NativeFile, Error> {
+    let mut file = std::fs::File::open(path)?;
+    let bytes = file.metadata()?.len();
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(NativeFile {
+        bytes,
+        sha256: hash.finalize().into(),
+    })
+}
+
 async fn upload(
     repo: &Repository,
     key: &Key,
@@ -510,10 +533,16 @@ pub(super) async fn status(
     let state = observe(&server, &repo, &key).await?;
     app::membership(&server, &principal, &repo).await?;
     let response = match state {
-        Some(Status::Complete(Receipt::Ready { rows, parquet, .. })) => no_store(Json(json!({
-            "state": "ready", "commit": key.commit.to_string(), "rows": rows,
-            "converted_parquet": parquet.is_some(),
-        }))),
+        Some(Status::Complete(Receipt::Ready { rows, parquet, .. })) => {
+            let mut result = json!({
+                "state": "ready", "commit": key.commit.to_string(), "rows": rows,
+                "converted_parquet": parquet.is_some(),
+            });
+            if let Some(file) = parquet {
+                result["converted_bytes"] = json!(file.artifact.bytes);
+            }
+            no_store(Json(result))
+        }
         Some(Status::Complete(Receipt::Columnar { rows, .. })) => no_store(Json(json!({
             "state":"ready", "commit":key.commit.to_string(), "rows":rows,
             "converted_parquet":false, "columnar":true,
@@ -724,7 +753,7 @@ pub(super) async fn window(
             .map_err(Error::from)??)
         }
         // Plain rows need no counting scan, since the receipt records the total.
-        (Receipt::Columnar { root, rows }, selection @ rows::Selection::Rows) => {
+        (Receipt::Columnar { root, rows, .. }, selection @ rows::Selection::Rows) => {
             let query = sharded::Query {
                 offset: Some(skip),
                 columns: None,
@@ -927,19 +956,28 @@ async fn prepare(
             let directory = Arc::clone(&staging);
             let worker_cancel = cancel.clone();
             match tokio::task::spawn_blocking(move || {
-                db::build(
+                let rows = db::build(
                     directory.path(),
                     &paths,
                     format,
                     compression,
                     &options,
                     &worker_cancel,
-                )
+                )?;
+                let native = if format == Format::Parquet {
+                    paths
+                        .iter()
+                        .map(|path| native_file(path, &worker_cancel))
+                        .collect::<Result<_, _>>()?
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, Error>((rows, native))
             })
             .await
             .map_err(Error::from)?
             {
-                Ok(rows) => {
+                Ok((rows, native)) => {
                     let (index, _) =
                         upload(repo, key, &staging, "rows.sqlite", INDEX_BYTES, cancel).await?;
                     let (profile, _) =
@@ -959,6 +997,7 @@ async fn prepare(
                         Some(dataset_jobs::Converted { artifact, sha256 })
                     };
                     Ok(dataset_jobs::Update::Publish(Receipt::Ready {
+                        native,
                         rows,
                         index,
                         profile,

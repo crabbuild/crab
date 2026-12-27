@@ -22,8 +22,6 @@ use crate::{
 
 /// The `FileObject` every `FileSet` is contained in.
 const REPOSITORY: &str = "repo";
-/// The Conversion_Revision, encoded as one path segment.
-const CONVERSION: &str = "refs%2Fconvert%2Fparquet";
 
 pub(super) async fn croissant(hub: &Hub, request: &Request) -> Result<Answer, ViewerError> {
     let measured = size::measure(hub, request).await?;
@@ -49,10 +47,8 @@ pub(super) async fn croissant(hub: &Hub, request: &Request) -> Result<Answer, Vi
         urlencoding::encode(&query.name),
     );
     // A pinned request names its commit, as `/parquet` URLs do.
-    let revision = match query.revision {
-        Some(_) => request.snapshot.commit().to_string(),
-        None => CONVERSION.to_owned(),
-    };
+    let revision =
+        super::super::convert::revision(query.revision.as_ref().map(|_| request.snapshot.commit()));
     let document = document(&Dataset {
         address: &format!("{}/{}", query.owner, query.name),
         name: &query.name,

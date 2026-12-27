@@ -5,6 +5,8 @@ use std::{
     sync::Arc,
 };
 
+use arrow_array::RecordBatch;
+use arrow_json::writer::{JsonArray, WriterBuilder};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::{
     arrow::{ArrowWriter, arrow_writer::ArrowWriterOptions},
@@ -21,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Compression, Error, Format, PARQUET_BYTES, SOURCE_LIMIT,
-    features::Features,
     options::{Encoding, HeaderRow, Options},
 };
 
@@ -260,24 +261,8 @@ fn rows(
             }
         }
         (Format::Arrow, _) => {
-            let reader = arrow_ipc::reader::StreamReader::try_new(input, None)?;
-            for batch in reader {
-                let batch = batch?;
-                // Encode bounded slices so one large record batch never
-                // becomes one large JSON buffer.
-                for offset in (0..batch.num_rows()).step_by(1024) {
-                    let rows = batch.slice(offset, (batch.num_rows() - offset).min(1024));
-                    let mut writer = arrow_json::WriterBuilder::new()
-                        .with_explicit_nulls(true)
-                        .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
-                    writer.write(&rows)?;
-                    writer.finish()?;
-                    for row in writer.into_inner().split(|byte| *byte == b'\n') {
-                        if !row.is_empty() {
-                            add(serde_json::from_slice(row)?)?;
-                        }
-                    }
-                }
+            for batch in arrow_ipc::reader::StreamReader::try_new(input, None)? {
+                index_batch(&batch?, &mut add)?;
             }
         }
         (Format::Parquet, _) => return Err(Error::Input("Parquet shards are indexed directly")),
@@ -557,19 +542,7 @@ fn columns(db: &Connection, cancel: &CancellationToken) -> Result<BTreeMap<Strin
 /// Arrow schema, writer options and the columns stored as JSON text.
 type Plan = (Arc<Schema>, ArrowWriterOptions, Vec<String>);
 
-/// Declared features fix the schema, as `datasets` casts rows to them.
-fn plan(
-    db: &Connection,
-    features: Option<&Features>,
-    cancel: &CancellationToken,
-) -> Result<Plan, Error> {
-    if let Some(features) = features {
-        return Ok((
-            Arc::new(features.to_arrow()),
-            ArrowWriterOptions::new(),
-            Vec::new(),
-        ));
-    }
+fn plan(db: &Connection, cancel: &CancellationToken) -> Result<Plan, Error> {
     let columns = columns(db, cancel)?;
     let schema = Schema::new(
         columns
@@ -615,13 +588,37 @@ impl Write for Output {
     }
 }
 
-pub(super) fn write(
-    db: &Connection,
-    path: PathBuf,
-    features: Option<&Features>,
-    cancel: &CancellationToken,
+// Both index engines must use the same representation, especially hex
+// for binary media. The Parquet record API would encode it as base64.
+pub(super) fn json_rows(batch: &RecordBatch) -> Result<Vec<Value>, Error> {
+    let mut buf = Vec::new();
+    let mut writer = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .build::<_, JsonArray>(&mut buf);
+    writer.write(batch)?;
+    writer.finish()?;
+    drop(writer);
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+pub(super) fn index_batch(
+    batch: &RecordBatch,
+    mut add: impl FnMut(Value) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (schema, options, json) = plan(db, features, cancel)?;
+    for offset in (0..batch.num_rows()).step_by(512) {
+        let slice = batch.slice(offset, (batch.num_rows() - offset).min(512));
+        for row in json_rows(&slice)? {
+            add(row)?;
+        }
+    }
+    Ok(())
+}
+
+fn writer(
+    path: PathBuf,
+    schema: Arc<Schema>,
+    options: ArrowWriterOptions,
+) -> Result<ArrowWriter<Output>, Error> {
     // `datasets` reads the `huggingface` key from the file metadata as well as
     // from the embedded Arrow schema.
     let metadata = schema
@@ -633,12 +630,92 @@ pub(super) fn write(
         .set_compression(basic::Compression::ZSTD(Default::default()))
         .set_key_value_metadata((!metadata.is_empty()).then_some(metadata))
         .build();
-    let mut output = ArrowWriter::try_new_with_options(
+    Ok(ArrowWriter::try_new_with_options(
         Output(std::fs::File::create(path)?, PARQUET_BYTES),
-        Arc::clone(&schema),
+        schema,
         options.with_properties(properties),
-    )?;
-    // Strict decoding rejects columns the declared features do not name.
+    )?)
+}
+
+/// Write typed batches directly so the index, profile and export agree.
+/// IPC carries its own schema, including nested types and HF metadata.
+pub(super) fn typed(
+    paths: &[PathBuf],
+    output: PathBuf,
+    format: Format,
+    compression: Compression,
+    options: &Options,
+    budget: &mut Budget,
+    mut add: impl FnMut(Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if let Some(features) = &options.features {
+        let schema = Arc::new(features.to_arrow());
+        let mut output = writer(output, schema.clone(), ArrowWriterOptions::new())?;
+        let mut decoder = arrow_json::ReaderBuilder::new(schema)
+            .with_strict_mode(true)
+            .build_decoder()?;
+        let mut flush = |decoder: &mut arrow_json::reader::Decoder| -> Result<(), Error> {
+            if let Some(batch) = decoder.flush()? {
+                index_batch(&batch, &mut add)?;
+                output.write(&batch)?;
+                output.flush()?;
+            }
+            Ok(())
+        };
+        for path in paths {
+            let input = open(std::fs::File::open(path)?, compression, budget)?;
+            let mut count = 0;
+            let mut bytes = 0;
+            read(input, format, options, |row| {
+                bytes += serde_json::to_vec(&row)?.len();
+                decoder.serialize(&[row])?;
+                count += 1;
+                if count == 4096 || bytes >= 8 << 20 {
+                    flush(&mut decoder)?;
+                    count = 0;
+                    bytes = 0;
+                }
+                Ok(())
+            })?;
+            flush(&mut decoder)?;
+        }
+        output.close()?;
+        return Ok(());
+    }
+    let mut stream = None;
+    for path in paths {
+        let input = open(std::fs::File::open(path)?, compression, budget)?;
+        let reader = arrow_ipc::reader::StreamReader::try_new(input, None)?;
+        let schema = reader.schema();
+        if stream.is_none() {
+            let sink = writer(output.clone(), schema.clone(), ArrowWriterOptions::new())?;
+            stream = Some((schema.clone(), sink));
+        }
+        let (expected, sink) = stream.as_mut().ok_or(Error::Invalid)?;
+        if *expected != schema {
+            return Err(Error::Input(
+                "Arrow files in this split have different schemas",
+            ));
+        }
+        for batch in reader {
+            let batch = batch?;
+            index_batch(&batch, &mut add)?;
+            sink.write(&batch)?;
+            sink.flush()?;
+        }
+    }
+    let (_, sink) = stream.ok_or(Error::Invalid)?;
+    sink.close()?;
+    Ok(())
+}
+
+pub(super) fn write(
+    db: &Connection,
+    path: PathBuf,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let (schema, options, json) = plan(db, cancel)?;
+    let mut output = writer(path, schema.clone(), options)?;
     let mut decoder = arrow_json::ReaderBuilder::new(schema)
         .with_strict_mode(true)
         .build_decoder()?;

@@ -273,7 +273,7 @@ pub(in crate::api::datasets) async fn statistics(
                 .map_err(Error::from)?;
             Ok((columns, profile.truncated))
         }
-        Receipt::Columnar { root, rows } => {
+        Receipt::Columnar { root, rows, .. } => {
             let summary = columnar::load(server, repo, root).await?.stats;
             if summary.rows != *rows {
                 return Err(Error::Invalid.into());
@@ -308,7 +308,7 @@ pub(in crate::api::datasets) async fn read(
         app::membership(&server, &principal, &repo).await?;
         let (artifact, rows) = match state {
             Some(Status::Complete(Receipt::Ready { profile, rows, .. })) => (profile, rows),
-            Some(Status::Complete(Receipt::Columnar { rows, root })) => {
+            Some(Status::Complete(Receipt::Columnar { rows, root, .. })) => {
                 let summary = columnar::load(&server, &repo, &root).await?.stats;
                 if summary.rows != rows {
                     return Err(Error::Invalid.into());

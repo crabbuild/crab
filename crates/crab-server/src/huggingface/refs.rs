@@ -112,6 +112,7 @@ async fn conversion_head(
     };
     let snapshot = match datasets::hub::open(&hub.server, principal, owner, name, None).await {
         Ok(snapshot) => snapshot,
+        Err(problem) if datasets::missing_manifest(&problem) => return Ok(None),
         Err(Problem::Manifest(_) | Problem::Layout(_) | Problem::Card(_)) => return Ok(None),
         Err(problem) => return Err(hub_error(problem)),
     };

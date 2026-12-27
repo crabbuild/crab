@@ -75,6 +75,7 @@ async fn receipt_without_converted_sha256_reads_as_absent_and_is_prepared_again(
         bytes: 100,
     };
     let receipt = Receipt::Ready {
+        native: Vec::new(),
         rows: 1,
         index: artifact(1),
         profile: artifact(2),
@@ -115,18 +116,32 @@ async fn receipt_without_converted_sha256_reads_as_absent_and_is_prepared_again(
 #[test]
 fn stored_receipt_without_converted_sha256_decodes_as_absent() {
     let artifact = serde_json::json!({"digest": ([3u8; 32]), "bytes": 100});
-    let receipt = |parquet| {
+    let receipt = |parquet, native| {
         serde_json::json!({
-            "state": "ready", "rows": 1, "index": artifact, "profile": artifact, "parquet": parquet,
+            "state": "ready", "rows": 1, "index": artifact, "profile": artifact,
+            "parquet": parquet, "native": native,
         })
     };
+    let native = serde_json::json!([{"bytes": 100, "sha256": ([5u8; 32])}]);
+    let converted = serde_json::json!({"artifact": artifact, "sha256": ([4u8; 32])});
     let decoded = [
-        receipt(artifact.clone()),
-        receipt(serde_json::Value::Null),
-        receipt(serde_json::json!({"artifact": artifact, "sha256": ([4u8; 32])})),
+        receipt(artifact.clone(), serde_json::json!([])),
+        receipt(serde_json::Value::Null, native),
+        receipt(converted, serde_json::json!([])),
     ]
     .map(|value| Receipt::decode(value).unwrap().is_some());
     assert_eq!(decoded, [false, true, true]);
+}
+
+#[test]
+fn native_receipts_before_file_identities_require_preparation() {
+    let artifact = serde_json::json!({"digest": ([3u8; 32]), "bytes": 100});
+    for value in [
+        serde_json::json!({"state": "ready", "rows": 1, "index": artifact, "profile": artifact, "parquet": null}),
+        serde_json::json!({"state": "columnar", "rows": 1, "root": artifact}),
+    ] {
+        assert!(Receipt::decode(value).unwrap().is_none());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

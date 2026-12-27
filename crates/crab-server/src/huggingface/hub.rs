@@ -209,7 +209,7 @@ impl Pinned {
 
 /// Hub clients send an implicit "main" even when the configured branch is
 /// different. A real main branch still resolves normally.
-pub(super) fn default_branch_alias(
+pub(crate) fn default_branch_alias(
     repository: &Repository,
     git: &RemoteGitRepository,
     requested: &str,
@@ -792,8 +792,10 @@ async fn list(
     let after = query.cursor.as_deref().map(str::as_bytes);
     if super::convert::is_revision(&kind, &revision_name) {
         let address = (owner.as_str(), name.as_str());
+        let revision = super::convert::pinned(&revision_name);
         let (items, next) =
-            super::convert::tree(hub, principal, address, &path, recursive, after).await?;
+            super::convert::tree(hub, principal, address, revision, &path, recursive, after)
+                .await?;
         return paged(items, next, query, listing);
     }
     let _admission =
@@ -921,7 +923,8 @@ pub(super) async fn paths_info(
     }
     if super::convert::is_revision(&kind, &revision_name) {
         let address = (owner.as_str(), name.as_str());
-        let items = super::convert::paths_info(&hub, &principal, address, &paths).await?;
+        let revision = super::convert::pinned(&revision_name);
+        let items = super::convert::paths_info(&hub, &principal, address, revision, &paths).await?;
         return Ok(Json(Value::Array(items)));
     }
     let admission =
@@ -1131,7 +1134,8 @@ pub(super) async fn resolve(
         let repository = (address.owner.as_str(), address.name.as_str());
         let path = address.path.as_str();
         let request = (path, &method, &headers);
-        return super::convert::download(&hub, &principal, repository, None, request).await;
+        let revision = super::convert::pinned(&address.revision);
+        return super::convert::download(&hub, &principal, repository, revision, request).await;
     }
     let admission = if method == Method::HEAD {
         read_admission::acquire_metadata(&hub.server)
@@ -1161,24 +1165,11 @@ pub(super) async fn resolve(
         Ok((snapshot.commit_oid(), file, content))
     }
     .await;
-    let (commit, file, content) = match pinned.operation.finish(read).await {
-        Ok(read) => read,
-        // Pinned parquet listings name conversion files by the source commit.
-        // The commit's own files win, so pinning changes no existing download.
-        Err(error) => {
-            let error = HubError::read(error);
-            if error.code != Some("EntryNotFound")
-                || !super::convert::is_commit(address.kind, &address.revision)
-            {
-                return Err(error);
-            }
-            drop(admission);
-            let repository = (address.owner.as_str(), address.name.as_str());
-            let request = (address.path.as_str(), &method, &headers);
-            let revision = Some(address.revision.as_str());
-            return super::convert::download(&hub, &principal, repository, revision, request).await;
-        }
-    };
+    let (commit, file, content) = pinned
+        .operation
+        .finish(read)
+        .await
+        .map_err(HubError::read)?;
     let etag = file.etag();
     let mut response = match (content, &file.stored, method == Method::HEAD) {
         (_, _, true) => Body::empty().into_response(),

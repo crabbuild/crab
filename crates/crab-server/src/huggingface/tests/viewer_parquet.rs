@@ -184,7 +184,7 @@ async fn viewer_parquet_with_revision_names_the_commit_and_its_urls_download_it(
     let f = Fixture::new().await;
     f.prepare().await;
     let reply = f.viewer(&format!("&revision={}", f.head)).await;
-    let url = f.url(&f.head, "native/0001.parquet");
+    let url = f.url(&format!("{REVISION}%2F{}", f.head), "native/0001.parquet");
     let downloaded = f.fetch(&url).await;
     assert_eq!(
         (
@@ -212,6 +212,8 @@ async fn viewer_parquet_with_revision_names_the_commit_and_its_urls_download_it(
 async fn viewer_parquet_lists_files_without_reading_data_bodies() {
     let f = Fixture::new().await;
     f.prepare().await;
+    // Queue the pending split before measuring a settled, uncached listing.
+    f.viewer("").await;
     let repo =
         f.h.server
             .repositories
@@ -228,7 +230,7 @@ async fn viewer_parquet_lists_files_without_reading_data_bodies() {
         .requests()
         .iter()
         .filter(|request| {
-            request.location.ends_with("converted.parquet") || request.location.contains("lfs")
+            request.location.contains("dataset-index-v2/") || request.location.contains("lfs")
         })
         .map(|request| request.location.clone())
         .collect();

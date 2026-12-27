@@ -874,10 +874,8 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .unwrap();
     assert_eq!(pending.status(), reqwest::StatusCode::CONFLICT);
     let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
-    assert_eq!(
-        ready(&h, root, &query, &alice).await["converted_parquet"],
-        true
-    );
+    let index = ready(&h, root, &query, &alice).await;
+    assert_eq!(index["converted_parquet"], true);
     let profile = h.json(&format!("{root}/profile?{query}"), &alice).await;
     let tags = &profile["columns"][3];
     assert_eq!(tags["name"], "tags");
@@ -919,6 +917,7 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .bytes()
         .await
         .unwrap();
+    assert_eq!(index["converted_bytes"], export.len());
     let source = h.json(&format!("{root}/source?{query}"), &alice).await;
     let converted = h
         .http

@@ -15,7 +15,7 @@ mod hints;
 mod query;
 use hints::Hints;
 
-pub(in crate::api::datasets) use query::sql;
+pub(in crate::api::datasets) use query::{SCAN_FILES, sql};
 pub(super) use query::{page, window};
 
 pub(super) const SMALL_BYTES: u64 = 16 << 20;
@@ -34,6 +34,7 @@ pub(super) struct Root {
 
 #[derive(Serialize, Deserialize)]
 struct FileIndex {
+    native: Option<NativeFile>,
     source: [u8; 32],
     blocks: Vec<Block>,
     stats: Stats,
@@ -194,7 +195,8 @@ async fn normalize(
     let token = cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let _reservation = staging;
-        encode(&source, send, &token)
+        let stats = encode(&source, send, &token)?;
+        Ok::<_, Error>((stats, native_file(&source, &token)?))
     });
     let uploads = stream::unfold(receive, |mut rx| async move {
         rx.recv().await.map(|block| (block, rx))
@@ -226,11 +228,12 @@ async fn normalize(
             hints,
         });
     }
-    let stats = worker.await??;
+    let (stats, native) = worker.await??;
     if stats.rows != end {
         return Err(Error::Invalid);
     }
     let file = FileIndex {
+        native: Some(native),
         source: *identity.as_bytes(),
         blocks,
         stats,
@@ -252,6 +255,7 @@ pub(super) async fn build(
 ) -> Result<Update, Problem> {
     let cache = &server.dataset_indexes.sharded;
     let mut progress = Progress::new(files.len() as u32).map_err(app::Error::Cell)?;
+    let mut native = Vec::with_capacity(files.len());
     let mut root = Root {
         files: Vec::new(),
         stats: Stats::default(),
@@ -270,6 +274,35 @@ pub(super) async fn build(
             for page in pages {
                 progress.append(&page).map_err(app::Error::Cell)?;
                 let file: FileIndex = cache.json(repo, &page.artifact, PROFILE_BYTES).await?;
+                // v2.0.0-alpha.3 checkpoints predate SHA-256. Resume their
+                // blocks and recover the missing identity from the pinned source.
+                let identity = match file.native {
+                    Some(identity) => identity,
+                    None => {
+                        let name = files.get(native.len()).ok_or(Error::Invalid)?;
+                        let path = dataset_path(name)?;
+                        let meta = data.snapshot.blob_metadata(&path, &data.operation).await?;
+                        let size = meta
+                            .logical_size
+                            .filter(|size| *size <= MAX_SOURCE_BYTES)
+                            .ok_or(Error::Invalid)?;
+                        let directory = server
+                            .local_staging
+                            .create(size, cancel)
+                            .await
+                            .map_err(Error::from)?;
+                        let source = directory.path().join("source");
+                        copy_source(server, repo, key, data, &path, meta, size, &source).await?;
+                        let token = cancel.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _reservation = directory;
+                            native_file(&source, &token)
+                        })
+                        .await
+                        .map_err(Error::from)??
+                    }
+                };
+                native.push(identity);
                 root.stats.merge(file.stats)?;
                 if page.shards != 1 || root.stats.rows != page.end {
                     return Err(Error::Invalid.into());
@@ -293,7 +326,7 @@ pub(super) async fn build(
             .ok_or(Error::Input(
                 "Columnar preparation requires regular Parquet files up to 512 MiB each",
             ))?;
-        let mut hash = blake3::Hasher::new_derive_key("Crab normalized Parquet v2");
+        let mut hash = blake3::Hasher::new_derive_key("Crab normalized Parquet v3");
         hash.update(meta.oid.as_bytes());
         hash.update(&size.to_be_bytes());
         let identity = hash.finalize();
@@ -327,6 +360,7 @@ pub(super) async fn build(
         {
             return Err(Error::Invalid.into());
         }
+        native.push(file.native.ok_or(Error::Invalid)?);
         root.stats.merge(file.stats)?;
         let page = CheckpointPage {
             artifact,
@@ -343,7 +377,11 @@ pub(super) async fn build(
         }
     }
     let root = store::publish_json(cache, repo, &root, PROFILE_BYTES).await?;
-    Ok(Update::PublishColumnar { progress, root })
+    Ok(Update::PublishColumnar {
+        progress,
+        root,
+        native,
+    })
 }
 
 #[cfg(test)]

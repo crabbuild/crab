@@ -1168,3 +1168,22 @@ fn inferred_layouts_keep_text_and_arrow_files() {
         ])
     );
 }
+
+#[test]
+fn overlapping_hub_patterns_survive_manifest_validation_in_order() {
+    let yaml = card("", &[("train", &["*.csv", "a.csv"])]);
+    let config = configs(&yaml).unwrap().unwrap().remove(0);
+    let paths = ["a.csv", "b.csv"].map(String::from);
+    let manifest = Manifest {
+        version: 1,
+        card: None,
+        configurations: vec![Plan::new(config).unwrap().resolve(&paths, true).unwrap()],
+        definition: Definition::Readme,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(
+        manifest.splits().next().unwrap().files,
+        ["a.csv", "b.csv", "a.csv"]
+    );
+}

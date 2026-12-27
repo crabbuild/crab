@@ -27,6 +27,19 @@ impl Source {
         data: &Dataset,
         path: &str,
     ) -> Result<Self, Problem> {
+        Self::bounded(data, path, MAX_INLINE).await
+    }
+
+    // Prepared native splits already passed the Git blob admission limit.
+    // Inventory reads retain their smaller inline shard bound.
+    pub(in crate::api::datasets) async fn prepared(
+        data: &Dataset,
+        path: &str,
+    ) -> Result<Self, Problem> {
+        Self::bounded(data, path, crate::server::MAX_BLOB_BYTES).await
+    }
+
+    async fn bounded(data: &Dataset, path: &str, limit: u64) -> Result<Self, Problem> {
         let path = dataset_path(path)?;
         let metadata = data.snapshot.blob_metadata(&path, &data.operation).await?;
         let size = metadata
@@ -34,7 +47,7 @@ impl Source {
             .filter(|size| metadata.kind == EntryKind::Blob && *size >= 12)
             .ok_or(Error::Input("Parquet shards must be regular files"))?;
         match metadata.classification {
-            ContentClassification::OrdinaryGit if size <= MAX_INLINE => {}
+            ContentClassification::OrdinaryGit if size <= limit => {}
             ContentClassification::CrabPointer | ContentClassification::LfsPointer => {}
             _ => {
                 return Err(Error::Input(
@@ -122,11 +135,6 @@ impl Source {
             .await
             .map_err(ApiError::from)?;
         Ok(bytes)
-    }
-
-    /// The LFS object ID (its SHA-256) once a read has parsed the pointer.
-    pub(in crate::api::datasets) fn lfs_oid(&self) -> Option<[u8; 32]> {
-        self.lfs_oid
     }
 
     async fn lfs_range(

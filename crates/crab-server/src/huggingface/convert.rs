@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use crab_remote_git::{GitPath, OperationKind, Revision};
+use crab_remote_git::{OperationKind, Revision};
 use futures_util::future::BoxFuture;
 use gix_hash::ObjectId;
 use serde::Deserialize;
@@ -29,7 +29,7 @@ use crate::{
         artifact_content::{self, ContentRequest, Kind as StoredKind},
         datasets::{
             IndexError, Problem,
-            hub::{Conversion as DataConversion, ConversionFile, FileSource, Snapshot},
+            hub::{ConversionFile as Listed, FileSource, Snapshot},
         },
         read_admission,
     },
@@ -42,23 +42,24 @@ use crate::{
 /// The revision as clients send it, once or twice percent-encoded.
 const REVISIONS: [&str; 2] = ["refs/convert/parquet", "refs%2Fconvert%2Fparquet"];
 
-/// Whether a request names the conversion revision of a dataset.
+/// Reserve conversion revisions separately from Git paths. A source
+/// commit can itself contain a file named default/train/0000.parquet.
 pub(super) fn is_revision(kind: &str, revision: &str) -> bool {
-    kind == "datasets" && REVISIONS.contains(&revision)
+    kind == "datasets" && (REVISIONS.contains(&revision) || pinned(revision).is_some())
 }
 
-/// Whether a dataset request names a full commit ID, which pinned parquet
-/// listings put in their URLs in place of the conversion revision.
-pub(super) fn is_commit(kind: &str, revision: &str) -> bool {
-    kind == "datasets" && matches!(Revision::parse(revision), Ok(Revision::Commit(_)))
+pub(super) fn pinned(revision: &str) -> Option<&str> {
+    let commit = revision
+        .strip_prefix("refs/convert/parquet/")
+        .or_else(|| revision.strip_prefix("refs%2Fconvert%2Fparquet%2F"))?;
+    matches!(Revision::parse(commit), Ok(Revision::Commit(_))).then_some(commit)
 }
 
-/// One conversion file and the SHA-256 that names it.
-struct Listed {
-    name: String,
-    sha256: [u8; 32],
-    bytes: u64,
-    source: FileSource,
+pub(super) fn revision(commit: Option<ObjectId>) -> String {
+    match commit {
+        Some(id) => format!("{}%2F{id}", REVISIONS[1]),
+        None => REVISIONS[1].to_owned(),
+    }
 }
 
 struct Conversion {
@@ -80,12 +81,13 @@ pub(super) async fn tree(
     hub: &Hub,
     principal: &Principal,
     (owner, name): (&str, &str),
+    revision: Option<&str>,
     folder: &str,
     recursive: bool,
     after: Option<&[u8]>,
 ) -> Result<(Vec<Value>, Option<Vec<u8>>), HubError> {
     let folder = folder.trim_matches('/');
-    let conversion = conversion(hub, principal, (owner, name), None, &[folder]).await?;
+    let conversion = conversion(hub, principal, (owner, name), revision, &[folder]).await?;
     let entries = entries(&conversion.files);
     if !folder.is_empty() && !matches!(entries.get(folder), Some(None)) {
         return Err(HubError::entry_not_found());
@@ -124,6 +126,7 @@ pub(super) async fn paths_info(
     hub: &Hub,
     principal: &Principal,
     (owner, name): (&str, &str),
+    revision: Option<&str>,
     paths: &[String],
 ) -> Result<Vec<Value>, HubError> {
     let selected: Vec<_> = paths
@@ -131,7 +134,7 @@ pub(super) async fn paths_info(
         .map(String::as_str)
         .filter(|path| !path.is_empty())
         .collect();
-    let conversion = conversion(hub, principal, (owner, name), None, &selected).await?;
+    let conversion = conversion(hub, principal, (owner, name), revision, &selected).await?;
     let entries = entries(&conversion.files);
     paths
         .iter()
@@ -368,7 +371,9 @@ async fn urls(
     if kind != "datasets" {
         return Err(HubError::not_found());
     }
-    let revision = revision.filter(|revision| !is_revision(kind, revision));
+    let revision = revision
+        .filter(|r| !REVISIONS.contains(r))
+        .map(|r| pinned(r).unwrap_or(r));
     let snapshot = crate::api::datasets::hub::open(&hub.server, principal, owner, name, revision)
         .await
         .map_err(problem)?;
@@ -423,11 +428,7 @@ pub(super) async fn resolve_urls(
     selected: &str,
 ) -> Result<Urls, HubError> {
     let conversion = listed(hub, snapshot, (owner, name), &[selected]).await?;
-    let revision = if pinned {
-        conversion.commit.to_string()
-    } else {
-        REVISIONS[1].to_owned()
-    };
+    let revision = revision(pinned.then_some(conversion.commit));
     let root = format!(
         "{base}/datasets/{}/{}/resolve/{revision}",
         urlencoding::encode(owner),
@@ -494,7 +495,7 @@ async fn listed(
         .ok_or_else(HubError::repository_not_found)?;
     let _admission =
         read_admission::acquire_metadata(&hub.server).map_err(|_| HubError::unavailable())?;
-    let mut splits = Vec::new();
+    let mut files = Vec::new();
     let (mut pending, mut failed) = (Vec::new(), Vec::new());
     let mut matched = false;
     for configuration in snapshot.layout() {
@@ -506,7 +507,7 @@ async fn listed(
             }
             matched = true;
             match converted(snapshot, &hub.server, config, split).await {
-                Ok(conversion) => splits.push(conversion.files),
+                Ok(split_files) => files.extend(split_files),
                 // Queuing reads job records only and repeats harmlessly. A
                 // full queue leaves the Split for a later listing to queue.
                 Err(Problem::ParquetPending) => {
@@ -532,7 +533,6 @@ async fn listed(
         }
     }
     let commit = snapshot.commit();
-    let files = identified(hub, &repository, commit, splits).await?;
     Ok(Conversion {
         repository,
         commit,
@@ -550,92 +550,8 @@ fn converted<'a>(
     server: &'a Server,
     config: &'a str,
     split: &'a str,
-) -> BoxFuture<'a, Result<DataConversion, Problem>> {
-    Box::pin(snapshot.conversion(server, config, split))
-}
-
-/// Names every file by its SHA-256. A Crab file's comes from the Hub
-/// identity index in one batched lookup. A Split with a file the index does
-/// not know is left out whole, because hashing the file here would read all
-/// of it on every listing, and a partial Split would drop rows.
-async fn identified(
-    hub: &Hub,
-    repository: &Repository,
-    commit: ObjectId,
-    splits: Vec<Vec<ConversionFile>>,
-) -> Result<Vec<Listed>, HubError> {
-    let unknown: Vec<&GitPath> = splits
-        .iter()
-        .flatten()
-        .filter(|file| file.sha256.is_none())
-        .filter_map(|file| match &file.source {
-            FileSource::Data(path) => Some(path),
-            FileSource::Derived(_) => None,
-        })
-        .collect();
-    let mut hashes = BTreeMap::new();
-    if !unknown.is_empty() {
-        let pinned = hub.pin(repository, OperationKind::Repository).await?;
-        let read = async {
-            let snapshot = pinned
-                .git
-                .snapshot(&Revision::Commit(commit), &pinned.operation)
-                .await?;
-            let mut found = Vec::with_capacity(unknown.len());
-            for path in unknown {
-                let described = hub::describe(&snapshot, path, &pinned.operation).await?;
-                if let Some(Stored::Crab { hash, .. }) = described.map(|file| file.stored) {
-                    found.push((path.as_bytes().to_vec(), hash));
-                }
-            }
-            Ok(found)
-        }
-        .await;
-        hashes = pinned
-            .operation
-            .finish(read)
-            .await
-            .map_err(HubError::read)?
-            .into_iter()
-            .collect();
-    }
-    let identities = if hashes.is_empty() {
-        BTreeMap::new()
-    } else {
-        super::dedup::file_identities(
-            &hub.server,
-            repository.id,
-            hashes.values().copied().collect(),
-        )
-        .await
-    };
-    let mut listed = Vec::new();
-    'splits: for files in splits {
-        let mut split = Vec::with_capacity(files.len());
-        for file in files {
-            let sha256 = file.sha256.or_else(|| match &file.source {
-                FileSource::Data(path) => hashes
-                    .get(path.as_bytes())
-                    .and_then(|hash| identities.get(hash))
-                    .filter(|identity| identity.size == file.bytes)
-                    .map(|identity| identity.sha256),
-                FileSource::Derived(_) => None,
-            });
-            let Some(sha256) = sha256 else {
-                tracing::debug!(repository = %repository.id, file = %file.name,
-                    "Conversion revision omits a split whose file has no recorded SHA-256");
-                continue 'splits;
-            };
-            split.push(Listed {
-                name: file.name,
-                sha256,
-                bytes: file.bytes,
-                source: file.source,
-            });
-        }
-        listed.extend(split);
-    }
-    Ok(listed)
+) -> BoxFuture<'a, Result<Vec<Listed>, Problem>> {
+    Box::pin(snapshot.files(server, config, split))
 }
 
 /// Every file by name, and every folder above one as `None`.

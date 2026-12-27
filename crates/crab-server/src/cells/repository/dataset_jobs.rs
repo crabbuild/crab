@@ -134,6 +134,13 @@ pub(crate) struct Converted {
     pub sha256: [u8; 32],
 }
 
+/// Identity of one native Parquet file, in manifest order.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct NativeFile {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Receipt {
@@ -142,8 +149,10 @@ pub(crate) enum Receipt {
         index: Artifact,
         profile: Artifact,
         parquet: Option<Converted>,
+        native: Vec<NativeFile>,
     },
     Columnar {
+        native: Vec<NativeFile>,
         rows: u64,
         root: Artifact,
     },
@@ -166,11 +175,11 @@ impl Receipt {
         serde_json::from_value(value).map(Some)
     }
 
-    // Converted Parquet recorded before `sha256` stored a bare Artifact. The
-    // derived index is a cache, so such a receipt reads as absent and is
-    // re-prepared. Decoding it would fail and wedge the job instead.
+    // v2.0.0-alpha.3 receipts lack source identities and use a different
+    // binary row encoding. Rebuild derived indexes before serving them.
     fn retired(value: &serde_json::Value) -> bool {
-        value["state"] == "ready" && value["parquet"].get("digest").is_some()
+        matches!(value["state"].as_str(), Some("ready" | "columnar"))
+            && (value.get("native").is_none() || value["parquet"].get("digest").is_some())
     }
 }
 
@@ -887,6 +896,7 @@ pub(crate) enum Update {
         page: CheckpointPage,
     },
     PublishColumnar {
+        native: Vec<NativeFile>,
         progress: Progress,
         root: Artifact,
     },
@@ -1114,8 +1124,13 @@ impl Mutation for Advance {
                 context.put_document(&document, &page)?;
                 context.put_document(&key, &job)?;
             }
-            Update::PublishColumnar { progress, root } => {
+            Update::PublishColumnar {
+                progress,
+                root,
+                native,
+            } => {
                 if job.progress != Some(progress)
+                    || native.len() != progress.total_shards as usize
                     || progress.shards != progress.total_shards
                     || root.bytes == 0
                 {
@@ -1125,6 +1140,7 @@ impl Mutation for Advance {
                     context,
                     &key,
                     Receipt::Columnar {
+                        native,
                         rows: progress.rows,
                         root,
                     },

@@ -42,6 +42,10 @@ impl Fixture {
     /// Publishes `team/private`, which alice reads, with one prepared
     /// five-row JSON Lines split.
     async fn prepared() -> Self {
+        Self::with_rows(TRAIN).await
+    }
+
+    async fn with_rows(train: &[u8]) -> Self {
         let store = Arc::new(CountingObjectStore::new(Arc::new(
             object_store::memory::InMemory::new(),
         )));
@@ -56,7 +60,7 @@ impl Fixture {
             .unwrap();
         let history = git::history_with_entries(&[
             ("crab-datasets.json", 0o100644, SPLITS),
-            ("train.jsonl", 0o100644, TRAIN),
+            ("train.jsonl", 0o100644, train),
         ]);
         publish_history(
             &repo.layout,
@@ -189,4 +193,20 @@ async fn first_rows_of_a_small_split_returns_every_row_untruncated() {
             &Value::from("train")
         )
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wide_rows_truncate_only_the_preview() {
+    let line = format!("{{\"text\":\"{}\"}}\n", "x".repeat(50 * 1024));
+    let f = Fixture::with_rows(line.repeat(100).as_bytes()).await;
+    let preview = f
+        .get("/first-rows?dataset=team/private&config=default&split=train")
+        .await;
+    let page = f.get(&rows_path("&length=100")).await;
+    assert_eq!(preview.status, StatusCode::OK);
+    assert_eq!(preview.body["truncated"], true);
+    assert!((10..100).contains(&preview.body["rows"].as_array().unwrap().len()));
+    assert!(preview.text.len() <= 1_000_000);
+    assert_eq!(page.status, StatusCode::UNPROCESSABLE_ENTITY);
+    f.h.close().await;
 }

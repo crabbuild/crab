@@ -8,7 +8,7 @@ use std::{ops::Range, sync::Arc};
 
 use arrow_schema::{Schema, SchemaRef};
 use bytes::Bytes;
-use crab_remote_git::{ContentClassification, GitPath, Revision};
+use crab_remote_git::{GitPath, Revision};
 use crab_storage::Store;
 use datafusion::{
     common::ScalarValue,
@@ -23,7 +23,6 @@ use parquet::{
     file::metadata::ParquetMetaDataReader,
 };
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use super::{
     Configuration, DEADLINE, Dataset, Manifest, Problem, SplitView, dataset_path, index, input,
@@ -96,8 +95,7 @@ struct Footer {
 pub(crate) struct ConversionFile {
     /// `{config}/{split}/NNNN.parquet`, ordinals contiguous from `0000`.
     pub(crate) name: String,
-    /// `None` for a Crab (Xet) source, whose pointer names only its BLAKE3 hash.
-    pub(crate) sha256: Option<[u8; 32]>,
+    pub(crate) sha256: [u8; 32],
     pub(crate) bytes: u64,
     pub(crate) source: FileSource,
 }
@@ -195,13 +193,61 @@ impl Snapshot {
         .await
     }
 
-    /// Lists the Parquet files that make up a prepared Split.
-    ///
-    /// Parquet-native Splits name their Data_Files in order. Converted Splits
-    /// name the derived file. Rows and schema come from one footer read per
-    /// file. Returns `Problem::ParquetPending` before preparation,
-    /// `Problem::Conversion` after a failed one, and `Problem::Capability`
-    /// for sharded inventories.
+    /// Lists prepared files without reading any data or footer ranges.
+    pub(crate) async fn files(
+        &self,
+        server: &Server,
+        config: &str,
+        split: &str,
+    ) -> Result<Vec<ConversionFile>, Problem> {
+        let view = self.split(config, split)?;
+        let key = self.key(&view)?;
+        let receipt = within_deadline(self.prepared(server, &key)).await?;
+        self.listed(&key, &receipt, view.files)
+    }
+
+    fn listed(
+        &self,
+        key: &index::Key,
+        receipt: &Receipt,
+        paths: &[String],
+    ) -> Result<Vec<ConversionFile>, Problem> {
+        let prefix = format!("{}/{}", key.config, key.split);
+        let native = match receipt {
+            Receipt::Ready {
+                parquet: Some(converted),
+                ..
+            } => {
+                let path = self.repo.layout.repo_path(&converted.artifact.path(key));
+                return Ok(vec![ConversionFile {
+                    name: format!("{prefix}/0000.parquet"),
+                    sha256: converted.sha256,
+                    bytes: converted.artifact.bytes,
+                    source: FileSource::Derived(path),
+                }]);
+            }
+            Receipt::Ready { native, .. } | Receipt::Columnar { native, .. } => native,
+            Receipt::Sharded { .. } | Receipt::Failed { .. } => return Err(Problem::Capability),
+        };
+        if native.len() != paths.len() || index::format(paths)?.0 != index::Format::Parquet {
+            return Err(index::Error::Invalid.into());
+        }
+        paths
+            .iter()
+            .zip(native)
+            .enumerate()
+            .map(|(ordinal, (path, file))| {
+                Ok(ConversionFile {
+                    name: format!("{prefix}/{ordinal:04}.parquet"),
+                    sha256: file.sha256,
+                    bytes: file.bytes,
+                    source: FileSource::Data(dataset_path(path)?),
+                })
+            })
+            .collect()
+    }
+
+    /// Measures a prepared split from its receipts and Parquet footers.
     pub(crate) async fn conversion(
         &self,
         server: &Server,
@@ -212,18 +258,29 @@ impl Snapshot {
         let key = self.key(&view)?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
-            let prefix = format!("{config}/{split}");
-            match receipt {
+            let files = self.listed(&key, &receipt, view.files)?;
+            let (rows, footer) = match receipt {
                 Receipt::Ready {
                     rows,
                     parquet: Some(converted),
                     ..
-                } => self.derived(&key, &prefix, rows, &converted).await,
+                } => (rows, self.derived_footer(&key, &converted).await?),
                 Receipt::Ready { rows, .. } | Receipt::Columnar { rows, .. } => {
-                    self.native(server, &prefix, view.files, rows).await
+                    (rows, self.native(server, view.files).await?)
                 }
-                Receipt::Sharded { .. } | Receipt::Failed { .. } => Err(Problem::Capability),
+                Receipt::Sharded { .. } | Receipt::Failed { .. } => {
+                    return Err(Problem::Capability);
+                }
+            };
+            if footer.rows != rows {
+                return Err(index::Error::Invalid.into());
             }
+            Ok(Conversion {
+                files,
+                rows,
+                schema: footer.schema,
+                uncompressed: footer.uncompressed,
+            })
         })
         .await
     }
@@ -266,7 +323,7 @@ impl Snapshot {
         split: &str,
         window: Window,
     ) -> Result<Page, Problem> {
-        self.rows(server, (config, split), Selection::Rows, window)
+        self.rows(server, (config, split), Selection::Rows, window, false)
             .await
     }
 
@@ -283,7 +340,8 @@ impl Snapshot {
     ) -> Result<Page, Problem> {
         let term = rows::search_term(query).ok_or_else(|| input(rows::SEARCH_TERM))?;
         let selection = Selection::Search { term, column: None };
-        self.rows(server, (config, split), selection, window).await
+        self.rows(server, (config, split), selection, window, false)
+            .await
     }
 
     /// Returns a window of the rows that satisfy `filter`, in its order and
@@ -300,7 +358,8 @@ impl Snapshot {
         window: Window,
     ) -> Result<Page, Problem> {
         let selection = filter.selection()?;
-        self.rows(server, (config, split), selection, window).await
+        self.rows(server, (config, split), selection, window, false)
+            .await
     }
 
     /// Reads per-column statistics of a prepared Split from its complete
@@ -334,12 +393,28 @@ impl Snapshot {
         .await
     }
 
+    /// A preview can truncate a bounded prefix. Paginated reads must
+    /// return the full requested window to avoid skipping matches.
+    pub(crate) async fn preview(
+        &self,
+        server: &Server,
+        split: (&str, &str),
+    ) -> Result<Page, Problem> {
+        let window = Window {
+            offset: 0,
+            length: MAX_WINDOW,
+        };
+        self.rows(server, split, Selection::Rows, window, true)
+            .await
+    }
+
     async fn rows(
         &self,
         server: &Server,
         (config, split): (&str, &str),
         selection: Selection,
         window: Window,
+        preview: bool,
     ) -> Result<Page, Problem> {
         if !(1..=MAX_WINDOW).contains(&window.length) {
             return Err(input("length must be between 1 and 100"));
@@ -395,7 +470,7 @@ impl Snapshot {
                 let expected = total
                     .saturating_sub(window.offset)
                     .min(window.length as u64);
-                if rows.len() as u64 != expected {
+                if rows.len() as u64 != expected && (!preview || rows.is_empty()) {
                     return Err(Problem::Budget);
                 }
                 Ok(Page {
@@ -443,7 +518,7 @@ impl Snapshot {
             return Ok(self.derived_footer(key, converted).await?.schema);
         }
         let first = files.first().ok_or(index::Error::Invalid)?;
-        let mut source = sharded::Source::resolve(data, first).await?;
+        let mut source = sharded::Source::prepared(data, first).await?;
         let size = source.size;
         Ok(footer(size, &mut (&mut source, reader)).await?.schema)
     }
@@ -473,42 +548,7 @@ impl Snapshot {
         Ok(index::Key::new(&self.repo, self.commit, view))
     }
 
-    async fn derived(
-        &self,
-        key: &index::Key,
-        prefix: &str,
-        rows: u64,
-        converted: &Converted,
-    ) -> Result<Conversion, Problem> {
-        let path = self.repo.layout.repo_path(&converted.artifact.path(key));
-        let bytes = converted.artifact.bytes;
-        let footer = self.derived_footer(key, converted).await?;
-        if footer.rows != rows {
-            return Err(index::Error::Invalid.into());
-        }
-        Ok(Conversion {
-            files: vec![ConversionFile {
-                name: format!("{prefix}/0000.parquet"),
-                sha256: Some(converted.sha256),
-                bytes,
-                source: FileSource::Derived(path),
-            }],
-            rows,
-            schema: footer.schema,
-            uncompressed: footer.uncompressed,
-        })
-    }
-
-    async fn native(
-        &self,
-        server: &Server,
-        prefix: &str,
-        files: &[String],
-        expected: u64,
-    ) -> Result<Conversion, Problem> {
-        if index::format(files)? != (index::Format::Parquet, index::Compression::None) {
-            return Err(index::Error::Invalid.into());
-        }
+    async fn native(&self, server: &Server, files: &[String]) -> Result<Footer, Problem> {
         let cancel = server.cancellation.child_token();
         let _guard = cancel.clone().drop_guard();
         // Blob metadata is not part of the layout, so reopen the pinned commit.
@@ -535,27 +575,17 @@ impl Snapshot {
                 &server.dataset_indexes.projections,
                 Some(&admission),
             );
-            let mut listed = Vec::with_capacity(files.len());
             let mut total = 0u64;
             let mut uncompressed = 0u64;
             let mut first: Option<SchemaRef> = None;
-            for (ordinal, file) in files.iter().enumerate() {
-                let mut source = sharded::Source::resolve(&data, file).await?;
+            for file in files {
+                let mut source = sharded::Source::prepared(&data, file).await?;
                 let size = source.size;
                 let Footer {
                     rows: count,
                     schema,
                     uncompressed: bytes,
                 } = footer(size, &mut (&mut source, &reader)).await?;
-                let sha256 = match source.metadata.classification {
-                    // Ordinary Git shards are at most 1 MiB and the footer
-                    // read already holds the whole blob.
-                    ContentClassification::OrdinaryGit => {
-                        Some(Sha256::digest(source.read(&reader, 0..size).await?).into())
-                    }
-                    ContentClassification::LfsPointer => source.lfs_oid(),
-                    ContentClassification::CrabPointer => None,
-                };
                 if first
                     .as_ref()
                     .is_some_and(|first| first.fields() != schema.fields())
@@ -569,19 +599,9 @@ impl Snapshot {
                 uncompressed = uncompressed
                     .checked_add(bytes)
                     .ok_or(index::Error::Invalid)?;
-                listed.push(ConversionFile {
-                    name: format!("{prefix}/{ordinal:04}.parquet"),
-                    sha256,
-                    bytes: size,
-                    source: FileSource::Data(dataset_path(file)?),
-                });
             }
             let schema = first.ok_or(index::Error::Invalid)?;
-            if total != expected {
-                return Err(index::Error::Invalid.into());
-            }
-            Ok(Conversion {
-                files: listed,
+            Ok(Footer {
                 rows: total,
                 schema,
                 uncompressed,
@@ -601,8 +621,15 @@ fn observed(status: Option<Status>) -> SplitState {
         statistics: true,
     };
     match status {
-        Some(Status::Complete(Receipt::Ready { .. } | Receipt::Columnar { .. })) => {
-            SplitState::Ready(all)
+        Some(Status::Complete(Receipt::Ready { .. })) => SplitState::Ready(all),
+        Some(Status::Complete(Receipt::Columnar { native, .. })) => {
+            // The counting scan rejects these splits before evaluating a predicate.
+            let countable = native.len() <= index::SCAN_FILES;
+            SplitState::Ready(Capabilities {
+                search: countable,
+                filter: countable,
+                ..all
+            })
         }
         // Sharded inventories page by continuation and count no matches, so
         // the facade serves only their statistics.
@@ -881,6 +908,13 @@ pub(crate) async fn open(
         // Hub reads revalidate, so a commit the Hub just published is visible
         // here and the pinned commit matches what Hub file reads serve.
         let opened = repo.revalidate(server, &cancel).await?;
+        let revision = match revision {
+            Some(Revision::Reference(name)) => {
+                let alias = crate::huggingface::default_branch_alias(&repo, &opened.git, &name);
+                Some(Revision::Reference(alias.unwrap_or(name)))
+            }
+            other => other,
+        };
         let data = open_snapshot(opened, revision, &cancel).await?;
         data.operation.finish(Ok(())).await?;
         Ok(Snapshot {

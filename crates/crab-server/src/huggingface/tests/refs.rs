@@ -126,3 +126,10 @@ async fn dataset_refs_without_a_resolvable_layout_list_no_conversion() {
     assert_eq!(f.converts("datasets").await, (StatusCode::OK, json!([])));
     f.h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_readme_preserves_dataset_refs_without_conversions() {
+    let f = Fixture::new(&[("README.md", 0o100644, b"# Notes")]).await;
+    assert_eq!(f.converts("datasets").await, (StatusCode::OK, json!([])));
+    f.h.close().await;
+}

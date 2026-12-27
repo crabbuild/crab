@@ -103,14 +103,7 @@ pub(super) async fn rows(hub: &Hub, request: &Request) -> Result<Answer, ViewerE
 pub(super) async fn first_rows(hub: &Hub, request: &Request) -> Result<Answer, ViewerError> {
     let split = self::split(request)?;
     let (config, name) = split;
-    let window = Window {
-        offset: 0,
-        length: MAX_WINDOW,
-    };
-    let result = request
-        .snapshot
-        .page(&hub.server, config, name, window)
-        .await;
+    let result = request.snapshot.preview(&hub.server, split).await;
     let page = ready(hub, request, split, result).await?;
     let (features, wire) = features(&page)?;
     let assets = encode::Assets::new(hub, request, config, name)?;

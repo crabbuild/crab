@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use parquet::file::{reader::FileReader, serialized_reader::SerializedFileReader};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -78,6 +78,8 @@ pub(super) fn build(
     let tx = db.transaction()?;
     let mut ordinal = 0i64;
     let mut profiles = Profiles::default();
+    let typed =
+        format == Format::Arrow || (format != Format::Parquet && options.features.is_some());
     {
         let mut rows = tx.prepare("INSERT INTO rows VALUES (?1, ?2)")?;
         let mut values = tx.prepare("INSERT INTO scalar VALUES (?1, ?2, ?3, ?4)")?;
@@ -142,40 +144,47 @@ pub(super) fn build(
         };
         // `stage` bounds the stored bytes. This bounds what they expand to.
         let mut budget = convert::Budget::new(SOURCE_BYTES);
-        for path in paths {
-            if matches!(format, Format::Parquet) {
-                let input = SerializedFileReader::new(std::fs::File::open(path)?)?;
-                for index in 0..input.num_row_groups() {
-                    let group = input.get_row_group(index)?;
-                    if !(0..=GROUP_BYTES).contains(&group.metadata().total_byte_size())
-                        || group.num_columns() > 1024
-                    {
+        if typed {
+            let result = convert::typed(
+                paths,
+                root.join("converted.parquet"),
+                format,
+                compression,
+                options,
+                &mut budget,
+                add,
+            );
+            budget.check()?;
+            result?;
+        } else {
+            for path in paths {
+                let file = std::fs::File::open(path)?;
+                if format == Format::Parquet {
+                    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
+                    if reader.metadata().row_groups().iter().any(|group| {
+                        !(0..=GROUP_BYTES).contains(&group.total_byte_size())
+                            || group.num_columns() > 1024
+                    }) {
                         return Err(Error::Input(
                             "A Parquet row group exceeds the indexing limit",
                         ));
                     }
-                    for row in group.get_row_iter(None)? {
-                        add(row?.to_json_value())?;
+                    for batch in reader.with_batch_size(512).build()? {
+                        convert::index_batch(&batch?, &mut add)?;
                     }
+                } else {
+                    let input = convert::open(file, compression, &mut budget)?;
+                    let read = convert::read(input, format, options, &mut add);
+                    budget.check()?;
+                    read?;
                 }
-            } else {
-                let input = convert::open(std::fs::File::open(path)?, compression, &mut budget)?;
-                let read = convert::read(input, format, options, &mut add);
-                // Readers wrap the budget stop in their own error types.
-                budget.check()?;
-                read?;
             }
         }
     }
     tx.commit()?;
     profiles.write(&db, root, ordinal as u64, cancel)?;
-    if !matches!(format, Format::Parquet) {
-        convert::write(
-            &db,
-            root.join("converted.parquet"),
-            options.features.as_ref(),
-            cancel,
-        )?;
+    if format != Format::Parquet && !typed {
+        convert::write(&db, root.join("converted.parquet"), cancel)?;
     }
     db.close().map_err(|(_, error)| error)?;
     Ok(ordinal as u64)

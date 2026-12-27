@@ -1,5 +1,5 @@
+use super::super::convert::json_rows;
 use super::*;
-use arrow_json::writer::{JsonArray, WriterBuilder};
 use arrow_schema::DataType;
 use parquet::arrow::{ProjectionMask, arrow_reader::RowSelection};
 use rows::{Condition, Operator, Predicate, Row, Selection};
@@ -9,7 +9,7 @@ const SCAN_BYTES: u64 = 32 << 20;
 const SCAN_BLOCKS: usize = 16;
 // File indexes a counting scan may read, the sharded interactive metadata
 // object budget.
-const SCAN_FILES: usize = 48;
+pub(in crate::api::datasets) const SCAN_FILES: usize = 48;
 // Sort keys a sorted `Where` window may hold, the scan's byte budget.
 const SORT_BYTES: usize = SCAN_BYTES as usize;
 
@@ -112,17 +112,6 @@ struct Scan {
     rows: Vec<Row>,
 }
 
-fn json_rows(batch: &RecordBatch) -> Result<Vec<Value>, Error> {
-    let mut buf = Vec::new();
-    let mut writer = WriterBuilder::new()
-        .with_explicit_nulls(true)
-        .build::<_, JsonArray>(&mut buf);
-    writer.write(batch)?;
-    writer.finish()?;
-    drop(writer);
-    Ok(serde_json::from_slice(&buf)?)
-}
-
 impl Scan {
     // Apply the predicate to its own columns first. Only materialize wide
     // rows for the small set of matching ordinals that can fit this page.
@@ -181,7 +170,8 @@ impl Scan {
             return Ok(Vec::new());
         }
         let mask = ProjectionMask::roots(reader.parquet_schema(), fields);
-        let mut result = Vec::with_capacity(limit);
+        // Counts and ordered scans request all matches with usize::MAX.
+        let mut result = Vec::with_capacity(limit.min(count.saturating_sub(offset)));
         let mut current = offset;
         for batch in reader
             .with_projection(mask)
@@ -729,7 +719,7 @@ async fn sql_rows(
 ) -> Result<Response, Problem> {
     app::membership(server, principal, repo).await?;
     let (stats, rows) = match observe(server, repo, key).await? {
-        Some(Status::Complete(Receipt::Columnar { root, rows })) => {
+        Some(Status::Complete(Receipt::Columnar { root, rows, .. })) => {
             let stats = load(server, repo, &root).await?.stats;
             if stats.rows != rows {
                 return Err(Error::Invalid.into());

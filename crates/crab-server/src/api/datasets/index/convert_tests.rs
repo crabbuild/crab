@@ -10,32 +10,28 @@ use parquet::{
     file::reader::{FileReader, SerializedFileReader},
 };
 
+use super::super::Features;
 use super::*;
-
-fn database(rows: &[&str]) -> Connection {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE rows (ordinal INTEGER PRIMARY KEY, json TEXT NOT NULL);")
-        .unwrap();
-    for (ordinal, row) in rows.iter().enumerate() {
-        db.execute(
-            "INSERT INTO rows (ordinal, json) VALUES (?1, ?2)",
-            rusqlite::params![ordinal as i64, row],
-        )
-        .unwrap();
-    }
-    db
-}
 
 fn convert(rows: &[&str], features: Option<&Features>) -> Result<Bytes, Error> {
     let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().join("converted.parquet");
-    write(
-        &database(rows),
-        path.clone(),
-        features,
+    let path = scratch.path().join("source");
+    std::fs::write(&path, rows.join("\n"))?;
+    let options = Options {
+        features: features.cloned(),
+        ..Options::default()
+    };
+    super::super::db::build(
+        scratch.path(),
+        &[path],
+        Format::JsonLines,
+        Compression::None,
+        &options,
         &CancellationToken::new(),
     )?;
-    Ok(Bytes::from(std::fs::read(path).unwrap()))
+    Ok(Bytes::from(std::fs::read(
+        scratch.path().join("converted.parquet"),
+    )?))
 }
 
 /// Returns the rows under the file's Arrow schema, including its metadata,
@@ -521,4 +517,76 @@ fn decompression_stops_once_the_budget_is_exceeded() {
             && delivered.len() <= 4096
             && matches!(budget.check(), Err(Error::Input(SOURCE_LIMIT)))
     );
+}
+
+#[test]
+fn ipc_and_native_parquet_index_the_same_binary_values_and_preserve_features() {
+    use arrow_array::BinaryArray;
+    let schema = Arc::new(features("- name: payload\n  dtype: binary\n").to_arrow());
+    let bytes = BinaryArray::from(vec![&[0xff, 0, 0x42][..]]);
+    let source = RecordBatch::try_new(schema, vec![Arc::new(bytes)]).unwrap();
+    let mut data = Vec::new();
+    {
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut data, &source.schema()).unwrap();
+        writer.write(&source).unwrap();
+        writer.finish().unwrap();
+    }
+    for format in [Format::Arrow, Format::Parquet] {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("source");
+        std::fs::write(&path, &data).unwrap();
+        super::super::db::build(
+            scratch.path(),
+            &[path],
+            format,
+            Compression::None,
+            &Options::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let db = Connection::open(scratch.path().join("rows.sqlite")).unwrap();
+        let row: String = db
+            .query_row("SELECT json FROM rows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(row, r#"{"payload":"ff0042"}"#, "{format:?}");
+        if format == Format::Arrow {
+            data = std::fs::read(scratch.path().join("converted.parquet")).unwrap();
+            assert_eq!(batch(Bytes::copy_from_slice(&data)), source);
+        }
+    }
+}
+
+#[test]
+fn declared_csv_integers_use_numeric_index_keys_and_profile() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("source");
+    std::fs::write(&path, "id\n8\n21\n").unwrap();
+    let options = Options {
+        features: Some(features("- name: id\n  dtype: int32\n")),
+        ..Options::default()
+    };
+    super::super::db::build(
+        scratch.path(),
+        &[path],
+        Format::Delimited(b','),
+        Compression::None,
+        &options,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let db = Connection::open(scratch.path().join("rows.sqlite")).unwrap();
+    let (kind, key) = super::super::scalar(&Value::from(8)).unwrap();
+    let row: String = db
+        .query_row(
+            "SELECT json FROM rows JOIN scalar USING(ordinal) WHERE kind=?1 AND value=?2",
+            rusqlite::params![kind, key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(row, r#"{"id":8}"#);
+    let profile: Value =
+        serde_json::from_slice(&std::fs::read(scratch.path().join("profile.json")).unwrap())
+            .unwrap();
+    assert_eq!(profile["columns"][0]["types"]["number"], 2);
 }

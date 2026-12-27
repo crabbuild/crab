@@ -91,7 +91,7 @@ async fn croissant_reads_only_conversion_footers() {
         .requests()
         .into_iter()
         .filter(|request| {
-            (request.location.ends_with("converted.parquet") || request.location.contains("lfs"))
+            (request.location.contains("dataset-index-v2/") || request.location.contains("lfs"))
                 && request.kind == ObjectReadKind::Full
         })
         .map(|request| request.location)

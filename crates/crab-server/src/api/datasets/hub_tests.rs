@@ -355,7 +355,7 @@ async fn conversion_maps_parquet_native_splits_to_their_data_files_in_order() {
             )
         })
         .collect();
-    let digest = |bytes: &[u8]| Some(Sha256::digest(bytes).into());
+    let digest = |bytes: &[u8]| <[u8; 32]>::from(Sha256::digest(bytes));
     assert_eq!(
         files,
         [
@@ -416,7 +416,7 @@ async fn conversion_names_the_converted_file_with_its_recorded_sha256_and_size()
         ),
         (
             "default/train/0000.parquet",
-            Some(Sha256::digest(&body).into()),
+            <[u8; 32]>::from(Sha256::digest(&body)),
             body.len() as u64,
             2,
             vec![ObjectReadKind::Range]
@@ -698,6 +698,16 @@ async fn counting_scans_past_the_interactive_budget_fail_but_row_pages_do_not() 
         .filter(&h.server, "default", "train", &filter, window(0, 10))
         .await;
     let refused_reads = counter.counts();
+    let states = snapshot.state(&h.server).await.unwrap();
+    assert!(matches!(
+        states.as_slice(),
+        [SplitState::Ready(Capabilities {
+            page: true,
+            search: false,
+            filter: false,
+            ..
+        })]
+    ));
     counter.reset();
     let page = snapshot
         .page(&h.server, "default", "train", window(2099, 2))
