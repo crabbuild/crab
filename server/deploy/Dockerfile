@@ -21,6 +21,8 @@ COPY crates/ crates/
 COPY cli/ cli/
 COPY server/ server/
 COPY packages/desktop/agent/ packages/desktop/agent/
+# Rust embeds the protocol adapter and lock even when execution is disabled.
+COPY packages/agent-worker/worker.ts packages/agent-worker/package-lock.json packages/agent-worker/
 COPY packages/ui/.npmrc packages/ui/package.json packages/ui/package-lock.json packages/ui/index.html packages/ui/tsconfig.json packages/ui/vite.config.ts packages/ui/build-manifest.ts packages/ui/
 COPY packages/ui/src/ packages/ui/src/
 COPY packages/web/crab.optimized.svg packages/web/crab.optimized.svg
