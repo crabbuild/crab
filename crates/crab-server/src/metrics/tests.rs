@@ -15,12 +15,24 @@ fn snapshot() -> RuntimeSnapshot {
 #[test]
 fn sql_phase_duration_includes_failed_attempts() {
     let metrics = Metrics::new().unwrap();
-    metrics.record_sql(SqlPhase::Execution, false, Duration::from_secs(3));
-    assert!(
-        metrics.render(snapshot()).contains(
-            r#"crab_iceberg_sql_phase_seconds_count{phase="execution",outcome="error"} 1"#
-        )
-    );
+    for (phase, name) in [
+        (SqlPhase::Admission, "admission"),
+        (SqlPhase::Planning, "planning"),
+        (SqlPhase::Execution, "execution"),
+        (SqlPhase::Publication, "publication"),
+        (SqlPhase::Recovery, "recovery"),
+    ] {
+        metrics.start_sql(phase).finish(true);
+        metrics.start_sql(phase).finish(false);
+        drop(metrics.start_sql(phase));
+        let rendered = metrics.render(snapshot());
+        for (outcome, count) in [("ok", 1), ("error", 2)] {
+            let expected = format!(
+                r#"crab_iceberg_sql_phase_seconds_count{{phase="{name}",outcome="{outcome}"}} {count}"#
+            );
+            assert!(rendered.lines().any(|line| line == expected), "{expected}");
+        }
+    }
 }
 
 #[test]

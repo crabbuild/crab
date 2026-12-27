@@ -222,16 +222,11 @@ async fn submit(
         request: request.request_id,
         lease: Uuid::now_v7(),
     };
-    let queued = std::time::Instant::now();
+    let queued = server.metrics.start_sql(SqlPhase::Admission);
     let ticket = server
         .iceberg
         .coordinators
-        .enter(account, repository.organization)
-        .inspect_err(|_| {
-            server
-                .metrics
-                .record_sql(SqlPhase::Admission, false, queued.elapsed())
-        })?;
+        .enter(account, repository.organization)?;
     let comparison = comparison
         .map(|spec| {
             server.iceberg.comparisons.register(
@@ -250,11 +245,9 @@ async fn submit(
         _ = cancel.cancelled() => Err(busy()),
         result = ticket.acquire(&server, background) => result,
     };
-    server
-        .metrics
-        .record_sql(SqlPhase::Admission, admission.is_ok(), queued.elapsed());
     let (permit, bulk, class) = admission?;
     ticket.opening(repository.id)?;
+    queued.finish(true);
     let catalog = Catalog {
         server: Arc::clone(&server),
         repository,
@@ -371,6 +364,7 @@ async fn submit(
             } else {
                 batch::Window::default()
             };
+            let publication = catalog.server.metrics.start_sql(SqlPhase::Publication);
             let (outcome, _) =
                 batch::submit(&catalog.server, &catalog.repository, input, || Ok(window)).await?;
             if scheduler::shuffle::reclaim(&catalog.repository, lease.request, outcome).await
@@ -378,6 +372,7 @@ async fn submit(
             {
                 return Err(busy());
             }
+            publication.finish(true);
             let output = result?;
             if !background {
                 authorize(&catalog).await?;
@@ -520,7 +515,7 @@ async fn run(
     lease: Attempt,
     resume: Option<Job>,
 ) -> Result<(String, String, Vec<u8>), CatalogError> {
-    let started = std::time::Instant::now();
+    let execution = catalog.server.metrics.start_sql(SqlPhase::Execution);
     let commit = reader.commit();
     let result = tokio::select! {
         biased;
@@ -533,7 +528,9 @@ async fn run(
         error = scheduler::maintain(catalog,lease,true), if request.background => Err(error.into()),
         error = reader.expired() => Err(error.into()),
         result = async {
+            let planning = catalog.server.metrics.start_sql(SqlPhase::Planning);
             let prepared = Prepared::open(catalog, &reader, request).await?;
+            planning.finish(true);
             let inputs = prepared.inputs.iter().map(|i| (i.table, i.schema, i.snapshot)).collect::<Vec<_>>();
             let (metrics, bytes) = scheduler::execute(catalog, &reader, request, lease, resume, prepared).await?;
             Phase::Execute.end();
@@ -543,10 +540,7 @@ async fn run(
     // A decoder may pull another group until the worker finishes. Drop
     // the read pin only after the worker exits or is cancelled.
     let output = reader.finish(result).await;
-    catalog
-        .server
-        .metrics
-        .record_sql(SqlPhase::Execution, output.is_ok(), started.elapsed());
+    execution.finish(output.is_ok());
     let (rows, bytes) = output?;
     let inputs = request
         .inputs
@@ -632,12 +626,20 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         request,
         lease: Uuid::now_v7(),
     };
-    let started = std::time::Instant::now();
     let cancel = server.cancellation.child_token();
     let _active = server.iceberg.jobs.track(lease.lease, &cancel);
     let Ok(outcome) = change(server, repo, lease, Action::Resume).await else {
         return;
     };
+    // Resume can also sweep an expired job. Only a lease takeover
+    // starts a recovery attempt.
+    if !matches!(
+        outcome,
+        Outcome::Resumed(_) | Outcome::RecoverBackground(_) | Outcome::Restart { .. }
+    ) {
+        return;
+    }
+    let recovery = server.metrics.start_sql(SqlPhase::Recovery);
     let background = !matches!(outcome, Outcome::Resumed(_));
     let result = async {
         let (catalog, request, resume, deadline) = match outcome {
@@ -693,14 +695,16 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         Ok(_) => Action::Seal,
         Err(_) => Action::Release,
     };
-    let finished = change(server, repo, lease, action).await;
-    server.metrics.record_sql(
-        SqlPhase::Recovery,
-        result.is_ok() && finished.is_ok(),
-        started.elapsed(),
+    let publication = server.metrics.start_sql(SqlPhase::Publication);
+    // A successful RPC can still report a fenced attempt.
+    let accepted = matches!(
+        change(server, repo, lease, action).await,
+        Ok(Outcome::Accepted)
     );
-    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && finished.is_ok(),
-        deferred=matches!(result, Err(CatalogError::Unavailable(_))) && finished.is_ok(), "Iceberg query recovery");
+    publication.finish(accepted);
+    recovery.finish(result.is_ok() && accepted);
+    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && accepted,
+        deferred=matches!(result, Err(CatalogError::Unavailable(_))) && accepted, "Iceberg query recovery");
 }
 
 pub(super) struct Prepared {

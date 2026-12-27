@@ -72,12 +72,43 @@ pub(crate) struct Metrics {
 #[derive(Clone, Copy)]
 pub(crate) enum SqlPhase {
     Admission,
+    Planning,
     Execution,
+    Publication,
     Recovery,
 }
 
+const SQL_PHASE_LABELS: [&str; 5] = [
+    "admission",
+    "planning",
+    "execution",
+    "publication",
+    "recovery",
+];
+
+#[must_use]
+pub(crate) struct SqlObservation<'a> {
+    seconds: &'a [Histogram; 2],
+    start: Instant,
+    ok: bool,
+}
+
+impl SqlObservation<'_> {
+    pub(crate) fn finish(mut self, ok: bool) {
+        self.ok = ok;
+    }
+}
+
+impl Drop for SqlObservation<'_> {
+    fn drop(&mut self) {
+        // A deadline or disconnect can drop a phase future before it
+        // returns an error. Count that attempt exactly once as a failure.
+        self.seconds[usize::from(self.ok)].record(self.start.elapsed().as_secs_f64());
+    }
+}
+
 struct MetricsInner {
-    sql_seconds: [[Histogram; 2]; 3],
+    sql_seconds: [[Histogram; 2]; SQL_PHASE_LABELS.len()],
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
@@ -140,7 +171,7 @@ impl Metrics {
         Ok(Self {
             inner: Arc::new(MetricsInner {
                 handle: recorder.handle(),
-                sql_seconds: ["admission", "execution", "recovery"].map(|phase| {
+                sql_seconds: SQL_PHASE_LABELS.map(|phase| {
                     ["error", "ok"].map(|outcome| {
                         recorder.register_histogram(
                             &key(
@@ -256,8 +287,12 @@ impl Metrics {
         })
     }
 
-    pub(crate) fn record_sql(&self, phase: SqlPhase, ok: bool, elapsed: Duration) {
-        self.inner.sql_seconds[phase as usize][usize::from(ok)].record(elapsed.as_secs_f64());
+    pub(crate) fn start_sql(&self, phase: SqlPhase) -> SqlObservation<'_> {
+        SqlObservation {
+            seconds: &self.inner.sql_seconds[phase as usize],
+            start: Instant::now(),
+            ok: false,
+        }
     }
 
     pub(crate) fn datasets(&self) -> &DatasetMetrics {

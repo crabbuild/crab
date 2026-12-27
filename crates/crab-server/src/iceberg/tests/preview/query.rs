@@ -203,6 +203,20 @@ async fn rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_
         .unwrap();
     assert_eq!(average.value(0), 6.0);
     assert!(rows.next().is_none());
+    let report = h.server.metrics.render(Default::default());
+    assert!(!report.contains("private_label"));
+    for (phase, outcome, count) in [
+        ("planning", "error", 1),
+        ("planning", "ok", 1),
+        ("execution", "error", 1),
+        ("execution", "ok", 1),
+        ("publication", "ok", 2),
+    ] {
+        let expected = format!(
+            r#"crab_iceberg_sql_phase_seconds_count{{phase="{phase}",outcome="{outcome}"}} {count}"#
+        );
+        assert!(report.lines().any(|line| line == expected), "{expected}");
+    }
     h.close().await;
 }
 

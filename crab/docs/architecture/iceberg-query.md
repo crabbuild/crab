@@ -336,8 +336,13 @@ on the deployment and compaction schedule.
 ### Diagnosing slow SQL
 
 Use the `crab_iceberg_sql_phase_seconds` histogram to compare admission,
-execution and recovery. The `phase` and `outcome` labels distinguish failed
-attempts from successful ones. Recovery includes execution time.
+planning, execution, publication and recovery. Dropped phase futures
+count as errors, including timeouts during planning. Execution includes
+coordinator planning and read-pin release. Recovery includes execution
+and publication. These intervals overlap. Publication measures acceptance
+of the final Cell update and shuffle reclamation, so recording a failed
+query can still be a successful publication. A fenced update counts as an
+error even when the RPC succeeded.
 Worker exit codes map to fixed HTTP `error.reason` values for foreground
 requests. Check `UNSUPPORTED_SQL`, `RESULT_LIMIT`, `RESOURCE_LIMIT`,
 `SPILL_LIMIT` and `EXECUTION_FAILED`. A lost child returns HTTP 503.
