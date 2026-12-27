@@ -178,7 +178,7 @@ pub(super) fn qualified_head(reference: &str, fork: Option<uuid::Uuid>) -> Strin
     )
 }
 
-pub(super) fn open_for_comparison(
+pub(in crate::cells::repository) fn open_for_comparison(
     context: &Transaction<'_>,
     base: &str,
     head: &str,

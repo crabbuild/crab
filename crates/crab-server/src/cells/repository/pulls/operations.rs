@@ -156,20 +156,7 @@ fn write_pull(
         created_at_ms: now,
         updated_at_ms: now,
     };
-    context.sql(&SqlBatch { statements: vec![
-            statement("INSERT INTO repository_pull_submissions(request_id, payload_digest, pull_number) VALUES (?, ?, ?)", vec![SqlValue::Blob(record.create_submission_id.to_vec()), SqlValue::Blob(digest.as_bytes().to_vec()), integer(record.number)?]),
-            insert_pull_statement(&record)?,
-        ] })?;
-    if let Some(repository) = record.head_repository {
-        store_head_repository(context, record.number, repository)?;
-    }
-    lifecycle::create(context, record.number)?;
-    let state = if input.draft {
-        PullReadiness::Draft
-    } else {
-        PullReadiness::Ready
-    };
-    readiness::store(context, record.number, state)?;
+    insert(context, &record, digest.as_bytes())?;
     advance_revision(context)?;
     let target = Target::Pull {
         number: record.number,
@@ -208,6 +195,28 @@ fn write_pull(
     Ok(MutationResult::Success(CreatePullOutcome::Created(
         Box::new(record),
     )))
+}
+
+pub(in crate::cells::repository) fn insert(
+    context: &Transaction<'_>,
+    record: &PullRecord,
+    digest: &[u8; 32],
+) -> crate::cells::Result<()> {
+    context.sql(&SqlBatch { statements: vec![
+            statement("INSERT INTO repository_pull_submissions(request_id, payload_digest, pull_number) VALUES (?, ?, ?)", vec![SqlValue::Blob(record.create_submission_id.to_vec()), SqlValue::Blob(digest.to_vec()), integer(record.number)?]),
+            insert_pull_statement(record)?,
+        ] })?;
+    if let Some(repository) = record.head_repository {
+        store_head_repository(context, record.number, repository)?;
+    }
+    lifecycle::create(context, record.number)?;
+    let state = if record.draft {
+        PullReadiness::Draft
+    } else {
+        PullReadiness::Ready
+    };
+    readiness::store(context, record.number, state)?;
+    Ok(())
 }
 
 pub(crate) struct UpdatePull;
@@ -277,7 +286,9 @@ impl Mutation for UpdatePull {
         {
             return Ok(MutationResult::Rejected(UpdatePullOutcome::Forbidden));
         }
-        if input.state == Some(PullState::Merged) || pull.merge.is_some() && input.state.is_some() {
+        if input.state == Some(PullState::Merged)
+            || pull.state == PullState::Merged && input.state.is_some()
+        {
             return Ok(MutationResult::Rejected(UpdatePullOutcome::InvalidState));
         }
         if pull.state == PullState::Closed
@@ -544,7 +555,7 @@ fn validate_create_pull(input: &CreatePullInput) -> crate::cells::Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_ref(value: &str) -> crate::cells::Result<()> {
+pub(in crate::cells::repository) fn validate_ref(value: &str) -> crate::cells::Result<()> {
     if !value.starts_with("refs/heads/")
         || value == "refs/heads/"
         || value.len() > 1_024

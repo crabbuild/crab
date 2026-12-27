@@ -31,6 +31,7 @@ export interface GitImportInput {
   properties?: PropertyOverrides;
   token?: string;
   mirror?: boolean;
+  include_issues_and_pulls?: boolean;
 }
 
 export interface RepositoryForkInput {
@@ -49,6 +50,25 @@ export interface GitImportJob {
   fork_source?: string;
   default_branch_only?: boolean;
   mirror?: boolean;
+  github?: {
+    state: "queued" | "running" | "succeeded" | "failed" | "interrupted";
+    issues: number;
+    pulls: number;
+    labels: number;
+    assignments: number;
+    comments: number;
+    reviews: number;
+    skipped: number;
+    stage:
+      | "labels"
+      | "issues"
+      | "pulls"
+      | "comments"
+      | "inline_comments"
+      | "reviews";
+    reviewed_pulls: number;
+    message: string | null;
+  };
   owner: string;
   name: string;
   visibility: RepositoryVisibility;

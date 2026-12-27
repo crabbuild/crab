@@ -1,6 +1,7 @@
 mod authority;
 pub(crate) mod cleanup;
 mod git;
+mod github;
 pub(crate) mod jobs;
 mod lfs;
 pub(crate) mod mirror;
@@ -49,6 +50,9 @@ pub(crate) struct ImportContext {
     address: SocketAddr,
     allowed_hosts: Arc<[String]>,
     admission: jobs::Admission,
+    github_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    github_fixture: Arc<std::sync::OnceLock<(String, String)>>,
     importing: Arc<Mutex<HashMap<blake3::Hash, InternalGit>>>,
     active_jobs: Arc<Mutex<HashMap<jobs::JobKey, Arc<ActiveImport>>>>,
 }
@@ -108,6 +112,9 @@ impl ImportContext {
             address,
             allowed_hosts,
             admission: jobs::Admission::default(),
+            github_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(test)]
+            github_fixture: Arc::default(),
             importing: Arc::default(),
             active_jobs: Arc::default(),
         }
@@ -864,6 +871,7 @@ async fn start_fork(
         fork_head: input.fork_head,
         default_branch_only: input.default_branch_only,
         mirror: false,
+        include_issues_and_pulls: false,
         owner: account
             .organization_owner()
             .map_or_else(|| account.personal_owner(), str::to_owned),
@@ -942,7 +950,7 @@ async fn submit(
                 writer,
                 request,
                 account,
-                slot,
+                Some(slot),
             )
             .await,
         ),
@@ -982,7 +990,9 @@ async fn resume(
     account
         .fork_source(&server, &catalog, request.fork_source, request.visibility)
         .await?;
-    let slot = context.admission.admit(&request)?;
+    let slot = (status.state != jobs::State::Succeeded)
+        .then(|| context.admission.admit(&request))
+        .transpose()?;
     let status = match jobs.claim(id, &request).await? {
         Some(writer) => {
             spawn_import(
@@ -1006,25 +1016,44 @@ async fn spawn_import(
     writer: jobs::Writer,
     request: ValidatedImport,
     account: ImportAccount,
-    slot: jobs::Slot,
+    slot: Option<jobs::Slot>,
 ) -> jobs::Status {
-    let status = writer.queued().await;
+    let status = writer.status().await;
     let cancellation = server.cancellation.child_token();
     let key = writer.key().clone();
     let worker_server = Arc::clone(&server);
     server.receives.spawn(async move {
         let _active = context.track_job(key, cancellation.clone());
-        let _slot = slot;
-        run_import(
-            worker_server,
-            context,
-            Arc::new(writer),
-            request,
-            account,
-            status.id,
-            cancellation,
-        )
-        .await;
+        let job = Arc::new(writer);
+        if status.state != jobs::State::Succeeded {
+            run_import(
+                &worker_server,
+                &context,
+                &job,
+                &request,
+                &account,
+                status.id,
+                &cancellation,
+            )
+            .await;
+        }
+        // A slow GitHub API must never hold admission for a Git transfer.
+        drop(slot);
+        let ready = job.status().await;
+        if ready.state == jobs::State::Succeeded
+            && let Some(progress) = ready.github
+        {
+            github::run(
+                &worker_server,
+                &context,
+                &job,
+                &request,
+                &account,
+                progress,
+                &cancellation,
+            )
+            .await;
+        }
     });
     status
 }

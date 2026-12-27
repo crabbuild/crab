@@ -33,11 +33,13 @@ export function mergeStatusSummary(
   const { conflict, parent, baseError, checkingBase, preview, stackParent } =
     comparison;
   const base = branch(pull.base_ref);
-  if (pull.merge)
+  if (pull.state === "merged")
     return {
       label: "Merged · Merge details",
       tone: "merged",
-      hint: `Merged into ${base}.`,
+      hint: pull.merge
+        ? `Merged into ${base}.`
+        : `Merged on GitHub into ${base}.`,
       action: "Back to pulls",
       target: "pulls",
     };

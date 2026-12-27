@@ -228,7 +228,7 @@ export function MergePanel({
     if (saved || !pending || !repo.archived) refresh();
   }
 
-  if (pull.merge)
+  if (pull.state === "merged")
     return (
       <section
         ref={sectionRef}
@@ -241,62 +241,71 @@ export function MergePanel({
           <GitMergeIcon className="merge-status-icon" size={24} />
           <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
             <strong>Pull request merged</strong>
-            <p>
-              <Author author={pull.merge.author} />{" "}
-              {mergeMethod(pull.merge.method).completion}{" "}
-              <Link
-                href={repoHref(repo, {
-                  view: "commit",
-                  rev: pull.merge.commit_oid,
-                })}
-                title={pull.merge.commit_oid}
-              >
-                <code>{short(pull.merge.commit_oid)}</code>
-              </Link>{" "}
-              on <code>{branch(pull.base_ref)}</code>{" "}
-              <RelativeTime value={pull.merged_at} />.
-            </p>
-            {pull.merge.tested_candidate_oid && (
-              <p>Published the tested merge candidate.</p>
-            )}
-            {!!pull.merge.bypass_rulesets?.length && (
-              <p>Ruleset bypass used.</p>
-            )}
-            {pull.merge.message && (
-              <p className="whitespace-pre-wrap text-sm">
-                {pull.merge.message}
+            {pull.merge ? (
+              <>
+                <p>
+                  <Author author={pull.merge.author} />{" "}
+                  {mergeMethod(pull.merge.method).completion}{" "}
+                  <Link
+                    href={repoHref(repo, {
+                      view: "commit",
+                      rev: pull.merge.commit_oid,
+                    })}
+                    title={pull.merge.commit_oid}
+                  >
+                    <code>{short(pull.merge.commit_oid)}</code>
+                  </Link>{" "}
+                  on <code>{branch(pull.base_ref)}</code>{" "}
+                  <RelativeTime value={pull.merged_at} />.
+                </p>
+                {pull.merge.tested_candidate_oid && (
+                  <p>Published the tested merge candidate.</p>
+                )}
+                {!!pull.merge.bypass_rulesets?.length && (
+                  <p>Ruleset bypass used.</p>
+                )}
+                {pull.merge.message && (
+                  <p className="whitespace-pre-wrap text-sm">
+                    {pull.merge.message}
+                  </p>
+                )}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button asChild variant="outline" size="sm">
+                    <Link
+                      href={repoHref(repo, {
+                        view: "commit",
+                        rev: pull.merge.commit_oid,
+                      })}
+                    >
+                      <GitCommitHorizontal />
+                      View commit
+                    </Link>
+                  </Button>
+                  <CopyButton
+                    label="Copy commit SHA"
+                    value={pull.merge.commit_oid}
+                  />
+                  <Button asChild variant="ghost" size="sm">
+                    <Link
+                      href={repoHref(repo, {
+                        view: "pulls",
+                        pull: String(pull.number),
+                        pull_tab: "files",
+                      })}
+                    >
+                      <FileDiff />
+                      Review merged files
+                    </Link>
+                  </Button>
+                </div>
+                {headBranch}
+              </>
+            ) : (
+              <p>
+                Merged on GitHub into <code>{branch(pull.base_ref)}</code>{" "}
+                <RelativeTime value={pull.merged_at} />.
               </p>
             )}
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button asChild variant="outline" size="sm">
-                <Link
-                  href={repoHref(repo, {
-                    view: "commit",
-                    rev: pull.merge.commit_oid,
-                  })}
-                >
-                  <GitCommitHorizontal />
-                  View commit
-                </Link>
-              </Button>
-              <CopyButton
-                label="Copy commit SHA"
-                value={pull.merge.commit_oid}
-              />
-              <Button asChild variant="ghost" size="sm">
-                <Link
-                  href={repoHref(repo, {
-                    view: "pulls",
-                    pull: String(pull.number),
-                    pull_tab: "files",
-                  })}
-                >
-                  <FileDiff />
-                  Review merged files
-                </Link>
-              </Button>
-            </div>
-            {headBranch}
           </div>
         </div>
       </section>

@@ -46,7 +46,12 @@ enum Action {
 }
 
 fn saved_head(pull: &PullRequest) -> Option<&str> {
-    if pull.state == PullState::Open || pull.merge_pending.is_some() {
+    // Imported merges and GitHub fork labels have no local branch lifecycle.
+    if pull.state == PullState::Open
+        || pull.merge_pending.is_some()
+        || (pull.state == PullState::Merged && pull.merge.is_none())
+        || pull.head_ref.contains(':')
+    {
         return None;
     }
     Some(

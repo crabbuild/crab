@@ -298,16 +298,10 @@ impl Mutation for CreateComment {
     }
 }
 
-// Callers own validation, permissions and submission reservations; both plain
-// comments and atomic state actions use this canonical contribution writer.
-pub(in crate::cells::repository) fn append_comment(
+pub(in crate::cells::repository) fn next_comment_number(
     context: &Transaction<'_>,
     issue: u64,
-    author: &RepositoryAuthor,
-    body: &str,
-    can_mark_duplicate: bool,
-) -> crate::cells::Result<CommentRecord> {
-    let now = timestamp(context.now_ms())?;
+) -> crate::cells::Result<u64> {
     let sequence = context.sql(&SqlBatch {
         statements: vec![
             statement(
@@ -325,7 +319,20 @@ pub(in crate::cells::repository) fn append_comment(
             "repository comment numbering is exhausted",
         ));
     }
-    let number = result_u64(&sequence, 1, 0)?;
+    result_u64(&sequence, 1, 0)
+}
+
+// Callers own validation, permissions and submission reservations; both plain
+// comments and atomic state actions use this canonical contribution writer.
+pub(in crate::cells::repository) fn append_comment(
+    context: &Transaction<'_>,
+    issue: u64,
+    author: &RepositoryAuthor,
+    body: &str,
+    can_mark_duplicate: bool,
+) -> crate::cells::Result<CommentRecord> {
+    let now = timestamp(context.now_ms())?;
+    let number = next_comment_number(context, issue)?;
     let record = CommentRecord {
         issue,
         number,

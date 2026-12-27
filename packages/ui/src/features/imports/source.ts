@@ -18,6 +18,14 @@ export function parseGitRepository(value: string): string | undefined {
   return segments.at(-1);
 }
 
+export function isGitHubRepository(value: string): boolean {
+  const input = value.trim();
+  if (!parseGitRepository(input) || clonePath(input)?.split("/").length !== 2)
+    return false;
+  if (input.includes("://")) return new URL(input).host === "github.com";
+  return !input.includes(":") || /^(?:git@)?github\.com:/.test(input);
+}
+
 function clonePath(input: string): string | undefined {
   let path = input;
   if (input.startsWith("git@")) {

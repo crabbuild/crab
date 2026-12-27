@@ -218,7 +218,7 @@ pub(super) fn author_from_row(
     })
 }
 
-pub(super) fn next_child_number(
+pub(in crate::cells::repository) fn next_child_number(
     context: &Transaction<'_>,
     table: &str,
     pull: u64,

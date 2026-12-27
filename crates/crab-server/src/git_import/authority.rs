@@ -436,7 +436,7 @@ impl OrganizationDestination {
         Ok(grant.owner)
     }
 
-    async fn require_writable(self, server: &Server) -> Result<(), ImportError> {
+    pub(super) async fn require_writable(self, server: &Server) -> Result<(), ImportError> {
         if let Some(billing) = &server.billing {
             billing.require_writable(self.id).await.map_err(|error| {
                 ImportError::organization(app::Error::RepositoryBilling(Box::new(error)))

@@ -139,22 +139,7 @@ impl CreatePullReview {
                     integer(record.number)?,
                 ],
             ),
-            statement(
-                "INSERT INTO repository_pull_reviews(pull_number, number, author_issuer, author_subject, author_name, body, state, commit_oid, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                vec![
-                    integer(record.pull)?,
-                    integer(record.number)?,
-                    SqlValue::Text(record.author.issuer.clone()),
-                    SqlValue::Text(record.author.subject.clone()),
-                    SqlValue::Text(record.author.name.clone()),
-                    SqlValue::Text(record.body.clone()),
-                    SqlValue::Integer(i64::from(record.state.code())),
-                    SqlValue::Text(record.commit_oid.clone()),
-                    integer(record.version)?,
-                    integer(record.created_at_ms)?,
-                    integer(record.updated_at_ms)?,
-                ],
-            ),
+            insert_statement(&record)?,
         ];
         let fulfilled_request = review_requests::fulfill(context, &record)?;
         let fulfilled_team =
@@ -216,6 +201,27 @@ impl CreatePullReview {
             record,
         )))
     }
+}
+
+pub(in crate::cells::repository) fn insert_statement(
+    record: &PullReviewRecord,
+) -> crate::cells::Result<SqlStatement> {
+    Ok(statement(
+        "INSERT INTO repository_pull_reviews(pull_number, number, author_issuer, author_subject, author_name, body, state, commit_oid, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        vec![
+            integer(record.pull)?,
+            integer(record.number)?,
+            SqlValue::Text(record.author.issuer.clone()),
+            SqlValue::Text(record.author.subject.clone()),
+            SqlValue::Text(record.author.name.clone()),
+            SqlValue::Text(record.body.clone()),
+            SqlValue::Integer(i64::from(record.state.code())),
+            SqlValue::Text(record.commit_oid.clone()),
+            integer(record.version)?,
+            integer(record.created_at_ms)?,
+            integer(record.updated_at_ms)?,
+        ],
+    ))
 }
 
 pub(crate) struct UpdatePullReview;
