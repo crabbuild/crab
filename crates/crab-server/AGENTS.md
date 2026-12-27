@@ -807,6 +807,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log.rs`, `crates/crab-write/src/capsule_protocol/logged/mod.rs` |
+| Package registries | `crates/crab-server/src/api/packages.rs` | `src/packages/`, `src/cells/package_registry/`, `src/cells/package_registry_catalog.rs`, `packages/ui/src/features/packages/`, `docs/packages.md` |
 | Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |
@@ -872,6 +873,8 @@ Dedicated and explicitly ignored qualifications:
 - Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../../crab/docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.
+- `packages::protocols::tests::embedded_registry_browser_round_trip` uses npm, Playwright Chromium, the embedded UI, OIDC and isolated native Cells. See [registry checks](docs/packages.md#check-the-embedded-ui).
+- `packages::protocols::tests::registry_concurrent_publishes_and_reads_preserve_bytes_and_request_budgets` runs the [local Unix load check](docs/packages.md#measure-local-concurrency).
 - `api::organizations::tests::browser` requires `agent-browser` and built embedded UI assets. It drives two real OIDC sessions through invitation, consent, and removal against isolated native Cells.
 - `api::members::tests::team_access_browser` uses the same browser fixture. It verifies repository access before a grant, after saving it, and after revocation.
 - `api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn` is a local RustFS origin qualification. It drives directory downloads over 2 GiB for both formats and verifies saved hashes and range resume. `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup. Its external scratch and evidence command are in `README.md`.
