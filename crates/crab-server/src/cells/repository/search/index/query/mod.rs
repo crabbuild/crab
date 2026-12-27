@@ -1,5 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+#[cfg(test)]
+mod tests;
 pub(crate) mod work;
 
 use super::*;
@@ -548,11 +550,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
         .ok_or(crate::cells::Error::Invalid(
             "discussion count exceeds its range",
         ))?;
-    let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
     let counted = std::time::Instant::now();
-    let kind_clause = kind_filter(subject_kind, &mut bindings);
-    let (source, predicate) = search_plan(context, &query.expression, &mut bindings, false)?;
-    let filter = format!("{kind_clause} AND ({predicate})");
     let matching = match &navigation {
         super::super::navigation::StateNavigation::State { selected, .. } => match selected {
             super::super::navigation::StateSelection::Open => counts.open,
@@ -566,23 +564,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
                 "discussion count exceeds its range",
             ))?,
     };
-    let order = sort_expression(input.sort, &query.expression, &mut bindings);
-    let direction = input.direction.sql();
-    // Issues and PRs allocate numbers independently. The kind breaks equal
-    // number/sort ties so crossing a page boundary cannot skip either subject.
-    let seek = if let Some(cursor) = cursor {
-        let key = bindings.bind(cursor.key.sql()?);
-        let number = bindings.bind(integer(cursor.subject.number)?);
-        let kind = bindings.bind(SqlValue::Integer(kind(cursor.subject.kind)));
-        let operator = input.direction.seek(false);
-        format!(
-            "(sort_key {operator} {key} OR (sort_key = {key} AND (number {operator} {number} OR (number = {number} AND kind {operator} {kind}))))"
-        )
-    } else {
-        "1".into()
-    };
-    let limit = bindings.bind(SqlValue::Integer(i64::from(input.limit) + 1));
-    let sql = if issue_only
+    let rows = if issue_only
         && matches!(input.sort, Sort::Created | Sort::Updated)
         && let super::super::navigation::StateNavigation::State { selected, .. } = &navigation
     {
@@ -595,22 +577,49 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
         } else {
             "updated_at_ms"
         };
-        format!("SELECT number, sort_key, comments, reactions, kind FROM (
-            SELECT 0 AS kind, o.number, o.{column} AS sort_key, d.comments, d.reactions
-            FROM discussion_issue_order o CROSS JOIN discussion_index d ON d.kind=0 AND d.number=o.number
-            WHERE o.state={state}) WHERE {seek} ORDER BY sort_key {direction}, number {direction} LIMIT {limit}")
+        let sql = issue_order_sql(column, input.direction, cursor.is_some());
+        let mut parameters = vec![
+            SqlValue::Integer(state),
+            SqlValue::Integer(i64::from(input.limit) + 1),
+        ];
+        if let Some(cursor) = cursor {
+            if cursor.subject.kind != SubjectKind::Issue {
+                return Err(crate::cells::Error::StaleSearch);
+            }
+            parameters.push(cursor.key.sql()?);
+            parameters.push(integer(cursor.subject.number)?);
+        }
+        context.query(&sql, &parameters)?
     } else {
-        format!(
+        let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
+        let kind_clause = kind_filter(subject_kind, &mut bindings);
+        let (source, predicate) = search_plan(context, &query.expression, &mut bindings, false)?;
+        let filter = format!("{kind_clause} AND ({predicate})");
+        let order = sort_expression(input.sort, &query.expression, &mut bindings);
+        let direction = input.direction.sql();
+        // Issues and PRs allocate numbers independently. The kind breaks equal
+        // number/sort ties so crossing a page boundary cannot skip either subject.
+        let seek = if let Some(cursor) = cursor {
+            let key = bindings.bind(cursor.key.sql()?);
+            let number = bindings.bind(integer(cursor.subject.number)?);
+            let kind = bindings.bind(SqlValue::Integer(kind(cursor.subject.kind)));
+            let operator = input.direction.seek(false);
+            format!(
+                "(sort_key {operator} {key} OR (sort_key = {key} AND (number {operator} {number} OR (number = {number} AND kind {operator} {kind}))))"
+            )
+        } else {
+            "1".into()
+        };
+        let limit = bindings.bind(SqlValue::Integer(i64::from(input.limit) + 1));
+        let sql = format!(
             "{} SELECT number, sort_key, comments, reactions, kind FROM (SELECT d.kind, d.number, {order} AS sort_key, d.comments, d.reactions FROM {source} {} WHERE {filter}) WHERE {seek} ORDER BY sort_key {direction}, number {direction}, kind {direction} LIMIT {limit}",
             bindings.head_cte(),
             bindings.head_joins()
-        )
+        );
+        context.query(&sql, &bindings.values)?
     };
-    let rows = context.sql(&SqlBatch {
-        statements: vec![statement(&sql, bindings.values)],
-    })?;
-    let mut candidates = Vec::with_capacity(rows[0].rows.len());
-    for row in &rows[0].rows {
+    let mut candidates = Vec::with_capacity(rows.rows.len());
+    for row in &rows.rows {
         let key = match row.get(1) {
             Some(SqlValue::Integer(value)) if input.sort != Sort::Relevance => Key::Integer(
                 u64::try_from(*value)
@@ -741,6 +750,28 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
         labels,
         check_revision: criteria.check_revision,
     })
+}
+
+fn issue_order_sql(column: &str, direction: Direction, continuation: bool) -> String {
+    let select = format!(
+        "SELECT o.number AS number, o.{column} AS sort_key, d.comments, d.reactions, 0 AS kind
+         FROM discussion_issue_order o CROSS JOIN discussion_index d ON d.kind=0 AND d.number=o.number
+         WHERE o.state=?1"
+    );
+    let range = if continuation {
+        // SQLite can seek only the timestamp prefix of the row-value comparison
+        // when number aliases rowid. Merge two disjoint index ranges so even
+        // a bulk import with one timestamp starts at the cursor's number.
+        let op = direction.seek(false);
+        format!(
+            "{select} AND o.{column}=?3 AND o.number {op} ?4
+                UNION ALL {select} AND o.{column} {op} ?3"
+        )
+    } else {
+        select
+    };
+    let order = direction.sql();
+    format!("{range} ORDER BY sort_key {order}, number {order} LIMIT ?2")
 }
 
 fn kind_filter(subject_kind: Option<SubjectKind>, bindings: &mut Bindings<'_>) -> String {
