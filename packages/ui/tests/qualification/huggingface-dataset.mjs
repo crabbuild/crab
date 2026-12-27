@@ -118,11 +118,17 @@ try {
   await studio.getByRole("button", { name: "Commit and review" }).click();
   const response = await write;
   assert(response.ok(), "Cell commit returned " + response.status());
-  const edit = await response.json();
-  assert.equal(edit.branch, "refs/heads/data/review");
+  // Navigation can discard the PATCH response body. Resolve the published
+  // branch independently and verify its committed bytes and PR preview.
+  const refs = await page.request.get("/api/repos/alice/edits/refs");
+  assert(refs.ok());
+  const edit = (await refs.json()).refs.find(
+    (ref) => ref.name === "refs/heads/data/review",
+  );
+  assert(edit);
   const path = Buffer.from("train.jsonl").toString("hex");
   const blob = await page.request.get(
-    "/api/repos/alice/edits/blob?rev=" + edit.commit + "&path_hex=" + path,
+    "/api/repos/alice/edits/blob?rev=" + edit.oid + "&path_hex=" + path,
   );
   assert.equal(await blob.text(), '{"label":"after","id":9007199254740993}\n');
   await expect(page).toHaveURL(/\/compare\//);
@@ -134,7 +140,7 @@ try {
   await expect(
     page
       .getByRole("link", { name: /Selected / })
-      .filter({ hasText: edit.commit.slice(0, 7) }),
+      .filter({ hasText: edit.oid.slice(0, 7) }),
   ).toBeVisible();
   await page.goto("/alice/edits/datasets/main");
   await studio.getByText("Lineage, quality and releases").click();
