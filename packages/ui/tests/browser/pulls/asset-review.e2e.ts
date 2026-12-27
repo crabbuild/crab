@@ -105,6 +105,35 @@ test("asset filter and image modes reuse only the two requested revisions", asyn
   await expect(binary).toBeVisible();
 });
 
+test("returning to a hidden PR restores the preview without downloading either revision again", async ({
+  page,
+}) => {
+  const { compare, reads } = await setup(page, {
+    path: "sample.wav",
+    bytes: sampleWav(2),
+  });
+  await compare.click();
+  const players = page.locator("audio");
+  await expect(players.first()).toHaveJSProperty("duration", 2);
+  const urls = () =>
+    players.evaluateAll((els) => els.map((el) => el.getAttribute("src")));
+  const previous = await urls();
+  await page
+    .getByRole("navigation", { name: "Repository", exact: true })
+    .getByRole("link", { name: "Code", exact: true })
+    .click();
+  await expect(players.first()).toBeHidden();
+  await page
+    .getByRole("link", { name: "Switch to Pull #1", exact: true })
+    .click();
+  await expect(players.last()).toHaveJSProperty("duration", 2);
+  await expect.poll(urls).not.toEqual(previous);
+  await expect(
+    page.getByRole("button", { name: "Sync after to this time" }),
+  ).toBeEnabled();
+  expect(reads).toHaveLength(2);
+});
+
 test("short audio clips can be scrubbed and synced after loading", async ({
   page,
 }) => {

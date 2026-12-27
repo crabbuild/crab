@@ -808,6 +808,26 @@ test("change overview groups paths on demand and opens a file beyond the first b
   ).toBeInViewport();
 });
 
+test("Modified includes mode and type changes counted in the breakdown", async ({
+  page,
+}) => {
+  const { changes } = await setupMultiFilePull(
+    page,
+    ["publish.sh", "added.md", "current.md", "old.md"],
+    { withThreadOnFirst: false },
+  );
+  changes[0].kind = "ModeChanged";
+  changes[2].kind = "TypeChanged";
+  await page.goto("/team/project/pull/1/files");
+  await page.getByRole("button", { name: "2 modified" }).click();
+  await expect(page.locator(".diff-panel h4")).toHaveText([
+    "publish.sh",
+    "current.md",
+  ]);
+  await expect(page.getByText("Mode changed", { exact: true })).toBeVisible();
+  await expect(page.getByText("Type changed", { exact: true })).toBeVisible();
+});
+
 test("change types, extensions and open conversations narrow the same review set", async ({
   page,
 }) => {

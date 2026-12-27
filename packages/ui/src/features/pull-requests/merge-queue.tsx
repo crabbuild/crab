@@ -29,7 +29,7 @@ import {
 } from "./required-checks";
 import { branch as branchName } from "./presentation";
 import { Link } from "@/components/navigation/link";
-import { Failure } from "@/components/discussion/failure";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
@@ -314,12 +314,17 @@ function Entries({
   const [action, setAction] = useState<{
     item: MergeQueueItem;
     moveId?: string;
+    submitted?: boolean;
   }>();
   const move = !!action?.moveId;
   const current = page.data?.items.find(
     (item) => item.request_id === action?.item.request_id,
   );
-  const allowed = move ? current?.can_prioritize : current?.can_remove;
+  // A refresh may already show a successful move. Replay its receipt ID
+  // after a lost response, but keep the eligibility check for new writes.
+  const recovering = action?.submitted && !change.pending && !change.rejected;
+  const allowed =
+    recovering || (move ? current?.can_prioritize : current?.can_remove);
   const queueRoute = {
     view: "pulls",
     action: "queue",
@@ -336,6 +341,7 @@ function Entries({
     const { item, moveId } = action;
     setAnnouncement("");
     if (moveId) {
+      setAction({ ...action, submitted: true });
       const result = await change.run<{ request_id: string }>(
         endpoint(repo, `pulls/${item.pull}/merge-queue/priority`),
         "PUT",
@@ -578,7 +584,15 @@ function Entries({
               The queue changed. Close this dialog and review the current order.
             </p>
           )}
-          <Failure message={change.error} />
+          {(recovering || change.error) && (
+            <Alert variant="destructive">
+              <AlertDescription>
+                {recovering
+                  ? "Crab couldn’t confirm the move. Retry the same request to check whether it succeeded."
+                  : change.error}
+              </AlertDescription>
+            </Alert>
+          )}
           <DialogFooter>
             <Button variant="outline" disabled={change.pending} onClick={close}>
               Cancel
@@ -588,7 +602,11 @@ function Entries({
               disabled={change.pending || !allowed}
               onClick={() => void submit()}
             >
-              {move ? "Confirm move to front" : "Remove from queue"}
+              {recovering
+                ? "Retry move to front"
+                : move
+                  ? "Confirm move to front"
+                  : "Remove from queue"}
             </Button>
           </DialogFooter>
         </DialogContent>

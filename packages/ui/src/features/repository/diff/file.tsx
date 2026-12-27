@@ -451,7 +451,13 @@ export function DiffView({
               <CopyIcon aria-hidden="true" />
             )}
           </Button>
-          <Badge variant={changeVariant(change.kind)}>{change.kind}</Badge>
+          <Badge variant={changeVariant(change.kind)}>
+            {change.kind === "ModeChanged"
+              ? "Mode changed"
+              : change.kind === "TypeChanged"
+                ? "Type changed"
+                : change.kind}
+          </Badge>
           {stats && (
             <span
               className="diff-line-counts"
@@ -544,7 +550,13 @@ export function DiffView({
         state.data &&
         (asset ? (
           <AssetReview
-            key={`${state.data.base}:${state.data.commit}`}
+            key={JSON.stringify([
+              repo.owner,
+              repo.name,
+              change.path_hex,
+              state.data.base,
+              state.data.commit,
+            ])}
             repo={repo}
             pathHex={change.path_hex}
             file={state.data}

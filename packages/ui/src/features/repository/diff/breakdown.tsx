@@ -2,6 +2,11 @@ import { useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import type { Change } from "@/lib/api";
 
+export function changeCategory(kind: string) {
+  // Mode and type changes are modifications in both the counts and filters.
+  return kind === "Added" || kind === "Deleted" ? kind : "Modified";
+}
+
 export function ChangeBreakdown({
   changes,
   selected,
@@ -16,8 +21,9 @@ export function ChangeBreakdown({
     let deleted = 0;
     let modified = 0;
     for (const file of changes) {
-      if (file.kind === "Added") added += 1;
-      else if (file.kind === "Deleted") deleted += 1;
+      const kind = changeCategory(file.kind);
+      if (kind === "Added") added += 1;
+      else if (kind === "Deleted") deleted += 1;
       else modified += 1;
     }
     return { added, modified, deleted };

@@ -8,6 +8,7 @@ import {
 import type { Change } from "@/lib/api";
 import { ListFilterIcon, XIcon } from "lucide-react";
 import { useMemo } from "react";
+import { changeCategory } from "./breakdown";
 import { reviewAsset } from "./asset-review";
 
 export interface ReviewFilters {
@@ -28,7 +29,7 @@ function extension(path: string) {
 export function matchesReviewFilters(file: Change, filters: ReviewFilters) {
   return (
     (!filters.assets || !!reviewAsset(file)) &&
-    (!filters.kind || file.kind === filters.kind) &&
+    (!filters.kind || changeCategory(file.kind) === filters.kind) &&
     (!filters.extensions?.length ||
       filters.extensions.includes(extension(file.path)))
   );

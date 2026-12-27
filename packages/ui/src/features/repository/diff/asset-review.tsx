@@ -17,7 +17,14 @@ import {
   AudioLinesIcon,
   FilmIcon,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+} from "react";
 import { storedContent } from "../files/content";
 import {
   MAX_PREVIEW_BYTES,
@@ -61,7 +68,7 @@ export type LoadedAsset = {
   label: Side["label"];
   size: number;
   src: string;
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
 };
 
 async function prepareSide(
@@ -190,15 +197,16 @@ function Preview({
   descriptor: PreviewDescriptor;
   name: string;
 }) {
+  const [loaded, setLoaded] = useState<LoadedAsset[]>();
   const [assets, setAssets] = useState<LoadedAsset[]>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const { owner, name: repository } = repo;
   const { mime } = descriptor;
   useEffect(() => {
+    if (loaded) return;
     const controller = new AbortController();
     const { signal } = controller;
-    const urls: string[] = [];
     queueMicrotask(async () => {
       if (signal.aborted) return;
       try {
@@ -208,7 +216,7 @@ function Preview({
             prepareSide({ owner, name: repository }, pathHex, side, signal),
           ),
         );
-        const loaded = await Promise.all(
+        const result = await Promise.all(
           prepared.map(async ({ label, size, url, text }) => {
             const bytes =
               text == null
@@ -224,14 +232,11 @@ function Preview({
                 reader.onerror = () => reject(reader.error);
                 reader.readAsDataURL(new Blob([bytes], { type: mime }));
               });
-            } else if (mime !== "application/pdf") {
-              src = URL.createObjectURL(new Blob([bytes], { type: mime }));
-              urls.push(src);
             }
             return { label, size, bytes, src };
           }),
         );
-        if (!signal.aborted) setAssets(loaded);
+        if (!signal.aborted) setLoaded(result);
       } catch (reason) {
         if (signal.aborted) return;
         controller.abort();
@@ -240,11 +245,26 @@ function Preview({
         );
       }
     });
-    return () => {
-      controller.abort();
-      urls.forEach((url) => URL.revokeObjectURL(url));
-    };
-  }, [attempt, owner, repository, pathHex, sides, mime]);
+    return () => controller.abort();
+  }, [attempt, owner, repository, pathHex, sides, mime, loaded]);
+
+  // Repository tabs preserve the commit-pinned bytes while hidden. Only the
+  // object URLs belong to the current visible lifetime of the preview.
+  useLayoutEffect(() => {
+    if (!loaded) return;
+    const urls: string[] = [];
+    setAssets(
+      loaded.map((asset) => {
+        if (asset.src || mime === "application/pdf") return asset;
+        const src = URL.createObjectURL(
+          new Blob([asset.bytes], { type: mime }),
+        );
+        urls.push(src);
+        return { ...asset, src };
+      }),
+    );
+    return () => urls.forEach((url) => URL.revokeObjectURL(url));
+  }, [loaded, mime]);
   if (error)
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 px-4 pb-3">

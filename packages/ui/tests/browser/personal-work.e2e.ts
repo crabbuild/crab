@@ -218,6 +218,20 @@ test("review queues remember pins and wake snoozed requests on the next PR updat
     }),
   );
   let updated = 1_700_000_000_000;
+  let head = "a".repeat(40);
+  let reads = 0;
+  let unavailable = false;
+  await page.route("**/api/repos/team/demo/pulls/*/reviews?**", (route) => {
+    expect(new URL(route.request().url()).searchParams.get("limit")).toBe("1");
+    expect(route.request().url()).toContain("/pulls/2/");
+    reads++;
+    if (unavailable)
+      return route.fulfill({
+        status: 503,
+        json: { error: { message: "Unavailable" } },
+      });
+    return route.fulfill({ json: { head_oid: head, items: [], next: null } });
+  });
   await page.route("**/api/personal-work?**", (route) =>
     route.fulfill({
       json: {
@@ -247,6 +261,7 @@ test("review queues remember pins and wake snoozed requests on the next PR updat
   await page.getByRole("button", { name: "Pin First" }).click();
   await page.reload();
   await expect(rows.first()).toContainText("First");
+  expect(reads).toBe(0);
   await page
     .getByRole("button", { name: "Snooze until updated Second" })
     .click();
@@ -259,8 +274,25 @@ test("review queues remember pins and wake snoozed requests on the next PR updat
   await page
     .getByRole("button", { name: "Snooze until updated Second" })
     .click();
+  await expect(rows).toHaveCount(1);
+  head = "b".repeat(40);
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Snoozed 0" })).toBeVisible();
+  expect(reads).toBe(4);
+  await page
+    .getByRole("button", { name: "Snooze until updated Second" })
+    .click();
+  await expect(rows).toHaveCount(1);
   updated += 1000;
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  expect(reads).toBe(5);
+  unavailable = true;
+  await page
+    .getByRole("button", { name: "Snooze until updated Second" })
+    .click();
+  await expect(page.getByText(/Could not check team\/demo#2/)).toBeVisible();
   await expect(rows).toHaveCount(2);
   await page.getByRole("button", { name: "Pinned 1" }).click();
   await expect(rows).toHaveCount(1);
