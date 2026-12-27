@@ -13,7 +13,7 @@ use std::{
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -37,6 +37,16 @@ use crate::{
 };
 
 type Answer = Result<Response, CatalogError>;
+
+// Axum's default query rejection is plain text. Iceberg clients expect an
+// error envelope even when decoding fails before the handler can run.
+pub(super) type Parameters<T> = Result<Query<T>, QueryRejection>;
+
+impl From<QueryRejection> for CatalogError {
+    fn from(_: QueryRejection) -> Self {
+        Self::BadRequest("Invalid Iceberg catalog query parameters".into())
+    }
+}
 
 /// The routes this catalog serves, as the configuration response lists
 /// them for clients that check before calling.
@@ -110,8 +120,9 @@ async fn credentials(
     catalog: &Catalog,
     metadata: &TableMetadata,
 ) -> Result<StorageCredential, CatalogError> {
+    let (repo, principal) = catalog.current_access().await?;
     let write = if catalog.branch().is_ok() {
-        match super::writable(&catalog.server, &catalog.principal, &catalog.repository).await {
+        match super::writable(&catalog.server, &principal, &repo).await {
             Ok(()) => true,
             Err(CatalogError::Forbidden(_)) => false,
             Err(error) => return Err(error),
@@ -121,8 +132,8 @@ async fn credentials(
     };
     let result = delegation::issue(
         &catalog.server,
-        &catalog.principal,
-        catalog.repository.id,
+        &principal,
+        repo.id,
         metadata.table_uuid,
         &metadata.location,
         write,
@@ -193,8 +204,9 @@ pub(super) struct ConfigQuery {
 pub(super) async fn config(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
-    Query(query): Query<ConfigQuery>,
+    parameters: Parameters<ConfigQuery>,
 ) -> Answer {
+    let Query(query) = parameters?;
     let _permit = server.iceberg.admit()?;
     let warehouse = query.warehouse.unwrap_or_default();
     let invalid = || {
@@ -240,8 +252,9 @@ pub(super) async fn list_namespaces(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(prefix): Path<String>,
-    Query(query): Query<pagination::Query>,
+    parameters: Parameters<pagination::Query>,
 ) -> Answer {
+    let Query(query) = parameters?;
     let _permit = server.iceberg.admit()?;
     let parent = query
         .parent
@@ -385,8 +398,9 @@ pub(super) async fn list_tables(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((prefix, namespace)): Path<(String, String)>,
-    Query(query): Query<pagination::Query>,
+    parameters: Parameters<pagination::Query>,
 ) -> Answer {
+    let Query(query) = parameters?;
     let _permit = server.iceberg.admit()?;
     let namespace = Namespace::from_path(&namespace)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
@@ -606,18 +620,29 @@ pub(super) async fn commit_table(
     .into_response())
 }
 
-/// Drops the table's pointer from the branch. Its files stay in table
-/// storage, where other refs and history may still read them, with or
-/// without `purgeRequested`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct DropTableQuery {
+    #[serde(default)]
+    purge_requested: bool,
+}
+
+/// Removes only the branch pointer. Other Git revisions can still need the files.
 pub(super) async fn drop_table(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     key: Option<Extension<Key>>,
     Path((prefix, namespace, name)): Path<(String, String, String)>,
+    parameters: Parameters<DropTableQuery>,
 ) -> Answer {
     let _permit = server.iceberg.admit()?;
     let table = TableName::new(Namespace::from_path(&namespace)?, &name)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;
+    if parameters?.0.purge_requested {
+        return Err(CatalogError::BadRequest(
+            "Table purge is unsupported because Git history may retain files. Drop without purgeRequested to remove only the branch pointer.".into(),
+        ));
+    }
     catalog
         .publish(Change::DropTable(table), key.map(|Extension(key)| key))
         .await?;

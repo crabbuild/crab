@@ -674,6 +674,26 @@ async fn catalog_changes_publish_commits_on_the_warehouse_branch() {
     let (status, _) = call(&h, &key, Method::HEAD, &path, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let head = repo.ref_oid("refs/heads/dev").await.unwrap().unwrap();
+    for query in [
+        "purgeRequested=true",
+        "purgeRequested=bad",
+        "purgeRequested=false&purgeRequested=true",
+    ] {
+        let (status, error) =
+            call(&h, &key, Method::DELETE, &format!("{path}?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {error}");
+        assert_eq!(error["error"]["type"], "BadRequestException");
+    }
+    let (_, retained) = call(&h, &key, Method::GET, &path, None).await;
+    assert_eq!(retained["metadata-location"], appended_at);
+    assert_eq!(repo.ref_oid("refs/heads/dev").await.unwrap(), Some(head));
+
     let (status, _) = call(&h, &key, Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, missing) = call(&h, &key, Method::GET, &path, None).await;
@@ -721,11 +741,26 @@ async fn transactions_land_every_table_or_none() {
     let stale_refunds = append(&created[1], 1, Some(7));
     upload_manifests(&h, &s3, &key, &orders).await;
     upload_manifests(&h, &s3, &key, &stale_refunds).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let uuid = created[0]["metadata"]["table-uuid"].as_str().unwrap();
+    let metadata = repo.layout.table_path(&format!("{uuid}/metadata"));
+    let head = repo.ref_oid("refs/heads/dev").await.unwrap().unwrap();
+    let before = repo.store.list_prefix(&metadata).await.unwrap().len();
+    assert!(before > 0);
     let changes = json!({"table-changes": [orders, stale_refunds]});
     let (status, refused) = call(&h, &key, Method::POST, &transaction, Some(changes)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     let (_, loaded) = call(&h, &key, Method::GET, &format!("{tables}/orders"), None).await;
     assert_eq!(loaded["metadata-location"], created[0]["metadata-location"]);
+    assert_eq!(repo.ref_oid("refs/heads/dev").await.unwrap(), Some(head));
+    assert_eq!(
+        repo.store.list_prefix(&metadata).await.unwrap().len(),
+        before
+    );
 
     let changes = json!({"table-changes": [orders, append(&created[1], 1, None)]});
     let (status, body) = call(&h, &key, Method::POST, &transaction, Some(changes)).await;

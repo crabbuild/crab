@@ -4,12 +4,12 @@
 //! storage, and publishes its marker and pointer edits through native
 //! publication, so every policy that applies to a push applies to it. When
 //! another writer moves the branch first, the change is rebuilt on the new
-//! head, and a metadata file written for a table that did not move is
+//! head, and a metadata file prepared for a table that did not move is
 //! reused. A turn per branch keeps this process's catalog commits from racing
 //! each other.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -122,11 +122,16 @@ enum Action {
     Unchanged,
 }
 
-/// Metadata files this change wrote, by table and the metadata location it
-/// replaced, so an attempt rebuilt on a new head reuses a file whose table
-/// did not move.
-#[derive(Default)]
-struct Written(HashMap<(TableName, Option<String>), (Loaded, Action)>);
+// Keep only the latest attempt per table. Reuse its immutable metadata
+// after unrelated branch movement only if the base pointer still matches.
+type Prepared = BTreeMap<TableName, TableEdit>;
+
+struct TableEdit {
+    previous: Option<String>,
+    loaded: Loaded,
+    action: Action,
+    uploaded: bool,
+}
 
 /// A change's edits to the head's tree.
 #[derive(Default)]
@@ -168,6 +173,19 @@ pub(super) struct Built {
     pub(super) outcome: Outcome,
 }
 
+// Publication includes dependency verification inside Git receive. Keep
+// these timings separate so nested durations are never added together.
+pub(super) async fn timed<T, E>(
+    repository: Uuid,
+    phase: &'static str,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let start = std::time::Instant::now();
+    let result = work.await;
+    tracing::debug!(%repository, phase, elapsed_us = start.elapsed().as_micros(), success = result.is_ok(), "Iceberg publication timing");
+    result
+}
+
 impl Catalog {
     /// Publishes `change` as one commit on the catalog's branch.
     pub(super) async fn publish(
@@ -195,15 +213,21 @@ impl Catalog {
         expected: Option<ObjectId>,
     ) -> Result<Outcome, CatalogError> {
         let branch = self.branch()?.to_owned();
-        super::writable(&self.server, &self.principal, &self.repository).await?;
         let actor = crate::app::actor(&self.principal).map_err(|_| {
             CatalogError::Forbidden("Use an account to publish table changes".to_owned())
         })?;
-        let _turn = self
-            .server
-            .iceberg
-            .turn(self.repository.id, &branch)
-            .await?;
+        let repo = self.repository.id;
+        // Read-scoped requests must never queue behind a writer.
+        super::require_write_grant(&self.principal, repo)?;
+        let _turn = timed(repo, "branch_wait", self.server.iceberg.turn(repo, &branch)).await?;
+        let principal = self.current_writer().await?;
+        if matches!(change, Change::Maintain { .. })
+            && principal.write_role(repo) != Some(crate::RepositoryAccess::Admin)
+        {
+            return Err(CatalogError::Forbidden(
+                "The scheduling account needs current administrator access".into(),
+            ));
+        }
         let lease = GcFenceLease::acquire_writer(
             self.repository.store.inner(),
             self.repository.layout.repo_prefix(),
@@ -254,14 +278,14 @@ impl Catalog {
             self.repository.config.owner.clone(),
             self.repository.config.name.clone(),
         );
-        let mut written = Written::default();
+        let mut prepared = Prepared::default();
         if let Some(replay) = replay {
             return self
                 .publish_replayable(
                     replay,
                     &branch,
                     actor,
-                    self.build(&branch, expected, change, actor, &mut written),
+                    self.build(&branch, expected, change, actor, &mut prepared),
                 )
                 .await;
         }
@@ -269,7 +293,7 @@ impl Catalog {
         loop {
             attempt += 1;
             let built = self
-                .build(&branch, expected, change, actor, &mut written)
+                .build(&branch, expected, change, actor, &mut prepared)
                 .await
                 .map_err(unpublished)?;
             let Some(NewCommit { head, id, objects }) = built.commit else {
@@ -280,7 +304,7 @@ impl Catalog {
                 old: Some(head),
                 new: Some(id),
             };
-            match receive::publish_objects(
+            let publish = receive::publish_objects(
                 Arc::clone(&self.server),
                 self.principal.clone(),
                 key.clone(),
@@ -288,9 +312,8 @@ impl Catalog {
                 objects,
                 None,
                 None,
-            )
-            .await
-            {
+            );
+            match timed(self.repository.id, "publish", publish).await {
                 Ok(()) => return Ok(built.outcome),
                 Err(error) if error.branch_moved() && attempt < PUBLISH_ATTEMPTS => continue,
                 Err(error) => return Err(publication_failure(&error)),
@@ -305,7 +328,7 @@ impl Catalog {
         expected: Option<ObjectId>,
         change: &Change,
         actor: &Identity,
-        written: &mut Written,
+        prepared: &mut Prepared,
     ) -> Result<Built, CatalogError> {
         let cancellation = self.server.cancellation.child_token();
         let git = self
@@ -345,7 +368,14 @@ impl Catalog {
         )
         .await?;
         let built = async {
-            let (edit, outcome, message) = self.edit(&reader, change, written, now_ms).await?;
+            let (edit, outcome, message) = self.edit(&reader, change, prepared, now_ms).await?;
+            // Finish every table's requirements and updates first. A conflict
+            // on the last table must not leave uploads for the earlier ones.
+            for table in prepared.values_mut().filter(|table| !table.uploaded) {
+                let loaded = &table.loaded;
+                write_metadata(&self.repository, &loaded.location, &loaded.metadata).await?;
+                table.uploaded = true;
+            }
             let commit = commit(&reader, head, edit, actor, &message, now.as_secs()).await?;
             Ok(Built { commit, outcome })
         }
@@ -359,7 +389,7 @@ impl Catalog {
         &self,
         reader: &Reader,
         change: &Change,
-        written: &mut Written,
+        prepared: &mut Prepared,
         now_ms: i64,
     ) -> Result<(Edit, Outcome, String), Failure> {
         let mut edit = Edit::default();
@@ -374,7 +404,7 @@ impl Catalog {
                 }
                 if reader.marker(namespace).await?.is_some() {
                     return Err(CatalogError::AlreadyExists(format!(
-                        "Namespace {namespace} already exists"
+                        "Namespace already exists: {namespace}"
                     ))
                     .into());
                 }
@@ -444,17 +474,23 @@ impl Catalog {
             Change::CreateTable { table, request } => {
                 reader.vacant_name(table).await?;
                 let path = tree::pointer_path(table);
-                let key = (table.clone(), None);
-                let loaded = match written.0.get(&key) {
-                    Some((loaded, _)) => loaded.clone(),
+                let loaded = match prepared.get(table) {
+                    Some(edit) => edit.loaded.clone(),
                     None => {
                         let id = Uuid::now_v7();
                         let metadata =
                             TableMetadata::create(self.repository.id, id, request, now_ms)?;
                         let location = tree::next_metadata_location(self.repository.id, id, None);
-                        write_metadata(&self.repository, &location, &metadata).await?;
                         let loaded = Loaded { location, metadata };
-                        written.0.insert(key, (loaded.clone(), Action::Created));
+                        prepared.insert(
+                            table.clone(),
+                            TableEdit {
+                                previous: None,
+                                loaded: loaded.clone(),
+                                action: Action::Created,
+                                uploaded: false,
+                            },
+                        );
                         loaded
                     }
                 };
@@ -486,7 +522,7 @@ impl Catalog {
             }
             Change::Commit(commits) | Change::Transaction(commits) => {
                 let mut seen = BTreeSet::new();
-                let mut tables = Vec::with_capacity(commits.len());
+                let mut tables = Vec::new();
                 let mut actions = Vec::with_capacity(commits.len());
                 for commit in commits {
                     if !seen.insert(&commit.table) {
@@ -497,9 +533,11 @@ impl Catalog {
                         .into());
                     }
                     let (loaded, action) = self
-                        .commit_table(reader, commit, written, now_ms, &mut edit)
+                        .commit_table(reader, commit, prepared, now_ms, &mut edit)
                         .await?;
-                    tables.push(loaded);
+                    if matches!(change, Change::Commit(_)) {
+                        tables.push(loaded);
+                    }
                     actions.push((&commit.table, action));
                 }
                 let outcome = if matches!(change, Change::Transaction(_)) {
@@ -560,7 +598,7 @@ impl Catalog {
                             requirements: Vec::new(),
                             updates,
                         },
-                        written,
+                        prepared,
                         now_ms,
                         &mut edit,
                     )
@@ -601,7 +639,7 @@ impl Catalog {
                         max_ref_age_ms: policy.and_then(|v| v.max_ref_age_ms),
                     }],
                 };
-                self.commit_table(reader, &request, written, now_ms, &mut edit)
+                self.commit_table(reader, &request, prepared, now_ms, &mut edit)
                     .await?;
                 Ok((
                     edit,
@@ -612,9 +650,10 @@ impl Catalog {
             Change::DropTable(table) => {
                 let path = tree::pointer_path(table);
                 if reader.file(&path).await?.is_none() {
-                    return Err(
-                        CatalogError::NoSuchTable(format!("Table {table} does not exist")).into(),
-                    );
+                    return Err(CatalogError::NoSuchTable(format!(
+                        "Table does not exist: {table}"
+                    ))
+                    .into());
                 }
                 edit.remove(&path)?;
                 Ok((edit, Outcome::Done, format!("Drop Iceberg table {table}")))
@@ -625,7 +664,7 @@ impl Catalog {
             } => {
                 let source_path = tree::pointer_path(source);
                 let pointer = reader.file(&source_path).await?.ok_or_else(|| {
-                    CatalogError::NoSuchTable(format!("Table {source} does not exist"))
+                    CatalogError::NoSuchTable(format!("Table does not exist: {source}"))
                 })?;
                 reader.vacant_name(destination).await?;
                 let destination_path = tree::pointer_path(destination);
@@ -645,7 +684,7 @@ impl Catalog {
         &self,
         reader: &Reader,
         commit: &TableCommit,
-        written: &mut Written,
+        prepared: &mut Prepared,
         now_ms: i64,
         edit: &mut Edit,
     ) -> Result<(Loaded, Action), Failure> {
@@ -675,9 +714,10 @@ impl Catalog {
                     .iter()
                     .any(|requirement| matches!(requirement, Requirement::AssertCreate))
                 {
-                    return Err(
-                        CatalogError::NoSuchTable(format!("Table {table} does not exist")).into(),
-                    );
+                    return Err(CatalogError::NoSuchTable(format!(
+                        "Table does not exist: {table}"
+                    ))
+                    .into());
                 }
                 for requirement in &commit.requirements {
                     metadata::check(None, requirement)?;
@@ -697,12 +737,9 @@ impl Catalog {
                 )
             }
         };
-        let key = (
-            table.clone(),
-            previous.as_ref().map(|current| current.location.clone()),
-        );
-        if let Some((loaded, action)) = written.0.get(&key) {
-            let (loaded, action) = (loaded.clone(), action.clone());
+        let base = previous.as_ref().map(|current| current.location.clone());
+        if let Some(saved) = prepared.get(table).filter(|saved| saved.previous == base) {
+            let (loaded, action) = (saved.loaded.clone(), saved.action.clone());
             edit.put(
                 &path,
                 Pointer::new(loaded.metadata.table_uuid, loaded.location.clone()).to_bytes()?,
@@ -733,7 +770,6 @@ impl Catalog {
             }
             None => tree::next_metadata_location(repository, metadata.table_uuid, None),
         };
-        write_metadata(&self.repository, &location, &metadata).await?;
         let action = match (&previous, built.added.as_slice()) {
             (None, _) => Action::Created,
             (Some(_), []) => Action::Updated,
@@ -745,7 +781,15 @@ impl Catalog {
             ),
         };
         let loaded = Loaded { location, metadata };
-        written.0.insert(key, (loaded.clone(), action.clone()));
+        prepared.insert(
+            table.clone(),
+            TableEdit {
+                previous: base,
+                loaded: loaded.clone(),
+                action: action.clone(),
+                uploaded: false,
+            },
+        );
         edit.put(
             &path,
             Pointer::new(loaded.metadata.table_uuid, loaded.location.clone()).to_bytes()?,
