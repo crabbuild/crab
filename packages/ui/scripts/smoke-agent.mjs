@@ -1,0 +1,505 @@
+// Only the disposable Rust HTTP fixture supplies this origin and identity provider.
+import { chromium, expect } from "@playwright/test";
+
+const baseURL = process.argv[2];
+if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL))
+  throw new Error("Expected a loopback fixture");
+const browser = await chromium.launch();
+try {
+  const context = await browser.newContext({ baseURL });
+  const page = await context.newPage();
+  page.setDefaultTimeout(30000);
+  let idle;
+  const deleteConversation = async () => {
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.getByRole("button", { name: "Delete conversation" }).click();
+    await page.waitForURL("/team/private/agents");
+  };
+  // endpoint() can include an empty query. Match the pathname and
+  // prove Chromium lost the reply after the real write succeeded.
+  const loseReply = async (operation, submit) => {
+    const matches = (url) => url.pathname.endsWith("/" + operation);
+    await page.route(
+      matches,
+      async (route) => {
+        const response = await route.fetch();
+        expect(response.ok()).toBeTruthy();
+        if (operation === "resume") expect(response.status()).toBe(202);
+        await route.abort("failed");
+      },
+      { times: 1 },
+    );
+    await Promise.all([
+      page.waitForEvent(
+        "requestfailed",
+        (request) =>
+          request.method() === "POST" && matches(new URL(request.url())),
+      ),
+      submit.click(),
+    ]);
+  };
+  const send = () =>
+    page.getByRole("button", { name: "Send question" }).click();
+  await page.goto("/auth/login?return_to=%2Fteam%2Fprivate");
+  const investigate = process.argv[3] === "failure";
+  const recover = process.argv[3] === "recover";
+  const fromIssue = process.argv[3] === "issue";
+  if (fromIssue) {
+    await page.goto("/team/private/issues/1");
+    await page.getByRole("link", { name: "Implement with Agent" }).click();
+    await expect(
+      page.getByRole("link", { name: "Issue #1 · version 1" }),
+    ).toBeVisible();
+    const preview = page.getByRole("region", { name: "Selected issue" });
+    await expect(preview).toContainText("Validation message missing");
+    await expect(preview).toContainText(
+      "Repair the asset and cover the regression.",
+    );
+  } else if (investigate) {
+    await page.goto("/team/private/pull/1");
+    await page.getByRole("link", { name: /Tested merge/ }).click();
+    await page.getByRole("button", { name: "Jump to failure" }).click();
+    await expect(
+      page.getByText("missing validation", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("[redacted]", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("withheld output", { exact: true }),
+    ).toHaveCount(0);
+    await page.getByRole("link", { name: "Investigate failure" }).click();
+    await expect(page.getByText(/PR #1 tested merge/)).toBeVisible();
+  } else if (process.argv[3] === "file") {
+    await page.goto("/team/private/blob/main/asset");
+    await page.getByRole("link", { name: "Ask about file" }).click();
+    await page.getByLabel("Through line").fill("101");
+    await expect(
+      page.getByRole("button", { name: "Send question" }),
+    ).toBeDisabled();
+    await page.getByLabel("Through line").fill("1");
+  } else {
+    await page.getByRole("link", { name: "Agents", exact: true }).click();
+  }
+  if (process.argv[3] === "preview") {
+    await page.getByRole("link", { name: /Show one failed check/ }).click();
+    await page.getByRole("button", { name: "Preview app" }).click();
+    const remote = page.getByRole("button", {
+      name: "Interact with remote application",
+    });
+    const pixel = () =>
+      page.getByAltText("Remote browser view").evaluate(async (image) => {
+        await image.decode();
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.drawImage(image, 0, 0);
+        // Sample the background below the label so font rasterization cannot affect the result.
+        const [, green, blue] = ctx.getImageData(200, 100, 1, 1).data;
+        return [
+          image.naturalWidth,
+          image.naturalHeight,
+          green > 240,
+          blue > 240,
+        ];
+      });
+    const control = () =>
+      page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" && r.url().includes("/previews/"),
+      );
+    const opened = control();
+    await page.getByRole("button", { name: "Run in offline browser" }).click();
+    const view = await opened;
+    expect(view.status()).toBe(202);
+    await expect(remote).toBeVisible({ timeout: 50000 });
+    expect(await pixel()).toEqual([768, 480, false, true]);
+    const unchanged = await context.request.get(view.url(), {
+      params: { after: 0 },
+    });
+    expect(unchanged.status()).toBe(200);
+    expect(unchanged.headers()["cache-control"]).toContain("no-store");
+    expect(await unchanged.json()).toMatchObject({ step: 0, jpeg: null });
+    const anonymous = await browser.newContext();
+    try {
+      const denied = await anonymous.request.get(view.url(), {
+        maxRedirects: 0,
+      });
+      expect([401, 403, 404]).toContain(denied.status());
+    } finally {
+      await anonymous.close();
+    }
+    await remote.click();
+    await expect(page.getByText(/1\/12 clicks/)).toBeVisible();
+    expect(await pixel()).toEqual([768, 480, true, false]);
+    const closed = control();
+    await page.getByRole("button", { name: "Close live preview" }).click();
+    expect((await closed).status()).toBe(202);
+    const response = await context.request.get(view.url());
+    expect(response.status()).toBe(404);
+    await page.getByRole("button", { name: "Back to changes" }).click();
+    await page.getByLabel(/I reviewed/).check();
+    await loseReply(
+      "publish",
+      page.getByRole("button", { name: "Publish branch and open draft PR" }),
+    );
+    const pull = page.getByRole("link", { name: /Open pull request #1/ });
+    await expect(pull).toBeVisible({ timeout: 30000 });
+    await page.reload();
+    await expect(pull).toBeVisible();
+  } else if (process.argv[3] === "stop") {
+    await page.getByLabel("Question", { exact: true }).fill("Private question");
+    const connected = page.waitForResponse(
+      (r) =>
+        r.headers()["content-type"]?.includes("text/event-stream") && r.ok(),
+    );
+    await send();
+    await connected;
+    await expect(
+      page.getByText("Private question", { exact: true }).last(),
+    ).toBeVisible();
+    const other = await context.newPage();
+    await other.goto(page.url());
+    await other.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(
+      other.getByText("No private conversations yet."),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: /expired or access was revoked/ }),
+    ).toBeVisible({ timeout: 15000 });
+    await expect(
+      page.getByText("Private question", { exact: true }),
+    ).toHaveCount(0);
+    await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
+  } else if (process.argv[3] === "qualification") {
+    await page
+      .getByLabel("Question", { exact: true })
+      .fill(
+        "Use read_file once to read lines 2 through 2 of asset. Quote that line verbatim and cite the file and line. Do not use other tools.",
+      );
+    await send();
+    const answers = page.getByRole("article", { name: "Crab Agent answer" });
+    await expect(answers.first()).toContainText(/needle/i, { timeout: 110000 });
+    const source = page.getByRole("link", { name: "asset:2–2" });
+    await expect(source).toHaveAttribute(
+      "href",
+      /\/blob\/[a-f0-9]{40}\/asset#L2-L2$/,
+    );
+    await page.reload();
+    await page
+      .getByLabel("Follow-up", { exact: true })
+      .fill(
+        "Using the saved line, give just the word after 'and'. Use no tools.",
+      );
+    await send();
+    await expect(answers.nth(1)).toContainText(/thread/i, { timeout: 60000 });
+    await expect(page.getByLabel("Follow-up", { exact: true })).toBeVisible();
+    const id = new URL(page.url()).pathname.split("/").at(-1);
+    const path = "/api/repos/team/private/agents/sessions/" + id;
+    const [snapshot, history] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === path),
+      page.waitForResponse(
+        (r) => new URL(r.url()).pathname === path + "/events",
+      ),
+      page.reload(),
+    ]);
+    await expect(answers).toHaveCount(2);
+    expect(snapshot.ok()).toBeTruthy();
+    const { status, usage, revision } = await snapshot.json();
+    expect(status).toBe("completed");
+    expect(history.ok()).toBeTruthy();
+    const { events, next } = await history.json();
+    expect(next).toBe(revision);
+    const decisions = events.filter((event) => event.usage);
+    expect(decisions.map((e) => e.type)).toEqual([
+      "tool_call",
+      "assistant",
+      "assistant",
+    ]);
+    expect(decisions[0].tool).toBe("read_file");
+    for (const field of ["input", "output", "microusd"]) {
+      expect(usage[field]).toBeGreaterThan(0);
+      expect(usage[field]).toBe(
+        decisions.reduce((sum, event) => sum + event.usage[field], 0),
+      );
+    }
+    expect(usage.input).toBeLessThanOrEqual(16000);
+    expect(usage.output).toBeLessThanOrEqual(1024);
+    expect(usage.microusd).toBeLessThanOrEqual(10000);
+    console.log("Synthetic Ask usage", usage);
+  } else if (process.argv[3] === "question") {
+    await page.getByLabel("Question", { exact: true }).fill("Choose a view");
+    await send();
+    const submit = page.getByRole("button", { name: "Send answer" });
+    await expect(submit).toBeDisabled({ timeout: 30000 });
+    await page.reload();
+    await expect(page.getByText("Which view should I use?")).toBeVisible();
+    await expect(submit).toBeDisabled();
+    await page.getByRole("radio", { name: "Details" }).check();
+    await loseReply("resume", submit);
+    await page.getByRole("button", { name: "Check submission" }).click();
+    const result = page.getByText("Showing the detailed view.", {
+      exact: true,
+    });
+    await expect(result).toBeVisible({ timeout: 30000 });
+    await page.reload();
+    await expect(result).toBeVisible();
+    await expect(page.getByText("You chose Details")).toHaveCount(1);
+    await expect(submit).toHaveCount(0);
+  } else if (
+    process.argv[3] === "develop" ||
+    investigate ||
+    recover ||
+    fromIssue
+  ) {
+    let ask;
+    if (investigate) {
+      await page.getByLabel("Mode", { exact: true }).click();
+      await page.getByRole("option", { name: "Develop" }).click();
+    } else if (!fromIssue) {
+      await page
+        .getByLabel("Question", { exact: true })
+        .fill("Explain the repair");
+      await send();
+      const start = page.getByRole("link", {
+        name: "Develop from this answer",
+      });
+      await expect(start).toBeVisible({ timeout: 30000 });
+      ask = page.url();
+      await start.click();
+      await expect(
+        page.getByRole("region", { name: "Selected Ask answer" }),
+      ).toContainText("Repair the asset and add a regression test.");
+      await expect(page.getByLabel("Branch", { exact: true })).toBeDisabled();
+    }
+    const prompt = fromIssue
+      ? "Repair the selected issue"
+      : investigate
+        ? "Investigate failure"
+        : "Implement this repair";
+    await page.getByLabel("Development request", { exact: true }).fill(prompt);
+    const create = page.getByRole("button", { name: "Send request" });
+    if (ask) {
+      await expect(create).toBeDisabled();
+      await page.getByLabel(/Copy this answer/).check();
+      await loseReply("sessions", create);
+      await page.getByRole("button", { name: "Check submission" }).click();
+    } else if (fromIssue) {
+      const [request] = await Promise.all([
+        page.waitForRequest(
+          (r) =>
+            r.method() === "POST" &&
+            new URL(r.url()).pathname.endsWith("/agents/sessions"),
+        ),
+        create.click(),
+      ]);
+      expect(request.postDataJSON()).toMatchObject({
+        mode: "develop",
+        issue: 1,
+        issue_version: 1,
+        prompt,
+      });
+      expect(request.postData()).not.toContain("Repair the asset");
+    } else {
+      await create.click();
+    }
+    await expect(
+      page.getByText("Ready for review.", { exact: true }),
+    ).toBeVisible({ timeout: 30000 });
+    await page.reload();
+    if (ask) {
+      const develop = page.url();
+      expect(develop).not.toBe(ask);
+      await page.goto(ask);
+      await expect(
+        page.getByRole("link", { name: "Develop from this answer" }),
+      ).toBeVisible();
+      await deleteConversation();
+      await page.goto(develop);
+      await page.getByText("Answer copied from Ask").click();
+      await expect(
+        page.getByText("Repair the asset and add a regression test."),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Develop from this answer" }),
+      ).toHaveCount(0);
+    }
+    await expect(page.getByText("Repair asset", { exact: true })).toBeVisible({
+      timeout: 30000,
+    });
+    if (fromIssue) {
+      await page.getByText("Issue text the model can read").click();
+      await expect(
+        page.getByRole("region", { name: "Selected issue" }),
+      ).toContainText("Repair the asset and cover the regression.");
+      await expect(page.getByText(/Refs #1/)).toContainText("Proposed fix");
+    }
+    const submit = page.getByRole("button", {
+      name: "Publish branch and open draft PR",
+    });
+    await expect(submit).toBeDisabled();
+    await page.getByLabel(/I reviewed/).check();
+    if (recover) {
+      // Drop the request before admission. Neither checking nor reloading
+      // may silently start a write.
+      const isPublish = (url) => url.pathname.endsWith("/publish");
+      const attempts = [];
+      page.on("request", (request) => {
+        if (isPublish(new URL(request.url())))
+          attempts.push(request.postDataJSON());
+      });
+      await page.route(isPublish, (route) => route.abort("failed"), {
+        times: 1,
+      });
+      await submit.click();
+      await expect(page.getByText(/Reply lost/)).toBeVisible();
+      await page.reload();
+      await page.getByRole("button", { name: "Check publication" }).click();
+      const retry = page.getByRole("button", {
+        name: "Retry approved publication",
+      });
+      await expect(retry).toBeDisabled();
+      expect(attempts).toHaveLength(1);
+      await expect(page.getByText(/Published commit/)).toHaveCount(0);
+      await page.getByLabel(/I reviewed/).check();
+      const [interrupted] = await Promise.all([
+        page.waitForResponse((r) => isPublish(new URL(r.url()))),
+        retry.click(),
+      ]);
+      expect(interrupted.status()).toBe(503);
+      await page.reload();
+      await expect(page.getByText(/Published commit/)).toHaveCount(0);
+      await page.getByRole("button", { name: "Check publication" }).click();
+      await expect(
+        page.getByRole("link", { name: /Published commit/ }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: /Open pull request #/ }),
+      ).toHaveCount(0);
+      expect(attempts).toEqual([attempts[0], attempts[0]]);
+      const draft = page.getByRole("button", { name: "Retry draft PR" });
+      await expect(draft).toBeDisabled();
+      await page.getByLabel(/I reviewed/).check();
+      await loseReply("publish", draft);
+      expect(attempts).toEqual([attempts[0], attempts[0], attempts[0]]);
+    } else {
+      await loseReply("publish", submit);
+    }
+    const pull = page.getByRole("link", { name: /Open pull request #/ });
+    await expect(pull).toBeVisible({ timeout: 30000 });
+    const href = await pull.getAttribute("href");
+    await page.reload();
+    await expect(pull).toHaveAttribute("href", href);
+    await expect(
+      page.getByRole("link", { name: /Published commit/ }),
+    ).toBeVisible();
+    if (fromIssue) {
+      const response = await context.request.get(
+        "/api/repos/team/private/pulls/" + href.split("/").at(-1),
+      );
+      expect(response.ok()).toBeTruthy();
+      const detail = await response.json();
+      expect(detail.pull ?? detail).toMatchObject({
+        draft: true,
+        title: "Repair asset",
+        body: "Refs #1\n\nProposed fix",
+      });
+    } else if (investigate) {
+      await expect(pull).toHaveText("Open pull request #2");
+    } else {
+      const publishedSession = page.url();
+      await pull.click();
+      await page.getByRole("link", { name: /Files changed/ }).click();
+      await page.getByRole("link", { name: "Ask about changes" }).click();
+      await expect(
+        page.getByText(/Share up to 64 changed paths/),
+      ).toBeVisible();
+      await page
+        .getByLabel("Question", { exact: true })
+        .fill("Compare changes");
+      await send();
+      await expect(
+        page.getByText("Two files changed.", { exact: true }),
+      ).toBeVisible({ timeout: 30000 });
+      await deleteConversation();
+      await page.goto(publishedSession);
+      await expect(pull).toHaveAttribute("href", href);
+    }
+  } else {
+    await page.getByLabel("Question", { exact: true }).fill("Find the needle");
+    await send();
+    await page.waitForURL(/\/agents\/[a-f0-9-]+$/);
+    await expect(page.getByText("The needle is at asset line 2.")).toBeVisible({
+      timeout: 30000,
+    });
+    await expect(page.getByRole("link", { name: "asset:2–2" })).toHaveAttribute(
+      "href",
+      /\/blob\/[a-f0-9]{40}\/asset#L2-L2$/,
+    );
+    if (process.argv[3] === "file") {
+      const session = page.url();
+      await expect(page.getByRole("link", { name: "asset:1–1" })).toBeVisible();
+      await page.getByRole("link", { name: "asset:2–2" }).click();
+      await page.waitForURL(/#L2-L2$/);
+      await expect(
+        page.locator('[data-line="2"][data-code-symbol-target="true"]').first(),
+      ).toBeVisible({ timeout: 15000 });
+      await page.goto(session);
+    }
+    const id = new URL(page.url()).pathname.split("/").at(-1);
+    const path = "/api/repos/team/private/agents/sessions/" + id;
+    const [snapshot] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === path),
+      page.reload(),
+    ]);
+    const { last_seq, expires_ms } = await snapshot.json();
+    const followUp = page.getByLabel("Follow-up", { exact: true });
+    await followUp.fill("What is beside it?");
+    const cursors = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (url.pathname === path + "/events")
+        cursors.push(Number(url.searchParams.get("after")));
+    });
+    await send();
+    await expect(page.getByText("The thread is there too.")).toBeVisible({
+      timeout: 30000,
+    });
+    await expect(followUp).toBeVisible();
+    expect(cursors[0]).toBe(last_seq);
+    expect(cursors.every((after) => after >= last_seq)).toBeTruthy();
+
+    // Advance only a disposable reader's clock. The original tab still
+    // needs to delete this live session through the server.
+    const reader = await browser.newContext({
+      baseURL,
+      storageState: await context.storageState(),
+    });
+    try {
+      const copy = await reader.newPage();
+      await copy.clock.install();
+      await copy.goto(page.url());
+      const answer = copy.getByText("The thread is there too.");
+      await expect(answer).toBeVisible();
+      await copy.clock.fastForward(expires_ms - Date.now() + 2000);
+      await expect(copy.getByRole("alert")).toContainText("expired");
+      await expect(answer).toHaveCount(0);
+    } finally {
+      await reader.close();
+    }
+    idle = await context.newPage();
+    await idle.goto(page.url());
+    await expect(idle.getByLabel("Follow-up", { exact: true })).toBeVisible();
+  }
+  if (!["stop", "preview"].includes(process.argv[3])) {
+    await deleteConversation();
+    await expect(page.getByText("No private conversations yet.")).toBeVisible();
+    if (idle) {
+      await expect(idle.getByRole("alert")).toContainText("access was revoked");
+      await expect(idle.getByText("The thread is there too.")).toHaveCount(0);
+      await expect(idle.getByLabel("Follow-up", { exact: true })).toHaveCount(
+        0,
+      );
+    }
+  }
+} finally {
+  await browser.close();
+}

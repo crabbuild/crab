@@ -1,0 +1,1664 @@
+import { expect, test, type Page } from "@playwright/test";
+import { mockPullRequest } from "./pulls/fixture";
+import { expectNoAccessibilityViolations } from "./accessibility";
+import type { AgentEvent, AgentSessionView } from "@/lib/contracts";
+
+async function setup(page: Page) {
+  const { lifecycle } = await mockPullRequest(page);
+  const session = "01941d40-a8b2-74ee-b639-8d0671d97033";
+  const root = "/api/repos/team/project/agents";
+  const repo = {
+    id: lifecycle.repositoryId,
+    owner: "team",
+    name: "project",
+    description: "Private",
+    access: "write",
+    visibility: "private",
+    archived: false,
+    archive_version: 0,
+    can_admin: true,
+    protected_branches: [],
+    agent_enabled: true,
+    agent_review_context: true,
+  };
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        user: {
+          name: "Alice",
+          issuer: "https://issuer.test",
+          subject: "alice",
+        },
+        csrf: "fixture-csrf",
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [repo] } }),
+  );
+  return { lifecycle, session, root, repo };
+}
+
+function profiles(develop: boolean) {
+  return [
+    {
+      id: "pilot",
+      model_execution: true,
+      model: "deepseek-flash",
+      destination: "https://api.deepseek.com/chat/completions",
+      tools: develop
+        ? ["read_file", "edit_files", "run_command", "import_files"]
+        : ["read_file"],
+      retention: "Fixture retention",
+      limits: {
+        input_tokens: 16000,
+        output_tokens: 2048,
+        spend_microusd: 1000,
+        organization_spend_microusd: develop ? 25000000 : null,
+        organization_actor_spend_microusd: develop ? 5000000 : null,
+        tool_calls: 10,
+        queued_seconds: 600,
+        prompt_bytes: 16384,
+        page_bytes: 32768,
+      },
+    },
+  ];
+}
+
+test("investigating a PR failure binds the rendered attempt to its visible head", async ({
+  page,
+}) => {
+  const { lifecycle, session, root } = await setup(page);
+  const run = "**/api/repos/team/project/actions/runs/" + session;
+  const tested = "e".repeat(40);
+  const branch = "refs/heads/feature/docs";
+  const base = "a".repeat(40);
+  let queued = true;
+  await page.route(run + "?*", (route) =>
+    route.fulfill({
+      json: {
+        run: {
+          key: { run: session, attempt: 2 },
+          commit: tested,
+          reference: "refs/pull/1/merge",
+          path: ".github/workflows/ci.yml",
+          queued_ms: Date.now(),
+          source_expires_ms: Date.now() + 60000,
+          pull: {
+            number: 1,
+            base_oid: base,
+            head_oid: lifecycle.head,
+            head_ref: branch,
+            activity: queued
+              ? { merge_group: { publication: { prefix: tested } } }
+              : "opened",
+          },
+        },
+        execution_enabled: true,
+        status: "failure",
+        jobs: [
+          { id: "verify", state: "failure", runner: "ubuntu-24.04", needs: [] },
+        ],
+      },
+    }),
+  );
+  await page.route(run + "/jobs/verify/logs?*", (route) =>
+    route.fulfill({
+      json: {
+        cursor: 1,
+        next: 2,
+        complete: true,
+        eof: true,
+        steps: [[1, 1]],
+        step: {
+          index: 1,
+          part: 0,
+          stdout: { lines: ["missing validation", "[redacted]"] },
+          stderr: { lines: [] },
+          exit: 7,
+          partial: false,
+        },
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/capabilities",
+    (route) => route.fulfill({ json: { profiles: profiles(true) } }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/sessions",
+    (route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ json: [] })
+        : route.fulfill({
+            status: 409,
+            headers: { "x-crab-write-outcome": "rejected" },
+          }),
+  );
+  const link = page.getByRole("link", { name: "Investigate failure" });
+  await page.goto(
+    "/team/project/actions/runs/" + session + "?attempt=2&job=verify&cursor=1",
+  );
+  await expect(
+    page.getByText("missing validation", { exact: true }),
+  ).toBeVisible();
+  await expect(link).toHaveCount(0);
+  queued = false;
+  await page.reload();
+  await link.click();
+  await expect(page.getByText(/PR #1 tested merge/)).toContainText(tested);
+  expect(page.url()).not.toContain("validation");
+  await page
+    .getByLabel("Question", { exact: true })
+    .fill("Explain this failure");
+  const request = page.waitForRequest(
+    (r) =>
+      r.method() === "POST" && new URL(r.url()).pathname === root + "/sessions",
+  );
+  await page.getByRole("button", { name: "Send question" }).click();
+  const input = (await request).postDataJSON();
+  expect(input.branch).toBe(branch);
+  expect(input.expected_head).toBe(lifecycle.head);
+  expect(input.selection).toEqual({
+    kind: "failure",
+    run: session,
+    attempt: 2,
+    job: "verify",
+    cursor: 1,
+    comparison: { pull: 1, base, tested },
+  });
+  await expect(page.getByRole("alert")).toContainText(
+    "The branch or conversation changed",
+  );
+});
+
+test("a stale or withheld issue blocks disclosure without hiding submission recovery", async ({
+  page,
+}) => {
+  const { root } = await setup(page);
+  const source = {
+    number: 1,
+    version: 4,
+    title: "Fix validation",
+    body: "Private test case",
+    truncated: false,
+  };
+  let state: "withheld" | "mismatch" | "ready" | "changed" = "withheld";
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname.startsWith(root),
+    (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname.slice(root.length);
+      if (path === "/capabilities")
+        return route.fulfill({ json: { profiles: profiles(true) } });
+      if (path === "/issues/1") {
+        if (state === "changed")
+          return route.fulfill({ status: 409, json: {} });
+        if (state === "withheld")
+          return route.fulfill({
+            contentType: "application/json",
+            body: "null",
+          });
+        return route.fulfill({
+          json: state === "ready" ? source : { ...source, version: 5 },
+        });
+      }
+      if (path === "/sessions" && request.method() === "GET")
+        return route.fulfill({ json: [] });
+      if (path === "/sessions" && request.method() === "POST") {
+        writes++;
+        expect(request.postDataJSON()).toMatchObject({
+          issue: 1,
+          issue_version: 4,
+        });
+        state = "changed";
+        if (writes === 2) return route.abort("failed");
+        return route.fulfill({
+          status: 409,
+          headers: { "x-crab-write-outcome": "rejected" },
+          json: {},
+        });
+      }
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto(
+    "/team/project/agents?mode=develop&from_issue=1&issue_version=4",
+  );
+  const send = page.getByRole("button", { name: "Send request" });
+  const prompt = page.getByLabel("Development request", { exact: true });
+  await expect(page.getByText(/Crab withheld this issue/)).toBeVisible();
+  await prompt.fill("Fix the issue");
+  await prompt.press("Control+Enter");
+  await expect(send).toBeDisabled();
+  state = "mismatch";
+  await page.reload();
+  await expect(page.getByText(/Could not verify this issue/)).toBeVisible();
+  await expect(page.getByText(source.body)).toHaveCount(0);
+  expect(writes).toBe(0);
+  state = "ready";
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.getByText(source.body)).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await prompt.fill("Fix the issue");
+  await send.click();
+  await expect(page.getByText(/The issue changed. Reopen/)).toBeVisible();
+  await expect(page.getByText(source.body)).toHaveCount(0);
+  await expect(prompt).toHaveValue("Fix the issue");
+  await expect(send).toBeDisabled();
+  const check = page.getByRole("button", { name: "Check submission" });
+  await expect(check).toHaveCount(0);
+  expect(writes).toBe(1);
+  state = "ready";
+  await page.reload();
+  await prompt.fill("Fix the issue");
+  await send.click();
+  await expect(check).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(/The issue changed. Reopen/)).toBeVisible();
+  await expect(check).toBeVisible();
+  expect(writes).toBe(2);
+  expect(
+    await page.evaluate(() => JSON.stringify(sessionStorage)),
+  ).not.toContain(source.body);
+});
+
+for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
+  test(
+    scenario === "interrupted"
+      ? "an unknown command exit waits for explicit resume and recovers a lost resume reply"
+      : scenario === "publish"
+        ? "checking a published branch recovers the draft even after the base moves"
+        : scenario === "retryDraft"
+          ? "an unconfirmed draft requires a receipt check and explicit retry with the same approval"
+          : "a lost Ask reply recovers by ID and a committed answer continues at its revision",
+    async ({ page }) => {
+      const develop = scenario !== "ask";
+      const interrupted = scenario === "interrupted";
+      const { lifecycle, session, root, repo } = await setup(page);
+      const events: AgentEvent[] = [];
+      const usage = { input: 15, output: 6, microusd: 3 };
+      let detail: AgentSessionView | undefined;
+      let requests = 0;
+      let approval: string | undefined;
+      let previewUnavailable = false;
+      let published = false;
+      let checks = 0;
+      let writes = 0;
+      const cursors: number[] = [];
+      let missingPage = !develop;
+      let unavailable = false;
+      let draining = false;
+      let original = "";
+      let images = 0;
+      await page.route("https://image.invalid/**", (route) => {
+        images++;
+        return route.abort();
+      });
+      await page.route(
+        (url) => url.pathname.startsWith(root),
+        (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const path = url.pathname.slice(root.length);
+          const json = (body: unknown, status = 200) =>
+            route.fulfill({ status, json: body });
+          if (req.method() !== "GET") {
+            expect(req.headers()["x-csrf-token"]).toEqual("fixture-csrf");
+            expect(req.headers()["x-crab-repository-id"]).toEqual(repo.id);
+          }
+          if (path === "/issues/3") {
+            expect(url.searchParams.get("version")).toBe("7");
+            if (previewUnavailable) return json({}, 503);
+            if (approval) return json({}, 409);
+            expect(req.headers()["x-crab-repository-id"]).toBe(repo.id);
+            return json({
+              number: 3,
+              version: 7,
+              title: "Fix the message",
+              body: 'Validation <img src="https://image.invalid/issue">',
+              truncated: true,
+            });
+          }
+          if (path === "/admin/sessions/" + session + "/cancel") {
+            expect(req.method()).toBe("POST");
+            return route.fulfill({ status: 202 });
+          }
+          if (path === "/capabilities")
+            return json({
+              disabled_reason: draining ? "draining" : null,
+              profiles: profiles(develop),
+            });
+          if (path === "/sessions" && req.method() === "GET")
+            return json(detail ? [detail] : []);
+          if (path === "/sessions" && req.method() === "POST") {
+            requests++;
+            const input = req.postDataJSON();
+            expect(input.branch).toEqual("refs/heads/main");
+            expect(input.mode).toBe(develop ? "develop" : "ask");
+            expect(input.issue).toBe(3);
+            expect(input.issue_version).toBe(7);
+            expect(input.selection).toEqual(
+              interrupted
+                ? { kind: "comparison", pull: 2, base: "b".repeat(40) }
+                : develop
+                  ? {
+                      kind: "review",
+                      pull: 2,
+                      thread: 1,
+                      version: 4,
+                      base: "b".repeat(40),
+                    }
+                  : {
+                      kind: "failure",
+                      run: session,
+                      attempt: 2,
+                      job: "test",
+                      cursor: 7,
+                    },
+            );
+            original = input.request_id;
+            const revision = interrupted ? 6 : develop ? 12 : 4;
+            detail = {
+              session_id: session,
+              status: interrupted ? "interrupted" : "completed",
+              source: {
+                develop,
+                branch: input.branch,
+                commit: input.expected_head,
+                issue: 3,
+                issue_version: 7,
+              },
+              title: input.prompt,
+              profile: "pilot",
+              model_execution: true,
+              revision,
+              last_seq: revision,
+              resumable: interrupted,
+              usage,
+              updated_ms: Date.now(),
+              expires_ms: Date.now() + 600000,
+            };
+            events.push(
+              {
+                type: "user",
+                request_id: original,
+                seq: 1,
+                text: input.prompt,
+              },
+              {
+                type: "tool_result",
+                seq: 2,
+                sources: [
+                  {
+                    label: "src/code.ts:7",
+                    url:
+                      "/team/project/blob/" +
+                      input.expected_head +
+                      "/src/code.ts#L7",
+                  },
+                ],
+                truncated: false,
+                omitted: null,
+              },
+              interrupted
+                ? { type: "reserved", seq: 3, maximum: usage }
+                : {
+                    type: "assistant",
+                    text: "**Found the source** ![image](https://image.invalid/a) <img src='https://image.invalid/b'>",
+                    seq: 3,
+                    usage,
+                  },
+              ...(develop
+                ? ([
+                    {
+                      type: "command_call",
+                      seq: 4,
+                      revision: 0,
+                      command: "npm test",
+                      usage,
+                    },
+                    {
+                      type: "command_result",
+                      seq: 5,
+                      revision: 0,
+                      exit: interrupted ? null : 7,
+                      outputs: [],
+                      output: interrupted
+                        ? null
+                        : "<img src='https://image.invalid/command'>",
+                      truncated: !interrupted,
+                      timeout: false,
+                      omitted: interrupted ? "command_unknown" : null,
+                    },
+                  ] satisfies AgentEvent[])
+                : []),
+            );
+            if (interrupted)
+              events.push({
+                type: "interrupted",
+                seq: 6,
+                reason: "command_unknown",
+              });
+            else if (develop)
+              events.push(
+                {
+                  type: "command_call",
+                  seq: 6,
+                  command: "npm run format",
+                  revision: 0,
+                  usage,
+                },
+                {
+                  type: "command_result",
+                  seq: 7,
+                  exit: 0,
+                  revision: 0,
+                  outputs: ["src/code.ts", "temp.ts"],
+                  output: null,
+                  timeout: false,
+                  truncated: false,
+                  omitted: null,
+                },
+                { type: "tool_call", seq: 8, tool: "import_files", usage },
+                {
+                  type: "workspace",
+                  seq: 9,
+                  revision: 1,
+                  imported: ["src/code.ts"],
+                },
+                {
+                  type: "command_call",
+                  seq: 10,
+                  command: "npm test",
+                  revision: 1,
+                  usage,
+                },
+                {
+                  type: "command_result",
+                  seq: 11,
+                  revision: 1,
+                  exit: 1,
+                  outputs: [],
+                  output: null,
+                  timeout: false,
+                  truncated: false,
+                  omitted: null,
+                },
+              );
+            if (!interrupted) events.push({ type: "completed", seq: revision });
+            return route.abort("failed");
+          }
+          if (path === "/submissions/" + original)
+            return json({ session_id: session, request_id: original });
+          if (path === "/sessions/" + session && req.method() === "DELETE") {
+            detail = undefined;
+            return route.fulfill({ status: 204 });
+          }
+          if (path === "/sessions/" + session)
+            return unavailable ? json({}, 503) : json(detail);
+          if (path.endsWith("/resume") && detail) {
+            requests++;
+            const input = req.postDataJSON();
+            expect(input).toEqual({
+              revision: 6,
+              request_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+            });
+            expect(input.request_id).not.toBe(original);
+            events.push(
+              { type: "resumed", seq: 7, request_id: input.request_id },
+              { type: "reserved", seq: 8, maximum: usage },
+              {
+                type: "assistant",
+                seq: 9,
+                text: "The test outcome is unknown.",
+                usage,
+              },
+              { type: "completed", seq: 10 },
+            );
+            detail = {
+              ...detail,
+              status: "completed",
+              resumable: false,
+              revision: 10,
+              last_seq: 10,
+            };
+            return route.abort("failed");
+          }
+          if (path.endsWith("/changes") && interrupted)
+            return json({
+              revision: detail?.revision,
+              workspace_revision: 0,
+              files: [],
+              proposal: null,
+              request_id: null,
+            });
+          if (path.endsWith("/changes"))
+            return json({
+              revision: 12,
+              workspace_revision: 1,
+              digest: "reviewed",
+              branch: "agents/" + session,
+              current_head:
+                approval && scenario === "publish"
+                  ? "c".repeat(40)
+                  : detail?.source.commit,
+              files: [
+                {
+                  path: "src/code.ts",
+                  expected_blob: "a".repeat(40),
+                  mode: 33188,
+                  before: "old",
+                  after: "changed",
+                },
+              ],
+              proposal: {
+                revision: 1,
+                message: "fix",
+                title: "Repair code",
+                body: "Human review required",
+              },
+              request_id: approval ?? null,
+              commit: approval ? "b".repeat(40) : null,
+              pull: published ? 42 : null,
+            });
+          if (path.endsWith("/publish/check")) {
+            checks++;
+            expect(req.postDataJSON()).toEqual({
+              request_id: approval,
+              revision: 12,
+              digest: "reviewed",
+            });
+            published = scenario === "publish";
+            return json({
+              commit: "b".repeat(40),
+              pull: published ? 42 : null,
+            });
+          }
+          if (path.endsWith("/publish")) {
+            writes++;
+            const input = req.postDataJSON();
+            expect(input.digest).toBe("reviewed");
+            expect(input.revision).toBe(12);
+            if (!approval) {
+              approval = input.request_id;
+              return route.abort("failed");
+            }
+            expect(input.request_id).toBe(approval);
+            published = true;
+            return json({ pull: 42, commit: "b".repeat(40) });
+          }
+          if (path.endsWith("/turns")) {
+            const input = req.postDataJSON();
+            expect(input.revision).toBe(4);
+            requests++;
+            events.push(
+              {
+                seq: 5,
+                type: "user",
+                text: input.prompt,
+                request_id: input.request_id,
+              },
+              { seq: 6, type: "assistant", text: "It runs once.", usage },
+              { seq: 7, type: "completed" },
+            );
+            if (detail) detail = { ...detail, revision: 7, last_seq: 7 };
+            return json({ session_id: session, revision: 5 }, 202);
+          }
+          if (path.endsWith("/events")) {
+            if (req.headers().accept === "application/json") {
+              const after = Number(url.searchParams.get("after"));
+              cursors.push(after);
+              if (after === 2 && missingPage) {
+                missingPage = false;
+                return json({}, 503);
+              }
+              const page = events.slice(after, after + 2);
+              return json({
+                events: page,
+                next: after + page.length,
+                last_seq: events.length,
+              });
+            }
+            expect(req.headers().accept).toBe("text/event-stream");
+            return route.fulfill({
+              contentType: "text/event-stream",
+              body: events
+                .slice(Number(url.searchParams.get("after")))
+                .map(
+                  (e) =>
+                    "id: " + e.seq + "\ndata: " + JSON.stringify(e) + "\n\n",
+                )
+                .join(""),
+            });
+          }
+          return route.fulfill({ status: 404 });
+        },
+      );
+      if (interrupted) {
+        await page.goto("/team/project/pull/1/files");
+        const link = page.getByRole("link", { name: "Ask about changes" });
+        await expect(link).toBeVisible();
+        const url = new URL(
+          await link.evaluate((a: HTMLAnchorElement) => a.href),
+        );
+        expect(url.pathname).toBe("/team/project/agents");
+        expect(url.searchParams.get("from_comparison")).toBe("1");
+        expect(url.searchParams.get("at")).toBe(lifecycle.head);
+        expect(url.searchParams.get("from_branch")).toBe(
+          "refs/heads/feature/docs",
+        );
+      }
+      const from = interrupted
+        ? "from_comparison=2&review_base=" + "b".repeat(40)
+        : develop
+          ? "from_pull=2&thread=1&version=4&review_base=" + "b".repeat(40)
+          : "from_run=" + session + "&job=test&attempt=2&cursor=7";
+      const href =
+        "/team/project/agents?from_issue=3&issue_version=7&" +
+        from +
+        "&from_branch=refs%2Fheads%2Fmain&at=";
+      await page.goto(href + "c".repeat(40));
+      await expect(page.getByText(/The branch changed/)).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Send question" }),
+      ).toHaveCount(0);
+      await page.goto(href + "a".repeat(40));
+      await expect(
+        page.getByText(
+          interrupted
+            ? /Share up to 64 changed paths/
+            : develop
+              ? /Share the published comment/
+              : /Share rendered output/,
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Agents", exact: true }),
+      ).toHaveAttribute("aria-current", "page");
+      await expect(page.getByText(/Fixture retention/)).toBeVisible();
+      const shared = page.getByText(/Shared across this organization/);
+      if (develop) {
+        await expect(shared).toContainText(
+          "$25.000000 total · $5.000000 per person",
+        );
+      } else {
+        await expect(shared).toHaveCount(0);
+      }
+      const selection = page.getByRole("region", { name: "Selected issue" });
+      await expect(selection).toContainText("Fix the message");
+      await expect(selection).toContainText("Validation <img");
+      await expect(selection).toContainText("Only this excerpt");
+      await expect(selection.locator("img")).toHaveCount(0);
+      await expect(page.getByText("Issue #3 · version 7")).toBeVisible();
+      if (develop) {
+        await page.getByLabel("Mode", { exact: true }).click();
+        await page
+          .getByRole("option", { name: "Implement with Agent" })
+          .click();
+      }
+      await page
+        .getByLabel(develop ? "Development request" : "Question", {
+          exact: true,
+        })
+        .fill("Find my private code");
+      await page
+        .getByRole("button", {
+          name: develop ? "Send request" : "Send question",
+        })
+        .click();
+      await expect(
+        page.getByRole("button", { name: "Check submission" }),
+      ).toBeVisible();
+      expect(
+        await page.evaluate(() => JSON.stringify(sessionStorage)),
+      ).not.toContain("private code");
+      await page.reload();
+      await page.getByRole("button", { name: "Check submission" }).click();
+      await expect(page).toHaveURL(new RegExp("/agents/" + session + "$"));
+      if (!develop) {
+        await expect(page.getByRole("alert")).toContainText(
+          "Private history is unavailable",
+        );
+        await expect(
+          page.getByRole("link", { name: "src/code.ts:7" }),
+        ).toHaveCount(0);
+        await expect(page.getByLabel("Follow-up")).toHaveCount(0);
+        unavailable = true;
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        await expect(page.getByRole("alert")).toContainText(
+          "Conversation status is temporarily unavailable",
+        );
+        unavailable = false;
+        draining = true;
+        await page.getByRole("button", { name: "Reconnect" }).click();
+        await expect(
+          page.getByText(/New conversations are paused/),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("link", { name: "New", exact: true }),
+        ).toHaveCount(0);
+        expect(requests).toBe(1);
+      }
+      if (!interrupted)
+        await expect(
+          page.getByText("Found the source", { exact: true }),
+        ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "src/code.ts:7" }),
+      ).toHaveAttribute("href", /\/src\/code.ts#L7$/);
+      if (interrupted) {
+        await expect(page.getByText("No confirmed exit")).toBeVisible();
+        await expect(
+          page.getByText(/retired without a confirmed result/),
+        ).toBeVisible();
+        await expect(page.getByLabel("Follow-up")).toHaveCount(0);
+        const resume = page.getByRole("button", {
+          name: "Resume from checkpoint",
+        });
+        await expect(resume).toBeVisible();
+        expect(requests).toBe(1);
+        await resume.click();
+        await page.getByRole("button", { name: "Check submission" }).click();
+        await expect(page.getByText("Resumed from checkpoint")).toBeVisible();
+        await expect(
+          page.getByText("The test outcome is unknown."),
+        ).toBeVisible();
+        await expect(resume).toHaveCount(0);
+        await expect(
+          page.getByRole("region", { name: "Command result" }),
+        ).toHaveCount(1);
+        expect(requests).toBe(2);
+        return;
+      }
+      if (develop) {
+        await expect(page.getByText("Repair code")).toBeVisible();
+        const button = page.getByRole("button", {
+          name: "Publish branch and open draft PR",
+        });
+        await expect(page.getByText("npm test", { exact: true })).toHaveCount(
+          2,
+        );
+        await expect(
+          page.getByText("Offline commands at revision 1 · Exit 1", {
+            exact: true,
+          }),
+        ).toBeVisible();
+        const results = page.getByRole("region", { name: "Command result" });
+        await expect(results.nth(1)).toContainText(
+          "Captured for possible import · src/code.ts, temp.ts",
+        );
+        await expect(
+          page.getByText("Saved workspace revision 1 · Imported src/code.ts", {
+            exact: true,
+          }),
+        ).toBeVisible();
+        const result = results.first();
+        await expect(result).toContainText("Exit 7");
+        await expect(result).toContainText("Truncated");
+        await expect(result).toContainText("Outdated result");
+        await expect(result).toContainText("<img src=");
+        await expect(result.locator("img")).toHaveCount(0);
+        await expect(button).toBeDisabled();
+        if (scenario === "retryDraft") {
+          previewUnavailable = true;
+          await page.reload();
+          await expect(
+            page.getByText(/Could not verify this issue/),
+          ).toBeVisible();
+          await expect(page.getByLabel(/I reviewed/)).toBeDisabled();
+          expect(writes).toBe(0);
+          previewUnavailable = false;
+          await page
+            .getByRole("button", { name: "Retry", exact: true })
+            .click();
+        }
+        await page.getByLabel(/I reviewed/).check();
+        await button.click();
+        await expect(page.getByText(/Published commit/)).toBeVisible();
+        await page.reload();
+        const check = page.getByRole("button", { name: "Check publication" });
+        const retry = page.getByRole("button", { name: "Retry draft PR" });
+        await expect(check).toBeVisible();
+        await expect(page.getByText(/The issue changed. Reopen/)).toBeVisible();
+        await expect(page.getByLabel(/I reviewed/)).toHaveCount(0);
+        await expect(retry).toHaveCount(0);
+        expect(checks).toBe(0);
+        expect(writes).toBe(1);
+        if (scenario === "publish") {
+          await expect(
+            page.getByRole("link", {
+              name: "Review current branch comparison",
+            }),
+          ).toHaveAttribute(
+            "href",
+            "/team/project/compare/main...agents%2F" + session,
+          );
+        }
+        await check.click();
+        if (scenario === "retryDraft") {
+          await expect(retry).toBeDisabled();
+          expect(writes).toBe(1);
+          await page.getByLabel(/I reviewed/).check();
+          await retry.click();
+        }
+        await expect(
+          page.getByRole("link", { name: "Open pull request #42" }),
+        ).toHaveAttribute("href", "/team/project/pull/42");
+        expect(checks).toBe(1);
+        expect(writes).toBe(scenario === "publish" ? 1 : 2);
+        await expect(page.getByLabel("Follow-up")).toHaveCount(0);
+        return;
+      }
+      await expectNoAccessibilityViolations(page);
+      expect(requests).toBe(1);
+      cursors.length = 0;
+      await page.getByLabel("Follow-up", { exact: true }).fill("How often?");
+      await page.getByRole("button", { name: "Send question" }).click();
+      await expect(page.getByText("It runs once.")).toBeVisible();
+      await expect.poll(() => cursors).toEqual([4, 6]);
+      await page.setViewportSize({ width: 375, height: 740 });
+      await expect(
+        page.getByRole("link", { name: "All conversations" }),
+      ).toBeVisible();
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      ).toBe(true);
+      expect(images).toBe(0);
+      expect(requests).toBe(2);
+      await page.getByRole("button", { name: "Delete", exact: true }).click();
+      await page.getByRole("button", { name: "Delete conversation" }).click();
+      await expect(
+        page.getByText("No private conversations yet."),
+      ).toBeVisible();
+      await expect(
+        page.getByText(/New conversations are paused/),
+      ).toBeVisible();
+      await expect(page.getByLabel("Question", { exact: true })).toHaveCount(0);
+      await page.getByText("Stop a session by ID").click();
+      await page.getByLabel("Session ID", { exact: true }).fill(session);
+      page.once("dialog", (dialog) => dialog.accept());
+      await page
+        .getByRole("button", { name: "Stop session", exact: true })
+        .click();
+      await expect(page.getByText(/Stop request accepted/)).toBeVisible();
+      await expect(page.getByText("Find my private code")).toHaveCount(0);
+    },
+  );
+
+async function previewSession(page: Page, browserPreview = false) {
+  const { root, session, lifecycle } = await setup(page);
+  const usage = { input: 410, output: 125, microusd: 32 };
+  const command = "npm test";
+  const events: AgentEvent[] = [
+    {
+      seq: 1,
+      type: "user",
+      request_id: session,
+      text: "Add a filter to the project list.",
+    },
+    { seq: 2, type: "command_call", revision: 1, command, usage },
+    {
+      seq: 3,
+      type: "command_result",
+      revision: 1,
+      exit: 0,
+      outputs: [],
+      output: "Passed\n".repeat(24),
+      timeout: false,
+      truncated: false,
+      omitted: null,
+    },
+    {
+      seq: 4,
+      type: "assistant",
+      text: "Ready for review.\n\n" + "Additional context.\n\n".repeat(24),
+      usage,
+    },
+    { seq: 5, type: "completed" },
+  ];
+  const now = Date.now();
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "completed",
+    model_execution: true,
+    source: {
+      develop: true,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    title: "Project filters",
+    revision: 5,
+    last_seq: events.length,
+    usage,
+    resumable: false,
+    updated_ms: now,
+    expires_ms: now + 600_000,
+  };
+  const html = `<style>p {display:none} input:checked ~ p {display:block}
+    body {background-image:url(https://image.invalid/background)}</style>
+    <input id="archive-toggle" type="checkbox" onclick="document.title='executed'">
+    <label for="archive-toggle">Show archived</label><p>Archived projects</p>
+    <script>document.title="executed"</script>
+    <meta http-equiv="refresh" content="0;url=https://image.invalid/">
+    <form action="https://image.invalid"><input type="file"></form>
+    <img src="https://image.invalid/photo"><a href="https://image.invalid">Leave</a>`;
+  let revoked = false;
+  let reads = 0;
+  const external: string[] = [];
+  await page.route("https://image.invalid/**", (route) => {
+    external.push(route.request().url());
+    return route.abort();
+  });
+  await page.route(
+    (u) => u.pathname.startsWith(root),
+    (route) => {
+      const url = new URL(route.request().url());
+      const path = url.pathname.slice(root.length);
+      const json = (data: unknown) => route.fulfill({ json: data });
+      if (path === "/capabilities") return json({ profiles: profiles(true) });
+      if (path === "/sessions") return json([detail]);
+      if (path === "/sessions/" + session) {
+        reads++;
+        return revoked ? route.fulfill({ status: 404 }) : json(detail);
+      }
+      if (path.endsWith("/events"))
+        return json({ events, next: events.length, last_seq: events.length });
+      if (path.endsWith("/changes"))
+        return json({
+          revision: 5,
+          workspace_revision: 1,
+          browser_preview: browserPreview,
+          digest: "reviewed",
+          current_head: lifecycle.head,
+          branch: "agents/" + session,
+          request_id: null,
+          commit: null,
+          pull: null,
+          proposal: {
+            title: "Add filters",
+            message: "Add filters",
+            body: "Filter archived projects",
+            revision: 1,
+          },
+          files: [
+            {
+              path: "index.html",
+              mode: 33188,
+              expected_blob: null,
+              before: null,
+              after: html,
+            },
+          ],
+        });
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  return {
+    external,
+    reads: () => reads,
+    revoke: () => {
+      revoked = true;
+    },
+  };
+}
+
+test("idle deadlines remove the private review and list title without polling", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/agents/")) requests.push(request.url());
+  });
+  await previewSession(page);
+  const review = page.getByRole("region", { name: "Review changes" });
+  const prompt = page.getByText("Add a filter to the project list.");
+  await expect(review).toBeVisible();
+  await expect(prompt).toBeVisible();
+  requests.length = 0;
+  await page.clock.fastForward(601_000);
+  await expect(page.getByRole("alert")).toContainText("expired");
+  await expect(review).toHaveCount(0);
+  await expect(prompt).toHaveCount(0);
+  await expect(page.getByText("Project filters")).toHaveCount(0);
+  expect(requests).toEqual([]);
+
+  await page.clock.setSystemTime(new Date());
+  await page.goto("/team/project/agents");
+  await expect(page.getByText("Project filters")).toBeVisible();
+  requests.length = 0;
+  await page.clock.fastForward(601_000);
+  await expect(page.getByText("No private conversations yet.")).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+test("returning to an idle conversation rechecks access before showing the saved events", async ({
+  page,
+}) => {
+  const fixture = await previewSession(page);
+  const answer = page.getByText(/Ready for review/);
+  await expect(answer).toBeVisible();
+  const history: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/events?")) history.push(request.url());
+  });
+  const activate = () =>
+    page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  await activate();
+  await expect.poll(fixture.reads).toBe(2);
+  await expect(answer).toBeVisible();
+  fixture.revoke();
+  await activate();
+  await expect(page.getByRole("alert")).toContainText("access was revoked");
+  await expect(answer).toHaveCount(0);
+  await expect(page.getByText("Project filters")).toHaveCount(0);
+  expect(history).toEqual([]);
+});
+
+test("a gap in live events resumes after the confirmed prefix and a denied write clears it", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  const usage = { input: 10, output: 2, microusd: 3 };
+  const events: AgentEvent[] = [
+    { type: "user", seq: 1, request_id: session, text: "Private question" },
+    { type: "reserved", seq: 2, maximum: usage },
+    { type: "assistant", seq: 3, text: "Saved answer.", usage },
+    { type: "completed", seq: 4 },
+  ];
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "running",
+    model_execution: true,
+    source: {
+      develop: false,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    title: "Private title",
+    revision: 1,
+    last_seq: 1,
+    usage,
+    resumable: false,
+    updated_ms: Date.now(),
+    expires_ms: Date.now() + 600_000,
+  };
+  let writes = 0;
+  const reads: string[] = [];
+  await page.route(
+    (u) => u.pathname.startsWith(root),
+    (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname.slice(root.length);
+      const json = (data: unknown) => route.fulfill({ json: data });
+      if (path === "/capabilities") return json({ profiles: profiles(false) });
+      if (path === "/sessions") return json([detail]);
+      if (path === "/sessions/" + session) {
+        reads.push("authorize");
+        return writes ? route.fulfill({ status: 404 }) : json(detail);
+      }
+      if (path.endsWith("/turns")) {
+        writes++;
+        return route.fulfill({ status: 404 });
+      }
+      if (path.endsWith("/events")) {
+        const after = Number(url.searchParams.get("after"));
+        if (req.headers().accept === "application/json") {
+          reads.push("page " + after);
+          return json({
+            events: events.slice(after, detail.last_seq),
+            next: detail.last_seq,
+            last_seq: detail.last_seq,
+          });
+        }
+        reads.push("stream " + after);
+        Object.assign(detail, {
+          revision: 4,
+          last_seq: 4,
+          status: "completed",
+        });
+        return route.fulfill({
+          contentType: "text/event-stream",
+          body: [events[1], events[3]]
+            .map((event) => "data: " + JSON.stringify(event) + "\n\n")
+            .join(""),
+        });
+      }
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  const answer = page.getByText("Saved answer.");
+  await expect(answer).toBeVisible();
+  await expect(
+    page.getByText("You asked Private question", { exact: true }),
+  ).toHaveCount(1);
+  expect(reads).toEqual([
+    "authorize",
+    "page 0",
+    "stream 1",
+    "authorize",
+    "page 2",
+  ]);
+  await page.getByLabel("Follow-up", { exact: true }).fill("Second question");
+  await page.getByRole("button", { name: "Send question" }).click();
+  await expect(page.getByRole("alert")).toContainText("access was revoked");
+  await expect(answer).toHaveCount(0);
+  await expect(page.getByText("Private title")).toHaveCount(0);
+  expect(writes).toBe(1);
+});
+
+test("review and conversation scroll independently and keep a mobile draft", async ({
+  page,
+}) => {
+  await previewSession(page);
+  const pane = page.getByRole("region", { name: "Review changes" });
+  await expect(pane).toBeVisible();
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const draft = page.getByLabel("Follow-up", { exact: true });
+  const left = await history.boundingBox();
+  const right = await pane.boundingBox();
+  expect(left!.x + left!.width).toBeLessThan(right!.x);
+  await expect(draft).toBeInViewport();
+  await expect(page.getByText("Ready for a follow-up")).toBeInViewport();
+  await page.setViewportSize({ width: 1080, height: 640 });
+  await expect(page.getByText("Ready for a follow-up")).toBeInViewport();
+  const y = (await draft.boundingBox())!.y;
+  expect(
+    await history.evaluate((el) => el.scrollHeight > el.clientHeight),
+  ).toBe(true);
+  await history.evaluate((el) => (el.scrollTop = 0));
+  await expect(page.getByText(/Tool activity/)).toBeInViewport();
+  await page.getByText(/Tool activity/).click();
+  await expect(page.getByText("npm test", { exact: true })).toBeHidden();
+  expect((await draft.boundingBox())!.y).toBe(y);
+  const limits = page.locator("summary").filter({ hasText: "Limits" });
+  await limits.click();
+  await expect(page.getByText(/410 .*input tokens/)).toBeVisible();
+  await limits.click();
+  await draft.fill("Keep this draft");
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.getByRole("button", { name: "Review changes (1)" }).click();
+  await expect(pane).toBeVisible();
+  await expect(draft).toBeHidden();
+  await page.getByRole("button", { name: "Conversation", exact: true }).click();
+  await expect(draft).toHaveValue("Keep this draft");
+  await expect(draft).toBeInViewport();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+});
+
+test("preview uses an isolated document and closes on revocation", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const fixture = await previewSession(page);
+  const review = page.getByLabel(/I reviewed/);
+  await review.check();
+  const open = page.getByRole("button", { name: "Preview app" });
+  const frame = page.getByTitle("Isolated application preview");
+  await expect(frame).toHaveCount(0);
+  expect(fixture.reads()).toBe(1);
+  await open.click();
+  await expect(page.getByText("Run in offline browser")).toHaveCount(0);
+  await expect(frame).toHaveAttribute("sandbox", "");
+  const app = frame.contentFrame();
+  const toggle = app.getByRole("checkbox", { name: "Show archived" });
+  await expect(
+    app.locator(
+      "script, img, a, form, input[type=file], [onclick], meta[http-equiv=refresh]",
+    ),
+  ).toHaveCount(0);
+  await expect(app.getByText("Archived projects")).toBeHidden();
+  await toggle.check();
+  await expect(app.getByText("Archived projects")).toBeVisible();
+  await page.getByRole("button", { name: "Phone preview" }).click();
+  expect((await frame.boundingBox())!.width).toBeLessThanOrEqual(390);
+  await page.getByRole("button", { name: "Reset preview" }).click();
+  await expect(toggle).not.toBeChecked();
+  expect(fixture.reads()).toBe(2);
+  await page.getByRole("button", { name: "Back to changes" }).click();
+  await expect(review).not.toBeChecked();
+  await open.click();
+  await expect(toggle).toBeVisible();
+  fixture.revoke();
+  await page.clock.fastForward(16_000);
+  await expect(frame).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("access was revoked");
+  expect(fixture.external).toEqual([]);
+});
+
+test("preview deadline removes the frame without another model request", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await previewSession(page);
+  await page.getByRole("button", { name: "Preview app" }).click();
+  await expect(page.getByTitle("Isolated application preview")).toBeVisible();
+  await page.clock.fastForward(61_000);
+  await expect(page.getByTitle("Isolated application preview")).toHaveCount(0);
+  await expect(page.getByText(/Preview closed/)).toBeVisible();
+});
+
+test("a running command keeps its progress and stop action while activity is collapsed", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  const usage = { input: 50, output: 12, microusd: 8 };
+  const events: AgentEvent[] = [
+    { type: "user", seq: 1, request_id: session, text: "Run the tests" },
+    { type: "command_call", seq: 2, revision: 0, command: "npm test", usage },
+  ];
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "running",
+    model_execution: true,
+    source: {
+      develop: true,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    title: "Test the checkout",
+    revision: 2,
+    last_seq: 2,
+    usage,
+    resumable: false,
+    updated_ms: Date.now(),
+    expires_ms: Date.now() + 600_000,
+  };
+  await page.route(
+    (u) => u.pathname.startsWith(root),
+    (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.slice(root.length);
+      const json = (data: unknown) => route.fulfill({ json: data });
+      if (path === "/capabilities") return json({ profiles: profiles(true) });
+      if (path === "/sessions") return json([detail]);
+      if (path === "/sessions/" + session) return json(detail);
+      if (path.endsWith("/events"))
+        return req.headers().accept === "application/json"
+          ? json({ events, next: 2, last_seq: 2 })
+          : route.fulfill({
+              contentType: "text/event-stream",
+              body: ": keep-alive\n\n",
+            });
+      if (path.endsWith("/changes")) return json({ revision: 2, files: [] });
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  await page.getByText(/Tool activity/).click();
+  await expect(page.getByText("npm test", { exact: true })).toBeHidden();
+  await expect(page.getByText("Running an offline command…")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toBeEnabled();
+  await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
+});
+
+test("only uncertain provider usage shows a separate maximum after reload", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  const events: AgentEvent[] = [
+    { seq: 1, type: "user", request_id: session, text: "Check the build" },
+    {
+      seq: 2,
+      type: "reserved",
+      maximum: { input: 16000, output: 2048, microusd: 201 },
+    },
+    { seq: 3, type: "interrupted", reason: "unconfirmed_charge" },
+  ];
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "interrupted",
+    model_execution: true,
+    source: {
+      develop: false,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    title: "Check the build",
+    revision: events.length,
+    last_seq: events.length,
+    usage: { input: 0, output: 0, microusd: 0 },
+    resumable: false,
+    updated_ms: Date.now(),
+    expires_ms: Date.now() + 600000,
+  };
+  await page.route(
+    (url) => url.pathname === root + "/capabilities",
+    (route) => route.fulfill({ json: { profiles: profiles(false) } }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/sessions",
+    (route) => route.fulfill({ json: [detail] }),
+  );
+  const path = root + "/sessions/" + session;
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => route.fulfill({ json: detail }),
+  );
+  await page.route(
+    (url) => url.pathname === path + "/events",
+    (route) => {
+      const after = Number(
+        new URL(route.request().url()).searchParams.get("after"),
+      );
+      const next = Math.min(after + 2, events.length);
+      return route.fulfill({
+        json: {
+          events: events.slice(after, next),
+          next,
+          last_seq: events.length,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  const limits = page.locator("summary").filter({ hasText: "Limits" });
+  await expect(limits).toContainText("Up to $0.000201 unconfirmed");
+  await expect(limits).toContainText("$0.000000 recorded");
+  await expect(
+    page.getByRole("button", { name: "Resume from checkpoint" }),
+  ).toHaveCount(0);
+
+  // The same intent can be rejected before the gateway has spent anything.
+  events[2] = { seq: 3, type: "interrupted", reason: "budget" };
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText(
+    "spending, token or tool limit",
+  );
+  await expect(limits).not.toContainText("unconfirmed");
+  await expect(limits).toContainText("$0.000000 recorded");
+});
+
+test("clarifications wait offline and retry only the exact choice shown", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  await page.setViewportSize({ width: 390, height: 760 });
+  const usage = { input: 50, output: 20, microusd: 1 };
+  const events: AgentEvent[] = [
+    { seq: 1, type: "user", request_id: session, text: "Choose a view" },
+    { seq: 2, type: "reserved", maximum: usage },
+    { seq: 3, type: "tool_call", tool: "ask_user", usage },
+    {
+      seq: 4,
+      type: "waiting",
+      question: "Which <a>view</a>?",
+      choices: ["Summary", "Details"],
+    },
+  ];
+  const now = Date.now();
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "waiting",
+    model_execution: true,
+    source: {
+      develop: false,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    title: "Choose a view",
+    revision: 4,
+    last_seq: 4,
+    usage,
+    resumable: false,
+    updated_ms: now,
+    expires_ms: now + 600000,
+  };
+  const writes: string[] = [];
+  let reads = 0;
+  await page.route(
+    (u) => u.pathname.startsWith(root),
+    (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.slice(root.length);
+      if (path === "/capabilities")
+        return route.fulfill({ json: { profiles: profiles(false) } });
+      if (path === "/sessions") return route.fulfill({ json: [detail] });
+      if (path === "/sessions/" + session)
+        return route.fulfill({ json: detail });
+      if (path.endsWith("/events")) {
+        reads++;
+        return route.fulfill({ json: { events, next: 4, last_seq: 4 } });
+      }
+      if (path.endsWith("/resume")) {
+        writes.push(req.postData()!);
+        if (writes.length === 1) return route.abort("failed");
+        return route.fulfill({
+          status: 409,
+          headers: { "x-crab-write-outcome": "rejected" },
+        });
+      }
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  await expect(page.getByText("Which <a>view</a>?")).toBeInViewport();
+  const submit = page.getByRole("button", { name: "Send answer" });
+  await expect(submit).toBeDisabled();
+  await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
+  await expectNoAccessibilityViolations(page);
+  await page.getByRole("radio", { name: "Summary" }).check();
+  await expect(submit).toBeInViewport();
+  await submit.click();
+  await page.getByRole("button", { name: "Retry original request" }).click();
+  await expect(page.getByText(/conversation changed/)).toBeVisible();
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toBe(writes[0]);
+  expect(JSON.parse(writes[0])).toEqual({
+    request_id: expect.any(String),
+    revision: 4,
+    choice: 0,
+  });
+  expect(reads).toBe(1);
+});
+
+test("offline preview sends numbered coordinates and discards revoked pixels", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await previewSession(page, true);
+  const jpeg = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 768;
+    canvas.height = 480;
+    return canvas.toDataURL("image/jpeg").split(",")[1];
+  });
+  const controls: unknown[] = [];
+  const urls = new Set<string>();
+  let revoked = false;
+  await page.route("**/agents/sessions/*/previews/**", (route) => {
+    const request = route.request();
+    urls.add(new URL(request.url()).pathname);
+    if (request.method() === "POST") {
+      controls.push(request.postDataJSON());
+      return route.fulfill({ status: 202, body: "" });
+    }
+    if (revoked) return route.fulfill({ status: 404 });
+    return route.fulfill({
+      json: { step: controls.length - 1, jpeg, expires_ms: Date.now() + 60000 },
+    });
+  });
+  await page.getByRole("button", { name: "Preview app" }).click();
+  await page.getByRole("button", { name: "Run in offline browser" }).click();
+  const remote = page.getByRole("button", {
+    name: "Interact with remote application",
+  });
+  await remote.press("ArrowLeft");
+  await remote.press("Shift+ArrowDown");
+  await remote.press("Enter");
+  await expect(page.getByText(/1\/12 clicks/)).toBeVisible();
+  revoked = true;
+  await page.clock.fastForward(4100);
+  await expect(page.getByText(/Live preview closed/)).toBeVisible();
+  await expect(remote).toHaveCount(0);
+  await expect
+    .poll(() => controls)
+    .toEqual([
+      {
+        revision: 5,
+        action: { type: "open", path: "index.html", workspace_revision: 1 },
+      },
+      { revision: 5, action: { type: "click", step: 1, x: 372, y: 241 } },
+      { revision: 5, action: { type: "close" } },
+    ]);
+  expect(urls.size).toBe(1);
+});
+
+test("Develop copies only a confirmed Ask answer on its original branch", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  await page.setViewportSize({ width: 390, height: 760 });
+  const usage = { input: 100, output: 50, microusd: 2 };
+  const selected =
+    "Use an inline error. <img src=https://image.invalid/private>";
+  const events: AgentEvent[] = [
+    { seq: 1, type: "user", request_id: "first", text: "Private question" },
+    { seq: 2, type: "assistant", text: selected, usage },
+    { seq: 3, type: "completed" },
+    { seq: 4, type: "user", request_id: "next", text: "Private follow-up" },
+    { seq: 5, type: "assistant", text: "Unrelated reply", usage },
+    { seq: 6, type: "completed" },
+  ];
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    model_execution: true,
+    status: "completed",
+    title: "Private question",
+    revision: 6,
+    last_seq: 6,
+    source: {
+      develop: false,
+      branch: "refs/heads/feature/docs",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    usage,
+    resumable: false,
+    updated_ms: Date.now(),
+    expires_ms: Date.now() + 600000,
+  };
+  let visible = true;
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname.startsWith(root),
+    (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const path = url.pathname.slice(root.length);
+      if (req.method() === "POST") {
+        writes++;
+        expect(path).toBe("/sessions");
+        expect(req.postDataJSON()).toEqual({
+          request_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+          profile: "pilot",
+          mode: "develop",
+          branch: detail.source.branch,
+          expected_head: lifecycle.head,
+          issue: null,
+          issue_version: null,
+          prompt: "Implement the validation",
+          selection: { kind: "answer", session, seq: 2 },
+        });
+        return route.abort("failed");
+      }
+      if (path === "/capabilities")
+        return route.fulfill({ json: { profiles: profiles(true) } });
+      if (path === "/sessions")
+        return route.fulfill({ json: visible ? [detail] : [] });
+      if (visible && path === "/sessions/" + session)
+        return route.fulfill({ json: detail });
+      if (visible && path.endsWith("/events")) {
+        const after = Number(url.searchParams.get("after"));
+        return route.fulfill({
+          json: { events: events.slice(after), next: 6, last_seq: 6 },
+        });
+      }
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  const links = page.getByRole("link", { name: "Develop from this answer" });
+  await expect(links).toHaveCount(2);
+  await links.first().click();
+  const form = page.url();
+  expect(form).not.toContain("inline");
+  const quote = page.getByRole("region", { name: "Selected Ask answer" });
+  await expect(quote).toContainText(selected);
+  await expect(quote.locator("img")).toHaveCount(0);
+  await expect(quote).not.toContainText("Unrelated reply");
+  await expect(page.getByLabel("Branch", { exact: true })).toBeDisabled();
+  await expect(page.getByRole("combobox", { name: "Mode" })).toHaveCount(0);
+  await expectNoAccessibilityViolations(page);
+  const send = page.getByRole("button", { name: "Send request" });
+  const prompt = page.getByLabel("Development request", { exact: true });
+  await prompt.fill("Implement the validation");
+  await prompt.press("Control+Enter");
+  await expect(send).toBeDisabled();
+  expect(writes).toBe(0);
+  await page.getByLabel(/Copy this answer/).check();
+  await expect(send).toBeEnabled();
+  await page.reload();
+  await expect(page.getByLabel(/Copy this answer/)).not.toBeChecked();
+  await page.goto(form.replace("answer_seq=2", "answer_seq=1"));
+  await expect(page.getByRole("alert")).toContainText("answer is unavailable");
+  await expect(send).toHaveCount(0);
+  detail.source.commit = "d".repeat(40);
+  await page.goto(form);
+  await expect(page.getByRole("alert")).toContainText("branch changed");
+  await expect(send).toHaveCount(0);
+  detail.source.commit = lifecycle.head;
+  await page.reload();
+  await page.getByLabel(/Copy this answer/).check();
+  await prompt.fill("Implement the validation");
+  await send.click();
+  await expect(
+    page.getByRole("button", { name: "Check submission" }),
+  ).toBeVisible();
+  expect(writes).toBe(1);
+  visible = false;
+  await page.reload();
+  await expect(quote).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Check submission" }),
+  ).toBeVisible();
+  expect(writes).toBe(1);
+  const storage = await page.evaluate(() => JSON.stringify(sessionStorage));
+  expect(storage).not.toContain("inline error");
+  expect(storage).not.toContain("Implement the validation");
+});

@@ -4172,6 +4172,20 @@ test("file navigation stays joined to Code and Blame when the explorer toggles w
   }
 });
 
+test("a citation highlights only the selected source lines with readable syntax colors", async ({
+  page,
+}) => {
+  await page.goto("/team/project/blob/main/src/lib.rs#L7-L9");
+  const lines = page.locator(".file-source-code [data-code-symbol-target]");
+  await expect(lines).toHaveCount(3);
+  await expect(lines.first()).toHaveAttribute("data-line", "7");
+  await expect(lines.last()).toHaveAttribute("data-line", "9");
+  await expectNoAccessibilityViolations(page);
+  await selectDarkTheme(page);
+  await expect(lines).toHaveCount(3);
+  await expectNoAccessibilityViolations(page);
+});
+
 test("symbol and line-hash navigation preserve the source horizontal scroll position", async ({
   page,
 }) => {

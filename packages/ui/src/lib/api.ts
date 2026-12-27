@@ -92,6 +92,8 @@ export interface GitImportJob {
 }
 
 export interface Repository {
+  agent_enabled?: boolean;
+  agent_review_context?: boolean;
   fork?: boolean;
   forked_from?: { id: string; owner: string; name: string };
   can_fork?: boolean;

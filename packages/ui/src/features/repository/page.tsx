@@ -102,6 +102,7 @@ const PullRequests = lazy(() =>
     default: module.PullRequests,
   })),
 );
+const Agents = lazy(() => import("@/features/agents"));
 const Actions = lazy(() => import("@/features/actions"));
 const ProjectsPage = lazy(() => import("@/features/projects"));
 const MilestonesPage = lazy(() => import("@/features/milestones"));
@@ -780,6 +781,24 @@ function RepositoryPane({
             <h2>Repository access required</h2>
             <Link href={repoHref(repo)}>Browse the public code</Link>
           </div>
+        ) : view === "agents" ? (
+          repo.agent_enabled && canWrite && account ? (
+            <Suspense fallback={<p role="status">Loading Crab Agent…</p>}>
+              <Agents
+                key={JSON.stringify([shared.scope, route?.agent, url.search])}
+                repo={repo}
+                csrf={csrf}
+                account={account}
+                id={route?.agent}
+                refs={visibleRefs}
+                selection={url.searchParams}
+              />
+            </Suspense>
+          ) : (
+            <p className="notice" role="alert">
+              Crab Agent is unavailable for this repository or account.
+            </p>
+          )
         ) : view === "actions" ? (
           <Suspense
             fallback={

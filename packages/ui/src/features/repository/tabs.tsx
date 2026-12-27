@@ -10,6 +10,7 @@ import {
   IssueOpenedIcon,
   ProjectIcon,
   WorkflowIcon,
+  HubotIcon,
   TableIcon,
 } from "@primer/octicons-react";
 import {
@@ -36,6 +37,7 @@ const tabs = [
   { view: "issues", label: "Issues", Icon: IssueOpenedIcon },
   { view: "pulls", label: "Pull requests", Icon: GitPullRequestIcon },
   { view: "actions", label: "Actions", Icon: WorkflowIcon },
+  { view: "agents", label: "Agents", Icon: HubotIcon },
   { view: "projects", label: "Projects", Icon: ProjectIcon },
   { view: "datasets", label: "Datasets", Icon: DatabaseIcon },
   { view: "tables", label: "Tables", Icon: TableIcon },
@@ -117,6 +119,7 @@ export function RepositoryTabs({
               (view === "actions" || view === "projects" || view === "settings")
             )
               return null;
+            if (view === "agents" && !repo.agent_enabled) return null;
             const current = active === view;
             const root = repoHref(repo, {
               view,

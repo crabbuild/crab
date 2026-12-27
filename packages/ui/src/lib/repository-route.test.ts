@@ -28,6 +28,13 @@ const refs: Refs = {
 };
 
 describe("GitHub repository addresses", () => {
+  it("round trips private conversation links and rejects arbitrary session paths", () => {
+    const agent = "01941d40-a8b2-74ee-b639-8d0671d97033";
+    expect(
+      repositoryRoute(url(repoHref(repo, { view: "agents", agent }))),
+    ).toMatchObject({ view: "agents", agent });
+    expect(repositoryRoute(url("/team/repo.name/agents/unknown"))).toBeNull();
+  });
   it("keeps Security under Settings", () => {
     expect(repositoryRoute(url("/team/repo.name/security"))).toBeNull();
   });

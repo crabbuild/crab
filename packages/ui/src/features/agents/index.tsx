@@ -1,0 +1,1179 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowUp,
+  Bot,
+  GitBranch,
+  GitCommitHorizontal,
+  LockKeyhole,
+  Plus,
+  Square,
+  Trash2,
+} from "lucide-react";
+import { Link } from "@/components/navigation/link";
+import { Button } from "@/components/ui/button";
+import { FieldSelect } from "@/components/ui/field-select";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  endpoint,
+  navigate,
+  useRequest,
+  type Refs,
+  type Repository,
+} from "@/lib/api";
+import type {
+  AgentCapabilities,
+  AgentEvent,
+  AgentSessionView,
+  AgentChanges,
+} from "@/lib/contracts";
+import { useRequestLifetime } from "@/lib/request-lifetime";
+import { repoHref } from "@/lib/repository-route";
+import { useConversation } from "./conversation";
+import { Review } from "./review";
+import { useSelectedIssue } from "./issue";
+import { Transcript } from "./messages";
+import { useMediaQuery } from "@/lib/media-query";
+import { cn } from "@/lib/utils";
+
+interface Props {
+  repo: Repository;
+  account: string;
+  csrf: string;
+  refs?: Refs;
+  id?: string;
+  selection: URLSearchParams;
+}
+
+function usd(microusd: number) {
+  return "$" + (microusd / 1e6).toFixed(6);
+}
+
+function stored(key: string) {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function AnswerForm({
+  choices,
+  busy,
+  send,
+}: {
+  choices: string[];
+  busy: boolean;
+  send: (index: number) => void;
+}) {
+  const [choice, select] = useState<number>();
+  return (
+    <form
+      className="grid max-h-[35dvh] shrink-0 gap-2 overflow-y-auto rounded-xl border p-3 text-sm"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (choice !== undefined && !busy) send(choice);
+      }}
+    >
+      <fieldset disabled={busy} className="grid min-w-0 gap-1">
+        <legend className="mb-1 font-medium">Choose an answer</legend>
+        {choices.map((text, index) => (
+          <label
+            key={index}
+            className="flex items-start gap-2 rounded-md px-2 py-1 hover:bg-muted"
+          >
+            <input
+              type="radio"
+              name="choice"
+              className="mt-1"
+              checked={choice === index}
+              onChange={() => select(index)}
+            />
+            <bdi className="[overflow-wrap:anywhere]">{text}</bdi>
+          </label>
+        ))}
+      </fieldset>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          Your answer goes to the model. It cannot approve publication.
+        </span>
+        <Button type="submit" disabled={busy || choice === undefined}>
+          Send answer
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+export default function Agents({
+  repo,
+  account,
+  csrf,
+  refs,
+  id,
+  selection,
+}: Props) {
+  const root = repoHref(repo, { view: "agents" });
+  const path = "agents/sessions" + (id ? "/" + id : "");
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const { detail, events, error, reconnect } = useConversation(repo, id);
+  const caps = useRequest<AgentCapabilities>(
+    endpoint(repo, "agents/capabilities"),
+    repo.id,
+    undefined,
+    { interval: () => null },
+  );
+  const list = useRequest<AgentSessionView[]>(
+    endpoint(repo, "agents/sessions"),
+    repo.id,
+    undefined,
+    { interval: () => null },
+  );
+  const refreshList = list.retry;
+  const channel = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    // Other tabs can invalidate a view, never authorize it. Only send the
+    // affected route ID, and read the new state from the repository owner.
+    const updates = new BroadcastChannel("crab.agent." + repo.id);
+    channel.current = updates;
+    updates.onmessage = ({ data }) => {
+      if (typeof data !== "string") return;
+      refreshList();
+      if (id === data) reconnect();
+    };
+    return () => {
+      channel.current = null;
+      updates.close();
+    };
+  }, [repo.id, id, refreshList, reconnect]);
+  // An idle list must retire private titles and selected answers even
+  // without another HTTP read. The open conversation has its own deadline.
+  const [, tick] = useState(0);
+  const now = Date.now();
+  const sessions = list.data?.filter(
+    (s) => s.expires_ms > now && s.session_id !== detail?.session_id,
+  );
+  if (detail && sessions && detail.expires_ms > now) {
+    sessions.push(detail);
+    sessions.sort((a, b) => b.updated_ms - a.updated_ms);
+  }
+  const deadline = sessions?.reduce(
+    (min, s) => Math.min(min, s.expires_ms),
+    Infinity,
+  );
+  useEffect(() => {
+    if (deadline === undefined || !Number.isFinite(deadline)) return;
+    const timer = window.setTimeout(
+      () => tick((n) => n + 1),
+      Math.max(0, deadline - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
+  const profile = caps.data?.profiles.find(
+    (p) => p.model_execution && (!detail || detail.profile === p.id),
+  );
+  const wide = useMediaQuery("(min-width: 1024px)");
+  const [showChanges, setShowChanges] = useState(false);
+  const fromAnswer = !id && selection.has("from_answer");
+  const answerSeq = Number(selection.get("answer_seq"));
+  const [copyAnswer, setCopyAnswer] = useState(false);
+  // Resolve the route only against this account's visible sessions. Never
+  // accept transcript text, a profile or a replacement tip from a link.
+  const parent = fromAnswer
+    ? sessions?.find(
+        (s) =>
+          s.session_id === selection.get("from_answer") &&
+          s.profile === profile?.id &&
+          !s.source.develop &&
+          s.status === "completed" &&
+          Number.isSafeInteger(answerSeq) &&
+          answerSeq > 0 &&
+          answerSeq < s.last_seq,
+      )
+    : undefined;
+  const answerPage = useRequest<{ events: AgentEvent[] }>(
+    parent
+      ? endpoint(repo, "agents/sessions/" + parent.session_id + "/events", {
+          after: String(answerSeq - 1),
+        })
+      : null,
+    repo.id,
+    undefined,
+    // Reauthorize when returning from another tab without polling idle drafts.
+    { interval: () => null },
+  );
+  const answer = answerPage.data?.events[0];
+  const selectedText =
+    answer?.type === "assistant" && answer.seq === answerSeq
+      ? answer.text
+      : undefined;
+  const [mode, setMode] = useState(
+    fromAnswer || selection.get("mode") === "develop" ? "develop" : "ask",
+  );
+  const develop = id ? detail?.source.develop : mode === "develop";
+  const changes = useRequest<AgentChanges>(
+    id && develop && detail ? endpoint(repo, path + "/changes") : null,
+    repo.id,
+    undefined,
+    { revision: detail?.revision },
+  );
+  const file = !id && selection.get("from_file");
+  const [start, setStart] = useState(1);
+  const [end, setEnd] = useState(Number(selection.get("lines") ?? 1));
+  const invalidRange =
+    !!file &&
+    (!Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 1 ||
+      end < start ||
+      end - start >= 100);
+  const comparison = !id && selection.get("from_comparison");
+  const review = !id && selection.get("from_pull");
+  const run = !id && selection.get("from_run");
+  const attachment = file
+    ? { kind: "file", path: file, start, end }
+    : comparison
+      ? {
+          kind: "comparison",
+          pull: Number(comparison),
+          base: selection.get("review_base"),
+        }
+      : review
+        ? {
+            kind: "review",
+            pull: Number(review),
+            thread: Number(selection.get("thread")),
+            version: Number(selection.get("version")),
+            base: selection.get("review_base"),
+          }
+        : run
+          ? {
+              kind: "failure",
+              run,
+              attempt: Number(selection.get("attempt")),
+              job: selection.get("job"),
+              cursor: Number(selection.get("cursor")),
+              comparison: selection.has("failed_pull")
+                ? {
+                    pull: Number(selection.get("failed_pull")),
+                    base: selection.get("review_base"),
+                    tested: selection.get("tested"),
+                  }
+                : undefined,
+            }
+          : parent
+            ? { kind: "answer", session: parent.session_id, seq: answerSeq }
+            : undefined;
+  const [selectedBranch, choose] = useState(
+    attachment ? (selection.get("from_branch") ?? "") : "",
+  );
+  const branch = parent?.source.branch ?? selectedBranch;
+  const branches =
+    refs?.refs.filter((r) => r.name.startsWith("refs/heads/")) ?? [];
+  const ref =
+    branches.find((r) => r.name === (branch || refs?.head?.name)) ??
+    (!branch ? branches[0] : undefined);
+  const [prompt, edit] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [stopId, setStopId] = useState("");
+  const [stopAccepted, setStopAccepted] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const key = JSON.stringify(["crab.agent", account, repo.id, id]);
+  const [pending, setPending] = useState(() => stored(key));
+  const [original, setOriginal] = useState<{ body: string; resume: boolean }>();
+  const last = events.at(-1);
+  const active =
+    id &&
+    (!detail || detail.status === "queued" || detail.status === "running");
+  const head = id ? detail?.source.commit : ref?.oid;
+  const issueNumber = id
+    ? detail?.source.issue
+    : Number(selection.get("from_issue")) || null;
+  const issueVersion = id
+    ? detail?.source.issue_version
+    : Number(selection.get("issue_version")) || null;
+  const issue = useSelectedIssue(repo, issueNumber, issueVersion, !id);
+  const tooLong =
+    new TextEncoder().encode(prompt).byteLength >
+    (profile?.limits.prompt_bytes ?? 16384);
+  const sessionLink = (agent: string) =>
+    repoHref(repo, { view: "agents", agent });
+  const invalidAnswer = fromAnswer && !copyAnswer;
+  function clear(requestId: string) {
+    if (stored(key) === requestId) {
+      try {
+        sessionStorage.removeItem(key);
+      } catch {
+        setNotice("The saved request identifier could not be removed.");
+      }
+    }
+    setOriginal(undefined);
+    setPending(null);
+  }
+
+  useEffect(() => {
+    if (
+      id &&
+      pending &&
+      events.some(
+        (e) =>
+          (e.type === "user" ||
+            e.type === "resumed" ||
+            e.type === "answered") &&
+          e.request_id === pending,
+      )
+    ) {
+      clear(pending);
+      edit("");
+      setNotice("");
+    }
+  }, [events, pending, id]);
+
+  async function dispatch(
+    action: "ask" | "resume" | "check" | "stop" | "delete" | "admin-stop",
+    choice?: number,
+  ) {
+    if (
+      busy ||
+      (issue.blocked && !pending && (action === "ask" || action === "resume"))
+    )
+      return;
+    const lifetime = capture();
+    const headers = {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrf,
+      "X-Crab-Repository-Id": repo.id,
+    };
+    setBusy(true);
+    setNotice("");
+    try {
+      if (action === "admin-stop") {
+        const target = stopId.trim();
+        if (
+          !window.confirm(
+            "Stop session " +
+              target +
+              "? Its author will lose access to this conversation.",
+          )
+        )
+          return;
+        setStopAccepted(false);
+        const response = await lifetime.fetch(
+          endpoint(
+            repo,
+            "agents/admin/sessions/" + encodeURIComponent(target) + "/cancel",
+          ),
+          { method: "POST", headers },
+        );
+        if (response.status !== 202)
+          throw new Error(
+            "Could not confirm the stop request. Check your access and retry.",
+          );
+        setStopId("");
+        setStopAccepted(true);
+        channel.current?.postMessage(target.toLowerCase());
+        refreshList();
+        return;
+      }
+      if (action === "stop" || action === "delete") {
+        const deleting = action === "delete";
+        const response = await lifetime.fetch(
+          endpoint(repo, path + (deleting ? "" : "/cancel")),
+          { method: deleting ? "DELETE" : "POST", headers },
+        );
+        if (response.status === 403 || response.status === 404) reconnect();
+        if (!response.ok)
+          throw new Error(
+            "Could not confirm the change. Reload to check the session.",
+          );
+        channel.current?.postMessage(id);
+        if (pending) clear(pending);
+        navigate(root);
+        return;
+      }
+      if (action === "check" && id) {
+        reconnect();
+        return;
+      }
+      const requestId = pending ?? crypto.randomUUID();
+      const check = action === "check";
+      const resume = original?.resume ?? action === "resume";
+      const body =
+        original?.body ??
+        JSON.stringify(
+          id
+            ? {
+                request_id: requestId,
+                revision: detail?.revision,
+                prompt: resume ? undefined : prompt,
+                choice,
+              }
+            : {
+                request_id: requestId,
+                mode,
+                profile: profile?.id,
+                branch: ref?.name,
+                expected_head: ref?.oid,
+                prompt,
+                issue: issueNumber,
+                issue_version: issueVersion,
+                selection: attachment,
+              },
+        );
+      if (!check && !pending) {
+        try {
+          sessionStorage.setItem(key, requestId);
+        } catch {
+          throw new Error(
+            "Allow browser session storage to save a recovery ID before sending.",
+          );
+        }
+        setPending(requestId);
+        setOriginal({ body, resume });
+      }
+      const target = check
+        ? "agents/submissions/" + encodeURIComponent(requestId)
+        : path + (id ? (resume ? "/resume" : "/turns") : "");
+      const response = await lifetime.fetch(
+        endpoint(repo, target),
+        check ? { headers } : { method: "POST", headers, body },
+      );
+      if (id && (response.status === 403 || response.status === 404))
+        reconnect();
+      if (
+        !check &&
+        response.headers.get("x-crab-write-outcome") === "rejected"
+      ) {
+        clear(requestId);
+        if (issue.valid && response.status === 409) issue.retry();
+        if (!id && response.status === 503)
+          throw new Error("New conversations are paused for maintenance.");
+        throw new Error(
+          response.status === 409
+            ? issue.valid && !id
+              ? "The branch or issue changed. Review the current source before sending."
+              : "The branch or conversation changed. Reload and review before sending."
+            : "Submission rejected. Check the selected source and budget.",
+        );
+      }
+      if (!response.ok || (!check && response.status !== 202))
+        throw new Error(
+          "Submission unconfirmed. Check its status before starting another.",
+        );
+      const saved = await lifetime.read<{ session_id: string }>(() =>
+        response.json(),
+      );
+      if (
+        !/^[0-9a-f-]{36}$/i.test(saved.session_id) ||
+        (id && id !== saved.session_id)
+      )
+        throw new Error("Could not verify the session ID.");
+      clear(requestId);
+      edit("");
+      if (!id) navigate(sessionLink(saved.session_id));
+      else reconnect();
+    } catch (err) {
+      if (lifetime.current())
+        setNotice(
+          err instanceof Error ? err.message : "Submission unconfirmed.",
+        );
+    } finally {
+      if (lifetime.current()) setBusy(false);
+    }
+  }
+
+  const denied = changes.unavailable && changes.error;
+  if (error || caps.error || list.error || denied)
+    return (
+      <div role="alert" className="notice">
+        <p>{error || caps.error || list.error || denied}</p>
+        <Button variant="outline" onClick={() => window.location.reload()}>
+          Reconnect
+        </Button>
+        <Link href={root}>All conversations</Link>
+      </div>
+    );
+  if (
+    !id &&
+    (selection.has("from_issue") || selection.has("issue_version")) &&
+    !issue.valid
+  ) {
+    return <p role="alert">Reopen the issue and select its current version.</p>;
+  }
+  if ((comparison || review || run) && !repo.agent_review_context) {
+    return (
+      <p role="alert">
+        This repository does not allow sharing review or job details with the
+        model.
+      </p>
+    );
+  }
+  if (fromAnswer && !pending) {
+    if (caps.loading || list.loading || (parent && answerPage.loading))
+      return <p role="status">Loading the selected answer…</p>;
+    if (!selectedText || attachment?.kind !== "answer" || issueNumber)
+      return (
+        <p role="alert">
+          This answer is unavailable.{" "}
+          <Link className="underline" href={root}>
+            Return to conversations
+          </Link>
+        </p>
+      );
+  }
+  if (
+    attachment &&
+    refs &&
+    !pending &&
+    (!branch ||
+      !ref ||
+      ref.oid !== (parent?.source.commit ?? selection.get("at")))
+  ) {
+    return (
+      <p role="alert">
+        The branch changed. Reopen the source to select its current version.
+      </p>
+    );
+  }
+  if (caps.loading) return <p role="status">Checking agent availability…</p>;
+  if (!profile || (develop && !profile.tools.includes("edit_files")))
+    return (
+      <p role="alert" className="notice">
+        Crab Agent is unavailable for this repository. Check the approved
+        profile and server readiness.
+      </p>
+    );
+  const draining = caps.data?.disabled_reason === "draining";
+  // A revision refresh can keep the previous HTTP response on screen.
+  // Don't attach a preview or approval to it while the new turn is arriving.
+  const caughtUp = detail && events.length === detail.last_seq;
+  const saved =
+    caughtUp &&
+    develop &&
+    changes.data?.revision === detail.revision &&
+    changes.data.files.length
+      ? changes.data
+      : undefined;
+  const reviewing = !!saved && !wide && showChanges;
+  const split = !!saved && wide;
+  const limits = profile.limits;
+  const usage = detail?.usage;
+  // A reservation precedes gateway admission. Only a saved decision
+  // confirms usage, even when a lost reply prevents automatic recovery.
+  const reservation =
+    last?.type === "interrupted" && last.reason === "unconfirmed_charge"
+      ? events.at(-2)
+      : undefined;
+  const reviewPane = detail && saved && (
+    <Review
+      key={saved.digest}
+      account={account}
+      repo={repo}
+      csrf={csrf}
+      detail={detail}
+      changes={saved}
+      events={events}
+      issueBlocked={issue.blocked && !saved.request_id}
+      reload={() => {
+        changes.retry();
+        if (issue.valid && !saved.request_id) issue.retry();
+      }}
+      reconnect={reconnect}
+    />
+  );
+  return (
+    <section
+      aria-label="Crab Agent"
+      className={cn(
+        "mx-auto grid w-full min-w-0 gap-4",
+        id && "h-[max(28rem,calc(100dvh-10rem))] grid-rows-[minmax(0,1fr)]",
+        split
+          ? "grid-cols-[minmax(0,4fr)_minmax(0,5fr)] xl:grid-cols-[12rem_minmax(0,4fr)_minmax(0,5fr)]"
+          : "max-w-6xl md:grid-cols-[14rem_minmax(0,1fr)]",
+      )}
+    >
+      <aside
+        aria-label="Private conversations"
+        className={cn(
+          "min-w-0",
+          id ? "min-h-0 overflow-y-auto" : "max-md:order-last",
+          id && (split ? "hidden xl:block" : "hidden md:block"),
+        )}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">Conversations</h2>
+          {!draining && (
+            <Button asChild size="sm" variant="outline">
+              <Link href={root}>
+                <Plus /> New
+              </Link>
+            </Button>
+          )}
+        </div>
+        <div className="mt-3 grid min-w-0 gap-1">
+          {sessions?.map((s) => (
+            <Link
+              key={s.session_id}
+              href={sessionLink(s.session_id)}
+              aria-current={id === s.session_id ? "page" : undefined}
+              className="min-w-0 rounded-md px-3 py-2 text-sm hover:bg-muted aria-current:bg-muted"
+            >
+              <span className="block truncate">{s.title}</span>
+              <span className="text-xs text-muted-foreground">
+                {s.status} · {s.source.commit.slice(0, 8)}
+              </span>
+            </Link>
+          ))}
+          {sessions?.length === 0 && (
+            <p className="py-2 text-sm text-muted-foreground">
+              No private conversations yet.
+            </p>
+          )}
+        </div>
+        {!id && repo.can_admin && (
+          <details className="mt-5 text-sm">
+            <summary className="cursor-pointer">Stop a session by ID</summary>
+            <form
+              className="mt-3 grid min-w-0 gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void dispatch("admin-stop");
+              }}
+            >
+              <p className="text-muted-foreground">
+                Admins can stop a session without opening the conversation. Ask
+                the author for the ID at the end of its URL.
+              </p>
+              <label htmlFor="stop-session">Session ID</label>
+              <Input
+                id="stop-session"
+                required
+                pattern="[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}"
+                disabled={busy}
+                value={stopId}
+                onChange={(e) => setStopId(e.target.value)}
+              />
+              <Button type="submit" variant="outline" disabled={busy}>
+                Stop session
+              </Button>
+              {stopAccepted && (
+                <p role="status">
+                  Stop request accepted for any matching session.
+                </p>
+              )}
+            </form>
+          </details>
+        )}
+      </aside>
+      <div className="flex min-h-0 min-w-0 flex-col gap-3">
+        {id && (
+          <div
+            className={cn(
+              "flex items-center justify-between gap-2 text-sm",
+              split ? "xl:hidden" : !saved && "md:hidden",
+            )}
+          >
+            <Link
+              className={cn("underline", !split && "md:hidden")}
+              href={root}
+            >
+              All conversations
+            </Link>
+            {saved && !wide && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="ml-auto"
+                onClick={() => setShowChanges(!reviewing)}
+              >
+                {reviewing
+                  ? "Conversation"
+                  : `Review changes (${saved.files.length})`}
+              </Button>
+            )}
+          </div>
+        )}
+        <header className="flex min-w-0 flex-wrap items-center gap-3">
+          <Bot aria-hidden="true" size={24} />
+          <h1
+            title={detail?.title}
+            className="min-w-0 flex-1 truncate text-lg font-semibold"
+          >
+            {detail?.title ??
+              (id
+                ? "Crab Agent"
+                : develop
+                  ? "Develop with Crab Agent"
+                  : "Ask Crab Agent")}
+          </h1>
+          {id &&
+            detail &&
+            (active ? (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => dispatch("stop")}
+              >
+                <Square /> Stop
+              </Button>
+            ) : (
+              <Button variant="ghost" onClick={() => setConfirm(true)}>
+                <Trash2 /> Delete
+              </Button>
+            ))}
+        </header>
+        {confirm && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
+            <span>Delete this conversation and its private history?</span>
+            <Button variant="outline" onClick={() => setConfirm(false)}>
+              Keep
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={busy}
+              onClick={() => dispatch("delete")}
+            >
+              Delete conversation
+            </Button>
+          </div>
+        )}
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+          {!id && !fromAnswer && profile.tools.includes("edit_files") && (
+            <FieldSelect
+              label="Mode"
+              disabled={!!pending || busy}
+              value={mode}
+              onValueChange={setMode}
+              options={[
+                { value: "ask", label: "Ask" },
+                {
+                  value: "develop",
+                  label: issueNumber ? "Implement with Agent" : "Develop",
+                },
+              ]}
+            />
+          )}
+          <GitBranch size={16} />
+          {id ? (
+            <span title={detail?.source.branch} className="min-w-0 truncate">
+              {detail?.source.branch.replace(/^refs\/heads\//, "")}
+            </span>
+          ) : branches.length ? (
+            <FieldSelect
+              label="Branch"
+              className="max-w-full"
+              disabled={!!pending || !!attachment}
+              value={ref?.name}
+              onValueChange={choose}
+              options={branches.map((b) => ({
+                value: b.name,
+                label: b.name.slice(11),
+              }))}
+            />
+          ) : (
+            <span>
+              {refs
+                ? "A branch is required to ask a question."
+                : "Loading branches…"}
+            </span>
+          )}
+          {head && (
+            <Link
+              href={repoHref(repo, { view: "commit", rev: head })}
+              aria-label={`Commit ${head}`}
+              className="inline-flex min-w-0 items-center gap-1 font-mono text-xs hover:underline"
+            >
+              <GitCommitHorizontal size={15} />
+              <span className="break-all" title={head}>
+                {id ? head.slice(0, 10) : head}
+              </span>
+            </Link>
+          )}
+          {issueNumber && (
+            <Link
+              className="underline"
+              href={repoHref(repo, {
+                view: "issues",
+                issue: String(issueNumber),
+              })}
+            >
+              Issue #{issueNumber} · version {issueVersion}
+            </Link>
+          )}
+        </div>
+        {issue.preview}
+        {fromAnswer && parent && selectedText && (
+          <section
+            aria-label="Selected Ask answer"
+            className="grid min-w-0 gap-3 rounded-xl border p-4 text-sm"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-medium">Selected answer</h2>
+              <Link className="underline" href={sessionLink(parent.session_id)}>
+                Back to Ask
+              </Link>
+            </div>
+            <blockquote
+              tabIndex={0}
+              className="max-h-[28dvh] overflow-y-auto rounded-md bg-muted p-3 whitespace-pre-wrap [overflow-wrap:anywhere]"
+            >
+              {selectedText}
+            </blockquote>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={copyAnswer}
+                disabled={busy || !!pending || draining}
+                onChange={(event) => setCopyAnswer(event.target.checked)}
+              />
+              Copy this answer into a new Develop conversation. It will go to
+              the model and stay in Develop if I delete the original Ask.
+            </label>
+          </section>
+        )}
+        {attachment?.kind === "comparison" && (
+          <p className="text-sm [overflow-wrap:anywhere]">
+            Share up to 64 changed paths and change types from PR #
+            {attachment.pull} since its merge base. Base branch tip{" "}
+            {attachment.base}. The agent can read files on the selected head.
+          </p>
+        )}
+        {attachment?.kind === "review" && (
+          <p className="text-sm [overflow-wrap:anywhere]">
+            Share the published comment from PR #{attachment.pull}, thread #
+            {attachment.thread}, version {attachment.version}. Base commit{" "}
+            {attachment.base}.
+          </p>
+        )}
+        {attachment?.kind === "failure" && (
+          <p className="text-sm [overflow-wrap:anywhere]">
+            Share rendered output and annotations from failed job{" "}
+            {attachment.job}, run {attachment.run}, attempt {attachment.attempt}
+            , page {attachment.cursor}. Redactions remain in place.
+            {attachment.comparison && (
+              <>
+                {" "}
+                PR #{attachment.comparison.pull} tested merge{" "}
+                {attachment.comparison.tested} against base{" "}
+                {attachment.comparison.base}. The agent starts from the PR head.
+              </>
+            )}
+          </p>
+        )}
+        {file && (
+          <fieldset
+            disabled={busy || !!pending}
+            className="flex flex-wrap items-center gap-3 text-sm"
+          >
+            <legend className="mb-2 font-mono [overflow-wrap:anywhere]">
+              {file}
+            </legend>
+            <label>
+              From line{" "}
+              <input
+                type="number"
+                className="w-20 rounded border bg-transparent p-1"
+                min={1}
+                value={start || ""}
+                onChange={(e) => setStart(Number(e.target.value))}
+              />
+            </label>
+            <label>
+              Through line{" "}
+              <input
+                type="number"
+                className="w-20 rounded border bg-transparent p-1"
+                min={start}
+                max={start + 99}
+                value={end || ""}
+                onChange={(e) => setEnd(Number(e.target.value))}
+              />
+            </label>
+            <p role={invalidRange ? "alert" : undefined}>
+              Attach up to 100 lines and 4 KiB of source text.
+            </p>
+          </fieldset>
+        )}
+        <div
+          className={cn(
+            "flex min-w-0 flex-col gap-2",
+            id && "min-h-0 flex-1",
+            reviewing && "hidden",
+          )}
+        >
+          {id && (
+            <Transcript
+              events={events}
+              active={!!active}
+              developHref={
+                !develop &&
+                !busy &&
+                !pending &&
+                !draining &&
+                caughtUp &&
+                detail.status === "completed" &&
+                profile.tools.includes("edit_files")
+                  ? (seq) =>
+                      repoHref(repo, {
+                        view: "agents",
+                        from_answer: id,
+                        answer_seq: String(seq),
+                      })
+                  : undefined
+              }
+              status={
+                detail?.status === "interrupted"
+                  ? "Turn interrupted"
+                  : detail?.status === "waiting"
+                    ? "Waiting for your answer"
+                    : changes.data?.request_id
+                      ? "Conversation closed for edits"
+                      : "Ready for a follow-up"
+              }
+            />
+          )}
+          {changes.error && (
+            <p role="alert">
+              Could not load the saved changes.{" "}
+              <Button variant="outline" onClick={changes.retry}>
+                Retry
+              </Button>
+            </p>
+          )}
+          <div
+            className={cn(
+              "grid min-w-0 gap-2 text-xs text-muted-foreground",
+              id && "max-h-[26dvh] overflow-y-auto border-t pt-2",
+            )}
+          >
+            {!id && (
+              <p className="[overflow-wrap:anywhere]">
+                Prompts, conversation and selected source excerpts go to{" "}
+                {profile.destination}. {profile.retention}
+              </p>
+            )}
+            {!id && develop && (
+              <p>
+                {profile.tools.includes("run_command")
+                  ? "Offline commands can read the checkout. Output goes to the model. Selected files can be imported for review."
+                  : "Text edits only. No command execution."}{" "}
+                Publication requires approval.
+              </p>
+            )}
+            <details>
+              <summary className="cursor-pointer rounded-md py-1">
+                <LockKeyhole size={13} className="mr-1 inline" />
+                <span className="font-medium text-foreground">
+                  Private {develop ? "Develop" : "Ask"} · {profile.model}
+                </span>
+                {" · "}
+                {usd(usage?.microusd ?? 0)} recorded of{" "}
+                {usd(limits.spend_microusd)}
+                {reservation?.type === "reserved" && (
+                  <span className="font-medium text-foreground">
+                    {" "}
+                    · Up to {usd(reservation.maximum.microusd)} unconfirmed
+                  </span>
+                )}{" "}
+                · Limits
+              </summary>
+              <div className="grid gap-1 rounded-lg bg-muted p-3 [overflow-wrap:anywhere]">
+                {id && (
+                  <p>
+                    Prompts, conversation and selected source excerpts go to{" "}
+                    {profile.destination}. {profile.retention}
+                  </p>
+                )}
+                <p>
+                  {develop
+                    ? profile.tools.includes("run_command")
+                      ? "Offline commands · Console output goes to the model"
+                      : "Private edits"
+                    : "Read only"}
+                  {" · "}
+                  {limits.queued_seconds / 60} minutes from creation ·{" "}
+                  {limits.tool_calls} tool calls maximum
+                </p>
+                <p>
+                  {(usage?.input ?? 0).toLocaleString()} /{" "}
+                  {limits.input_tokens.toLocaleString()} input tokens ·{" "}
+                  {usage?.output ?? 0} / {limits.output_tokens} output tokens
+                </p>
+                <p>
+                  {usd(usage?.microusd ?? 0)} recorded of{" "}
+                  {usd(limits.spend_microusd)} USD per conversation
+                </p>
+                {limits.organization_spend_microusd != null &&
+                  limits.organization_actor_spend_microusd != null && (
+                    <p>
+                      Shared across this organization’s repositories ·{" "}
+                      {usd(limits.organization_spend_microusd)} total ·{" "}
+                      {usd(limits.organization_actor_spend_microusd)} per
+                      person. Pending requests count toward both limits.
+                    </p>
+                  )}
+              </div>
+            </details>
+          </div>
+          {notice && (
+            <p role="alert" className="text-sm text-destructive">
+              {notice}
+            </p>
+          )}
+          {detail?.status === "waiting" &&
+            last?.type === "waiting" &&
+            last.seq === detail.revision &&
+            !pending && (
+              <AnswerForm
+                key={last.seq}
+                choices={last.choices}
+                busy={busy || issue.blocked}
+                send={(choice) => dispatch("resume", choice)}
+              />
+            )}
+          {caughtUp && detail.resumable && !pending && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <Button
+                variant="outline"
+                disabled={busy || issue.blocked}
+                onClick={() => dispatch("resume")}
+              >
+                Resume from checkpoint
+              </Button>
+              <span>
+                Saved results are reused. New model calls count against your
+                budget.
+              </span>
+            </div>
+          )}
+          {pending && !busy && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span>Submission unconfirmed.</span>
+              {!original && (
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        "Forget this recovery ID? An accepted request can still finish and incur charges.",
+                      )
+                    )
+                      clear(pending);
+                  }}
+                >
+                  Forget recovery ID
+                </Button>
+              )}
+              <Button variant="outline" onClick={() => dispatch("check")}>
+                Check submission
+              </Button>
+              {original && (
+                <Button variant="outline" onClick={() => dispatch("ask")}>
+                  Retry original request
+                </Button>
+              )}
+            </div>
+          )}
+          {draining && (
+            <p role="status" className="notice">
+              New conversations are paused for maintenance. You can still open
+              existing conversations.
+            </p>
+          )}
+          {((!id && !draining) ||
+            (caughtUp &&
+              detail.status === "completed" &&
+              (!develop || (changes.data && !changes.data.request_id)))) && (
+            <form
+              className="sticky bottom-2 grid min-w-0 shrink-0 gap-2 rounded-xl border bg-background p-2 shadow-sm"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (
+                  !pending &&
+                  prompt.trim() &&
+                  !tooLong &&
+                  !invalidRange &&
+                  !invalidAnswer &&
+                  head
+                )
+                  void dispatch("ask");
+              }}
+            >
+              <label htmlFor="agent-prompt" className="sr-only">
+                {id
+                  ? "Follow-up"
+                  : develop
+                    ? "Development request"
+                    : "Question"}
+              </label>
+              <Textarea
+                id="agent-prompt"
+                className={cn(
+                  "border-0 shadow-none max-h-[22dvh] resize-none overflow-y-auto",
+                  id ? "min-h-12" : "min-h-24",
+                )}
+                rows={id ? 2 : 4}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    !event.nativeEvent.isComposing &&
+                    (event.metaKey || event.ctrlKey)
+                  ) {
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }}
+                disabled={busy || !!pending}
+                placeholder={
+                  id
+                    ? develop
+                      ? "Request another change…"
+                      : "Ask about this answer…"
+                    : develop
+                      ? "Describe the change you want to review…"
+                      : "Where is this behavior implemented?"
+                }
+                value={prompt}
+                onChange={(e) => edit(e.target.value)}
+              />
+              {tooLong && <p role="alert">Keep the prompt under 16 KiB.</p>}
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="px-1 text-xs text-muted-foreground">
+                  Ctrl / ⌘ + Enter
+                </span>
+                <Button
+                  className="ml-auto"
+                  type="submit"
+                  disabled={
+                    !head ||
+                    busy ||
+                    !!pending ||
+                    !prompt.trim() ||
+                    tooLong ||
+                    invalidAnswer ||
+                    issue.blocked ||
+                    invalidRange
+                  }
+                >
+                  <ArrowUp />
+                  {develop ? "Send request" : "Send question"}
+                </Button>
+              </div>
+            </form>
+          )}
+        </div>
+        {reviewing && (
+          <div className="min-h-0 flex-1 overflow-y-auto">{reviewPane}</div>
+        )}
+      </div>
+      {split && (
+        <div className="min-h-0 min-w-0 overflow-y-auto overscroll-contain border-l pl-4 pr-1">
+          {reviewPane}
+        </div>
+      )}
+    </section>
+  );
+}

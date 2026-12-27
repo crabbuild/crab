@@ -53,6 +53,58 @@ retry in the original tab with the same option. **Re-run jobs** and
 **Re-run failed jobs** use separate submission IDs.
 See [manual workflows](../../../server/docs/checks.md#browse-native-runs).
 
+## Crab Agent conversations
+
+Return to **Agents** with the same account. Opening a conversation or
+returning to its tab checks access again. If the live stream skips an event,
+Crab tries twice to read from the last confirmed event. **Reconnect** loads
+the saved history again. Neither action resends a prompt or an answer.
+
+If a submission is unconfirmed, choose **Check submission** in the original
+tab. For a follow-up or answer, look for the saved message. Use **Retry
+original request** only to send the same input with the same ID. A new
+request can incur another charge.
+
+If **Limits** shows an unconfirmed amount, Crab lost confirmation of a
+provider request. The recorded total covers saved decisions. The separate
+amount is the most the last request could cost. Crab stops the turn and
+does not repeat the call. Ask the operator to check the provider record
+before starting another conversation. Deleting the conversation cannot
+refund the reservation.
+
+From an issue, choose **Ask Crab Agent** or **Implement with Agent**.
+Review **Issue text the model can read** before sending. Comments and
+attachments are excluded. If the issue changed, check any unconfirmed
+submission first. Then reopen the issue to start a conversation with
+its current text. An edit after approval leaves **Check publication**
+available for the original proposal.
+
+The pilot ends ten minutes after creation, including time spent waiting
+for an answer. At expiry the tab hides the conversation, private changes
+and title. Stopping or deleting a session prompts other open tabs in the
+same browser to recheck access. Other browsers learn about revocation on
+their next authorized read.
+
+## Crab Agent publication
+
+Keep the original tab and reopen the Develop session. Before publishing,
+the browser saves the approval ID for this account, repository, session
+and revision. It stores no diff, prompt or PR text. Once the server shows
+the approved request, the conversation owns recovery across tabs.
+
+1. Choose **Check publication** to look up existing receipts. Reloading
+   never approves, publishes or retries.
+2. Open the published commit and draft if available. If either result is
+   still unconfirmed, check again before retrying. A retry can start missing
+   work and trigger workflows or notifications.
+3. With the original base, review the proposal and explicitly retry the
+   missing step. If the base moved, check for the original draft first.
+   Use **Review current branch comparison** to inspect a new comparison
+   before opening a separate PR.
+
+See [review private changes](../../../crates/crab-server/docs/repository-apis.md#review-private-text-changes)
+for receipt states and terminal rejections.
+
 ## Issues and pull requests
 
 Open **Saved discussion drafts and submissions** above repository content,

@@ -1,0 +1,410 @@
+import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import type { RootContent } from "mdast";
+import type { AgentEvent } from "@/lib/contracts";
+import { Link } from "@/components/navigation/link";
+import { FileText, Search, CheckCircle2, LoaderCircle } from "lucide-react";
+
+const parser = unified().use(remarkParse);
+
+// Only server-created citations become links. Raw HTML, image sources,
+// embedded diagrams and arbitrary URLs from the provider stay inert.
+function markdown(node: RootContent): ReactNode {
+  const children =
+    "children" in node
+      ? node.children.map((n, i) => <Fragment key={i}>{markdown(n)}</Fragment>)
+      : null;
+  switch (node.type) {
+    case "text":
+    case "html":
+      return node.value;
+    case "code":
+      return (
+        <pre className="my-2 overflow-auto rounded-md bg-muted p-3 text-xs">
+          <code>{node.value}</code>
+        </pre>
+      );
+    case "inlineCode":
+      return <code className="rounded bg-muted px-1">{node.value}</code>;
+    case "strong":
+    case "heading":
+      return (
+        <strong className={node.type === "heading" ? "block mt-3" : undefined}>
+          {children}
+        </strong>
+      );
+    case "emphasis":
+      return <em>{children}</em>;
+    case "paragraph":
+      return <p className="my-2">{children}</p>;
+    case "list":
+      return node.ordered ? (
+        <ol className="list-decimal pl-5">{children}</ol>
+      ) : (
+        <ul className="list-disc pl-5">{children}</ul>
+      );
+    case "listItem":
+      return <li>{children}</li>;
+    case "break":
+      return <br />;
+    case "image":
+    case "imageReference":
+      return node.alt;
+    default:
+      return children;
+  }
+}
+
+const labels: Record<string, string> = {
+  ask_user: "Asking for clarification",
+  read_file: "Reading file",
+  search_code: "Searching source",
+  read_issue: "Reading issue",
+  read_workspace: "Reading workspace file",
+  list_files: "Listing workspace files",
+  edit_files: "Editing private files",
+  import_files: "Importing selected command outputs",
+  propose_changes: "Preparing changes for review",
+};
+const failures = {
+  budget: "This conversation reached a spending, token or tool limit.",
+  context_limit: "This conversation reached its context limit.",
+  source_unavailable: "The selected source is no longer available.",
+  unconfirmed_charge:
+    "Provider usage could not be confirmed. The full request may count toward your budget. No automatic retry was made.",
+  worker: "The agent stopped unexpectedly.",
+  payload_unavailable:
+    "Crab could not save or verify the private history. Check storage before resuming.",
+  command_unknown:
+    "The sandbox was retired without a confirmed result. Resume to let the agent try again in a fresh workspace.",
+  access_changed: "Authorization changed during this turn.",
+};
+
+export function commandStatus(
+  event: Extract<AgentEvent, { type: "command_result" }>,
+) {
+  if (event.timeout) return "Timed out";
+  return event.exit == null ? "No confirmed exit" : "Exit " + event.exit;
+}
+
+function Message({
+  event,
+  revision,
+  developHref,
+}: {
+  event: AgentEvent;
+  revision: number;
+  developHref?: (seq: number) => string;
+}) {
+  switch (event.type) {
+    case "waiting":
+      return (
+        <p className="font-medium [overflow-wrap:anywhere]">{event.question}</p>
+      );
+    case "answered":
+    case "user":
+      return (
+        <div className="ml-auto max-w-[90%] rounded-xl bg-muted px-4 py-3 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          <span className="sr-only">
+            {event.type === "answered" ? "You chose " : "You asked "}
+          </span>
+          {event.text}
+        </div>
+      );
+    case "answer_context":
+      return (
+        <details className="min-w-0 rounded-lg border p-3 text-sm">
+          <summary className="cursor-pointer font-medium">
+            Answer copied from Ask
+          </summary>
+          <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {event.text}
+          </p>
+        </details>
+      );
+    case "assistant":
+      return (
+        <article
+          aria-label="Crab Agent answer"
+          className="min-w-0 leading-6 [overflow-wrap:anywhere]"
+        >
+          {parser.parse(event.text).children.map((node, i) => (
+            <Fragment key={i}>{markdown(node)}</Fragment>
+          ))}
+          {developHref && (
+            <Link
+              href={developHref(event.seq)}
+              className="mt-2 inline-block rounded-md border px-3 py-1 text-xs font-medium hover:bg-muted"
+            >
+              Develop from this answer
+            </Link>
+          )}
+        </article>
+      );
+    case "workspace":
+      return (
+        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          Saved workspace revision {event.revision}
+          {event.imported.length > 0 && (
+            <> · Imported {event.imported.join(", ")}</>
+          )}
+        </p>
+      );
+    case "command_call":
+      return (
+        <div className="min-w-0 space-y-1">
+          <p className="text-xs font-medium text-muted-foreground">
+            Offline command · Revision {event.revision}
+          </p>
+          <pre
+            dir="ltr"
+            className="overflow-auto rounded-md border p-3 text-xs"
+          >
+            <code>{event.command}</code>
+          </pre>
+        </div>
+      );
+    case "command_result":
+      return (
+        <section
+          className="min-w-0 space-y-2 text-xs"
+          aria-label="Command result"
+        >
+          <p className="flex flex-wrap items-center gap-2">
+            <span
+              className={
+                event.exit === 0 && !event.timeout
+                  ? "font-medium"
+                  : "text-destructive"
+              }
+            >
+              {commandStatus(event)}
+            </span>
+            <span className="text-muted-foreground">
+              Revision {event.revision} · Untrusted output
+            </span>
+            {event.truncated && <span>Truncated</span>}
+          </p>
+          {event.output && (
+            <pre
+              dir="ltr"
+              className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 [overflow-wrap:anywhere]"
+            >
+              <code>{event.output}</code>
+            </pre>
+          )}
+          {event.outputs.length > 0 && (
+            <p className="[overflow-wrap:anywhere]">
+              Captured for possible import · {event.outputs.join(", ")}
+            </p>
+          )}
+          {event.omitted && (
+            <p>
+              {event.omitted === "capture_refused"
+                ? "No files captured. One or more outputs were missing, unsafe or too large."
+                : event.omitted === "capture_limit"
+                  ? "No files captured. The conversation has too little space left."
+                  : event.omitted.replaceAll("_", " ")}
+            </p>
+          )}
+          {event.revision < revision && (
+            <p className="font-medium">
+              Outdated result. The workspace changed after this command.
+            </p>
+          )}
+        </section>
+      );
+    case "tool_call":
+      return (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Search size={14} />
+          {labels[event.tool] ?? event.tool}
+        </div>
+      );
+    case "tool_result":
+      return (
+        <div className="flex flex-wrap gap-2">
+          {event.sources.map(
+            ({ url, label }, i) =>
+              url.startsWith("/") &&
+              !url.startsWith("//") &&
+              !url.includes("\\") && (
+                <Link
+                  key={i}
+                  href={url}
+                  className="inline-flex min-w-0 items-center gap-1 rounded-md border px-2 py-1 text-xs [overflow-wrap:anywhere] hover:underline"
+                >
+                  <FileText className="shrink-0" size={14} />
+                  {label}
+                </Link>
+              ),
+          )}
+          {event.truncated && (
+            <span className="text-xs text-muted-foreground">
+              Partial results
+            </span>
+          )}
+          {event.omitted && (
+            <span className="text-xs text-muted-foreground">
+              Omitted · {event.omitted.replaceAll("_", " ")}
+            </span>
+          )}
+        </div>
+      );
+    case "resumed":
+      return (
+        <p className="text-xs text-muted-foreground">Resumed from checkpoint</p>
+      );
+    case "completed":
+      return (
+        <p className="flex gap-1 items-center text-xs text-muted-foreground">
+          <CheckCircle2 size={14} />
+          Turn complete
+        </p>
+      );
+    case "interrupted":
+      return (
+        <p role="alert" className="text-destructive">
+          {failures[event.reason]}
+        </p>
+      );
+    case "reserved":
+      return null;
+  }
+}
+
+function activity(event: AgentEvent) {
+  return (
+    event.type === "command_call" ||
+    event.type === "command_result" ||
+    event.type === "tool_call" ||
+    event.type === "workspace" ||
+    event.type === "tool_result"
+  );
+}
+
+export function Transcript({
+  events,
+  active,
+  status,
+  developHref,
+}: {
+  events: AgentEvent[];
+  active: boolean;
+  status: string;
+  developHref?: (seq: number) => string;
+}) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const position = useRef(0);
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el || !el.firstElementChild) return;
+    // Review arrives independently. Its column and the growing composer
+    // can reflow a completed transcript without a new event.
+    const observer = new ResizeObserver(() => {
+      if (following.current) {
+        el.scrollTop = el.scrollHeight;
+        position.current = el.scrollTop;
+      }
+    });
+    observer.observe(el);
+    observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
+
+  const revision =
+    events
+      .slice()
+      .reverse()
+      .find((e) => e.type === "workspace")?.revision ?? 0;
+  const items: ReactNode[] = [];
+  const render = (event: AgentEvent) => (
+    <Message
+      key={event.seq}
+      event={event}
+      revision={revision}
+      developHref={developHref}
+    />
+  );
+  // Metering records between tools don't split an activity group. Keep
+  // command receipts beside their calls even while a turn is streaming.
+  const visible = events.filter((e) => e.type !== "reserved");
+  for (let i = 0; i < visible.length; ) {
+    const event = visible[i++];
+    if (!activity(event)) {
+      items.push(render(event));
+      continue;
+    }
+    const group: AgentEvent[] = [event];
+    while (i < visible.length && activity(visible[i])) group.push(visible[i++]);
+    const count = group.filter(
+      (e) => e.type === "tool_call" || e.type === "command_call",
+    ).length;
+    const failures = group.filter(
+      (e) => e.type === "command_result" && e.exit !== 0,
+    ).length;
+    items.push(
+      <details
+        open
+        key={event.seq}
+        className="min-w-0 rounded-lg border text-xs"
+      >
+        <summary className="cursor-pointer px-3 py-2 font-medium">
+          Tool activity
+          {count > 0 && ` · ${count} ${count === 1 ? "call" : "calls"}`}
+          {failures > 0 && (
+            <span className="text-destructive">
+              {" "}
+              · {failures} failed or unconfirmed
+            </span>
+          )}
+        </summary>
+        <div className="grid min-w-0 gap-3 border-t p-3">
+          {group.map(render)}
+        </div>
+      </details>,
+    );
+  }
+  const last = events.at(-1);
+  const progress =
+    last?.type === "reserved"
+      ? "Waiting for the model…"
+      : last?.type === "command_call"
+        ? "Running an offline command…"
+        : last?.type === "tool_call"
+          ? labels[last.tool]
+          : "Crab Agent is working…";
+  return (
+    <div
+      ref={viewport}
+      role="region"
+      aria-label="Conversation history"
+      tabIndex={0}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        // Programmatic scroll events can arrive after the next resize.
+        // Only moving up away from the tail should turn off following.
+        if (el.scrollHeight - el.scrollTop - el.clientHeight < 32)
+          following.current = true;
+        else if (el.scrollTop < position.current) following.current = false;
+        position.current = el.scrollTop;
+      }}
+      className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t px-1 py-3 text-sm"
+    >
+      <div className="grid min-w-0 gap-3">
+        {items}
+        <p
+          role="status"
+          className="flex items-center gap-2 text-xs text-muted-foreground"
+        >
+          {active && (
+            <LoaderCircle size={14} className="motion-safe:animate-spin" />
+          )}
+          {active ? progress : status}
+        </p>
+      </div>
+    </div>
+  );
+}

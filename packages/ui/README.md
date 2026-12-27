@@ -69,6 +69,7 @@ The Rust build embeds `dist/`.
 | Tabs, files, diffs and SQL | [repository](src/features/repository/) | [Browsing](docs/browsing.md) |
 | Models, media and binary files | [files](src/features/repository/files/) | [Asset previews](docs/previews.md) |
 | Issues and pull requests | [discussion](src/components/discussion/), [features](src/features/) | [Discussions](docs/collaboration.md) |
+| Private agent conversations | [Agents](src/features/agents/) | [Ask](../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation) · [Develop from an answer](../../crates/crab-server/docs/repository-apis.md#develop-from-an-ask-answer) · [Review and preview](docs/previews.md#preview-agent-changes) |
 | Teams and planning | [organizations](src/features/organizations/), [projects](src/features/projects/) | [Access and projects](docs/projects.md) |
 | Controls, layout and themes | [components](src/components/), [styles](src/styles/) | [Design system](#design-system) |
 

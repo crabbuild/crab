@@ -153,6 +153,7 @@ interface Detail {
       number: number;
       activity?: string | { merge_group: { publication: { prefix: string } } };
       base_oid: string;
+      head_ref: string;
       head_oid: string;
     };
   };
@@ -1636,6 +1637,21 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
               ? data.reused_jobs?.[selected.id]
               : undefined;
             const holder = selected && data.waiting_jobs?.[selected.id];
+            const pull = data.run.pull;
+            const failureSource = pull
+              ? typeof pull.activity === "string" &&
+                pull.head_ref?.startsWith("refs/heads/")
+                ? {
+                    from_branch: pull.head_ref,
+                    at: pull.head_oid,
+                    failed_pull: String(pull.number),
+                    review_base: pull.base_oid,
+                    tested: data.run.commit,
+                  }
+                : undefined
+              : data.run.reference.startsWith("refs/heads/")
+                ? { from_branch: data.run.reference, at: data.run.commit }
+                : undefined;
             return (
               <div className="grid min-w-0 grid-cols-1 gap-5">
                 <header className="flex min-w-0 flex-wrap items-start justify-between gap-4 border-b pb-5">
@@ -2158,6 +2174,13 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                         <p>Execution was disabled for this run.</p>
                       ) : (
                         <Logs
+                          failureSource={
+                            data.status === "failure" &&
+                            selected.state === "failure" &&
+                            !origin
+                              ? failureSource
+                              : undefined
+                          }
                           commit={data.run.commit}
                           key={JSON.stringify([
                             attempt,

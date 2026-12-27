@@ -72,6 +72,16 @@ type Props = {
   write?: { branch: string };
 };
 
+function agentFile(name: string) {
+  try {
+    // The file view escapes percent signs and represents non-UTF-8 bytes
+    // as %XX. Agent readers require a lossless UTF-8 path.
+    return decodeURIComponent(name);
+  } catch {
+    return undefined;
+  }
+}
+
 const DEFAULT_BLAME_PANE_WIDTH = 48;
 
 const MIN_BLAME_PANE_WIDTH = 25;
@@ -112,6 +122,7 @@ export function FileView({
 }: Props) {
   const position = useContext(TabPosition);
   const preview = previewDescriptor(name);
+  const agentPath = repo.agent_enabled && write ? agentFile(name) : undefined;
   const previewFirst = preview !== null;
   const state = useRequest<FilePreviewContent>(
     endpoint(repo, "file-preview", { rev, path_hex: path }),
@@ -137,7 +148,7 @@ export function FileView({
     // A line permalink targets the source even when the file opens in a rich preview.
     previewFirst &&
     !position?.current?.source &&
-    !/^#L\d+$/.test(window.location.hash)
+    !/^#L\d+(?:-L\d+)?$/.test(window.location.hash)
       ? "preview"
       : "code",
   );
@@ -286,9 +297,23 @@ export function FileView({
           if (code) code.scrollLeft = saved.left;
           return;
         }
-        const match = window.location.hash.match(/^#L(\d+)$/);
+        const match = window.location.hash.match(/^#L(\d+)(?:-L(\d+))?$/);
         if (!match) return;
-        revealSourceLine(Number(match[1]));
+        const first = Number(match[1]);
+        const last = Number(match[2] ?? first);
+        if (
+          !Number.isSafeInteger(first) ||
+          !Number.isSafeInteger(last) ||
+          last < first ||
+          last - first >= 100
+        )
+          return;
+        revealSourceLine(first);
+        for (let line = first + 1; line <= last; line++) {
+          sourceRoot()
+            ?.querySelector(`[data-line="${line}"]`)
+            ?.setAttribute("data-code-symbol-target", "true");
+        }
       },
       unsafeCSS: `
         [data-code-symbol-hover] { background: color-mix(in srgb, var(--warning) 10%, transparent); border-radius: 3px; cursor: pointer; }
@@ -440,6 +465,31 @@ export function FileView({
                       variant="outline"
                     >
                       <CodeIcon data-icon="inline-start" />
+                    </Button>
+                  )}
+                {write &&
+                  agentPath &&
+                  text &&
+                  content.classification === "OrdinaryGit" &&
+                  content.size <= 256 * 1024 && (
+                    <Button asChild variant="outline" size="sm">
+                      <Link
+                        href={repoHref(repo, {
+                          view: "agents",
+                          from_file: agentPath,
+                          at: content.commit,
+                          from_branch: write.branch,
+                          lines: String(
+                            Math.min(
+                              100,
+                              text.split("\n").length -
+                                Number(text.endsWith("\n")),
+                            ),
+                          ),
+                        })}
+                      >
+                        Ask about file
+                      </Link>
                     </Button>
                   )}
                 <Button asChild variant="outline" size="sm">

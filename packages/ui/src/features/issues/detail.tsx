@@ -23,6 +23,7 @@ import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
 import { useReturnFocus } from "@/components/discussion/hooks";
 
+import type { AgentCapabilities } from "@/lib/contracts";
 import type { Issue, IssueTransfer } from "./model";
 import { timestamp } from "@/components/discussion/time";
 import { IssueSummary } from "./summary";
@@ -44,6 +45,12 @@ export function IssueDetail({
   const conversationLock = useConversationLock();
   const resource = useRequest<Issue | IssueTransfer>(
     endpoint(repo, `issues/${number}`),
+  );
+  const capabilities = useRequest<AgentCapabilities>(
+    repo.agent_enabled && !repo.archived
+      ? endpoint(repo, "agents/capabilities")
+      : null,
+    repo.id,
   );
   const [issue, setIssue] = useState<Issue>();
   const [editing, setEditing] = useState(false);
@@ -351,6 +358,28 @@ export function IssueDetail({
                   }}
                 />
               )}
+              {capabilities.data?.model_execution &&
+                ["ask", "develop"].map((mode) =>
+                  mode === "ask" ||
+                  capabilities.data?.profiles.some(
+                    (p) => p.model_execution && p.tools.includes("edit_files"),
+                  ) ? (
+                    <Button key={mode} asChild variant="outline" size="sm">
+                      <Link
+                        href={repoHref(repo, {
+                          view: "agents",
+                          from_issue: String(number),
+                          issue_version: String(current.version),
+                          mode,
+                        })}
+                      >
+                        {mode === "ask"
+                          ? "Ask Crab Agent"
+                          : "Implement with Agent"}
+                      </Link>
+                    </Button>
+                  ) : null,
+                )}
               {current.can_transfer && !repo.archived && (
                 <IssueMove
                   repo={repo}

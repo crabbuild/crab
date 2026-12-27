@@ -411,6 +411,31 @@ export function ReviewThreadCard({
               <DiscussionMarkdown>{thread.body}</DiscussionMarkdown>
             )}
           </div>
+          {repo.agent_review_context &&
+            !minimized &&
+            !editing &&
+            !thread.outdated &&
+            !thread.resolved &&
+            !pull.head_repository &&
+            pull.state === "open" &&
+            thread.head_oid === pull.head_oid &&
+            thread.base_oid === pull.base_oid && (
+              <Button asChild size="sm" variant="outline">
+                <Link
+                  href={repoHref(repo, {
+                    view: "agents",
+                    from_pull: String(pull.number),
+                    from_branch: pull.head_ref,
+                    at: thread.head_oid,
+                    review_base: thread.base_oid,
+                    thread: String(thread.number),
+                    version: String(thread.version),
+                  })}
+                >
+                  Ask about review
+                </Link>
+              </Button>
+            )}
           <Reactions
             repo={repo}
             csrf={csrf}
