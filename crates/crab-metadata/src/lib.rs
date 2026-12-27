@@ -52,6 +52,7 @@ pub mod segmented;
 #[cfg(feature = "storage")]
 pub mod segmented_store;
 pub mod shallow_closure;
+pub mod shared_collections;
 pub mod split_commit_graph;
 #[cfg(all(test, feature = "storage"))]
 mod test_stores;

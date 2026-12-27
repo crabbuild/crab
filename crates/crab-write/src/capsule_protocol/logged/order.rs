@@ -30,14 +30,11 @@ pub(super) struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    /// Read the leaves of successive entries, and find what each one needs.
+    /// Find what each of successive entries needs.
     pub(super) async fn read(entries: &[LogEntry<'a>]) -> Result<Vec<Self>> {
-        let bodies = entries.iter().map(|entry| entry.leaf.cloned());
-        let bodies = bodies.collect::<Vec<_>>();
+        let leaves = entries.iter().map(|entry| entry.leaf.cloned());
+        let leaves = leaves.collect::<Vec<_>>();
         let leaves = tokio::task::spawn_blocking(move || {
-            let leaves = bodies.into_iter();
-            let leaves = leaves.map(|body| body.map(CapsuleRun::decode).transpose());
-            let leaves = leaves.collect::<std::result::Result<Vec<_>, _>>()?;
             let suppliers = suppliers(&leaves)?;
             Ok::<_, WriteError>(leaves.into_iter().zip(suppliers))
         });

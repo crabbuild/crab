@@ -250,17 +250,13 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
         priors: &[ObjectId],
         mut observe: Option<&mut CommitObserver<'_>>,
     ) -> Result<Vec<Link>> {
-        self.ask(
-            links
-                .iter()
-                .filter(|link| !link.proven)
-                .map(|link| link.oid),
-        )?;
+        let unproven = links.iter().filter(|link| !link.proven);
+        self.ask_unreceived(unproven.map(|link| link.oid))?;
         if !priors.is_empty() {
             let asks_all = self.source.priors_hold_received();
             let asked = links
                 .iter()
-                .filter(|link| asks_all || link.proven || self.proven_kind(&link.oid).is_some())
+                .filter(|link| asks_all || link.proven || !self.graph.is_ruled_out(&link.oid))
                 .map(|link| link.oid)
                 .filter(|oid| !priors.contains(oid))
                 .collect::<Vec<_>>();

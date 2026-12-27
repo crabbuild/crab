@@ -103,6 +103,49 @@ proptest! {
             new.into_iter().collect::<Vec<_>>(),
         );
     }
+
+    #[test]
+    fn objects_admitted_together_leave_the_same_proof(
+        steps in prop::collection::vec(
+            (0_usize..3, prop::collection::vec(0_u32..600, 0..40), any::<bool>()),
+            1..24,
+        ),
+    ) {
+        let oid = |value: u32| format!("{value:040x}");
+        let refs = ["refs/heads/a", "refs/heads/b", "refs/heads/c"];
+        let mut tips = [1000, 1001, 1002].map(|tip| (oid(tip), BTreeSet::from([oid(tip)])));
+        let closures = refs.iter().zip(&tips).map(|(name, (_, objects))| {
+            ((*name).to_owned(), objects.iter().cloned().collect())
+        });
+        let index = GitVisibilityIndex::new(
+            4,
+            "a".repeat(64),
+            "b".repeat(64),
+            closures.collect(),
+        )
+        .expect("valid visibility index");
+        let edits = (2000..).zip(steps).map(|(tip, (at, objects, rewrites))| {
+            let (old_oid, old) = tips[at].clone();
+            let mut new = if rewrites { BTreeSet::new() } else { old.clone() };
+            new.extend(objects.into_iter().chain([tip]).map(oid));
+            tips[at] = (oid(tip), new.clone());
+            let edit = GitVisibilityEdit::delta(Some(old_oid), oid(tip), &old, &new);
+            (refs[at].to_owned(), edit)
+        });
+        let edits = edits.collect::<Vec<_>>();
+        let mut admitted = index.clone();
+        admitted
+            .admit_objects(edits.iter().map(|(_, edit)| edit))
+            .expect("bounded dictionary");
+        let [one_by_one, together] = [index, admitted].map(|mut index| {
+            for (name, edit) in &edits {
+                index.apply_ref_edit(name.clone(), edit).expect("generated edit is valid");
+            }
+            let parts = index.ordinal_parts().expect("valid visibility index");
+            (parts.objects, parts.refs, parts.transitions, parts.incremental_history)
+        });
+        prop_assert_eq!(one_by_one, together);
+    }
 }
 
 #[test]

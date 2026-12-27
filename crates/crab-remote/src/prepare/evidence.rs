@@ -177,7 +177,7 @@ impl Source<'_> {
         let proof = Arc::make_mut(&mut self.proof);
         let known = Known {
             tip: tip.new,
-            closure: proof.plan(raw_oid(&tip.new)?, base, gained, lost),
+            closure: proof.plan(raw_oid(&tip.new)?, base, gained, lost)?,
         };
         self.pushed.insert(tip.new, known);
         // The next tag descends from the commit of this one, not from this tag. Yet
@@ -198,7 +198,7 @@ impl Source<'_> {
             let mut tags = raw(&peeled.tags)?;
             tags.sort_unstable();
             let proof = Arc::make_mut(&mut self.proof);
-            proof.plan(raw_oid(&commit)?, Some(tag.closure), Vec::new(), tags);
+            proof.plan(raw_oid(&commit)?, Some(tag.closure), Vec::new(), tags)?;
         }
         Ok(())
     }
@@ -225,7 +225,6 @@ impl Source<'_> {
         if open.is_empty() {
             return Ok(found);
         }
-        self.learn_tips();
         let mut passed = BTreeSet::new();
         let mut may_recall = true;
         loop {
@@ -236,7 +235,6 @@ impl Source<'_> {
                 break;
             }
             if may_recall && self.recall(name, &open)? {
-                self.learn_tips();
                 found.extend(self.known_among(&passed));
                 // Look at the newer steps before reading older ones.
                 may_recall = false;
@@ -250,16 +248,6 @@ impl Source<'_> {
         self.farthest(found)
     }
 
-    /// Look up every tip whose closure became known since the last time, also of refs
-    /// that moved on.
-    fn learn_tips(&mut self) {
-        // A new closure comes after the older ones.
-        for (tip, closure) in self.proof.tips().skip(self.learned) {
-            self.recorded.insert(ObjectId::Sha1(tip), closure);
-            self.learned += 1;
-        }
-    }
-
     /// Learn what the commits among `oids` reach that annotated tags name. Branches
     /// often start at a release, and no ref points at the commit of an annotated tag.
     fn learn_tagged<R: Received>(
@@ -269,7 +257,7 @@ impl Source<'_> {
         limits: GraphLimits,
     ) -> Result<()> {
         for oid in oids {
-            if self.recorded.contains_key(oid) {
+            if self.recorded(oid).is_some() {
                 continue;
             }
             let Some(tag) = self.tag_of(oid) else {
@@ -280,7 +268,6 @@ impl Source<'_> {
             // Only the tag itself proves which commit it names.
             if peeled.commit.is_some_and(|(commit, _)| commit == *oid) {
                 self.plan_beneath(tag, &peeled)?;
-                self.learn_tips();
             }
         }
         Ok(())
@@ -296,12 +283,14 @@ impl Source<'_> {
         self.known(tagged.get(oid)?)
     }
 
+    /// Any tip with a known closure, also of a ref that moved on.
+    fn recorded(&self, tip: &ObjectId) -> Option<Known> {
+        let closure = self.proof.closure_of(&raw_oid(tip).ok()?)?;
+        Some(Known { tip: *tip, closure })
+    }
+
     fn known_among(&self, oids: &BTreeSet<ObjectId>) -> Vec<Known> {
-        let known = oids.iter().filter_map(|tip| {
-            let closure = *self.recorded.get(tip)?;
-            Some(Known { tip: *tip, closure })
-        });
-        known.collect()
+        oids.iter().filter_map(|tip| self.recorded(tip)).collect()
     }
 
     /// Learn older tips of a ref that reaches some of `oids`, if there are more.

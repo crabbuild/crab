@@ -67,7 +67,7 @@ pub struct FetchNegotiation<'a> {
 /// One have, once each in the client's order.
 struct Have {
     oid: Oid,
-    /// Whether a visible ref reaches it, or `None` before anything told.
+    /// Whether a visible ref reaches it, or `None` as long as nothing told.
     is_common: Option<bool>,
 }
 
@@ -170,12 +170,12 @@ impl<'a> FetchNegotiation<'a> {
     fn learn_tips(&mut self) {
         let wants = self.wants.iter().copied();
         let named = wants.chain(self.haves.iter().map(|have| have.oid));
-        let named = named.collect::<HashSet<_>>();
-        let tips = self.closures.tips();
-        self.known = tips.filter(|(tip, _)| named.contains(tip)).collect();
+        let closures = &self.closures;
+        let known = named.filter_map(|tip| Some((tip, closures.closure_of(&tip)?)));
+        self.known = known.collect();
     }
 
-    /// List the haves that a visible ref reaches, in the client's order.
+    /// List the haves that are known to lie in a visible ref, in the client's order.
     pub async fn common_haves(&mut self) -> ReadResult<Vec<ObjectId>> {
         self.decide_haves().await.map_err(read_error)?;
         Ok(self.common().map(ObjectId::from).collect())
@@ -187,13 +187,23 @@ impl<'a> FetchNegotiation<'a> {
         haves.filter_map(|have| (have.is_common == Some(true)).then_some(have.oid))
     }
 
+    /// Look the open haves up in the refs that most likely reach them.
+    ///
+    /// A have that stays open does not count. Clients name commits of refs that are
+    /// gone, and it would take the whole checkpoint to rule one out. Without it the
+    /// client names older commits, or gets some objects twice.
     async fn decide_haves(&mut self) -> Result<()> {
         let open = self.haves.iter().filter(|have| have.is_common.is_none());
         let open = open.map(|have| have.oid).collect::<Vec<_>>();
-        let mut found = self.visible(&open).await?.into_iter();
+        let mut found = Vec::with_capacity(open.len());
+        for oids in open.chunks(QUESTION) {
+            let part = self.closures.find(oids, &self.likely, PAGED_CLOSURES);
+            found.extend(stoppable(self.cancel, part).await?);
+        }
+        let mut found = found.into_iter();
         for have in &mut self.haves {
             if have.is_common.is_none() {
-                have.is_common = found.next();
+                have.is_common = found.next().flatten();
             }
         }
         Ok(())
@@ -274,9 +284,9 @@ impl<'a> FetchNegotiation<'a> {
 
     /// Select what the client lacks of the wants' closures.
     ///
-    /// Returns `None` without a common have, or if only Git can find the difference
-    /// and the packs don't fit on this disk. [`crate::plan_upload_pack`] then selects
-    /// it from the complete closures.
+    /// Returns `None` if no have is known to be common, or if only Git can find the
+    /// difference and the packs don't fit on this disk. [`crate::plan_upload_pack`]
+    /// then selects it from the complete closures.
     pub async fn plan(
         mut self,
         repository: &RemoteGitRepository,

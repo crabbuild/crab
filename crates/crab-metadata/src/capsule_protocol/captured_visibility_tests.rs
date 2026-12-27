@@ -1124,6 +1124,10 @@ async fn assert_closures(proof: &VisibilityReconciliation, closures: &Closures, 
                 .map(|object| closure.contains(object))
                 .collect::<Vec<_>>(),
         );
+        for (object, oid) in asked.iter().zip(&oids) {
+            let recollected = captured.recollect(known, oid);
+            assert!(recollected.is_none_or(|held| held == closure.contains(object)));
+        }
         assert_eq!(
             captured.objects_in(known).await.unwrap(),
             self::oids(closure.iter().copied()),
@@ -1270,7 +1274,13 @@ async fn paged_and_complete_evidence_agree_over_random_histories() {
         complete
             .keep_bases(materialized.iter(), &ref_tips(closures))
             .unwrap();
-        for ((control, next), materialized) in history.changes.iter().zip(&materialized) {
+        let changes = history.changes.iter().zip(&materialized);
+        for (step, ((control, next), materialized)) in changes.enumerate() {
+            // Changes stay on their pages while many others are in memory.
+            if let VisibilityReconciliation::Paged(captured) = &mut paged {
+                let is_full = step % 3 == 1;
+                Arc::make_mut(captured).loaded = if is_full { LOADED_OBJECTS } else { 0 };
+            }
             let refs = ref_tips(closures);
             assert!(complete.ready(materialized, &refs).await.unwrap());
             assert!(paged.ready(control, &refs).await.unwrap());
@@ -1291,6 +1301,13 @@ async fn paged_and_complete_evidence_agree_over_random_histories() {
         assert_closures(&paged, closures, history.objects).await;
     }
     assert!(steps > 500, "only {steps} steps were compared");
+}
+
+/// List every known tip with its closure, also of refs that moved on.
+fn tips(captured: &CapturedVisibility) -> Vec<([u8; 20], Closure)> {
+    let layers = captured.layers.iter().enumerate();
+    let tips = layers.map(|(index, layer)| (layer.tip, Closure(index)));
+    tips.collect()
 }
 
 /// Compare the difference of two known closures with the reference closures.
@@ -1331,7 +1348,7 @@ async fn recorded_changes_tell_what_one_closure_lacks() {
         for (control, _) in &history.changes {
             Arc::make_mut(&mut captured).apply(control).await.unwrap();
         }
-        let known = captured.tips().collect::<Vec<_>>();
+        let known = tips(&captured);
         assert!(known.len() > history.initial.len());
         for want in &known {
             let objects = captured.objects_in(want.1).await.unwrap();
@@ -1388,7 +1405,7 @@ async fn the_nearest_ref_is_the_one_with_the_fewest_changes_between() {
     }
     let nearest = |tip: u32, likely: &[&str]| {
         let tip = decode_oid(&number(tip)).unwrap();
-        let (_, closure) = captured.tips().find(|(known, _)| *known == tip).unwrap();
+        let closure = captured.closure_of(&tip).unwrap();
         captured.nearest_ref(closure, likely).unwrap().0.to_owned()
     };
     assert_eq!(nearest(1, &[]), old);
@@ -1403,8 +1420,93 @@ async fn the_nearest_ref_is_the_one_with_the_fewest_changes_between() {
         .await
         .unwrap();
     let first = decode_oid(&number(1)).unwrap();
-    let (_, closure) = captured.tips().find(|(tip, _)| *tip == first).unwrap();
+    let closure = captured.closure_of(&first).unwrap();
     assert_eq!(captured.nearest_ref(closure, &[]).unwrap().0, main);
+}
+
+/// A closure as a walk over all its changes would find it.
+struct Reference {
+    closure: Closure,
+    objects: BTreeSet<u32>,
+    /// The closures that it builds on, itself first, each with the changes up to there.
+    path: Vec<(Closure, u64)>,
+}
+
+/// Plan closures as pushes to many branches leave them behind.
+fn planned_tree(captured: &mut CapturedVisibility, seed: u64) -> Vec<Reference> {
+    let mut random = Random(seed);
+    let mut tree = Vec::<Reference>::new();
+    for number in 0..400_u32 {
+        // Most pushes continue one of a few recent tips, some an old one or none.
+        let base = match random.below(20) {
+            0 => None,
+            1 => tree.get(random.below(tree.len().max(1))),
+            _ => tree.iter().rev().nth(random.below(8)),
+        };
+        let mut objects = base.map(|base| base.objects.clone()).unwrap_or_default();
+        let removed = random.some_of(&objects, 3);
+        objects.retain(|object| !removed.contains(object));
+        let tip = 1_000 + number;
+        // Branches share objects, and an object can come back after it was removed.
+        let mut added = (0..random.below(4))
+            .map(|_| random.below(60) as u32)
+            .collect::<BTreeSet<_>>();
+        added.retain(|object| !objects.contains(object) && !removed.contains(object));
+        added.insert(tip);
+        objects.extend(&added);
+        let changes = (added.len() + removed.len()) as u64;
+        let closure = captured
+            .plan(
+                oids([tip])[0],
+                base.map(|base| base.closure),
+                oids(added),
+                oids(removed),
+            )
+            .unwrap();
+        let below = base.into_iter().flat_map(|base| &base.path);
+        let path = below.map(|(closure, distance)| (*closure, distance + changes));
+        let path = [(closure, 0)].into_iter().chain(path).collect();
+        tree.push(Reference {
+            closure,
+            objects,
+            path,
+        });
+    }
+    tree
+}
+
+#[tokio::test]
+async fn deep_and_branched_closures_hold_what_their_changes_add_up_to() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let mut captured = empty(&store);
+    let asked = (0..60).chain(1_000..1_400);
+    let queried = oids(asked.clone());
+    for known in planned_tree(&mut captured, 11) {
+        let found = captured.contains_in(known.closure, &queried).await;
+        let expected = asked.clone().map(|object| known.objects.contains(&object));
+        assert_eq!(found.unwrap(), expected.collect::<Vec<_>>());
+    }
+}
+
+#[tokio::test]
+async fn the_distance_of_two_closures_counts_the_changes_between_them() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let mut captured = empty(&store);
+    let tree = planned_tree(&mut captured, 23);
+    let mut connected = 0;
+    for (left, right) in tree
+        .iter()
+        .flat_map(|left| tree.iter().map(move |right| (left, right)))
+    {
+        let expected = left.path.iter().find_map(|(common, distance)| {
+            let mut path = right.path.iter();
+            let (_, other) = path.find(|(closure, _)| closure == common)?;
+            Some(distance + other)
+        });
+        assert_eq!(captured.distance(left.closure.0, right.closure.0), expected);
+        connected += usize::from(expected.is_some());
+    }
+    assert!(connected > 20_000 && connected < tree.len() * tree.len());
 }
 
 #[tokio::test]
@@ -1463,10 +1565,7 @@ async fn check_recalled_tips(refs: u32) {
         CapturedVisibility::from_checkpoint(layout.store().clone(), reader.clone(), &tips)
             .await
             .unwrap();
-    let find = |captured: &CapturedVisibility, tip: u32| {
-        let tip = oids([tip])[0];
-        captured.tips().find(|(known, _)| *known == tip)
-    };
+    let find = |captured: &CapturedVisibility, tip: u32| captured.closure_of(&oids([tip])[0]);
     assert!(find(&captured, tip(STEPS - 1)).is_none());
     assert!(captured.recall(main).await.unwrap());
     assert!(find(&captured, tip(STEPS - 200)).is_some());
@@ -1481,18 +1580,29 @@ async fn check_recalled_tips(refs: u32) {
         let closure = &closures[step as usize];
         let known = find(&captured, tip(step)).unwrap();
         assert_eq!(
-            captured.objects_in(known.1).await.unwrap(),
+            captured.objects_in(known).await.unwrap(),
             oids(closure.iter().copied())
         );
         let gained = closures[STEPS as usize].difference(closure);
-        let missing = captured.missing(now.1, known.1, u64::MAX).await.unwrap();
+        let missing = captured.missing(now, known, u64::MAX).await.unwrap();
         assert_eq!(missing, Some(oids(gained.copied())));
-        let missing = captured.missing(known.1, now.1, u64::MAX).await.unwrap();
+        let missing = captured.missing(known, now, u64::MAX).await.unwrap();
         assert_eq!(missing, Some(Vec::new()));
+        // A new branch can start at an old tip.
+        let new = 20_000 + step;
+        let base = captured.closure_of(&oids([tip(step)])[0]);
+        let (gained, lost) = (oids([new]), oids([1]));
+        let planned = captured.plan(gained[0], base, gained.clone(), lost);
+        let expected = (2..tip(STEPS + 1)).filter(|object| closure.contains(object));
+        let asked = oids(expected.clone().chain([1, tip(step) + 9, new]));
+        let found = captured.contains_in(planned.unwrap(), &asked).await;
+        let mut held = vec![true; expected.count()];
+        held.extend([false, false, true]);
+        assert_eq!(found.unwrap(), held);
     }
     let first = find(&captured, tip(0)).unwrap();
-    assert_eq!(captured.missing(now.1, first.1, 100).await.unwrap(), None);
-    assert_eq!(captured.nearest_ref(first.1, &[main]).unwrap().0, main);
+    assert_eq!(captured.missing(now, first, 100).await.unwrap(), None);
+    assert_eq!(captured.nearest_ref(first, &[main]).unwrap().0, main);
 
     // Loading the whole checkpoint must not lose its recorded steps.
     let mut loaded =
@@ -1503,7 +1613,7 @@ async fn check_recalled_tips(refs: u32) {
     assert!(loaded.recall(main).await.unwrap());
     let known = find(&loaded, tip(STEPS - 5)).unwrap();
     assert_eq!(
-        loaded.objects_in(known.1).await.unwrap(),
+        loaded.objects_in(known).await.unwrap(),
         oids(closures[(STEPS - 5) as usize].iter().copied())
     );
 }
@@ -1536,14 +1646,14 @@ async fn recorded_steps_end_where_a_ref_was_replaced() {
     index.apply_ref_edit(main.clone(), &replaced).unwrap();
     index.apply_ref_edit(main.clone(), &grown(3, 4)).unwrap();
     let reader = checkpoint(&layout, &index).await;
-    let tips = BTreeMap::from([(main.clone(), number(4))]);
-    let mut captured = CapturedVisibility::from_checkpoint(layout.store().clone(), reader, &tips)
+    let refs = BTreeMap::from([(main.clone(), number(4))]);
+    let mut captured = CapturedVisibility::from_checkpoint(layout.store().clone(), reader, &refs)
         .await
         .unwrap();
     assert!(captured.recall(&main).await.unwrap());
     assert!(!captured.recall(&main).await.unwrap());
-    let known = captured.tips().map(|(tip, _)| tip).collect::<Vec<_>>();
-    assert_eq!(known, oids([4, 3]));
+    let known = tips(&captured).into_iter().map(|(tip, _)| tip);
+    assert_eq!(known.collect::<Vec<_>>(), oids([4, 3]));
 }
 
 #[tokio::test]
@@ -1672,12 +1782,70 @@ async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
 
     let asked = [oid(REFS), oid(REFS - 1), oid(7)];
     let found = proof.find(&asked, &[&far], 8).await.unwrap();
-    assert_eq!(found, [None, Some(true), None]);
+    assert_eq!(found, [Some(false), Some(true), None]);
     proof.load_checkpoint().await.unwrap();
     requests.store(0, Relaxed);
     let found = proof.find(&asked, &[], usize::MAX).await.unwrap();
     assert_eq!(found, [Some(false), Some(true), Some(true)]);
     assert_eq!(requests.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn copies_load_a_checkpoint_once_and_only_while_one_of_them_uses_it() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let requests = Arc::new(AtomicU64::new(0));
+    let observed = requests.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Relaxed);
+        }));
+    let layout = StoreLayout::new(store.clone(), "repositories/loads".into());
+    let main = "refs/heads/main".to_owned();
+    let closures = BTreeMap::from([(main.clone(), numbers([1, 2]))]);
+    let index = GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), closures).unwrap();
+    let reader = checkpoint(&layout, &index).await;
+    let tips = BTreeMap::from([(main, number(1))]);
+    let proof = CapturedVisibility::from_checkpoint(store, reader, &tips);
+    let proof = proof.await.unwrap();
+    requests.store(0, Relaxed);
+    let mut loads = Vec::new();
+    for _ in 0..2 {
+        let (mut one, mut other) = (proof.clone(), proof.clone());
+        let (first, second) = tokio::join!(one.load_checkpoint(), other.load_checkpoint());
+        first.and(second).unwrap();
+        loads.push(requests.load(Relaxed));
+    }
+    assert_eq!(loads, [1, 2]);
+}
+
+#[tokio::test]
+async fn only_objects_that_a_closure_ever_held_may_be_held() {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repositories/holders".into(),
+    );
+    let main = "refs/heads/main".to_owned();
+    let closures = BTreeMap::from([(main.clone(), numbers([1, 2]))]);
+    let index = GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), closures).unwrap();
+    let reader = checkpoint(&layout, &index).await;
+    let tips = BTreeMap::from([(main.clone(), number(1))]);
+    let store = layout.store().clone();
+    let proof = CapturedVisibility::from_checkpoint(store, reader, &tips);
+    let mut proof = proof.await.unwrap();
+    // The next commit adds one object and drops another.
+    let edit = GitVisibilityEdit::from_delta_objects(
+        Some(hex(1)),
+        hex(3),
+        vec![hex(3), hex(4)],
+        vec![hex(2)],
+    );
+    let next = control(&layout, &main, Some(1), edit).await;
+    proof.apply(&next).await.unwrap();
+    let mut answers = vec![proof.may_hold(&oids(1..=5)).await.unwrap()];
+    proof.load_checkpoint().await.unwrap();
+    answers.push(proof.may_hold(&oids(1..=5)).await.unwrap());
+    assert_eq!(answers, [[true, true, true, true, false]; 2]);
 }
 
 #[tokio::test]

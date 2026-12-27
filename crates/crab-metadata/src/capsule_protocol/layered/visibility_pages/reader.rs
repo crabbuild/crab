@@ -1,8 +1,10 @@
 //! Bounded reads from roots authenticated by the captured checkpoint footer.
 use super::*;
+use crate::capsule_protocol::decode;
 use crate::pages::{PageCache, PageWork};
 use crab_storage::{Store, StoreLayout};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+use tokio::sync::Mutex;
 
 /// Captured checkpoint dictionary and ref-closure pages; retention never grants visibility.
 #[derive(Debug)]
@@ -16,6 +18,8 @@ pub struct LayeredVisibilityReader {
     /// Neighboring steps and their small sets share one read.
     history: PageCache,
     complete: OnceLock<Arc<LayeredVisibilitySnapshot>>,
+    /// The complete index, as long as somebody uses it.
+    index: Mutex<Weak<GitVisibilityIndex>>,
 }
 
 /// One recorded move of a ref. `to` reaches all that `from` reaches, and `objects`.
@@ -60,6 +64,7 @@ impl LayeredVisibilityReader {
             maximum,
             cache: PageCache::default(),
             complete: OnceLock::new(),
+            index: Mutex::default(),
         })
     }
 
@@ -457,11 +462,25 @@ impl LayeredVisibilityReader {
         Ok(self.snapshot(store).await?.objects_in_ref(name))
     }
 
-    /// Build the complete editable index without retaining it here.
-    pub(crate) async fn index(&self, store: &Store) -> Result<GitVisibilityIndex> {
+    /// Build the complete editable index, or share the one that others still use.
+    ///
+    /// It takes much more memory than the pages of a few closures, so nothing is
+    /// retained here.
+    pub(crate) async fn index(&self, store: &Store) -> Result<Arc<GitVisibilityIndex>> {
+        // Whoever comes while it is built waits here for the same one.
+        let mut shared = self.index.lock().await;
+        if let Some(index) = shared.upgrade() {
+            return Ok(index);
+        }
         let snapshot = self.snapshot(store).await?;
-        let digest = snapshot.catalog_digest().to_owned();
-        Arc::unwrap_or_clone(snapshot).into_index(0, &"0".repeat(64), &"0".repeat(64), &digest)
+        let index = decode::run(move || {
+            let digest = snapshot.catalog_digest().to_owned();
+            let none = "0".repeat(64);
+            Arc::unwrap_or_clone(snapshot).into_index(0, &none, &none, &digest)
+        });
+        let index = Arc::new(index.await?);
+        *shared = Arc::downgrade(&index);
+        Ok(index)
     }
 
     /// Read the complete section, unless [`Self::materialize`] retained it.
@@ -477,14 +496,18 @@ impl LayeredVisibilityReader {
         let bytes = store
             .range_get(&self.path, self.range.offset()..self.range.end()?)
             .await?;
-        if blake3::hash(&bytes).to_hex().as_str() != self.range.blake3()
-            || Descriptor::decode(&bytes)? != self.descriptor
-        {
-            return Err(corrupt(
-                "checkpoint visibility section differs from captured roots",
-            ));
-        }
-        let snapshot = LayeredVisibilitySnapshot::decode(&bytes)?;
+        let (range, descriptor) = (self.range.clone(), self.descriptor.clone());
+        let snapshot = decode::run(move || {
+            if blake3::hash(&bytes).to_hex().as_str() != range.blake3()
+                || Descriptor::decode(&bytes)? != descriptor
+            {
+                return Err(corrupt(
+                    "checkpoint visibility section differs from captured roots",
+                ));
+            }
+            LayeredVisibilitySnapshot::decode(&bytes)
+        });
+        let snapshot = snapshot.await?;
         for member in snapshot.member_admission().unwrap_or_default() {
             member.validate_sources(&self.sources)?;
         }

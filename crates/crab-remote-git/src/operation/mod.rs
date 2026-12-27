@@ -1110,7 +1110,7 @@ impl OperationContext {
             .saturating_add(std::mem::size_of::<Commit>());
         let temporary = self.state.runtime.reserve_bytes(capacity).await?;
         let retained = self.state.runtime.reserve_bytes(capacity).await?;
-        let large = object.data.len() >= 64 * 1024;
+        let size = object.data.len() as u64;
         let object = object.clone();
         let parse = move || {
             let _temporary = temporary;
@@ -1119,11 +1119,8 @@ impl OperationContext {
                 retained,
             )))
         };
-        if large {
-            self.state.runtime.run_cpu(&self.cancellation, parse).await
-        } else {
-            parse()
-        }
+        let runtime = &self.state.runtime;
+        runtime.run_sized(size, &self.cancellation, parse).await
     }
 
     pub(crate) async fn parse_tag_object(&self, object: &GitObject) -> Result<AnnotatedTag> {
@@ -1295,7 +1292,7 @@ impl OperationContext {
         let temporary = entries.saturating_mul(128);
         let memory = self.state.runtime.reserve_bytes(retained).await?;
         let working = self.state.runtime.reserve_bytes(temporary).await?;
-        let large = object.data.len() >= 64 * 1024;
+        let size = object.data.len() as u64;
         let object = object.clone();
         let parse = move || {
             let _working = working;
@@ -1304,11 +1301,8 @@ impl OperationContext {
                 memory,
             )))
         };
-        if large {
-            self.state.runtime.run_cpu(&self.cancellation, parse).await
-        } else {
-            parse()
-        }
+        let runtime = &self.state.runtime;
+        runtime.run_sized(size, &self.cancellation, parse).await
     }
 
     /// Read a bounded batch of verified Git objects in request order.

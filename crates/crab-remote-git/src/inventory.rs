@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use crab_metadata::git_object_locator::GitPackInventoryEntry;
+use crab_metadata::shared_collections::{SharedList, SharedMap, SharedRows};
 use crab_xet::hash::MerkleHash;
 
 use crate::reader::RemoteGitPackSource;
@@ -12,15 +13,15 @@ use crate::{Error, RepositoryStateError, Result};
 
 /// The immutable packs of one repository state and where their bytes are.
 ///
-/// A push adds one pack to thousands. The next state copies the previous
-/// inventory, which shares its sources and object lists, and adds that pack.
+/// A push adds one pack to thousands. The next state adds that pack to a copy of
+/// the previous inventory, and the two share all that did not change.
 #[derive(Clone, Default)]
 pub struct PackInventory {
-    entries: HashMap<MerkleHash, GitPackInventoryEntry>,
-    sources: HashMap<MerkleHash, Arc<RemoteGitPackSource>>,
-    preferred: Option<HashMap<MerkleHash, GitPackInventoryEntry>>,
+    entries: SharedMap<MerkleHash, GitPackInventoryEntry>,
+    sources: SharedMap<MerkleHash, Arc<RemoteGitPackSource>>,
+    preferred: Option<SharedMap<MerkleHash, GitPackInventoryEntry>>,
     /// Packs that may hold objects without a recorded placement.
-    unlisted: HashMap<MerkleHash, GitPackInventoryEntry>,
+    unlisted: SharedMap<MerkleHash, GitPackInventoryEntry>,
     objects: ObjectDirectory,
 }
 
@@ -33,10 +34,10 @@ impl PackInventory {
         pack: GitPackInventoryEntry,
         source: Option<RemoteGitPackSource>,
     ) -> Result<()> {
-        match self.entries.entry(pack.pack_id) {
-            Entry::Vacant(entry) => entry.insert(pack),
-            Entry::Occupied(_) => return Err(state_error(RepositoryStateError::DuplicatePack)),
-        };
+        if self.entries.contains_key(&pack.pack_id) {
+            return Err(state_error(RepositoryStateError::DuplicatePack));
+        }
+        self.entries.insert(pack.pack_id, pack);
         self.unlisted.insert(pack.pack_id, pack);
         source.map_or(Ok(()), |source| self.bind(&pack.pack_id, source))
     }
@@ -117,6 +118,7 @@ impl PackInventory {
     }
 
     pub(crate) fn from_entries(entries: HashMap<MerkleHash, GitPackInventoryEntry>) -> Self {
+        let entries = entries.into_iter().collect::<SharedMap<_, _>>();
         Self {
             unlisted: entries.clone(),
             entries,
@@ -138,7 +140,7 @@ impl PackInventory {
         Arc::new(inventory)
     }
 
-    pub(crate) fn entries(&self) -> &HashMap<MerkleHash, GitPackInventoryEntry> {
+    pub(crate) fn entries(&self) -> &SharedMap<MerkleHash, GitPackInventoryEntry> {
         &self.entries
     }
 
@@ -154,16 +156,16 @@ impl PackInventory {
         self.sources.get(pack_id)
     }
 
-    pub(crate) fn preferred(&self) -> Option<&HashMap<MerkleHash, GitPackInventoryEntry>> {
+    pub(crate) fn preferred(&self) -> Option<&SharedMap<MerkleHash, GitPackInventoryEntry>> {
         self.preferred.as_ref()
     }
 
     pub(crate) fn places_objects(&self) -> bool {
-        !self.objects.layers.is_empty()
+        !self.objects.packs.is_empty()
     }
 
     /// Packs without a complete object list. Only their indexes tell what they hold.
-    pub(crate) fn unlisted(&self) -> &HashMap<MerkleHash, GitPackInventoryEntry> {
+    pub(crate) fn unlisted(&self) -> &SharedMap<MerkleHash, GitPackInventoryEntry> {
         &self.unlisted
     }
 
@@ -182,22 +184,18 @@ fn state_error(reason: RepositoryStateError) -> Error {
     Error::RepositoryState { reason }
 }
 
-/// An object and the position of its pack in [`ObjectDirectory::packs`].
-type Placement = ([u8; 20], u32);
-
-/// Sorted layers of object placements. Copies share the layers.
+/// The packs that hold each object.
 #[derive(Clone, Default)]
 struct ObjectDirectory {
-    packs: Vec<MerkleHash>,
-    /// Each layer is at least twice as long as the next one, so a lookup visits
-    /// few of them and adding a pack rarely copies the long ones.
-    layers: Vec<Arc<[Placement]>>,
+    packs: SharedList<MerkleHash>,
+    /// Objects and the positions of their packs in `packs`.
+    placements: SharedRows<[u8; 20], u32>,
 }
 
 impl ObjectDirectory {
     fn add(
         &mut self,
-        known: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        known: &SharedMap<MerkleHash, GitPackInventoryEntry>,
         objects: impl IntoIterator<Item = ([u8; 20], MerkleHash)>,
     ) -> Result<()> {
         let mut positions = HashMap::new();
@@ -216,39 +214,13 @@ impl ObjectDirectory {
             };
             rows.push((oid, position));
         }
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let mut length = rows.len();
-        let absorbed = self
-            .layers
-            .iter()
-            .rev()
-            .take_while(|layer| {
-                let is_short = layer.len() < length.saturating_mul(2);
-                length = length.saturating_add(layer.len());
-                is_short
-            })
-            .count();
-        for layer in self.layers.drain(self.layers.len() - absorbed..) {
-            rows.extend_from_slice(&layer);
-        }
-        // The stable sort merges runs that are already in order.
-        rows.sort();
-        rows.dedup();
-        self.layers.push(rows.into());
+        self.placements.add(rows);
         Ok(())
     }
 
-    fn packs_with<'a>(&'a self, oid: &'a [u8; 20]) -> impl Iterator<Item = &'a MerkleHash> {
-        self.layers
-            .iter()
-            .flat_map(move |layer| {
-                let start = layer.partition_point(|(held, _)| held < oid);
-                let from = layer.get(start..).unwrap_or_default();
-                from.iter().take_while(move |(held, _)| held == oid)
-            })
-            .filter_map(|(_, position)| self.packs.get(*position as usize))
+    fn packs_with(&self, oid: &[u8; 20]) -> impl Iterator<Item = &MerkleHash> {
+        let positions = self.placements.of(oid);
+        positions.filter_map(|position| self.packs.get(*position as usize))
     }
 }
 
@@ -302,46 +274,6 @@ mod tests {
             let packs = expected.get(&object).cloned().unwrap_or_default();
             assert_eq!(holders(&inventory, object), packs, "object {object}");
         }
-    }
-
-    #[test]
-    fn adding_packs_keeps_few_layers_and_shares_the_long_ones() {
-        let mut inventory = PackInventory::default();
-        let mut copied = 0;
-        for number in 0..4_096 {
-            let pack = pack(number);
-            let mut next = inventory.clone();
-            next.add(pack, None).unwrap();
-            // Sizes that fall from one pack to the next never collide exactly.
-            let count = 64 - number % 64;
-            next.place((0..count).map(|object| (oid(number * 64 + object), pack.pack_id)))
-                .unwrap();
-            copied += next
-                .objects
-                .layers
-                .iter()
-                .filter(|layer| {
-                    !inventory
-                        .objects
-                        .layers
-                        .iter()
-                        .any(|kept| Arc::ptr_eq(kept, layer))
-                })
-                .map(|layer| layer.len())
-                .sum::<usize>();
-            inventory = next;
-        }
-
-        let layers = inventory.objects.layers.iter().map(|layer| layer.len());
-        let total = layers.clone().sum::<usize>();
-        assert_eq!(total, 4_096 * 65 / 2);
-        assert!(
-            layers
-                .clone()
-                .zip(layers.skip(1))
-                .all(|(long, short)| long >= 2 * short)
-        );
-        assert!(copied < 20 * total, "copied {copied} rows for {total}");
     }
 
     #[test]

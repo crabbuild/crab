@@ -59,6 +59,11 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         }
     }
 
+    /// Whether the source already told that it has no proof of `oid`.
+    pub(super) fn is_ruled_out(&self, oid: &ObjectId) -> bool {
+        matches!(self.trusted.get(oid), Some(None))
+    }
+
     /// Count the trees of the source that are in memory.
     #[cfg(test)]
     pub(super) fn kept_trees(&self) -> usize {
@@ -245,6 +250,15 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
         Ok(())
     }
 
+    /// [`Self::ask`] about links, which need no proof if they lead to received objects.
+    pub(super) fn ask_unreceived(
+        &mut self,
+        links: impl IntoIterator<Item = ObjectId>,
+    ) -> Result<()> {
+        let incoming = self.graph.incoming;
+        self.ask(links.into_iter().filter(|oid| incoming.get(oid).is_none()))
+    }
+
     pub(super) fn trusted_kind(&mut self, oid: ObjectId) -> Result<Option<Kind>> {
         self.ask([oid])?;
         Ok(self.proven_kind(&oid))
@@ -364,31 +378,57 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
         })
     }
 
-    /// Check every received object, and learn which the repository already has.
+    /// Check every received object, and learn which commits and tags the repository
+    /// already has.
     ///
     /// Unreachable objects are included. Otherwise a syntactically corrupt
     /// object could be published for a later ref update.
     pub(super) fn check_received(&mut self) -> Result<()> {
         let incoming = self.graph.incoming;
         let mut unknown = Vec::new();
+        let mut content = Vec::new();
         for (oid, object) in incoming.objects() {
             self.step()?;
             self.charge(object.size)?;
             let pointer = incoming.check(&oid)?;
             self.note_pointer(oid, &pointer, object.size);
-            unknown.push(oid);
-            // Committed parents and trees join the same question.
             if is_history(object.kind) {
+                unknown.push(oid);
+                // Committed parents and trees join the same question.
                 let node = self.load(oid)?;
                 self.steps(node.link_count())?;
                 let links = node.links().map(|(oid, _)| oid);
                 unknown.extend(links.filter(|oid| incoming.get(oid).is_none()));
+            } else {
+                content.push(oid);
             }
             if unknown.len() >= MAX_QUESTION {
                 self.ask_part(std::mem::take(&mut unknown))?;
             }
+            if content.len() >= MAX_QUESTION {
+                self.rule_out(std::mem::take(&mut content))?;
+            }
         }
-        self.ask(unknown)
+        self.ask(unknown)?;
+        self.rule_out(content)
+    }
+
+    /// Learn which received trees and blobs no committed closure can hold.
+    ///
+    /// Files return, so a repository can know one that no likely ref holds. To prove
+    /// it would take a question to every ref, and nothing here needs that proof.
+    fn rule_out(&mut self, oids: Vec<ObjectId>) -> Result<()> {
+        let Some(&oid) = oids.first() else {
+            return Ok(());
+        };
+        let may_hold = self.source.may_hold(&oids);
+        let may_hold = may_hold.map_err(|source| ReceivePlanError::Source { oid, source })?;
+        for (oid, may_hold) in oids.into_iter().zip(may_hold) {
+            if !may_hold {
+                self.graph.trusted.entry(oid).or_insert(None);
+            }
+        }
+        Ok(())
     }
 
     /// Ask about some of the received objects and their links, and stop if one is missing.
@@ -433,7 +473,7 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
         // read an object without a proof, whose links then need the same check.
         let mut traversed = HashSet::new();
         while !open.is_empty() {
-            self.ask(open.iter().map(|(oid, _)| *oid))?;
+            self.ask_unreceived(open.iter().map(|(oid, _)| *oid))?;
             for link in std::mem::take(&mut open) {
                 self.step()?;
                 let mut unproven = Vec::new();

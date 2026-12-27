@@ -95,7 +95,7 @@ where
                     let task_work = work.take().ok_or(Error::InternalInvariant {
                         invariant: "new immutable read flight has no work",
                     })?;
-                    runtime.tasks.spawn(async move {
+                    let mut producer = Box::pin(async move {
                         let result = task_work(cancellation, shared_budget.clone())
                             .await
                             .map_err(Arc::new);
@@ -105,6 +105,12 @@ where
                         drop(permit);
                         let _ = sender.send(Some(result));
                     });
+                    drop(flights);
+                    // Memory answers many reads at once. Only one that has to
+                    // wait needs a task, so that it can outlive this caller.
+                    if futures_util::poll!(&mut producer).is_pending() {
+                        runtime.tasks.spawn(producer);
+                    }
                     (flight, registered)
                 }
             };

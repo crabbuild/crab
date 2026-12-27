@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crab_git::pack::VerifiedPackIdentity;
 use crab_metadata::git_object_locator::{GitObjectLocator, GitPackInventoryEntry};
 use crab_metadata::git_visibility::GitCatalogVisibilityIndex;
+use crab_metadata::shared_collections::SharedMap;
 use crab_xet::hash::MerkleHash;
 use flate2::{Compression, write::ZlibEncoder};
 use futures_util::stream::{self, StreamExt as _};
@@ -414,6 +415,12 @@ impl GeneratedPack {
         self.checksum
     }
 
+    /// Return the BLAKE3 digest of the complete pack.
+    #[must_use]
+    pub const fn content_hash(&self) -> &[u8; 32] {
+        &self.content_hash
+    }
+
     /// Return the pack checksum as lowercase hexadecimal text.
     #[must_use]
     pub fn checksum_hex(&self) -> String {
@@ -428,6 +435,34 @@ impl GeneratedPack {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    /// Return `head` and after it what [`Self::write_sideband`] writes.
+    ///
+    /// All of it is in memory, so callers bound [`Self::size`] first.
+    pub async fn read_sideband(&self, head: Vec<u8>) -> Result<Vec<u8>> {
+        let pack = self.clone();
+        let read = tokio::task::spawn_blocking(move || pack.append_sideband(head));
+        let read = read.await.map_err(|source| Error::DecodeTask { source })?;
+        read.map_err(io_error)
+    }
+
+    fn append_sideband(&self, mut reply: Vec<u8>) -> io::Result<Vec<u8>> {
+        let file = std::fs::File::open(self.file.path())?;
+        let mut rest = self.size;
+        let packets = rest.div_ceil(SIDEBAND_PAYLOAD as u64);
+        // Callers often append a flush packet.
+        reply.reserve_exact((rest + packets * 5 + 4) as usize);
+        while rest > 0 {
+            let length = rest.min(SIDEBAND_PAYLOAD as u64);
+            write!(reply, "{:04x}\u{1}", length + 5)?;
+            let read = (&file).take(length).read_to_end(&mut reply)?;
+            if read as u64 != length {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            rest -= length;
+        }
+        Ok(reply)
     }
 
     /// Stream the pack through protocol-v2 sideband channel 1.
@@ -1360,7 +1395,7 @@ impl RemoteGitRepository {
     fn complete_selected_pack_groups(
         object_ids: &[ObjectId],
         locators: &[GitObjectLocator],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
     ) -> Result<Option<Vec<SelectedPackGroup>>> {
         if object_ids.len() != locators.len() {
             return Err(Error::Corrupt {

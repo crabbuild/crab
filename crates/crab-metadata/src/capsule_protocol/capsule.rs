@@ -216,6 +216,12 @@ impl CapsuleSection {
     pub fn new(kind: CapsuleSectionKind, bytes: Bytes) -> Self {
         Self { kind, bytes }
     }
+
+    /// Return the section length.
+    #[must_use]
+    pub fn length(&self) -> u64 {
+        self.bytes.len() as u64
+    }
 }
 
 /// Authenticated location of one section within capsule bytes.
@@ -455,6 +461,12 @@ impl Capsule {
             git_packs.into_iter().map(PackInput::from).collect(),
             sections,
         )?;
+        // The layout has just hashed the sections. Decoding the result would hash a large
+        // pack twice more.
+        validate_footer_layout(&layout.footer, layout.payload_bytes)?;
+        if let Some(SectionBody::Bytes(transaction)) = layout.bodies.first() {
+            validate_transaction(&layout.footer, transaction)?;
+        }
         let trailer = layout.trailer();
         // Size the complete wire object before copying large pack sections.
         // Appending even a small footer must not reallocate the entire payload.
@@ -472,7 +484,12 @@ impl Capsule {
             }
         }
         body.extend_from_slice(&trailer);
-        Self::decode(Bytes::from(body))
+        let bytes = Bytes::from(body);
+        Ok(Self {
+            hash: blake3::hash(&bytes).to_hex().to_string(),
+            bytes,
+            footer: layout.footer,
+        })
     }
 
     /// Decode and verify a complete capsule and every authenticated section.

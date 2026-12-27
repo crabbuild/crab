@@ -25,6 +25,9 @@ use crate::{
 };
 
 pub(crate) const PACK_WINDOW_BYTES: u64 = 4 * 1024;
+// Handing work on fewer bytes to another thread takes longer than the work. Larger
+// work must yield the async executor.
+const INLINE_BYTES: u64 = 64 * 1024;
 // Raw pack windows take this fraction of the object-cache byte budget.
 const PACK_WINDOW_SHARE: usize = 8;
 
@@ -639,6 +642,26 @@ impl RemoteGitRuntime {
             .map_err(|source| Error::DecodeTask { source })?;
         drop((permit, observation, lifetime));
         result
+    }
+
+    /// Decode or verify `bytes`, with [`Self::run_cpu`] unless they are few.
+    pub(crate) async fn run_sized<F, T>(
+        &self,
+        bytes: u64,
+        cancellation: &CancellationToken,
+        task: F,
+    ) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        if bytes >= INLINE_BYTES {
+            return self.run_cpu(cancellation, task).await;
+        }
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        task()
     }
 
     pub(crate) fn origin_admission(&self) -> Arc<Semaphore> {

@@ -70,6 +70,14 @@ pub trait GraphSource {
         oids: &[ObjectId],
     ) -> std::result::Result<Vec<Option<Kind>>, SourceError>;
 
+    /// Tell which objects any closure may hold, in order. In doubt, it may.
+    ///
+    /// Validation asks this about received trees and blobs. It checks their links
+    /// itself, so it needs no proof of them.
+    fn may_hold(&mut self, oids: &[ObjectId]) -> std::result::Result<Vec<bool>, SourceError> {
+        Ok(vec![true; oids.len()])
+    }
+
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError>;
 
     /// Read an object that a proven object links to, so its proof is known.
