@@ -224,6 +224,7 @@ async fn relationship_search_excludes_pulls_and_invalidates_cursors_on_detach() 
         issue_type: None,
         cancel: false,
         command: projects::Command::Parent {
+            restore_priority: None,
             child,
             parent,
             version,

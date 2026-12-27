@@ -1231,6 +1231,13 @@ check summaries, merge queue membership and dependency edges. Format 18
 upgrades by copying active dependency edges in batches of eight. Issue
 hierarchy filters use the existing Projects relationship indexes.
 
+Issue summaries include `can_edit` for titles. Member hierarchy summaries
+include the edge `version` for parent changes and zero-based `priority` for
+manually ordered siblings. The versioned `parent` command accepts an optional
+`restore_priority` to reinsert a returning child into an ordered branch.
+It preserves the relative order of other children and clamps to the end
+when the branch has shrunk.
+
 Older indexes report `outdated`. Format 14 upgrades in place by copying canonical lock
 records in bounded issue and pull phases. Earlier formats rebuild other derived
 tables as well. Both preserve canonical records and resume through the management

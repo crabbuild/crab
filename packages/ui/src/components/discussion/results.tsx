@@ -1,3 +1,5 @@
+import { useIssueEditor } from "@/features/issues/editor";
+import { Button } from "@/components/ui/button";
 import { useState, type MouseEvent } from "react";
 import { IssueTable } from "@/features/issues/table";
 import { IssuePreview } from "@/features/issues/preview";
@@ -115,11 +117,27 @@ export function DiscussionResults({
     navigate(destination);
     history.replaceState({ ...history.state, issueOrigin: repo.id }, "");
   }
+  const editor = useIssueEditor(repo, csrf, scope, () => {
+    if (before) navigate(href(filters));
+    else setRevision((value) => value + 1);
+  });
+  const editable =
+    view === "issues" &&
+    selectable &&
+    !bulk.identityChanged &&
+    !bulk.locked &&
+    !bulk.selected.length;
+  const issues = layout.visible.filter((item) => item.kind === "issue");
   const rows = layout.visible.map((item) => (
     <DiscussionRow
       key={`${item.kind}:${item.number}`}
       item={item}
       table={layout.table}
+      editor={
+        editable && layout.organizing && item.kind === "issue" && item.hierarchy
+          ? editor.row(item, issues, true)
+          : undefined
+      }
       onOpen={
         view === "issues" && item.kind === "issue" ? openIssue : undefined
       }
@@ -209,6 +227,25 @@ export function DiscussionResults({
                 {layout.toolbar && (
                   <div inert={!!bulk.selected.length}>{layout.toolbar}</div>
                 )}
+                {editable && layout.treeView && (
+                  <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      aria-pressed={layout.organizing}
+                      disabled={editor.locked}
+                      onClick={() => {
+                        editor.cancel();
+                        layout.setEditing(!layout.organizing);
+                      }}
+                    >
+                      {layout.organizing ? "Done organizing" : "Organize tree"}
+                    </Button>
+                    {layout.organizing &&
+                      "Drag a handle or click it to move. Siblings follow saved priority."}
+                  </div>
+                )}
+                {editable && editor.status}
                 {layout.table ? (
                   <IssueTable layout={layout.table}>{rows}</IssueTable>
                 ) : data.items.length ? (

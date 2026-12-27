@@ -336,6 +336,7 @@ async fn native_restart_retains_projects_items_parent_edges_and_submission_decis
         can_triage: false,
         issue_type: None,
         command: Command::Parent {
+            restore_priority: None,
             child: 2,
             parent: Some(1),
             version: 0,

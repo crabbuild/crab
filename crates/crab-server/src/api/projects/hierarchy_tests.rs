@@ -72,7 +72,7 @@ async fn issue_search_and_hierarchy_include_relationships_across_filters() {
     assert_eq!(open["items"][0]["number"], 2);
     assert_eq!(
         open["items"][0]["hierarchy"],
-        json!({"parent":1,"progress":{"total":1,"closed":1}})
+        json!({"parent":1,"version":1,"progress":{"total":1,"closed":1}})
     );
     for (filter, expected) in [
         ("parent-issue:1", vec![2]),
@@ -177,6 +177,17 @@ async fn sub_issue_order_checks_current_siblings_and_replays_the_saved_move() {
         "applied"
     );
     assert_eq!(command(&h, &bob, request).await, saved);
+    assert_eq!(numbers(&h.json(TREE, &bob).await), [2, 3]);
+    let page = h.json(&format!("{ROOT}/issues"), &bob).await;
+    assert_eq!(page["items"][0]["hierarchy"]["priority"], 1);
+    assert_eq!(page["items"][0]["can_edit"], false);
+    assert_eq!(
+        command(&h, &bob, set_parent(2, None, 1)).await["outcome"],
+        "applied"
+    );
+    let mut undo = set_parent(2, Some(1), 2);
+    undo["command"]["restore_priority"] = json!(0);
+    assert_eq!(command(&h, &bob, undo).await["outcome"], "applied");
     assert_eq!(numbers(&h.json(TREE, &bob).await), [2, 3]);
     h.close().await;
 }

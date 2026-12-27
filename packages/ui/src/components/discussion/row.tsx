@@ -1,3 +1,4 @@
+import type { useIssueEditor } from "@/features/issues/editor";
 import type { MouseEventHandler } from "react";
 import { PullRollups } from "@/features/pull-requests/rollups";
 import { TreeLines, StackToggle, type TreePosition } from "./tree";
@@ -45,11 +46,13 @@ export function DiscussionRow({
   onPreview,
   onOpen,
   table,
+  editor,
 }: {
   position?: TreePosition;
   selecting?: boolean;
   pullList?: boolean;
   table?: TableLayout;
+  editor?: ReturnType<ReturnType<typeof useIssueEditor>["row"]>;
   onPreview?: (trigger: HTMLElement) => void;
   onOpen?: MouseEventHandler<HTMLAnchorElement>;
   item: DiscussionItem;
@@ -148,7 +151,8 @@ export function DiscussionRow({
       </IssueTableRow>
     );
   return (
-    <li className="group/row">
+    <li className="group/row" {...editor?.dropProps}>
+      {editor?.handle}
       {checkbox}
       {position && (
         <TreeLines lines={position.lines} expanded={position.expanded} />
@@ -163,7 +167,8 @@ export function DiscussionRow({
       <div className="discussion-row-main">
         <div className="discussion-row-content">
           <div className="discussion-row-title">
-            {link}
+            {editor?.field || link}
+            {editor?.rename}
             {hierarchy && hierarchy.progress.total > 0 && (
               <span className="ms-2 inline-flex items-center gap-1.5 align-middle text-xs tabular-nums text-muted-foreground">
                 <Progress

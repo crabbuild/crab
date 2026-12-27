@@ -34,7 +34,8 @@ async function setup(page: Page) {
       assignees: [],
       comment_count: 0,
       reactions: emptyReactions(),
-      hierarchy: { parent, progress: { total, closed } },
+      can_edit: true,
+      hierarchy: { version: 1, parent, progress: { total, closed } },
     };
   }
   const items = [
@@ -598,4 +599,37 @@ test("quick creation in the drawer keeps the parent and refreshes the hierarchy"
   await expect(
     page.getByRole("dialog", { name: "Preview issue #2" }),
   ).toBeVisible();
+});
+
+test("tree drag and undo use the acknowledged edge version", async ({
+  page,
+}) => {
+  await setup(page);
+  const moves: unknown[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/projects/commands"),
+    (route) => {
+      moves.push(route.request().postDataJSON().command);
+      return route.fulfill({
+        json: { outcome: "applied", project: null, version: moves.length + 1 },
+      });
+    },
+  );
+  await page.goto(issues);
+  await page.getByRole("button", { name: "Organize tree" }).click();
+  await page
+    .getByRole("button", { name: "Move issue #4" })
+    .dragTo(
+      page
+        .locator(".issue-list li")
+        .filter({ hasText: "Prepare documentation" }),
+    );
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Undid change to #4" }),
+  ).toBeVisible();
+  expect(moves).toEqual([
+    { kind: "parent", child: 4, parent: 3, version: 1 },
+    { kind: "parent", child: 4, parent: 2, version: 2 },
+  ]);
 });

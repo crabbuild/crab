@@ -37,6 +37,18 @@ selection, versioned changes and recovery. Require current Triage access and
 the original repository UUID. Apply only metadata deltas. Search the full
 milestone catalog. See [coverage](../../../crab/docs/architecture/github-ui-parity.md).
 
+## Organize a tree
+
+Choose **Tree** → **Organize tree** with triage permission. Drag a handle
+onto an issue to make it the parent. Drop near a sibling’s top or bottom
+edge to put it before or after that sibling. Click a handle for keyboard
+controls, including **Make root** and moving to a parent by number.
+
+Organizing uses the full branch’s saved order, initially issue number.
+Only matching issues on this page are shown. Use the pencil to rename an
+issue you can edit. **Undo** reverses the last acknowledged edit on this
+page. Refresh after a conflict. Changing a filter or leaving clears undo.
+
 ## Preview and triage issues
 
 1. Click the eye beside an issue or focus its title and press **Space**.
