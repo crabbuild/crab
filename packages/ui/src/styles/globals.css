@@ -9078,8 +9078,12 @@ html:has(.mobile-file-tree[data-state="open"]) {
   padding: --spacing(2) --spacing(3);
   border-bottom: 1px solid var(--border);
 }
+.data-explorer-toolbar {
+  flex-wrap: wrap;
+}
 .data-search {
-  width: min(360px, 100%);
+  flex: 1 1 8rem;
+  max-width: 360px;
 }
 .data-search input::-webkit-search-cancel-button {
   display: none;
@@ -9309,8 +9313,9 @@ html:has(.mobile-file-tree[data-state="open"]) {
   grid-template-rows: auto minmax(0, 1fr);
   min-height: 300px;
 }
-/* Both panes share a header track, including when result controls wrap. */
-.data-schema,
+/* Only side-by-side panes share header tracks. Standalone results need
+   their own toolbar height when the download controls wrap. */
+.data-workbench-body > .data-schema,
 .data-workbench-body > .data-results:not(:modal) {
   display: grid;
   grid-row: span 2;
@@ -10133,9 +10138,6 @@ html:has(.mobile-file-tree[data-state="open"]) {
   .data-explorer-footer {
     align-items: stretch;
     flex-direction: column;
-  }
-  .data-search {
-    width: 100%;
   }
   .data-pagination {
     justify-content: space-between;
@@ -12536,6 +12538,10 @@ body:has(dialog.data-results:modal) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
+  }
+  .data-results .data-explorer-toolbar[data-table-tools] {
+    display: flex;
+    flex-wrap: wrap;
   }
   .data-results .data-explorer-toolbar .grid-summary {
     display: contents;

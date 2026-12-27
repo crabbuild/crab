@@ -195,6 +195,7 @@ export function resultChartParams(
 }
 
 type ResultProps = {
+  tableTools?: boolean;
   server?: boolean;
   stale?: boolean;
   data?: TableData;
@@ -214,6 +215,7 @@ export function QueryResults(props: ResultProps) {
 }
 
 export function ResultPanel({
+  tableTools,
   data,
   explain,
   shortName,
@@ -315,6 +317,7 @@ export function ResultPanel({
             <QueryPlan data={data} engine={explain} state={state} />
           ) : (
             <DataExplorer
+              tableTools={tableTools}
               data={data}
               name="Query results"
               state={state}

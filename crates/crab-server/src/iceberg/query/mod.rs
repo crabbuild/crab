@@ -2,6 +2,8 @@
 pub(super) mod access;
 pub(super) mod admission;
 pub(super) mod batch;
+pub(super) mod compare;
+mod explain;
 pub(super) mod history;
 pub(super) mod timing;
 
@@ -37,7 +39,7 @@ use crate::{
     server::Server,
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergQuery"))]
 pub(crate) struct Request {
@@ -49,7 +51,7 @@ pub(crate) struct Request {
     sql: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergSource"))]
 pub(crate) struct Source {
@@ -109,16 +111,40 @@ pub(super) fn busy() -> CatalogError {
 pub(super) struct Options {
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    recover: bool,
+    #[serde(default)]
+    explain: bool,
 }
 
 pub(super) async fn execute(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(address): Path<(String, String)>,
-    axum::extract::Query(Options { background }): axum::extract::Query<Options>,
+    axum::extract::Query(options): axum::extract::Query<Options>,
     Json(mut request): Json<Request>,
 ) -> Result<Response, CatalogError> {
-    request.background = background;
+    if options.explain && (options.background || options.recover) {
+        return Err(CatalogError::BadRequest(
+            "Explain cannot submit or retain a query".into(),
+        ));
+    }
+    request.background = options.background;
+    submit(server, principal, address, request, None, options).await
+}
+
+async fn submit(
+    server: Arc<Server>,
+    principal: Principal,
+    address: (String, String),
+    request: Request,
+    comparison: Option<compare::Spec>,
+    options: Options,
+) -> Result<Response, CatalogError> {
+    let Options {
+        recover, explain, ..
+    } = options;
+    let background = request.background;
     let started = tokio::time::Instant::now();
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
     let principal = access::require(&server, &repository, &principal).await?;
@@ -147,6 +173,17 @@ pub(super) async fn execute(
     let submission = crate::cells::repository::iceberg_history::Submission {
         owner: history::owner(&repository, &actor)?,
         statement_hash: blake3::hash(request.sql.as_bytes()).to_hex().to_string(),
+        statement: if recover {
+            let bytes = super::tree::canonical(&request)?;
+            if bytes.len() > 64 << 10 {
+                return Err(CatalogError::BadRequest(
+                    "Statement exceeds the recovery limit".into(),
+                ));
+            }
+            Some(Box::new(request.clone()))
+        } else {
+            None
+        },
         background,
     };
     let digest = blake3::hash(&super::tree::canonical(&(
@@ -158,7 +195,16 @@ pub(super) async fn execute(
     ))?)
     .to_hex()
     .to_string();
-    let digest = if background {
+    let digest = if recover {
+        format!("recover/{digest}")
+    } else {
+        digest
+    };
+    let digest = if let Some(spec) = &comparison {
+        blake3::hash(&super::tree::canonical(&("compare", digest, spec))?)
+            .to_hex()
+            .to_string()
+    } else if background {
         format!("background/{digest}")
     } else {
         digest
@@ -171,7 +217,24 @@ pub(super) async fn execute(
         .iceberg
         .coordinators
         .enter(account, repository.organization)?;
-    let (permit, bulk) = ticket.acquire(&server, background).await?;
+    let comparison = comparison
+        .map(|spec| {
+            server.iceberg.comparisons.register(
+                &server,
+                submission.owner.clone(),
+                request.request_id,
+                spec,
+            )
+        })
+        .transpose()?;
+    let cancel = comparison.as_ref().map_or_else(
+        || server.cancellation.child_token(),
+        |c| c.stop.child_token(),
+    );
+    let (permit, bulk) = tokio::select! {
+        _ = cancel.cancelled() => return Err(busy()),
+        result = ticket.acquire(&server, background) => result?,
+    };
     ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
@@ -179,7 +242,6 @@ pub(super) async fn execute(
         principal,
         reference,
     };
-    let cancel = server.cancellation.child_token();
     let _disconnect = (!background).then(|| cancel.clone().drop_guard());
     let (ack, accepted) = tokio::sync::oneshot::channel();
     // Keep cleanup tracked after a client disconnect. The Cell lease bounds
@@ -193,6 +255,15 @@ pub(super) async fn execute(
             _ = tokio::time::sleep_until(deadline) => return Err(busy()),
             opened = Pinned::at(&catalog, &catalog.reference, background) => opened,
         };
+        if explain {
+            // Planning is a foreground read. It must never claim a run ID,
+            // retain a statement or evict a receipt from query history.
+            let reader = candidate?;
+            let _ = ticket.submitting()?;
+            let result = explain::plan(&catalog, reader, &request, &cancel, deadline).await;
+            catalog.audit("explain", None, result.is_ok());
+            return result;
+        }
         // Resolve first so admission and commit binding share one Cell
         // transaction. No table lookup can precede the winning binding.
         let commit = candidate.as_ref().ok().map(Pinned::commit);
@@ -249,6 +320,11 @@ pub(super) async fn execute(
                 }
                 _ => candidate?,
             };
+            if let Some(session) = &comparison {
+                return session
+                    .run(&catalog, reader, &request, &cancel, deadline)
+                    .await;
+            }
             run(&catalog, reader, &request, &cancel, deadline, lease, resume).await
         }
         .await;
@@ -259,7 +335,8 @@ pub(super) async fn execute(
                 Ok(output) if background => authorize(&catalog).await.map(|()| output),
                 other => other,
             };
-            let defer = !background
+            let defer = comparison.is_none()
+                && !background
                 && !cancel.is_cancelled()
                 && matches!(result, Err(CatalogError::Unavailable(_)));
             let done = history::completion(&result, background, cancel.is_cancelled());
@@ -289,6 +366,9 @@ pub(super) async fn execute(
         .await;
         catalog.audit("query", None, result.is_ok());
         let (commit, inputs, bytes) = result?;
+        if let Some(session) = comparison {
+            return session.publish(&catalog.server, bytes);
+        }
         if background {
             return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
         }
@@ -819,6 +899,17 @@ impl Worker {
         inputs: &mut [InputScan],
         operation: Operation,
     ) -> Result<Vec<u8>, CatalogError> {
+        self.execute_with_progress(catalog, inputs, operation, None)
+            .await
+    }
+
+    async fn execute_with_progress(
+        &mut self,
+        catalog: &Catalog,
+        inputs: &mut [InputScan],
+        operation: Operation,
+        comparison: Option<&compare::Session>,
+    ) -> Result<Vec<u8>, CatalogError> {
         self.send(&super::tree::canonical(&operation)?).await?;
         let store = catalog.repository.layout.store();
         while let Some(request) = self.request().await? {
@@ -838,12 +929,16 @@ impl Worker {
                 .next(store, usize::from((request & !BOUNDS) >> 1))
                 .await?;
             Phase::Read.end();
+            if let Some(session) = comparison {
+                session.transferred(bytes.len());
+            }
             self.send(&bytes).await?;
         }
         let limit = match operation {
             Operation::Map { partitions, .. } => {
                 (super::scan_plan::MAP_BYTES + 8 * partitions) as u64
             }
+            _ if comparison.is_some() => super::scan_plan::DIFF_BYTES as u64,
             _ => MAX_RESULT,
         };
         self.output_limited(limit).await

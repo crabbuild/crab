@@ -3,7 +3,7 @@ mod predicates;
 use predicates::Filter;
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
     sync::{
         Arc,
@@ -390,6 +390,150 @@ impl Planner {
     }
 }
 
+#[derive(Serialize)]
+pub(in crate::iceberg) struct Estimate {
+    bytes: String,
+    rows: String,
+    files: usize,
+    manifests: usize,
+    selected_manifests: usize,
+}
+
+impl Default for Estimate {
+    fn default() -> Self {
+        Self {
+            bytes: "0".into(),
+            rows: "0".into(),
+            files: 0,
+            manifests: 0,
+            selected_manifests: 0,
+        }
+    }
+}
+
+struct Candidates {
+    planner: Planner,
+    paths: BTreeMap<String, super::Manifest>,
+    index: BTreeMap<String, super::VerifiedManifest>,
+}
+
+impl Candidates {
+    async fn open(
+        repository: Uuid,
+        layout: &StoreLayout<Store>,
+        metadata: &TableMetadata,
+        snapshot: &Snapshot,
+        schema: &Value,
+        plan: &ScanPlan,
+        cache: &Index,
+    ) -> Result<Self, CatalogError> {
+        let root = tree::table_location(repository, metadata.table_uuid);
+        let mut planner = Planner {
+            projection: Arc::new(Projection::new(schema, plan)?),
+            ..Default::default()
+        };
+        let (paths, index) = scan_manifests(
+            repository,
+            layout,
+            &root,
+            metadata,
+            snapshot,
+            cache,
+            Some(&mut planner),
+        )
+        .await?;
+        let ranges = &mut planner.ranges;
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(CatalogError::BadRequest(
+                "Overlapping Iceberg row IDs".into(),
+            ));
+        }
+        Ok(Self {
+            planner,
+            paths,
+            index,
+        })
+    }
+
+    fn live(
+        &mut self,
+        repository: Uuid,
+        layout: &StoreLayout<Store>,
+        metadata: &TableMetadata,
+        snapshot: &Snapshot,
+    ) -> Result<BTreeMap<String, lineage::File<'_>>, CatalogError> {
+        let root = tree::table_location(repository, metadata.table_uuid);
+        let upper = metadata.next_row_id.unwrap_or(i64::MAX);
+        let Self {
+            paths,
+            index,
+            planner,
+        } = self;
+        let projection = &planner.projection;
+        let mut live = check_snapshot(snapshot, &*paths, index, upper)?;
+        // Check ownership before removing even an impossible candidate. Delete
+        // files stay in scope until the shared sequence and partition checks run.
+        for manifest in index.values() {
+            for path in manifest.references.files.keys() {
+                key(repository, layout, &root, path)?;
+            }
+        }
+        planner.metrics.files = live.values().filter(|f| f.claim.content == 0).count();
+        live.retain(|_, file| {
+            file.claim.content != 0
+                || projection
+                    .filters
+                    .iter()
+                    .all(|f| f.partition(&metadata.partition_specs, &file.record.partition))
+        });
+        Ok(live)
+    }
+}
+
+// Stop at manifest and partition pruning. Reading delete masks, Parquet
+// footers or column chunks would spend the scan budget just to quote it.
+pub(in crate::iceberg) async fn estimate(
+    repository: Uuid,
+    layout: &StoreLayout<Store>,
+    metadata: &TableMetadata,
+    snapshot: &Snapshot,
+    schema: &Value,
+    plan: &ScanPlan,
+    cache: &Index,
+) -> Result<Estimate, CatalogError> {
+    let mut candidates =
+        Candidates::open(repository, layout, metadata, snapshot, schema, plan, cache).await?;
+    let mut bytes = 0u128;
+    let mut rows = 0u128;
+    let mut files = 0;
+    let mut include = |size: u64, count: u64| {
+        bytes += u128::from(size);
+        rows += u128::from(count);
+        files += 1;
+    };
+    for file in &candidates.planner.files {
+        include(file.source.size, file.rows);
+    }
+    if !candidates.index.is_empty() {
+        for file in candidates
+            .live(repository, layout, metadata, snapshot)?
+            .values()
+            .filter(|f| f.claim.content == 0)
+        {
+            include(file.claim.size, file.claim.rows);
+        }
+    }
+    let metrics = candidates.planner.metrics;
+    Ok(Estimate {
+        bytes: bytes.to_string(),
+        rows: rows.to_string(),
+        files,
+        manifests: metrics.manifests,
+        selected_manifests: metrics.selected_manifests,
+    })
+}
+
 pub(in crate::iceberg) async fn plan_scan(
     repository: Uuid,
     layout: &StoreLayout<Store>,
@@ -400,61 +544,19 @@ pub(in crate::iceberg) async fn plan_scan(
     cache: &Index,
 ) -> Result<Scan, CatalogError> {
     let root = tree::table_location(repository, metadata.table_uuid);
-    let mut planner = Planner {
-        projection: Arc::new(Projection::new(schema, plan)?),
-        ..Default::default()
-    };
-    let (paths, index) = scan_manifests(
-        repository,
-        layout,
-        &root,
-        metadata,
-        snapshot,
-        cache,
-        Some(&mut planner),
-    )
-    .await?;
-    let Planner {
-        mut metrics,
-        projection,
-        mut files,
-        budget,
-        mut ranges,
-        ..
-    } = planner;
-    ranges.sort_unstable();
-    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(CatalogError::BadRequest(
-            "Overlapping Iceberg row IDs".into(),
-        ));
-    }
-    let (hits, avoided) = cache.reuse();
-    metrics.manifest_version_hits = hits;
-    metrics.manifest_bytes -= avoided;
+    let mut candidates =
+        Candidates::open(repository, layout, metadata, snapshot, schema, plan, cache).await?;
+    let mut files = std::mem::take(&mut candidates.planner.files);
+    let budget = candidates.planner.budget.clone();
     // Keep the two-input bound used to prove decimal SUM cannot wrap.
     let max_rows = if plan.join {
         u64::from(MAX_ROWS)
     } else {
         MAX_SUM_ROWS
     };
-    if !index.is_empty() {
+    if !candidates.index.is_empty() {
         let upper = metadata.next_row_id.unwrap_or(i64::MAX);
-        let mut live = check_snapshot(snapshot, &paths, &index, upper)?;
-        // Check ownership before removing even an impossible candidate. Delete
-        // files stay in scope until the shared sequence and partition checks run.
-        for manifest in index.values() {
-            for path in manifest.references.files.keys() {
-                key(repository, layout, &root, path)?;
-            }
-        }
-        metrics.files = live.values().filter(|f| f.claim.content == 0).count();
-        live.retain(|_, file| {
-            file.claim.content != 0
-                || projection
-                    .filters
-                    .iter()
-                    .all(|f| f.partition(&metadata.partition_specs, &file.record.partition))
-        });
+        let live = candidates.live(repository, layout, metadata, snapshot)?;
         let mut deletes = 0u64;
         for file in live.values() {
             if file.claim.content != 0 {
@@ -491,6 +593,14 @@ pub(in crate::iceberg) async fn plan_scan(
     } else {
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     }
+    let Planner {
+        mut metrics,
+        projection,
+        ..
+    } = candidates.planner;
+    let (hits, avoided) = cache.reuse();
+    metrics.manifest_version_hits = hits;
+    metrics.manifest_bytes -= avoided;
     budget.scan_limit.store(MAX_READ, Ordering::Relaxed);
     Ok(Scan {
         files,

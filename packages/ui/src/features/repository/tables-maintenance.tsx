@@ -61,7 +61,7 @@ export function TableMaintenance({
 
   return (
     <details
-      className="space-y-3 rounded-md border p-3 text-sm"
+      className="min-w-0 rounded-lg border p-3 text-sm open:space-y-3"
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary className="cursor-pointer font-medium">
@@ -69,7 +69,7 @@ export function TableMaintenance({
       </summary>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="font-medium">Schedule</h2>
+        <h2 className="text-base font-semibold">Schedule</h2>
         <Button variant="outline" size="sm" onClick={state.retry}>
           Refresh
         </Button>
@@ -139,10 +139,10 @@ export function TableMaintenance({
                   </label>
                 </div>
                 <div className="flex flex-wrap items-end gap-3">
-                  <label className="space-y-1">
+                  <label className="min-w-0 space-y-1 max-sm:w-full">
                     <span className="block">Branch</span>
                     <select
-                      className="h-9 max-w-64 rounded-md border bg-background px-2"
+                      className="h-8 rounded-md border border-input bg-background px-2 max-sm:w-full sm:max-w-64"
                       value={branch ?? status.reference ?? ""}
                       onChange={(event) => setBranch(event.currentTarget.value)}
                     >
@@ -165,8 +165,8 @@ export function TableMaintenance({
                   </label>
                   {(expire ?? Boolean(status.retention)) && (
                     <>
-                      <label className="space-y-1">
-                        <span>Minimum snapshots</span>
+                      <label className="min-w-0 space-y-1 max-sm:w-full">
+                        <span className="block">Minimum snapshots</span>
                         <Input
                           type="number"
                           min={1}
@@ -181,8 +181,10 @@ export function TableMaintenance({
                           }
                         />
                       </label>
-                      <label className="space-y-1">
-                        <span>Maximum snapshot age in hours</span>
+                      <label className="min-w-0 space-y-1 max-sm:w-full">
+                        <span className="block">
+                          Maximum snapshot age in hours
+                        </span>
                         <Input
                           type="number"
                           min={1}
@@ -201,14 +203,13 @@ export function TableMaintenance({
                       </label>
                     </>
                   )}
-                  <Button type="submit" disabled={mutation.pending} size="sm">
+                  <Button type="submit" disabled={mutation.pending}>
                     Save schedule
                   </Button>
                   {(status.retention || status.compact) && (
                     <Button
                       type="button"
                       variant="outline"
-                      size="sm"
                       disabled={mutation.pending}
                       onClick={() => void configure(null)}
                     >
@@ -233,7 +234,7 @@ export function TableMaintenance({
               </p>
             ) : null}
             <div>
-              <h3 className="mb-1 font-medium">Recent runs</h3>
+              <h3 className="mt-0 mb-1 text-sm font-medium">Recent runs</h3>
               {status.history.length ? (
                 <ul className="divide-y">
                   {status.history.map((run) => (
@@ -246,15 +247,15 @@ export function TableMaintenance({
                         {run.reference.replace(/^refs\/heads\//, "")}
                       </span>
                       <span className="min-w-0 break-words">
-                        <strong>
+                        <strong className="mr-2">
                           {run.error !== null ? "Failed" : "Completed"}
                         </strong>{" "}
                         {run.error ??
                           [
                             run.expired_snapshots !== null &&
-                              `${run.expired_snapshots} snapshots expired`,
+                              `${run.expired_snapshots} snapshot${run.expired_snapshots === 1 ? "" : "s"} expired`,
                             run.compacted_files !== null &&
-                              `${run.compacted_files} input files compacted`,
+                              `${run.compacted_files} input file${run.compacted_files === 1 ? "" : "s"} compacted`,
                           ]
                             .filter(Boolean)
                             .join(" · ")}

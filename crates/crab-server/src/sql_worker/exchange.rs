@@ -234,11 +234,14 @@ pub(super) async fn run(
                         RecordBatch::try_new(result.clone(), columns).map_err(Into::into),
                     )
                 });
-                return super::encode(Box::pin(
-                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
-                        schema, reordered,
+                return super::encode(
+                    Box::pin(
+                        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                            schema, reordered,
+                        ),
                     ),
-                ))
+                    super::lineage::metadata(&query.plan),
+                )
                 .await;
             }
             query.ctx.register_table(name.as_str(), table)?;

@@ -108,6 +108,18 @@ impl Bound {
         ))
     }
 
+    pub(super) fn projected_columns(&self, plan: &ScanPlan) -> Vec<&str> {
+        // Planner hints also include expression aliases needed for rebinding.
+        // Only names in the pinned schema are physical input columns.
+        self.schema["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|field| field["name"].as_str())
+            .filter(|name| plan.columns.contains(*name))
+            .collect()
+    }
+
     fn frame(&self) -> Result<Vec<u8>, CatalogError> {
         let schema = self.schema_bytes()?;
         let mut frame = (schema.len() as u32).to_le_bytes().to_vec();
@@ -292,6 +304,28 @@ impl<'a> Pinned<'a> {
     pub(super) async fn expired(&self) -> CatalogError {
         self.pin.cancellation().cancelled().await;
         lost()
+    }
+
+    pub(super) async fn estimate(
+        &self,
+        bound: &Bound,
+        plan: &ScanPlan,
+    ) -> Result<scan::Estimate, CatalogError> {
+        let repo = &self.catalog.repository;
+        let (snapshot, _) = bound.metadata.select_snapshot(bound.requested)?;
+        let Some(snapshot) = snapshot else {
+            return Ok(scan::Estimate::default());
+        };
+        scan::estimate(
+            repo.id,
+            &repo.layout,
+            &bound.metadata,
+            snapshot,
+            &bound.schema,
+            plan,
+            &bound.index,
+        )
+        .await
     }
 
     pub(super) async fn scan(

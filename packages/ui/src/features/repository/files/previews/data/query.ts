@@ -87,8 +87,9 @@ export function sqlIdentifier(value: string) {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-export function defaultDataQuery(relation = "data") {
-  return `SELECT *\nFROM ${sqlIdentifier(relation)}\nLIMIT 100`;
+export function defaultDataQuery(relation = "data", columns?: string[]) {
+  const fields = columns?.length ? columns.map(sqlIdentifier).join(", ") : "*";
+  return `SELECT ${fields}\nFROM ${sqlIdentifier(relation)}\nLIMIT 100`;
 }
 
 function statementBoundary(sql: string) {

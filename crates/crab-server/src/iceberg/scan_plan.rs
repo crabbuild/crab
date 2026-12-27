@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InputKind {
     Iceberg,
+    Compare,
     BackgroundIceberg,
     Dataset,
     FullDataset { rows: u64 },
@@ -27,6 +28,9 @@ impl InputKind {
 // limits. The outer limit fits inside a fresh UUID's 15-minute retry pin.
 pub(crate) const BACKGROUND_SECONDS: u64 = 12 * 60;
 pub(crate) const SPILL_BYTES: u64 = 512 << 20;
+pub(crate) const DIFF_BYTES: usize = 16 << 20;
+pub(crate) const DIFF_ROWS: usize = 250_000;
+pub(crate) const DIFF_ROW_BYTES: usize = 64 << 10;
 pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
 
 // A worker asks for the next group of an input (low bit) and a cursor
@@ -94,6 +98,7 @@ pub(crate) const MAP_BYTES: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {
+    Explain,
     Execute,
     Map {
         partitions: usize,

@@ -265,6 +265,57 @@ with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-list
 
 ## Check Iceberg Tables
 
+Open **Compare** on a table or choose **Compare** beside an older snapshot
+in **History**. Pick a branch, tag or commit for each side, then optionally
+pick a retained snapshot within that revision. **Copy link** pins both
+commits and any explicit snapshot IDs. Opening a link reads only metadata.
+
+**Schema** matches top-level fields by Iceberg ID, including renamed fields.
+**Rows** needs a unique, non-null key. Combine columns if necessary. Matched
+rows show changes in shared columns. Added and removed columns appear in
+the schema diff.
+
+With compute access, **Rows** defaults to **Server**. **Compare rows**
+starts a foreground scan. Watch row groups and bytes processed, or choose
+**Cancel** to stop. Use the arrows or enter a page number to load 25
+changes at a time. Filter by change type without repeating the scan.
+Server pages expire after five minutes and are released by **New comparison**.
+See the [server limits](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench).
+
+**Browser** downloads both snapshots, including deleted records still
+in the files. The browser applies deletes before comparing. Each version
+must fit the local preview limits of 100,000 physical rows, 64 files,
+16 MiB stored and 32 MiB expanded. Changing filters or keys reuses loaded
+data. Leaving **Compare** releases it.
+
+With compute access, choose **Overview** → **Query columns**. Select fields
+across schema pages or searches and choose **Open in SQL**. Review the draft
+at the selected commit and snapshot before running it. Each selection opens
+a separate tab and leaves existing queries intact.
+
+In previews and SQL results, pick a column to filter loaded rows. Select a
+row number to read its full values. Charts and **Copy CSV** use all matching rows across pages. For filtered
+SQL results, choose **Filtered rows** or **All loaded rows** when downloading.
+**Reset** clears filtering and sorting.
+These actions do not run SQL or fetch more rows.
+
+From **SQL**, choose **Explain**. Check the commit, physical operators
+and selected files. Enter a price in **Scan cost** and confirm that changing
+the rate makes no network request. **Edit SQL** returns to the same draft.
+Only **Run on server** should add a history entry.
+
+Search **Query history** by SQL, table, run ID, status, commit or snapshot.
+**This commit** limits the list and totals to the displayed Git revision.
+With statement recovery enabled, run SQL, reload and choose **Reopen**.
+Edit the new tab and rerun to see a fresh result. The original tab stays
+intact. SQL literals remain in private history until the receipt rotates.
+
+Open **Column lineage** on a result to inspect sources. Use **Profile**
+to check a field's completeness and most common values. **Team library**
+opens shared queries and dashboards without starting compute. Review SQL
+before running any shared definition. Profile scans and dashboard refreshes
+use the same compute limits and history slots as interactive queries.
+
 Run the mocked [Tables](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
 suite with Arrow results and local DuckDB from `packages/ui/`.
 

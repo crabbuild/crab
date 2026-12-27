@@ -22,7 +22,7 @@ export function ComputeAccess({
   const mutation = useMutation(csrf, repo);
   return (
     <details
-      className="rounded-md border p-3 text-sm"
+      className="min-w-0 rounded-lg border p-3 text-sm"
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
       <summary className="cursor-pointer font-medium">

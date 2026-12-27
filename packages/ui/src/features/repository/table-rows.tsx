@@ -1,3 +1,10 @@
+import {
+  LaptopIcon,
+  PlayIcon,
+  RefreshCwIcon,
+  ServerIcon,
+  DownloadIcon,
+} from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
@@ -100,20 +107,27 @@ function ServerPreview(props: TableSource) {
       className="min-w-0 overflow-hidden rounded-lg border"
       aria-label="Server preview"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4">
-        <div>
-          <h3 className="font-semibold">Sample data</h3>
-          <p className="text-muted-foreground">
-            Run a read-only query for up to 100 rows. The scan can read more
-            rows.
+      <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center">
+        <div className="flex grow flex-col gap-1">
+          <h3 className="m-0 flex items-center gap-2 font-semibold">
+            <ServerIcon className="size-4 text-muted-foreground" />
+            Server preview
+          </h3>
+          <p className="m-0 text-muted-foreground">
+            View up to 100 rows. This read-only query may scan more rows.
           </p>
         </div>
         {loading ? (
-          <Button size="sm" variant="outline" onClick={cancel}>
+          <Button variant="outline" onClick={cancel}>
             Cancel preview
           </Button>
         ) : (
-          <Button size="sm" onClick={() => void preview()}>
+          <Button onClick={() => void preview()}>
+            {result ? (
+              <RefreshCwIcon data-icon="inline-start" />
+            ) : (
+              <PlayIcon data-icon="inline-start" />
+            )}
             {result ? "Refresh preview" : "Preview on server"}
           </Button>
         )}
@@ -124,11 +138,15 @@ function ServerPreview(props: TableSource) {
         </p>
       )}
       {error && (
-        <p role="alert" className="px-4 pb-4 text-destructive">
+        <p role="alert" className="px-4 pb-4 wrap-anywhere text-destructive">
           {error}
         </p>
       )}
-      {result && <DataTable data={result.data} name="Sample rows" />}
+      {result && (
+        <div className="border-t">
+          <DataTable tableTools data={result.data} name="Sample rows" />
+        </div>
+      )}
     </section>
   );
 }
@@ -182,24 +200,28 @@ function LocalRows({ repo, commit, namespace, table, snapshot }: Props) {
   };
   return (
     <section
-      className="min-w-0 space-y-3 rounded-md border p-4"
+      className="min-w-0 space-y-3 rounded-lg border p-4"
       aria-label="Rows and SQL"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-semibold">Local preview and SQL</h2>
-          <p className="text-sm text-muted-foreground">
-            Local preview downloads the complete snapshot, including physically
-            stored deleted rows, to run DuckDB in this browser.
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex grow flex-col gap-1">
+          <h3 className="m-0 flex items-center gap-2 font-semibold">
+            <LaptopIcon className="size-4 text-muted-foreground" />
+            Local preview and SQL
+          </h3>
+          <p className="m-0 text-muted-foreground">
+            Query with DuckDB in this browser. Downloads the full snapshot,
+            including deleted rows still in the files.
           </p>
         </div>
         {!attempt && (
-          <Button size="sm" onClick={start}>
+          <Button variant="outline" onClick={start}>
+            <DownloadIcon data-icon="inline-start" />
             Open rows and SQL
           </Button>
         )}
         {attempt > 0 && !result && (
-          <Button size="sm" variant="outline" onClick={() => setAttempt(0)}>
+          <Button variant="outline" onClick={() => setAttempt(0)}>
             Cancel
           </Button>
         )}
@@ -211,7 +233,7 @@ function LocalRows({ repo, commit, namespace, table, snapshot }: Props) {
       )}
       {result && "error" in result && (
         <div className="space-y-2">
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-sm wrap-anywhere text-destructive">
             {result.error}
           </p>
           <Button size="sm" variant="outline" onClick={start}>
