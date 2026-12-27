@@ -190,6 +190,7 @@ impl<'a> Pinned<'a> {
         let repo = &catalog.repository;
         let server = &catalog.server;
         let revision = Revision::parse(reference).map_err(super::read_failure)?;
+        let options = options.without_ref_namespace(crate::git::ACTIONS_EVENTS);
         let cancel = server.cancellation.child_token();
         // Both the claim and Git reader must derive from this exact view.
         // Reopening the branch after creating a claim could select a newer root.

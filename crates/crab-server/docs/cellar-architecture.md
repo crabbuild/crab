@@ -28,12 +28,12 @@ defines the transaction boundary.
    [Repository materialization](../src/repository/catalog.rs), [Typed address](../src/cells/address.rs),
    [Repository schema bootstrap](../src/cells/repository/schema.rs)
 3. **Route and persist the Cell.** Each `crab-server` process starts one native
-   node from the published `cellar-main = 0.4.0` SDK. Cellar routes a request to
+   node from the `cellar-main` SDK. Cellar routes a request to
    the active owner, which may be on another server reached through private
    mTLS. It manages ownership leases, activation, recovery, and the local
    SQLite/LTX state. The durable Cellar namespace sits below
    `storage.url/.crab/cellar/`. The catalog uses that same Cellar namespace. [Runtime composition](../src/cells/runtime.rs),
-   [Native runtime contract](../CELLAR.md#runtime-and-persistence), [Pinned Cellar release](https://crates.io/crates/cellar-main/0.4.0)
+   [Native runtime contract](../CELLAR.md#runtime-and-persistence), [Pinned Cellar revision](../CELLAR.md#dependency-pins)
 
 Crab explicitly prepares a pending repository's Cell before catalog readiness.
 Serving nodes prepare new repositories through the active Cellar runtime.
@@ -180,11 +180,15 @@ grants. Cellar resolves live node ownership from the repository UUID.
    operation to the target UUID. The owner checks that binding, its live Cell
    authority, and current credential and access policy before executing. A peer
    that is no longer the owner refuses the request before it starts, and the
-   ingress node sends it to the next owner. Private dispatch re-enters the same
+   ingress node sends it to the next owner. The ingress node answers the first
+   request of a Git fetch itself, because that answer names only what the server
+   can do. Private dispatch re-enters the same
    admission boundary and accepts a forwarded request only on the owner. The
    commit of a push checks the owner's epoch, so an owner that answered within
    250 ms skips the check before it. If it refuses the push, it first proves
-   that it is still the owner. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/cells/dispatch.rs)
+   that it is still the owner. Lists of refs and fetches use a proof that the
+   owner got within the last 100 ms, and [the next owner](../DESIGN.md#read-from-the-live-view)
+   shows no newer refs in that time. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/db71523cbd22ad5c71d09dce97029b07d90abcef/crates/cellar/runtime/cells/dispatch.rs)
 3. **Execute and relay.** The repository owner runs the scoped Crab handlers
    for collaboration, browser reads, Git, LFS, and the repository-specific
    S3 API. It uses the Repository Cell for collaboration transactions and the

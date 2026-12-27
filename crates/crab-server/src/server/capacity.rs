@@ -127,6 +127,11 @@ impl CellCapacityReport {
         self.resources.memory_bytes / 8
     }
 
+    /// Memory for replies with a small pack, also between the clients that get them.
+    pub(super) fn reply_memory_bytes(&self) -> u64 {
+        self.resources.memory_bytes / 64
+    }
+
     pub(super) fn dataset_projection_slots(&self) -> usize {
         let by_memory = (self.server_memory_bytes / 2) / DATASET_PROJECTION_MEMORY_BYTES;
         self.resources

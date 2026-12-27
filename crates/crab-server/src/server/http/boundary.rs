@@ -179,9 +179,14 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let git_tail = crate::git::transport_tail(request.uri().path());
     let git_request = git_tail.is_some();
     let git_read = matches!(git_tail, Some("git-upload-pack" | "info/lfs/objects/batch"));
-    let git_push = git_tail == Some("git-receive-pack")
-        || (git_tail == Some("info/refs")
-            && request.uri().query() == Some("service=git-receive-pack"));
+    let git_service = (git_tail == Some("info/refs"))
+        .then(|| request.uri().query())
+        .flatten();
+    let git_push =
+        git_tail == Some("git-receive-pack") || git_service == Some("service=git-receive-pack");
+    // Every node knows this answer, since it only names what the server can do.
+    let git_capabilities = git_service == Some("service=git-upload-pack");
+    let git_fetch = git_tail == Some("git-upload-pack") || git_capabilities;
     let machine_request =
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
             || crate::auth::scim::machine_path(request.uri().path())
@@ -412,6 +417,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     let current = if git_push {
                         let access = app::push_membership(&server, &principal, &repository);
                         access.await.map(|(current, _)| current)
+                    } else if git_fetch {
+                        app::fetch_membership(&server, &principal, &repository).await
                     } else {
                         app::membership(&server, &principal, &repository).await
                     };
@@ -565,6 +572,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && authorization_error.is_none()
         && redirect.is_none()
         && !delegated_request
+        && !git_capabilities
         && principal.import_grant().is_none()
         // Its handler finds the repository in the request body and dispatches itself.
         && request.uri().path() != "/api/graphql"

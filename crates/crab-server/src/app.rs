@@ -1345,18 +1345,38 @@ pub(crate) async fn membership(
 }
 
 /// Membership for a push, and how long the push may rely on it.
-///
-/// Pushes share what they read. A refusal always rests on reads of its own.
 pub(crate) async fn push_membership(
     server: &Server,
     principal: &Principal,
     repo: &Repository,
 ) -> Result<(Membership, Authority)> {
+    let is_allowed = |principal: &Principal| principal.can_write(repo.id);
+    shared_membership(server, principal, repo, is_allowed).await
+}
+
+/// Membership for listing refs or fetching from a repository.
+pub(crate) async fn fetch_membership(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+) -> Result<Membership> {
+    let is_allowed = |principal: &Principal| principal.can_read(repo.id);
+    let shared = shared_membership(server, principal, repo, is_allowed);
+    Ok(shared.await?.0)
+}
+
+/// Git requests share what they read. A refusal always rests on reads of its own.
+async fn shared_membership(
+    server: &Server,
+    principal: &Principal,
+    repo: &Repository,
+    is_allowed: impl Fn(&Principal) -> bool,
+) -> Result<(Membership, Authority)> {
     // Access to a fork spans two catalog partitions that have to agree.
     if repo.forked_from.is_none() {
-        let (current, until) = recent::authorize(membership(server, principal, repo)).await;
-        if let Ok(current) = current
-            && current.principal.can_write(repo.id)
+        let shared = recent::authorize(membership(server, principal, repo)).await;
+        if let Some((Ok(current), until)) = shared
+            && is_allowed(&current.principal)
         {
             return Ok((current, until));
         }

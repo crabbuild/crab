@@ -1,11 +1,8 @@
 pub(crate) mod tls;
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::SetOnce,
-};
+use tokio::sync::SetOnce;
 
 use axum::{
     Router,
@@ -15,10 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hyper_util::rt::TokioIo;
-use tokio_util::{
-    sync::CancellationToken,
-    task::{AbortOnDropHandle, TaskTracker},
-};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 
 use crate::{Error, Result};
@@ -34,12 +28,11 @@ pub(crate) fn send_promptly(stream: &mut tokio::net::TcpStream) {
     }
 }
 
+/// Clients for requests to other nodes, over mutual TLS.
 pub(crate) struct PeerTransport {
     pub http: reqwest::Client,
+    /// Without a limit on the duration of a request.
     pub stream_http: reqwest::Client,
-    task: Option<AbortOnDropHandle<std::io::Result<()>>>,
-    work: TaskTracker,
-    cancellation: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -51,74 +44,30 @@ struct Forwarder {
 }
 
 impl PeerTransport {
-    pub(crate) async fn start(tls: &crate::peer::tls::LoadedPeerTls) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let proxy = format!("socks5h://{}", listener.local_addr()?);
-        let http = proxy_client(&proxy, Some(std::time::Duration::from_secs(30)))?;
-        let stream_http = proxy_client(&proxy, None)?;
-        let cancellation = CancellationToken::new();
-        let stopped = cancellation.clone();
-        let work = TaskTracker::new();
-        let identity = tls.client_identity();
-        let active = work.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let (stream, _) = tokio::select! {
-                    () = stopped.cancelled() => return Ok(()),
-                    accepted = listener.accept() => accepted?,
-                };
-                let identity = identity.clone();
-                let stopped = stopped.clone();
-                active.spawn(async move {
-                    tokio::select! {
-                        () = stopped.cancelled() => {},
-                        result = bridge(stream, identity) => {
-                            if let Err(error) = result {
-                                tracing::debug!(error = %error, "Cellar peer connection closed");
-                            }
-                        }
-                    }
-                });
-            }
-        });
+    pub(crate) fn new(tls: &tls::LoadedPeerTls) -> Result<Self> {
         Ok(Self {
-            http,
-            stream_http,
-            task: Some(AbortOnDropHandle::new(task)),
-            work,
-            cancellation,
+            http: client(tls, Some(Duration::from_secs(30)))?,
+            stream_http: client(tls, None)?,
         })
     }
-
-    pub(crate) async fn shutdown(mut self) -> Result<()> {
-        self.cancellation.cancel();
-        let stopped = match self.task.take() {
-            Some(task) => Some(task.await),
-            None => None,
-        };
-        self.work.close();
-        self.work.wait().await;
-        if let Some(result) = stopped {
-            result??;
-        }
-        Ok(())
-    }
 }
 
-impl Drop for PeerTransport {
-    fn drop(&mut self) {
-        self.cancellation.cancel();
-        self.work.close();
-    }
-}
-
-fn proxy_client(proxy: &str, timeout: Option<std::time::Duration>) -> Result<reqwest::Client> {
+fn client(tls: &tls::LoadedPeerTls, timeout: Option<Duration>) -> Result<reqwest::Client> {
+    // Cellar writes `http` addresses. With each peer as the HTTPS proxy of itself, such a
+    // request goes to it over TLS. A failed handshake is then a failure to connect, after
+    // which Cellar can safely send the request to another node.
+    let peers = reqwest::Proxy::custom(|url| {
+        let mut peer = url.clone();
+        let is_peer = url.scheme() == "http"
+            && peer.set_scheme("https").is_ok()
+            && peer.set_port(url.port_or_known_default()).is_ok();
+        is_peer.then_some(peer)
+    });
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .proxy(reqwest::Proxy::all(proxy).map_err(|source| Error::PeerTls {
-            context: "Cellar transport proxy is invalid",
-            source: Box::new(source),
-        })?)
+        .proxy(peers)
+        .use_preconfigured_tls(tls.client_config())
+        .tcp_nodelay(true)
         .connect_timeout(CONNECT_LIMIT)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = timeout {
@@ -128,66 +77,6 @@ fn proxy_client(proxy: &str, timeout: Option<std::time::Duration>) -> Result<req
         context: "Cellar transport client initialization failed",
         source: Box::new(source),
     })
-}
-
-// Complete TLS before reporting SOCKS success. Reqwest then classifies a
-// refused peer as a connect failure, preserving Cellar's safe redispatch.
-// An HTTP forwarding proxy would turn it into an ambiguous response instead.
-async fn bridge(
-    mut stream: tokio::net::TcpStream,
-    identity: crate::peer::tls::PeerTlsClient,
-) -> io::Result<()> {
-    send_promptly(&mut stream);
-    let connect = async {
-        let version = stream.read_u8().await?;
-        let count = stream.read_u8().await?;
-        let mut methods = vec![0; usize::from(count)];
-        stream.read_exact(&mut methods).await?;
-        if version != 5 || !methods.contains(&0) {
-            stream.write_all(&[5, 255]).await?;
-            return Err(io::Error::other("unsupported peer proxy authentication"));
-        }
-        stream.write_all(&[5, 0]).await?;
-        let mut request = [0; 4];
-        stream.read_exact(&mut request).await?;
-        if request[..3] != [5, 1, 0] {
-            return Err(io::Error::other("unsupported peer proxy command"));
-        }
-        let host = match request[3] {
-            1 => {
-                let mut address = [0; 4];
-                stream.read_exact(&mut address).await?;
-                std::net::Ipv4Addr::from(address).to_string()
-            }
-            4 => {
-                let mut address = [0; 16];
-                stream.read_exact(&mut address).await?;
-                std::net::Ipv6Addr::from(address).to_string()
-            }
-            3 => {
-                let length = stream.read_u8().await?;
-                let mut address = vec![0; usize::from(length)];
-                stream.read_exact(&mut address).await?;
-                String::from_utf8(address)
-                    .map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?
-            }
-            _ => return Err(io::Error::other("unsupported peer proxy address")),
-        };
-        let port = stream.read_u16().await?;
-        match identity.connect(&host, port).await {
-            Ok(peer) => {
-                stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-                Ok(peer)
-            }
-            Err(error) => {
-                stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-                Err(error)
-            }
-        }
-    };
-    let mut peer = tokio::time::timeout(CONNECT_LIMIT, connect).await??;
-    tokio::io::copy_bidirectional(&mut stream, &mut peer).await?;
-    Ok(())
 }
 
 pub(crate) fn incoming(
@@ -299,6 +188,7 @@ async fn forward(State(state): State<Forwarder>, mut request: Request) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     #[tokio::test]
     async fn peers_get_answers_before_the_server_is_open() {
@@ -365,7 +255,7 @@ mod tests {
         let files = crate::tests::tls::IdentityFiles::generate();
         let config = files.config(url::Url::parse("https://localhost:8789").unwrap());
         let tls = crate::peer::tls::LoadedPeerTls::load(&config).unwrap();
-        let transport = PeerTransport::start(&tls).await.unwrap();
+        let transport = PeerTransport::new(&tls).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
@@ -376,6 +266,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_connect(), "{error:?}");
-        transport.shutdown().await.unwrap();
     }
 }

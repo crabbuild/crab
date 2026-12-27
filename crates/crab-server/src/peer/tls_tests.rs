@@ -42,7 +42,7 @@ async fn listener_requires_mtls_and_exposes_the_verified_leaf_identity() {
     let loaded = LoadedPeerTls::load(&config).unwrap();
     let certificate = sha256_digest(load_certificates(&files.certificate).unwrap()[0].as_ref());
     let public_key = loaded.signing_key().verifying_key().to_bytes();
-    let peer_client = loaded.client_identity();
+    let client = crate::peer::PeerTransport::new(&loaded).unwrap().http;
     let expected = format!("{}:{}", encode(&certificate), encode(&public_key));
     let app = Router::new().route(
         "/identity",
@@ -73,31 +73,28 @@ async fn listener_requires_mtls_and_exposes_the_verified_leaf_identity() {
     let anonymous = client_builder(roots.clone()).build().unwrap();
     assert!(anonymous.get(&url).send().await.is_err());
 
-    let client = peer_client.client().unwrap();
-    assert_eq!(
-        client.get(&url).send().await.unwrap().text().await.unwrap(),
-        expected
-    );
+    let read = async |url: &str| client.get(url).send().await.unwrap().text().await.unwrap();
+    // Cellar addresses its peers without the final letter of this scheme.
+    let answers = [read(&url).await, read(&url.replace("https", "http")).await];
+    assert_eq!(answers, [expected.clone(), expected]);
     shutdown_tx.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn both_ends_of_a_peer_connection_send_small_writes_at_once() {
+async fn a_peer_connection_answers_small_writes_at_once() {
     use axum::serve::Listener as _;
 
     let files = IdentityFiles::generate();
     let config = files.config(Url::parse("https://localhost:8789").unwrap());
     let loaded = LoadedPeerTls::load(&config).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let client = loaded.client_identity();
-    let mut listener = loaded.listener(listener);
-    let (connected, (accepted, _)) =
-        tokio::join!(client.connect("127.0.0.1", port), listener.accept());
-    let connected = connected.unwrap();
-    let sockets = [connected.get_ref().0, accepted.stream.get_ref().0];
-    assert_eq!(sockets.map(|socket| socket.nodelay().unwrap()), [true; 2]);
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let client = crate::peer::PeerTransport::new(&loaded).unwrap().http;
+    let request = tokio::spawn(client.get(url).send());
+    let (accepted, _) = loaded.listener(listener).accept().await;
+    assert!(accepted.stream.get_ref().0.nodelay().unwrap());
+    request.abort();
 }
 
 fn encode(bytes: &[u8]) -> String {

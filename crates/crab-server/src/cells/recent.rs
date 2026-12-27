@@ -1,8 +1,8 @@
-//! Shared Cell reads for push authorization and concurrent catalog lookups.
+//! Shared Cell reads for Git authorization and concurrent catalog lookups.
 //!
-//! A push relies on access and organization policy that it read within the last
-//! [`Authority`]. Several pushes can rely on one read, because every change that can
-//! refuse a push waits for that time before it reports success.
+//! A push or fetch relies on access and organization policy that it read within the
+//! last [`Authority`]. Several requests can rely on one read, because every change that
+//! can refuse one of them waits for that time before it reports success.
 
 use std::{
     cell::Cell,
@@ -18,26 +18,28 @@ use super::{
 };
 
 tokio::task_local! {
-    /// How long a push may rely on what this task has read so far.
+    /// How long a request may rely on what this task has read so far.
     static UNTIL: Cell<Authority>;
 }
 
-/// Read what authorizes a push, and tell how long the push may rely on it.
+/// Read what authorizes a push or fetch, and tell how long it may rely on that.
 ///
-/// A Cell's answer can come from the read of another push. It can be older than a
+/// A Cell's answer can come from the read of another request. It can be older than a
 /// grant that was just reported, so never refuse a request because of these reads.
-/// Repeat them outside this function first.
-pub(crate) async fn authorize<T>(reads: impl Future<Output = T>) -> (T, Authority) {
+/// Repeat them outside this function first. Do the same if this returns nothing: one of
+/// the reads began so long ago that it can lack a removal that was reported since.
+pub(crate) async fn authorize<T>(reads: impl Future<Output = T>) -> Option<(T, Authority)> {
     let reads = async {
         let output = reads.await;
         (output, UNTIL.with(Cell::get))
     };
-    UNTIL.scope(Cell::new(Authority::begin()), reads).await
+    let read = UNTIL.scope(Cell::new(Authority::begin()), reads).await;
+    Some(read).filter(|(_, until)| until.is_current())
 }
 
 struct Answer {
     until: Authority,
-    /// Missing after a failure. Its reader reports that to its own push alone.
+    /// Missing after a failure. Its reader reports that to its own request alone.
     reply: Option<Reply>,
 }
 
@@ -48,6 +50,39 @@ impl Answer {
 }
 
 type Slot = Arc<OnceCell<Answer>>;
+
+/// Whether a request can still use `slot` or waits for it.
+fn is_needed(slot: &Slot) -> bool {
+    match slot.get() {
+        Some(answer) => answer.is_usable(),
+        None => Arc::strong_count(slot) > 1,
+    }
+}
+
+/// What requests that ask the same share.
+#[derive(Default)]
+struct Shared {
+    current: Slot,
+    /// Read in the background, so that frequent requests never wait for a Cell.
+    next: Option<Slot>,
+}
+
+impl Shared {
+    /// Turn to the next answer once it arrived, or once the current one is too old.
+    fn advance(&mut self) {
+        let is_usable = |slot: &Slot| slot.get().is_some_and(Answer::is_usable);
+        let is_over = self.current.get().is_some() && !is_usable(&self.current);
+        if (is_over || self.next.as_ref().is_some_and(is_usable))
+            && let Some(next) = self.next.take()
+        {
+            self.current = next;
+        }
+    }
+
+    fn is_needed(&self) -> bool {
+        is_needed(&self.current) || self.next.as_ref().is_some_and(is_needed)
+    }
+}
 
 #[derive(Default)]
 struct CatalogReads {
@@ -76,15 +111,15 @@ impl CatalogReads {
     }
 }
 
-/// Push answers by request and pending catalog reads by partition.
+/// Shared answers by request and pending catalog reads by partition.
 #[derive(Default)]
 pub(super) struct Recent {
-    pushes: Mutex<HashMap<Bytes, Slot>>,
+    answers: Mutex<HashMap<Bytes, Shared>>,
     views: Mutex<BTreeMap<Partition, Arc<CatalogReads>>>,
 }
 
 impl Recent {
-    /// Whether the current reads authorize a push and may share their answers.
+    /// Whether the current reads authorize a request and may share their answers.
     pub(super) fn applies() -> bool {
         UNTIL.try_with(|_| ()).is_ok()
     }
@@ -106,20 +141,30 @@ impl Recent {
         reads.read(ask).await
     }
 
-    /// Answer a read from memory, or `ask` once for every push that waits for it.
-    pub(super) async fn answer(
-        &self,
-        request: Bytes,
-        ask: impl Future<Output = Result<Reply>>,
-    ) -> Result<Reply> {
-        let slot = self.slot(request);
+    /// Answer a read from memory, or `ask` once for every request that waits for it.
+    pub(super) async fn answer<F>(&self, request: Bytes, ask: impl Fn() -> F) -> Result<Reply>
+    where
+        F: Future<Output = Result<Reply>> + Send + 'static,
+    {
+        let (slot, next) = self.slot(request);
+        if let Some(next) = next {
+            let ask = ask();
+            tokio::spawn(async move {
+                let read = async {
+                    let until = Authority::begin();
+                    let reply = ask.await.ok();
+                    Answer { until, reply }
+                };
+                next.get_or_init(|| read).await;
+            });
+        }
         let mut failure = None;
         let read = async {
             let until = Authority::begin();
-            let reply = ask.await.map_err(|error| failure = Some(error)).ok();
+            let reply = ask().await.map_err(|error| failure = Some(error)).ok();
             Answer { until, reply }
         };
-        // Dropping this read elects another push that waits for the answer.
+        // Dropping this read elects another request that waits for the answer.
         let answer = slot.get_or_init(|| read).await;
         match &answer.reply {
             Some(reply) => {
@@ -130,23 +175,33 @@ impl Recent {
         }
     }
 
-    fn slot(&self, request: Bytes) -> Slot {
-        let mut slots = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = slots.get(&request)
-            && slot.get().is_none_or(Answer::is_usable)
-        {
-            return Arc::clone(slot);
+    /// Choose the answer for a request, and a slot to fill for later ones if it ages.
+    fn slot(&self, request: Bytes) -> (Slot, Option<Slot>) {
+        let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = answers.get_mut(&request) {
+            shared.advance();
+            let current = Arc::clone(&shared.current);
+            match current.get() {
+                Some(answer) if answer.is_usable() => {
+                    let is_due = answer.until.is_aging() && shared.next.is_none();
+                    let next = is_due.then(Slot::default);
+                    if is_due {
+                        shared.next.clone_from(&next);
+                    }
+                    return (current, next);
+                }
+                Some(_) => {}
+                None => return (current, None),
+            }
         }
-        if slots.len() == slots.capacity() {
-            // Only answers that a push can still use make the map grow.
-            slots.retain(|_, slot| match slot.get() {
-                Some(answer) => answer.is_usable(),
-                None => Arc::strong_count(slot) > 1,
-            });
+        if answers.len() == answers.capacity() {
+            // Only answers that a request can still use make the map grow.
+            answers.retain(|_, shared| shared.is_needed());
         }
-        let slot = Slot::default();
-        slots.insert(request, Arc::clone(&slot));
-        slot
+        let shared = Shared::default();
+        let slot = Arc::clone(&shared.current);
+        answers.insert(request, shared);
+        (slot, None)
     }
 }
 
@@ -164,7 +219,7 @@ mod tests {
     struct Reads(AtomicU64);
 
     impl Reads {
-        async fn next(&self) -> Result<Reply> {
+        async fn next(self: Arc<Self>) -> Result<Reply> {
             tokio::task::yield_now().await;
             Ok(Reply {
                 revision: self.0.fetch_add(1, Ordering::Relaxed) + 1,
@@ -173,71 +228,139 @@ mod tests {
             })
         }
 
-        async fn through(&self, recent: &Recent, request: &'static str) -> u64 {
-            let answer = recent.answer(Bytes::from_static(request.as_bytes()), self.next());
+        async fn through(self: &Arc<Self>, recent: &Recent, request: &'static str) -> u64 {
+            let ask = || Arc::clone(self).next();
+            let answer = recent.answer(Bytes::from_static(request.as_bytes()), ask);
             answer.await.unwrap().revision
         }
     }
 
+    async fn authorized<T>(reads: impl Future<Output = T>) -> (T, Authority) {
+        authorize(reads).await.unwrap()
+    }
+
     #[tokio::test]
     async fn pushes_that_read_at_the_same_time_share_one_read() {
-        let (recent, reads) = (Recent::default(), Reads::default());
-        let push = || authorize(reads.through(&recent, "access"));
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let push = || authorized(reads.through(&recent, "access"));
         let ((first, _), (second, _), (third, _)) = tokio::join!(push(), push(), push());
         assert_eq!((first, second, third), (1, 1, 1));
     }
 
     #[tokio::test]
     async fn a_push_relies_on_a_shared_answer_only_for_the_rest_of_its_time() {
-        let (recent, reads) = (Recent::default(), Reads::default());
-        let (_, first) = authorize(reads.through(&recent, "access")).await;
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let (_, first) = authorized(reads.through(&recent, "access")).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let (answer, second) = authorize(reads.through(&recent, "access")).await;
+        let (answer, second) = authorized(reads.through(&recent, "access")).await;
         assert_eq!(answer, 1);
         // The answer was read just after the first push began.
         assert!(second < Authority::begin() && second >= first);
     }
 
     #[tokio::test]
+    async fn an_answer_that_took_too_long_authorizes_nothing() {
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let arrival = Arc::new(tokio::sync::Notify::new());
+        let slow = || {
+            let (arrival, reads) = (Arc::clone(&arrival), Arc::clone(&reads));
+            async move {
+                arrival.notified().await;
+                reads.next().await
+            }
+        };
+        let mut first = Box::pin(authorize(
+            recent.answer(Bytes::from_static(b"access"), slow),
+        ));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // This one began in time, but the read that it joins did not.
+        let mut later = Box::pin(authorize(reads.through(&recent, "access")));
+        assert!(futures_util::poll!(&mut later).is_pending());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        arrival.notify_one();
+        assert!(tokio::join!(first, later).1.is_none());
+    }
+
+    #[tokio::test]
     async fn an_answer_without_enough_time_left_is_read_again() {
-        let (recent, reads) = (Recent::default(), Reads::default());
-        let (_, first) = authorize(reads.through(&recent, "access")).await;
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let (_, first) = authorized(reads.through(&recent, "access")).await;
         while first.is_shareable() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(first.is_current());
-        let (answer, _) = authorize(reads.through(&recent, "access")).await;
+        let (answer, _) = authorized(reads.through(&recent, "access")).await;
         assert_eq!(answer, 2);
     }
 
     #[tokio::test]
+    async fn frequent_requests_use_newer_answers_without_waiting_for_them() {
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let (_, first) = authorized(reads.through(&recent, "access")).await;
+        while !first.is_aging() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let push = || authorized(reads.through(&recent, "access"));
+        // Only one of them has it read again, and neither waits.
+        let ((aging, _), (other, _)) = tokio::join!(push(), push());
+        assert_eq!((aging, other), (1, 1));
+        while reads.0.load(Ordering::Relaxed) < 2 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        let (newer, until) = push().await;
+        assert_eq!((newer, until > first), (2, true));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_in_the_background_leaves_the_current_answer_in_use() {
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let (_, first) = authorized(reads.through(&recent, "access")).await;
+        while !first.is_aging() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let request = Bytes::from_static(b"access");
+        let failing = || async { Err(Error::Expired) };
+        let (reply, _) = authorized(recent.answer(request, failing)).await;
+        assert_eq!(reply.unwrap().revision, 1);
+        tokio::task::yield_now().await;
+        assert_eq!(authorized(reads.through(&recent, "access")).await.0, 1);
+        while first.is_shareable() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(authorized(reads.through(&recent, "access")).await.0, 2);
+    }
+
+    #[tokio::test]
     async fn a_failure_reaches_only_the_pushes_that_wait_for_it() {
-        let (recent, reads) = (Recent::default(), Reads::default());
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
         let request = || Bytes::from_static(b"access");
-        let failed = async {
+        let failed = || async {
             tokio::task::yield_now().await;
             Err(Error::Expired)
         };
         let (reader, waiting) = tokio::join!(
-            authorize(recent.answer(request(), failed)),
-            authorize(recent.answer(request(), reads.next())),
+            authorized(recent.answer(request(), failed)),
+            authorized(recent.answer(request(), || Arc::clone(&reads).next())),
         );
         assert!(matches!(reader.0, Err(Error::Expired)));
         assert!(matches!(waiting.0, Err(Error::Unavailable)));
-        let (later, _) = authorize(reads.through(&recent, "access")).await;
+        let (later, _) = authorized(reads.through(&recent, "access")).await;
         assert_eq!(later, 1);
     }
 
     #[tokio::test]
     async fn a_cancelled_read_leaves_the_answer_to_the_next_push() {
-        let (recent, reads) = (Recent::default(), Reads::default());
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
         let request = Bytes::from_static(b"access");
-        let mut cancelled = Box::pin(authorize(
-            recent.answer(request, std::future::pending::<Result<Reply>>()),
+        let mut cancelled = Box::pin(authorized(
+            recent.answer(request, std::future::pending::<Result<Reply>>),
         ));
         assert!(futures_util::poll!(&mut cancelled).is_pending());
-        let mut waiting = Box::pin(authorize(reads.through(&recent, "access")));
+        let mut waiting = Box::pin(authorized(reads.through(&recent, "access")));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         drop(cancelled);
         assert_eq!(waiting.await.0, 1);
@@ -245,19 +368,19 @@ mod tests {
 
     #[tokio::test]
     async fn different_requests_have_their_own_answers() {
-        let (recent, reads) = (Recent::default(), Reads::default());
-        let (first, _) = authorize(reads.through(&recent, "access")).await;
-        let (other, _) = authorize(reads.through(&recent, "policy")).await;
+        let (recent, reads) = (Recent::default(), Arc::<Reads>::default());
+        let (first, _) = authorized(reads.through(&recent, "access")).await;
+        let (other, _) = authorized(reads.through(&recent, "policy")).await;
         assert_eq!((first, other), (1, 2));
     }
 
     #[tokio::test]
-    async fn answers_that_no_push_can_use_make_room() {
+    async fn answers_that_no_request_can_use_make_room() {
         let recent = Recent::default();
         for number in 0..10_000 {
             // An abandoned read leaves a slot without an answer.
             drop(recent.slot(Bytes::from(number.to_string())));
         }
-        assert!(recent.pushes.lock().unwrap().len() < 10);
+        assert!(recent.answers.lock().unwrap().len() < 10);
     }
 }
