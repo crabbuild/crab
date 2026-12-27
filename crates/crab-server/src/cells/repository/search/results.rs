@@ -43,11 +43,19 @@ impl Read for ListDiscussions {
             context,
             input,
             None,
-            |context, subject, metrics| match subject.kind {
-                SubjectKind::Issue => {
-                    IssueSummary::load(context, subject.number, metrics, include_hierarchy)
-                        .map(DiscussionSummary::Issue)
-                }
+            |context, page| {
+                let numbers = page
+                    .iter()
+                    .filter(|item| item.subject.kind == SubjectKind::Issue)
+                    .map(|item| (item.subject.number, item.metrics))
+                    .collect::<Vec<_>>();
+                Ok(IssueSummary::load_page(context, &numbers, include_hierarchy)?.into_iter())
+            },
+            |context, issues, subject, metrics| match subject.kind {
+                SubjectKind::Issue => issues
+                    .next()
+                    .map(DiscussionSummary::Issue)
+                    .ok_or(crate::cells::Error::Invalid("indexed issue is missing")),
                 SubjectKind::Pull => {
                     PullSummary::load(context, subject.number, metrics).map(DiscussionSummary::Pull)
                 }

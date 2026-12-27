@@ -118,6 +118,10 @@ pub(in crate::cells::repository) fn get(
     let Some([reason, closed_at]) = rows.rows.first().map(Vec::as_slice) else {
         return Err(Error::Invalid("issue lifecycle record is missing"));
     };
+    decode(reason, closed_at, closed)
+}
+
+pub(super) fn decode(reason: &SqlValue, closed_at: &SqlValue, closed: bool) -> Result<Lifecycle> {
     let state_reason = match reason {
         SqlValue::Null => None,
         SqlValue::Text(value) => Some(Reason::parse(value)?),

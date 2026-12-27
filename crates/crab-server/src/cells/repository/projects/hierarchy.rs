@@ -20,25 +20,55 @@ pub(crate) struct Overview {
     pub progress: Progress,
 }
 
-pub(in crate::cells::repository) fn overview(
+pub(in crate::cells::repository) fn overviews(
     context: &Transaction<'_>,
-    number: u64,
-) -> Result<Overview> {
-    let (parent, version) = parent(context, number)?;
-    // Only materialize an explicit priority. Unordered branches retain the
-    // search sort outside the editor, without fetching full sibling records.
-    let priority = match parent {
-        Some(id) => context
-            .document::<Vec<u64>>(&order_key(id))?
-            .and_then(|order| order.iter().position(|child| *child == number)),
-        None => None,
-    };
-    Ok(Overview {
-        parent,
-        version,
-        priority,
-        progress: progress(context, number)?,
-    })
+    page: &SqlValue,
+) -> Result<BTreeMap<u64, Overview>> {
+    let rows = context.query(
+        "SELECT page.value, edge.parent, COALESCE(edge.version,0),
+                COUNT(child.number), COALESCE(SUM(child.state),0)
+         FROM json_each(?) page
+         LEFT JOIN repository_issue_parents edge ON edge.child=page.value
+         LEFT JOIN repository_issue_parents children ON children.parent=page.value
+         LEFT JOIN repository_issues child ON child.number=children.child
+         GROUP BY page.value",
+        std::slice::from_ref(page),
+    )?;
+    let mut orders = BTreeMap::new();
+    let mut result = BTreeMap::new();
+    for row in rows.rows {
+        let number = result_u64_from_row(&row, 0)?;
+        let parent = (row[1] != SqlValue::Null)
+            .then(|| result_u64_from_row(&row, 1))
+            .transpose()?;
+        // Siblings share one order document, including the absence of an explicit order.
+        let priority = if let Some(id) = parent {
+            let order = match orders.entry(id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(context.document::<Vec<u64>>(&order_key(id))?)
+                }
+            };
+            order
+                .as_ref()
+                .and_then(|ids| ids.iter().position(|child| *child == number))
+        } else {
+            None
+        };
+        result.insert(
+            number,
+            Overview {
+                parent,
+                priority,
+                version: result_u64_from_row(&row, 2)?,
+                progress: Progress {
+                    total: result_u64_from_row(&row, 3)?,
+                    closed: result_u64_from_row(&row, 4)?,
+                },
+            },
+        );
+    }
+    Ok(result)
 }
 
 pub(super) fn progress(context: &Transaction<'_>, number: u64) -> Result<Progress> {

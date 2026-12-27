@@ -68,7 +68,7 @@ async fn issue_page_read_budget() {
         );
         assert_eq!(page.items.len(), usize::from(limit));
         assert_eq!(page.matching, 30);
-        assert!(page.summary_reads > 0 && page.summary_reads <= 7 * usize::from(limit));
+        assert_eq!(page.summary_reads, 3);
     }
     fixtures::close(&server).await;
 }
@@ -280,6 +280,32 @@ async fn relationship_search_excludes_pulls_and_invalidates_cursors_on_detach() 
             write::<projects::Change>(&cell, parent(child, Some(child - 1), 0)).await,
             projects::Outcome::Applied { .. }
         ));
+    }
+    for public_reader in [false, true] {
+        let input = SearchInput {
+            public_reader,
+            query: Some("is:issue".into()),
+            ..Default::default()
+        };
+        let page = cell
+            .client
+            .query::<ListDiscussions>(&cell.target, None, input)
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(page.summary_reads, if public_reader { 2 } else { 5 });
+        for item in page.items {
+            let DiscussionSummary::Issue(issue) = item else {
+                panic!("unexpected pull")
+            };
+            if public_reader {
+                assert!(issue.hierarchy.is_none());
+            } else {
+                let edge = issue.hierarchy.unwrap();
+                assert_eq!(edge.parent, (issue.number > 1).then_some(issue.number - 1));
+                assert_eq!(edge.progress.total, u64::from(issue.number < 3));
+            }
+        }
     }
     let search = |query: &str| SearchInput {
         query: Some(query.into()),
