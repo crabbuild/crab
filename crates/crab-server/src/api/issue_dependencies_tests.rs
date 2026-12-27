@@ -61,6 +61,69 @@ async fn update(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn impact_deduplicates_diamonds_and_only_frees_last_blockers() {
+    let (h, alice, bob) = issues(&["Source", "First", "Second", "Release", "External"]).await;
+    for (blocked, blocker) in [(2, 1), (3, 1), (4, 2), (4, 3), (3, 5)] {
+        update(
+            &h,
+            &alice,
+            &format!("{REPO}/issues/{blocked}/dependencies/blocked_by/{blocker}"),
+            true,
+            0,
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    let path = format!("{REPO}/issues/1/dependency-impact");
+    let graph = h.json(&path, &bob).await;
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 4);
+    assert_eq!(graph["ready"], json!([2]));
+    assert_eq!(graph["partial"], false);
+    h.write(
+        Method::PATCH,
+        &format!("{REPO}/issues/5"),
+        &alice,
+        json!({"version":1,"state":"closed"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert_eq!(h.json(&path, &bob).await["ready"], json!([2, 3]));
+    let upstream = h
+        .json(&format!("{REPO}/issues/4/dependency-impact"), &bob)
+        .await;
+    assert_eq!(upstream["nodes"].as_array().unwrap().len(), 4);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impact_marks_only_incomplete_depths_partial() {
+    let (h, alice, _) = issues(&["Chain"; 10]).await;
+    for blocked in 2..=10 {
+        let blocker = blocked - 1;
+        update(
+            &h,
+            &alice,
+            &format!("{REPO}/issues/{blocked}/dependencies/blocked_by/{blocker}"),
+            true,
+            0,
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    for (root, partial) in [(1, true), (2, false), (9, false), (10, true)] {
+        let graph = h
+            .json(&format!("{REPO}/issues/{root}/dependency-impact"), &alice)
+            .await;
+        assert_eq!(graph["partial"], partial);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dependencies_share_versions_activity_and_live_issue_state() {
     let (h, alice, bob) = issues(&["Ship the release", "Prepare release notes"]).await;
     let forward = format!("{BLOCKED}/2");

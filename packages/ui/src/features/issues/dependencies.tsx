@@ -1,3 +1,4 @@
+import { DependencyImpact } from "./impact-map";
 import {
   ArrowDown,
   ArrowRight,
@@ -177,50 +178,59 @@ function DependencyMap({ repo, root }: { repo: Repository; root: Work }) {
     </span>
   );
   return (
-    <div className="grid min-w-0 items-center gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
-      <Neighbors
-        key={`before-${current.subject.number}`}
-        repo={repo}
-        issue={current.subject.number}
-        direction="blocked_by"
-        visit={visit}
-      />
-      {arrow}
-      <div className="rounded-lg border border-info bg-info/5 p-3 [overflow-wrap:anywhere]">
-        <div
-          ref={center}
-          tabIndex={-1}
-          aria-live="polite"
-          className="grid gap-1"
-        >
-          <span className="text-xs capitalize">{current.state}</span>
-          <Link
-            className="font-semibold hover:underline"
-            href={workHref(repo, current.subject)}
+    <>
+      {" "}
+      <div className="grid min-w-0 items-center gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
+        <Neighbors
+          key={`before-${current.subject.number}`}
+          repo={repo}
+          issue={current.subject.number}
+          direction="blocked_by"
+          visit={visit}
+        />
+        {arrow}
+        <div className="rounded-lg border border-info bg-info/5 p-3 [overflow-wrap:anywhere]">
+          <div
+            ref={center}
+            tabIndex={-1}
+            aria-live="polite"
+            className="grid gap-1"
           >
-            #{current.subject.number} {current.title}
-          </Link>
+            <span className="text-xs capitalize">{current.state}</span>
+            <Link
+              className="font-semibold hover:underline"
+              href={workHref(repo, current.subject)}
+            >
+              #{current.subject.number} {current.title}
+            </Link>
+          </div>
+          {path.length > 1 && (
+            <Button
+              className="mt-2"
+              size="xs"
+              variant="outline"
+              onClick={() => visit(path[path.length - 2])}
+            >
+              <ArrowLeft /> Back to #{path[path.length - 2].subject.number}
+            </Button>
+          )}
         </div>
-        {path.length > 1 && (
-          <Button
-            className="mt-2"
-            size="xs"
-            variant="outline"
-            onClick={() => visit(path[path.length - 2])}
-          >
-            <ArrowLeft /> Back to #{path[path.length - 2].subject.number}
-          </Button>
-        )}
+        {arrow}
+        <Neighbors
+          key={`after-${current.subject.number}`}
+          repo={repo}
+          issue={current.subject.number}
+          direction="blocking"
+          visit={visit}
+        />
       </div>
-      {arrow}
-      <Neighbors
-        key={`after-${current.subject.number}`}
+      <DependencyImpact
+        key={current.subject.number}
         repo={repo}
         issue={current.subject.number}
-        direction="blocking"
         visit={visit}
       />
-    </div>
+    </>
   );
 }
 

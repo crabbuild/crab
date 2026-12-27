@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{PREFIX, Subject, SubjectKind, SubjectSummary, Target, activity, next_version};
 use crate::cells::{
     Error, Result,
-    application::{Mutation, MutationResult, Read, Transaction},
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
     repository::{
         CLASS, MAX_NUMBER, RepositoryAuthor, advance_revision, integer, result_u64_from_row,
         search, settings, validate_author, validate_number,
@@ -169,6 +169,121 @@ pub(in crate::cells::repository) fn has_edges(
     Ok(false)
 }
 
+// Preview and notification delivery must agree on the last open blocker.
+// Exclude the source explicitly so this works both before and after closure.
+fn ready_after(context: &Transaction<'_>, number: u64) -> Result<Vec<u64>> {
+    let rows = context.query(
+        "SELECT e.blocked FROM discussion_index_dependencies e
+                 JOIN repository_issues i ON i.number=e.blocked
+                 WHERE e.blocker=? AND i.state=0 AND NOT EXISTS (
+                   SELECT 1 FROM discussion_index_dependencies other
+                   JOIN repository_issues b ON b.number=other.blocker
+                   WHERE other.blocked=e.blocked AND other.blocker!=e.blocker AND b.state=0
+                 ) ORDER BY e.blocked",
+        &[integer(number)?],
+    )?;
+    rows.rows
+        .iter()
+        .map(|row| result_u64_from_row(row, 0))
+        .collect()
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Impact {
+    nodes: Vec<SubjectSummary>,
+    edges: Vec<Pair>,
+    ready: Vec<u64>,
+    partial: bool,
+}
+
+pub(crate) struct GetImpact;
+
+impl Read for GetImpact {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 494;
+    type Input = u64;
+    type Output = Option<Impact>;
+
+    fn execute(context: &mut Transaction<'_>, root: u64) -> Result<Self::Output> {
+        let Some(work) = issue(root).summary(context)? else {
+            return Ok(None);
+        };
+        let open = work.state == super::SubjectState::Open;
+        let mut result = Impact {
+            nodes: vec![work],
+            edges: Vec::new(),
+            ready: Vec::new(),
+            partial: false,
+        };
+        if !open {
+            return Ok(Some(result));
+        }
+        search::index::ensure_ready(context)?;
+        result.ready = ready_after(context, root)?;
+        for direction in [Direction::BlockedBy, Direction::Blocking] {
+            result.walk(context, root, direction)?;
+        }
+        Ok(Some(result))
+    }
+}
+
+impl Impact {
+    fn walk(&mut self, context: &Transaction<'_>, root: u64, direction: Direction) -> Result<()> {
+        // Each side can always include all 50 direct neighbors. Expand a
+        // breadth level at a time so diamonds consume only one node slot.
+        const MAX_NODES: usize = 64;
+        const MAX_EDGES: usize = 160;
+        const DEPTH: usize = 8;
+        let (source, target) = match direction {
+            Direction::BlockedBy => ("blocked", "blocker"),
+            Direction::Blocking => ("blocker", "blocked"),
+        };
+        let sql = format!(
+            "SELECT e.{source},e.{target},i.title,i.state FROM json_each(?) f
+           CROSS JOIN discussion_index_dependencies e ON e.{source}=f.value
+           JOIN repository_issues i ON i.number=e.{target}
+           WHERE i.state=0 ORDER BY e.{source},e.{target} LIMIT ?"
+        );
+        let mut visited = BTreeSet::from([root]);
+        let mut frontier = vec![root];
+        let mut remaining = MAX_EDGES;
+        // A final one-row probe distinguishes a complete depth-eight chain
+        // from a truncated one without loading the rest of the graph.
+        for depth in 0..=DEPTH {
+            let limit = if depth == DEPTH { 1 } else { remaining + 1 };
+            let rows = context.query(
+                &sql,
+                &[
+                    SqlValue::Text(serde_json::to_string(&frontier)?),
+                    integer(limit as u64)?,
+                ],
+            )?;
+            frontier.clear();
+            for row in rows.rows {
+                let source = result_u64_from_row(&row, 0)?;
+                let target = result_u64_from_row(&row, 1)?;
+                if depth == DEPTH
+                    || remaining == 0
+                    || (visited.len() > MAX_NODES && !visited.contains(&target))
+                {
+                    self.partial = true;
+                    return Ok(());
+                }
+                if visited.insert(target) {
+                    self.nodes.push(issue(target).summary_from_row(&row[2..])?);
+                    frontier.push(target);
+                }
+                self.edges.push(direction.pair(source, target));
+                remaining -= 1;
+            }
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 // Capture transitions in the same snapshot that closed or unlinked the
 // blocker. Waiting for notification delivery could miss an intervening reopen.
 pub(super) fn newly_unblocked(
@@ -181,20 +296,7 @@ pub(super) fn newly_unblocked(
     match &source.action {
         activity::Action::IssueClosed { .. } => {
             search::index::ensure_ready(context)?;
-            let rows = context.query(
-                "SELECT e.blocked FROM discussion_index_dependencies e
-                 JOIN repository_issues i ON i.number=e.blocked
-                 WHERE e.blocker=? AND i.state=0 AND NOT EXISTS (
-                   SELECT 1 FROM discussion_index_dependencies other
-                   JOIN repository_issues b ON b.number=other.blocker
-                   WHERE other.blocked=e.blocked AND b.state=0
-                 ) ORDER BY e.blocked",
-                &[integer(number)?],
-            )?;
-            rows.rows
-                .iter()
-                .map(|row| result_u64_from_row(row, 0))
-                .collect()
+            ready_after(context, number)
         }
         activity::Action::DependencyChanged {
             number: blocker,

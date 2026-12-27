@@ -124,6 +124,16 @@ before the selected issue and dependent work after it. Select a neighbor to
 follow that path, use **Back** to retrace it, or open the center link for
 the full discussion. Closed issues remain visible as history.
 
+Choose **Analyze impact** to trace open paths through the selected issue.
+Arrows point toward dependent work. The highlighted chain is the longest
+by issue count. **Immediately unblocked** lists only direct dependents
+whose last open blocker would close. A downstream count can include work
+that still has other blockers.
+
+Select a node to inspect its links. **Refocus map** starts from that issue.
+A partial graph omits some paths. Refocus and analyze again to explore
+farther. **Refresh analysis** loads a fresh snapshot.
+
 Open **My work → Issues** and select **Created by me** or **Assigned to me**.
 For open issues, choose **Ready**, **Blocked**, **Blocking others** or
 **With sub-issues** to search across member repositories. **Unblocked
