@@ -14,6 +14,16 @@ pub(crate) struct Target {
 pub(crate) enum Change {
     Reserve(Vec<(String, i64)>),
     Protect(Vec<(String, i64)>),
+    Stage {
+        batch: Uuid,
+        part: i64,
+        objects: Vec<(String, i64)>,
+    },
+    Admit {
+        batch: Uuid,
+        parts: i64,
+        protect: bool,
+    },
     Collect(Vec<String>),
     Mark(Vec<String>, String),
     Resolve {
@@ -111,23 +121,62 @@ impl Mutation for Apply {
         match change {
             Change::Reserve(objects) | Change::Protect(objects) => {
                 let input = Text(serde_json::to_string(&objects)?);
-                // Drive the join from this batch. SQLite can otherwise scan
-                // every existing claim for the payer for each JSON entry.
-                let conflict=ctx.query("WITH incoming AS (SELECT value->>0 AS k,value->>1 AS n FROM json_each(?2))
-                    SELECT 1 FROM incoming i CROSS JOIN billing_storage_claims c ON c.organization=?1 AND c.object_key=i.k
-                    WHERE c.encoded_bytes<>i.n UNION ALL SELECT 1 FROM incoming GROUP BY k HAVING min(n)<>max(n) LIMIT 1",
-                    &[payer.clone(),input.clone()])?;
-                if !conflict.rows.is_empty() {
+                if !reserve(ctx, t, input, protect)? {
                     return Ok(MutationResult::Rejected(Outcome::Inconsistent));
                 }
-                if protect {
-                    lfs::protect(ctx, t, input.clone())?;
-                }
-                ctx.query("INSERT INTO billing_storage_claims(organization,repository,generation,object_key,encoded_bytes)
-                    SELECT ?1,?2,?3,value->>0,value->>1 FROM json_each(?4) WHERE true
-                    ON CONFLICT DO UPDATE SET sweep_digest=NULL WHERE sweep_digest IS NOT NULL",
-                    &[payer,repo,generation,input])?;
                 return check_growth(ctx, t.organization, used);
+            }
+            Change::Stage {
+                batch,
+                part,
+                objects,
+            } => {
+                let body = serde_json::to_string(&objects)?;
+                ctx.query("INSERT INTO billing_claim_pages(batch,part,organization,repository,generation,epoch,objects,expires_ms)
+                    VALUES(?,?,?,?,?,?,?,?)",&[key(batch)?,Integer(part),payer,repo,generation,Integer(t.epoch),Text(body),Integer(ctx.now_ms()+3_600_000)])?;
+            }
+            Change::Admit {
+                batch,
+                parts,
+                protect,
+            } => {
+                // Recheck custody at publication. A missing page, size conflict or
+                // quota rejection rolls back every claim and LFS grace update.
+                if parts <= 0 {
+                    return Ok(MutationResult::Rejected(Outcome::Conflict));
+                }
+                let result = ctx.apply(|tx| {
+                    for part in 0..parts {
+                        let page = tx.query(
+                            "SELECT objects FROM billing_claim_pages WHERE batch=? AND part=?
+                             AND organization=? AND repository=? AND generation=? AND epoch=? AND expires_ms>?",
+                            &[
+                                key(batch)?, Integer(part), payer.clone(), repo.clone(),
+                                generation.clone(), Integer(t.epoch), Integer(tx.now_ms()),
+                            ],
+                        )?;
+                        let Some(body) = page.rows.into_iter().next().and_then(|mut row| row.pop()) else {
+                            return Ok(MutationResult::Rejected(Outcome::Conflict));
+                        };
+                        if !reserve(tx, t, body, protect)? {
+                            return Ok(MutationResult::Rejected(Outcome::Inconsistent));
+                        }
+                    }
+                    check_growth(tx, t.organization, used)
+                })?;
+                // A denied publication must release its temporary pages too.
+                // Only the claim writes above belong to the rollback scope.
+                let removed=ctx.query("DELETE FROM billing_claim_pages WHERE batch=? AND organization=? AND repository=? AND generation=? AND epoch=?",
+                    &[key(batch)?,payer,repo,generation,Integer(t.epoch)])?;
+                if matches!(result, MutationResult::Success(_))
+                    && removed.rows_affected != parts as u64
+                {
+                    return Ok(MutationResult::Rejected(Outcome::Conflict));
+                }
+                let outcome = match result {
+                    MutationResult::Success(v) | MutationResult::Rejected(v) => v,
+                };
+                return Ok(MutationResult::Success(outcome));
             }
             Change::Collect(keys) => {
                 ctx.query("DELETE FROM billing_storage_claims WHERE organization=? AND repository=? AND generation=?
@@ -162,6 +211,33 @@ impl Mutation for Apply {
         }
         Ok(MutationResult::Success(Outcome::Applied))
     }
+}
+
+fn reserve(ctx: &Transaction<'_>, t: Target, input: SqlValue, protect: bool) -> Result<bool> {
+    let payer = key(t.organization)?;
+    let repo = key(t.repository)?;
+    let generation = Integer(t.generation);
+    // Drive the join from this batch. SQLite can otherwise scan
+    // every existing claim for the payer for each JSON entry.
+    let conflict = ctx.query(
+        "WITH incoming AS (SELECT value->>0 AS k,value->>1 AS n FROM json_each(?2))
+         SELECT 1 FROM incoming i CROSS JOIN billing_storage_claims c ON c.organization=?1 AND c.object_key=i.k
+         WHERE c.encoded_bytes<>i.n UNION ALL SELECT 1 FROM incoming GROUP BY k HAVING min(n)<>max(n) LIMIT 1",
+        &[payer.clone(), input.clone()],
+    )?;
+    if !conflict.rows.is_empty() {
+        return Ok(false);
+    }
+    if protect {
+        lfs::protect(ctx, t, input.clone())?;
+    }
+    ctx.query(
+        "INSERT INTO billing_storage_claims(organization,repository,generation,object_key,encoded_bytes)
+         SELECT ?1,?2,?3,value->>0,value->>1 FROM json_each(?4) WHERE true
+         ON CONFLICT DO UPDATE SET sweep_digest=NULL WHERE sweep_digest IS NOT NULL",
+        &[payer, repo, generation, input],
+    )?;
+    Ok(true)
 }
 
 pub(crate) struct Pending;

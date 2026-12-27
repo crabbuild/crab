@@ -60,3 +60,17 @@ CREATE TABLE billing_lfs_protection (
     PRIMARY KEY(repository,generation,object_key)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX billing_lfs_due ON billing_lfs_protection(repository,generation,protected_us,object_key);
+
+-- Pages are invisible to balances until the entire publication is admitted.
+CREATE TABLE billing_claim_pages (
+    batch BLOB NOT NULL,
+    part INTEGER NOT NULL,
+    organization BLOB NOT NULL,
+    repository BLOB NOT NULL,
+    generation INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    objects TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    PRIMARY KEY(batch,part)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX billing_claim_pages_expiry ON billing_claim_pages(expires_ms);

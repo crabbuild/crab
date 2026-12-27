@@ -932,6 +932,33 @@ async fn custody_fences_shared_claims_and_replays_the_unprojected_audit_page() {
     };
     let reserve = |t| write::<Apply>(&cells, (t, Change::Reserve(vec![("shared".into(), 8)])));
     let balance = |payer| cells.query::<Balance>(Address::Billing, None, payer);
+    let batch = Uuid::now_v7();
+    for part in 0..2 {
+        let stage = Change::Stage {
+            batch,
+            part,
+            objects: vec![("shared".into(), 8)],
+        };
+        write::<Apply>(&cells, (target, stage)).await.unwrap();
+    }
+    assert_eq!(balance(source).await.unwrap().output, Some((None, 0)));
+    let admit = Change::Admit {
+        batch,
+        parts: 2,
+        protect: false,
+    };
+    assert_eq!(
+        write::<Apply>(&cells, (target, admit))
+            .await
+            .unwrap()
+            .output,
+        Outcome::Applied
+    );
+    assert_eq!(balance(source).await.unwrap().output, Some((None, 8)));
+    write::<Apply>(&cells, (target, Change::Collect(vec!["shared".into()])))
+        .await
+        .unwrap();
+    assert_eq!(balance(source).await.unwrap().output, Some((None, 0)));
     let (a, b) = tokio::join!(reserve(target), reserve(sibling));
     assert_eq!(a.unwrap().output, Outcome::Applied);
     assert_eq!(b.unwrap().output, Outcome::Applied);

@@ -15,6 +15,19 @@ pub(crate) struct Status {
     pub(crate) reserved_bytes: i64,
 }
 
+// A Cell request permits 4 MiB. Leave space for the command envelope
+// and bound each JSON tuple including worst-case string escaping.
+fn claim_page(objects: &[(String, i64)]) -> usize {
+    let mut remaining = 3 * 1024 * 1024usize;
+    for (index, (path, _)) in objects.iter().enumerate() {
+        let Some(rest) = remaining.checked_sub(6 * path.len() + 32) else {
+            return index;
+        };
+        remaining = rest;
+    }
+    objects.len()
+}
+
 impl Billing {
     pub(crate) async fn storage_limit(&self, payer: Uuid) -> Result<Status, Error> {
         let (max_bytes, reserved_bytes) = self
@@ -112,6 +125,38 @@ impl Billing {
     }
 
     pub(super) async fn change_claims(&self, target: Target, change: Change) -> Result<(), Error> {
+        let mut change = change;
+        if let Change::Reserve(objects) | Change::Protect(objects) = &change
+            && claim_page(objects) < objects.len()
+        {
+            let batch = Uuid::now_v7();
+            let mut remaining = objects.as_slice();
+            let mut parts = 0;
+            while !remaining.is_empty() {
+                let size = claim_page(remaining);
+                if size == 0 {
+                    return Err(Error::Reconcile);
+                }
+                let (page, rest) = remaining.split_at(size);
+                let stage = Change::Stage {
+                    batch,
+                    part: parts,
+                    objects: page.to_vec(),
+                };
+                accepted(
+                    super::write::<physical::Apply>(&self.cells, (target, stage))
+                        .await?
+                        .output,
+                )?;
+                parts += 1;
+                remaining = rest;
+            }
+            change = Change::Admit {
+                batch,
+                parts,
+                protect: matches!(change, Change::Protect(_)),
+            };
+        }
         accepted(
             super::write::<physical::Apply>(&self.cells, (target, change))
                 .await?

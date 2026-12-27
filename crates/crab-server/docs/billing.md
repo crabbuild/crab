@@ -974,6 +974,12 @@ offline. An interrupted copy restarts on the next launch.
 entries per page. Cellar commits the events, cursor and observation time
 together. Inventory workers replay missed pages from Cellar in cursor order.
 The PostgreSQL inventory copy still serializes retirement with new baselines.
+Large publications stage reservation pages below the 4 MiB request limit.
+One decision applies all claims and LFS grace updates under the current
+quota and custody fence. Rejected quota checks discard the staged pages.
+After interruption, pages expire after one hour. The storage worker removes
+up to eight expired pages per tick. Retry the entire publication.
+
 A transfer reserves the receiver’s capacity and fences the sender together
 before catalog publication. Verified receiver inventory permits release of
 the sender’s claims. Recovery of a rejected transfer requires proof that the

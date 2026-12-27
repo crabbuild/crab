@@ -165,6 +165,10 @@ impl Mutation for Claim {
 
     fn execute(ctx: &mut Transaction<'_>, id: Uuid) -> Result<MutationResult<Self::Output>> {
         let now = ctx.now_ms();
+        // Reuse the storage worker for interrupted reservation uploads.
+        // Each tick reclaims a bounded number of expired pages with no new poll.
+        ctx.query("DELETE FROM billing_claim_pages WHERE (batch,part) IN
+            (SELECT batch,part FROM billing_claim_pages WHERE expires_ms<=? ORDER BY expires_ms LIMIT 8)",&[Integer(now)])?;
         let rows=ctx.query("SELECT organization,period,period_end,active_start,active_end FROM billing_storage_reviews WHERE certified=0 AND retry_ms<=?
             ORDER BY retry_ms,period,organization LIMIT 1",&[Integer(now)])?;
         let Some(row) = rows.rows.first() else {
@@ -215,7 +219,8 @@ impl Read for Due {
     fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<bool> {
         Ok(!ctx
             .query(
-                "SELECT 1 FROM billing_storage_reviews WHERE certified=0 AND retry_ms<=? LIMIT 1",
+                "SELECT 1 FROM billing_storage_reviews WHERE certified=0 AND retry_ms<=?1
+                 UNION ALL SELECT 1 FROM billing_claim_pages WHERE expires_ms<=?1 LIMIT 1",
                 &[Integer(ctx.now_ms())],
             )?
             .rows

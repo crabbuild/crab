@@ -49,6 +49,22 @@ async fn storage_limits_serialize_claims_and_block_publication_without_blocking_
         configure(before + 8).await.unwrap().status(),
         StatusCode::OK
     );
+    // A checkpoint larger than a Cell request must be checked as a
+    // single reservation, including keys from the final page.
+    let checkpoint = || {
+        (0..5000).map(|n| {
+            let path = format!("checkpoint/{n}/{}", "x".repeat(880));
+            (object_store::path::Path::from(path), 1)
+        })
+    };
+    assert!(matches!(
+        billing.reserve_objects(&repo, checkpoint()).await,
+        Err(Error::StorageLimit)
+    ));
+    assert_eq!(
+        billing.storage_limit(payer).await.unwrap().reserved_bytes,
+        before
+    );
     let second = Billing::open(&restoration::billing_config(), billing.cells.clone())
         .await
         .unwrap();
