@@ -466,6 +466,9 @@ jobs:
             grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
           }
 
+          RUST_MIN_STACK=8388608 PATH="$apps/bin:$PATH" run_hub_test \
+            "${RUNNER_TEMP}/crab-huggingface-stock-dataset.log" \
+            huggingface::tests::hub_clients::stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commit
           PATH="$apps/bin:$PATH" run_hub_test \
             "${RUNNER_TEMP}/crab-huggingface-stock-copy.log" \
             huggingface::tests::hub_clients::hub_clients_upload_download_and_deduplicate_through_crab

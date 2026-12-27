@@ -421,28 +421,11 @@ async fn stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commi
     let token = personal_token(&h, &cookie).await;
     let listener = serve(&h).await;
     let work = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("hub_clients.py"), r#"
-import sys
-from pathlib import Path
-from datasets import Dataset, DatasetDict, load_dataset
-
-name = "alice/reviews"
-commit = Path(sys.argv[2]) / "revision"
-if sys.argv[1] == "push":
-    result = DatasetDict({
-        "train": Dataset.from_dict({"id": [1, 2]}),
-        "test": Dataset.from_dict({"id": [3, 4]}),
-    }).push_to_hub(name, private=True)
-    commit.write_text(result.oid)
-    from huggingface_hub import HfApi
-    api = HfApi()
-    api.create_repo("alice/edits", repo_type="dataset", private=True)
-    api.upload_file(repo_id="alice/edits", repo_type="dataset", path_in_repo="train.jsonl",
-                    path_or_fileobj=b'{"label":"before","id":9007199254740993}\n')
-else:
-    data = load_dataset(name, name="default", split="test", revision=commit.read_text(), streaming=True)
-    assert list(data) == [{"id": 3}, {"id": 4}]
-"#).unwrap();
+    std::fs::write(
+        work.path().join("hub_clients.py"),
+        include_str!("dataset_clients.py"),
+    )
+    .unwrap();
     phase("push", work.path(), &listener.endpoint, &token).await;
     let rev = std::fs::read_to_string(work.path().join("revision")).unwrap();
     let base = "/api/repos/alice/reviews/datasets";
@@ -476,6 +459,7 @@ else:
     .unwrap();
     assert_eq!(rows["commit"], rev, "{rows}");
     assert_eq!(rows["rows"][0]["row"]["id"], 3);
+    phase("viewer", work.path(), &listener.endpoint, &token).await;
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/ui/tests/qualification/huggingface-dataset.mjs");
     let status = tokio::process::Command::new("node")

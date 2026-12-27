@@ -116,6 +116,39 @@ With a configured Hub URL, **Use with… → Hugging Face Datasets** copies
 a streaming example pinned to the displayed commit. See
 [Data Studio](browser.md#data-studio) for supported layouts and controls.
 
+### Read a prepared dataset
+
+Use the Hub listener as the Viewer base URL. Send the same Bearer token as
+for Hub reads. Start with `/splits?dataset=alice/reviews` and pass the
+returned `X-Crab-Commit` as `revision` on subsequent requests to keep reads
+and Parquet links pinned across branch updates. In `huggingface_hub==2.6.0`,
+`HfApi.list_dataset_parquet_files` rejects third-party endpoints before
+sending a request. Use the HTTP route directly for Crab.
+
+```python
+import os
+from urllib.request import Request, urlopen
+
+url = os.environ["HF_ENDPOINT"].rstrip("/") + "/parquet?dataset=alice/reviews"
+request = Request(url, headers={"Authorization": "Bearer " + os.environ["HF_TOKEN"]})
+with urlopen(request, timeout=30) as response:
+    print(response.headers["X-Crab-Commit"], response.read().decode())
+```
+
+| Goal | GET endpoints |
+| --- | --- |
+| Check readiness and available operations | `/splits`, `/is-valid` |
+| Inspect schema, sizes and metadata | `/info`, `/size`, `/croissant` |
+| Preview or page through a split | `/first-rows`, `/rows` |
+| Query a split | `/search`, `/filter`, `/statistics` |
+| List downloadable files | `/parquet` |
+
+For a split, add `config=default&split=test` to the dataset query.
+Use `/rows` for pagination. The preview can truncate rows and cells to
+fit 1,000,000 bytes. Check `/is-valid` first. Columnar splits with more
+than 48 files do not support interactive search or filtering.
+Check `pending` and `failed` in listings before treating them as complete.
+
 ### Check the private dataset flow locally
 
 Build the embedded UI, install Playwright Chromium for `packages/ui`, and
@@ -131,6 +164,11 @@ Chromium, downloads and revokes a JSONL export, and streams the exact
 commit back through Python. A second private repository exercises a
 branch edit, a pull request preview and a release tag. The test verifies
 that editing a label preserves a 64-bit identifier in the source file.
+A third repository checks all eleven Viewer routes, anonymous download
+denial and typed values across two compressed CSV files. The browser SQL
+sum must match the values read from the pinned Parquet download. The test
+then updates one shard and checks that the original URL still returns an
+HTTP range at the original commit.
 
 ## Know how files map
 
