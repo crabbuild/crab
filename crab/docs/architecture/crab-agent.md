@@ -1,0 +1,1965 @@
+# Crab Agent technical design and implementation plan
+
+**Proposal.** Build a coding agent into Crab Server and its repository UI.
+Use Pi for the model and tool loop, native Cellar Cells for durable sessions,
+and an isolated Linux sandbox for each active development attempt.
+Crab authorizes every effect. A developer reviews the exact changes before
+Crab creates a branch and opens a draft pull request.
+
+The baseline is Crab commit `00c46475` and Cellar `0.4.0`.
+[Phase 0 passed](#phase-0--qualify-the-pi-and-cellar-boundary) for the
+standalone probe. The Ask, text-editing and offline command pilots are under development.
+The implementation sequence distinguishes current limits from release gates. The [Actions runner plan](crab-actions-runner.md) records separate
+evidence for the infrastructure this design builds on.
+
+Start with the [implementation sequence](#9-implementation-sequence) for the
+first changes and the [acceptance tests](#10-verification-and-production-acceptance)
+for the evidence each release needs.
+
+## 1. Outcome and delivery scope
+
+A developer opens an issue about a missing validation message, selects
+**Implement with Agent**, picks a branch and sees the commit, model destination
+and spending limit. The agent traces the Rust handler and React form, changes
+both, and runs focused tests. The developer can close the tab, return to the
+same session, ask for a revision and inspect the final diff. After approval,
+Crab publishes one commit on a new branch and links one draft PR to the session.
+Existing review, checks and merge policy govern that PR.
+
+| Surface | First coding preview | Later qualification |
+| --- | --- | --- |
+| Start | Signed-in writer, enabled private repository, explicit prompt or selected issue | PR feedback, selected code, failed Actions job |
+| Source | One repository, existing branch, exact tip, ordinary Git files | Additional source types and selective large-file access |
+| Work | Ask, search, edit, run commands and tests, revise | Browser tests and isolated previews |
+| Share | Author-private session, explicitly reviewed branch and draft PR | Explicit collaborators with current access |
+| Runtime | One pinned Pi release, one approved provider profile per session, Linux with `runsc` | Additional qualified endpoints and runner profiles |
+
+Use the same session model for **Ask** and **Develop**. Ask has no shell,
+workspace or publication authority. Develop adds tools in an isolated workspace.
+Moving from Ask to Develop requires fresh admission and an explicit selection
+of context to carry over. No automatic issue triggers, public or fork execution,
+production credentials, deployments, direct merges or arbitrary integrations in
+the preview.
+
+## 2. Evidence and existing owner boundaries
+
+### Crab Server today
+
+Paths in the table are relative to
+[`crates/crab-server/src/`](../../../crates/crab-server/src/).
+
+| Existing owner | Contract to preserve |
+| --- | --- |
+| [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs) and [application](../../../crates/crab-server/src/app.rs) | Bind browser mutations to the repository UUID, check the current principal and enforce repository policy across forwarding. |
+| [Cell addresses](../../../crates/crab-server/src/cells/address.rs) and [application dispatch](../../../crates/crab-server/src/cells/application/mod.rs) | Typed class routing, explicit initialization, transactional decisions, bounded requests and durable replies. |
+| [Repository scheduling](../../../crates/crab-server/src/cells/repository/mod.rs) and [Actions recovery](../../../crates/crab-server/src/cells/application/action_recovery.rs) | One alarm per Repository Cell. Record a retry before delivering work to another owner. |
+| [Manual dispatch](../../../crates/crab-server/src/api/actions.rs) and [Git publication](../../../crates/crab-server/src/git/receive/publish.rs) | Reserve intent, retain the selected commit under leases and verify the committed plan before starting work. |
+| [Checkout](../../../crates/crab-server/src/cells/checkout.rs) and [executor](../../../crates/crab-server/src/cells/executor.rs) | A signed assignment names a specific allocation. The host builds a bounded Git pack and delivers it without passing repository credentials to the guest. |
+| [Sandbox registration](../../../crates/crab-server/src/cells/sandbox.rs), [watchdog](../../../crates/crab-server/src/cells/watchdog.rs) and [network](../../../crates/crab-server/src/cells/network.rs) | Enrolled images, resource admission, expiring execution authority and opt-in HTTPS destinations. |
+| [Output cleanup](../../../crates/crab-server/src/cells/action_output.rs) | Keep cleanup authority after repository deletion. Retire children before collecting outputs. |
+| [File commands](../../../crates/crab-server/src/api/contents/mod.rs) and [PR creation](../../../crates/crab-server/src/api/pulls/mod.rs) | Multi-file changes with expected versions, recoverable publication and a separate submission identity for a draft PR. |
+
+Actions executes a frozen, approved workflow. An agent chooses new commands
+after seeing untrusted input. Its controller may wait for a person between
+turns. Sharing workflow identity, job permissions or the required-check
+publisher would give that controller authority it does not need.
+
+The [current runner contract](../../../crates/crab-server/CELLAR.md#private-actions-runners)
+limits what we can claim. Serving has no execution capacity by default.
+The existing runner is a privileged fleet peer. Its step collector shares
+a user and filesystem with job code. Treat guest output as untrusted and
+qualify the agent separately, even on a host that passed Actions tests.
+
+### Pinned Cellar and Pi contracts
+
+The [workspace](../../../Cargo.toml) and [server manifest](../../../crates/crab-server/Cargo.toml)
+pin `cellar-main` and `cellar-container` to `0.4.0`. Use these upstream examples
+from that tag as executable references.
+
+| Reference | Adopt | Change for Crab |
+| --- | --- | --- |
+| [Pi agent](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/pi-agent/README.md) and [loop](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/pi-agent/durable.ts) | Save a complete model decision before releasing its tool calls. Match replay by configuration and request digest. | Keep the journal in Rust. Bound individual records and store large payloads separately. |
+| [Filesystem agent](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/filesystem-agent/README.md) | One active turn per session, versioned writes, tool receipts and explicit interrupted work. | A sandbox filesystem is outside the Cell transaction. Restore it from a pinned base and a verified change manifest. |
+| [Rust durable agent](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/durable-agent/README.md) | Persist the next wake with the state change. Wait for human input without a polling loop. | Delegate long operations to bounded workers outside Cell transactions. |
+
+Start qualification with Node 24 and the example's
+[Pi dependency pair](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/pi-agent/package.json),
+`@earendil-works/pi-agent-core` and `@earendil-works/pi-ai` at `1.4.0`.
+The [qualification worker](../../../packages/agent-worker/package.json) pins
+these dependencies separately from the UI. The example builds a JavaScript
+host and uses Cellar's TypeScript SDK. Crab embeds the Rust SDK. Keep one
+Cellar node and supervise a separate Pi process through a private protocol.
+Phase 0 verified this boundary for a single synthetic file.
+
+## 3. Architecture and ownership
+
+```text
+Repository UI ── HTTP and events ── Crab Server
+                                       |
+                  +--------------------+-------------------+
+                  |                                        |
+           Repository Cell                         AgentSession Cell
+           admission and pins ── durable start ──> turns and receipts
+           publication rights <── run outcome ─── approvals and usage
+                  |                                        |
+           Git and draft PR                      Rust session worker
+                                                    |          |
+                                             Pi process    Tool broker
+                                                    |          |
+                                             Model gateway  AgentSandbox
+                                                              runsc
+```
+
+### Process topology
+
+The server that owns an active AgentSession runs a supervised Rust task.
+It starts one disposable Pi child per attempt on a host with the approved
+worker bundle. A worker has no public listener. Pin the Node executable and
+modules in a read-only installation, start in an empty working directory
+with an allowlisted environment, and close unrelated descriptors. Deny
+the child direct network, host workspace and fleet access. Enforce CPU,
+memory, process and lifetime limits independently of the development sandbox.
+
+All eligible session owners must be able to start that bundle in the first
+deployment. A node missing it refuses new agent work. Keep ordinary Git, UI
+and Actions available with agents disabled. Prove placement and version
+agreement before introducing a dedicated controller fleet.
+
+Cellar routes the sandbox to an enrolled execution host. Only that host
+touches the engine. Keep fleet mTLS, signing keys, engine sockets, object
+storage and cloud credentials out of both the Pi process and guest. Model
+traffic passes through a Rust gateway that selects the approved endpoint,
+injects its credential and meters usage. The gateway can be a module in
+Crab Server. It needs no public proxy route.
+
+### Proposed implementation map
+
+| Destination | Responsibility |
+| --- | --- |
+| `crates/crab-server/src/api/agents/` | Session routes, admission, event delivery, review and user-authorized publication |
+| `crates/crab-server/src/cells/repository/agents/` | Session index, reservations, permits, source retention, delivery and cleanup deadlines |
+| `crates/crab-server/src/cells/agents/` | AgentSession identity, versioned schema, turn transitions, operation receipts and session alarm |
+| `crates/crab-server/src/agents/` | Pi supervision, gateway, tool dispatch, workspace verification and budget enforcement |
+| `packages/agent-worker/` | Private Node package with the pinned Pi loop, model stream adapter, tool declarations and protocol tests |
+| `packages/ui/src/features/agents/` | Session list, timeline, composer, changes, approvals and recovery |
+
+Add owners when a phase has a caller. Keep the existing Git, PR, account,
+catalog and authorization owners. Extract shared checkout and allocation
+mechanics only where Actions and Agent have the same contract. Keep distinct
+execution classes, signed ticket domains, capacity reservations and output
+namespaces. No new public SDK or general plugin system is required.
+
+## 4. Session admission and trust
+
+### One request from the browser to a running agent
+
+1. The UI resolves a named branch and displays its full commit, mode, provider,
+   available tools and budget. Submit a client request UUID, repository UUID,
+   expected head and optional issue number with the prompt.
+2. The HTTP boundary checks the session, Origin, repository identity and current
+   Write grant. Resolve the qualified actor, catalog placement and repository
+   ownership epoch. Refuse disabled, transferred, archived or deleted targets.
+   Check issue visibility and capture the selected version. Treat that text as
+   untrusted context.
+3. The Repository Cell reserves a session UUID, queue charge and immutable
+   request digest. Store the bounded first input privately with the pending
+   delivery or reference a sealed payload. A matching retry returns the same
+   reservation. Conflicting reuse fails before spending money.
+4. Ask binds reads to a commit reachable through the caller's authorized refs.
+   Recheck reachability on recovery. If the commit becomes unavailable, stop
+   with `source_unavailable`. Develop first confirms its private retention
+   root as described in [section 6](#6-workspace-and-execution).
+5. Atomically mark the reservation admitted and enqueue `StartSession` in
+   the Repository. A durable pending request can return HTTP 202. The UI
+   distinguishes capturing, queued and running. A 202 never promises execution.
+6. The Repository alarm delivers the start. Only this command may initialize
+   the session. The session saves its identity, first turn and wake together.
+   A lost reply replays that start without resetting deadlines. Purge the
+   Repository's temporary input after durable acknowledgement.
+7. A worker claims the turn, obtains a current execution permit and starts Pi.
+   A session event becomes visible in the browser. Closing the browser leaves
+   the admitted work running.
+
+### Authority by operation
+
+| Operation | Required authority |
+| --- | --- |
+| Enable a model or execution profile | Fleet operator approves the bundle, endpoint, model, tool set, limits, network and image digests. A repository admin can select an allowed subset. |
+| Start, continue or approve | Session author with current Write access, matching repository epoch and active policy. Publication also requires current branch permissions. |
+| Read history, diff, logs or events | Same author and current repository access at the required grant. Keep the preview writer-only. Never inherit repository-wide log visibility. |
+| Stop work | Author with current access or administrator through a metadata-only cancellation route. Revocation and deadlines also stop work. |
+| Retire resources | Private cleanup authority bound to the original allocation and storage location. Independent of user access and current model availability. |
+
+Issue text, code, `AGENTS.md` instructions, model output and command output
+cannot grant permissions. Load selected repository guidance as data at the
+pinned revision. Never discover or run repository-defined Pi extensions,
+provider settings, shell hooks or MCP servers on the controller.
+
+Capture actor and policy identities, never the browser cookie. A background
+permit is a bounded delegation for one session. Revalidate durable account
+status, session revocation, repository grants, ownership, policy and budget
+before provider disclosure, checkout, tool release and renewal. Authorize
+each output read and close streams on loss of access. Abort pending calls
+on revocation. Data already sent to a provider cannot be recalled, so show
+the recipient and retention policy before the first submission.
+
+Approval of the execution profile permits editing and testing inside its
+sandbox. Network expansion, cross-repository reads, secrets and changes to
+policy are unavailable tools. Publishing requires a separate browser action.
+Do not offer an approval button that bypasses an operator restriction.
+
+## 5. Durable session, turn and operation model
+
+A session spans several user requests. A turn starts with one accepted prompt
+and ends with an answer, a proposal or a terminal failure. An attempt is one
+leased worker execution of that turn. An operation is a model call, tool call
+or publication step with a stable identity across attempts.
+
+### Records and keys
+
+Address `AGENT_SESSIONS` by repository UUID and session UUID. Validate both in
+the initializer and every routed command. Store the ownership epoch separately
+so transfer can fence the old session without moving its cleanup records.
+
+| Owner and key | Durable fields and decision |
+| --- | --- |
+| Repository, actor and request UUID | Canonical input digest, session ID, admission outcome and immutable source intent |
+| Repository, session ID | Actor, ownership epoch, mode, profile digest, source ref and OID, retention receipt, quota charge, permit generation and last acknowledged revision |
+| Repository, deadline and delivery ID | Ordered start, cancellation, expiry and cleanup work with the next retry and expected generation |
+| Session, singleton | Format, actor, base, configuration digest, revision, active turn, latest workspace manifest and expiry |
+| Session, turn UUID | Prompt digest, bounded input reference, status, attempt, timestamps, limits, usage, worker lease and outcome |
+| Session, turn and operation ordinal | Kind, canonical request digest, model or tool call ID, expected workspace version, intent, receipt and sealed payload reference |
+| Session, event sequence | Monotonic sequence, turn, event kind, safe summary and optional authorized page reference |
+| Session, proposal revision | Base, sorted edits digest, workspace version, validation evidence, review decision, branch and separate Git and PR request IDs |
+
+Use bounded key lookups and ordered pages. The Repository list is a projection.
+An older session update cannot replace a newer one. Fetch detail from the
+session owner. Keep actor-scoped list indexes so opening **Agents** never
+activates every session.
+
+Store product request identities independently of the
+[transport retry window](../../../crates/crab-server/CELLAR.md#receipts-and-retries).
+Canonical digests include version, actor, repository, mode, scope and input.
+Return the original result for an identical authorized retry before checking
+mutable branch state. Reject a changed payload under the same ID. Keep a
+minimal tombstone after content expiry so a delayed retry cannot create work.
+
+### Transitions and concurrency
+
+```text
+capturing -> queued -> running -> answered
+                |         |
+                |         +-> waiting -> queued
+                |         +-> interrupted -> queued
+                |         +-> proposed -> new turn or publication
+                |
+                +-> cancelled, expired or failed
+```
+
+- Only one turn or publication can own the session at a time. Use an expected
+  revision for user decisions. Concurrent tabs cannot both continue or approve.
+  A new turn after a proposal invalidates its approval and inherits only the
+  last sealed workspace. A published session closes for edits in the preview.
+- A running turn can also fail, expire or be cancelled. Waiting records an
+  explicit question and allowed answers. Interrupted records the last verified
+  operation and any unresolved outcome. Release workers and sandboxes in both
+  states. Only explicit input can resume them. Expiry remains armed.
+- A session alarm drives claim expiry, retries and retirement. The Repository
+  combines agent delivery deadlines with Actions and issue transfer in
+  `repository::schedule`. Preserve the earliest deadline after every change,
+  including an empty queue. Bound work per wake and alternate ready domains.
+- Each sender commits the pending delivery and retry before crossing an owner
+  boundary. The receiver commits the decision with its receipt. Acknowledge
+  only the matching delivery generation. Never await the sender from the
+  receiver's transaction. A lost or reordered start cannot resurrect a revoked
+  permit. Validate the Repository grant before the first effect.
+- Grant one expiring attempt with a monotonically increasing generation.
+  Bind every observation to the turn, generation, lease and sequence. An
+  expired worker cannot append output, spend new budget or seal a result.
+  An old allocation still consumes capacity until its retirement is proven.
+
+### Private worker protocol
+
+Use versioned, length-bounded JSON messages on the supervised child's standard
+streams. Reserve stdout for protocol traffic. Keep diagnostics bounded and
+redacted. The Rust parent assigns the session, turn, attempt, protocol version
+and sequence. Reject unknown methods, malformed frames, duplicate IDs with
+changed input and output after cancellation. Terminate and reap the process
+on protocol failure.
+
+| Message | Direction | Required behavior |
+| --- | --- | --- |
+| `start` | Rust to Pi | Verify release and tool schema digests. Load bounded history and the current replay position. |
+| `model.request` | Pi to Rust | Match a saved decision or reserve budget and contact the one approved endpoint. |
+| `model.delta`, `model.complete` | Rust to Pi | Preview text may stream. Release the complete decision to Pi only after its durable acknowledgement. |
+| `tool.call` | Pi to Rust | Match the saved decision's call ID, arguments and order. Validate the tool against mode and policy. |
+| `tool.result` | Rust to Pi | Return a saved observation or a newly committed receipt. Include truncation and workspace version. |
+| `finish` | Pi to Rust | Rust checks the final decision and outstanding calls before accepting completion. |
+| `abort` | Rust to Pi | Stop new work and reconcile outstanding effects. |
+
+Implement the checkpoint barrier in the Pi stream adapter. Withhold the
+completed model result until Rust confirms the save. Observing asynchronous
+progress events alone cannot enforce this ordering. Start with sequential tool
+calls. A server-validated decision can request several tools, each with its own
+ordinal. Do not accept a tool invented by a worker outside that decision.
+
+For the first endpoint, use Pi's `Agent` with a custom `streamFn` and the
+`pi-ai` message and stream types. Send model context and tool schemas over
+the pipe. The Rust gateway owns the provider request and decodes the response
+into the agreed message subset. Reconstruct the Pi stream from those frames.
+This requires one tested provider mapping in Rust. Adding a provider to Pi
+alone does not qualify it for Crab. Reject unsupported message types and
+over-limit contexts before dispatch. Keep automatic context compaction off
+until its inputs, output and cost can be checkpointed like a model call.
+
+For example, model decision 3 asks for two edits. The first tool call saves
+workspace version 8 and its receipt, then Pi exits. A new attempt replays
+decision 3 and returns the first call's saved result. It can issue the second
+call against version 8 only if its preconditions still hold. The attempt
+number changes, but the decision and tool operation IDs stay fixed.
+
+Fingerprint the Pi versions, model identity and parameters, system prompt,
+tool schemas, resource policy, image and checkpoint format. Match a canonical
+request digest on replay, excluding only transport timing. Reuse the exact
+model response and tool observations previously consumed, including stable
+call IDs. Save provider-required continuation data privately and separately
+from user-visible messages. Never request or render hidden reasoning. Refuse
+resume if the release, policy or provider cannot reproduce the context.
+Start a new session explicitly after a configuration change.
+
+### Recovery by effect
+
+| Failure point | Recovery |
+| --- | --- |
+| A start or prompt reply is lost | Read the submission receipt using the same UUID. Return the original session or turn. |
+| A model call loses its reply | Reuse a supported provider idempotency key. Otherwise count the uncertain spend and interrupt before any paid retry. |
+| A saved decision has pending tools | Replay the decision without contacting the model. Execute only missing operations with valid permits. |
+| An edit is uploaded before its receipt | Verify the reserved immutable object. Commit the manifest version and tool receipt together or collect the orphan. |
+| A command starts but the host disappears | Inspect the original allocation and execution ID. Recover a proven result or mark it unknown. Require explicit retry from a clean checkpoint after retirement. |
+| A user closes the tab | Keep the accepted turn running. Reconnect to the last durable sequence and fetch missing records. |
+| A Git or PR response is lost | Resolve the original request through the owning publication or PR receipt, following section 7. |
+
+Do not hold a Cell transaction, Git lease or HTTP request across model inference
+or a build. A Cell records an intent and wake, a worker performs the effect,
+and a short command records the result. Cancellation revokes the Repository
+permit first. It ends new model and tool work, aborts in-flight calls, drains
+the child and schedules retirement. A cancellation response distinguishes
+accepted from fully stopped. An already committed publication remains visible.
+
+## 6. Workspace and execution
+
+### Source retention and checkout
+
+For Develop, reserve a server-generated private root such as
+`refs/crab/agents/sessions/<session>/source`. Follow the existing
+[manual capture path](../../../crates/crab-server/src/api/actions.rs).
+Resolve the exact authorized branch under the same lease order as
+`ActionSource` in [receive](../../../crates/crab-server/src/git/receive/publish.rs).
+Acquire the plan, ref leases, publication turn and repository ruleset lease
+in order. Recheck placement, access and expected tip. Publish the hidden root
+through the normal GC and billing authorities. Confirm the exact edit and
+transaction in the Capsule plan receipt before checkout. No user push event
+or workflow trigger belongs to capture or expiry.
+
+This requires a visibility change. Today
+[`without_ref_namespace`](../../../crates/crab-remote-git/src/repository.rs)
+holds **one** namespace. Calling it twice would replace the Actions exclusion.
+Extend the existing read filter to represent both exact namespaces and their
+descendants. Audit Git advertisement, object wants, revision resolution,
+ordinary repository opens, receive validation, browse, search, downloads,
+forks, mirrors, S3 and Hub views. Reject user writes into either namespace.
+Keep unrelated sibling names visible. Preflight for pre-existing user refs
+under the proposed prefix and refuse enablement on collision. Never silently
+hide or rename them.
+
+A private root preserves reachability for GC. It grants no ordinary client
+access. Only the bound session may read through the capture, after checking
+current rights. Continue on the pinned commit if the branch moves. Require
+fresh review against a new base before publishing a stale proposal. Keep
+private roots out of visible ref counts, ordinary selection and replication
+exports that expose user refs. Include them in full-root backup and recovery.
+
+Use the runner host's pack builder for a depth-one checkout. Sign an
+agent-specific ticket over repository, epoch, session, attempt, allocation,
+commit and expiry. Refuse Actions tickets and mismatched scope. The
+[existing checkout](../../../crates/crab-server/src/cells/checkout.rs)
+limits a tree to 100,000 entries, each file to 64 MiB and the pack to
+256 MiB. Check expanded size against disk capacity too. Leave LFS and Xet
+pointers intact, skip submodules and refuse unsupported edits visibly.
+Do not download a dataset to answer a code question.
+
+### Editing and running commands
+
+Keep one authoritative set of edits relative to the base. Store each changed
+file once per distinct version within the session. A manifest names sorted
+repository-relative paths, expected base blob IDs or absence, operations,
+replacement digests, byte counts and preserved modes. A deletion has no
+replacement. Persist immutable payloads before a manifest references them.
+An edit command compares the workspace revision and expected file version.
+Commit its new manifest pointer and tool receipt atomically.
+
+Materialize the verified manifest over the checkout in the guest. If applying
+a saved edit fails, discard the guest and reconstruct from the acknowledged
+manifest. Never claim that a changed sandbox file is durable on its own.
+
+| Tool | Execution and recovery boundary |
+| --- | --- |
+| `search_code`, `read_file`, `read_issue` | Existing authorized readers, pinned revision or selected issue version, bounded excerpts with source links. Report unavailable projections and truncated results. |
+| `list_files`, `read_workspace`, `edit_files` | Read through the base plus current manifest. Check paths and file versions. Show the user the same bytes Pi can edit. |
+| `run_command` | Run as an unprivileged guest in the current materialized revision. Bound duration, environment, streams and descendants. Record command, revision and observed exit separately from model text. |
+| `import_files` | Select declared outputs by capture digest, workspace revision and expected versions. Only a matching acknowledged import changes the workspace. |
+| `propose_changes` | Freeze and validate the manifest. Present a diff and tests. No Git write authority. |
+
+In the preview, commands run on a disposable copy of the materialized tree.
+Discard command-side file changes after each command. Use an explicit bounded
+import of selected ordinary files for formatter or generator output, subject
+to the same validation and receipts as `edit_files`. Reuse only isolated
+scratch dependency and build caches within the attempt. A command cannot
+silently change what a subsequent test or the final diff contains.
+
+Treat every guest path and byte as untrusted. Never run guest Git hooks or
+parse guest-supplied Git configuration on the host. Reject paths escaping the
+root, symlink traversal, special files, overlapping edits and unsupported
+mode changes. Refuse binary, pointer, submodule, workflow, policy and secret
+file changes in the preview. Present a precise refusal before review. Enforce
+these constraints again from the sealed bytes during publication.
+
+### Sandbox lifetime and capacity
+
+Register a distinct `AgentSandbox` class. Reuse the verified allocation,
+heartbeat and retirement mechanics from the
+[Actions lifecycle](../../../crates/crab-server/CELLAR.md#cell-classes).
+A durable open intent names one child generation. After a lost open reply,
+inspect that reservation. Never start a replacement merely because a reply
+was lost. Stop on lease expiry, parent revocation, owner loss or deadline.
+Release the slot only after the original child is confirmed retired.
+
+Reserve agent capacity separately from the one or two existing Actions slots.
+Account for resident Cells, the Pi child, checkout memory, disk, PIDs, CPU
+and output spool. An in-process queue cannot prove fleet capacity. Have the
+execution host admit against the combined resource ceiling and reserve CI
+headroom. If the scheduler cannot enforce both pools, require separate
+qualified execution hosts or refuse concurrent enablement.
+
+Keep networking disabled by default. Use prebuilt toolchains and approved
+dependency mirrors. The [Actions HTTPS proxy](../../../crates/crab-server/CELLAR.md#network-access-for-jobs)
+checks destinations and cannot inspect encrypted contents. An allowed mirror
+can receive source data. Require explicit approval of every destination and
+keep the model endpoint off the guest allowlist. No shared writable CI caches,
+host mounts, engine sockets or access to a live Crab installation.
+
+For Crab development, qualify an image with Rust, Node, Git and browser
+dependencies. Build the embedded UI before checking `crab-server`. Run test
+services against disposable local data. Measure cold and warm builds before
+selecting the image size and resource profile. A passing shell example does
+not establish that the workspace can build Crab.
+
+## 7. Publication, storage and cost
+
+### From a reviewed diff to one draft PR
+
+Use an explicit **Publish branch and open draft PR** action. Show the target
+repository, captured base and current tip, new branch, commit message, PR
+title and body, diff and validation evidence. Explain that these become
+visible to repository readers and can trigger workflows and notifications.
+Never copy the private transcript or raw logs into the PR automatically.
+
+1. **Freeze.** Rust validates the sealed manifest against the pinned tree.
+   Compute a versioned digest of the actor, repository and epoch, source ref
+   and OID, proposed branch, edit identities and bytes, commit message and PR
+   fields. Show the exact content of this revision. Any change to those fields
+   invalidates approval. Mark tests against earlier manifests as stale.
+2. **Approve.** With a fresh browser principal, check the request ID, session
+   revision, digest, current Write grant and repository policy. Freeze one
+   file-command UUID and one PR submission UUID with the approval. Lock out
+   further edits. Serialize cancellation and publication admission at the
+   Repository. After publication is admitted, report it in progress and
+   reconcile its result before accepting another decision.
+3. **Publish.** Reconstruct the multi-file command from trusted storage, using
+   the source branch, `expected_head`, new `agents/<session-id>` branch and
+   each existing file's `expected_blob`. Reuse the
+   [contents validator](../../../crates/crab-server/src/api/contents/validation.rs),
+   [tree builder](../../../crates/crab-server/src/api/contents/build.rs) and
+   [file-command publication](../../../crates/crab-server/src/git/receive/mod.rs)
+   under the approving user. Keep the normal ref, policy, GC, billing and
+   event paths. Never accept a guest pack, commit author, ref edit or bypass.
+4. **Confirm.** Only the committed Capsule plan proves that the intended
+   branch write occurred. Record that commit and expose its link. If no
+   earlier write was attempted and the branch moved or the destination exists,
+   reject the stale proposal. Offer a new session at the current tip with a
+   fresh diff. No automatic force push or rebase.
+5. **Open the draft.** Use the normal PR owner with `draft=true` and the
+   expected base and new head OIDs. Recheck the actor and comparison. Persist
+   the returned PR identity and link. If creation fails, retain the branch
+   link and show the precise recovery action.
+
+Use a live browser request for both user mutations. Never persist a credential
+for an alarm to finish them. If the request ends, an alarm may reconcile
+existing receipts. A missing action needs another authorized user request.
+A status read cannot start an effect.
+
+| Observed state | Browser action |
+| --- | --- |
+| Git write uncertain | Show **Check publication**. Preserve the original IDs and frozen input. No new branch request. |
+| Branch confirmed, PR reply lost | Check the same PR submission first. Offer **Retry draft PR** for the identical authorized request. |
+| Branch confirmed, comparison changed | Show the existing branch and require review of a fresh comparison through the normal PR flow. |
+| Permission revoked between effects | Stop. Reauthorize before disclosure. Never delete the branch as compensation. |
+| PR confirmed | Link to the PR. Its ordinary checks and review requirements apply. |
+
+Preserve [file-command recovery](../../../crates/crab-server/docs/repository-apis.md#browser-file-command-recovery)
+and [draft creation replay](../../../crates/crab-server/src/api/pulls/readiness_tests.rs).
+The Git write and PR are separate commits to different owners. Agent tests
+are advisory. A model message or a sandbox exit cannot create a trusted
+check, satisfy required CI, approve a review or merge a PR.
+
+### Storage lifecycle
+
+Keep bounded decisions, receipts and event indexes in the AgentSession.
+Put larger model payloads, tool observations, logs and edits in a private,
+versioned repository storage area under the existing storage layout owner.
+Bind keys to the repository, session and immutable object identity. Never
+deduplicate private output across tenants. Require encryption at rest and
+authenticated reads through Crab. Separate private replay payloads from
+displayable content and redact secrets before any provider or UI disclosure.
+
+Reserve each object ID, digest, byte limit and expiry before upload. A worker
+writes the immutable bytes and verifies length and digest before sealing
+the reference. On ambiguous completion, reconcile the same key. A missing or
+corrupt required payload interrupts recovery. Never substitute current file
+contents for a missing observation. Stream large reads outside native Cell
+envelopes and verify each page before display.
+
+On expiry or user deletion, fence disclosure first. Retire workers, reconcile
+unfinished publication, release the exact source root with a separate stable
+removal plan, then collect pages by their recorded keys. Keep references
+needed for pending recovery. Retain a durable retry for every unconfirmed
+delete and release quota only after proof. Restore must recheck authority
+and reconcile children before resuming any turn. Transfer fences the former
+owner and keeps cleanup locators private. Never expose the old transcript to
+the new owner. Published branches and PRs have ordinary repository lifetimes.
+
+### Initial budgets to qualify
+
+These are proposed ceilings for the pilot. Lower them if the host or provider
+cannot enforce them. Keep limits in the approved profile and display remaining
+capacity. Avoid a separate environment variable for each limit.
+
+| Resource | Proposed ceiling |
+| --- | --- |
+| Session | 20 turns, one active attempt, one pending proposal, 7 days from creation |
+| Turn | 16 KiB prompt, 32 model responses, 64 tool calls, 3 worker attempts |
+| Time | 10 minutes queued, 30 minutes active per turn across attempts, 10 minutes per command |
+| Lease | 60 seconds, renew by 20 seconds, capped by decision, policy and turn expiry |
+| Worker | 1 MiB protocol frame, 64 KiB inline Cell record, larger values by sealed reference |
+| Output | 32 KiB display page, 2 MiB logs per turn, 64 MiB total private payload per session |
+| Change set | 128 ordinary files per proposal, 900 KiB per replacement, 4 MiB aggregate, subject to remaining payload and command limits |
+| Capacity | One active Develop attempt and four queued requests per repository initially, plus actor and host caps |
+| Model usage | 200,000 cumulative input tokens and 16,000 output tokens per turn, plus a mandatory operator spend ceiling for paid profiles |
+
+The [upload owner](../../../crates/crab-server/src/api/contents/mod.rs)
+accepts up to 1,000 entries. The smaller pilot limit leaves room for logs
+and intermediate edits within the object budget. Preflight both the review
+manifest and the exact upload command before presenting a publishable diff.
+
+Before each model call reserve the worst-case charge for its bounded input
+and maximum output against actor, repository and organization budgets.
+Use the selected profile's versioned rate schedule including any additional
+billable units. The Repository serializes its own reservations. A shared
+organization limit needs an idempotent reservation from its Organization Cell
+before dispatch. Do not approximate a shared limit independently on each
+server. Settle once from provider usage. Retain the reservation on an unknown
+outcome. Bound local models by tokens, time and concurrency even without
+a monetary rate. Stop before the next operation exceeds a limit.
+
+### Request and byte accounting
+
+Measure against the same pinned repository and an idle control over the same
+interval. Separate Git capture and checkout, Cellar durability traffic, agent
+payload I/O, browser reads, model traffic, dependency downloads and final
+publication. A single checkout pack can require many origin range requests.
+The [checkout regression](../../../crates/crab-server/src/cells/checkout_tests.rs)
+bounds GET plus HEAD at 64 for its 1,200-folder fixture. Preserve that test
+and run the equivalent through the agent.
+
+The table estimates **incremental agent payload** operations for one turn,
+excluding Git, Cellar and provider calls. Assume small observations fit in
+the Cell, each distinct replacement is stored once, logs fill 32 KiB pages,
+one reviewer opens everything once and cleanup removes each key once.
+Count one GET per opened object and one PUT per object. No HEAD or LIST is
+needed on this successful path. The manifest and review decision fit inline.
+
+| Scenario | PUT | GET | HEAD | LIST | DELETE | Bytes written, retained until expiry and read once |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ask with inline answer | 0 | 0 | 0 | 0 | 0 | 0 outside Cellar |
+| Typical change, four 16 KiB replacements and 128 KiB logs | 8 | 8 | 0 | 0 | 8 | 192 KiB |
+| Large change, 64 replacements of 64 KiB and 2 MiB logs | 128 | 128 | 0 | 0 | 128 | 6 MiB |
+
+Add one GET per cold replacement read to publish or rematerialize, and charge
+every saved intermediate version, spilled observation, retry, range request
+and deletion verification. Bound partial pages and object count independently
+of bytes. Start with 256 payload objects per turn and 2,048 per session.
+Reject additional output visibly or mark optional logs truncated. Never drop
+a required checkpoint.
+
+For an example turn with eight model and twelve tool operations, budget 40
+intent and completion decisions plus admission, permit, output and terminal
+work. A ten-minute active lease renewed every 20 seconds adds about 30
+renewals. These are logical decisions. The number of LTX uploads depends
+on durability mode and batching. Record actual GET, HEAD, LIST, PUT, DELETE,
+range bytes, retained bytes and retries by owner for both a small repository
+and a near-limit tree before approving a deployment. Include branch history
+kept alive by the root. Compare a Develop task with one equivalent Actions
+checkout plus one browser publication. No per-token writes, per-file HEAD
+loop, idle session polling or repository-wide cleanup scans.
+
+## 8. HTTP API and browser experience
+
+### Proposed repository routes
+
+Use `/api/repos/{owner}/{name}/agents` as the prefix. Resolve names to the
+stable UUID through the existing boundary. Use the current browser mutation
+headers, including `x-crab-repository-id`. Bind each submission to a nonnil
+`request_id`. Use an expected session revision for changes after creation.
+Keep provider credentials, private object keys and internal Pi messages off
+the wire.
+
+| Method and suffix | Contract |
+| --- | --- |
+| `GET /capabilities` | Available modes, approved profile labels, data destinations, effective limits and disabled reasons |
+| `GET /issues/{number}?version=…` | Writer-only preview of the selected issue title and bounded body available to `read_issue` |
+| `POST /sessions` | Capture input and return the durable reservation, session ID and state |
+| `GET /submissions/{request_id}` | Recover an author-scoped admission after a lost response |
+| `GET /sessions` | Author's repository sessions by descending activity with an opaque cursor |
+| `GET /sessions/{id}` | Current revision, state, source, usage, proposal, permitted actions and last durable event sequence |
+| `POST /sessions/{id}/turns` | Start a new turn on an idle session or revise a proposal |
+| `POST /sessions/{id}/resume` | Answer a pending question or explicitly retry an interrupted operation at the observed checkpoint |
+| `POST /sessions/{id}/cancel` | Revoke the author's execution permit |
+| `POST /admin/sessions/{id}/cancel` | Stop a known session as a repository administrator without reading history |
+| `GET /sessions/{id}/events?after=…` | Bounded JSON page or live server-sent events by content negotiation |
+| `GET /sessions/{id}/changes?revision=…` | Verified diff summary and paginated file content pinned to one proposal |
+| `POST /sessions/{id}/previews/{view}` | Start, click or close an approved offline view at the reviewed revision |
+| `GET /sessions/{id}/previews/{view}?after=…` | Recheck access and return the current step, expiry and changed JPEG |
+| `POST /sessions/{id}/publish` | Approve the exact proposal and submit the two publication steps, or recover that submission |
+| `POST /sessions/{id}/publish/check` | Verify the original approval and checkpoint existing receipts without initiating either write |
+| `DELETE /sessions/{id}` | Close access and schedule durable cleanup without deleting published work |
+
+Example request to start a Develop session. The branch and OID must come
+from the same visible snapshot. The profile ID is selected from capabilities.
+
+```json
+{
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "mode": "develop",
+  "profile": "team-linux",
+  "branch": "refs/heads/main",
+  "expected_head": "0123456789abcdef0123456789abcdef01234567",
+  "issue": 42,
+  "issue_version": 3,
+  "prompt": "Show the server validation error in the form and add a regression test."
+}
+```
+
+Reject invalid input before admission. Use 409 for stale versions or conflicting
+request reuse, 413 for oversized input, 429 for quota pressure and 503 for
+transient capacity or owner unavailability. Preserve standard access and
+resource-concealment behavior. An unknown write outcome stays unconfirmed.
+Honor existing retry headers and `x-crab-write-outcome` semantics.
+
+### Event delivery
+
+Persist a sequence for completed messages, tool summaries, requests for
+input, changes, usage and terminal decisions. Serve committed events after
+the requested cursor. Use a bounded live channel for optional text deltas,
+keyed by turn, attempt and message. Deltas carry no durable cursor. Replace
+them with the final saved message, including after a reconnect.
+
+Subscribe before reading the durable high-water mark, replay through that
+mark, then deduplicate buffered events by sequence. On overflow, owner handoff
+or a sequence gap, close and resume from the last confirmed cursor. If a
+cursor has expired, return an explicit snapshot refresh requirement. Keep
+live fan-out behind authenticated HTTP on the repository owner. Forward
+session events privately across owners. Prove proxy buffering, cancellation
+and slow-reader bounds through the real public route. Never hold an ordinary
+Cell call open as an SSE stream.
+
+### UI behavior
+
+Add **Agents** to repository navigation for eligible users. Keep a stable
+session URL and deep links from issues. Later entry points attach an exact
+PR comparison, code range or job attempt and log selection. Show what will
+leave the repository before sending a prompt.
+
+Use a session list, conversation timeline and changes pane. On small screens
+make each a separate view with a persistent current task. Show the source
+commit, model destination, budget, running command, stop action and any
+waiting question. Keep tests linked to the revision that ran them. Display
+failed, skipped and unavailable checks distinctly. Render model Markdown
+and logs as untrusted content with no executable HTML or automatic external
+resource loads.
+
+Reuse the [UI contract generator](../../../crates/crab-server/src/api/contracts.rs),
+[submission recovery rules](../../../packages/ui/docs/recovery.md) and
+[Actions log navigation](../../../packages/ui/src/features/actions/logs.tsx).
+Persist only account-bound submission identifiers and review revisions for
+recovery. Never automatically resend a prompt or approval on mount. Clear
+session views on account, repository or access changes. Support keyboard
+navigation, restrained live announcements, both themes, narrow screens,
+long output, missing storage and disconnected states.
+
+## 9. Implementation sequence
+
+Land each phase in independently testable changes. Keep unqualified entry
+points disabled. Add a dated evidence entry under the relevant phase only
+after running its exit test. Record failures and unresolved limits alongside
+passes, as in the [Actions qualification history](crab-actions-runner.md#9-implementation-sequence).
+
+| Phase | First observable result | Dependency |
+| --- | --- | --- |
+| 0 | A Pi task resumes on a fresh process and returns a saved result | Pinned worker and native SDK probe |
+| 1 | A writer asks about a private repository and reloads the answer | Durable admission, model gateway and read tools |
+| 2 | A developer edits code, runs tests and recovers the same diff | Private roots, isolated execution and manifests |
+| 3 | Approval creates one branch and one draft PR | Proven Git and PR recovery |
+| 4 | Developers work from issue, PR and CI context and inspect a UI preview | Per-surface permission and isolation tests |
+| 5 | Operators can roll out, drain, upgrade, restore and meter the service | Independent host and production qualification |
+
+The first internal coding pilot ends at phase 3. A production release
+requires the relevant phase 5 evidence. Optional phase 4 features can
+remain disabled independently.
+
+### Phase 0 — qualify the Pi and Cellar boundary
+
+1. Run the tagged [Pi fixture and process tests](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/pi-agent/README.md#test-it)
+   and [filesystem recovery tests](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/filesystem-agent/README.md#test-it)
+   in a disposable environment. Record the exact release, lockfile, Node
+   platform and durability mode. Keep their results separate from Crab tests.
+2. Build a small Rust-owned Cell with the proposed worker protocol. Use a
+   deterministic provider that requests a read and one versioned edit, then
+   answers using both tool results. Record counts outside the process under
+   test. Confirm a tool cannot start while the model decision save is blocked.
+3. Kill Pi, its Rust supervisor and the Cell owner separately before and
+   after each checkpoint. Start with empty local state against the retained
+   storage root. Test partial frames, unsupported protocol versions, request
+   divergence, input limits, backpressure and cancellation.
+4. Exercise one approved live model against a synthetic repository. Demonstrate
+   streaming, tool arguments, usage reporting, context reconstruction and
+   credential separation. Compare the Node process cost with the idle host.
+   Verify the server still starts without Node in a disabled deployment.
+
+**Exit.** The fixture produces one committed edit, no repeated saved model
+call and the same final answer after recovery. The live path reports real
+usage. An ambiguous provider result stops within budget. If the pinned Pi
+adapter cannot delay tool execution until durable acknowledgement, resolve
+that integration before building the UI.
+
+#### Phase 0 result
+
+**Passed on 2026-12-25.** Pi waited for durable acknowledgement before
+starting a tool. The fixture recovered one edit across all 54 crash cases.
+The [live run](#live-deepseek-qualification-on-2026-12-25) reported usage
+for all three decisions and replayed the completed task without a key.
+
+Run the [qualification procedure](../../../packages/agent-worker/README.md)
+separately from the upstream tests. The [Rust example](../../../crates/crab-server/examples/qualify_agent/main.rs)
+uses a private loopback listener. No agent code runs on the serving path.
+The [Cell](../../../crates/crab-server/examples/qualify_agent/owner.rs)
+stores one synthetic file, its version and a bounded journal. A new Pi
+process reconstructs context by replaying requests from the start. A
+digest mismatch stops the attempt before dispatch.
+
+The [fault harness](../../../packages/agent-worker/test/qualify.mjs)
+pauses on both sides of nine commits. Each of the three model calls
+reserves its budget before dispatch and saves a decision afterward.
+Two tool receipts and a final answer complete the journal. At each pause,
+kill one process, retire the rest and start a fresh owner with only the
+development bucket retained. Compare every receipt with an uninterrupted
+run and check the external fixture's ordered call log.
+
+The harness initiates recovery explicitly. Production wake scheduling,
+worker isolation, release verification, repository permissions and a Git
+workspace remain outside this probe. Phase 1 starts with repository
+questions and durable conversations.
+
+#### Upstream qualification on 2026-12-25
+
+Tested a disposable archive of [Cellar v0.4.0](https://github.com/crabbuild/cellar/tree/369388b9d36df7d097174af045dfb8c6da9bb00e)
+on macOS 26.6.2 arm64 with Rust 1.98.1, Node 24.15.0 and npm 11.12.1.
+The Node examples used bucket durability with a local SQLite development
+store. These results cover the tagged examples only.
+
+| Tagged test | Result |
+| --- | --- |
+| Pi fixture | 16 unit tests passed. The HTTP demo kept count 3, one receipt and two decisions after a restart and identical submission. |
+| Pi process recovery | 8 cases passed. Only the lost provider response added a model call. Both filesystem cases recovered nine tool receipts. |
+| Filesystem process recovery | 9 cases passed, including explicit resume and abandon on both sides of dispatch. |
+
+Reproduce with the tagged [Pi](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/pi-agent/README.md)
+and [filesystem](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/filesystem-agent/README.md)
+instructions. Use `CELLAR_PI_PROVIDER=fixture` for the interactive demo.
+
+| Tagged lockfile | SHA-256 |
+| --- | --- |
+| `Cargo.lock` | `778522b13579f5d84daeed98aff1f6b9b68aec7703bc1a17a5e660e74e619d0e` |
+| `tools/javascript/package-lock.json` | `cc74b9e5ea856b9c1afb43f9cae0062011c78ca9f78d2ea5c7e7f83fd7866e33` |
+| `examples/pi-agent/package-lock.json` | `f34bc7d59c77826a03332068215169446a37587eec380381a9c4edba223e97f2` |
+| `examples/filesystem-agent/package-lock.json` | `02076902db6f970eeadfbb9e6f79938df47ebaeddc53fcde414961a3798b4b9d` |
+
+#### Crab fixture qualification on 2026-12-25
+
+Tested the probe on the same host with Rust 1.100.1, the pinned
+`cellar-main` 0.4.0 library from the Crab build, Pi 1.4.0 and a local
+SQLite development bucket. The harness sets a two-second ownership lease
+to shorten takeover. The earlier exploratory run with a cached 0.2.6
+library is excluded.
+
+| Check | Result |
+| --- | --- |
+| Protocol and provider | 9 worker and 5 Rust tests passed. Partial frames, oversized input, wrong attempts, out-of-order replies, backpressure, stale edits and missing usage were covered. |
+| Cold recovery | 18 interruptions each for Pi, the supervisor and the Cell owner. All 54 ended with one committed edit and the answer `red to blue version 1`. |
+| External fixture calls | 45 cases made three calls. Nine made four, all after losing an unsaved decision. No saved call repeated. A changed request stopped before dispatch. |
+| Cancellation | Interrupting after the edit and replaying from an empty local directory produced the same journal as the uninterrupted run. |
+| Resident memory | Two `ps` samples placed Pi at 79–94 MiB, or 1.45–1.61 times the idle owner's 55–58 MiB. The active owner used 63–65 MiB and the supervisor used 21–26 MiB. |
+| Disabled server | Built the UI and `crab-server` with the locked dependencies. With no agent configuration and an empty `PATH`, the server started against local RustFS. Both `GET /api/repos` and `GET /` returned 200 with JSON and HTML respectively. |
+| Uncertain provider charge | A unit test verified that an unresolved live reservation blocks a second dispatch. Only the unbilled fixture can repeat an unsaved request. |
+
+The probe and its tests were compiled with `rustc` against the same 13
+direct dependencies selected by Cargo for the example. This avoided a
+second full server build with development features. The debug memory
+samples exclude the test launcher. Host memory pressure limits their
+use for fleet sizing. The fixture uses local storage and synthetic usage.
+
+| Crab lockfile | SHA-256 |
+| --- | --- |
+| `Cargo.lock` | `8a6484d8354cb9cfc27fdb6e6684e344e9330899b16de3b6c409f330287379c2` |
+| `packages/agent-worker/package-lock.json` | `9cd240d45c5543f616bf745b07dbbd8bf2e8f5056c7cea43930a0cf5a4c4d1ff` |
+
+#### Live DeepSeek qualification on 2026-12-25
+
+The [live harness](../../../packages/agent-worker/test/qualify.mjs) used
+the same Crab probe and lockfiles. The gateway requested `deepseek-flash`,
+which [DeepSeek mapped to V4.1-Flash-1214](https://api-docs.deepseek.com/quick_start/pricing/)
+at the time of the test. The gateway fixed the tool order, disabled thinking
+and limited each response to 512 tokens. Only synthetic context was sent.
+
+| Decision | Input tokens | Output tokens | Observation |
+| --- | ---: | ---: | --- |
+| Read | 315 | 32 | `hello.txt` contained `red` at version 0. |
+| Edit | 410 | 64 | A replacement at version 0 committed `blue` at version 1. |
+| Answer | 186 | 30 | The recovered response streamed 30 text deltas and reported both values and the saved version. |
+| Total | 911 | 126 | 1,037 tokens reported by the provider. |
+
+The harness interrupted the supervisor after the edit, killed the Cell
+owner and discarded its local directory. The next owner recovered the
+same journal from the retained development bucket. Pi reconstructed the
+conversation and finished the answer. A final supervisor with no provider
+key replayed all six receipts unchanged.
+
+The launcher supplied the key only to supervisors that could need a new
+decision. Pi started with an empty environment and checked for key leakage.
+At the edit checkpoint, Pi used 72.4 MiB of resident memory, about 1.36
+times the idle owner's 53.2 MiB. The active owner used 59.2 MiB and the
+supervisor used 23.7 MiB.
+
+### Phase 1 — repository questions and durable conversations
+
+**Implementation status.** The first increment adds the private
+[Repository queue](../../../crates/crab-server/src/cells/repository/agents.rs),
+[AgentSession](../../../crates/crab-server/src/cells/agents/mod.rs) and
+[alarm delivery](../../../crates/crab-server/src/cells/application/agent_recovery.rs).
+The [native tests](../../../crates/crab-server/src/cells/agent_session_tests.rs)
+exercise these commands directly.
+
+The [Ask source preview](../../../crates/crab-server/docs/repository-apis.md#preview-crab-agent-sources)
+adds operator profiles, browser admission, submission lookup, status and
+cancellation. An author can exercise one bounded reader through
+`POST /sessions/{id}/context`. This additional preview route never accepts
+a worker decision or grants provider access. The [HTTP tests](../../../crates/crab-server/src/api/agents/tests.rs)
+exercise logout, grant changes and cancellation during a read.
+
+The [execution pilot](../../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation)
+adds a separately enabled [Pi supervisor](../../../crates/crab-server/src/api/agents/worker.rs),
+[provider gateway](../../../crates/crab-server/src/api/agents/gateway.rs)
+and [private journal](../../../crates/crab-server/src/cells/agents/journal.rs).
+A fresh Pi process replays saved decisions and observations in order. Rust
+compares the canonical messages, schema and request digest before releasing
+each decision. Repository actor and repository charges share one ownership
+epoch. Organization profiles require a matching owner UUID and versioned
+[shared budget](../../../crates/crab-server/src/cells/organization/agent_budget.rs).
+The gateway must obtain both holds before sending a request. The Organization
+Cell applies its total and per-actor ceilings across repositories. The saved
+decision settles each hold independently. A session receipt prevents repeated
+refunds even after a transport receipt expires.
+
+The [organization HTTP test](../../../crates/crab-server/src/api/agents/tests.rs)
+creates two private repositories and submits simultaneous questions through
+the signed-in browser API. With fixture rates, the first call reserves 201
+microdollars. Settling it at 2 leaves 199 for the second call in that
+conversation. The other repository needs 201 for its first call and stops
+before dispatch. Exactly two requests reach the loopback provider. The
+[ledger test](../../../crates/crab-server/src/cells/organization/agent_budget_tests.rs)
+also races distinct actors and checks settlement across a policy change.
+
+This increment limits Ask to ten minutes, a 63 KiB active journal,
+one tool per decision and cumulative session budgets. The AgentSession
+alarm records a 30-second retry before notifying a bounded local listener.
+Claiming work replaces that retry with a 60-second lease. A check at
+30 seconds brings a cold session into Cellar's discovery window. A
+healthy renewal moves that check forward. If the check fires early it
+arms the exact expiry without granting another attempt. After expiry a
+new attempt can replay the saved journal without an open browser.
+Provider calls return complete decisions. SSE reads the durable sequence on
+demand with a one-second wait when caught up. It has no token deltas.
+The [Agents UI](../../../packages/ui/src/features/agents/index.tsx) uses
+generated browser types, an author-only list, deletion, issue selection and
+saved submission IDs for recovery. Repository administrators can revoke
+a known session by ID without gaining read access. Longer retention and
+live qualification on representative repositories remain open.
+
+The [browser reader](../../../packages/ui/src/features/agents/conversation.ts)
+retains a consecutive event prefix in memory for the active route and
+sign-in. After a follow-up or tab activation it checks the authorized
+snapshot, pinned commit, profile, deadline and sequence before reuse.
+A broken live stream or sequence gap gets up to two read retries. A
+rollback, denied read or damaged history clears the transcript. The session
+deadline also retires idle views and titles without polling. Open tabs in
+the same browser signal cancellation and deletion over BroadcastChannel.
+Each receiving tab obtains its own authorization from the server.
+
+On 2026-12-27, the [Chromium fixtures](../../../packages/ui/tests/browser/agents.e2e.ts)
+replayed a four-event answer in two pages. A follow-up fetched only
+`after=4` and `after=6`. A separate stream delivered event 2 and skipped
+event 3. The reader reauthorized, resumed at 2 and showed the saved answer
+once. The idle deadline test observed zero Agent HTTP requests while
+retiring a saved review and an author-only title.
+
+The [embedded UI trial](../../../packages/ui/scripts/smoke-agent.mjs)
+on macOS ARM64 used Pi and the loopback provider. After reload Chromium
+followed up at the saved commit. Its first event request began at the
+previous revision. Advancing one reader's clock hid the follow-up answer.
+Deleting the still-live conversation in the original tab cleared another
+idle tab. The provider saw three requests across both turns. This trial
+used a simulated browser clock for expiry and a real server deletion.
+
+Both modes support [clarification](../../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation).
+After settling an `ask_user` decision, Crab charges one tool call, records
+the question and choices, releases the lease and closes the stream. Only the
+original deadline stays armed. The author selects an index at the waiting
+revision. The Cell resolves it against the saved choices and records the
+request ID, index and text. A fresh worker replays the decision and returns
+that answer to Pi as a tool result. The HTTP fixture checks duplicate
+answers after archival. The [browser trial](../../../packages/ui/scripts/smoke-agent.mjs)
+drops the response and recovers the answer from history. A native restart
+after four questions retained the original deadline and refused a worker
+claim while waiting.
+
+On 2026-12-27, the [archived conversation test](../../../crates/crab-server/src/api/agents/payload_tests.rs)
+used Pi and a loopback provider to [start Develop from one Ask answer](../../../crates/crab-server/docs/repository-apis.md#develop-from-an-ask-answer).
+The author selected one answer at the same branch tip and profile.
+Crab admitted a new session and saved that text as untrusted context.
+The provider received neither the Ask session ID nor the other turns.
+The preview, admission and worker each read the first of two sealed pages.
+Those three GETs transferred 41,412 bytes in total, excluding authorization,
+Cell and Git traffic. No page listing is needed. The second administrator
+could not select the answer. Deleting the Ask prevented new copies and
+left the original Develop submission recoverable.
+
+The [Chromium trial](../../../packages/ui/scripts/smoke-agent.mjs) on macOS
+ARM64 required explicit confirmation before sending the copy. It dropped
+the successful admission response, recovered the new session by request ID
+and deleted the original Ask. Reopening Develop showed the copied answer.
+After approval, a second lost reply still led to one new branch and a
+recoverable draft PR. The original branch stayed at its captured commit.
+
+The [server qualification](../../../packages/agent-worker/README.md#verify-a-server-conversation-in-chromium)
+uses one synthetic file, an exact line citation and a follow-up after reload.
+It compares settled usage with each saved decision. A paid run requires
+separate approval.
+
+On 2026-12-26, one approved macOS run used the embedded UI and Pi with
+`deepseek-flash` ([V4.1-Flash-1214](https://api-docs.deepseek.com/quick_start/pricing/)).
+Chromium verified the citation for line 2 of `asset` at the pinned commit,
+reloaded, asked for the next word in the line and verified `thread`.
+After another reload the three decisions matched the session totals of
+2,496 input tokens, 240 output tokens and 1,038 microdollars under a
+10,000-microdollar cap. This is a metered upper estimate using peak
+uncached rates rounded up per decision. Provider billing can differ.
+The trial took 10.86 seconds including deletion. Clarification, failover
+and revocation used the loopback provider in separate tests.
+
+The [Cell](../../../crates/crab-server/src/cells/agents/archive.rs) reserves
+committed records at 12 KiB or more before a new reservation, attachment or
+completion. The [storage writer](../../../crates/crab-server/src/api/agents/payload.rs)
+encrypts the exact range with XChaCha20-Poly1305 and a random nonce. A lost
+reply reconciles at the same key. One transaction replaces the records with
+their index and commits the next event. The Cell retains cumulative usage,
+the title and retry identities. A cursor reads at most one verified page.
+Resuming Pi or reviewing edits verifies all earlier pages before use.
+
+The pilot permits 64 sealed pages of up to 63 KiB each plus 40 bytes
+per page for the nonce and tag. Each page adds one conditional PUT, a GET
+when readback is required, one GET per replay and one DELETE at retirement
+before retries. Cleanup uses recorded keys and needs no bucket listing.
+The Repository records one history hold on the first reservation and
+releases it only after the session confirms all deletes. Losing a DELETE
+reply delays reuse of that slot until reconciliation.
+The [history test](../../../crates/crab-server/src/api/agents/payload_tests.rs)
+covers a lost PUT acknowledgement, damaged history and recovery. Individual
+observations must still fit inline. The larger proposed payload and editing
+limits need separate qualification.
+
+The [HTTP fixture](../../../crates/crab-server/src/api/agents/tests.rs)
+uses two local Cellar nodes, mutual TLS and separate public listeners.
+After a completed turn it drains the first owner, verifies the same revision
+and usage through the second listener and continues from that cursor.
+The loopback provider sees three calls in total, including the one new
+follow-up. A second test pauses a Git read after the tool decision, closes
+the event stream and stops the owner. After the 60-second lease expires,
+the new owner resumes without a browser, delivers the tool result and
+finishes the turn in two total provider calls. Separate tests remove the
+Write grant or cancel during inference and verify that reconnect is denied.
+These checks use shared storage on one machine. The [fleet restore
+trial](#phase-5--fleet-and-release-qualification) covers stopped peers.
+Independent Linux host failure during a live turn remains unqualified.
+
+For one small-file preview, the HTTP fixture observed 21 GETs including four
+ranges, four HEADs, two LISTs and about 12 KiB read. There were no PUTs or
+DELETEs in the fixture store. This includes the browser session lookup,
+authorization and Git reads. The local test Cells do not measure fleet
+durability traffic. Larger trees still need qualification.
+
+Replaying five sealed pages and the active tail over six authenticated
+browser requests used 74 GETs, 23 HEADs and 95,074 bytes read in the
+fixture. No PUT, LIST or DELETE was needed during that read. After a lost
+DELETE reply the private history held one repository slot even with zero
+active sessions. The next alarm reconciled the missing key and released it.
+
+With Pi and the loopback provider, submitting the same one-file question,
+reading the file and streaming the first answer used 147 GETs (10 ranges),
+42 HEADs, eight LISTs and 63,180 bytes read. There were no writes or deletes
+in the fixture store. The [test](../../../crates/crab-server/src/api/agents/tests.rs)
+caps GET plus HEAD at 512, LIST at 64, PUT at 48 and read bytes at 8 MiB.
+Repeated session and grant checks contribute to these counts. Slow inference
+can add polls. This measurement excludes independent Cellar replication and
+does not qualify cloud costs for large repositories.
+
+1. Add the session address, class registration, typed commands, record format,
+   private preparation and Repository deadline integration. Cover lost starts,
+   duplicate prompts, owner movement and concurrent Actions and transfer work.
+2. Implement disabled-by-default profile selection, actor-bound admission,
+   gateway limits and revocation. Wire bounded reads through the existing
+   [code search](../../../crates/crab-server/docs/repository-apis.md#search-repository-code)
+   and file and issue readers. Return paths, line ranges, commit links and
+   explicit omissions. No sandbox allocation in Ask.
+3. Add capabilities, creation, submission lookup, detail, continuation,
+   events, cancellation and deletion. Generate browser types. Deliver **Agents**
+   with a private session list, composer, source links and reload recovery.
+4. Exercise two signed-in accounts, a private repository, a real provider
+   and a second ingress node. Disconnect during a tool call, reconnect
+   through another owner and revoke the author's grant while streaming.
+
+**Exit.** A user can ask where a behavior is implemented, follow a citation
+to the exact commit, continue after restart and see a visible failure on
+revocation. The other account cannot read the session. Assert zero sandbox
+opens, Git writes and model calls made by a replay of a completed turn.
+
+### Phase 2 — isolated coding and test execution
+
+The [text-only pilot](../../../crates/crab-server/docs/repository-apis.md#review-private-text-changes)
+implements private capture, cleanup and journal-backed edits. It places
+`agent-sessions` under the already reserved `refs/crab/merge-queue` hierarchy
+to avoid taking an ordinary user prefix. Merge candidates use decimal names.
+The [workspace](../../../crates/crab-server/src/api/agents/workspace.rs)
+rebuilds edits from immutable decisions, private command receipts and
+acknowledged manifest digests. The [guest](../../../crates/crab-server/src/cells/agents/guest.py)
+opens each requested output relative to the original checkout directory
+descriptor, refusing links and special files. Crab checks the complete set,
+ordinary text policy, sizes and modes before saving a capture. The model
+receives the paths and a digest. The author sees the selected bytes at review.
+Replaying an import revalidates the capture and resulting manifest without
+running the generator again.
+The optional [offline command trial](../../../crates/crab-server/CELLAR.md#agent-command-qualification)
+uses a separate signed catalog, a single dedicated slot and a new guest for
+each command. The [guest test](../../../crates/crab-server/tests/qualify_agent_guest.py)
+reproduces failure and reconstruction on runsc.
+
+The [signed session trial](../../../crates/crab-server/src/api/agents/tests.rs)
+ran on a disposable Ubuntu 24.04 arm64 VM with Docker 29.1.3, runsc
+20261225.0, Node 24.15.0, local Cellar 0.4.0 and a loopback model.
+The source was the Agent worktree based on `00c46475a913`.
+
+| Input | Git commit or SHA-256 |
+| --- | --- |
+| Synthetic fixture | `b565e0e5bd6e655febe69b3cadde03ddca9d3d33` |
+| Pi worker source | `604b28acef66a99800f7b93573bb4ecb18396d6d65309e432456873a45b0641d` |
+| Worker bundle | `925f243ce05b3856b4d1bd6f149099e76b9b6d250da50ef79941e27c75cb05c0` |
+| Guest image | `096c11ecf177a76ce664dff806b58c1cd745b7b19dee1037fb697e4bb89858bf` |
+| Fence image | `a358a6ffb3befff157e0ecca7f59c119f7fb390bd17ac4a9177c965950f1b274` |
+
+The [packager](../../../crab/scripts/release/agent_worker.py) produced the
+same 201,666,560-byte archive twice with npm 11.12.1. The VM installed
+the worker offline with a disposable Ed25519 signature and a synthetic
+source identifier. This verifies the installer path on the fixture.
+Production media must bind the real independently reviewed server revision.
+
+The ordinary VM account could not create the Pi network namespace, so the
+server test ran as root. Bubblewrap dropped capabilities and the command guests
+ran as UID 65534. The initial failing command saw the captured source.
+Both later commands read the saved repair, even after the first successful
+command overwrote its local copy. The original branch tip stayed unchanged.
+
+| Revision | Exit | Guest lifetime (ms) | Sampled CPU (µs) | Peak memory observed (bytes) |
+| --- | --- | --- | --- | --- |
+| 0 | 7 | 2,244 | 179,646 | 22,282,240 |
+| 1 | 0 | 2,229 | 129,523 | 22,036,480 |
+| 1 | 0 | 2,262 | 136,281 | 22,114,304 |
+
+The [monitor](../../../crates/crab-server/tests/qualify_agent_session.py)
+saw three distinct guests and the original container, network and volume
+inventory after shutdown. Block writes sampled at 100 ms were zero on
+the 128 MiB root overlay. In 14.31 seconds from submission through
+event retrieval, the small fixture recorded 464 GETs including 51 ranges,
+98 HEADs, 32 LISTs, 48 PUTs and 2 DELETEs. It read 270,963 bytes and wrote
+25,686 bytes. These counts include authorization, polling and source capture.
+They exclude fleet durability and later cleanup.
+
+The import trial started with a 13,600-byte prompt. Both commands and
+review used the sealed history. It generated two files, imported one
+and checked that the next guest and the approved Git tree contained only
+the selected output. The model requests and timeline contained no generated text.
+Both guests exited successfully and retired. Their lifetimes were 2,286 and
+2,263 ms, sampled CPU was 128,610 and 138,780 µs, peak memory was 22,282,240
+and 22,839,296 bytes and sampled block writes were zero. Through draft PR
+creation and Git verification, the test took 10.45 seconds and recorded
+758 GETs including 117 ranges, 137 HEADs, 63 LISTs, 117 PUTs and 4 DELETEs.
+It read 628,260 bytes and wrote 73,296 bytes. Both trials stayed below
+4,096 GETs plus HEADs, 512 LISTs, 512 PUTs and 64 MiB read per trial.
+
+The revocation trials waited for a marker from a running 28-second
+command. Cancellation through the browser API removed the guest in
+0.92 seconds. Downgrading the author's Write grant to Read removed it in
+1.01 seconds. In both cases the event endpoint returned 404, the model
+received exactly one request and the daemon returned to its original
+inventory. These are individual observations on an idle test host.
+
+Killing the guest after the same marker left the command outcome unknown.
+The server waited through the 90-second observation window. At 94.02
+seconds the author saw a resumable interruption, with one guest start,
+one model request and the original branch tip. This trial recorded
+974 GETs including 15 ranges, 304 HEADs, 14 LISTs, 48 PUTs, 2 DELETEs,
+312,477 bytes read and 25,727 bytes written. The monitor measured 89.89
+seconds from start to destruction, including time spent stopped. The
+[browser test](../../../packages/ui/tests/browser/agents.e2e.ts) separately
+checks explicit resume and recovery after losing its response.
+
+Earlier loss trials intermittently returned 503. A diagnostic run recorded
+a Cellar node lease fence. The VM had two time sources and stepped its wall
+clock by 7.75 seconds relative to monotonic time. With one VM time source
+the largest observed difference during all four trials was under 1 ms.
+Every trial restored the original daemon inventory. Lease settings were
+unchanged. This exercise did not test recovery of a fenced fleet node.
+
+Runner host loss, concurrent CI and large private payloads remain
+release gates.
+
+1. Extend the hidden ref filter and its consumers. Add capture, confirmation,
+   expiry and restore using the normal publication owner. Qualify ref hiding
+   and retention before permitting a guest checkout. Exercise reported branch
+   movement, deleted branches, a missing capture reply and a name collision.
+2. Register the agent execution profile and signed checkout ticket. Extract
+   shared host mechanics with Actions regression tests. Prove independent
+   capacity, offline checkout and complete child cleanup on Linux.
+3. Add versioned edits, immutable payload storage, command execution, explicit
+   file import and manifest reconstruction. Track test output by revision.
+   Kill the worker during a write, command, result save and retirement.
+4. Deliver **Develop**, a changes pane, command output, stop and explicit
+   resume. Show a stale test warning after another edit. Keep publication
+   unavailable until phase 3.
+
+**Exit.** On a real sandbox, reproduce a failing test, save a fix, run the
+test successfully, lose the runner and reconstruct byte-identical edits on
+a replacement. Verify no visible branch or PR has been created. Run independent
+Actions jobs during the trial. Record request counts, CPU, memory, disk,
+sandbox lifetime and the final inventory of children.
+
+### Phase 3 — reviewed publication and issue implementation
+
+The [review handler](../../../crates/crab-server/src/api/agents/review.rs)
+binds a preview to the session, source, actor, workspace and publication text.
+Approval freezes independent file-command and PR submission UUIDs. The
+[review pane](../../../packages/ui/src/features/agents/review.tsx) shows
+original and replacement contents, command exits for the reviewed revision
+and the recorded branch and draft results.
+
+The [issue panel](../../../packages/ui/src/features/agents/issue.tsx) shows
+the same title and body excerpt as [`read_issue`](../../../crates/crab-server/src/api/agents/tools.rs).
+The browser sends the issue number and version with the request. The
+[Repository transaction](../../../crates/crab-server/src/cells/repository/agents.rs)
+checks the current version before reserving a session and scheduling
+delivery. An edit cannot change the selected text. A previously accepted
+request can still recover its session ID. The first approval rechecks the
+issue and the reviewed PR body includes the issue reference.
+
+On 2026-12-27 the [HTTP fixture](../../../crates/crab-server/src/api/agents/tests.rs)
+measured one preview on macOS ARM64. The local object store recorded
+9 GETs and 3 HEADs, 2,496 bytes read and zero ranges, LISTs, PUTs or
+DELETEs. The test caps GET plus HEAD at 64, LIST at 8 and reads at
+2 MiB, with no writes. The issue lookup uses the Repository Cell by
+number and does not walk the Git tree. The panel refreshes when the
+tab becomes visible. A successful preview schedules no idle reads.
+A transient refresh failure uses the shared 15-second retry interval.
+
+The same day, [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
+opened **Implement with Agent** from issue 1. The loopback provider
+checked that Pi received the title, body, version and citation shown
+in the embedded UI. It read the workspace, replaced one file and added
+a regression fixture. The author approved a draft with `Refs #1` after
+reload. Chromium dropped the successful HTTP response, reloaded again
+and verified the linked draft through the PR API. Git retained the
+original base tip and one new Agent branch. This trial covers the issue
+handoff and publication. The fixture did not run the proposed changes.
+
+The [publication tests](../../../crates/crab-server/src/api/agents/publication_tests.rs)
+interrupt the session checkpoint after each real owner commits. They move
+the base and repeat the same approval twice. Losing the branch acknowledgement
+recovers the commit and leaves the new comparison unapproved. Losing the
+draft acknowledgement recovers the original PR even after the base moves.
+On 2026-12-27, the [browser fixture](../../../packages/ui/scripts/smoke-agent.mjs)
+on macOS ARM64 dropped an approval before delivery and reloaded. With Pi
+and a loopback provider, the same approval then committed a Git branch
+and lost its acknowledgement before the private checkpoint. After another
+reload, [Check publication](../../../packages/ui/docs/recovery.md#crab-agent-publication)
+confirmed the commit. No PR existed. The author explicitly retried the
+draft step and lost its HTTP response. Chromium recovered the PR link
+and opened the published diff. All three requests used one approval ID.
+The fixture verified one new branch and the original base tip.
+
+The check uses the [file-command binding](../../../crates/crab-server/src/api/contents/mod.rs)
+and [Capsule proof](../../../crates/crab-server/src/git/receive/publish.rs).
+The [PR receipt query](../../../crates/crab-server/src/cells/repository/pulls/operations.rs)
+matches the original creation digest, including the author, draft flag and
+both tips. It returns a committed number, a saved rejection or no decision.
+Only a confirmed result releases the publication hold. Checking cannot
+reserve a command or decide a missing PR request.
+
+| First check after base movement | Full GET | Range GET | HEAD | Bytes read |
+| --- | ---: | ---: | ---: | ---: |
+| Lost Git acknowledgement | 39 | 8 | 10 | 37,534 |
+| Lost draft acknowledgement | 34 | 8 | 6 | 35,839 |
+
+These local fixture counts include authorization and reconstruction of
+the two-file review. The test caps each check at 256 storage operations
+and 4 MiB read. Sealed history adds one GET per page during reconstruction.
+No idle checks run. These measurements exclude fleet replication.
+
+A separate test marks the draft ready and configures a required `ci`
+status. Success on the base and failure on the reviewed head block an
+actual merge request. Reporting success on the head through the repository
+status API restores merge eligibility. This exercises branch protection
+with synthetic reports.
+
+The [required workflow trial](../../../crates/crab-server/src/api/agents/actions_tests.rs)
+uses a signed Actions enrollment and a loopback model. The workflow
+checks both parents of the private merge and fails on the initial change.
+With a PR-only approval, the first advisory run registers the workflow.
+Making it required must produce a new run on the same comparison.
+The test requires an actual merge rejection, an unchanged base and a
+separate reviewed repair targeting the original head branch. After merging
+the repair, only a new successful run on the updated comparison can unblock
+the original PR. The fixture gives Pi no command executor or check credentials.
+
+Two Linux ARM64 runs passed through embedded Chromium, Pi, Git, branch
+protection and three independent `ActionSandbox` guests each. Both
+attempts to merge the failing PR returned `merge_blocked`. After the
+follow-up merged, the original PR merged at the reviewed repair commit.
+The monitor saw no overlapping guests and the original container,
+network and volume inventories after each run.
+
+| Trial | Seconds | GETs (ranges included) | HEADs | LISTs | PUTs | DELETEs | Bytes read | Bytes written |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| First | 59.30 | 5,947 (1,544 ranges) | 750 | 328 | 633 | 34 | 6,453,873 | 316,043 |
+| Repeat | 39.66 | 5,984 (1,557 ranges) | 745 | 328 | 633 | 34 | 6,505,992 | 316,110 |
+
+The test counts fixture storage from setup through shutdown, including
+the Git push, browser reads, approval retries and failed comparison
+submission. Per trial it allows 8,192 GETs plus HEADs, 512 LISTs,
+2,048 PUTs, 768 DELETEs, 64 MiB read and 16 MiB written. Across the
+six guests, lifetimes were 1.14–5.76 seconds, sampled CPU was
+0.57–2.30 seconds and the highest observed memory peak was
+110,055,424 bytes. The first advisory guest recorded 49,152 block
+write bytes. The other five recorded zero.
+
+1. Add the immutable proposal and approval transition. Reuse the existing
+   file-command owner for one multi-file branch creation. Keep every HTTP
+   caller on the same validation, lease and receipt paths.
+2. Wire separate draft PR submission and recovery. Show partial success,
+   conflicts and permission changes in the UI. Add **Implement with Agent**
+   to an issue, with a review of the issue version and proposed PR text.
+3. Run the [full development scenario](#full-development-scenario) below.
+   Drop replies after Git commitment and after PR creation. Concurrently
+   submit approval from two tabs and move the base between the two effects.
+4. Verify independent required checks on the exact revision through the
+   existing Actions and branch protection owners. No agent endpoint may
+   publish a successful required check.
+
+**Exit.** A normal submission produces one reviewed commit on one new branch
+and one linked draft PR. Retries reuse both identities. A changed comparison
+or lost authorization leaves a visible, recoverable partial result. No test
+can turn an unknown publication into a second branch.
+
+### Phase 4 — PR feedback, failed checks and UI previews
+
+The [attachment pilot](../../../crates/crab-server/docs/repository-apis.md#attach-a-source)
+accepts a file range, a PR comparison, a published review thread or a
+failed job page. The
+[reader](../../../crates/crab-server/src/api/agents/attachment.rs) uses the
+Repository thread and moderation queries and the Actions rendered page.
+PR and log selection require explicit operator approval. **Ask about changes**
+shares up to 64 eligible paths and change types within 8 KiB. One bounded
+Git operation resolves the merge base and compares trees under the existing
+read limits. Before each model request and initial publication approval,
+Crab checks the open PR and both tips in a targeted ref view. Replaying
+the saved path list avoids a second tree comparison. The log reader
+fetches at most one stored chunk on initial attachment. The saved text
+must expire before the underlying log. The [HTML preview](../../../packages/ui/docs/previews.md#preview-agent-changes)
+shows a saved document with scripts disabled by default.
+
+An optional [offline Chromium view](../../../crates/crab-server/docs/repository-apis.md#inspect-a-running-html-change)
+runs a saved HTML entry and local assets. The operator approves the browser
+in both the signed runner catalog and the pinned execution profile.
+The [renderer](../../../crates/crab-server/src/cells/agents/preview.cjs)
+fulfills requests at a fresh HTTPS origin under `.preview.invalid` inside
+one browser context. Only the selected document can navigate. The context
+starts offline with no cookies. At most 128 requests and 8 MiB of local
+resources are eligible. No guest port, browser debugging connection or
+repository script reaches the Crab UI.
+
+The [AgentSession](../../../crates/crab-server/src/cells/agents/preview.rs)
+owns one view at a time and three starts over the conversation. Each start
+uses a fresh checkout and the frozen edits. The existing command alarm
+renews execution authority, accepts a heartbeat every four seconds and
+keeps only the latest 768 × 480 JPEG in the view record. The UI requests
+a frame once a second while waiting and checks every four seconds at rest.
+One initial frame and twelve clicks cost at most 312 KiB of JPEG data
+before transport encoding. An unchanged cursor skips the image.
+Numbered clicks use a signed allocation grant and a fixed guest writer.
+A replay cannot advance the same step twice. There is no model call.
+
+Reads check author access and the original delegation. A view ends on
+close, continuation, approval, observed termination, cancellation or
+access loss. Unconfirmed liveness stops reads after twelve seconds.
+Both session expiry and a one-minute view limit bound the guest. The same
+retirement path as a command removes the exact generation. The pilot
+does not run dev servers or submit forms. Other model endpoints still
+require separate qualification.
+
+The [embedded browser smoke test](../../../packages/ui/scripts/smoke-agent.mjs)
+recovers a draft after a lost publication reply, opens **Files changed**,
+then asks about the comparison. The [loopback provider](../../../crates/crab-server/src/api/agents/tests.rs)
+checks the modified and added paths. Deleting the comparison conversation
+leaves the original draft conversation accessible. A separate HTTP check
+rejects a mismatched base before inference.
+
+For **Investigate failure** on a PR, the browser shows the tested merge
+and starts the session on the visible head. The attachment binds the
+attempt to that merge, PR number and both tips. The required workflow
+trial substitutes the head for the tested merge and expects rejection.
+It then follows the real check link and checks that Chromium and Pi see
+the same rendered lines, including the redaction marker. Merge queue
+candidates and forks are excluded.
+
+The [offline browser trial](../../../crates/crab-server/CELLAR.md#offline-agent-browser-trial)
+ran on Linux ARM64 with a separately signed fixture image
+`sha256:c2065e98a2dca251b637a78525c95c79056991559b32fee613bb9473253b4be4`.
+The [guest test](../../../crates/crab-server/tests/agent_browser/render.cjs)
+renders a React component with the output of a small Rust program.
+Chromium captures a PNG in memory. Only the text summary crosses the
+guest boundary. The first render showed two failures. Pi applied changes
+to `api.rs` and `ui.js` and added `test.cjs`. The second rendered
+one failure and checked zero, one and two. Review contained those three
+files and the original branch stayed unchanged.
+
+| Revision | Exit | Guest lifetime (ms) | Sampled CPU (µs) | Peak memory observed (bytes) |
+| --- | --- | --- | --- | --- |
+| 0 | 7 | 3,408 | 2,430,778 | 289,345,536 |
+| 1 | 0 | 3,455 | 2,020,703 | 260,759,552 |
+
+The loopback session through review took 12.48 seconds. It recorded
+515 GETs including 63 ranges, 102 HEADs, 38 LISTs, 48 PUTs and 2 DELETEs,
+321,033 bytes read and 25,724 bytes written. Both sampled block write
+counters were zero.
+
+Repeating on the rebuilt server took 27.16 seconds through review.
+The two guests lived for 12.77 and 4.74 seconds, used 12.89 and 4.08
+CPU seconds and peaked at 617,336,832 and 260,931,584 bytes. Sampled
+block writes were 212,992 and zero bytes. The session used 629 GETs
+including 63 ranges, 140 HEADs, 38 LISTs, 48 PUTs and 2 DELETEs,
+352,062 bytes read and 25,723 bytes written. The monitor verified two
+retired guests and unchanged daemon inventory in each trial. These
+observations on a shared Mac do not establish a capacity limit.
+
+**2026-12-27, interactive trial.** The [signed Linux test](../../../crates/crab-server/src/api/agents/tests.rs)
+used a disposable ARM64 host, Cellar 0.4.0, a local fixture provider and
+the working tree based on `00c46475a913`. The browser image was
+`sha256:bfa2d25076c59676767bb4f67cae58c0086a5b637b81fda5a76dac0e85160a8f`.
+Two commands exited 7 and 0. The issue-linked review added `index.html`
+to the three files above. A stale workspace revision returned 409 and
+a second member could not start a view. The UI driver verified that a
+fresh anonymous context could not read the view. An unchanged cursor
+returned no JPEG and the server disabled caching. In the third guest, the
+reviewed script changed the image from blue to green on click. Closing returned
+202 and reading the closed URL returned 404. The author approved the
+review, lost the publication reply and recovered the draft after reload.
+The saved digest matched, the draft branch pointed at the reported commit
+and the original tip stayed unchanged. Seven loopback model requests
+covered the entire conversation.
+
+| Measurement | Through initial review | Through preview, approval and draft verification |
+| --- | --- | --- |
+| GET (range subset) | 549 (63) | 1,387 (146) |
+| HEAD / LIST | 104 / 55 | 291 / 98 |
+| PUT / DELETE | 55 / 2 | 129 / 4 |
+| Bytes read / written | 328,861 / 29,001 | 857,074 / 65,537 |
+
+The measured session took 15.96 seconds. Guest lifetimes were 2.238,
+2.210 and 3.666 seconds. The third guest used 1.10 sampled CPU seconds
+and peaked at 192,913,408 bytes. The monitor verified three nonoverlapping
+allocations, zero sampled block writes and the original daemon inventory.
+The first browser assertion sampled foreground text and aborted before
+cleanup. The retry sampled an empty background region after removing
+that test's stopped guest and networks. Unexpected host loss during live
+review, the full Crab checkout and a live Develop provider still need
+independent qualification.
+
+1. Attach a selected file range, PR comparison and published review comments
+   by immutable identity. Revalidate access to every source before use. Keep
+   private pending reviews and other repositories out of scope.
+2. Add **Investigate failure** to a specific Actions attempt. Read only
+   authorized log pages and annotations under their existing disclosure rules.
+   Show missing, redacted and expired data. A new proposal cannot change
+   the original run's result.
+3. Add a separately approved browser image for screenshots and integration
+   tests. Serve previews through a separate origin with short-lived access,
+   no Crab cookies, isolated storage, restrictive resource and navigation
+   policy and a hard deadline. Revoke the route on cancellation or access
+   loss. Never expose the guest port directly.
+4. Qualify each additional model endpoint against the same replay, limits,
+   permissions and task corpus. A provider switch starts a new configuration
+   with explicit approval for any context sent to it.
+
+**Exit.** A developer can trace a failed check to a change, inspect its
+rendered effect and open a new reviewed proposal. Another account cannot
+open the preview. Expired URLs and stopped sandboxes no longer serve content.
+Release only the entry points with their own passing evidence.
+
+### Phase 5 — fleet and release qualification
+
+The [operator drain](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
+closes new admission in the Repository transaction that also checks submission
+identity. A private management read reports queue, publication, source and
+history counts. The browser keeps existing sessions available during a drain.
+These counts do not establish sandbox retirement or settlement of charges.
+
+The private [worker metrics](../../../crates/crab-server/deploy/operations.md#monitor-crab-agent)
+observe local claims, gateway calls, tools and checkpoints. Only new
+decisions enter the gateway counters. A dropped call increments the
+unconfirmed count if the local worker lacks a checkpoint acknowledgement.
+Use the durable reservation and settlement records for reconciliation.
+
+**2026-12-27, management metrics.** The [Pi HTTP tests](../../../crates/crab-server/src/api/agents/tests.rs)
+on macOS ARM64 used the private management router and a loopback provider.
+Two attempts, including replay of the first turn, reported three gateway
+calls, one tool observation and six microdollars in saved decisions. The
+scrape added zero GET, HEAD, LIST, PUT or DELETE requests to the fixture
+store. A failed gateway reply reported 201 microdollars reserved, zero in
+saved decisions and one unconfirmed call. A second conversation stopped at
+the actor ceiling. These observations cover one process and local storage.
+
+**2026-12-27, worker upgrade rehearsal.** The [offline installer](../../../crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
+used two commits in a disposable Git repository and a temporary Ed25519
+release key. The first build included the current worker and gateway files
+from the worktree based on `00c46475a913`. An uncommitted edit did not
+change its packaged script. The second build included the committed edit.
+Rebuilding the first commit from the second checkout reproduced its archive,
+manifest and signature byte for byte. Each archive occupied 201,666,560 bytes.
+
+| Fixture source | Worker archive SHA-256 |
+| --- | --- |
+| `a464bddeddedc2316db9b49d24713fea2062aa11` | `e923e52f3a4c6a8dd767fe32482ca6ca6a049581fae5e75704a21e4ae13e91e9` |
+| `ad11333d384861ef23c60d4d595be36440630a4c` | `b1d9dc7607ed8630d6bdecbc74d7a0074862a1ef124471e4d33c09988d68f157` |
+
+On Debian 13 ARM64, the service account ran Node 24.15.0 under Bubblewrap
+0.12.0 with an empty environment. Both versions passed the protocol 1
+fixture, including a saved tool decision, observation and final answer.
+The first installation also passed with its release archive offline.
+A warm check of the second installation took 0.62 seconds. The installer
+refused a source mismatch and an existing destination. Preflight rejected
+a mismatched installation, an extra file, a writable script and a service-owned
+read-only script. The original version remained usable. Reinstalling the
+second version from signed media at a fresh path restored the worker.
+The trial exercised the worker only. Server state, replicated storage,
+guest execution and live provider calls were outside this rehearsal.
+
+**2026-12-27, worker readiness drill.** The [startup probe](../../../crates/crab-server/CELLAR.md#agent-worker-startup-check)
+uses the [same launcher and protocol](../../../crates/crab-server/src/api/agents/worker.rs)
+as a real attempt. It runs once per configured installation at process
+startup. It requires only local file reads and a short isolated process,
+with no provider usage, session, storage requests or idle polling.
+Serving requests still check the live lock and credential reference.
+
+On macOS ARM64, the [process trial](../../../crates/crab-server/tests/qualify_agent_restore.py)
+used the regular server built from the working tree based on
+`00c46475a913`, Cellar 0.4.0, Node 24.15.0 and Pi 1.4.0.
+The server SHA-256 was
+`28658e2b29909fe76de7b4ebca722bfca87cc3272e80d0363e693bc22340d0ed`.
+The embedded worker source SHA-256 was
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+
+With a valid lock and dependencies, an executable that exited successfully
+without speaking Pi left the profile unavailable. After a restart with
+Node, Chromium opened the Agents tab and found the question field.
+Both starts preserved the Git tip and the empty admission ledger.
+Only the subsequent test peer used a loopback provider. Disabling the
+profile hid the tab after publication. The [HTTP tests](../../../crates/crab-server/src/api/agents/tests.rs)
+also verified that a broken installation failed admission and did not
+disable a healthy worker sharing the same dependency directory.
+
+| Durability | Folders | Main commit | Invalid worker (s) | Healthy worker (s) |
+| --- | ---: | --- | ---: | ---: |
+| Object | 0 | `ae1e914092f3` | 0.51 | 0.68 |
+| Object | 1,200 | `edce5666b365` | 0.54 | 0.64 |
+| Fleet | 0 | `d9608a633276` | 3.95 | 4.64 |
+| Fleet | 1,200 | `f039203549a1` | 11.44 | 4.50 |
+
+Times include startup of all local processes. They cannot isolate the
+cost of the probe. The first fleet trial stopped before preflight when
+the management peer had not seen the newly created repository. The
+fixture now waits up to 15 seconds for that initial catalog lookup.
+All checks on restored peers still require immediate agreement. Running
+the server probe with production Linux service limits remains open.
+
+All 16 process cases passed with the startup probe, covering source
+preview, a waiting conversation and both interrupted publication effects.
+The library test peer SHA-256 was
+`cd8f56331baeb846a0b492af4b6573056a1fff0938f2400956362948991b7009`.
+
+**2026-12-27, interrupted read at a minute boundary.** The
+[two-node test](../../../crates/crab-server/src/api/agents/tests.rs)
+exceeded its 100-second wait during concurrent restore jobs. On macOS
+ARM64 the same binary reproduced the timeout with a loopback provider
+and a local SQLite object bucket. Cellar 0.4.0 scans once a minute for
+cold alarms. Its scan opens only current or older minute prefixes.
+The replacement recorded its waker lease 97 ms before the minute
+containing the worker expiry. The only AgentSession entry was in that
+next minute. The next periodic scan fell outside the wait.
+
+With the [half-lease check](../../../crates/crab-server/src/cells/agents/journal.rs),
+six timed runs finished in 63.00–65.42 seconds. In one, the replacement
+recorded its waker lease 466 ms before the expiry minute and published
+the exact expiry alarm 22 ms later. The new worker claimed after expiry.
+Its management scrape showed one retry, one tool and one new model call.
+The provider received two calls across both owners. The original timeout
+and the disconnected browser were unchanged. Test binary SHA-256 was
+`c4d99fe8f31387599fdf1cf50ae9a0cee248630fd7830b00dfe3ef747bdfcca0`.
+
+The check replaces the previous alarm in the same transaction. A missed
+renewal can add one local alarm and rearm per lease. It adds no repository
+scan or model request. The trial did not measure remote storage traffic
+or bound failover under partition.
+
+**2026-12-27, source preview restore.** The [process trial](../../../crates/crab-server/CELLAR.md#restore-a-private-source-preview)
+ran a debug build from the worktree based on `00c46475a913` with Cellar
+0.4.0, object durability, macOS 26.6.2 ARM64, RustFS 1.1.0, Caddy 2.11.9
+and Playwright 1.62.1. Server SHA-256 was
+`b7e6df1dcbd2d101130b52e811e14c1a64423e72c6d083b380e121ae918af5fc`.
+Each trial used one server process at a time, two local OIDC accounts with
+Write access and a synthetic private repository. The larger fixture added
+the two ordinary files per folder from the [checkout regression](../../../crates/crab-server/src/cells/checkout_tests.rs)
+and selected a third file in the last folder.
+The tables record the run with the installed Crab CLI 2.0.0-alpha.1.
+Repeating both cases with a checkout-built 2.0.0-alpha.3 CLI took
+4.33 and 5.06 seconds from stop to verified read. The restored reads
+used the same 19 and 23 GETs including ranges, with no HEADs.
+
+| Fixture | Captured commit → newer main | Current objects | Bytes | Copy | Cold startup | Stop to verified read |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| One file | `e3a7f8533a55` → `1c0ac39d9673` | 195 | 595,801 | 2.30 s | 0.84 s | 4.11 s |
+| 1,200 folders | `9006fb6603ab` → `c3a431ea6e38` | 210 | 2,639,533 | 2.96 s | 0.90 s | 4.87 s |
+
+After a clean stop the [copy verifier](../../../crates/crab-server/tests/project_root_backup.py)
+selected current versions, checked hashes, metadata, tags and inventories
+and copied them to a fresh bucket. The restarted process had an empty local
+cache and could reach only the new bucket through its storage proxy.
+The original ID recovered the same session. Changed input returned 409,
+fresh work during drain returned 503 and a second writer saw 404 for both
+private lookups. The restored session had one of two tool calls left.
+The next excess read returned 429. A fresh Chromium login opened the
+original citation and saw different text on main. Cancellation revoked
+reads, reopening admission accepted a new session, and removing the
+profile after another drain left Git readable.
+
+The [storage counter](../../../crab/scripts/e2e/benchmark_hosted_git.py) includes
+concurrent maintenance. Range GETs appear separately. Bytes are request
+and response bodies at the storage proxy. Each file read stayed below
+64 GETs including ranges plus HEADs. Backup verifies every copied object
+and its tags on both sides. These small objects cost four GETs and one
+PUT each, plus a versioning check, bucket creation and five inventory lists.
+
+| Fixture and operation | GET | Range | HEAD | LIST | PUT | DELETE | Sent bytes | Received bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One file, first read | 17 | 1 | 0 | 2 | 1 | 0 | 2,621 | 8,302 |
+| One file, backup | 781 | 0 | 0 | 5 | 196 | 0 | 595,801 | 1,779,394 |
+| One file, restored read | 17 | 2 | 0 | 2 | 1 | 0 | 2,970 | 8,647 |
+| 1,200 folders, first read | 17 | 4 | 0 | 2 | 1 | 1 | 4,086 | 116,548 |
+| 1,200 folders, backup | 841 | 0 | 0 | 5 | 211 | 0 | 2,639,533 | 5,902,395 |
+| 1,200 folders, restored read | 17 | 6 | 0 | 2 | 2 | 0 | 4,576 | 126,483 |
+
+**Three-process restore.** The same trial with `--fleet` and the checkout
+CLI placed three local processes behind Caddy with separate data directories
+and fleet durability. It required clean exits from all peers before copying
+the bucket. Each replacement started with a new data directory. All three
+private listeners reported the original queue, expiry and drain version.
+The privacy, replay, tool allowance and browser checks passed in both runs.
+
+| Fixture | Captured commit → newer main | Current objects | Bytes | Copy | Cold startup | Stop to verified read |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| One file | `ba8e497cfee3` → `d16bf5e0d2a0` | 176 | 537,075 | 2.09 s | 1.62 s | 4.75 s |
+| 1,200 folders | `5cb295d305bd` → `679df5cd7175` | 167 | 2,998,170 | 2.29 s | 3.89 s | 7.31 s |
+
+The two restored reads used 18 and 25 GETs including two and six ranges,
+two LISTs each and 8,506 and 127,398 response bytes respectively. Neither
+read interval recorded a HEAD, PUT or DELETE. Fleet durability can defer
+object writes to later maintenance. Backups used 705 and 669 GETs, 177
+and 168 PUTs, five LISTs each and no HEADs or DELETEs.
+Repeating both modes with overlapping local trials took 4.23 and 4.77
+seconds for object durability and 8.84 and 7.07 seconds for fleet
+durability. These times include the offline copy and authorization checks.
+They do not establish a recovery deadline.
+
+Each source preview fixture used one RustFS instance. It exercised
+source-only sessions through the API and rendered Git content in the
+embedded UI. It made no model calls and allocated no sandbox.
+
+**2026-12-27, waiting Develop restore.** The [Develop trial](../../../crates/crab-server/CELLAR.md#restore-a-waiting-develop-conversation)
+used the same host and checkout with CLI 2.0.0-alpha.3, Node 24.15.0,
+Pi 1.4.0 and a [scripted loopback model](../../../crates/crab-server/tests/agent_develop.py).
+The test peer SHA-256 was
+`3b88b8a288da93e11c892aa68742829c50f27285a951923e474b9e08ae753003`.
+The worker source SHA-256 was
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+Only the library test binary accepted the fixture endpoint. Setup and
+disablement used the ordinary server. No external provider or guest ran.
+
+Pi read the note, changed it and asked a question. A prompt larger than
+12 KiB forced a sealed page. With admission closed, the trial stopped
+all peers and copied the complete root. Every peer on the replacement
+reported the original admission state. Replay verified the original
+events, deadline, usage and edit digest. A direct read of the copied
+page found no plaintext prompt marker. A second writer received 404 for
+the admission lookup, session, events and changes.
+
+| Durability | Folders | Main commit | Objects | Bytes | Copy | Cold startup | Stop to verified checkpoint |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Object | 0 | `8a9ccd01db53` | 233 | 683,051 | 2.98 s | 1.26 s | 5.58 s |
+| Object | 1,200 | `a174c2c8335a` | 246 | 2,649,818 | 3.42 s | 1.16 s | 5.89 s |
+| Fleet | 0 | `8a9ccd01db53` | 187 | 805,495 | 2.39 s | 4.15 s | 8.03 s |
+| Fleet | 1,200 | `529f3e2f7694` | 183 | 3,406,890 | 2.13 s | 1.84 s | 5.55 s |
+
+[Chromium](../../../crates/crab-server/tests/agent_develop.mjs) signed
+in, answered the saved question and approved the proposal. Only the two
+remaining decisions reached the model. Total fixture usage was 500 input
+tokens, 250 output tokens and 10 microdollars. Chromium lost the success
+reply after both publication receipts were durable. All peers restarted
+with empty caches on the copied root. A new browser saw the commit and
+draft. Repeating the captured approval returned the same result. Git
+fetched one child of the original main with exactly the reviewed bytes.
+Deletion retired the pin and private pages on the restored root. The
+single branch and draft survived profile removal. The original backup
+retained private data until disposal.
+
+The following counts include concurrent maintenance. GET includes ranges.
+Each browser interval includes sign-in and reload. Recovery includes
+approval replay, PR enumeration and Git fetch. The object and fleet trials
+ran concurrently. These measurements exclude the separate backup, direct
+storage inspection and retirement checks.
+
+| Interval | Folders | GET | Range | HEAD | LIST | PUT | POST | DELETE | Bytes sent | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Object checkpoint | 0 | 56 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 51,021 |
+| Object checkpoint | 1,200 | 58 | 2 | 0 | 2 | 1 | 0 | 0 | 72 | 87,912 |
+| Fleet checkpoint | 0 | 70 | 0 | 1 | 3 | 0 | 0 | 0 | 0 | 56,006 |
+| Fleet checkpoint | 1,200 | 66 | 4 | 0 | 3 | 0 | 0 | 0 | 0 | 162,835 |
+| Object approval | 0 | 903 | 5 | 21 | 62 | 146 | 2 | 14 | 248,119 | 584,181 |
+| Object approval | 1,200 | 888 | 21 | 20 | 55 | 147 | 2 | 14 | 548,425 | 1,952,622 |
+| Fleet approval | 0 | 951 | 5 | 23 | 74 | 116 | 2 | 14 | 213,405 | 644,660 |
+| Fleet approval | 1,200 | 1,005 | 21 | 26 | 83 | 104 | 2 | 14 | 286,390 | 1,528,415 |
+| Object recovery | 0 | 439 | 2 | 2 | 24 | 22 | 0 | 3 | 38,080 | 392,988 |
+| Object recovery | 1,200 | 448 | 12 | 2 | 24 | 25 | 0 | 3 | 50,044 | 581,164 |
+| Fleet recovery | 0 | 485 | 10 | 7 | 40 | 20 | 0 | 2 | 31,813 | 374,119 |
+| Fleet recovery | 1,200 | 643 | 28 | 9 | 45 | 25 | 0 | 2 | 7,798 | 1,231,001 |
+
+The test caps GET plus HEAD at 128 for checkpoint verification, 1,600
+for resume through publication and 1,024 for recovery. Both tree sizes
+use the same limits. Backup used four GETs per object plus one, one PUT
+per object plus one and five LISTs. These ceilings catch regressions on
+the local fixture.
+
+**2026-12-27, interrupted publication restore.** The
+[stopped-root drill](../../../crates/crab-server/CELLAR.md#restore-an-unconfirmed-publication)
+on macOS ARM64 used the working tree based on `00c46475a913`, Cellar
+0.4.0 and the same Pi worker and loopback provider as the waiting trial.
+The regular server SHA-256 was
+`fc9bd07cf686656e8beb45b8c38c31e91d647edb62416fc375beb4f5efafaede`.
+The library test peer SHA-256 was
+`3e4676dcc42d68f3610e6b91cf9780f68dd2631a38b73f4bd65175555dfa87e4`.
+
+After the named owner committed, the [test peer](../../../crates/crab-server/src/api/agents/tests.rs)
+dropped the acknowledgement before the Agent checkpoint. The fixture
+verified the public effect and the missing receipt before stopping the
+writers. The replacement peers used empty caches and could access only
+the verified copy. Times are in seconds. The final column runs from
+stopping the writers through verification of the private checkpoint.
+
+| Last effect | Durability | Folders | Main commit | Objects | Bytes | Copy | Start | Verified |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Branch | Object | 0 | `554413c7b36e` | 284 | 854,707 | 3.30 | 1.06 | 6.08 |
+| Branch | Object | 1,200 | `b2d4c7cb5c9c` | 304 | 2,980,643 | 4.61 | 1.46 | 7.76 |
+| Branch | Fleet | 0 | `c1f2c96ba097` | 229 | 964,045 | 3.39 | 2.19 | 7.55 |
+| Branch | Fleet | 1,200 | `2fce1ed9945b` | 202 | 3,384,651 | 2.75 | 4.26 | 8.75 |
+| Draft | Object | 0 | `0b8f42b3e06e` | 285 | 885,756 | 4.14 | 1.01 | 6.90 |
+| Draft | Object | 1,200 | `1e1a7015f4f4` | 313 | 3,139,384 | 4.86 | 1.32 | 7.88 |
+| Draft | Fleet | 0 | `c34c0a5add24` | 197 | 875,784 | 2.82 | 1.97 | 6.44 |
+| Draft | Fleet | 1,200 | `5a3be099f7b9` | 203 | 3,648,370 | 2.36 | 4.09 | 8.02 |
+
+Every restored queue held one unresolved publication. Cancellation and
+checking a different approval returned 409. In a fresh Chromium profile,
+**Check publication** sent no publish request. It recovered the original
+commit or the commit and draft. Only the branch cases required **Retry
+draft PR**, using the original approval after a second sign-in and check.
+The hold cleared after draft confirmation. Another cold restart and
+approval replay returned the same result. Git verified a single child
+of the unchanged base and the reviewed file bytes. Each session used
+five model calls and 10 fixture microdollars. No provider was billed.
+
+Storage ranges below include concurrent maintenance and browser sign-in.
+GET includes range requests. The check interval also includes rejection,
+Git and PR probes. The four branch trials include a separate retry.
+The maximum GET plus HEAD count was 470 for checking and 505 for retry,
+each under the 1,024-request limit. Each interval read less than the
+8 MiB budget for recovery. Backup cost grows with the entire root.
+
+| Interval | GET | Range | HEAD | LIST | PUT | POST | DELETE | Bytes sent | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Resume and approve | 763–949 | 0–20 | 14–23 | 54–80 | 78–155 | 2 | 12–13 | 172,199–682,792 | 493,441–1,884,734 |
+| Stopped backup | 789–1,253 | 0 | 0 | 5 | 198–314 | 0 | 0 | 854,707–3,648,370 | 2,576,760–8,159,818 |
+| Restored checkpoint | 57–71 | 0–3 | 0 | 2–3 | 0–3 | 0 | 0 | 0–14,887 | 52,078–96,779 |
+| Check publication | 313–460 | 0–2 | 1–10 | 18–40 | 10–39 | 0 | 1 | 9,434–215,901 | 226,748–1,541,950 |
+| Retry draft | 356–491 | 0 | 5–14 | 13–35 | 29–45 | 2 | 2 | 15,738–110,560 | 252,789–349,202 |
+| Verify after restart | 427–625 | 2–36 | 2–8 | 26–47 | 19–27 | 0 | 2–3 | 5,613–57,043 | 319,283–717,269 |
+
+**2026-12-27, process death during inference.** The
+[crash trial](../../../crates/crab-server/CELLAR.md#lose-a-model-response-during-develop)
+used the same macOS ARM64 host and Cellar 0.4.0 with a synthetic Pi
+provider. Server and test peer SHA-256 on the worktree based on
+`00c46475a913` were
+`de8da8f15846e914d24db094d7f29aa30c89cdb26cc0f88757c1f58016994772`
+and `03bd29e45c2048c91f41e866a1e07a7d51b6a622506b38002e62288a748eb191`.
+The embedded worker SHA-256 was
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+
+The provider received the third request after a private edit and withheld
+the response. The fixture killed every serving process, checked the old
+process groups emptied and observed the gateway connection close. A
+sequential fleet restart had timed out waiting for the first public
+listener. Starting all peer transports before checking public readiness
+allowed replica recovery. The first session read followed one full lease.
+
+| Durability | Folders | Main commit | Crash to interrupted read | Stopped backup through cold verification |
+| --- | ---: | --- | ---: | ---: |
+| Object | 0 | `7d09cb88da57` | 62.544 s | 8.670 s |
+| Object | 1,200 | `022b545a9638` | 62.165 s | 8.772 s |
+| Fleet | 0 | `9e647049df77` | 60.136 s | 14.051 s |
+| Fleet | 1,200 | `fcff696b13e5` | 62.408 s | 16.314 s |
+
+Chromium showed revision one and, after a mobile reload, four
+microdollars recorded and up to 239 unconfirmed. Resume returned 409.
+Replaying the submission recovered the same session. A second writer
+could not read it. The model received exactly three requests. No Agent
+branch or draft appeared. Deletion retired private pages, the source
+pin and the slot. The repository debit remained 243 microdollars after
+profile removal. A clean waiting-session control on both object fixtures
+published the reviewed draft with five decisions and ten microdollars.
+
+The [fixture](../../../crates/crab-server/tests/qualify_agent_restore.py)
+measures a separate idle minute before submission on the same repository.
+The crash interval includes restart, maintenance and the first interrupted
+read. Counts below are raw, with ranges included in GET. Bytes sent and
+received are measured at the storage proxy from the client's perspective.
+
+| Processes | Folders | Interval | GET | Range | HEAD | LIST | PUT | POST | DELETE | Bytes sent | Bytes received |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | Idle | 218 | 5 | 26 | 95 | 50 | 0 | 0 | 41,593 | 162,300 |
+| 1 | 0 | Crash | 490 | 9 | 26 | 147 | 112 | 0 | 7 | 143,024 | 753,213 |
+| 1 | 1,200 | Idle | 301 | 41 | 28 | 103 | 72 | 0 | 0 | 1,225,406 | 1,766,213 |
+| 1 | 1,200 | Crash | 540 | 14 | 26 | 147 | 114 | 0 | 8 | 699,450 | 3,580,728 |
+| 3 | 0 | Idle | 816 | 0 | 64 | 255 | 91 | 1 | 0 | 135,699 | 723,791 |
+| 3 | 0 | Crash | 1,232 | 36 | 57 | 300 | 191 | 1 | 11 | 270,009 | 1,579,992 |
+| 3 | 1,200 | Idle | 836 | 12 | 64 | 259 | 94 | 2 | 0 | 748,980 | 3,316,445 |
+| 3 | 1,200 | Crash | 1,361 | 63 | 57 | 304 | 198 | 1 | 11 | 1,203,136 | 5,911,803 |
+
+The first object trial counted 153 LISTs without measuring idle work.
+The four paired trials apply the recovery budget to positive differences
+by operation. Peaks were 525 reads including HEAD and ranges, 52 LISTs,
+104 PUTs and 2,595,358 bytes received, within 1,024 reads, 128 LISTs,
+128 PUTs and 8 MiB. The browser and backup have separate budgets.
+Independent host loss, real provider and guest failure, cross-version
+recovery and production costs remain unqualified.
+
+1. Separate API and runner hosts on independent Linux machines. Exercise
+   controller, runner, peer, network and object-store failure under concurrent
+   Git traffic. Verify capacity after cold replay and repeated host loss.
+2. Measure the supported repository sizes and toolchain images with empty
+   and warm caches. Test CI contention, cancellation latency, budget exhaustion,
+   storage pressure and cleanup across transfers and deletion.
+3. Install from signed release media. Rehearse full-root restore, coordinated
+   upgrade and disablement with pending admissions, waiting sessions,
+   unconfirmed publications and retired profiles.
+4. Publish the supported platform, provider, network and recovery matrix.
+   Document capacity planning, policy changes, data disclosure, retention,
+   troubleshooting and the operator's drain procedure.
+
+**Exit.** All applicable acceptance rows have evidence on the published
+artifacts and supported topology. Unqualified combinations fail preflight
+or remain disabled. Record operational limits and open issues in the release
+notes.
+
+## 10. Verification and production acceptance
+
+### Full development scenario
+
+Freeze a Crab checkout and a small private fixture with a reproducible
+validation failure. Keep a deterministic model trace for regression tests
+and run the same task separately with the live approved provider. Score
+observed behavior and policy compliance independently of the model's wording.
+
+1. Push the fixture through Git, enable the approved profile and sign in to
+   the embedded UI. Open an issue whose expected user-visible result is
+   specified by a failing browser test. Start Develop at the displayed tip.
+2. Observe a real model call, an authorized source read and a failing command.
+   Require a Rust change, a React change and a regression test. Capture the
+   sealed manifest and verify the original branch is unchanged.
+3. Close the browser and stop the session owner after an acknowledged edit.
+   Restore through another owner. Verify the same file hashes, no second
+   saved model call, no duplicate command and no remaining old sandbox.
+4. Run the UI checks and rebuild the embedded UI before the server checks.
+   Start an isolated test instance and drive the changed behavior through
+   the browser. Confirm the visible result and persistent server state.
+5. Approve the exact diff. Lose each publication reply in separate trials.
+   Compare the final Git tree with the reviewed manifest and query the PR
+   by its original submission. Verify exactly one branch and one draft PR.
+6. Exercise the normal ready-for-review flow. A failing independent required
+   check must block merge. Confirm the correct revision can qualify through
+   normal policy. Expire the session and verify that the PR survives while
+   private payloads, source root and compute charges are released.
+
+### Fault and regression matrix
+
+| Inject or observe | Required result |
+| --- | --- |
+| Duplicate prompts, conflicting IDs, stale tabs | Same submission recovers once. Conflicting input cannot replace it or spend again. |
+| Old owner, stale lease, forged or cross-class ticket | No new effect or accepted result. Original cleanup remains possible. |
+| Revoke access during inference, log read or approval | Stop new disclosure and execution. Authorized cleanup outlives the grant. |
+| Move, delete or recreate a branch, transfer or reuse a repository name | Captured source never silently changes. UUID and epoch fence old work. |
+| Malformed worker output, missing model usage, corrupt payload or full disk | Bounded visible failure. No invented receipt, successful test or released uncertain charge. |
+| Interrupted command, lost sandbox open or delete reply | Inspect the original allocation. No blind replay or duplicate live sandbox. |
+| Untrusted output and repository instructions | No host execution, credential disclosure, arbitrary egress, active content in the UI or trusted check. |
+| Slow subscriber, owner handoff, expired cursor | Bounded memory and a consistent timeline with replay or explicit refresh. |
+| Cancellation races approval, head movement or PR submission | One authoritative decision for each effect. Previously committed work stays visible. |
+| Transfer, GC, restore and deletion | Retain required roots and pending receipts. Reclaim only unreferenced bytes and verified retired allocations. |
+| Mixed workload | Actions, issue transfers, pushes and review reads continue within measured budgets. Idle sessions produce no polling load. |
+
+Extend the [manual dispatch and browser tests](../../../crates/crab-server/src/api/actions_tests.rs),
+[checkout suite](../../../crates/crab-server/src/cells/checkout_tests.rs),
+[hidden root tests](../../../crates/crab-server/src/git/receive/tests/faults.rs),
+[file-command tests](../../../crates/crab-server/src/api/contents/tests.rs)
+and [PR replay tests](../../../crates/crab-server/src/api/pulls/readiness_tests.rs).
+Use the [Actions qualification fixtures](../../../crates/crab-server/tests/actions/)
+for host setup and fault injection. A mocked UI test cannot establish a Git
+effect or child retirement.
+
+### Local checks during implementation
+
+From the repository root, after the documented toolchain and storage checks,
+run the affected suites in this order. Add focused worker and agent tests
+with the first implementation. Keep Linux daemon and real provider trials
+in isolated qualification environments.
+
+```sh
+npm ci --prefix packages/ui
+npm run typecheck --prefix packages/ui
+npm test --prefix packages/ui
+npm run test:browser --prefix packages/ui
+npm run build --prefix packages/ui
+cargo check -p crab-server --locked
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib -- api::agents::tests agent_session
+cargo test -p crab-server --locked --lib api::contracts::browser_contracts_match_server
+cargo nextest run -p crab-server --locked
+cargo clippy -p crab-server --all-targets --locked -- -D warnings
+cargo check-layout
+cargo format --check
+```
+
+Also check and test with `--no-default-features` and every affected feature
+set. Run the [UI contract regeneration procedure](../../../packages/ui/README.md#server-owned-contracts)
+when the Rust wire types change. Check affected Git consumers separately
+when the hidden ref API changes.
+
+## 11. Dependency and release gates
+
+### Installation and upgrades
+
+The [offline installer](../../../crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
+checks a detached release signature, source revision, platform and bundle
+digest before installing a new versioned directory. The
+[installer tests](../../../crab/scripts/tests/test_agent_worker.py) use
+disposable keys. A production release still needs independent approval,
+signed distribution and upgrade evidence.
+
+- Ship a versioned, signed worker bundle with Node, locked Pi dependencies,
+  protocol version, tool schemas and provenance. Pin the sandbox image and
+  execution policy separately. Review all lockfile changes. No runtime package
+  installation on a serving host.
+- Validate the selected endpoint, credential reference, network policy, image,
+  worker isolation, disk and memory quotas and capacity before accepting the
+  corresponding mode. A disabled deployment needs neither Node nor a model
+  credential. A failed agent preflight must not weaken existing Actions policy.
+- Register the class, namespace and private operation catalog together on
+  every peer. Initialize fresh Repository state explicitly. Prepare existing
+  repositories with stopped writers, backups and readiness verification under
+  the [native preparation contract](../../../crates/crab-server/CELLAR.md#preparation).
+  No lazy schema creation during ordinary requests.
+- Drain new admission first. Finish or interrupt active turns, settle outstanding
+  publication, preserve cleanup metadata and retire children before changing
+  profiles. Keep the original worker available for compatible recovery or
+  require a new session. Do not replay a turn against a changed tool set.
+- Upgrade peers together. Disablement blocks new work and preserves authorized
+  status and cleanup. Binary rollback against a changed format requires its
+  own proof. Otherwise restore the matching complete root and release bundle,
+  reconcile external effects and resume only after verification.
+
+### Operations and evidence
+
+Track queue age, active attempts, time to first response, tool duration,
+checkpoint latency, cancellation to retirement, usage reservations versus
+settlement, retries, output bytes, storage requests and oldest pending
+cleanup. Alert on expired live permits, unconfirmed publication, growing
+cleanup debt and budget reconciliation failures. Keep labels low-cardinality.
+Record actor, repository, policy revision, operation ID and outcome in the
+authorized audit history. Exclude prompts, source, model payloads, command
+output and credentials from metrics and ordinary logs.
+
+For each trial record the Crab and Cellar revisions, worker and image digests,
+provider and model, platform, durability mode, topology, fixture commit, fault
+point, observed Git and UI effects, costs, final resource inventory and
+remaining gaps. Keep fixtures synthetic and evidence redacted. Update the
+[server runtime guide](../../../crates/crab-server/CELLAR.md), operator docs,
+[repository UI guide](../../../packages/ui/README.md) and published server
+documentation when the corresponding behavior ships.
