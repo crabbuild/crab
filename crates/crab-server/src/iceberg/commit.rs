@@ -33,6 +33,7 @@ use super::{
 };
 use crate::{
     auth::Identity,
+    cells::repository::iceberg_maintenance::{Counts, Target},
     git::{
         objects::commit_bytes,
         receive::{self, ReceiveError},
@@ -68,6 +69,8 @@ pub(super) enum Change {
     Maintain {
         retention: Option<crate::cells::repository::iceberg_maintenance::IcebergRetention>,
         compact: bool,
+        compact_turn: u32,
+        target: Option<Target>,
         as_of_ms: i64,
     },
     Restore {
@@ -107,7 +110,7 @@ pub(super) enum Outcome {
     Tables(Vec<Loaded>),
     Staged(Box<TableMetadata>),
     Expired(u64),
-    Maintained(crate::cells::repository::iceberg_maintenance::Counts),
+    Maintained(Counts),
     View(Box<views::Loaded>),
     Done,
 }
@@ -125,6 +128,14 @@ enum Action {
 // Keep only the latest attempt per table. Reuse its immutable metadata
 // after unrelated branch movement only if the base pointer still matches.
 type Prepared = BTreeMap<TableName, TableEdit>;
+
+fn compaction_target(name: &TableName, table: Uuid) -> Target {
+    Target {
+        table,
+        namespace: name.namespace.levels().to_vec(),
+        name: name.name.clone(),
+    }
+}
 
 struct TableEdit {
     previous: Option<String>,
@@ -219,7 +230,7 @@ impl Catalog {
         let repo = self.repository.id;
         // Read-scoped requests must never queue behind a writer.
         super::require_write_grant(&self.principal, repo)?;
-        let _turn = timed(repo, "branch_wait", self.server.iceberg.turn(repo, &branch)).await?;
+        let turn = timed(repo, "branch_wait", self.server.iceberg.turn(repo, &branch)).await?;
         let principal = self.current_writer().await?;
         if matches!(change, Change::Maintain { .. })
             && principal.write_role(repo) != Some(crate::RepositoryAccess::Admin)
@@ -240,16 +251,31 @@ impl Catalog {
         })?;
         let cancelled = self.server.cancellation.child_token();
         let heartbeat = GcFenceHeartbeat::spawn(&lease, cancelled.clone(), Duration::from_secs(30));
+        let mut prepared = Prepared::default();
         let result = tokio::select! {
             biased;
             () = cancelled.cancelled() => Err(CatalogError::StateUnknown(
                 "Table publication admission ended; check the branch before retrying".into(),
             )),
-            result = self.publish_admitted(&change, replay, expected, branch, &actor) => result,
+            result = self.publish_admitted(&change, replay, expected, branch, &actor, &mut prepared) => result,
         };
         heartbeat.stop().await;
         if let Err(error) = lease.release().await {
             tracing::warn!(%error, "Table publication admission release failed");
+        }
+        drop(turn);
+        // Publication has settled. Notification failures cannot turn a
+        // successful commit into a failed client response. The daily walk
+        // also discovers direct Git changes and missed notifications.
+        if result.is_ok() && matches!(change, Change::Commit(_) | Change::Transaction(_)) {
+            let targets = prepared
+                .into_iter()
+                .filter(|(_, edit)| matches!(edit.action, Action::Snapshots(_)))
+                .map(|(name, edit)| compaction_target(&name, edit.loaded.metadata.table_uuid))
+                .collect();
+            if let Err(error) = super::maintenance::schedule(self, targets).await {
+                tracing::warn!(repository = %repo, %error, "Iceberg compaction notification deferred");
+            }
         }
         let operation = match change {
             Change::Maintain { .. } => "maintenance",
@@ -273,19 +299,19 @@ impl Catalog {
         expected: Option<ObjectId>,
         branch: String,
         actor: &Identity,
+        prepared: &mut Prepared,
     ) -> Result<Outcome, CatalogError> {
         let key = (
             self.repository.config.owner.clone(),
             self.repository.config.name.clone(),
         );
-        let mut prepared = Prepared::default();
         if let Some(replay) = replay {
             return self
                 .publish_replayable(
                     replay,
                     &branch,
                     actor,
-                    self.build(&branch, expected, change, actor, &mut prepared),
+                    self.build(&branch, expected, change, actor, prepared),
                 )
                 .await;
         }
@@ -293,7 +319,7 @@ impl Catalog {
         loop {
             attempt += 1;
             let built = self
-                .build(&branch, expected, change, actor, &mut prepared)
+                .build(&branch, expected, change, actor, prepared)
                 .await
                 .map_err(unpublished)?;
             let Some(NewCommit { head, id, objects }) = built.commit else {
@@ -550,21 +576,44 @@ impl Catalog {
             Change::Maintain {
                 retention,
                 compact,
+                compact_turn,
+                target,
                 as_of_ms,
             } => {
                 let mut expired = 0_u64;
                 let mut compacted = 0_u64;
+                let mut follow_up = None;
                 let index = super::manifest_cache::Index::open(if *compact {
                     self.server.iceberg.cache.as_deref()
                 } else {
                     None
                 })
                 .await;
-                for table in super::maintenance::tables(reader).await? {
+                let tables = match target {
+                    Some(job) => {
+                        let namespace = Namespace::new(job.namespace.clone())?;
+                        vec![TableName::new(namespace, &job.name)?]
+                    }
+                    None => super::maintenance::tables(reader, *compact_turn).await?,
+                };
+                for table in tables {
                     if retention.is_none() && compacted > 0 {
                         break;
                     }
-                    let pointer = reader.table(&table).await?;
+                    // A queued name can be dropped or reused before it is due.
+                    // Read only the original table, against the current branch.
+                    let pointer = if let Some(job) = target {
+                        let Some(pointer) = reader
+                            .pointer(&table)
+                            .await?
+                            .filter(|p| p.table_uuid == job.table)
+                        else {
+                            continue;
+                        };
+                        pointer
+                    } else {
+                        reader.table(&table).await?
+                    };
                     let metadata = self.metadata(&pointer).await?;
                     let mut updates = Vec::new();
                     if let Some(retention) = retention {
@@ -577,7 +626,7 @@ impl Catalog {
                     }
                     if *compact
                         && compacted == 0
-                        && let Some((rewrite, count)) = super::maintenance::compact::updates(
+                        && let Some(rewrite) = super::maintenance::compact::updates(
                             &index,
                             &self.repository,
                             &metadata,
@@ -585,8 +634,11 @@ impl Catalog {
                         )
                         .await?
                     {
-                        updates.extend(rewrite);
-                        compacted = count;
+                        if rewrite.backlog {
+                            follow_up = Some(compaction_target(&table, metadata.table_uuid));
+                        }
+                        updates.extend(rewrite.updates);
+                        compacted = rewrite.inputs;
                     }
                     if updates.is_empty() {
                         continue;
@@ -604,11 +656,11 @@ impl Catalog {
                     )
                     .await?;
                 }
-                let outcome =
-                    Outcome::Maintained(crate::cells::repository::iceberg_maintenance::Counts {
-                        expired_snapshots: retention.map(|_| expired),
-                        compacted_files: compact.then_some(compacted),
-                    });
+                let outcome = Outcome::Maintained(Counts {
+                    follow_up,
+                    expired_snapshots: retention.map(|_| expired),
+                    compacted_files: compact.then_some(compacted),
+                });
                 let message = if *compact {
                     "Maintain Iceberg tables"
                 } else {

@@ -648,7 +648,7 @@ fn record<const N: usize>(fields: [(&str, Avro); N]) -> Avro {
     )
 }
 
-fn parquet_rows(ids: &[i64]) -> Vec<u8> {
+pub(in crate::iceberg) fn parquet_rows(ids: &[i64]) -> Vec<u8> {
     parquet_columns("message table { REQUIRED INT64 id = 1; }", &[ids])
 }
 
@@ -727,6 +727,86 @@ async fn compacted_rows(h: &Harness, cookie: &str, revision: &str) -> (usize, Ve
     }
     rows.sort_unstable();
     (files, rows)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_compaction_stages_two_groups_in_one_replacement_snapshot() {
+    use crate::iceberg::{
+        maintenance::compact,
+        manifest_cache::Index,
+        metadata::{TableMetadata, Update},
+    };
+
+    let h = Harness::with_ci_key("iceberg-multi-group").await;
+    let repo = h.server.repositories.values()[0].clone();
+    let id = Uuid::now_v7();
+    let request = serde_json::from_value(create("events")).unwrap();
+    let mut table = TableMetadata::create(repo.id, id, &request, 1_000).unwrap();
+    let path = |name: &str| repo.layout.table_path(&format!("{id}/{name}"));
+    let parquet = bytes::Bytes::from(parquet_rows(&[7]));
+    let mut names = Vec::new();
+    for i in 0..256 {
+        let name = format!("data/{i}.parquet");
+        repo.store.put(&path(&name), parquet.clone()).await.unwrap();
+        names.push(format!("{}/{name}", table.location));
+    }
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), 1, 0, parquet.len() as i64))
+        .collect();
+    let manifest = manifest_bytes(&entries);
+    let list = manifest_list_bytes(
+        &format!("{}/metadata/m.avro", table.location),
+        manifest.len() as i64,
+        0,
+    );
+    repo.store
+        .put(&path("metadata/m.avro"), manifest.into())
+        .await
+        .unwrap();
+    repo.store
+        .put(&path("metadata/list.avro"), list.into())
+        .await
+        .unwrap();
+    table.snapshots.push(
+        serde_json::from_value(json!({
+            "snapshot-id":1, "sequence-number":1, "timestamp-ms":2_000,
+            "manifest-list":format!("{}/metadata/list.avro", table.location),
+            "summary":{"operation":"append"}, "schema-id":0
+        }))
+        .unwrap(),
+    );
+    table.current_snapshot_id = Some(1);
+    table.last_sequence_number = 1;
+
+    let index = Index::open(None).await;
+    let rewrite = compact::updates(&index, &repo, &table, 3_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rewrite.inputs, 256);
+    assert!(!rewrite.backlog);
+    let [
+        Update::AddSnapshot { snapshot },
+        Update::SetSnapshotRef { snapshot_id, .. },
+    ] = rewrite.updates.as_slice()
+    else {
+        panic!("expected one replacement and main ref update")
+    };
+    assert_eq!(snapshot.snapshot_id, *snapshot_id);
+    assert_eq!(snapshot.summary["added-data-files"], "2");
+    assert_eq!(snapshot.summary["total-records"], "256");
+    // Re-plan from the actual staged list and manifest. Both output paths
+    // must survive even though their Parquet payloads are byte-identical.
+    table.current_snapshot_id = Some(*snapshot_id);
+    table.last_sequence_number = snapshot.sequence_number;
+    table.snapshots.push(snapshot.clone());
+    let rewrite = compact::updates(&index, &repo, &table, 4_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rewrite.inputs, 2);
+    h.close().await;
 }
 
 async fn assert_scheduled_compaction(h: Harness) {
