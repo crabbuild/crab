@@ -21,11 +21,8 @@ import {
   defaultDataQuery,
   type QueryRelation,
 } from "./files/previews/data/query";
-import {
-  QueryResults,
-  Schema,
-  useSqlResultView,
-} from "./files/previews/data/workbench";
+import { QueryResults, useSqlResultView } from "./files/previews/data/results";
+import { Schema } from "./files/previews/data/workbench";
 import { dataInput, topLevelColumns, type TableSource } from "./table-rows";
 import { QueryHistory } from "./table-history";
 import { runQuery, type Execution, type Input as Source } from "./table-query";

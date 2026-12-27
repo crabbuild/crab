@@ -1,3 +1,4 @@
+import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
 import { EditRow, type EditTarget } from "./edit";
 import { DatasetValue } from "./media";
 import { useRef, useState } from "react";
@@ -94,6 +95,7 @@ function Distribution({
 }
 
 export function RowsTable({
+  grid,
   edit,
   declared,
   rows,
@@ -107,6 +109,7 @@ export function RowsTable({
   projection,
   sqlSort,
 }: {
+  grid: ReturnType<typeof useGrid>;
   edit?: EditTarget;
   declared?: { name: string; type?: string }[];
   rows: DatasetRow[];
@@ -156,19 +159,25 @@ export function RowsTable({
         aria-label="Dataset table"
         tabIndex={0}
       >
-        <table className="data-grid">
+        <table {...grid.table}>
           <caption className="sr-only">Dataset rows</caption>
           <thead className="[&_th]:align-top">
             <tr>
-              <th className="data-row-number" scope="col">
+              <th
+                style={grid.style(-1)}
+                className="data-row-number"
+                scope="col"
+              >
                 Row
               </th>
-              {columns.map((column) => {
+              {grid.indices.map((i) => {
+                const column = columns[i];
                 const summary = profile?.columns.find((c) => c.name === column);
                 const order = sort?.column === column ? sort : undefined;
                 return (
                   <th
                     key={column}
+                    style={grid.style(i)}
                     scope="col"
                     aria-label={column}
                     aria-sort={
@@ -232,6 +241,7 @@ export function RowsTable({
                         {declared?.find((c) => c.name === column)?.type}
                       </div>
                     )}
+                    {grid.handle(i)}
                   </th>
                 );
               })}
@@ -257,15 +267,24 @@ export function RowsTable({
                     {(row_idx + 1).toLocaleString()} <EyeIcon />
                   </Button>
                 </th>
-                {columns.map((column) => (
-                  <td key={column}>
-                    {!Object.hasOwn(row, column)
-                      ? "—"
-                      : row[column] === null
-                        ? "NULL"
-                        : displayCell(row[column])}
-                  </td>
-                ))}
+                {grid.indices.map((i, pos) => {
+                  const column = columns[i];
+                  return (
+                    <GridCell
+                      key={column}
+                      style={grid.style(i)}
+                      first={pos === 0 && row_idx === rows[0].row_idx}
+                      value={row[column]}
+                      text={
+                        !Object.hasOwn(row, column)
+                          ? "—"
+                          : row[column] === null
+                            ? "NULL"
+                            : displayCell(row[column])
+                      }
+                    />
+                  );
+                })}
               </tr>
             ))}
           </tbody>

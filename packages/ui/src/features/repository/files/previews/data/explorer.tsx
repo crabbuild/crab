@@ -1,3 +1,4 @@
+import { GridCell, useGrid } from "./grid-controls";
 import { formatCount } from "@/lib/format";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -52,6 +53,7 @@ export function useTableRows(
   data?: TableData,
   initial?: { search?: string; sort?: Sort },
 ) {
+  const grid = useGrid(data?.columns ?? []);
   const [query, setQuery] = useState(initial?.search ?? "");
   const [page, setPage] = useState(0);
   const [sort, setSort] = useState<Sort | undefined>(initial?.sort);
@@ -73,6 +75,7 @@ export function useTableRows(
     [ordered, query],
   );
   return {
+    grid,
     query,
     setQuery(value: string) {
       setQuery(value);
@@ -100,7 +103,9 @@ export function DataExplorer({
   name,
   state,
   children,
+  server,
 }: {
+  server?: boolean;
   data: TableData;
   name: string;
   state: TableRows;
@@ -116,7 +121,7 @@ export function DataExplorer({
     );
   return (
     <section className="data-explorer" aria-label={`${name} data explorer`}>
-      <header className="data-explorer-toolbar">
+      <header className="data-explorer-toolbar" data-searching={searching}>
         <InputGroup className="data-search">
           <InputGroupInput
             ref={search}
@@ -144,28 +149,34 @@ export function DataExplorer({
             </InputGroupAddon>
           )}
         </InputGroup>
-        <span className="muted text-sm tabular-nums" role="status">
-          {searching && `${filtered.length.toLocaleString()} matching · `}
-          {data.rows.length.toLocaleString()} loaded
-          {data.totalRows !== data.rows.length
-            ? ` · ${data.totalRows.toLocaleString()} total`
-            : ""}
-          {" · "}
-          {formatCount(data.columns.length, "column")}
-        </span>
+        <div className="grid-summary flex flex-wrap items-center justify-between gap-2">
+          <span className="muted text-sm tabular-nums" role="status">
+            {searching && `${filtered.length.toLocaleString()} matching · `}
+            {data.rows.length.toLocaleString()} loaded
+            {data.totalRows !== data.rows.length
+              ? ` · ${data.totalRows.toLocaleString()} total`
+              : ""}
+            {" · "}
+            {formatCount(data.columns.length, "column")}
+          </span>
+          {!children && state.grid.tools}
+        </div>
       </header>
       {searching && !filtered.length ? (
         <p className="m-0 px-3 py-6 text-center text-sm text-muted-foreground">
           No loaded rows match this search.
         </p>
       ) : (
-        (children ?? <TableGrid data={data} name={name} state={state} />)
+        (children ?? (
+          <TableGrid data={data} name={name} state={state} server={server} />
+        ))
       )}
     </section>
   );
 }
 
 function TableGrid({
+  server,
   data,
   name,
   state,
@@ -173,8 +184,9 @@ function TableGrid({
   data: TableData;
   name: string;
   state: TableRows;
+  server?: boolean;
 }) {
-  const { sort, setSort, page, setPage, filtered, searching } = state;
+  const { grid, sort, setSort, page, setPage, filtered, searching } = state;
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const current = Math.min(page, pages - 1);
   const start = current * PAGE_SIZE;
@@ -188,47 +200,57 @@ function TableGrid({
   return (
     <>
       <div className="data-grid-scroll" tabIndex={0}>
-        <table className="data-grid">
+        <table {...grid.table}>
           <caption className="sr-only">{name}</caption>
           <thead>
             <tr>
-              <th className="data-row-number" scope="col">
+              <th
+                style={grid.style(-1)}
+                className="data-row-number"
+                scope="col"
+              >
                 #
               </th>
-              {data.columns.map((column, columnIndex) => (
-                <th
-                  aria-sort={
-                    sort?.column === columnIndex ? sort.direction : "none"
-                  }
-                  key={`${column}:${columnIndex}`}
-                  scope="col"
-                >
-                  <Button
-                    className="data-sort"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      setSort((current) => ({
-                        column: columnIndex,
-                        direction:
-                          current?.column === columnIndex &&
-                          current.direction === "ascending"
-                            ? "descending"
-                            : "ascending",
-                      }));
-                      setPage(0);
-                    }}
+              {grid.indices.map((columnIndex) => {
+                const column = data.columns[columnIndex];
+                return (
+                  <th
+                    style={grid.style(columnIndex)}
+                    aria-label={column}
+                    aria-sort={
+                      sort?.column === columnIndex ? sort.direction : "none"
+                    }
+                    key={`${column}:${columnIndex}`}
+                    scope="col"
                   >
-                    <span title={column}>{column}</span>
-                    {sort?.column === columnIndex &&
-                      (sort.direction === "ascending" ? (
-                        <SortAscIcon data-icon="inline-end" />
-                      ) : (
-                        <SortDescIcon data-icon="inline-end" />
-                      ))}
-                  </Button>
-                </th>
-              ))}
+                    <Button
+                      className="data-sort"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setSort((current) => ({
+                          column: columnIndex,
+                          direction:
+                            current?.column === columnIndex &&
+                            current.direction === "ascending"
+                              ? "descending"
+                              : "ascending",
+                        }));
+                        setPage(0);
+                      }}
+                    >
+                      <span title={column}>{column}</span>
+                      {sort?.column === columnIndex &&
+                        (sort.direction === "ascending" ? (
+                          <SortAscIcon data-icon="inline-end" />
+                        ) : (
+                          <SortDescIcon data-icon="inline-end" />
+                        ))}
+                    </Button>
+                    {grid.handle(columnIndex)}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>
@@ -237,13 +259,20 @@ function TableGrid({
                 <th className="data-row-number" scope="row">
                   {start + rowIndex + 1}
                 </th>
-                {data.columns.map((column, columnIndex) => (
-                  <td
-                    key={`${column}:${columnIndex}`}
-                    title={displayCell(row[columnIndex])}
-                  >
-                    {displayCell(row[columnIndex])}
-                  </td>
+                {grid.indices.map((i, pos) => (
+                  <GridCell
+                    key={i}
+                    first={pos === 0 && rowIndex === 0}
+                    style={grid.style(i)}
+                    value={row[i]}
+                    text={
+                      server &&
+                      typeof row[i] === "number" &&
+                      Number.isInteger(row[i])
+                        ? row[i].toLocaleString()
+                        : undefined
+                    }
+                  />
                 ))}
               </tr>
             ))}

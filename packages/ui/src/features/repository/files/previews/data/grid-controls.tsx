@@ -1,0 +1,332 @@
+import {
+  useCallback,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+} from "react";
+import {
+  ColumnsIcon,
+  PinIcon,
+  CopyIcon,
+  CheckIcon,
+} from "@primer/octicons-react";
+import { Button } from "@/components/ui/button";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { Checkbox } from "@/components/ui/checkbox";
+import { displayCell } from "../model";
+
+export function useGrid(columns: string[], gutter = 52) {
+  const [hidden, setHidden] = useState<number[]>([]);
+  const [pins, setPins] = useState<number[]>([]);
+  const [widths, setWidths] = useState<Record<number, number>>({});
+  const [compact, setCompact] = useState(false);
+  const [schema, setSchema] = useState(columns);
+  // Column positions are local to this result. Never hide a new field by accident.
+  if (
+    schema !== columns &&
+    (schema.length !== columns.length ||
+      schema.some((v, i) => v !== columns[i]))
+  ) {
+    setSchema(columns);
+    setHidden([]);
+    setPins([]);
+    setWidths({});
+  }
+  const visible = columns.map((_, i) => i).filter((i) => !hidden.includes(i));
+  const pinned = pins.filter((i) => visible.includes(i));
+  const indices = [...pinned, ...visible.filter((i) => !pinned.includes(i))];
+  const fixed = !!pinned.length || !!Object.keys(widths).length;
+  const [room, setRoom] = useState(0);
+  const measure = useCallback((table: HTMLTableElement | null) => {
+    const scroll = table?.parentElement;
+    if (!scroll) return;
+    const update = () => setRoom(scroll.clientWidth);
+    const observer = new ResizeObserver(update);
+    observer.observe(scroll);
+    update();
+    return () => observer.disconnect();
+  }, []);
+  const flexible = indices.filter((i) => !widths[i]);
+  const available = indices.reduce(
+    (n, i) => n - (widths[i] ?? 0),
+    room - gutter,
+  );
+  const share = Math.floor(available / Math.max(1, flexible.length));
+  const width = (i: number) =>
+    widths[i] ??
+    Math.max(100, share, Math.min(320, columns[i].length * 8 + 38));
+  const offsets = new Map<number, number>();
+  let total = gutter;
+  // Keep at least one scrollable value reachable when a pinned grid narrows.
+  for (const i of indices) {
+    if (pinned.includes(i) && total + width(i) <= room - 96)
+      offsets.set(i, total);
+    total += width(i);
+  }
+  const inset =
+    gutter + pinned.reduce((v, id) => v + (offsets.has(id) ? width(id) : 0), 0);
+  const table = {
+    ref: fixed ? measure : undefined,
+    className: "data-grid adjustable-grid" + (compact ? " compact-grid" : ""),
+    style: fixed
+      ? { width: total, minWidth: 0, tableLayout: "fixed" as const }
+      : undefined,
+  };
+  function style(i: number): CSSProperties | undefined {
+    if (!fixed) return;
+    if (i === -1) return { width: gutter };
+    const left = offsets.get(i);
+    return {
+      width: width(i),
+      left,
+      position: left === undefined ? undefined : "sticky",
+      scrollMarginLeft: total > room ? inset : undefined,
+    };
+  }
+  const drag = useRef<{ x: number; width: number }>(null);
+  function resize(i: number, next: number) {
+    setWidths((current) => ({
+      ...current,
+      [i]: Math.max(100, Math.min(640, Math.round(next))),
+    }));
+  }
+  function handle(i: number) {
+    return (
+      <span
+        role="separator"
+        tabIndex={0}
+        aria-label={"Resize " + columns[i]}
+        aria-orientation="vertical"
+        aria-valuemin={100}
+        aria-valuemax={640}
+        aria-valuenow={width(i)}
+        className="grid-resize"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const cell = e.currentTarget.parentElement!;
+          drag.current = { x: e.clientX, width: cell.offsetWidth };
+          if (!fixed)
+            setWidths(
+              Object.fromEntries(
+                indices.map((id, k) => [
+                  id,
+                  cell.parentElement!.children[k + 1].getBoundingClientRect()
+                    .width,
+                ]),
+              ),
+            );
+        }}
+        onPointerMove={(e) => {
+          if (drag.current && e.currentTarget.hasPointerCapture(e.pointerId))
+            resize(i, drag.current.width + e.clientX - drag.current.x);
+        }}
+        onLostPointerCapture={() => {
+          drag.current = null;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            e.preventDefault();
+            resize(
+              i,
+              e.currentTarget.parentElement!.offsetWidth +
+                (e.key === "ArrowLeft" ? -16 : 16),
+            );
+          }
+        }}
+        onDoubleClick={() =>
+          setWidths((current) => {
+            const next = { ...current };
+            delete next[i];
+            return next;
+          })
+        }
+      />
+    );
+  }
+  const tools = (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          size="sm"
+          variant="outline"
+          aria-label="Grid settings"
+          title="Grid settings"
+        >
+          <ColumnsIcon />
+          Grid
+          {hidden.length > 0
+            ? " · " + visible.length + "/" + columns.length
+            : ""}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        aria-label="Grid settings"
+        align="end"
+        collisionPadding={12}
+        className="w-80 max-w-[calc(100vw-1.5rem)] max-h-(--radix-popover-content-available-height) overflow-auto p-3"
+      >
+        <div className="flex items-center justify-between">
+          <strong className="text-sm">Table layout</strong>
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              setHidden([]);
+              setPins([]);
+              setWidths({});
+              setCompact(false);
+            }}
+          >
+            Reset layout
+          </Button>
+        </div>
+        <label className="flex items-center gap-2 text-sm">
+          <Checkbox
+            checked={compact}
+            onCheckedChange={(v) => setCompact(v === true)}
+          />
+          Compact rows
+        </label>
+        <div className="border-t pt-2">
+          <div className="mb-1 flex justify-between text-xs text-muted-foreground">
+            <span>Visible columns</span>
+            <span>Pin left</span>
+          </div>
+          {columns.map((name, i) => (
+            <div key={i} className="flex items-center justify-between gap-2">
+              <label className="flex min-w-0 items-center gap-2 text-sm wrap-anywhere">
+                <Checkbox
+                  checked={!hidden.includes(i)}
+                  disabled={visible.length === 1 && visible[0] === i}
+                  onCheckedChange={(v) =>
+                    setHidden(
+                      v ? hidden.filter((id) => id !== i) : [...hidden, i],
+                    )
+                  }
+                />
+                {name || "Column " + (i + 1)}
+              </label>
+              <Button
+                variant={pins.includes(i) ? "secondary" : "ghost"}
+                size="icon-sm"
+                disabled={hidden.includes(i)}
+                aria-pressed={pins.includes(i)}
+                aria-label={"Pin " + name}
+                onClick={() =>
+                  setPins(
+                    pins.includes(i)
+                      ? pins.filter((id) => id !== i)
+                      : [...pins, i],
+                  )
+                }
+              >
+                <PinIcon />
+              </Button>
+            </div>
+          ))}
+        </div>
+        <p className="m-0 text-xs text-muted-foreground">
+          Drag column edges to resize. Select a cell to copy. Pins stay left
+          while space allows. Hidden fields stay in charts and downloads.
+        </p>
+      </PopoverContent>
+    </Popover>
+  );
+  return { tools, table, indices, style, handle };
+}
+
+export function GridCell({
+  value,
+  text = displayCell(value),
+  style,
+  first,
+}: {
+  value: unknown;
+  text?: string;
+  style?: CSSProperties;
+  first: boolean;
+}) {
+  const [status, setStatus] = useState<"Copy" | "Copied" | "Copy failed">();
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(
+        value == null ? text : displayCell(value),
+      );
+      setStatus("Copied");
+    } catch {
+      setStatus("Copy failed");
+    }
+  }
+  function navigate(e: KeyboardEvent<HTMLTableCellElement>) {
+    if (
+      e.key === "Enter" ||
+      ((e.metaKey || e.ctrlKey) &&
+        e.key === "c" &&
+        !window.getSelection()?.toString())
+    ) {
+      e.preventDefault();
+      void copy();
+      return;
+    }
+    const cell = e.currentTarget;
+    const row = cell.parentElement as HTMLTableRowElement;
+    const target =
+      e.key === "ArrowLeft"
+        ? cell.previousElementSibling
+        : e.key === "ArrowRight"
+          ? cell.nextElementSibling
+          : e.key === "ArrowUp"
+            ? row.previousElementSibling?.children[cell.cellIndex]
+            : e.key === "ArrowDown"
+              ? row.nextElementSibling?.children[cell.cellIndex]
+              : null;
+    if (target instanceof HTMLTableCellElement && target.tagName === "TD") {
+      e.preventDefault();
+      target.focus();
+    }
+  }
+  return (
+    <td
+      style={style}
+      title={text}
+      tabIndex={first ? 0 : -1}
+      aria-label={text}
+      onKeyDown={navigate}
+      onFocus={() => setStatus("Copy")}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setStatus(undefined);
+      }}
+    >
+      {text}
+      {status && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label="Copy cell"
+          title="Copy cell"
+          className="grid-copy"
+          onClick={copy}
+        >
+          {status === "Copy" ? (
+            <CopyIcon />
+          ) : status === "Copied" ? (
+            <CheckIcon />
+          ) : (
+            "!"
+          )}
+          {status !== "Copy" && (
+            <span role="status" className="sr-only">
+              {status}
+            </span>
+          )}
+        </button>
+      )}
+    </td>
+  );
+}

@@ -5779,6 +5779,9 @@ test("Data Studio copies runnable private split examples at the selected commit"
     });
   });
   await page.goto("/team/project/datasets/main");
+  const controls = page.getByRole("button", { name: "Dataset controls" });
+  await expect(controls).toHaveAttribute("aria-expanded", "false");
+  await controls.click();
   await page.getByRole("button", { name: "New issue for dataset" }).click();
   const description = page.getByRole("textbox", { name: "Add a description" });
   await expect(description).toHaveValue(
@@ -13532,4 +13535,252 @@ test("native Actions names the run that holds or replaced a concurrency group", 
   ).toBeVisible();
   await page.getByRole("link", { name: "a newer run" }).click();
   await expect(page).toHaveURL(new RegExp(id));
+});
+
+test("Data Studio server charts share, sort and download loaded rows without a second scan", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const base = { commit: oid, config: "default", split: "train" };
+  let scans = 0;
+  const records = [
+    { site: "Harbour", n: "12", id: "9007199254740993" },
+    { site: "Reef", n: "7", id: "9007199254740994" },
+    { site: "Harbour", n: "8", id: "9007199254740995" },
+  ];
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...base, viewer: true, files: [], sharded: true }],
+        },
+      });
+    expect(url.pathname).toMatch(/\/sql$/);
+    scans++;
+    expect(url.searchParams.get("rev")).toBe(oid);
+    return route.fulfill({
+      json: {
+        ...base,
+        rows: url.searchParams.get("query")?.includes("LIMIT 0") ? [] : records,
+        source_rows: 3000,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main?panel=sql");
+  const work = page.getByRole("region", { name: "SQL workbench", exact: true });
+  const button = (name: string) =>
+    work.getByRole("button", { name, exact: true });
+  const editor = work.getByRole("textbox", { name: "Server SQL" });
+  await editor.fill("SELECT site,n,id FROM data LIMIT 3");
+  await button("Run on server").click();
+  await work.getByRole("searchbox", { name: "Search rows" }).fill("Harbour");
+  await work
+    .getByRole("columnheader", { name: "n", exact: true })
+    .getByRole("button")
+    .click();
+  await button("Chart").click();
+  await work.getByText("Chart data", { exact: true }).click();
+  await expect(work.getByRole("row", { name: "Harbour 20 2" })).toBeVisible();
+  const file = page.waitForEvent("download");
+  await button("Download query result as JSON").click();
+  await page.getByRole("menuitem", { name: "Filtered rows · 2" }).click();
+  expect(JSON.parse(await readFile(await (await file).path(), "utf8"))).toEqual(
+    [records[2], records[0]],
+  );
+  await button("Copy view").click();
+  await page.getByRole("button", { name: "Copy link" }).click();
+  const href = await page.evaluate(() => navigator.clipboard.readText());
+  expect(new URL(href).searchParams.get("engine")).toBe("server");
+  await page.keyboard.press("Escape");
+  await button("Views").click();
+  await page.getByLabel("View name").fill("Harbour sum");
+  await page.getByRole("button", { name: "Save view" }).click();
+  await expect(page.getByRole("link", { name: /Harbour sum/ })).toHaveAttribute(
+    "href",
+    new URL(href).pathname + new URL(href).search,
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(href);
+  await expect(editor).toHaveValue("SELECT site,n,id FROM data LIMIT 3");
+  expect(scans).toBe(1);
+  await button("Run on server").click();
+  await work.getByText("Chart data", { exact: true }).click();
+  await expect(work.getByRole("row", { name: "Harbour 20 2" })).toBeVisible();
+  const source = await work
+    .getByText("3,000 source rows · Crab Server")
+    .boundingBox();
+  const search = await work
+    .getByRole("searchbox", { name: "Search rows" })
+    .boundingBox();
+  expect(source!.y + source!.height).toBeLessThanOrEqual(search!.y);
+  expect(scans).toBe(2);
+  await editor.fill("SELECT * FROM data LIMIT 0");
+  await button("Run on server").click();
+  await expect(work.getByText("The query returned no rows.")).toBeVisible();
+});
+
+test("Data Studio mobile grid resizes, pins, hides and copies cells in full screen", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeSurvey(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(
+    "/team/project/datasets/main?config=survey&split=train&panel=sql",
+  );
+  const work = page.getByRole("region", { name: "SQL workbench", exact: true });
+  const button = (name: string) =>
+    work.getByRole("button", { name, exact: true });
+  const table = work.getByRole("table", { name: "Query results" });
+  const cell = table.getByRole("cell", { name: "Reef", exact: true });
+  await expect(cell).toBeVisible();
+  expect((await table.getByRole("cell").first().boundingBox())!.y).toBeLessThan(
+    844,
+  );
+  await page.getByRole("button", { name: "Dataset controls" }).click();
+  await expect(
+    page.getByRole("combobox", { name: "Split", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Dataset controls" }).click();
+  const height = async () =>
+    (await work.locator(".sql-editor").boundingBox())!.height;
+  const compact = await height();
+  await button("Expand SQL editor").click();
+  expect(await height()).toBeGreaterThan(compact);
+  await button("Compact SQL editor").click();
+  await button("Full screen results").click();
+  await expect(button("Exit full screen")).toBeVisible();
+  await button("Grid settings").click();
+  await page.getByRole("checkbox", { name: "Compact rows" }).click();
+  await page.getByRole("checkbox", { name: "period", exact: true }).click();
+  await page.getByRole("button", { name: "Pin sightings" }).click();
+  await page.keyboard.press("Escape");
+  await expect(table.getByRole("columnheader", { name: "period" })).toHaveCount(
+    0,
+  );
+  const pinned = table.getByRole("columnheader", { name: "sightings" });
+  const before = (await pinned.boundingBox())!;
+  await table
+    .getByRole("separator", { name: "Resize sightings" })
+    .press("ArrowRight");
+  expect((await pinned.boundingBox())!.width).toBeGreaterThan(before.width);
+  await cell.click();
+  await cell.getByRole("button", { name: "Copy cell" }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    "Reef",
+  );
+  await page.keyboard.press("Escape");
+  await expect(button("Full screen results")).toBeFocused();
+  await expect(table.getByRole("columnheader", { name: "period" })).toHaveCount(
+    0,
+  );
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const schema = work.getByRole("button", { name: /^Schema/ });
+  await schema.click();
+  await expect(schema).toHaveAttribute("aria-expanded", "false");
+  await button("Full screen results").click();
+  expect(
+    (await work.getByRole("dialog", { name: "SQL results" }).boundingBox())!
+      .width,
+  ).toBe(1280);
+  await button("Exit full screen").click();
+});
+
+test("Data Studio Rows shares a chart page and manages favorite views in folders", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeSurvey(page, true);
+  const base = { commit: oid, config: "survey", split: "train" };
+  const reads: number[] = [];
+  await page.route(/datasets\/(index|profile|rows)\?/, (route) => {
+    const url = new URL(route.request().url());
+    if (!url.pathname.endsWith("/rows"))
+      return route.fulfill({
+        json: {
+          ...base,
+          state: "ready",
+          rows: 30,
+          columns: url.pathname.endsWith("/profile") ? [] : undefined,
+        },
+      });
+    const offset = Number(url.searchParams.get("offset"));
+    reads.push(offset);
+    return route.fulfill({
+      json: {
+        ...base,
+        next_offset: offset ? null : 25,
+        rows: [
+          {
+            row_idx: offset,
+            row: { site: offset ? "Harbour" : "Reef", n: 12 },
+          },
+        ],
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main?config=survey&split=train");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await expect(page.getByRole("cell", { name: "Reef" })).toBeVisible();
+  await button("Next page").click();
+  await expect(page.getByRole("cell", { name: "Harbour" })).toBeVisible();
+  await button("Charts").click();
+  await chooseSelectOption(page.getByRole("combobox", { name: "Chart type" }), {
+    label: "Bar chart",
+  });
+  await button("Copy view").click();
+  await button("Copy link").click();
+  const href = new URL(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(href.searchParams.get("offset")).toBe("25");
+  await page.keyboard.press("Escape");
+  await button("Views").click();
+  await page.getByLabel("View name", { exact: true }).fill("Harbour chart");
+  await button("Save view").click();
+  await button("Manage Harbour chart").click();
+  await button("Duplicate").click();
+  await button("Create copy").click();
+  await button("Manage Harbour chart copy").click();
+  await button("Rename / move").click();
+  await page.getByLabel("New view name").fill("Review");
+  await page.getByLabel("Folder", { exact: true }).fill("Reports");
+  await button("Save changes").click();
+  await button("Favorite Review").click();
+  await page
+    .getByRole("searchbox", { name: "Search saved views" })
+    .fill("reports");
+  await expect(page.getByRole("link", { name: /Harbour chart/ })).toHaveCount(
+    0,
+  );
+  await expect(page.getByRole("link", { name: /Review/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await button("Table").click();
+  await button("Views").click();
+  await button("Manage Review").click();
+  await button("Update").click();
+  await button("Update view").click();
+  await expect(
+    page.getByRole("link", { name: "Review", exact: true }),
+  ).not.toHaveAttribute("href", /chart=/);
+  expect(reads).toEqual([0, 25]);
+  await page.goto(href.href);
+  await page.getByText("Chart data", { exact: true }).click();
+  await expect(
+    page.getByRole("region", { name: "Chart values" }),
+  ).toContainText("Harbour");
+  expect(reads).toEqual([0, 25, 25]);
+  href.searchParams.set("y", "removed");
+  await page.goto(href.href);
+  await expect(
+    page.getByText(/Shared chart settings are unavailable/),
+  ).toBeVisible();
+  await expect(page.getByRole("cell", { name: "Harbour" })).toBeVisible();
 });

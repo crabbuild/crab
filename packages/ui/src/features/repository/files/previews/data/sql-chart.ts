@@ -46,25 +46,77 @@ export function sqlChart(
   return { columns: names, rows: mapped, settings };
 }
 
-export function readChartParams(
+export function readChartSelection(
   params: URLSearchParams,
-): ChartParams | undefined {
+): ChartSelection | undefined {
   const kind = params.get("chart");
-  const sql = params.get("sql");
-  if (!kind || !sql || !Object.hasOwn(chartLabels, kind)) return;
+  if (!kind || !Object.hasOwn(chartLabels, kind)) return;
   const aggregate = params.get("aggregate") ?? undefined;
   if (aggregate !== undefined && !Object.hasOwn(aggregateLabels, aggregate))
     return;
+  return {
+    kind: kind as ChartKind,
+    aggregate: aggregate as AggregateKind | undefined,
+    x: params.get("x") ?? undefined,
+    y: params.get("y") ?? undefined,
+    group: params.get("group") ?? undefined,
+  };
+}
+
+export function matchesChart(
+  selection: ChartSelection,
+  settings: ReturnType<typeof chartSettings>,
+) {
+  const { kind, x, y, group, aggregate } = selection;
+  if (!kind) return false;
+  const { eligible, xOptions, current } = settings;
+  // Check the roles against the filtered result. Never substitute another axis
+  // or silently change an aggregate when a shared column is unavailable.
+  if (
+    x !== current.x ||
+    y !== current.y ||
+    group !== current.group ||
+    aggregate !== current.aggregate
+  )
+    return false;
+  const rowAxis = (kind === "line" || kind === "area") && x === "__row__";
+  const allRows = kind === "box" && x === "__none__";
+  if (
+    kind !== "missing" &&
+    !rowAxis &&
+    !allRows &&
+    (!x || !xOptions.includes(x))
+  )
+    return false;
+  const values = kind === "heatmap" ? eligible.categories : eligible.numeric;
+  const needsY =
+    kind !== "missing" && kind !== "categories" && kind !== "distribution";
+  if (
+    needsY &&
+    !(kind === "pie" && y === "__none__") &&
+    (!y || !values.includes(y))
+  )
+    return false;
+  const groups = kind === "heatmap" ? eligible.numeric : eligible.categories;
+  if (group !== undefined && group !== "__none__" && !groups.includes(group))
+    return false;
+  return true;
+}
+
+export function readChartParams(
+  params: URLSearchParams,
+): ChartParams | undefined {
+  const sql = params.get("sql");
+  const selection = readChartSelection(params);
+  if (!sql || !selection?.kind) return;
+  const { kind: chart, ...axes } = selection;
   const sort = params.get("sort") ?? undefined;
   const desc = params.get("desc") ?? undefined;
   if (desc !== undefined && (desc !== "1" || !sort)) return;
   return {
     sql,
-    chart: kind as ChartKind,
-    aggregate: aggregate as AggregateKind | undefined,
-    x: params.get("x") ?? undefined,
-    y: params.get("y") ?? undefined,
-    group: params.get("group") ?? undefined,
+    chart,
+    ...axes,
     search: params.get("search") ?? undefined,
     sort,
     desc,
@@ -82,38 +134,7 @@ export function sharedChart(
     matchingRows(data.rows, search ?? ""),
     selection,
   );
-  const { eligible, xOptions, current } = settings;
-  // Check the roles against the filtered result. Never substitute another axis
-  // or silently change an aggregate when a shared column is unavailable.
-  if (
-    !rows.length ||
-    x !== current.x ||
-    y !== current.y ||
-    group !== current.group ||
-    aggregate !== current.aggregate
-  )
-    return;
-  const rowAxis = (kind === "line" || kind === "area") && x === "__row__";
-  const allRows = kind === "box" && x === "__none__";
-  if (
-    kind !== "missing" &&
-    !rowAxis &&
-    !allRows &&
-    (!x || !xOptions.includes(x))
-  )
-    return;
-  const values = kind === "heatmap" ? eligible.categories : eligible.numeric;
-  const needsY =
-    kind !== "missing" && kind !== "categories" && kind !== "distribution";
-  if (
-    needsY &&
-    !(kind === "pie" && y === "__none__") &&
-    (!y || !values.includes(y))
-  )
-    return;
-  const groups = kind === "heatmap" ? eligible.numeric : eligible.categories;
-  if (group !== undefined && group !== "__none__" && !groups.includes(group))
-    return;
+  if (!rows.length || !matchesChart(selection, settings)) return;
   if (sort === undefined) return { selection, search };
   const column = columns.indexOf(sort);
   if (column < 0) return;

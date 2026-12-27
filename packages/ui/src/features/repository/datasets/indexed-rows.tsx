@@ -1,9 +1,14 @@
+import { useGrid } from "../files/previews/data/grid-controls";
 import { Exports } from "./exports";
 import type { EditTarget } from "./edit";
 import { FilterForm, IntegerFilterForm } from "./filter-form";
 import { ServerSql } from "./sql";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
+import {
+  matchesChart,
+  readChartSelection,
+} from "../files/previews/data/sql-chart";
 import { RowsTable } from "./grid";
 import {
   OPERATORS,
@@ -38,7 +43,11 @@ import {
   XIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useId, useMemo, useState } from "react";
-import type { ChartSelection, DatasetRow } from "./chart-data";
+import {
+  chartSettings,
+  type ChartSelection,
+  type DatasetRow,
+} from "./chart-data";
 import type { FilterSeed } from "./model";
 import {
   IndexPreparing,
@@ -117,9 +126,12 @@ function RowBrowser({
       ? row - 1
       : undefined;
   });
-  const [offsets, setOffsets] = useState<Position[]>(
-    initial === undefined ? FIRST_PAGE : [{ offset: String(initial) }],
-  );
+  const [offsets, setOffsets] = useState<Position[]>(() => {
+    const offset = params.has("chart") ? Number(params.get("offset")) : 0;
+    if (Number.isSafeInteger(offset) && offset > 0 && offset < index.rows)
+      return [{ offset: String(offset) }];
+    return initial === undefined ? FIRST_PAGE : [{ offset: String(initial) }];
+  });
   const [projected, setProjected] = useState(() => {
     const ids = params.get("columns")?.split(",").map(Number);
     if (
@@ -134,8 +146,9 @@ function RowBrowser({
   );
   const [searchError, setSearchError] = useState("");
   const [filterOpen, setFilterOpen] = useState(!!seed);
-  const [view, setView] = useState<"table" | "charts">("table");
-  const [chart, setChart] = useState<ChartSelection>({});
+  const [requested, setView] = useState<"table" | "charts">();
+  const [incoming] = useState(() => readChartSelection(params));
+  const [chart, setChart] = useState<ChartSelection>(incoming ?? {});
   const searchHelp = useId();
   const filterControls = useId();
   const { action, ...predicate } = rowRequest(selection, sort);
@@ -189,6 +202,31 @@ function RowBrowser({
     () => columns.slice(0, MAX_COLUMNS),
     [columns],
   );
+  const grid = useGrid(visibleColumns, 88);
+  const settings = useMemo(
+    () =>
+      (requested === "charts" || (!requested && incoming)) && page
+        ? chartSettings(page.rows, visibleColumns, chart)
+        : undefined,
+    [requested, incoming, page, visibleColumns, chart],
+  );
+  const invalid =
+    !requested &&
+    params.has("chart") &&
+    !!page &&
+    (!incoming ||
+      !settings ||
+      !page.rows.length ||
+      !matchesChart(incoming, settings));
+  const view = requested ?? (incoming && !invalid ? "charts" : "table");
+  const activeChart =
+    view === "charts" && page?.rows.length ? settings?.current : undefined;
+  // Shard cursors expire. A pinned chart can seek to its first source row instead.
+  const position = offsets.at(-1)!;
+  const offset =
+    "offset" in position
+      ? position.offset
+      : String(page?.rows[0]?.row_idx ?? 0);
   const nextPage = page?.next_cursor
     ? { cursor: page.next_cursor }
     : page?.next_offset != null && !index.sharded
@@ -230,6 +268,7 @@ function RowBrowser({
     sort: sort?.column,
     desc: sort?.descending ? "1" : undefined,
     columns: projection,
+    offset: activeChart && offset !== "0" ? offset : undefined,
   };
   return (
     <section className="min-w-0 rounded-lg border" aria-label="Indexed rows">
@@ -244,7 +283,10 @@ function RowBrowser({
             spacing={0}
             value={view}
             onValueChange={(value) => {
-              if (value === "table" || value === "charts") setView(value);
+              if (value === "table" || value === "charts") {
+                if (invalid) setChart({});
+                setView(value);
+              }
             }}
           >
             <ToggleGroupItem
@@ -364,7 +406,25 @@ function RowBrowser({
               <FilterIcon /> Filter
             </Button>
           )}
-          <ViewTools view={studio} params={viewParams} />
+          {view === "table" && visibleColumns.length > 0 && grid.tools}
+          <ViewTools
+            view={studio}
+            params={viewParams}
+            chart={
+              activeChart
+                ? {
+                    chart: activeChart.kind,
+                    x: activeChart.x,
+                    y: activeChart.y,
+                    group: activeChart.group,
+                    aggregate: activeChart.aggregate,
+                    search: viewParams.search,
+                    sort: viewParams.sort,
+                    desc: viewParams.desc,
+                  }
+                : undefined
+            }
+          />
           {index.converted_parquet && (
             <Button asChild size="sm" variant="outline">
               <a
@@ -505,6 +565,12 @@ function RowBrowser({
           </Button>
         </div>
       )}
+      {invalid && (
+        <p className="m-0 border-b bg-muted p-3 text-sm" role="status">
+          Shared chart settings are unavailable for these rows. Showing the
+          table.
+        </p>
+      )}
       {profile && view === "table" && (
         <p className="m-0 border-b px-3 py-2 text-xs text-muted-foreground">
           Column summaries · full split
@@ -531,12 +597,17 @@ function RowBrowser({
                       rows={page.rows}
                       columns={visibleColumns}
                       page={offsets.length}
+                      settings={settings}
                       selection={chart}
-                      onChange={setChart}
+                      onChange={(next) => {
+                        setView("charts");
+                        setChart(next);
+                      }}
                     />
                   </Suspense>
                 ) : (
                   <RowsTable
+                    grid={grid}
                     edit={edit}
                     rows={page.rows}
                     columns={visibleColumns}

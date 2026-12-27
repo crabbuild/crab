@@ -132,6 +132,43 @@ To check a retry after an interrupted transfer, run the
 npm run test:browser -- repository.e2e.ts --grep 'folder upload'
 ```
 
+## Data Studio
+
+On a phone, open **Dataset controls** to switch revisions, browse files or
+review dataset details. **Expand SQL editor** gives a longer query more room.
+Use **Full screen results** to focus on a table or chart. Press Escape to
+return without losing your search, page or column layout.
+
+### Explore rows
+
+Choose **Grid** in Rows or a SQL result to pin columns, hide fields or use
+compact rows. Pins stay left while space allows. Drag a header edge to resize
+it, or focus the edge and press Left or Right. Select a cell and use its copy
+button, or move between cells with the arrow keys and press Enter to copy.
+Layout changes are local. Hidden columns still participate in searches,
+charts and downloads. **Columns to read** changes the request to the server.
+
+In **Rows → Charts**, choose **Copy view** or **Views** to pin the chart,
+current page, read columns, filters and sort order. Review search and filter
+values before sharing. Charts describe the displayed page. Sharded charts
+use a source row offset because continuation tokens expire.
+
+### Manage saved views
+
+**Views** stores named links in this browser for the current account and
+repository. Star a favorite to move it to the top. Search by name or folder.
+Open the menu beside a view to rename it, assign a folder, duplicate it,
+replace its link with the current view or delete it.
+
+### Compare revisions
+
+Open **Lineage, quality and releases**, select a revision and choose
+**Changed fields only**. The same comparison is available in **Dataset
+changes** on a pull request. Missing rates combine null and absent values.
+The delta is in percentage points. Distribution changes compare histogram
+bins and top-value shares. Partial profiles leave uncovered fields unknown.
+Follow a field's **Base** or **Selected** link to inspect its pinned profile.
+
 ## SQL workbench
 
 | Format | Browser read |
@@ -169,12 +206,17 @@ With a search active, **CSV** and **JSON** let you download the filtered rows
 or all loaded rows in table order. With no search, both download all loaded
 rows directly. The result header flags queries capped at 1,000 rows.
 
-### Share a Browser SQL chart
+For **Server SQL**, run a query explicitly. Press Ctrl+Enter or ⌘+Enter
+to submit from the editor. Table and Chart use the returned rows. Searching,
+sorting and downloading them do not start another scan. Review the full-split
+scan option before running a shared query.
+
+### Share a SQL chart
 
 1. Run a query in Data Studio, switch to **Chart** and choose the axes.
 2. Choose **Copy view** to review the chart, then **Copy link**. To keep a
    named link in this browser, choose **Views**, enter a name and save.
-3. Open the link, review the SQL and choose **Run query**. If the chart
+3. Open the link, review the SQL and choose **Run query** or **Run on server**. If the chart
    cannot be restored, the workbench explains why and shows the table.
 
 The URL includes the commit, split, executed SQL, chart settings, sort

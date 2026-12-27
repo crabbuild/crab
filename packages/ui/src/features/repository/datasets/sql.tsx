@@ -1,9 +1,16 @@
+import {
+  ResultPanel,
+  useResultControls,
+  useSqlResultView,
+  resultChartParams,
+} from "../files/previews/data/results";
+import { readChartParams, sharedChart } from "../files/previews/data/sql-chart";
 import { usePlaygroundQuery } from "@/features/home/playground-query";
 import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Spinner } from "@/components/ui/spinner";
 import {
   displayHex,
@@ -123,7 +130,7 @@ export function DatasetWorkbench({
             </a>
           </div>
         ) : (
-          <div className="overflow-hidden rounded-lg border">
+          <div className="overflow-clip rounded-lg border">
             {guide?.prompt}
             <Suspense
               fallback={
@@ -187,10 +194,10 @@ export function SplitSql({
   const canServer =
     sharded ||
     (data?.state === "ready" && data.commit === rev && data.columnar);
-  const [server, setServer] = useState(
-    sharded || params.get("engine") === "server",
-  );
-  const initialChart = !server && params.has("chart") ? params : undefined;
+  const initialServer = sharded || params.get("engine") === "server";
+  const [server, setServer] = useState(initialServer);
+  const initialChart =
+    params.has("chart") && server === initialServer ? params : undefined;
   const initialSql = params.get("sql") ?? (initialChart ? "" : undefined);
   return (
     <section className="min-w-0 space-y-2" aria-label="SQL workbench">
@@ -216,14 +223,25 @@ export function SplitSql({
           </Button>
         )}
         <span className="text-muted-foreground">
-          {server
-            ? sharded
-              ? "Interactive or full split scan"
-              : "Full split summaries"
-            : "Full source · up to 1,000 result rows"}
+          {server ? (
+            sharded ? (
+              "Interactive or full split scan"
+            ) : (
+              "Full split summaries"
+            )
+          ) : (
+            <>
+              <span className="max-sm:sr-only">
+                Full source · up to 1,000 result rows
+              </span>
+              <span className="sm:hidden" aria-hidden="true">
+                1,000 row cap
+              </span>
+            </>
+          )}
         </span>
       </div>
-      {initialSql && !initialChart && (
+      {initialSql && (!initialChart || server) && (
         <p className="text-xs">
           Review the shared SQL draft before running it.
         </p>
@@ -236,6 +254,7 @@ export function SplitSql({
             sharded={sharded}
             expanded
             initialSql={initialSql}
+            initialChart={initialChart}
             initialFull={params.get("scan") === "full"}
           />
         ) : (
@@ -264,6 +283,7 @@ export function ServerSql({
   initialSql,
   expanded,
   initialFull,
+  initialChart,
   repo,
   rev,
   config,
@@ -276,6 +296,7 @@ export function ServerSql({
   initialSql?: string;
   expanded?: boolean;
   initialFull?: boolean;
+  initialChart?: URLSearchParams;
 }) {
   const scope = JSON.stringify([repo.id, rev, config, split, account]);
   const draft = useSqlDraft(
@@ -330,7 +351,39 @@ export function ServerSql({
     { interval: (result) => (result.state === "running" ? 5000 : null) },
   );
   const data = state.data?.commit === rev ? state.data : undefined;
-  const names = Object.keys(data?.rows?.[0] ?? {});
+  const table = useMemo(() => {
+    if (!data?.rows) return;
+    const columns = [...new Set(data.rows.flatMap((row) => Object.keys(row)))];
+    return {
+      columns,
+      rows: data.rows.map((row) => columns.map((name) => row[name] ?? null)),
+      totalRows: data.rows.length,
+    };
+  }, [data]);
+  const executed = job?.query ?? request?.query;
+  const incoming = useMemo(
+    () => initialChart && readChartParams(initialChart),
+    [initialChart],
+  );
+  const restoring = !!initialChart && executed === initialSql?.trim();
+  const shared = useMemo(
+    () =>
+      restoring && incoming && table ? sharedChart(incoming, table) : undefined,
+    [table, restoring, incoming],
+  );
+  const [preferred, setPreferred] = useSqlResultView();
+  const [useSharedView, setUseSharedView] = useState(true);
+  const view =
+    restoring && useSharedView ? (shared ? "chart" : "table") : preferred;
+  const controls = useResultControls(table, view === "chart", shared);
+  const chart =
+    executed && table
+      ? resultChartParams(controls, executed)
+      : sql === initialSql
+        ? incoming
+        : undefined;
+  const resultScan = job ? "full" : request?.scan;
+  const chartScan = table ? resultScan : initialFull ? "full" : undefined;
   const running = data?.state === "running";
   return (
     <details
@@ -346,7 +399,7 @@ export function ServerSql({
           : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
       </p>
       <form
-        className="my-2 flex flex-wrap items-center gap-2"
+        className="my-2 flex flex-wrap items-center gap-2 max-sm:sticky max-sm:top-0 max-sm:z-10 max-sm:bg-background max-sm:py-1"
         onSubmit={async (event) => {
           event.preventDefault();
           const form = new FormData(
@@ -355,6 +408,7 @@ export function ServerSql({
           );
           const query = String(form.get("query") ?? "").trim();
           if (!query) return;
+          setUseSharedView(true);
           if (form.has("background")) {
             const result = await mutation.run<{ id: string }>(
               endpoint(repo, "datasets/queries"),
@@ -380,12 +434,25 @@ export function ServerSql({
           else setRequest({ query, scan });
         }}
       >
-        <Input
+        <Textarea
+          aria-keyshortcuts="Control+Enter Meta+Enter"
+          rows={2}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              (e.ctrlKey || e.metaKey) &&
+              !e.nativeEvent.isComposing
+            ) {
+              e.preventDefault();
+              if (!running && !mutation.pending)
+                e.currentTarget.form?.requestSubmit();
+            }
+          }}
           name="query"
           aria-label="Server SQL"
           required
           maxLength={2048}
-          className="font-mono!"
+          className="min-h-16 max-h-48 resize-y font-mono! text-sm!"
           value={sql}
           onChange={(event) => draft.edit(event.target.value)}
         />
@@ -416,15 +483,18 @@ export function ServerSql({
           </Button>
         )}
       </form>
-      <ViewTools
-        view={{ repo, rev, config, split, account }}
-        params={{
-          panel: "sql",
-          engine: "server",
-          sql,
-          scan: full ? "full" : undefined,
-        }}
-      />
+      <div className="my-2">
+        <ViewTools
+          view={{ repo, rev, config, split, account }}
+          chart={chart ? { ...chart, scan: chartScan } : undefined}
+          params={{
+            panel: "sql",
+            engine: "server",
+            sql,
+            scan: full ? "full" : undefined,
+          }}
+        />
+      </div>
       {background && (
         <p className="mt-2 text-xs text-muted-foreground">
           Background queries scan the full split and resume after interruption.
@@ -435,7 +505,7 @@ export function ServerSql({
       {mutation.error && <p role="alert">{mutation.error}</p>}
       <SqlStatus
         draft={draft}
-        executed={data?.rows ? (job?.query ?? request?.query) : undefined}
+        executed={table ? executed : undefined}
         idle={!job && !request && !mutation.pending}
       />
       {(request || job) && (
@@ -468,33 +538,40 @@ export function ServerSql({
               </div>
             ) : data?.error ? (
               <p role="alert">{data.error}</p>
-            ) : data?.rows ? (
-              <div className="mt-2 max-h-64 overflow-auto">
-                <table className="w-full text-right tabular-nums">
-                  <caption className="py-1 text-left text-xs text-muted-foreground">
-                    {formatCount(data.source_rows, "source row")} · Crab Server
-                  </caption>
-                  <thead>
-                    <tr>
-                      {names.map((name) => (
-                        <th className="p-1" key={name}>
-                          {name}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.rows.map((row, i) => (
-                      <tr key={i} className="border-t">
-                        {names.map((name) => (
-                          <td className="p-1" key={name}>
-                            {row[name]?.toLocaleString() ?? "null"}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            ) : data?.state === "cancelled" ? (
+              <p role="status">Query cancelled.</p>
+            ) : table && data ? (
+              <div className="mt-2 min-w-0 overflow-clip rounded-md border">
+                {restoring && !shared && (
+                  <p role="status" className="data-query-notice">
+                    The shared chart settings do not match this result. Showing
+                    the table.
+                  </p>
+                )}
+                {table.rows.length ? (
+                  <ResultPanel
+                    controls={controls}
+                    server
+                    data={table}
+                    shortName={split}
+                    stale={executed !== sql.trim()}
+                    view={view}
+                    setView={(next) => {
+                      setUseSharedView(false);
+                      setPreferred(next);
+                    }}
+                    stats={
+                      <span className="data-query-stats">
+                        {formatCount(data.source_rows, "source row")} · Crab
+                        Server
+                      </span>
+                    }
+                  />
+                ) : (
+                  <p role="status" className="p-3">
+                    The query returned no rows.
+                  </p>
+                )}
               </div>
             ) : (
               <p role="alert">The index changed. Refresh the split.</p>

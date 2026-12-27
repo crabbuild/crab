@@ -218,7 +218,12 @@ export function chartSettings(
           ? (categories[1] ?? categories[0])
           : kind === "pie"
             ? "__none__"
-            : numeric[kind === "scatter" && numeric.length > 1 ? 1 : 0]));
+            : numeric[
+                (kind === "scatter" || (kind === "bar" && x === numeric[0])) &&
+                numeric.length > 1
+                  ? 1
+                  : 0
+              ]));
   const group =
     series || kind === "scatter" || kind === "heatmap"
       ? (selection.group ?? "__none__")
