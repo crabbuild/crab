@@ -168,6 +168,7 @@ test("moving an entry retries the exact request and refreshes merge order", asyn
     { ...entry(2, "waiting"), can_prioritize: true },
   ];
   const { panel, order } = await setup(page, items);
+  await page.clock.install();
   const writes: unknown[] = [];
   await page.route(
     (url) => url.pathname === path + "/2/merge-queue/priority",
@@ -176,12 +177,11 @@ test("moving an entry retries the exact request and refreshes merge order", asyn
       expect(request.method()).toBe("PUT");
       const body = request.postDataJSON();
       writes.push(body);
-      if (writes.length === 1)
-        return route.fulfill({
-          status: 503,
-          json: { error: { code: "unavailable", message: "Try again" } },
-        });
-      items.reverse();
+      if (writes.length === 1) {
+        items.reverse();
+        items[0].can_prioritize = false;
+        return route.abort("failed");
+      }
       return route.fulfill({ json: { request_id: body.request_id } });
     },
   );
@@ -192,12 +192,46 @@ test("moving an entry retries the exact request and refreshes merge order", asyn
   const confirm = dialog.getByRole("button", { name: "Confirm move to front" });
   await confirm.click();
   await expect(dialog.getByRole("alert")).toBeVisible();
-  await confirm.click();
+  await page.clock.fastForward(15000);
+  await expect(
+    page.locator('[aria-label="Queued pull requests"] a').first(),
+  ).toContainText("#2");
+  await dialog.getByRole("button", { name: "Retry move to front" }).click();
+  await expect(
+    page.getByText("Saved priority for pull request #2."),
+  ).toBeVisible();
   await expect(order.getByRole("link").first()).toContainText("#2");
   expect(writes).toEqual([
     { queue_id: "entry-2", request_id: expect.any(String) },
     writes[0],
   ]);
+});
+
+test("a rejected priority write must still pass current queue eligibility", async ({
+  page,
+}) => {
+  const items = [
+    entry(1, "preparing"),
+    { ...entry(2, "waiting"), can_prioritize: true },
+  ];
+  const { panel } = await setup(page, items);
+  await page.clock.install();
+  await page.route("**/2/merge-queue/priority*", (route) =>
+    route.fulfill({
+      status: 409,
+      headers: { "X-Crab-Write-Outcome": "rejected" },
+      json: { error: { message: "Rejected move" } },
+    }),
+  );
+  await page.goto(queue);
+  await panel.getByRole("button", { name: "Queue actions for #2" }).click();
+  await page.getByRole("menuitem", { name: "Move to front" }).click();
+  const confirm = page.getByRole("button", { name: "Confirm move to front" });
+  await confirm.click();
+  await expect(page.getByText("Rejected move")).toBeVisible();
+  items[1].can_prioritize = false;
+  await page.clock.fastForward(15000);
+  await expect(confirm).toBeDisabled();
 });
 
 test("both PR links open the actual target queue and highlight the source PR", async ({

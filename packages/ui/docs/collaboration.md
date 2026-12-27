@@ -246,7 +246,9 @@ notification. **Unread review requests** opens filtered notifications.
 Marking a notification read leaves the review request outstanding.
 
 Pin a request to keep it first on its page. **Snooze until updated** moves
-it to **Snoozed** until the next refresh with a changed PR timestamp.
+it to **Snoozed**. Refreshing returns it to **Active** when the source commit
+or PR timestamp changes. If Crab cannot verify the commit, the request
+stays visible in **Active**.
 **Restore** returns it immediately. Pinning and snoozing replace each other.
 They apply to this browser and account and leave notifications and reviewer
 assignments unchanged.
@@ -326,7 +328,8 @@ The first page shows merge positions. Stage counts describe the current page.
   **Pause updates** stops polling. Use **Refresh queue** on any page.
 - Open a row’s actions to remove an entry or, as an admin, move it to the
   front. Confirm the PR and target branch. Changing the order can require
-  new candidates and fresh checks.
+  new candidates and fresh checks. If the response is lost, choose **Retry
+  move to front** in the same dialog to recover the original result.
 
 ### Follow a stack
 
@@ -387,7 +390,8 @@ In **Files changed**, choose **Focus mode** to review one file at a time.
 also filter by path. A changed revision of a file needs review again.
 
 Select **added**, **modified** or **deleted** above the tree to filter by
-change type. Use the filter beside the search box to select one or more
+change type. **Modified** includes file type and executable-bit changes.
+Use the filter beside the search box to select one or more
 file types or limit the list to files with open conversations. When the
 thread list is partial, only loaded conversations count. **Clear filters**
 restores the current comparison.
@@ -413,6 +417,8 @@ In a mixed PR, select **Assets** to filter the file tree and diffs. Open
 **Compare** for both revisions or **Preview** for an added or deleted file.
 The revision links open the original files. Previews request missing bytes
 on demand, up to 50 MiB per revision, including Git LFS and Crab payloads.
+Returning to an open repository tab reuses the loaded preview for the same
+file and revisions. Closing the preview releases it.
 
 - **Images** — compare side by side at fit or actual size. Drag the **Swipe**
   divider or use its arrow keys. Adjust **Overlay** opacity to check alignment.

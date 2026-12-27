@@ -100,7 +100,11 @@ export function PersonalWork({ url }: { url: URL }) {
           ].some((value) => value?.toLowerCase().includes(term)),
         )
       : [];
-  const { visible, controls, actions, queue } = useReviewQueue(matches, oldest);
+  const { visible, controls, actions, queue } = useReviewQueue(
+    matches,
+    oldest,
+    review ? page?.items : undefined,
+  );
   const repositories = new Set(
     (review ? visible : (page?.items ?? [])).map((item) => item.repository.id),
   ).size;
