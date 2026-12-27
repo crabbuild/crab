@@ -1120,3 +1120,112 @@ async fn checkout_rejects_superseded_consent_and_retries_confirmed_projection() 
     );
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_and_cancellation_survive_stale_acknowledgements_without_postgres() {
+    use service::{
+        Activate, Approve, Cancel, Claim, Evidence, Inspect as Proof, Next, Projected, Status, Work,
+    };
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let organization = Uuid::now_v7();
+    let attempt = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    let fingerprint = "a".repeat(64);
+    let approval =
+        |digest| client.command::<Approve>(target, identity(), (fingerprint.clone(), digest));
+    assert!(approval("b".repeat(64)).await.unwrap().output);
+    assert!(!approval("c".repeat(64)).await.unwrap().output);
+    let cancel = || client.command::<Cancel>(target, identity(), organization);
+    assert_eq!(cancel().await.unwrap().output, None);
+    let customer = "cus_service".to_owned();
+    let session = "cs_test_service".to_owned();
+    use checkout::Change;
+    for change in [
+        Change::Begin { actor },
+        Change::Customer(customer.clone()),
+        Change::Session {
+            customer: customer.clone(),
+            session: session.clone(),
+        },
+        Change::Confirm {
+            customer,
+            session: session.clone(),
+        },
+        Change::Projected(session),
+    ] {
+        client
+            .command::<checkout::Apply>(target, identity(), (organization, attempt, change))
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+    }
+    let claim = || client.command::<Claim>(target, identity(), organization);
+    let (first, second) = tokio::join!(claim(), claim());
+    let claims = [first.unwrap().output, second.unwrap().output]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(claims, [(attempt, actor)]);
+    let activate = |actor, activated| {
+        client.command::<Activate>(
+            target,
+            identity(),
+            Evidence {
+                organization,
+                actor,
+                attempt,
+                activated,
+                deployment: fingerprint.clone(),
+                scopes: "[]".into(),
+            },
+        )
+    };
+    assert!(
+        !activate(actor, unix_now_ms().unwrap() / 1000 - 1)
+            .await
+            .unwrap()
+            .output
+    );
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let start = unix_now_ms().unwrap() / 1000;
+    assert!(!activate(Uuid::now_v7(), start).await.unwrap().output);
+    assert!(activate(actor, start).await.unwrap().output);
+    assert!(!activate(actor, start).await.unwrap().output);
+    let evidence = client
+        .query::<Proof>(target, None, (organization, actor, start))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(evidence.as_deref(), Some("[]"));
+    let (a, b) = tokio::join!(cancel(), cancel());
+    let deadlines = a.unwrap().output.unwrap();
+    assert_eq!(b.unwrap().output, Some(deadlines));
+    assert_eq!(deadlines.1 - deadlines.0, 30 * 86400);
+    assert_eq!(Some(deadlines), crate::billing::service_deadlines(start));
+    let ack =
+        |cutoff| client.command::<Projected>(target, identity(), (organization, start, cutoff));
+    ack(None).await.unwrap();
+    let next = || client.query::<Next>(target, None, ());
+    assert!(matches!(next().await.unwrap().output,Some(Work::Project(id)) if id==organization));
+    ack(Some(deadlines.0)).await.unwrap();
+    assert!(next().await.unwrap().output.is_none());
+    let saved = client
+        .query::<Status>(target, None, organization)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(
+        (
+            saved.activated_at,
+            saved.cancellation_at,
+            saved.export_ends_at
+        ),
+        (Some(start), Some(deadlines.0), Some(deadlines.1))
+    );
+    runtime.shutdown().await.unwrap();
+}

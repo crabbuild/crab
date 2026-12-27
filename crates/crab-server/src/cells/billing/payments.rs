@@ -144,6 +144,19 @@ impl Mutation for Journal {
         // Stripe's idempotency window or forget a previously identified item.
         let now = ctx.now_ms() / 1000;
         let dispatch = input.receipt.is_none();
+        let prefix = match input.step.as_str() {
+            "draft" => "in_",
+            "line-team" | "line-storage" | "line-downloads" => "ii_",
+            "finalize" if dispatch => "",
+            _ => return Err(Error::Invalid("invalid invoice step")),
+        };
+        if input
+            .receipt
+            .as_ref()
+            .is_some_and(|id| !crate::billing::stripe::valid_id(id, prefix))
+        {
+            return Err(Error::Invalid("invalid invoice receipt"));
+        }
         // jsonb_build_array formats this UUID, integer and constrained step
         // with one space after each comma. Keep the lookup on the primary key.
         let row = format!(r#"["{}", {}, "{}"]"#, input.payer, input.period, input.step);
@@ -162,8 +175,9 @@ impl Mutation for Journal {
             }
         }
         let result = ctx.query(
-            "INSERT INTO billing_operations(organization,period,step,digest,started,receipt)
-             VALUES(?,?,?,?,?,?) ON CONFLICT(organization,period,step) DO UPDATE SET
+            "INSERT INTO billing_operations(organization,period,step,digest,started,receipt,unresolved)
+             VALUES(?1,?2,?3,?4,?5,?6,NOT EXISTS(
+                SELECT 1 FROM billing_invoices WHERE organization=?1 AND period=?2)) ON CONFLICT(organization,period,step) DO UPDATE SET
                started=min(started,excluded.started),receipt=coalesce(receipt,excluded.receipt)
              WHERE digest=excluded.digest AND (receipt IS NULL OR excluded.receipt IS NULL
                OR receipt=excluded.receipt) RETURNING started,receipt",
@@ -225,6 +239,98 @@ impl Mutation for Reconcile {
             &[key(p.payer)?,Integer(p.period),p.invoice.map_or(Null, Text),Integer(p.total),
               Text(p.status),p.next.map_or(Null,Integer),p.issue.map_or(Null,Text),Integer(p.issue_at)],
         )?;
+        if !result.rows.is_empty() {
+            resolve(ctx, p.payer, p.period)?;
+        }
         Ok(MutationResult::Success(!result.rows.is_empty()))
+    }
+}
+
+fn resolve(ctx: &Transaction<'_>, payer: Uuid, period: i64) -> Result<()> {
+    ctx.query("UPDATE billing_operations SET unresolved=0 WHERE organization=? AND period=? AND unresolved=1",
+        &[key(payer)?,Integer(period)])?;
+    Ok(())
+}
+
+pub(crate) struct Attempts;
+
+impl Read for Attempts {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 16;
+    type Input = (Uuid, i64);
+    type Output = Vec<Operation>;
+
+    fn execute(ctx: &mut Transaction<'_>, (payer, period): Self::Input) -> Result<Self::Output> {
+        let rows=ctx.query("SELECT step,digest,started,receipt FROM billing_operations WHERE organization=? AND period=?",
+            &[key(payer)?,Integer(period)])?;
+        rows.rows
+            .into_iter()
+            .map(|row| {
+                let [Text(step), Text(digest), Integer(started), receipt] = row.as_slice() else {
+                    return Err(Error::SchemaUnavailable);
+                };
+                let receipt = match receipt {
+                    Text(id) => Some(id.clone()),
+                    Null => None,
+                    _ => return Err(Error::SchemaUnavailable),
+                };
+                Ok(Operation {
+                    payer,
+                    period,
+                    step: step.clone(),
+                    digest: digest.clone(),
+                    started: *started,
+                    receipt,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Imported {
+    pub customer: String,
+    pub evidence: String,
+    pub usage: UsageRow,
+    pub operation: Operation,
+    pub issued: bool,
+}
+
+pub(crate) struct Import;
+
+impl Mutation for Import {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 34;
+    type Input = Vec<Imported>;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, rows: Self::Input) -> Result<MutationResult<()>> {
+        if ctx
+            .query("SELECT 1 FROM billing_import WHERE service_ready=0", &[])?
+            .rows
+            .is_empty()
+        {
+            return Ok(MutationResult::Success(()));
+        }
+        for row in rows {
+            let payer = row.operation.payer;
+            let period = row.operation.period;
+            // No imported attempt may be replayed against different quantities.
+            let seal = (payer, row.customer, row.evidence, row.usage);
+            if !matches!(Seal::execute(ctx, seal)?, MutationResult::Success(Some(_)))
+                || !matches!(
+                    Journal::execute(ctx, row.operation)?,
+                    MutationResult::Success(Some(_))
+                )
+            {
+                return Err(Error::Invalid(
+                    "conflicting Stripe operation during migration",
+                ));
+            }
+            if row.issued {
+                resolve(ctx, payer, period)?;
+            }
+        }
+        Ok(MutationResult::Success(()))
     }
 }

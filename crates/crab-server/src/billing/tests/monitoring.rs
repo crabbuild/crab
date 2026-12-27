@@ -26,6 +26,7 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     query(
         "INSERT INTO crab_billing_period_sources
            (organization,period_start,source,measured_through,active_start,active_end,quantity,
@@ -90,15 +91,38 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     .execute(&billing.pool)
     .await
     .unwrap();
-    query(
-        "INSERT INTO crab_billing_invoice_operations (organization,period_start,step,request_digest,started_at)
-         VALUES ($1,$2,'draft',repeat('c',64),NOW()-interval '2 hours')",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    use crate::{
+        billing::{UsageRow, write},
+        cells::billing::payments::{Journal, Operation, Seal},
+    };
+    let usage = UsageRow {
+        period_start: previous.start,
+        period_end: previous.end,
+        active_start: previous.start,
+        active_end: previous.end,
+        stored_byte_seconds: "0".to_owned(),
+        downloaded_bytes: 0,
+        measured_through: previous.end,
+    };
+    let seal = (organization, "cus_test".to_owned(), "b".repeat(64), usage);
+    write::<Seal>(&billing.cells, seal)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let op = Operation {
+        payer: organization,
+        period: previous.start,
+        step: "draft".into(),
+        digest: "c".repeat(64),
+        started: now() - 7200,
+        receipt: None,
+    };
+    write::<Journal>(&billing.cells, op)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
 
     let server = harness.server.clone();
     server.metrics.billing().invoice_mismatch();
@@ -160,9 +184,8 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     );
     assert!(!metrics.contains(&organization.to_string()));
 
-    query("UPDATE crab_billing_periods SET invoice_status='paid' WHERE organization=$1")
-        .bind(organization)
-        .execute(&billing.pool)
+    billing
+        .save_payment(organization, previous.start, None, None, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -212,6 +235,7 @@ async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
     .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(mar - 1).bind(apr)
     .bind(may)
     .execute(&billing.pool).await.unwrap();
+    billing.seed_service(payer).await;
     let record = |start, end, active, status: &'static str| {
         query(
             "INSERT INTO crab_billing_periods

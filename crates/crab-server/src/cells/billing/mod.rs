@@ -18,6 +18,7 @@ pub(crate) mod custody;
 mod egress;
 pub(crate) mod ledger;
 pub(crate) mod payments;
+pub(crate) mod service;
 mod uploads;
 pub(crate) mod webhooks;
 
@@ -76,6 +77,17 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
             .is_empty()
     {
         context.install_schema(include_str!("checkout.sql"))?;
+    }
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_deployment'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("service.sql"))?;
     }
     Ok(())
 }
@@ -149,6 +161,13 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        payments::Attempts::ID => invoke_read::<payments::Attempts>(context, input),
+        service::Status::ID => invoke_read::<service::Status>(context, input),
+        service::Expired::ID => invoke_read::<service::Expired>(context, input),
+        service::Qualification::ID => invoke_read::<service::Qualification>(context, input),
+        service::Next::ID => invoke_read::<service::Next>(context, input),
+        #[cfg(test)]
+        service::Inspect::ID => invoke_read::<service::Inspect>(context, input),
         checkout::ByPayer::ID => invoke_read::<checkout::ByPayer>(context, input),
         checkout::BySession::ID => invoke_read::<checkout::BySession>(context, input),
         webhooks::InspectQueue::ID => invoke_read::<webhooks::InspectQueue>(context, input),
@@ -170,6 +189,15 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     let result = match operation {
+        payments::Import::ID => invoke_mutation::<payments::Import>(context, input),
+        service::Approve::ID => invoke_mutation::<service::Approve>(context, input),
+        service::Claim::ID => invoke_mutation::<service::Claim>(context, input),
+        service::Activate::ID => invoke_mutation::<service::Activate>(context, input),
+        service::Cancel::ID => invoke_mutation::<service::Cancel>(context, input),
+        service::Projected::ID => invoke_mutation::<service::Projected>(context, input),
+        service::Import::ID => invoke_mutation::<service::Import>(context, input),
+        #[cfg(test)]
+        service::Fixture::ID => invoke_mutation::<service::Fixture>(context, input),
         checkout::Apply::ID => invoke_mutation::<checkout::Apply>(context, input),
         checkout::Import::ID => invoke_mutation::<checkout::Import>(context, input),
         checkout::Claim::ID => invoke_mutation::<checkout::Claim>(context, input),

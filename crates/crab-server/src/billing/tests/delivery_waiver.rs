@@ -18,6 +18,7 @@ async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_c
            VALUES ($1,$2,$3,$4,1,true,$4)")
         .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(previous.start)
         .execute(&billing.pool).await.unwrap();
+    billing.seed_service(payer).await;
     query("INSERT INTO crab_billing_deliveries
              (attempt,organization,repository,ownership_epoch,period_start,admitted_at,confirmed_bytes,
               checkpointed_at,meter_revision,surface,placement_generation)

@@ -131,10 +131,11 @@ returns. These checks leave existing invoices intact.
 
 The worker rechecks the current private repository placements. It requires
 completed Git/Xet/LFS and asset baselines projected through their native heads.
-It waits for open shadow downloads to finish, then records the service start and source cuts
-in one database transaction. The UTC start cannot predate either payment
-confirmation or the deployment approval. The first invoice prorates from
-that start.
+The worker locks delivery admission for the payer and waits for a quiet
+whole second after the last shadow download. Cellar records the service
+start and repository evidence together. The UTC start cannot predate
+payment confirmation or deployment approval. The first invoice prorates
+from that start.
 
 Issue approved invoice corrections from the Stripe Dashboard. Crab records
 the Stripe credit note against the exact invoice, shows issued credits in
@@ -808,15 +809,16 @@ Owners of organizations with an active or previously active billing period
 see **New invoices are on hold** on Billing while collection is paused.
 Usage and issued invoices remain visible during the hold.
 
-The invoice journal commits before each Stripe draft, line, and finalization
-request. It preserves the first-attempt time and exact request digest while
+Cellar commits the [invoice journal](../src/cells/billing/payments.rs)
+before each Stripe draft, line, and finalization request. It preserves
+the first-attempt time and exact request digest while
 the worker verifies the result in Stripe. A verified Stripe draft ID stays
 in the journal until all expected lines and totals match and the invoice is
 finalized.
 
 If an ambiguous operation reaches 23 hours and Stripe has no
 matching result, collection holds the affected period for reconciliation.
-Preserve the journal with the billing database backups.
+Back up the Cellar root alongside the billing database.
 [Stripe idempotency](https://docs.stripe.com/api/idempotent_requests)
 
 ### Restore the billing ledger
@@ -881,8 +883,8 @@ operator's cutover to the restored deployment.
 ### Monitor the billing ledger
 
 The private management `/metrics` endpoint includes a ledger sample every
-30 seconds when billing is configured. The sampler uses PostgreSQL and runs
-independently of Stripe requests and period close. The Helm chart's
+30 seconds when billing is configured. The sampler reads PostgreSQL
+and Cellar independently of Stripe requests and period close. The Helm chart's
 Prometheus rules aggregate shared ledger ages by release and ignore a replica's
 backlog values when its sample is stale.
 
@@ -944,14 +946,16 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 
 ## Stage the billing ledger in Cellar
 
-Keep PostgreSQL configured and backed up. It still owns account activation,
-usage capture, settlement and owner queries.
+Keep PostgreSQL configured and backed up. The worker still reads repository
+baselines and delivery checkpoints there. Usage capture, certification,
+settlement and historical reports also require PostgreSQL.
 The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
 
 Drain all older servers before the first start. Startup imports egress limits,
 spent windows, upload policies, multipart sessions, reservations, recovery
-receipts, checkout attempts and Stripe deliveries in pages of 128. Keep the
-old writers offline. An interrupted copy restarts on the next launch. After the last
+receipts, checkout attempts, deployment approvals, service dates, invoice
+operations and Stripe deliveries in pages of 128. Activation evidence is copied one receipt at a
+time. Keep the old writers offline. An interrupted copy restarts on the next launch. After the last
 page, the Cell owns egress, upload admission, multipart cleanup, signed
 webhook receipts, retries and queue age. A worker claims one event for five minutes. Failed reconciliation
 retries after one minute. Duplicate deliveries preserve the original deadline.
@@ -962,11 +966,22 @@ updates the SQL account for activation. If the worker stops after saving
 confirmation, the next reconciliation retries that update without changing
 the Stripe payment method again. An expired session requires fresh consent.
 
+The [activation worker](../src/billing/activation.rs) reads approvals and
+claims eligible payers in Cellar. The [Billing Cell](../src/cells/billing/service.rs)
+stores the activation evidence, cancellation cutoff and export deadline.
+Repository access checks use those dates. Usage queries still read a copy
+in PostgreSQL. A pending update survives restart and the worker retries it
+before processing new enrollments. Repeating cancellation preserves both dates.
+
 PostgreSQL backups alone cannot restore this state. Restore the Cellar root
 with the database. Never roll back to a worker that reads the SQL queue.
 Period close saves certified quantities in Cellar before the SQL commit.
-Collection checks sealed usage, request digests and original attempt times
-in Cellar before dispatch. A conflicting receipt or invoice holds the operation.
+PostgreSQL selects and locks a period for collection. The
+[issuer](../src/billing/collection.rs) checks sealed usage, request digests,
+original attempt times and recovered line IDs in Cellar before dispatch.
+A conflicting receipt or invoice holds the operation. The owner’s pending
+status and the unresolved invoice alert read the same Cellar journal.
+A successful invoice binding clears the alert for that period.
 
 Use the private management listener to stage one consistent snapshot.
 Staging replaces the previous snapshot after verification, including its
@@ -1117,12 +1132,26 @@ billing fixtures. Keep the existing ledger until those checks pass.
 
 ## Verify against Stripe test mode
 
-The ignored tests use a disposable PostgreSQL database, a test API key and a
+The full server tests use a disposable PostgreSQL database, a test API key and a
 Stripe test account ID. Build the embedded UI and make `agent-browser`
 available for the owner Billing and Plan smoke check. Give
 `CRAB_BILLING_TEST_SECRETS` the directory of
 `database-url`, `stripe-key` and `webhook-secret` files. Set
 `CRAB_BILLING_TEST_ACCOUNT` to the account ID. Keep all files private.
+
+To exercise checkout and invoice issuance without a database URL, provide
+only the Stripe files and account ID. Use an isolated sandbox. This test
+creates a customer, completes hosted checkout, drops the draft response and
+pays the recovered invoice. It replays collection and checks that the
+customer has exactly one invoice. The fixture supplies a completed service
+month and runs the issuer without the server's period selection worker.
+
+```sh
+cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
+  -E 'test(cellar_checkout_confirms_consent_without_postgres)'
+```
+
+Run the full server tests with all three files.
 
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only --test-threads 1 \

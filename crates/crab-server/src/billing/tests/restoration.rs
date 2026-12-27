@@ -67,6 +67,7 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     let deletion = format!("/api/repositories/{id}/deletion");
     let operation = Uuid::now_v7();
     harness
@@ -410,6 +411,7 @@ async fn delete_with_unprojected_writes() -> (Harness, String, Uuid, Uuid, Uuid)
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     let created: Value = harness
         .write(
             reqwest::Method::POST,

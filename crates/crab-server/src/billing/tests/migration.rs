@@ -327,13 +327,21 @@ async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart(
         .unwrap();
     let payer = pending.organization;
     assert!(
-        !reopened
+        reopened
             .account(payer)
             .await
             .unwrap()
             .unwrap()
             .payment_ready
     );
+    let projected = || {
+        query_scalar::<_, bool>(
+            "SELECT payment_ready FROM crab_billing_accounts WHERE organization=$1",
+        )
+        .bind(payer)
+        .fetch_one(&reopened.pool)
+    };
+    assert!(!projected().await.unwrap());
     let confirmed = reopened
         .checkout()
         .complete(&h.server, session)
@@ -341,6 +349,7 @@ async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart(
         .unwrap();
     assert_eq!(confirmed, Some(payer));
     reopened.project_checkout(payer, session).await.unwrap();
+    assert!(projected().await.unwrap());
     assert!(
         reopened
             .account(payer)
@@ -356,4 +365,134 @@ async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart(
             .await
             .is_err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn imported_activation_preserves_evidence_and_repairs_an_unprojected_cancellation() {
+    use crate::billing::write;
+    use crate::cells::billing::service::{Cancel, Inspect, Qualification};
+    let old = restoration::billing_harness().await;
+    let pool = &old.server.billing.as_ref().unwrap().pool;
+    let payer = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    let activated = now() - 60;
+    let attempt = Uuid::now_v7();
+    query(
+        "INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,
+            created_at,plan_revision,payment_ready,payment_ready_at,activated_at)
+           VALUES ($1,$2,$3,$4::bigint-10,1,true,to_timestamp($4::bigint-5),$4)",
+    )
+    .bind(payer)
+    .bind(actor)
+    .bind(attempt)
+    .bind(activated)
+    .execute(pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_deployments(fingerprint,audit_digest,approved_at)
+           VALUES (repeat('a',64),repeat('b',64),to_timestamp($1::bigint-5))",
+    )
+    .bind(activated)
+    .execute(pool)
+    .await
+    .unwrap();
+    query(
+        "INSERT INTO crab_billing_activations(organization,setup_attempt,authorizing_actor,
+            deployment,activated_at,scopes) VALUES ($1,$2,$3,repeat('a',64),$4,'[]')",
+    )
+    .bind(payer)
+    .bind(attempt)
+    .bind(actor)
+    .bind(activated)
+    .execute(pool)
+    .await
+    .unwrap();
+    old.close().await;
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    let cells = &billing.cells;
+    assert_eq!(
+        cells
+            .query::<Qualification>(Address::Billing, None, "a".repeat(64))
+            .await
+            .unwrap()
+            .output,
+        Some("b".repeat(64))
+    );
+    assert_eq!(
+        cells
+            .query::<Inspect>(Address::Billing, None, (payer, actor, activated))
+            .await
+            .unwrap()
+            .output
+            .as_deref(),
+        Some("[]")
+    );
+    // Lose the response after Cellar commits but before SQL sees the cutoff.
+    let deadlines = write::<Cancel>(cells, payer).await.unwrap().output.unwrap();
+    let fresh = Arc::new(
+        super::super::Billing::open(&restoration::billing_config(), cells.clone())
+            .await
+            .unwrap(),
+    );
+    fresh.activate_next(&h.server).await.unwrap();
+    let projected = sqlx_core::query_as::query_as::<_, (i64, i64)>(
+        "SELECT cancellation_at,export_ends_at FROM crab_billing_accounts WHERE organization=$1",
+    )
+    .bind(payer)
+    .fetch_one(&fresh.pool)
+    .await
+    .unwrap();
+    assert_eq!(projected, deadlines);
+    assert_eq!(fresh.schedule_cancellation(payer).await.unwrap(), deadlines);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn startup_imports_unfinished_draft_and_line_receipts_before_collection() {
+    let before = restoration::billing_harness().await;
+    let payer = Uuid::now_v7();
+    let pool = &before.server.billing.as_ref().unwrap().pool;
+    query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,created_at,plan_revision,stripe_customer)
+           VALUES($1,$1,$1,0,1,'cus_test')").bind(payer).execute(pool).await.unwrap();
+    query("INSERT INTO crab_billing_periods(organization,period_start,period_end,active_start,active_end,stored_byte_seconds,downloaded_bytes,measured_through,coverage_digest)
+           VALUES($1,0,1,0,1,0,0,1,repeat('b',64))")
+        .bind(payer).execute(pool).await.unwrap();
+    let started = now() - 2 * 86400;
+    query("INSERT INTO crab_billing_invoice_operations(organization,period_start,step,request_digest,started_at,stripe_draft,stripe_invoice_item)
+           VALUES($1,0,'draft',repeat('a',64),to_timestamp($2::bigint),'in_draft',NULL),
+                 ($1,0,'line-team',repeat('c',64),to_timestamp($2::bigint),NULL,'ii_team')")
+        .bind(payer).bind(started).execute(pool).await.unwrap();
+    before.close().await;
+    let after = restoration::billing_harness().await;
+    let billing = after.server.billing.as_ref().unwrap();
+    query("DELETE FROM crab_billing_invoice_operations WHERE organization=$1")
+        .bind(payer)
+        .execute(&billing.pool)
+        .await
+        .unwrap();
+    let mut imported = attempts(billing, payer, 0)
+        .await
+        .into_iter()
+        .map(|o| (o.step, o.receipt, o.started))
+        .collect::<Vec<_>>();
+    imported.sort();
+    assert_eq!(
+        imported,
+        vec![
+            ("draft".into(), Some("in_draft".into()), started),
+            ("line-team".into(), Some("ii_team".into()), started)
+        ]
+    );
+    assert!(
+        billing
+            .monitoring_snapshot()
+            .await
+            .unwrap()
+            .unresolved_invoice_age_seconds
+            >= 2 * 86400
+    );
+    after.close().await;
 }

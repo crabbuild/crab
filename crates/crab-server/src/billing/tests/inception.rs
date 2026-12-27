@@ -29,6 +29,7 @@ async fn mid_month_creation_rates_the_first_native_publication() {
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
     query("UPDATE crab_billing_accounts SET payment_ready=true, activated_at=$2 WHERE organization=$1")
         .bind(organization).bind(previous.start).execute(&billing.pool).await.unwrap();
+    billing.seed_service(organization).await;
 
     let create = format!("/api/organizations/{organization}/repositories/creation");
     let input = json!({"request_id": Uuid::now_v7(), "name": "mid-month", "description": "",

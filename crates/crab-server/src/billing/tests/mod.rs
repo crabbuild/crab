@@ -36,6 +36,37 @@ mod s3_clock;
 mod transfer;
 mod uploads;
 
+async fn attempts(
+    billing: &super::Billing,
+    payer: Uuid,
+    period: i64,
+) -> Vec<crate::cells::billing::payments::Operation> {
+    billing
+        .cells
+        .query::<crate::cells::billing::payments::Attempts>(
+            crate::cells::Address::Billing,
+            None,
+            (payer, period),
+        )
+        .await
+        .unwrap()
+        .output
+}
+
+async fn age_attempt(billing: &super::Billing, payer: Uuid, period: i64, step: &str, started: i64) {
+    let mut attempt = attempts(billing, payer, period)
+        .await
+        .into_iter()
+        .find(|a| a.step == step)
+        .unwrap();
+    attempt.started = started;
+    let allowed = super::write::<crate::cells::billing::payments::Journal>(&billing.cells, attempt)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(allowed, Some(false));
+}
+
 async fn receipts(billing: &super::Billing, id: &str, kind: &str, object: &str) -> Vec<bool> {
     billing
         .cells
@@ -165,6 +196,7 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     certify_empty_storage(&harness, organization, period).await;
     billing
         .approve_delivery_coverage(
@@ -189,16 +221,7 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
         Err(super::Error::LostStripeReply)
     ));
     let started = now() - 2 * 86_400;
-    query(
-        "UPDATE crab_billing_invoice_operations SET started_at=to_timestamp($3::bigint)
-           WHERE organization=$1 AND period_start=$2 AND step='draft'",
-    )
-    .bind(organization)
-    .bind(period.start)
-    .bind(started)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    age_attempt(billing, organization, period.start, "draft", started).await;
     query("UPDATE crab_billing_periods SET collection_retry_after=now() WHERE organization=$1 AND period_start=$2")
         .bind(organization).bind(period.start).execute(&billing.pool).await.unwrap();
 
@@ -220,11 +243,12 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
         .await
         .unwrap();
     assert!(invoices.data.is_empty());
-    let reserved: (i64, Option<String>) = sqlx_core::query_as::query_as(
-        "SELECT EXTRACT(epoch FROM started_at)::bigint,stripe_draft
-         FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2 AND step='draft'",
-    ).bind(organization).bind(period.start).fetch_one(&billing.pool).await.unwrap();
-    assert_eq!(reserved, (started, None));
+    let reserved = attempts(billing, organization, period.start)
+        .await
+        .into_iter()
+        .find(|a| a.step == "draft")
+        .unwrap();
+    assert_eq!((reserved.started, reserved.receipt), (started, None));
     // Other fixtures share this disposable ledger and run the same collector.
     query(
         "UPDATE crab_billing_periods SET collection_retry_after='infinity'
@@ -660,6 +684,7 @@ async fn exercise_retired_payloads(
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
     query("UPDATE crab_billing_accounts SET payment_ready=true, activated_at=$2 WHERE organization=$1")
         .bind(organization).bind(prior.start).execute(&billing.pool).await.unwrap();
+    billing.seed_service(organization).await;
     query("UPDATE crab_billing_payload_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
         .bind(capture)
         .bind(prior.start)
@@ -1008,6 +1033,7 @@ async fn issue_team_invoice(
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     certify_empty_storage(harness, organization, previous).await;
     billing
         .approve_delivery_coverage(
@@ -1223,6 +1249,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     .unwrap();
     query("UPDATE crab_billing_accounts SET payment_ready = true, activated_at = $2 WHERE organization = $1")
         .bind(organization).bind(previous.start).execute(&billing.pool).await.unwrap();
+    billing.seed_service(organization).await;
     let target = Delivery {
         organization,
         repository: Uuid::now_v7(),
@@ -1578,24 +1605,25 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             invoice.id.as_str()
         );
         if step != "draft" {
-            let latched: String = query_scalar(
-                "SELECT stripe_draft FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2 AND step='draft'",
-            ).bind(organization).bind(previous.start).fetch_one(&worker.pool).await.unwrap();
+            let latched = attempts(&worker, organization, previous.start)
+                .await
+                .into_iter()
+                .find(|a| a.step == "draft")
+                .unwrap()
+                .receipt
+                .unwrap();
             assert_eq!(latched, invoice.id);
         }
         // Advance only the interrupted operation's replay window. A provider
         // object that proves its outcome can still be adopted after expiry.
-        let aged = query(
-            "UPDATE crab_billing_invoice_operations SET started_at=NOW()-interval '2 days'
-            WHERE organization=$1 AND period_start=$2 AND step=$3",
+        age_attempt(
+            &worker,
+            organization,
+            previous.start,
+            step,
+            now() - 2 * 86_400,
         )
-        .bind(organization)
-        .bind(previous.start)
-        .bind(step)
-        .execute(&worker.pool)
-        .await
-        .unwrap();
-        assert_eq!(aged.rows_affected(), 1);
+        .await;
         query("UPDATE crab_billing_periods SET collection_retry_after=NOW() WHERE organization=$1 AND period_start=$2")
             .bind(organization).bind(previous.start).execute(&worker.pool).await.unwrap();
     }
@@ -1743,6 +1771,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         .execute(&billing.pool)
         .await
         .unwrap();
+    billing.seed_service(organization).await;
     assert!(matches!(
         billing.require_writable(organization).await,
         Err(super::Error::ReadOnly)
@@ -1887,6 +1916,7 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
     query("UPDATE crab_billing_accounts SET cancellation_at = $2, export_ends_at = $3 WHERE organization = $1")
         .bind(organization).bind(boundary).bind(expiry)
         .execute(&billing.pool).await.unwrap();
+    billing.seed_service(organization).await;
 
     let source = stream::iter([
         Ok::<_, std::io::Error>(Bytes::from_static(b"active")),
@@ -2012,6 +2042,7 @@ async fn verify_payment_adjustments(
         .unwrap();
     query("UPDATE crab_billing_accounts SET payment_ready = true, activated_at = $2 WHERE organization = $1")
         .bind(second_organization).bind(previous.start).execute(&billing.pool).await.unwrap();
+    billing.seed_service(second_organization).await;
     certify_empty_storage(harness, second_organization, previous).await;
     billing
         .approve_delivery_coverage(

@@ -140,6 +140,9 @@ impl Billing {
                 }
             }
         }
+        if !queue.service_ready {
+            self.import_service().await?;
+        }
         if queue.imported {
             return Ok(());
         }
@@ -365,5 +368,167 @@ impl Billing {
         tx.commit().await?;
         while write::<ledger::Prune>(cells, ()).await?.output {}
         Ok(manifest)
+    }
+}
+
+impl Billing {
+    async fn import_service(&self) -> Result<(), Error> {
+        use crate::cells::billing::service::{self, Page};
+        let mut after: Option<String> = None;
+        loop {
+            let rows = query_as::<_, (String, String, i64)>(
+                "SELECT fingerprint,audit_digest,ceil(extract(epoch FROM approved_at)*1000)::bigint
+                 FROM crab_billing_deployments WHERE $1::text IS NULL OR fingerprint>$1
+                 ORDER BY fingerprint LIMIT $2",
+            )
+            .bind(&after)
+            .bind(webhooks::PAGE as i64)
+            .fetch_all(&self.pool)
+            .await?;
+            let last = rows.len() < webhooks::PAGE;
+            after = rows.last().map(|row| row.0.clone());
+            if !rows.is_empty() {
+                write::<service::Import>(&self.cells, Page::Deployments(rows)).await?;
+            }
+            if last {
+                break;
+            }
+        }
+        let mut cursor: Option<Uuid> = None;
+        loop {
+            let rows = query_as::<
+                _,
+                (
+                    Uuid,
+                    Option<i64>,
+                    i64,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<i64>,
+                ),
+            >(
+                "SELECT organization,ceil(extract(epoch FROM payment_ready_at)*1000)::bigint,
+                        ceil(extract(epoch FROM activation_retry_after)*1000)::bigint,
+                        activated_at,cancellation_at,export_ends_at
+                 FROM crab_billing_accounts WHERE $1::uuid IS NULL OR organization>$1
+                 ORDER BY organization LIMIT $2",
+            )
+            .bind(cursor)
+            .bind(webhooks::PAGE as i64)
+            .fetch_all(&self.pool)
+            .await?;
+            cursor = rows.last().map(|row| row.0);
+            let last = rows.len() < webhooks::PAGE;
+            let items = rows
+                .into_iter()
+                .map(
+                    |(payer, paid_ms, retry_ms, activated, cancel, end)| service::Legacy {
+                        payer,
+                        paid_ms,
+                        retry_ms,
+                        activated,
+                        cancel,
+                        end,
+                    },
+                )
+                .collect();
+            write::<service::Import>(&self.cells, Page::Terms(items)).await?;
+            if last {
+                break;
+            }
+        }
+        let mut evidence=query_as::<_,(Uuid,Uuid,Uuid,String,i64,String)>(
+            "SELECT organization,authorizing_actor,setup_attempt,deployment,activated_at,scopes::text
+             FROM crab_billing_activations ORDER BY organization",
+        ).fetch(&self.pool);
+        while let Some((organization, actor, attempt, deployment, activated, scopes)) =
+            evidence.try_next().await?
+        {
+            let record = service::Evidence {
+                organization,
+                actor,
+                attempt,
+                deployment,
+                activated,
+                scopes,
+            };
+            write::<service::Import>(&self.cells, Page::Receipt(record)).await?;
+        }
+        self.import_operations().await?;
+        write::<service::Import>(&self.cells, Page::Finish).await?;
+        Ok(())
+    }
+
+    async fn import_operations(&self) -> Result<(), Error> {
+        use crate::cells::billing::payments::{self, Operation};
+        use sqlx_core::{from_row::FromRow, row::Row};
+        let mut rows=query(
+            "SELECT o.organization,o.step,o.request_digest,floor(extract(epoch FROM o.started_at))::bigint AS started,
+                    coalesce(o.stripe_draft,o.stripe_invoice_item) AS receipt,
+                    p.period_start,p.period_end,p.active_start,p.active_end,p.stored_byte_seconds::text AS stored_byte_seconds,
+                    p.downloaded_bytes,p.measured_through,p.coverage_digest,a.stripe_customer,p.invoice_status IS NOT NULL AS issued
+             FROM crab_billing_invoice_operations o JOIN crab_billing_periods p USING (organization,period_start)
+             JOIN crab_billing_accounts a USING(organization) ORDER BY o.organization,o.period_start,o.step"
+        ).fetch(&self.pool);
+        let mut page = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            let usage = super::UsageRow::from_row(&row)?;
+            let operation = Operation {
+                payer: row.try_get("organization")?,
+                period: usage.period_start,
+                step: row.try_get("step")?,
+                digest: row.try_get("request_digest")?,
+                started: row.try_get("started")?,
+                receipt: row.try_get("receipt")?,
+            };
+            page.push(payments::Imported {
+                customer: row.try_get("stripe_customer")?,
+                evidence: row.try_get("coverage_digest")?,
+                operation,
+                usage,
+                issued: row.try_get("issued")?,
+            });
+            if page.len() == webhooks::PAGE {
+                write::<payments::Import>(&self.cells, std::mem::take(&mut page)).await?;
+            }
+        }
+        if !page.is_empty() {
+            write::<payments::Import>(&self.cells, page).await?;
+        }
+        Ok(())
+    }
+
+    // Backdated fixtures bypass Stripe and the activation worker. Install the
+    // same service window in the Cell and its usage projection.
+    #[cfg(test)]
+    pub(crate) async fn seed_service(&self, payer: Uuid) {
+        use crate::cells::billing::service::{self, Legacy};
+        let (actor,attempt,created,customer,session,ready,paid_ms,activated,cancel,end)=
+            query_as::<_,(Uuid,Uuid,i64,Option<String>,Option<String>,bool,Option<i64>,Option<i64>,Option<i64>,Option<i64>)>(
+                "SELECT authorizing_actor,setup_attempt,created_at,stripe_customer,checkout_session,
+                        payment_ready,ceil(extract(epoch FROM payment_ready_at)*1000)::bigint,
+                        activated_at,cancellation_at,export_ends_at
+                 FROM crab_billing_accounts WHERE organization=$1",
+            ).bind(payer).fetch_one(&self.pool).await.unwrap();
+        let setup = checkout::Setup {
+            organization: payer,
+            actor,
+            attempt,
+            created,
+            customer,
+            session,
+            ready,
+        };
+        let legacy = Legacy {
+            payer,
+            paid_ms,
+            retry_ms: 0,
+            activated,
+            cancel,
+            end,
+        };
+        write::<service::Fixture>(&self.cells, (setup, legacy))
+            .await
+            .unwrap();
     }
 }

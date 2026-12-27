@@ -64,6 +64,7 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     let created: Value = harness
         .write(
             reqwest::Method::POST,
@@ -287,6 +288,7 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
 
     let catalog = harness.server.catalog().unwrap();
     let clock = || sample_clock(catalog.root(), qualified_region.is_some());

@@ -13,7 +13,7 @@ pub(crate) struct Setup {
     pub ready: bool,
 }
 
-fn insert(ctx: &Transaction<'_>, setup: Setup, refresh: Option<i64>) -> Result<()> {
+pub(super) fn insert(ctx: &Transaction<'_>, setup: Setup, refresh: Option<i64>) -> Result<()> {
     ctx.query(
         "INSERT INTO billing_checkout(organization,actor,attempt,created,customer,session,ready,refresh_ms)
          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(organization) DO NOTHING",
@@ -176,12 +176,15 @@ impl Mutation for Apply {
             // Leave confirmed consent on the queue until activation can see it.
             // A crash between stores must never repeat the Stripe mutation.
             Change::Confirm{customer,session}=>ctx.query(
-                "UPDATE billing_checkout SET ready=1 WHERE organization=? AND attempt=? AND customer=? AND session=?",
-                &[payer,id,Text(customer),Text(session)],
+                "UPDATE billing_checkout SET ready=1,paid_ms=coalesce(paid_ms,?1),activate_ms=coalesce(activate_ms,?1)
+                 WHERE organization=?2 AND attempt=?3 AND customer=?4 AND session=?5",
+                &[Integer(now),payer,id,Text(customer),Text(session)],
             )?,
             Change::Projected(session)=>ctx.query(
-                "UPDATE billing_checkout SET refresh_ms=NULL WHERE organization=? AND attempt=? AND session=? AND ready=1",
-                &[payer,id,Text(session)],
+                "UPDATE billing_checkout SET refresh_ms=NULL,paid_ms=coalesce(paid_ms,?1),
+                     activate_ms=coalesce(activate_ms,?1)
+                 WHERE organization=?2 AND attempt=?3 AND session=?4 AND ready=1",
+                &[Integer(now),payer,id,Text(session)],
             )?,
         };
         let setup = if changed.rows_affected == 1 {

@@ -81,9 +81,7 @@ impl Billing {
                    EXISTS (SELECT 1 FROM crab_billing_period_sources s
                            WHERE (s.organization,s.period_start)=(m.organization,m.period_start)
                              AND s.quarantined_at IS NOT NULL),
-                   p.stripe_invoice IS NOT NULL OR
-                   EXISTS (SELECT 1 FROM crab_billing_invoice_operations o
-                           WHERE (o.organization,o.period_start)=(m.organization,m.period_start))
+                   p.stripe_invoice IS NOT NULL
             FROM months m LEFT JOIN crab_billing_periods p USING (organization,period_start)
             WHERE p.invoice_status IS NULL ORDER BY m.period_start LIMIT 1",
         )
@@ -91,21 +89,33 @@ impl Billing {
         .bind(current_start)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(
-            row.map(|(period_start, period_end, sealed, quarantined, started)| {
-                let status = match (sealed, quarantined, started) {
-                    (_, true, _) => BillingCloseStatus::UsageReview,
-                    (false, _, _) => BillingCloseStatus::VerifyingUsage,
-                    (true, _, false) => BillingCloseStatus::AwaitingInvoice,
-                    (true, _, true) => BillingCloseStatus::ReconcilingInvoice,
-                };
-                BillingPendingPeriod {
-                    period_start,
-                    period_end,
-                    status,
-                }
-            }),
-        )
+        let Some((period_start, period_end, sealed, quarantined, issued)) = row else {
+            return Ok(None);
+        };
+        let started = issued
+            || (sealed
+                && !quarantined
+                && !self
+                    .cells
+                    .query::<crate::cells::billing::payments::Attempts>(
+                        crate::cells::Address::Billing,
+                        None,
+                        (organization, period_start),
+                    )
+                    .await?
+                    .output
+                    .is_empty());
+        let status = match (sealed, quarantined, started) {
+            (_, true, _) => BillingCloseStatus::UsageReview,
+            (false, _, _) => BillingCloseStatus::VerifyingUsage,
+            (true, _, false) => BillingCloseStatus::AwaitingInvoice,
+            (true, _, true) => BillingCloseStatus::ReconcilingInvoice,
+        };
+        Ok(Some(BillingPendingPeriod {
+            period_start,
+            period_end,
+            status,
+        }))
     }
 
     pub(super) async fn invoice_history(

@@ -102,9 +102,11 @@ impl Mutation for Import {
 pub(crate) struct Queue {
     pub imported: bool,
     pub checkout_ready: bool,
+    pub service_ready: bool,
     pub checkout_due: bool,
     pub due: bool,
     pub age_seconds: i64,
+    pub invoice_age_seconds: i64,
 }
 
 pub(crate) struct InspectQueue;
@@ -119,18 +121,22 @@ impl Read for InspectQueue {
         let result = ctx.query(
             "SELECT EXISTS(SELECT 1 FROM billing_import WHERE traffic_ready=1),
                EXISTS(SELECT 1 FROM billing_import WHERE checkout_ready=1),
+               EXISTS(SELECT 1 FROM billing_import WHERE service_ready=1),
                EXISTS(SELECT 1 FROM billing_checkout WHERE refresh_ms<=?1),
                EXISTS(SELECT 1 FROM billing_events WHERE processed=0 AND retry_ms<=?1),
-               coalesce((SELECT min(received_ms) FROM billing_events WHERE processed=0),?1)",
+               coalesce((SELECT min(received_ms) FROM billing_events WHERE processed=0),?1),
+               coalesce((SELECT min(started) FROM billing_operations WHERE unresolved=1),?1/1000)",
             &[Integer(ctx.now_ms())],
         )?;
         let Some(
             [
                 Integer(ready),
                 Integer(checkout),
+                Integer(service),
                 Integer(refresh),
                 Integer(due),
                 Integer(oldest),
+                Integer(invoice),
             ],
         ) = result.rows.first().map(Vec::as_slice)
         else {
@@ -139,8 +145,10 @@ impl Read for InspectQueue {
         Ok(Queue {
             imported: *ready == 1,
             checkout_ready: *checkout == 1,
+            service_ready: *service == 1,
             checkout_due: *refresh == 1,
             due: *due == 1,
+            invoice_age_seconds: (ctx.now_ms() / 1000).saturating_sub(*invoice).max(0),
             age_seconds: ctx.now_ms().saturating_sub(*oldest).max(0) / 1000,
         })
     }

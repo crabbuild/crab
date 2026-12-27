@@ -491,6 +491,7 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     .execute(&pool)
     .await
     .unwrap();
+    backend.seed_service(organization).await;
     let dates: serde_json::Value = h
         .write(
             Method::POST,
@@ -518,6 +519,7 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
                  WHERE organization = $1",
             ).bind(organization).bind(if ended { -60i64 } else { 600 })
                 .execute(pool).await.unwrap();
+            backend.seed_service(organization).await;
         }
     };
     deadlines(false).await;

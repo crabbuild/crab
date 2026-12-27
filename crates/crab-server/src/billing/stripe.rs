@@ -326,7 +326,7 @@ impl Stripe {
     }
 }
 
-pub(super) fn valid_id(id: &str, prefix: &str) -> bool {
+pub(crate) fn valid_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|suffix| {
         !suffix.is_empty()
             && suffix.len() <= 128

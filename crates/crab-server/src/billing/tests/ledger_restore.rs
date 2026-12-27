@@ -97,6 +97,7 @@ async fn exercise_ledger_restore(partial: bool) {
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
     if partial {
         query(
             "INSERT INTO crab_billing_deliveries
@@ -269,15 +270,13 @@ async fn exercise_ledger_restore(partial: bool) {
         assert_eq!(draft.status, "draft");
         assert!(!draft.auto_advance);
         assert_eq!(draft.lines.data.len(), 1);
-        let item: String = query_scalar(
-            "SELECT stripe_invoice_item FROM crab_billing_invoice_operations
-             WHERE organization=$1 AND period_start=$2 AND step='line-team'",
-        )
-        .bind(organization)
-        .bind(previous.start)
-        .fetch_one(&billing.pool)
-        .await
-        .unwrap();
+        let item = attempts(&billing, organization, previous.start)
+            .await
+            .into_iter()
+            .find(|a| a.step == "line-team")
+            .unwrap()
+            .receipt
+            .unwrap();
         let owner_view = owned_invoices(&owner_routes, organization).await;
         assert!(owner_view["items"].as_array().unwrap().is_empty());
 

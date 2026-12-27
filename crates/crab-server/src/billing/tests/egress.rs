@@ -207,6 +207,7 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
                VALUES ($1,$2,$3,$4,1,true,$4)")
             .bind(org).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(now()-60)
             .execute(&billing.pool).await.unwrap();
+        billing.seed_service(org).await;
     }
     let target = |organization| Delivery {
         organization,
@@ -226,6 +227,7 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
     .unwrap();
     query("UPDATE crab_billing_accounts SET cancellation_at=$2,export_ends_at=$3 WHERE organization=$1")
         .bind(payer).bind(cutoff).bind(cutoff+4).execute(&billing.pool).await.unwrap();
+    billing.seed_service(payer).await;
     let mut response = billing
         .observe(
             target(payer),

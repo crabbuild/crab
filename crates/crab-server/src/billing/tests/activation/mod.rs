@@ -260,8 +260,7 @@ async fn stripe_checkout_activates_after_native_qualification() {
         .await;
     assert_eq!(shadow.status(), StatusCode::OK);
     let reset_schedule = || async {
-        query("UPDATE crab_billing_accounts SET activation_retry_after=clock_timestamp() WHERE organization=$1")
-            .bind(organization).execute(&billing.pool).await.unwrap();
+        billing.seed_service(organization).await;
     };
     reset_schedule().await;
     billing.activate_next(&harness.server).await.unwrap();
@@ -289,19 +288,17 @@ async fn stripe_checkout_activates_after_native_qualification() {
     let active = overview().await;
     assert_eq!(active["status"], "active");
     let activated_at = active["activated_at"].as_i64().unwrap();
-    let evidence: String = query_scalar(
-        "SELECT r.scopes::text FROM crab_billing_activations r
-         JOIN crab_billing_accounts a USING(organization)
-         JOIN crab_billing_deployments d ON d.fingerprint=r.deployment
-         WHERE r.organization=$1 AND r.activated_at=$2 AND r.authorizing_actor=$3
-           AND GREATEST(a.payment_ready_at,d.approved_at)<=to_timestamp(r.activated_at)",
-    )
-    .bind(organization)
-    .bind(activated_at)
-    .bind(actor)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let evidence = billing
+        .cells
+        .query::<crate::cells::billing::service::Inspect>(
+            crate::cells::Address::Billing,
+            None,
+            (organization, actor, activated_at),
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
     let scopes: Value = serde_json::from_str(&evidence).unwrap();
     assert_eq!(scopes[0]["repository"], json!(repository));
     let shadow_before_cutoff: bool = query_scalar(
@@ -465,10 +462,10 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
         VALUES ($1,$2,$3,$4,1,true,clock_timestamp())")
         .bind(organization).bind(actor).bind(Uuid::now_v7()).bind(now())
         .execute(&billing.pool).await.unwrap();
+    billing.seed_service(organization).await;
     tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
     let activate = || async {
-        query("UPDATE crab_billing_accounts SET activation_retry_after=clock_timestamp() WHERE organization=$1")
-            .bind(organization).execute(&billing.pool).await.unwrap();
+        billing.seed_service(organization).await;
         billing.activate_next(&harness.server).await.unwrap();
         billing
             .account(organization)
@@ -572,7 +569,7 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
     assert!(saved.ready);
     assert_eq!(saved.session.as_deref(), Some(session.as_str()));
     let customer: Value = stripe
-        .get(&format!("customers/{}", saved.customer.unwrap()))
+        .get(&format!("customers/{}", saved.customer.as_ref().unwrap()))
         .await
         .unwrap();
     assert!(
@@ -580,4 +577,59 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
             .as_str()
             .is_some_and(|id| id.starts_with("pm_"))
     );
+
+    // Exercise the production issuer with a sealed, completed service month.
+    // A dropped response must rediscover the one sandbox invoice by intent.
+    use crate::billing::{
+        Error, UsageRow,
+        collection::{Close, Issuer},
+        invoicing::intent,
+        stripe::{Invoice, Page},
+    };
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let prior =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
+    let issuer = Issuer {
+        cells: &cells,
+        stripe: &stripe,
+    };
+    let mut close = Close {
+        organization,
+        stripe_customer: saved.customer.unwrap(),
+        stripe_invoice: None,
+        coverage_digest: "a".repeat(64),
+        usage: UsageRow {
+            period_start: prior.start,
+            period_end: prior.end,
+            active_start: prior.start,
+            active_end: prior.end,
+            stored_byte_seconds: "0".to_owned(),
+            downloaded_bytes: 0,
+            measured_through: prior.end,
+        },
+    };
+    let attempts = close.load_seal(&cells).await.unwrap();
+    stripe.lose_reply_for(format!("{}-draft", intent(organization, prior.start)));
+    assert!(matches!(
+        issuer.collect(&close, attempts).await,
+        Err(Error::LostStripeReply)
+    ));
+    let attempts = close.load_seal(&cells).await.unwrap();
+    let issued = issuer.collect(&close, attempts).await.unwrap();
+    assert_eq!(issued.total, crate::billing::rating::TEAM.team_cents);
+    let paid: Invoice = stripe
+        .post(&format!("invoices/{}/pay", issued.id), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(paid.status, "paid");
+    let attempts = close.load_seal(&cells).await.unwrap();
+    let replay = issuer.collect(&close, attempts).await.unwrap();
+    assert_eq!(replay.id, paid.id);
+    assert_eq!(replay.status, "paid");
+    let invoices: Page<Invoice> = stripe
+        .get(&format!("invoices?customer={}", close.stripe_customer))
+        .await
+        .unwrap();
+    assert_eq!(invoices.data.len(), 1);
+    assert!(!invoices.has_more);
 }

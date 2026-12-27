@@ -8,7 +8,11 @@ use uuid::Uuid;
 use crate::{
     app,
     auth::tenant_access,
-    cells::{Address, directory::LookupIdentities},
+    cells::{
+        Address,
+        billing::service::{self, Work},
+        directory::LookupIdentities,
+    },
     server::{Server, organization_membership},
 };
 
@@ -17,6 +21,7 @@ use super::{
     assets::matches_placement,
     delivery::METER_REVISION,
     storage_coverage::{native_heads_match, valid_digest},
+    write,
 };
 
 #[derive(Deserialize)]
@@ -101,12 +106,11 @@ impl Billing {
 
     pub(crate) async fn deployment(&self, server: &Server) -> Result<Deployment, Error> {
         let fingerprint = self.deployment_fingerprint(server)?;
-        let audit_digest = query_scalar(
-            "SELECT audit_digest FROM crab_billing_deployments WHERE fingerprint = $1",
-        )
-        .bind(&fingerprint)
-        .fetch_optional(&self.pool)
-        .await?;
+        let audit_digest = self
+            .cells
+            .query::<service::Qualification>(Address::Billing, None, fingerprint.clone())
+            .await?
+            .output;
         Ok(Deployment {
             fingerprint,
             audit_digest,
@@ -122,12 +126,13 @@ impl Billing {
         if fingerprint != approval.fingerprint || !valid_digest(&approval.audit_digest) {
             return Err(Error::Conflict);
         }
-        let audit_digest: String = query_scalar(
-            "INSERT INTO crab_billing_deployments AS saved (fingerprint,audit_digest) VALUES ($1,$2)
-             ON CONFLICT (fingerprint) DO UPDATE SET audit_digest=EXCLUDED.audit_digest
-                 WHERE saved.audit_digest=EXCLUDED.audit_digest RETURNING audit_digest",
-        ).bind(&fingerprint).bind(&approval.audit_digest).fetch_optional(&self.pool)
-            .await?.ok_or(Error::Conflict)?;
+        let audit_digest = approval.audit_digest;
+        if !write::<service::Approve>(&self.cells, (fingerprint.clone(), audit_digest.clone()))
+            .await?
+            .output
+        {
+            return Err(Error::Conflict);
+        }
         Ok(Deployment {
             fingerprint,
             audit_digest: Some(audit_digest),
@@ -149,19 +154,25 @@ impl Billing {
     }
 
     pub(super) async fn activate_next(self: &Arc<Self>, server: &Arc<Server>) -> Result<(), Error> {
+        let organization = match self
+            .cells
+            .query::<service::Next>(Address::Billing, None, ())
+            .await?
+            .output
+        {
+            None => return Ok(()),
+            Some(Work::Project(payer)) => return self.project_service(payer).await,
+            Some(Work::Activate(payer)) => payer,
+        };
         let deployment = match self.deployment(server).await {
             Ok(deployment) if deployment.audit_digest.is_some() => deployment,
             Ok(_) | Err(Error::Conflict) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let candidate: Option<(Uuid, Uuid, Uuid)> = query_as(
-            "UPDATE crab_billing_accounts SET activation_retry_after = clock_timestamp() + INTERVAL '10 seconds'
-             WHERE organization = (SELECT organization FROM crab_billing_accounts
-                 WHERE payment_ready AND activated_at IS NULL AND activation_retry_after <= clock_timestamp()
-                 ORDER BY activation_retry_after, organization LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING organization, setup_attempt, authorizing_actor",
-        ).fetch_optional(&self.pool).await?;
-        let Some((organization, setup, actor)) = candidate else {
+        let Some((setup, actor)) = write::<service::Claim>(&self.cells, organization)
+            .await?
+            .output
+        else {
             return Ok(());
         };
         let billing = Arc::clone(self);
@@ -287,25 +298,75 @@ impl Billing {
         // Take the same payer lock as delivery admission. Use a fresh statement
         // so a pre-activation request that committed while we waited is visible.
         // A quiet whole-second boundary keeps that traffic out of paid usage.
-        query(
-            "WITH cutoff AS MATERIALIZED (SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint AS start),
-              activated AS (
-               UPDATE crab_billing_accounts AS a SET activated_at=cutoff.start
-               FROM cutoff, crab_billing_deployments deployment
-               WHERE a.organization=$1 AND deployment.fingerprint=$2
-                 AND GREATEST(a.payment_ready_at,deployment.approved_at)<=to_timestamp(cutoff.start)
-                 AND a.payment_ready_at IS NOT NULL AND NOT EXISTS (
-                   SELECT 1 FROM crab_billing_deliveries d WHERE d.organization=$1 AND NOT d.export
-                     AND (NOT d.terminal OR d.admitted_at>=cutoff.start
-                          OR (d.confirmed_bytes>0 AND d.checkpointed_at>to_timestamp(cutoff.start))))
-               RETURNING a.organization,a.setup_attempt,a.authorizing_actor,a.activated_at
-              ) INSERT INTO crab_billing_activations
-                  (organization,setup_attempt,authorizing_actor,activated_at,deployment,scopes)
-                  SELECT organization,setup_attempt,authorizing_actor,activated_at,$2,$3::text::jsonb FROM activated",
-        ).bind(organization).bind(deployment).bind(manifest).execute(&mut *tx).await?;
-        if !lease.is_cancelled() {
-            tx.commit().await?;
+        let quiet:Option<i64>=query_scalar(
+            "WITH cutoff AS MATERIALIZED (SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint AS start)
+             SELECT start FROM cutoff WHERE NOT EXISTS (
+                 SELECT 1 FROM crab_billing_deliveries d WHERE d.organization=$1 AND NOT d.export
+                   AND (NOT d.terminal OR d.admitted_at>=cutoff.start
+                        OR (d.confirmed_bytes>0 AND d.checkpointed_at>to_timestamp(cutoff.start))))"
+        ).bind(organization).fetch_optional(&mut *tx).await?;
+        let Some(activated) = quiet else {
+            return Ok(());
+        };
+        if lease.is_cancelled() {
+            return Ok(());
         }
+        let evidence = service::Evidence {
+            organization,
+            attempt: setup,
+            actor,
+            deployment: deployment.to_owned(),
+            activated,
+            scopes: manifest,
+        };
+        if !write::<service::Activate>(&self.cells, evidence)
+            .await?
+            .output
+        {
+            return Ok(());
+        }
+        // Cellar owns the decision. Keep the admission lock until the usage
+        // projection is visible. A failed commit leaves durable work for Next.
+        let result=query(
+            "UPDATE crab_billing_accounts SET activated_at=$2 WHERE organization=$1 AND activated_at IS NULL"
+        ).bind(organization).bind(activated).execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            return Err(Error::Reconcile);
+        }
+        tx.commit().await?;
+        write::<service::Projected>(&self.cells, (organization, activated, None)).await?;
+        Ok(())
+    }
+
+    pub(super) async fn schedule_cancellation(
+        &self,
+        organization: Uuid,
+    ) -> Result<(i64, i64), Error> {
+        let terms = write::<service::Cancel>(&self.cells, organization)
+            .await?
+            .output
+            .ok_or(Error::Conflict)?;
+        self.project_service(organization).await?;
+        Ok(terms)
+    }
+
+    async fn project_service(&self, payer: Uuid) -> Result<(), Error> {
+        let account = self.account(payer).await?.ok_or(Error::Reconcile)?;
+        let activated = account.activated_at.ok_or(Error::Reconcile)?;
+        // Never move a previously projected cutoff or clear a concurrent
+        // cancellation when replaying an interrupted activation.
+        let result=query(
+            "UPDATE crab_billing_accounts SET activated_at=$2,cancellation_at=coalesce(cancellation_at,$3),
+                    export_ends_at=coalesce(export_ends_at,$4)
+             WHERE organization=$1 AND payment_ready AND (activated_at IS NULL OR activated_at=$2)
+               AND ($3::bigint IS NULL OR cancellation_at IS NULL OR (cancellation_at=$3 AND export_ends_at=$4))",
+        ).bind(payer).bind(activated).bind(account.cancellation_at).bind(account.export_ends_at)
+          .execute(&self.pool).await?;
+        if result.rows_affected() != 1 {
+            return Err(Error::Reconcile);
+        }
+        write::<service::Projected>(&self.cells, (payer, activated, account.cancellation_at))
+            .await?;
         Ok(())
     }
 }

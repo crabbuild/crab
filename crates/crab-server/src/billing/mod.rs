@@ -1,4 +1,5 @@
 use crate::cells::billing::checkout::{ByPayer, Change};
+use crate::cells::billing::service::{self, Account};
 use crate::cells::{Address, CellClient, MutationIdentity, application::Mutation};
 use std::{path::PathBuf, time::Duration};
 
@@ -48,7 +49,7 @@ mod retirement_capture;
 pub(crate) mod root_transitions;
 pub(crate) mod storage;
 pub(crate) mod storage_coverage;
-mod stripe;
+pub(crate) mod stripe;
 #[cfg(test)]
 mod tests;
 mod transfer_capture;
@@ -162,13 +163,11 @@ pub(crate) struct Billing {
     public_url: Url,
 }
 
-struct Account {
-    plan_revision: i32,
-    stripe_customer: Option<String>,
-    payment_ready: bool,
-    activated_at: Option<i64>,
-    cancellation_at: Option<i64>,
-    export_ends_at: Option<i64>,
+pub(crate) fn service_deadlines(now: i64) -> Option<(i64, i64)> {
+    let end = Period::at(OffsetDateTime::from_unix_timestamp(now).ok()?)
+        .ok()?
+        .end;
+    Some((end, end.checked_add(rating::TEAM.export_days * 86_400)?))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -368,15 +367,11 @@ impl Billing {
     }
 
     async fn account(&self, organization: Uuid) -> Result<Option<Account>, Error> {
-        sqlx::query_as::query_as(
-            "SELECT plan_revision, stripe_customer,
-                payment_ready, activated_at, cancellation_at, export_ends_at FROM crab_billing_accounts
-                WHERE organization = $1",
-        )
-        .bind(organization)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(Into::into)
+        Ok(self
+            .cells
+            .query::<service::Status>(Address::Billing, None, organization)
+            .await?
+            .output)
     }
 
     /// Authorize repository changes and return whether to record managed usage.
@@ -390,58 +385,33 @@ impl Billing {
         organization: Uuid,
         write: bool,
     ) -> Result<bool, Error> {
-        let access: Option<(bool, bool)> = sqlx::query_as::query_as(
-            "SELECT COALESCE(cancellation_at <= EXTRACT(epoch FROM statement_timestamp()), false),
-                    COALESCE(export_ends_at <= EXTRACT(epoch FROM statement_timestamp()), false)
-             FROM crab_billing_accounts WHERE organization = $1",
-        )
-        .bind(organization)
-        .fetch_optional(&self.pool)
-        .await?;
-        match access {
-            Some((_, true)) => Err(Error::ExportExpired),
-            Some((true, false)) if write => Err(Error::ReadOnly),
-            Some(_) => Ok(true),
-            None => Ok(false),
+        let Some(account) = self.account(organization).await? else {
+            return Ok(false);
+        };
+        let at = account.observed_at;
+        if account.export_ends_at.is_some_and(|end| end <= at) {
+            return Err(Error::ExportExpired);
         }
+        if write && account.cancellation_at.is_some_and(|end| end <= at) {
+            return Err(Error::ReadOnly);
+        }
+        Ok(true)
     }
 
     pub(crate) async fn expired_organizations(
         &self,
         organizations: &[Uuid],
     ) -> Result<std::collections::HashSet<Uuid>, Error> {
-        if organizations.is_empty() {
-            return Ok(std::collections::HashSet::new());
+        let mut expired = std::collections::HashSet::new();
+        for page in organizations.chunks(256) {
+            expired.extend(
+                self.cells
+                    .query::<service::Expired>(Address::Billing, None, page.to_vec())
+                    .await?
+                    .output,
+            );
         }
-        Ok(sqlx::query_scalar::query_scalar(
-            "SELECT organization FROM crab_billing_accounts
-             WHERE organization = ANY($1) AND export_ends_at <= EXTRACT(epoch FROM statement_timestamp())",
-        )
-        .bind(organizations)
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .collect())
-    }
-
-    async fn schedule_cancellation(&self, organization: Uuid) -> Result<(i64, i64), Error> {
-        sqlx::query_as::query_as(
-            "WITH cutoff AS (
-                SELECT EXTRACT(epoch FROM (date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')
-                    + INTERVAL '1 month') AT TIME ZONE 'UTC')::bigint AS next_month
-             )
-             UPDATE crab_billing_accounts
-             SET cancellation_at = COALESCE(cancellation_at, cutoff.next_month),
-                 export_ends_at = COALESCE(export_ends_at, cutoff.next_month + $2)
-             FROM cutoff
-             WHERE organization = $1 AND activated_at <= EXTRACT(epoch FROM statement_timestamp())
-             RETURNING cancellation_at, export_ends_at",
-        )
-        .bind(organization)
-        .bind(rating::TEAM.export_days * 86_400)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Conflict)
+        Ok(expired)
     }
 
     async fn overview(
@@ -518,7 +488,7 @@ impl Billing {
             pending_period,
             cancellation_at: account.as_ref().and_then(|account| account.cancellation_at),
             export_ends_at: account.as_ref().and_then(|account| account.export_ends_at),
-            accepted_plan_revision: account.as_ref().map(|account| account.plan_revision),
+            accepted_plan_revision: account.as_ref().map(|_| 1),
             activated_at,
             current_usage,
             export_download_gib,
@@ -672,19 +642,6 @@ async fn secret(path: &PathBuf) -> Result<String, Error> {
 
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
-}
-
-impl FromRow<'_, PgRow> for Account {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            plan_revision: row.try_get("plan_revision")?,
-            stripe_customer: row.try_get("stripe_customer")?,
-            payment_ready: row.try_get("payment_ready")?,
-            activated_at: row.try_get("activated_at")?,
-            cancellation_at: row.try_get("cancellation_at")?,
-            export_ends_at: row.try_get("export_ends_at")?,
-        })
-    }
 }
 
 impl FromRow<'_, PgRow> for UsageRow {

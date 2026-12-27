@@ -27,6 +27,7 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_service(organization).await;
 
     let storage = tempfile::tempdir().unwrap();
     let source = storage.path().join("source");

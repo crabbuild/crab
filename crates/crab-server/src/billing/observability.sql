@@ -33,17 +33,11 @@ WITH clock AS (
         (SELECT min(checkpointed_at) FROM crab_billing_deliveries
          WHERE incomplete AND NOT export)
     ) AS checkpointed_at
-), oldest_invoice AS (
-    SELECT min(o.started_at) AS started_at
-    FROM crab_billing_periods p
-    JOIN crab_billing_invoice_operations o USING (organization, period_start)
-    WHERE p.invoice_status IS NULL
 )
 SELECT floor(extract(epoch FROM clock.sampled_at))::bigint,
        GREATEST(0, floor(extract(epoch FROM clock.sampled_at))::bigint - outstanding.delivery_cutoff),
        GREATEST(0, floor(extract(epoch FROM clock.sampled_at))::bigint - outstanding.retention_cutoff),
        CASE WHEN oldest_delivery.checkpointed_at < clock.sampled_at - $1::bigint * interval '1 second'
             THEN floor(extract(epoch FROM clock.sampled_at - oldest_delivery.checkpointed_at))::bigint
-            ELSE 0 END,
-       GREATEST(0, floor(extract(epoch FROM clock.sampled_at - oldest_invoice.started_at))::bigint)
-FROM clock CROSS JOIN outstanding CROSS JOIN oldest_delivery CROSS JOIN oldest_invoice
+            ELSE 0 END
+FROM clock CROSS JOIN outstanding CROSS JOIN oldest_delivery

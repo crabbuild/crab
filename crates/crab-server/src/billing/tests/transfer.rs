@@ -55,6 +55,7 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         customers.push((payer, customer));
         query("UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1")
             .bind(payer).bind(previous.start).execute(&billing.pool).await.unwrap();
+        billing.seed_service(payer).await;
     }
     assert_ne!(customers[0].1, customers[1].1);
     let catalog = harness.server.catalog().unwrap();
@@ -528,12 +529,12 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             receiver_bytes,
         ),
     ] {
-        let closed: (String, i64, i64, Option<String>) = query_as(
-            "SELECT stored_byte_seconds::text,downloaded_bytes,(SELECT count(*)
-                FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2),stripe_invoice
+        let closed: (String, i64, Option<String>) = query_as(
+            "SELECT stored_byte_seconds::text,downloaded_bytes,stripe_invoice
              FROM crab_billing_periods WHERE organization=$1 AND period_start=$2 AND coverage_digest IS NOT NULL",
         ).bind(payer).bind(previous.start).fetch_one(&billing.pool).await.unwrap();
-        assert_eq!(closed, (storage.to_string(), downloaded, 0, None));
+        assert_eq!(closed, (storage.to_string(), downloaded, None));
+        assert!(attempts(billing, payer, previous.start).await.is_empty());
         let before_collection: super::super::stripe::Page<super::super::stripe::Invoice> = billing
             .stripe
             .get(&format!("invoices?customer={customer}&limit=1"))
