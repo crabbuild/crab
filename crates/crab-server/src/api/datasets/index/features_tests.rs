@@ -296,6 +296,10 @@ fn unsupported_declarations_are_rejected_by_name() {
             "[{name: a, dtype: {class_label: {names: {'0': x, '2': y}}}}]",
             "every id",
         ),
+        (
+            "[{name: a, dtype: {class_label: {names: [x, x]}}}]",
+            "unique",
+        ),
         ("[{name: a, dtype: int8}, {name: a, dtype: int8}]", "unique"),
         ("[{name: a, dtype: 'time32[us]'}]", "`time32[us]`"),
         ("[{name: a, list: int8, length: -2}]", "length"),

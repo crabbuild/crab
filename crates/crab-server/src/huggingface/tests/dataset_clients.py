@@ -38,12 +38,18 @@ configs:
     dtype: int32
   - name: text
     dtype: string
+  - name: label
+    dtype:
+      class_label:
+        names:
+          '0': neg
+          '1': pos
 ---
 """
     files = {
         "README.md": card,
-        "first.csv.gz": gzip.compress(b"id;text\n8;red apple\n"),
-        "last.csv.gz": gzip.compress(b"id;text\n21;green pear\n"),
+        "first.csv.gz": gzip.compress(b"id;text;label\n8;red apple;pos\n"),
+        "last.csv.gz": gzip.compress(b"id;text;label\n21;green pear;neg\n"),
         "default/train/0000.parquet": b"source file at the conversion path",
     }
     typed = api.create_commit(
@@ -95,7 +101,10 @@ elif sys.argv[1] == "viewer":
         assert response.headers["ETag"] == '"' + hashlib.sha256(content).hexdigest() + '"'
     table = pq.read_table(io.BytesIO(content))
     (commit.parent / "pinned-url").write_text(file["url"])
-    expected = [{"id": 8, "text": "red apple"}, {"id": 21, "text": "green pear"}]
+    expected = [
+        {"id": 8, "text": "red apple", "label": 1},
+        {"id": 21, "text": "green pear", "label": 0},
+    ]
     original = load_dataset("alice/typed", name="default", split="train",
                             revision=revision, streaming=True)
     assert list(original) == table.to_pylist() == expected
@@ -104,6 +113,7 @@ elif sys.argv[1] == "viewer":
     assert viewer("splits")["splits"][0]["split"] == "train"
     info = viewer("info", config="default")["dataset_info"]
     assert info["features"]["id"]["dtype"] == "int32"
+    assert info["features"]["label"] == {"names": ["neg", "pos"], "_type": "ClassLabel"}
     assert viewer("size")["size"]["dataset"]["num_rows"] == 2
     assert viewer("croissant")["recordSet"]
     assert [item["row"] for item in viewer("first-rows", **split)["rows"]] == expected
@@ -123,7 +133,7 @@ elif sys.argv[1] == "stream":
     old = (commit.parent / "typed").read_text()
     updated = api.upload_file(
         repo_id="alice/typed", repo_type="dataset", path_in_repo="last.csv.gz",
-        path_or_fileobj=gzip.compress(b"id;text\n22;orange\n"),
+        path_or_fileobj=gzip.compress(b"id;text;label\n22;orange;neg\n"),
     )
     assert updated.oid != old
     url = (commit.parent / "pinned-url").read_text()

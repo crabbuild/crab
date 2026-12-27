@@ -147,6 +147,9 @@ For a split, add `config=default&split=test` to the dataset query.
 Use `/rows` for pagination. The preview can truncate rows and cells to
 fit 1,000,000 bytes. Check `/is-valid` first. Columnar splits with more
 than 48 files do not support interactive search or filtering.
+For Parquet splits, keep column names, order, types and label mappings
+consistent across files. If they differ, the Viewer disables row access.
+You can still download the original files through `/parquet`.
 Check `pending` and `failed` in listings before treating them as complete.
 
 ### Check the private dataset flow locally
@@ -165,8 +168,8 @@ commit back through Python. A second private repository exercises a
 branch edit, a pull request preview and a release tag. The test verifies
 that editing a label preserves a 64-bit identifier in the source file.
 A third repository checks all eleven Viewer routes, anonymous download
-denial and typed values across two compressed CSV files. The browser SQL
-sum must match the values read from the pinned Parquet download. The test
+denial and named class labels across two compressed CSV files.
+The browser SQL sum must match the values read from the pinned Parquet download. The test
 then updates one shard and checks that the original URL still returns an
 HTTP range at the original commit.
 

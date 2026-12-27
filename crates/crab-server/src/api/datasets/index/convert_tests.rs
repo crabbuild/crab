@@ -131,6 +131,53 @@ fn declared_features_fix_the_arrow_schema() {
 }
 
 #[test]
+fn nested_labels_use_names_before_ids_and_preserve_nulls() {
+    let declared = features(
+        r#"
+- name: annotations
+  list:
+  - name: label
+    dtype:
+      class_label:
+        names: ["1", pos]
+- name: answers
+  sequence:
+  - name: label
+    dtype:
+      class_label:
+        names: [neg, pos]
+"#,
+    );
+    let parquet = convert(
+        &[r#"{"annotations":[{"label":"1"},{"label":" pos "},{"label":null}],"answers":{"label":["neg","1",-1]}}"#],
+        Some(&declared),
+    ).unwrap();
+    assert_eq!(
+        json_rows(&batch(parquet)).unwrap(),
+        [serde_json::json!({
+            "annotations": [{"label":0},{"label":1},{"label":null}],
+            "answers":{"label":[0,1,-1]}
+        })]
+    );
+}
+
+#[test]
+fn undeclared_class_names_and_out_of_range_ids_fail_preparation() {
+    let declared = features(
+        "- name: label
+  dtype: {class_label: {names: [neg, pos]}}
+",
+    );
+    for label in [r#""other""#, "2", "-2"] {
+        let row = format!(r#"{{"label":{label}}}"#);
+        assert!(
+            matches!(convert(&[&row], Some(&declared)), Err(Error::Input(_))),
+            "{row}"
+        );
+    }
+}
+
+#[test]
 fn declared_features_are_written_to_file_metadata() {
     let declared = features("- name: id\n  dtype: int32\n");
     let parquet = convert(&[r#"{"id":1}"#], Some(&declared)).unwrap();

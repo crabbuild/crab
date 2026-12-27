@@ -549,6 +549,9 @@ fn leaf(kind: &str, attributes: &Mapping) -> Result<Feature, FeatureError> {
         "ClassLabel" => {
             check(attributes, &["names", "num_classes"])?;
             let names = names(attributes.get("names"))?;
+            if names.iter().collect::<std::collections::HashSet<_>>().len() != names.len() {
+                return Err(FeatureError::Shape("class label names must be unique"));
+            }
             if attributes
                 .get("num_classes")
                 .is_some_and(|count| !count.is_null() && count.as_u64() != Some(names.len() as u64))

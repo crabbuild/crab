@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     sync::Arc,
@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Compression, Error, Format, PARQUET_BYTES, SOURCE_LIMIT,
+    Compression, Error, Feature, Format, PARQUET_BYTES, SOURCE_LIMIT,
     options::{Encoding, HeaderRow, Options},
 };
 
@@ -637,6 +637,78 @@ fn writer(
     )?)
 }
 
+// Only keep paths to labels. Build the name lookup once per split, since
+// ClassLabel columns can have thousands of names and millions of rows.
+enum Labels<'a> {
+    Names(HashMap<&'a str, i64>),
+    Fields(Vec<(&'a str, Self)>),
+}
+
+impl<'a> Labels<'a> {
+    fn fields(columns: &'a [(String, Feature)]) -> Option<Self> {
+        let mut fields = Vec::new();
+        for (name, column) in columns {
+            let mut feature = column;
+            while let Feature::List(item, _) | Feature::Sequence(item, _) = feature {
+                feature = item;
+            }
+            let labels = match feature {
+                Feature::ClassLabel(names) => Self::Names(
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(id, name)| (name.as_str(), id as i64))
+                        .collect(),
+                ),
+                Feature::Struct(children) => {
+                    let Some(labels) = Self::fields(children) else {
+                        continue;
+                    };
+                    labels
+                }
+                _ => continue,
+            };
+            fields.push((name.as_str(), labels));
+        }
+        (!fields.is_empty()).then_some(Self::Fields(fields))
+    }
+
+    fn encode(&self, value: &mut Value) -> Result<(), Error> {
+        // Sequence of structs is stored as a struct of lists. Recurse through
+        // arrays on either side of the field lookup to handle both layouts.
+        if let Value::Array(items) = value {
+            return items.iter_mut().try_for_each(|item| self.encode(item));
+        }
+        match self {
+            Self::Fields(fields) => {
+                for (name, labels) in fields {
+                    if let Some(child) = value.get_mut(*name) {
+                        labels.encode(child)?;
+                    }
+                }
+            }
+            Self::Names(names) if !value.is_null() => {
+                // datasets.ClassLabel resolves an exact name before trimming
+                // whitespace or interpreting a numeric string as an ID.
+                let id = match value.as_str() {
+                    Some(text) => names
+                        .get(text)
+                        .or_else(|| names.get(text.trim()))
+                        .copied()
+                        .or_else(|| text.trim().parse().ok()),
+                    None => value.as_i64(),
+                };
+                let id = id
+                    .filter(|id| (-1..names.len() as i64).contains(id))
+                    .ok_or(Error::Input("Invalid ClassLabel name or ID"))?;
+                *value = Value::from(id);
+            }
+            Self::Names(_) => {}
+        }
+        Ok(())
+    }
+}
+
 /// Write typed batches directly so the index, profile and export agree.
 /// IPC carries its own schema, including nested types and HF metadata.
 pub(super) fn typed(
@@ -649,6 +721,7 @@ pub(super) fn typed(
     mut add: impl FnMut(Value) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if let Some(features) = &options.features {
+        let labels = Labels::fields(features.columns());
         let schema = Arc::new(features.to_arrow());
         let mut output = writer(output, schema.clone(), ArrowWriterOptions::new())?;
         let mut decoder = arrow_json::ReaderBuilder::new(schema)
@@ -666,7 +739,10 @@ pub(super) fn typed(
             let input = open(std::fs::File::open(path)?, compression, budget)?;
             let mut count = 0;
             let mut bytes = 0;
-            read(input, format, options, |row| {
+            read(input, format, options, |mut row| {
+                if let Some(labels) = &labels {
+                    labels.encode(&mut row)?;
+                }
                 bytes += serde_json::to_vec(&row)?.len();
                 decoder.serialize(&[row])?;
                 count += 1;

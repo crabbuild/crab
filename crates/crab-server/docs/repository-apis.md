@@ -1484,9 +1484,11 @@ text and Arrow IPC streams to Parquet. Use up to 128 files per version-1
 split with one format and compression. For non-Parquet inputs, optional
 `.gz`, `.zst` or `.bz2` compression counts against the source budget after
 decompression. Delimited columns default to strings. Declared feature casts
-apply before indexing and profiling. Without declared features, IPC streams
-retain their Arrow schema and metadata. Inferred JSON uses Parquet’s JSON
-logical type for nested or mixed columns.
+apply before indexing and profiling. For `ClassLabel`, the worker resolves
+names before numeric IDs and reserves -1 for an unknown label. Unrecognized
+names and out-of-range IDs fail preparation. Without declared features,
+IPC streams retain their Arrow schema and metadata. Inferred JSON uses
+Parquet’s JSON logical type for nested or mixed columns.
 
 The SQLite worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
