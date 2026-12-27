@@ -560,6 +560,14 @@ export default function Agents({
   const split = !!saved && wide;
   const limits = profile.limits;
   const usage = detail?.usage;
+  const expiry = detail && new Date(detail.expires_ms);
+  // The snapshot's saved usage can lag an active reservation. Only show
+  // remaining capacity at a confirmed pause between model requests.
+  const settled =
+    caughtUp &&
+    !pending &&
+    !busy &&
+    (detail.status === "waiting" || detail.status === "completed");
   // A reservation precedes gateway admission. Only a saved decision
   // confirms usage, even when a lost reply prevents automatic recovery.
   const reservation =
@@ -972,7 +980,7 @@ export default function Agents({
                 </span>
                 {" · "}
                 {usd(usage?.microusd ?? 0)} recorded of{" "}
-                {usd(limits.spend_microusd)}
+                {usd(limits.spend_microusd)} USD per conversation
                 {reservation?.type === "reserved" && (
                   <span className="font-medium text-foreground">
                     {" "}
@@ -995,7 +1003,14 @@ export default function Agents({
                       : "Private edits"
                     : "Read only"}
                   {" · "}
-                  {limits.queued_seconds / 60} minutes from creation ·{" "}
+                  {expiry ? (
+                    <time dateTime={expiry.toISOString()}>
+                      Expires {expiry.toLocaleString()}
+                    </time>
+                  ) : (
+                    <>{limits.queued_seconds / 60} minutes from creation</>
+                  )}
+                  {" · "}
                   {limits.tool_calls} tool calls maximum
                 </p>
                 <p>
@@ -1003,10 +1018,17 @@ export default function Agents({
                   {limits.input_tokens.toLocaleString()} input tokens ·{" "}
                   {usage?.output ?? 0} / {limits.output_tokens} output tokens
                 </p>
-                <p>
-                  {usd(usage?.microusd ?? 0)} recorded of{" "}
-                  {usd(limits.spend_microusd)} USD per conversation
-                </p>
+                {settled && usage && (
+                  <p>
+                    Remaining in this conversation ·{" "}
+                    {(limits.input_tokens - usage.input).toLocaleString()} input
+                    tokens ·{" "}
+                    {(limits.output_tokens - usage.output).toLocaleString()}{" "}
+                    output tokens ·{" "}
+                    {usd(limits.spend_microusd - usage.microusd)} USD. Shared
+                    budgets can limit the next request.
+                  </p>
+                )}
                 {limits.organization_spend_microusd != null &&
                   limits.organization_actor_spend_microusd != null && (
                     <p>

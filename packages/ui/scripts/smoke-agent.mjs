@@ -473,6 +473,15 @@ try {
     await expect(followUp).toBeVisible();
     expect(cursors[0]).toBe(last_seq);
     expect(cursors.every((after) => after >= last_seq)).toBeTruthy();
+    if (process.argv[3] === "file") {
+      await page.locator("summary").filter({ hasText: "Limits" }).click();
+      await expect(
+        page.locator("time").filter({ hasText: "Expires" }),
+      ).toHaveAttribute("datetime", new Date(expires_ms).toISOString());
+      await expect(
+        page.getByText(/Remaining in this conversation/),
+      ).toContainText("$0.000994 USD");
+    }
 
     // Advance only a disposable reader's clock. The original tab still
     // needs to delete this live session through the server.
