@@ -54,23 +54,31 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
         serde_json::to_value(pending).unwrap()["status"],
         "usage_review"
     );
+    // The metrics use Cellar's clock. Even subsecond skew in the database
+    // clock can move a just-imported checkpoint across an age boundary.
+    let sampled = billing
+        .monitoring_snapshot()
+        .await
+        .unwrap()
+        .sampled_at_seconds;
     query(
         "INSERT INTO crab_billing_deliveries
            (attempt,organization,repository,ownership_epoch,period_start,checkpointed_at,incomplete,export)
-         VALUES ($1,$3,$4,1,$5,NOW()-interval '45 minutes',true,false),
-                ($2,$3,$4,1,$5,NOW()-interval '2 days',true,true)",
+         VALUES ($1,$3,$4,1,$5,to_timestamp($6::bigint)-interval '45 minutes',true,false),
+                ($2,$3,$4,1,$5,to_timestamp($6::bigint)-interval '2 days',true,true)",
     )
     .bind(Uuid::now_v7())
     .bind(Uuid::now_v7())
     .bind(organization)
     .bind(Uuid::now_v7())
     .bind(current.start)
+    .bind(sampled)
     .execute(&billing.pool)
     .await
     .unwrap();
     billing.seed_attempts().await;
     use crate::cells::billing::webhooks::{Event, Import};
-    let ms = now() * 1000;
+    let ms = sampled * 1000;
     let event = || Event {
         id: Uuid::now_v7().to_string(),
         kind: "invoice.paid".into(),
@@ -122,7 +130,7 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
         period: previous.start,
         step: "draft".into(),
         digest: "c".repeat(64),
-        started: now() - 7200,
+        started: sampled - 7200,
         receipt: None,
     };
     write::<Journal>(&billing.cells, op)
