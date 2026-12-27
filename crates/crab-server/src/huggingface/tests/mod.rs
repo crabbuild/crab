@@ -15,9 +15,13 @@ mod listing;
 mod parity;
 mod refs;
 mod viewer;
+mod viewer_croissant;
 mod viewer_parquet;
+mod viewer_rows;
+mod viewer_search;
 mod viewer_size;
 mod viewer_splits;
+mod viewer_statistics;
 
 /// A Hub listener for one harness, stopped when dropped.
 struct Listener {

@@ -21,10 +21,6 @@ use crate::{app, auth::Principal, repository::Repository, server::Server};
 mod discovery;
 mod exports;
 mod external;
-#[expect(
-    dead_code,
-    reason = "Viewer and Hub dataset handlers that read this facade are not mounted yet"
-)]
 pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;

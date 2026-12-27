@@ -205,6 +205,47 @@ async fn viewer_parquet_with_revision_names_the_commit_and_its_urls_download_it(
     f.h.close().await;
 }
 
+/// The Request_Budget row for `/parquet`: the listing reads Split states and
+/// conversion records only, never a conversion or LFS Data_File body, and
+/// writes nothing once every Split is prepared.
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_parquet_lists_files_without_reading_data_bodies() {
+    let f = Fixture::new().await;
+    f.prepare().await;
+    let repo =
+        f.h.server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+    while crate::api::datasets::prepare_due(&f.h.server, &repo)
+        .await
+        .unwrap()
+    {}
+    f.counted.reset();
+    let reply = f.viewer("").await;
+    let bodies: Vec<_> = f
+        .counted
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.location.ends_with("converted.parquet") || request.location.contains("lfs")
+        })
+        .map(|request| request.location.clone())
+        .collect();
+    assert_eq!(
+        (
+            reply.status,
+            listed(&reply.body).len(),
+            bodies,
+            f.counted.put_requests()
+        ),
+        (StatusCode::OK, 4, Vec::<String>::new(), 0),
+        "{:?}",
+        f.counted.counts()
+    );
+    f.h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn viewer_parquet_config_narrows_the_listing_and_an_unknown_one_is_not_found() {
     let f = Fixture::new().await;

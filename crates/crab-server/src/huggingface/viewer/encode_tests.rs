@@ -316,7 +316,8 @@ fn asset_signatures_bind_target_credential_and_expiry() {
     };
     let other_commit =
         ObjectId::from_hex(b"89abcdef0123456789abcdef0123456789abcdef").expect("hex");
-    let cases: [(&str, Target<'_>, &[u8; 32], Signed, u64, bool); 9] = [
+    type Case<'a> = (&'a str, Target<'a>, &'a [u8; 32], Signed, u64, bool);
+    let cases: [Case<'_>; 9] = [
         ("valid", target(), &KEY, parse(&src).1, EXPIRES - 1, true),
         ("expired", target(), &KEY, parse(&src).1, EXPIRES, false),
         ("other key", target(), &OTHER_KEY, parse(&src).1, 0, false),

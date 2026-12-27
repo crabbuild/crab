@@ -278,13 +278,31 @@ pub(super) struct ColumnStatistics {
 pub(super) enum ColumnType {
     Float,
     Int,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the profile records no class labels yet")
+    )]
     ClassLabel,
     StringLabel,
+    #[expect(
+        dead_code,
+        reason = "text statistics need length data the profile lacks"
+    )]
     StringText,
     Bool,
+    #[expect(
+        dead_code,
+        reason = "list statistics need length data the profile lacks"
+    )]
     List,
+    #[expect(dead_code, reason = "media columns have no profile statistics yet")]
     Audio,
+    #[expect(dead_code, reason = "media columns have no profile statistics yet")]
     Image,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the profile records no datetime type yet")
+    )]
     Datetime,
 }
 
@@ -297,6 +315,10 @@ pub(super) enum Statistics {
     /// `max` and bin edges as JSON integers, as the Reference_Viewer writes them.
     Numerical(Distribution<Number>),
     /// `DatetimeStatisticsItem`, with ISO 8601 strings.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the profile records no datetime type yet")
+    )]
     Datetime(Distribution<String>),
     Categorical(CategoricalStatistics),
     Bool(BoolStatistics),

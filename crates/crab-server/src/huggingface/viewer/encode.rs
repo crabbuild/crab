@@ -89,13 +89,6 @@ pub(super) struct Assets<'a> {
 }
 
 impl<'a> Assets<'a> {
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "Row endpoints that sign asset URLs are not mounted yet"
-        )
-    )]
     pub(super) fn new(
         hub: &'a Hub,
         request: &'a Request,
@@ -380,12 +373,13 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
             .to_digit(16)
             .and_then(|digit| u8::try_from(digit).ok())
     }
-    if text.len() % 2 != 0 {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    text.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+    pairs
+        .iter()
+        .map(|[high, low]| Some((nibble(*high)? << 4) | nibble(*low)?))
         .collect()
 }
 
@@ -650,6 +644,10 @@ pub(super) async fn asset(
 
 /// The principal an asset URL's credential names now, so revoked tokens
 /// and grants stop serving before the URL expires.
+#[expect(
+    clippy::result_large_err,
+    reason = "the asset handler returns rejections as ready axum responses"
+)]
 async fn grant(hub: &Hub, credential: Uuid) -> Result<Principal, Response> {
     if credential.is_nil() {
         return Ok(Principal::anonymous());

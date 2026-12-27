@@ -34,13 +34,6 @@ pub(super) enum ViewerError {
     #[error("Parameter '{0}' is required")]
     Missing(&'static str),
     /// A query parameter is present but invalid, for example a negative `offset`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Row endpoints that validate windows are not mounted yet"
-        )
-    )]
     #[error("{0}")]
     Invalid(&'static str),
     /// The dataset is missing or the caller cannot read it. Both share one

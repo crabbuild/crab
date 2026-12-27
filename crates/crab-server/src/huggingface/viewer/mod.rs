@@ -38,28 +38,18 @@ use crate::{
     app,
     auth::Principal,
 };
+mod croissant;
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Row endpoints that encode cells are not mounted yet"
-    )
-)]
 mod encode;
 mod error;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The /filter endpoint is not mounted yet")
-)]
 mod filter;
 mod parquet;
+mod rows;
+mod search;
 mod size;
 mod splits;
-#[expect(
-    dead_code,
-    reason = "Viewer handlers that construct these responses are not mounted yet"
-)]
+mod statistics;
+mod truncate;
 mod wire;
 
 #[cfg(test)]
@@ -145,8 +135,6 @@ trait Body: Sync {
 }
 
 impl Body for Endpoint {
-    // Each endpoint's task replaces its arm; until then it answers a
-    // well-formed capability error rather than fake data.
     async fn answer(&self, hub: &Hub, request: &Request) -> Result<Answer, ViewerError> {
         match self {
             Self::IsValid => splits::is_valid(hub, request).await,
@@ -154,7 +142,12 @@ impl Body for Endpoint {
             Self::Parquet => parquet::parquet(hub, request).await,
             Self::Info => size::info(hub, request).await,
             Self::Size => size::size(hub, request).await,
-            _ => Err(Problem::Capability.into()),
+            Self::Croissant => croissant::croissant(hub, request).await,
+            Self::Statistics => statistics::statistics(hub, request).await,
+            Self::Search => search::search(hub, request).await,
+            Self::Filter => search::filter(hub, request).await,
+            Self::FirstRows => rows::first_rows(hub, request).await,
+            Self::Rows => rows::rows(hub, request).await,
         }
     }
 }
@@ -235,10 +228,6 @@ struct Request {
     /// must not be cached.
     base: String,
     /// The caller's grant identity, which asset URLs in row bodies bind.
-    #[expect(
-        dead_code,
-        reason = "Row endpoints that sign asset URLs are not mounted yet"
-    )]
     credential: encode::Credential,
 }
 
@@ -387,6 +376,11 @@ async fn authorize(
         Err(_) => return Err(Problem::Busy.into()),
     };
     let query = Query::parse(endpoint, query)?;
+    // A bad `offset` or `length` is 422 before revision resolution or any
+    // Split read, so invalid windows cost no object-store request.
+    if endpoint.parameters().contains(&"length") {
+        rows::window(&query)?;
+    }
     let snapshot = open(hub, &principal, &query).await?;
     Ok(Request {
         snapshot,

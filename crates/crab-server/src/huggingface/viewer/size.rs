@@ -32,7 +32,7 @@ const INFO: &str = "config-info";
 const SIZE: &str = "config-size";
 
 /// One Split of the requested scope, in layout order.
-struct Measured<'a> {
+pub(super) struct Measured<'a> {
     config: &'a str,
     split: &'a str,
     outcome: Outcome,
@@ -222,7 +222,11 @@ pub(super) async fn size(hub: &Hub, request: &Request) -> Result<Answer, ViewerE
 
 /// Reads the conversion of every prepared Split in scope and queues the
 /// unprepared ones. An unknown Configuration fails before any state read.
-async fn measure<'r>(hub: &Hub, request: &'r Request) -> Result<Vec<Measured<'r>>, ViewerError> {
+/// `/croissant` measures through this too, so it keeps the `/info` budget.
+pub(super) async fn measure<'r>(
+    hub: &Hub,
+    request: &'r Request,
+) -> Result<Vec<Measured<'r>>, ViewerError> {
     let config = request.query.parameters.get("config").map(String::as_str);
     let names: Vec<(&str, &str)> = request
         .snapshot
@@ -278,7 +282,7 @@ async fn measure<'r>(hub: &Hub, request: &'r Request) -> Result<Vec<Measured<'r>
 
 /// Groups the measured Splits by Configuration, keeping every Configuration
 /// in scope, with only its prepared Splits.
-fn prepared<'m>(measured: &'m [Measured<'_>]) -> Vec<Prepared<'m>> {
+pub(super) fn prepared<'m>(measured: &'m [Measured<'_>]) -> Vec<Prepared<'m>> {
     let mut grouped: Vec<Prepared<'m>> = Vec::new();
     for item in measured {
         if grouped
