@@ -84,8 +84,13 @@ impl Read for Lookup {
                 ORDER BY pruned_ms,before_digest LIMIT 1"
             }
         };
-        let rows=ctx.query(&format!("SELECT job,created_us,state,pruned_ms,reclamation,finished_ms,retry_ms,reclaimed_ms
-                FROM billing_history_jobs WHERE repository=?1 {selector}"),&args)?;
+        let rows = ctx.query(
+            &format!(
+                "SELECT job,created_us,state,pruned_ms,reclamation,finished_ms,retry_ms,reclaimed_ms
+                FROM billing_history_jobs WHERE repository=?1 {selector}"
+            ),
+            &args,
+        )?;
         match rows.rows.first().map(Vec::as_slice) {
             None => Ok(None),
             Some(
@@ -126,9 +131,18 @@ impl Read for Applied {
         ctx: &mut Transaction<'_>,
         (repo, generation, after): Self::Input,
     ) -> Result<Self::Output> {
-        ctx.query("SELECT job FROM billing_history_jobs WHERE repository=? AND generation=? AND state='applied'
-            AND before_digest>? ORDER BY before_digest LIMIT 64",&[key(repo)?,Integer(generation),Text(after)])?
-            .rows.into_iter().map(|r|match r.as_slice(){[Text(s)]=>Ok(serde_json::from_str(s)?),_=>Err(Error::SchemaUnavailable)}).collect()
+        ctx.query(
+            "SELECT job FROM billing_history_jobs WHERE repository=? AND generation=? AND state='applied'
+            AND before_digest>? ORDER BY before_digest LIMIT 64",
+            &[key(repo)?, Integer(generation), Text(after)],
+        )?
+        .rows
+        .into_iter()
+        .map(|r| match r.as_slice() {
+            [Text(s)] => Ok(serde_json::from_str(s)?),
+            _ => Err(Error::SchemaUnavailable),
+        })
+        .collect()
     }
 }
 
@@ -163,62 +177,107 @@ impl Mutation for Update {
         let id = key(repo)?;
         let now = ctx.now_ms();
         let saved = match change {
-            Change::Import(record)=>{
-                let job=&record.job;
-                if Imported::execute(ctx,())? {
+            Change::Import(record) => {
+                let job = &record.job;
+                if Imported::execute(ctx, ())? {
                     return Ok(MutationResult::Success(false));
                 }
-                if let Some(existing)=Lookup::execute(ctx,(repo,Find::Before(job.before.clone())))?{
-                    return Ok(MutationResult::Success(existing==record))
+                if let Some(existing) = Lookup::execute(ctx, (repo, Find::Before(job.before.clone())))? {
+                    return Ok(MutationResult::Success(existing == record));
                 }
-                ctx.query("INSERT INTO billing_history_jobs(repository,before_digest,generation,job,created_us,state,pruned_ms,
+                ctx.query(
+                    "INSERT INTO billing_history_jobs(repository,before_digest,generation,job,created_us,state,pruned_ms,
                     reclamation,finished_ms,retry_ms,reclaimed_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)",&[id,Text(job.before.clone()),Integer(job.placement),Text(serde_json::to_string(job)?),
-                Integer(record.created_us),Text(record.state),record.pruned_ms.map_or(Null,Integer),record.reclamation.map_or(Null,Text),
-                record.finished_ms.map_or(Null,Integer),Integer(record.retry_ms),record.reclaimed_ms.map_or(Null,Integer)])?
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    &[
+                        id,
+                        Text(job.before.clone()),
+                        Integer(job.placement),
+                        Text(serde_json::to_string(job)?),
+                        Integer(record.created_us),
+                        Text(record.state),
+                        record.pruned_ms.map_or(Null, Integer),
+                        record.reclamation.map_or(Null, Text),
+                        record.finished_ms.map_or(Null, Integer),
+                        Integer(record.retry_ms),
+                        record.reclaimed_ms.map_or(Null, Integer),
+                    ],
+                )?
             }
-            Change::Queue(job)=>{
-                if job.epoch<0 || job.keep_last<=0 || job.expires_at<=0 || job.organization.is_nil() ||
-                    [&job.before,&job.fence,&job.entered,&job.retired,&job.released].iter().any(|s|s.len()!=64||!s.bytes().all(|b|b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+            Change::Queue(job) => {
+                let digests = [&job.before, &job.fence, &job.entered, &job.retired, &job.released];
+                if job.epoch < 0
+                    || job.keep_last <= 0
+                    || job.expires_at <= 0
+                    || job.organization.is_nil()
+                    || digests.iter().any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
                 {
-                    return Err(Error::Invalid("invalid history retirement"))
+                    return Err(Error::Invalid("invalid history retirement"));
                 }
-                ctx.query("INSERT INTO billing_history_jobs(repository,before_digest,generation,job,created_us,state)
-                    VALUES(?,?,?,?,?,'queued') ON CONFLICT DO NOTHING",&[id,Text(job.before.clone()),Integer(job.placement),Text(serde_json::to_string(&job)?),Integer(now*1000)])?
+                ctx.query(
+                    "INSERT INTO billing_history_jobs(repository,before_digest,generation,job,created_us,state)
+                    VALUES(?,?,?,?,?,'queued') ON CONFLICT DO NOTHING",
+                    &[id, Text(job.before.clone()), Integer(job.placement), Text(serde_json::to_string(&job)?), Integer(now * 1000)],
+                )?
             }
-            Change::Supersede(before)=>ctx.query("UPDATE billing_history_jobs SET state='superseded'
-                WHERE repository=? AND before_digest=? AND state='queued'",&[id,Text(before)])?,
-            Change::Apply(before,baseline,through)=>{
-                let Some(r)=Lookup::execute(ctx,(repo,Find::Queued))? else{return Ok(MutationResult::Success(false))};
-                if r.job.before!=before || payload::AppliedRoot::execute(ctx,(baseline,r.job.released,through))?.is_none(){
-                    return Ok(MutationResult::Success(false))
+            Change::Supersede(before) => ctx.query(
+                "UPDATE billing_history_jobs SET state='superseded'
+                WHERE repository=? AND before_digest=? AND state='queued'",
+                &[id, Text(before)],
+            )?,
+            Change::Apply(before, baseline, through) => {
+                let Some(r) = Lookup::execute(ctx, (repo, Find::Queued))? else {
+                    return Ok(MutationResult::Success(false));
+                };
+                if r.job.before != before || payload::AppliedRoot::execute(ctx, (baseline, r.job.released, through))?.is_none() {
+                    return Ok(MutationResult::Success(false));
                 }
-                ctx.query("UPDATE billing_history_jobs SET state='applied' WHERE repository=? AND before_digest=? AND state='queued'",&[id,Text(before)])?
+                ctx.query(
+                    "UPDATE billing_history_jobs SET state='applied' WHERE repository=? AND before_digest=? AND state='queued'",
+                    &[id, Text(before)],
+                )?
             }
-            Change::Prune(before)=>ctx.query("UPDATE billing_history_jobs SET pruned_ms=?
-                WHERE repository=? AND before_digest=? AND state='applied' AND pruned_ms IS NULL",&[Integer(now),id,Text(before)])?,
-            Change::Plan(g,before,plan)=>{
-                if Lookup::execute(ctx,(repo,Find::Due(g)))?.is_none_or(|r|r.job.before!=before){
-                    return Ok(MutationResult::Success(false))
+            Change::Prune(before) => ctx.query(
+                "UPDATE billing_history_jobs SET pruned_ms=?
+                WHERE repository=? AND before_digest=? AND state='applied' AND pruned_ms IS NULL",
+                &[Integer(now), id, Text(before)],
+            )?,
+            Change::Plan(g, before, plan) => {
+                if Lookup::execute(ctx, (repo, Find::Due(g)))?.is_none_or(|r| r.job.before != before) {
+                    return Ok(MutationResult::Success(false));
                 }
-                ctx.query("UPDATE billing_history_jobs SET reclamation=? WHERE repository=? AND before_digest=?",&[Text(plan),id,Text(before)])?
+                ctx.query("UPDATE billing_history_jobs SET reclamation=? WHERE repository=? AND before_digest=?", &[Text(plan), id, Text(before)])?
             }
-            Change::Finish(before,digest)=>ctx.query("UPDATE billing_history_jobs SET finished_ms=?
-                WHERE repository=? AND before_digest=? AND json_extract(reclamation,'$.entered')=?",&[Integer(now),id,Text(before),Text(digest)])?,
-            Change::Release(scope,before,digest)=>{
+            Change::Finish(before, digest) => ctx.query(
+                "UPDATE billing_history_jobs SET finished_ms=?
+                WHERE repository=? AND before_digest=? AND json_extract(reclamation,'$.entered')=?",
+                &[Integer(now), id, Text(before), Text(digest)],
+            )?,
+            Change::Release(scope, before, digest) => {
                 // Keep the exact sweep fence recoverable until each deletion
                 // dispatch has been resolved in the capacity ledger.
-                if scope.repository!=repo || !physical::Pending::execute(ctx,(scope,digest.clone()))?.is_empty(){
-                    return Ok(MutationResult::Success(false))
+                if scope.repository != repo || !physical::Pending::execute(ctx, (scope, digest.clone()))?.is_empty() {
+                    return Ok(MutationResult::Success(false));
                 }
-                ctx.query("UPDATE billing_history_jobs SET reclaimed_ms=finished_ms,retry_ms=?,finished_ms=NULL,reclamation=NULL
-                    WHERE repository=? AND before_digest=? AND generation=? AND json_extract(reclamation,'$.entered')=?",
-                    &[Integer(now+600_000),id,Text(before),Integer(scope.generation),Text(digest)])?
+                ctx.query(
+                    "UPDATE billing_history_jobs SET reclaimed_ms=finished_ms,retry_ms=?,finished_ms=NULL,reclamation=NULL
+                    WHERE repository=? AND before_digest=? AND generation=? AND json_extract(reclamation,'$.entered')=?
+                    AND json_extract(reclamation,'$.organization')=? AND json_extract(reclamation,'$.epoch')=?",
+                    &[
+                        Integer(now + 600_000),
+                        id,
+                        Text(before),
+                        Integer(scope.generation),
+                        Text(digest),
+                        Text(scope.organization.to_string()),
+                        Integer(scope.epoch),
+                    ],
+                )?
             }
             #[cfg(test)]
-            Change::Age=>ctx.query("UPDATE billing_history_jobs SET pruned_ms=? WHERE repository=? AND pruned_ms IS NOT NULL",&[Integer(now-172_800_000),id])?,
+            Change::Age => ctx.query("UPDATE billing_history_jobs SET pruned_ms=? WHERE repository=? AND pruned_ms IS NOT NULL", &[Integer(now - 172_800_000), id])?,
             #[cfg(test)]
-            Change::Retry=>ctx.query("UPDATE billing_history_jobs SET retry_ms=0 WHERE repository=?",&[id])?,
+            Change::Retry => ctx.query("UPDATE billing_history_jobs SET retry_ms=0 WHERE repository=?", &[id])?,
         };
         Ok(MutationResult::Success(saved.rows_affected == 1))
     }
@@ -254,10 +313,19 @@ impl Mutation for Mark {
     ) -> Result<MutationResult<Self::Output>> {
         // A retry can race admission of another plan for the same job.
         // Check the exact native fence in the transaction that marks claims.
-        let active=ctx.query("SELECT 1 FROM billing_history_jobs WHERE repository=? AND generation=? AND before_digest=?
+        let active = ctx.query(
+            "SELECT 1 FROM billing_history_jobs WHERE repository=? AND generation=? AND before_digest=?
             AND json_extract(reclamation,'$.entered')=? AND json_extract(reclamation,'$.organization')=?
             AND json_extract(reclamation,'$.epoch')=? AND finished_ms IS NULL",
-            &[key(scope.repository)?,Integer(scope.generation),Text(before),Text(digest.clone()),Text(scope.organization.to_string()),Integer(scope.epoch)])?;
+            &[
+                key(scope.repository)?,
+                Integer(scope.generation),
+                Text(before),
+                Text(digest.clone()),
+                Text(scope.organization.to_string()),
+                Integer(scope.epoch),
+            ],
+        )?;
         if active.rows.is_empty() {
             return Ok(MutationResult::Rejected(physical::Outcome::Conflict));
         }
