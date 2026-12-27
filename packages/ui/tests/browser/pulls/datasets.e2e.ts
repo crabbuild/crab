@@ -34,7 +34,28 @@ test("dataset review loads profiles only on demand at the recorded base and head
         config: "default",
         split: "train",
         rows: 2,
+        truncated: head,
         columns: [
+          {
+            name: "stable",
+            absent: 0,
+            nulls: 0,
+            types: { number: 2 },
+            numeric: null,
+            categories: [],
+          },
+          ...(head
+            ? []
+            : [
+                {
+                  name: "unknown",
+                  absent: 0,
+                  nulls: 0,
+                  types: { number: 2 },
+                  numeric: null,
+                  categories: [],
+                },
+              ]),
           {
             name: "country",
             absent: 0,
@@ -61,6 +82,16 @@ test("dataset review loads profiles only on demand at the recorded base and head
   await expect(page.getByLabel("Compare dataset split")).toContainText(
     "validation · Added",
   );
+  await expect(table).toContainText("+50 pp");
+  await expect(table).toContainText("Distribution changed");
+  await expect(table).toContainText("Outside head profile");
+  await expect(
+    table.getByRole("link", { name: "Selected profile for country" }),
+  ).toHaveAttribute("href", /column=1/);
+  await page.getByRole("checkbox", { name: "Changed fields only" }).click();
+  await expect(table).not.toContainText("stable");
+  await expect(table).not.toContainText("unknown");
+  await expect(table).toContainText("country");
   expect(reads.sort()).toEqual(
     [
       "profile@" + base_oid,

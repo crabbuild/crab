@@ -1,3 +1,4 @@
+import { Checkbox } from "@/components/ui/checkbox";
 import { useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -63,36 +64,61 @@ function Metrics({ column }: { column?: Column }) {
     </>
   );
 }
-function check(
+function changes(
   old: Column | undefined,
   next: Column | undefined,
   base?: Ready,
   head?: Ready,
 ) {
-  if (!next)
-    return head?.truncated || head?.sharded
-      ? "Outside head profile"
-      : "Removed";
   const flags: string[] = [];
-  if (base && !old)
-    flags.push(
-      base.truncated || base.sharded ? "Outside base profile" : "Added",
-    );
-  if (old && columnTypes(old).join() !== columnTypes(next).join())
+  if (!next) return head?.truncated || head?.sharded ? [] : ["Removed"];
+  if (!old) return base?.truncated || base?.sharded ? [] : ["Added"];
+  if (columnTypes(old).join() !== columnTypes(next).join())
     flags.push("Type changed");
-  if (columnTypes(next).length > 1) flags.push("Mixed types");
-  const missing = next.nulls + next.absent;
-  if (missing && head?.rows === missing) flags.push("No populated values");
-  else if (missing)
-    flags.push(
-      old &&
-        base &&
-        head &&
-        missing * base.rows > (old.nulls + old.absent) * head.rows
-        ? "Missing rate increased"
-        : "Missing values",
-    );
-  return flags.join(" · ") || "—";
+  if (base?.rows && head?.rows) {
+    const delta =
+      (next.nulls + next.absent) / head.rows -
+      (old.nulls + old.absent) / base.rows;
+    if (delta) {
+      const amount = (100 * Math.abs(delta)).toLocaleString(undefined, {
+        maximumFractionDigits: 3,
+      });
+      flags.push(
+        "Missing rate " +
+          (delta > 0 ? "increased" : "decreased") +
+          " · " +
+          (delta > 0 ? "+" : "−") +
+          (amount === "0" ? "<0.001" : amount) +
+          " pp",
+      );
+    } else if (old.nulls / base.rows !== next.nulls / head.rows)
+      flags.push("Null and absent shares changed");
+    const distribution = (column: Column, rows: number) =>
+      JSON.stringify([
+        column.numeric?.bins.map((b) => [b.lower, b.upper, b.count / rows]),
+        column.categories.map((c) => [c.value, c.count / rows]).sort(),
+      ]);
+    if (distribution(old, base.rows) !== distribution(next, head.rows))
+      flags.push("Distribution changed");
+  }
+  if (
+    old.numeric?.min !== next.numeric?.min ||
+    old.numeric?.max !== next.numeric?.max
+  )
+    flags.push("Range changed");
+  return flags;
+}
+
+function profileLink(side: Side, split: Split, column?: number) {
+  return repoHref(side.repo, {
+    repository_id: side.repo.id,
+    view: "datasets",
+    rev: side.rev,
+    config: split.config,
+    split: split.split,
+    panel: "profile",
+    column: column?.toString(),
+  });
 }
 
 export function ProfileComparison({
@@ -104,6 +130,7 @@ export function ProfileComparison({
   after?: Side;
   split: Split;
 }) {
+  const [changedOnly, setChangedOnly] = useState(false);
   const base = useProfile(before ?? after!, before ? split : undefined);
   const head = useProfile(after ?? before!, after ? split : undefined);
   const left = base.profile,
@@ -113,6 +140,25 @@ export function ProfileComparison({
   const a = columns(left),
     b = columns(right);
   const names = new Set([...a.keys(), ...b.keys()]);
+  const comparing = !!(left && right);
+  const fields = Array.from(names, (name) => {
+    const old = a.get(name),
+      next = b.get(name);
+    const flags = before ? changes(old, next, left, right) : [];
+    const changed = flags.length > 0;
+    if (comparing && !old && !changed) flags.push("Outside base profile");
+    if (comparing && !next && !changed) flags.push("Outside head profile");
+    if (next && columnTypes(next).length > 1) flags.push("Mixed types");
+    if (next && next.absent + next.nulls > 0) {
+      if (next.absent + next.nulls === right?.rows)
+        flags.push("No populated values");
+      else if (!flags.some((flag) => flag.startsWith("Missing rate")))
+        flags.push("Missing values");
+    }
+    return { name, old, next, flags, changed };
+  });
+  const changed = fields.filter((f) => f.changed);
+  const visible = comparing && changedOnly ? changed : fields;
   const pending = !!((before && !left) || (after && !right));
   return (
     <div className="min-w-0 space-y-2 text-sm">
@@ -121,18 +167,7 @@ export function ProfileComparison({
           if (!side) return null;
           const { profile, loading } = i ? head : base;
           return (
-            <Link
-              key={i}
-              className="underline"
-              href={repoHref(side.repo, {
-                repository_id: side.repo.id,
-                view: "datasets",
-                rev: side.rev,
-                config: split.config,
-                split: split.split,
-                panel: "profile",
-              })}
-            >
+            <Link key={i} className="underline" href={profileLink(side, split)}>
               {i ? "Selected" : "Base"} {short(side.rev)} ·{" "}
               {profile
                 ? formatCount(profile.rows, "row")
@@ -151,14 +186,32 @@ export function ProfileComparison({
             <p role="status">{right ? "Empty split" : "Split removed"}</p>
           )}
           <p className="text-xs text-muted-foreground">
-            Full split · Observed types, ranges and top values by count. Checks
-            flag missing values and mixed types.
+            Observed types, ranges and top values. Distribution compares
+            histogram bins and top-value shares. Checks are advisory.
             {[left, right].some((p) => p?.truncated || p?.sharded) &&
               " Partial column coverage. Unprofiled fields are unknown."}
           </p>
+          {comparing && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 font-medium">
+                <Checkbox
+                  checked={changedOnly}
+                  onCheckedChange={(v) => setChangedOnly(v === true)}
+                />
+                Changed fields only
+              </label>
+              <span className="text-xs text-muted-foreground">
+                {changed.length} of {fields.length} fields changed · pp =
+                percentage points
+              </span>
+            </div>
+          )}
+          {!visible.length && (
+            <p role="status">No confirmed field changes in these profiles.</p>
+          )}
           <div className="max-h-96 overflow-auto">
             <table
-              className="w-full text-left text-sm"
+              className="profile-comparison w-full text-left text-sm"
               aria-label="Schema and distribution comparison"
             >
               <thead className="sticky top-0 bg-muted [&_th]:p-2">
@@ -170,23 +223,60 @@ export function ProfileComparison({
                 </tr>
               </thead>
               <tbody>
-                {Array.from(names, (name) => (
+                {visible.map(({ name, old, next, flags, changed }) => (
                   <tr
                     key={name}
-                    className="border-t align-top [&>*]:min-w-28 [&>*]:p-2 [&>*]:wrap-anywhere"
+                    className="border-t align-top [&>*]:p-2 [&>*]:wrap-anywhere"
                   >
-                    <th>{name}</th>
-                    {left && (
+                    <th scope="row">{name}</th>
+                    {left && before && (
                       <td>
-                        <Metrics column={a.get(name)} />
+                        <Link
+                          className="mb-1 block text-xs underline"
+                          aria-label={"Base profile for " + name}
+                          href={profileLink(
+                            before,
+                            split,
+                            old ? left.columns.indexOf(old) : undefined,
+                          )}
+                        >
+                          Base
+                        </Link>
+                        <Metrics column={old} />
                       </td>
                     )}
-                    {right && (
+                    {right && after && (
                       <td>
-                        <Metrics column={b.get(name)} />
+                        <Link
+                          className="mb-1 block text-xs underline"
+                          aria-label={"Selected profile for " + name}
+                          href={profileLink(
+                            after,
+                            split,
+                            next ? right.columns.indexOf(next) : undefined,
+                          )}
+                        >
+                          Selected
+                        </Link>
+                        <Metrics column={next} />
                       </td>
                     )}
-                    <td>{check(a.get(name), b.get(name), left, right)}</td>
+                    <td>
+                      {flags.length
+                        ? flags.map((flag) => (
+                            <div
+                              key={flag}
+                              className={
+                                changed
+                                  ? "mb-1 font-medium text-info"
+                                  : "text-muted-foreground"
+                              }
+                            >
+                              {flag}
+                            </div>
+                          ))
+                        : "—"}
+                    </td>
                   </tr>
                 ))}
               </tbody>

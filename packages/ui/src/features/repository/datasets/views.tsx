@@ -15,6 +15,9 @@ import {
   GraphIcon,
   LinkIcon,
   TrashIcon,
+  StarIcon,
+  StarFillIcon,
+  KebabHorizontalIcon,
 } from "@primer/octicons-react";
 import type { Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
@@ -42,7 +45,12 @@ export function pinned(
   });
 }
 
-type Saved = { name: string; href: string };
+type Saved = {
+  name: string;
+  href: string;
+  favorite?: boolean;
+  folder?: string;
+};
 
 function load(key: string): Saved[] {
   try {
@@ -56,6 +64,7 @@ function load(key: string): Saved[] {
           typeof x.name === "string" &&
           "href" in x &&
           typeof x.href === "string" &&
+          (!("folder" in x) || typeof x.folder === "string") &&
           x.href.startsWith("/") &&
           new URL(x.href, location.origin).origin === location.origin,
       );
@@ -109,7 +118,7 @@ export function ViewTools({
   params,
   chart,
 }: {
-  chart?: ChartParams;
+  chart?: Omit<ChartParams, "sql"> & { sql?: string; scan?: string };
   view: StudioView;
   params: Record<string, string | undefined>;
 }) {
@@ -119,7 +128,10 @@ export function ViewTools({
     view.repo.id,
   ]);
   const [draft, setDraft] = useState(false);
-  const edited = chart && chart.sql !== params.sql;
+  const edited =
+    chart?.sql !== undefined &&
+    (chart.sql !== params.sql ||
+      (params.engine === "server" && chart.scan !== params.scan));
   const includeChart = chart && !(edited && draft);
   const href = pinned(view, includeChart ? { ...params, ...chart } : params);
   const preview = chart && (
@@ -168,23 +180,83 @@ export function ViewTools({
         </pre>
       )}
       <p className="m-0 text-xs text-muted-foreground">
-        {includeChart
-          ? "The link includes SQL and chart settings. Run the query to see results."
-          : "Includes the edited SQL draft only."}
+        {chart.sql === undefined
+          ? "Opens this page of rows with its filters, order and chart settings."
+          : includeChart
+            ? "The link includes SQL and chart settings. Run the query to see results."
+            : "Includes the edited SQL draft only."}
+        {params.criteria && (
+          <span className="block">
+            Filter values are included in this link.
+          </span>
+        )}
+        {includeChart && chart.scan === "full" && (
+          <strong className="block">Full split scan selected.</strong>
+        )}
       </p>
     </>
   );
 
   const [views, setViews] = useState<Saved[]>([]);
   const [message, setMessage] = useState("");
+  const [filter, setFilter] = useState("");
+  const [editing, setEditing] = useState<string>();
+  const [action, setAction] = useState<
+    "rename" | "duplicate" | "update" | "delete"
+  >();
+  const visible = views
+    .filter((v) =>
+      [v.name, v.folder]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(filter.trim().toLocaleLowerCase()),
+    )
+    .sort(
+      (a, b) =>
+        Number(!!b.favorite) - Number(!!a.favorite) ||
+        (a.folder ?? "").localeCompare(b.folder ?? ""),
+    );
   function save(next: Saved[]) {
     try {
       localStorage.setItem(key, JSON.stringify(next));
       setViews(next);
+      setFilter("");
+      setEditing(undefined);
+      setAction(undefined);
       setMessage("Saved views updated.");
     } catch {
       setMessage("Browser storage unavailable. Copy the link instead.");
     }
+  }
+  function manage(event: React.FormEvent<HTMLFormElement>, v: Saved) {
+    event.preventDefault();
+    const existing = load(key);
+    const prior = existing.find((x) => x.name === v.name);
+    if (!prior || prior.href !== v.href) {
+      setMessage("This view changed. Reopen Views to refresh.");
+      return;
+    }
+    if (action === "delete") return save(existing.filter((x) => x !== prior));
+    if (action === "update")
+      return save(existing.map((x) => (x === prior ? { ...x, href } : x)));
+    const form = new FormData(event.currentTarget);
+    const name = String(form.get("name")).trim();
+    const folder = String(form.get("folder")).trim();
+    if (
+      !name ||
+      existing.some(
+        (x) => x.name === name && (action === "duplicate" || x !== prior),
+      )
+    ) {
+      setMessage("Choose a unique view name.");
+      return;
+    }
+    const next = { ...prior, name, folder };
+    save(
+      action === "duplicate"
+        ? [next, ...existing]
+        : existing.map((x) => (x === prior ? next : x)),
+    );
   }
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -220,6 +292,9 @@ export function ViewTools({
           if (open) {
             setDraft(false);
             setViews(load(key));
+            setFilter("");
+            setEditing(undefined);
+            setAction(undefined);
             setMessage("");
           }
         }}
@@ -234,7 +309,7 @@ export function ViewTools({
           aria-label="Saved views"
           collisionPadding={16}
           align={chart ? "start" : "end"}
-          className="max-h-(--radix-popover-content-available-height) max-w-[calc(100vw-2rem)] gap-2 overflow-auto p-3"
+          className="w-96 max-h-(--radix-popover-content-available-height) max-w-[calc(100vw-2rem)] gap-2 overflow-auto p-3"
         >
           <p className="m-0 text-sm font-medium">Saved in this browser</p>
           {preview}
@@ -266,33 +341,180 @@ export function ViewTools({
           <p role="status" className="m-0 text-xs empty:sr-only">
             {message}
           </p>
-          <ul className="max-h-60 divide-y overflow-auto empty:hidden">
-            {views.map((v) => (
-              <li
-                key={v.name}
-                className="flex items-center justify-between gap-1"
-              >
-                <Link
-                  className="flex min-w-0 items-center gap-1.5 break-all text-sm hover:underline"
-                  href={v.href}
-                >
-                  {new URL(v.href, location.origin).searchParams.has(
-                    "chart",
-                  ) && <GraphIcon aria-label="Chart" className="shrink-0" />}
-                  {v.name}
-                </Link>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={`Delete ${v.name}`}
-                  onClick={() =>
-                    save(load(key).filter((x) => x.name !== v.name))
-                  }
-                >
-                  <TrashIcon />
-                </Button>
-              </li>
-            ))}
+          {!!views.length && (
+            <Input
+              aria-label="Search saved views"
+              type="search"
+              placeholder="Search views or folders"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          )}
+          {views.length > 0 && !visible.length && (
+            <p className="text-xs">No matching views.</p>
+          )}
+          <ul className="max-h-72 divide-y overflow-auto empty:hidden">
+            {visible.map((v) => {
+              const label = v.favorite ? "Unfavorite" : "Favorite";
+              const open = editing === v.name;
+              const url = new URL(v.href, location.origin);
+              return (
+                <li key={v.name} className="py-1.5">
+                  <div className="flex items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={label + " " + v.name}
+                      title={label}
+                      onClick={() =>
+                        save(
+                          load(key).map((x) =>
+                            x.name === v.name
+                              ? { ...x, favorite: !x.favorite }
+                              : x,
+                          ),
+                        )
+                      }
+                    >
+                      {v.favorite ? (
+                        <StarFillIcon className="text-amber-600 dark:text-amber-400" />
+                      ) : (
+                        <StarIcon />
+                      )}
+                    </Button>
+                    <Link
+                      className="min-w-0 flex-1 text-sm hover:underline wrap-anywhere"
+                      href={v.href}
+                    >
+                      <span className="flex items-center gap-1.5 font-medium">
+                        {url.searchParams.has("chart") && (
+                          <GraphIcon aria-label="Chart" className="shrink-0" />
+                        )}
+                        {v.name}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="block truncate text-xs text-muted-foreground"
+                      >
+                        {[
+                          v.folder,
+                          url.searchParams.get("engine") === "server"
+                            ? "Server SQL"
+                            : url.searchParams.has("sql")
+                              ? "Browser SQL"
+                              : "Rows",
+                          url.searchParams.get("split"),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </Link>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      title="Manage view"
+                      aria-label={"Manage " + v.name}
+                      aria-expanded={open}
+                      onClick={() => {
+                        setEditing(open ? undefined : v.name);
+                        setAction(undefined);
+                        setMessage("");
+                      }}
+                    >
+                      <KebabHorizontalIcon />
+                    </Button>
+                  </div>
+                  {open && (
+                    <div className="mt-1 rounded-md border bg-muted/40 p-2">
+                      {!action ? (
+                        <div className="flex flex-wrap gap-1">
+                          {(
+                            ["rename", "duplicate", "update", "delete"] as const
+                          ).map((option) => (
+                            <Button
+                              key={option}
+                              variant="ghost"
+                              size="xs"
+                              aria-label={
+                                option === "delete"
+                                  ? "Delete " + v.name
+                                  : undefined
+                              }
+                              onClick={() => setAction(option)}
+                            >
+                              {
+                                {
+                                  rename: "Rename / move",
+                                  duplicate: "Duplicate",
+                                  update: "Update",
+                                  delete: <TrashIcon />,
+                                }[option]
+                              }
+                            </Button>
+                          ))}
+                        </div>
+                      ) : (
+                        <form
+                          className="grid gap-2 text-xs"
+                          onSubmit={(event) => manage(event, v)}
+                        >
+                          {action === "update" ? (
+                            "Replace this link with the current view?"
+                          ) : action === "delete" ? (
+                            "Delete this saved view?"
+                          ) : (
+                            <>
+                              <Input
+                                name="name"
+                                aria-label="New view name"
+                                maxLength={80}
+                                required
+                                defaultValue={
+                                  action === "duplicate"
+                                    ? v.name + " copy"
+                                    : v.name
+                                }
+                              />
+                              <Input
+                                name="folder"
+                                aria-label="Folder"
+                                placeholder="Folder (optional)"
+                                maxLength={60}
+                                defaultValue={v.folder}
+                              />
+                            </>
+                          )}
+                          <div className="flex gap-2">
+                            <Button
+                              type="submit"
+                              size="sm"
+                              variant={
+                                action === "delete" ? "destructive" : "default"
+                              }
+                            >
+                              {action === "delete"
+                                ? "Confirm delete"
+                                : action === "update"
+                                  ? "Update view"
+                                  : action === "duplicate"
+                                    ? "Create copy"
+                                    : "Save changes"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setAction(undefined)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </PopoverContent>
       </Popover>

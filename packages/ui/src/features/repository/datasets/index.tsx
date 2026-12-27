@@ -477,8 +477,18 @@ function DatasetSplits({
           </div>
         </header>
       ) : (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
-          {selectionControls}
+        <div className="studio-controls flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
+          <div
+            className="studio-selectors contents"
+            data-single={manifest.splits.length === 1 && !!split}
+          >
+            {selectionControls}
+          </div>
+          {split && manifest.splits.length === 1 && (
+            <span className="studio-selection hidden truncate text-xs font-medium">
+              {config} / {split.split}
+            </span>
+          )}
           {split && (
             <span className="font-mono text-xs text-muted-foreground max-sm:max-w-16 max-sm:self-end max-sm:py-1.5">
               {split.sharded
@@ -525,22 +535,26 @@ function DatasetSplits({
                 variant={showingSql ? "secondary" : "outline"}
               >
                 <Link
+                  aria-label="SQL workbench"
                   href={href({ config, split: split.split, panel: "sql" })}
                   aria-current={showingSql ? "page" : undefined}
                 >
-                  <CodeIcon /> SQL workbench
+                  <CodeIcon /> SQL
+                  <span className="studio-long-name"> workbench</span>
                 </Link>
               </Button>
               <Button asChild size="sm" variant="outline">
                 <Link
+                  aria-label="Python workbench"
                   href={href({ config, split: split.split, panel: "python" })}
                 >
-                  <TerminalIcon /> Python workbench
+                  <TerminalIcon /> Python
+                  <span className="studio-long-name"> workbench</span>
                 </Link>
               </Button>
             </nav>
           )}
-          <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
+          <div className="studio-more flex flex-wrap items-center gap-1.5 sm:ml-auto">
             {manifest.card && (
               <Button
                 asChild
@@ -784,6 +798,7 @@ export default function RepositoryDatasets({
     )
       resolveSplit(url, selectedConfig, selectedSplit);
   }, [browsing, params, resolveSplit, selectedConfig, selectedSplit, url]);
+  const [expanded, setExpanded] = useState(false);
   const compactPython =
     !browsing &&
     params.get("panel") === "python" &&
@@ -821,6 +836,7 @@ export default function RepositoryDatasets({
           "columns",
           "search",
           "row",
+          "offset",
           "sql",
           "chart",
           "x",
@@ -876,15 +892,42 @@ export default function RepositoryDatasets({
 
   return (
     <section
-      className={compactPython ? "min-w-0 space-y-1.5" : "min-w-0 space-y-2.5"}
+      className={
+        compactPython
+          ? "min-w-0 space-y-1.5"
+          : "min-w-0 space-y-2.5 max-sm:space-y-1.5"
+      }
+      data-compact={
+        !expanded &&
+        !browsing &&
+        !compactPython &&
+        !!manifest.data &&
+        !!selectedSplit
+          ? "studio"
+          : undefined
+      }
       aria-label="Data Studio"
     >
       {!compactPython && (
         <header className="flex flex-wrap items-center justify-between gap-2 border-b py-2">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 max-sm:w-full max-sm:justify-between">
             <h1 className="text-lg font-semibold tracking-tight">
               Data Studio
             </h1>
+            {!browsing && manifest.data && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="sm:hidden"
+                aria-expanded={expanded}
+                onClick={() => setExpanded((v) => !v)}
+              >
+                Dataset controls{" "}
+                <ChevronDownIcon
+                  className={expanded ? "rotate-180" : undefined}
+                />
+              </Button>
+            )}
             {(manifest.data || manifest.error) && (
               <nav
                 aria-label="Dataset views"

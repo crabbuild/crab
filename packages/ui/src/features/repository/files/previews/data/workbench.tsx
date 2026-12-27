@@ -1,15 +1,16 @@
+import { ChevronsUpDownIcon, ChevronsDownUpIcon } from "lucide-react";
+import {
+  useSqlResultView,
+  useResultControls,
+  ResultPanel,
+  resultChartParams,
+} from "./results";
 import { useBrowserPreference } from "@/lib/browser-preference";
 import { formatCount } from "@/lib/format";
 import { useMediaQuery } from "@/lib/media-query";
 import { Badge } from "@/components/ui/badge";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Collapsible,
   CollapsibleContent,
@@ -18,8 +19,6 @@ import {
 } from "@/components/ui/collapsible";
 import {
   type ReactNode,
-  lazy,
-  Suspense,
   useEffect,
   useId,
   useMemo,
@@ -27,9 +26,7 @@ import {
   useState,
 } from "react";
 import {
-  ChevronDownIcon,
   ColumnsIcon,
-  DownloadIcon,
   EyeIcon,
   GraphIcon,
   HistoryIcon,
@@ -37,10 +34,7 @@ import {
   StopIcon,
   TableIcon,
 } from "@primer/octicons-react";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { DataExplorer, type TableRows, useTableRows } from "./explorer";
 import { SqlStatus, useSqlDraft } from "./sql-draft";
-import { QueryPlan } from "./plan";
 import {
   InputGroup,
   InputGroupAddon,
@@ -49,16 +43,13 @@ import {
 import type { TableData } from "../model";
 import {
   readChartParams,
-  sqlChart,
   sharedChart,
   type SqlChart,
   type ChartParams,
 } from "./sql-chart";
-import type { ChartSelection } from "../../../datasets/chart-data";
 import {
   defaultDataQuery,
   MAX_QUERY_ROWS,
-  serializeQueryResult,
   sqlIdentifier,
   type QueryResult,
   type QueryRelation,
@@ -66,8 +57,6 @@ import {
   type QuerySource,
 } from "./query";
 import { SqlEditor, type SqlEditorHandle } from "./editor";
-
-const DataCharts = lazy(() => import("../../../datasets/charts"));
 
 type Props = QuerySource & {
   historyId?: string;
@@ -120,119 +109,6 @@ function readHistory(key: string) {
   } catch {
     return [];
   }
-}
-
-function downloadResult(data: TableData, format: "csv" | "json", name: string) {
-  const blob = new Blob([serializeQueryResult(data, format)], {
-    type: format === "csv" ? "text/csv;charset=utf-8" : "application/json",
-  });
-  const href = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = href;
-  anchor.download = `${name}.${format}`;
-  anchor.hidden = true;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(href), 0);
-}
-
-function ResultDownloads({
-  data,
-  state,
-  name,
-}: {
-  data: TableData;
-  state: TableRows;
-  name: string;
-}) {
-  const base = `${name.replace(/\.[^.]+$/, "")}-query`;
-  const { searching } = state;
-  return (
-    <div className="data-result-downloads">
-      {(["csv", "json"] as const).map((format) => {
-        const label = format.toUpperCase();
-        const downloadAll = () =>
-          downloadResult({ ...data, rows: state.ordered }, format, base);
-        const button = (
-          <Button
-            key={format}
-            variant="outline"
-            aria-label={`Download query result as ${label}`}
-            onClick={searching ? undefined : downloadAll}
-          >
-            {!searching && format === "csv" && (
-              <DownloadIcon data-icon="inline-start" />
-            )}
-            {label}
-            {searching && <ChevronDownIcon data-icon="inline-end" />}
-          </Button>
-        );
-        if (!searching) return button;
-        return (
-          <DropdownMenu key={format}>
-            <DropdownMenuTrigger asChild>{button}</DropdownMenuTrigger>
-            <DropdownMenuContent side="top" align="end" className="w-auto">
-              <DropdownMenuItem
-                disabled={!state.filtered.length}
-                onSelect={() =>
-                  downloadResult(
-                    { ...data, rows: state.filtered },
-                    format,
-                    `${base}-filtered`,
-                  )
-                }
-              >
-                Filtered rows · {state.filtered.length.toLocaleString()}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={downloadAll}>
-                All loaded rows · {state.ordered.length.toLocaleString()}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        );
-      })}
-    </div>
-  );
-}
-
-function ResultChart({
-  chart,
-  selection,
-  onChange,
-}: {
-  chart: ReturnType<typeof sqlChart>;
-  selection: ChartSelection;
-  onChange: (selection: ChartSelection) => void;
-}) {
-  const { columns, rows, settings } = chart;
-  if (!rows.length)
-    return (
-      <div className="data-chart-empty" role="status">
-        Run a query that returns rows to create a chart.
-      </div>
-    );
-
-  return (
-    <div className="data-chart">
-      <Suspense
-        fallback={
-          <div className="data-chart-empty" role="status">
-            <Spinner /> Loading charts…
-          </div>
-        }
-      >
-        <DataCharts
-          rows={rows}
-          columns={columns}
-          selection={selection}
-          onChange={onChange}
-          settings={settings}
-          ariaLabel="Query result chart"
-        />
-      </Suspense>
-    </div>
-  );
 }
 
 export function Schema({
@@ -390,19 +266,6 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
   };
 }
 
-export function useSqlResultView() {
-  const mobile = useMediaQuery("(max-width: 640px)");
-  const desktopView = useBrowserPreference("crab-sql-view-desktop", [
-    "table",
-    "chart",
-  ]);
-  const mobileView = useBrowserPreference("crab-sql-view-mobile", [
-    "table",
-    "chart",
-  ]);
-  return mobile ? mobileView : desktopView;
-}
-
 export function DataWorkbench({
   initialSql,
   initialChart,
@@ -461,6 +324,7 @@ export function DataWorkbench({
   >(undefined);
   const editor = useRef<SqlEditorHandle>(null);
   const helpId = useId();
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     try {
@@ -683,29 +547,21 @@ export function DataWorkbench({
       )}
     </div>
   );
-  const { chart, state } = controls;
-  const current = chart?.settings.current;
   const tools = queryTools?.(
     query,
-    chart && current && chart.rows.length && result
-      ? {
-          sql: result.sql,
-          chart: current.kind,
-          x: current.x,
-          y: current.y,
-          group: current.group,
-          aggregate: current.aggregate,
-          search: state.searching ? state.query : undefined,
-          sort: state.sort ? chart.columns[state.sort.column] : undefined,
-          desc: state.sort?.direction === "descending" ? "1" : undefined,
-        }
-      : !result && query === initialSql
+    result
+      ? resultChartParams(controls, result.sql)
+      : query === initialSql
         ? incoming
         : undefined,
   );
   const shortName = name.split("/").pop() ?? name;
   return (
-    <section className="data-workbench" aria-label={`${name} query workbench`}>
+    <section
+      className="data-workbench"
+      data-editor={historyId ? (expanded ? "expanded" : "compact") : undefined}
+      aria-label={`${name} query workbench`}
+    >
       {initialChart && !result && (
         <div
           className="data-query-notice flex items-center gap-2"
@@ -725,6 +581,19 @@ export function DataWorkbench({
             <strong>SQL query</strong>
             {onQueryResult ? actions : tools}
           </div>
+          {historyId && (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              className="hidden max-sm:inline-flex"
+              aria-expanded={expanded}
+              aria-label={expanded ? "Compact SQL editor" : "Expand SQL editor"}
+              title={expanded ? "Compact SQL editor" : "Expand SQL editor"}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? <ChevronsDownUpIcon /> : <ChevronsUpDownIcon />}
+            </Button>
+          )}
           <div className="data-workbench-badges">
             <Badge variant="info">{engine}</Badge>
             <span>{format.toUpperCase()}</span>
@@ -893,6 +762,7 @@ export function DataWorkbench({
         />
         <ResultPanel
           controls={controls}
+          stale={!!result && result.sql.trim() !== query.trim()}
           data={result?.data}
           explain={result?.mode === "explain" ? engine : undefined}
           shortName={shortName}
@@ -947,112 +817,5 @@ export function DataWorkbench({
             : "CSV and JSON scan source bytes; project only needed columns and use Parquet for repeated large-data analysis."}
       </footer>
     </section>
-  );
-}
-
-function useResultControls(
-  data: TableData | undefined,
-  showChart: boolean,
-  initial?: SqlChart,
-) {
-  const state = useTableRows(data, initial);
-  const [selection, setSelection] = useState<ChartSelection>(
-    initial?.selection ?? {},
-  );
-  useEffect(() => setSelection(initial?.selection ?? {}), [data, initial]);
-  const chart = useMemo(
-    () =>
-      showChart && data ? sqlChart(data, state.filtered, selection) : undefined,
-    [showChart, data, state.filtered, selection],
-  );
-  return { state, selection, setSelection, chart };
-}
-
-type ResultProps = {
-  data?: TableData;
-  explain?: "SQLite" | "DuckDB";
-  shortName: string;
-  view: "chart" | "table";
-  setView: (view: "chart" | "table") => void;
-  stats: ReactNode;
-};
-
-export function QueryResults(props: ResultProps) {
-  const controls = useResultControls(
-    props.data,
-    props.view === "chart" && !props.explain,
-  );
-  return <ResultPanel {...props} controls={controls} />;
-}
-
-function ResultPanel({
-  data,
-  explain,
-  shortName,
-  view,
-  setView,
-  stats,
-  controls,
-}: ResultProps & { controls: ReturnType<typeof useResultControls> }) {
-  const { state, selection, setSelection, chart } = controls;
-  return (
-    <div className="data-results">
-      <div className="data-results-toolbar">
-        {!data ? (
-          <strong>Results</strong>
-        ) : explain ? (
-          <strong>Query plan</strong>
-        ) : (
-          <ToggleGroup
-            role="group"
-            type="single"
-            variant="outline"
-            spacing={0}
-            aria-label="Result view"
-            value={view}
-            onValueChange={(value) => {
-              if (value === "chart" || value === "table") setView(value);
-            }}
-          >
-            <ToggleGroupItem
-              value="table"
-              role="button"
-              aria-pressed={view === "table"}
-              aria-checked={undefined}
-            >
-              <TableIcon /> Table
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="chart"
-              role="button"
-              aria-pressed={view === "chart"}
-              aria-checked={undefined}
-            >
-              <GraphIcon /> Chart
-            </ToggleGroupItem>
-          </ToggleGroup>
-        )}
-        <div className="data-results-actions">
-          {stats}
-          {data && (
-            <ResultDownloads data={data} state={state} name={shortName} />
-          )}
-        </div>
-      </div>
-      {data &&
-        (explain ? (
-          <QueryPlan data={data} engine={explain} state={state} />
-        ) : (
-          <DataExplorer data={data} name="Query results" state={state}>
-            {chart ? (
-              <ResultChart
-                chart={chart}
-                selection={selection}
-                onChange={setSelection}
-              />
-            ) : null}
-          </DataExplorer>
-        ))}
-    </div>
   );
 }

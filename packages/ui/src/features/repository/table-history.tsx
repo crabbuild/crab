@@ -7,7 +7,7 @@ import type { IcebergRun, IcebergQueryInput } from "@/lib/contracts";
 import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
-import { QueryResults } from "./files/previews/data/workbench";
+import { QueryResults } from "./files/previews/data/results";
 import type { TableData } from "./files/previews/model";
 import { resultData } from "./table-query";
 
