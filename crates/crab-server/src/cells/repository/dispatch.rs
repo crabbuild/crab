@@ -705,6 +705,9 @@ pub(in crate::cells) fn dispatch_read(
         collaboration::edit_history::Get::ID => {
             invoke_read::<collaboration::edit_history::Get>(context, input)
         }
+        collaboration::dependencies::GetImpact::ID => {
+            invoke_read::<collaboration::dependencies::GetImpact>(context, input)
+        }
         collaboration::dependencies::List::ID => {
             invoke_read::<collaboration::dependencies::List>(context, input)
         }

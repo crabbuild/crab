@@ -625,6 +625,17 @@ and shows its current state. Repository readers can view relationships. Triage
 and higher roles can find issues by title or number, then add or remove a
 relationship from either issue.
 
+Members can request `GET /api/repos/{owner}/{name}/issues/{number}/dependency-impact`.
+The response contains issue summaries in `nodes`, directed `edges` from
+`blocker` to `blocked`, and the direct issue numbers that would become
+`ready` on closure. An already closed issue returns only itself.
+
+The read follows open dependencies in both directions in one snapshot.
+Each direction includes up to eight hops, 64 other issues and 160 edges.
+When `partial` is true, paths and counts cover only the returned subgraph.
+The ready list still checks every direct dependent against all open
+blockers, including those outside the graph.
+
 Issue details, issue lists, and repository and organization Projects show
 **Blocked** when an open issue has at least one open blocker. Closing the last
 open blocker clears the badge on the next read.

@@ -33,6 +33,32 @@ test("a dependency retries a lost reply and can be removed from the opposite iss
     state: "open",
     title: issue(number).title,
   });
+  let analyses = 0;
+  await page.route(
+    (url) => url.pathname === root + "/issues/2/dependency-impact",
+    (route) => {
+      analyses++;
+      return route.fulfill({
+        json: {
+          nodes: [
+            work(2),
+            work(1),
+            {
+              subject: { kind: "issue", number: 3 },
+              title: "Publish release",
+              state: "open",
+            },
+          ],
+          edges: [
+            { blocker: 2, blocked: 1 },
+            { blocker: 1, blocked: 3 },
+          ],
+          ready: [1],
+          partial: true,
+        },
+      });
+    },
+  );
   const writes: unknown[] = [];
   let active = false;
   let version = 0;
@@ -114,7 +140,25 @@ test("a dependency retries a lost reply and can be removed from the opposite iss
   await expect(
     map.getByRole("region", { name: "Blocking", exact: true }),
   ).toContainText("Release the app");
+  expect(analyses).toBe(0);
+  await map.getByRole("button", { name: "Analyze impact" }).click();
+  const impact = map.getByRole("region", { name: "Dependency impact" });
+  await expect(impact).toContainText("Partial graph");
+  await expect(impact).toContainText("2 downstream");
+  await expect(impact).toContainText("1 ready after closing #2");
+  await expect(impact).toContainText("Longest open chain · 3 issues");
+  await impact.getByRole("button", { name: /Publish release/ }).click();
+  await expect(
+    impact.getByRole("link", { name: "#3 Publish release" }),
+  ).toBeVisible();
+  await expect(
+    impact.getByRole("button", { name: "Refocus map on #3" }),
+  ).toBeVisible();
+  expect(analyses).toBe(1);
   await map.getByRole("button", { name: "Back to #1" }).click();
+  await expect(
+    impact.getByRole("button", { name: "Analyze impact" }),
+  ).toBeVisible();
   await expect(
     map.getByRole("link", { name: "#1 Release the app" }),
   ).toBeVisible();

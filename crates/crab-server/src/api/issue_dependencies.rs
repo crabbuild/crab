@@ -19,6 +19,10 @@ use crate::{
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
         .route(
+            "/api/repos/{owner}/{name}/issues/{issue}/dependency-impact",
+            get(impact),
+        )
+        .route(
             "/api/repos/{owner}/{name}/issues/{issue}/dependencies/{direction}",
             get(list),
         )
@@ -34,6 +38,29 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
 #[serde(deny_unknown_fields)]
 struct PageParameters {
     after: Option<u64>,
+}
+
+async fn impact(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, issue)): Path<(String, String, u64)>,
+) -> Result<Json<graph::Impact>> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    if principal.is_public_reader(repo.id) {
+        return Err(Error::NotFound);
+    }
+    let cell = app::repository_cell(&server, &repo)?;
+    let result = app::query_output(
+        cell.client
+            .query::<graph::GetImpact>(&cell.target, None, app::number(issue)?)
+            .await,
+    )?
+    .ok_or(Error::NotFound)?;
+    let grant = app::membership(&server, &principal, &repo).await?;
+    if grant.principal.is_public_reader(repo.id) {
+        return Err(Error::NotFound);
+    }
+    Ok(Json(result))
 }
 
 async fn list(
