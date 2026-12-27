@@ -110,7 +110,7 @@ export function Exports({
         MiB. Only you can download with current admin access for 24 hours.
       </p>
       <form
-        className="flex flex-wrap items-end gap-2"
+        className="grid grid-cols-2 items-end gap-2 sm:flex sm:flex-wrap"
         onChange={() => setRequestId(crypto.randomUUID())}
         onSubmit={async (event) => {
           event.preventDefault();
@@ -128,7 +128,7 @@ export function Exports({
           }
         }}
       >
-        <label>
+        <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-44">
           First row
           <Input
             type="number"
@@ -139,7 +139,7 @@ export function Exports({
             onChange={(e) => setFirst(e.target.valueAsNumber)}
           />
         </label>
-        <label>
+        <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-44">
           Row count
           <Input
             type="number"
@@ -150,15 +150,10 @@ export function Exports({
             onChange={(e) => setCount(e.target.valueAsNumber)}
           />
         </label>
-        <Button type="submit" size="sm" disabled={!rows || mutation.pending}>
+        <Button type="submit" disabled={!rows || mutation.pending}>
           Queue export
         </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={() => history.retry()}
-        >
+        <Button type="button" variant="outline" onClick={() => history.retry()}>
           Refresh history
         </Button>
       </form>
@@ -167,7 +162,7 @@ export function Exports({
           {error || mutation.error || "Could not read export history."}
         </p>
       )}
-      <h3 className="mt-3 font-medium">
+      <h3 className="mt-3 mb-1 text-sm font-medium">
         Your recent exports in this repository
       </h3>
       <ul className="divide-y" aria-live="polite">

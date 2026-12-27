@@ -23,7 +23,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  chartColumns,
+  chartSettings,
+  chartLabels,
+  aggregateLabels,
   plotRows,
   type AggregateKind,
   type ChartKind,
@@ -32,30 +34,18 @@ import {
   type PlotPoint,
 } from "./chart-data";
 
-const KINDS: Record<
-  ChartKind,
-  { label: string; icon: typeof ChartNoAxesColumn }
-> = {
-  bar: { label: "Bar chart", icon: ChartBarBig },
-  distribution: { label: "Histogram", icon: ChartNoAxesColumn },
-  line: { label: "Line", icon: ChartSpline },
-  area: { label: "Area", icon: ChartArea },
-  scatter: { label: "Scatter", icon: ChartScatter },
-  box: { label: "Box plot", icon: ChartCandlestick },
-  categories: { label: "Category counts", icon: ChartBar },
-  pie: { label: "Donut", icon: ChartPie },
-  heatmap: { label: "Heatmap", icon: Grid2x2 },
-  missing: { label: "Missing values", icon: Columns3 },
+const icons: Record<ChartKind, typeof ChartNoAxesColumn> = {
+  bar: ChartBarBig,
+  distribution: ChartNoAxesColumn,
+  line: ChartSpline,
+  area: ChartArea,
+  scatter: ChartScatter,
+  box: ChartCandlestick,
+  categories: ChartBar,
+  pie: ChartPie,
+  heatmap: Grid2x2,
+  missing: Columns3,
 };
-
-const AGGREGATES: { value: AggregateKind; label: string }[] = [
-  { value: "raw", label: "Raw rows" },
-  { value: "sum", label: "Sum" },
-  { value: "mean", label: "Average" },
-  { value: "median", label: "Median" },
-  { value: "min", label: "Min" },
-  { value: "max", label: "Max" },
-];
 
 type BuildOptions = {
   group?: string;
@@ -317,12 +307,21 @@ function buildPlot(
   if (kind === "distribution") {
     const start = quantitative("start", x);
     const end = quantitative("end", "Bin end");
+    // Vega keeps both endpoint labels even when they overlap on phones.
+    const longLabels = points.some(
+      ({ start, end }) => String(start).length > 12 || String(end).length > 12,
+    );
     return {
       spec: {
         ...base,
         mark: { type: "bar", color: "var(--info)" },
         encoding: {
-          x: { ...start, bin: "binned", scale: { zero: false } },
+          x: {
+            ...start,
+            bin: "binned",
+            scale: { zero: false },
+            axis: { labelAngle: longLabels ? -45 : 0 },
+          },
           x2: { field: "end" },
           y: { ...count, axis: countAxis },
           tooltip: [{ ...start, title: "Bin start" }, end, count],
@@ -619,7 +618,7 @@ export default function DatasetCharts({
   page,
   selection,
   onChange,
-  defaultKind,
+  settings,
   ariaLabel = "Dataset charts",
 }: {
   rows: DatasetRow[];
@@ -627,81 +626,16 @@ export default function DatasetCharts({
   page?: number;
   selection: ChartSelection;
   onChange: (selection: ChartSelection) => void;
-  defaultKind?: ChartKind;
+  settings?: ReturnType<typeof chartSettings>;
   ariaLabel?: string;
 }) {
   const chartTypeId = useId();
   const aggId = useId();
-  const eligible = useMemo(() => chartColumns(rows, columns), [rows, columns]);
-  const mode: ChartKind =
-    selection.kind ??
-    (defaultKind &&
-    (defaultKind !== "bar" ||
-      (eligible.all.length > 0 && eligible.numeric.length > 0))
-      ? defaultKind
-      : eligible.numeric.length
-        ? "distribution"
-        : eligible.categories.length
-          ? "categories"
-          : "missing");
-
-  const xOptions = useMemo(() => {
-    if (mode === "bar") return eligible.all;
-    if (
-      mode === "categories" ||
-      mode === "pie" ||
-      mode === "heatmap" ||
-      mode === "box"
-    )
-      return eligible.categories;
-    if (mode === "line" || mode === "area")
-      return [...new Set([...eligible.temporal, ...eligible.numeric])];
-    return eligible.numeric;
-  }, [eligible, mode]);
-
-  const x =
-    selection.x ??
-    (mode === "line" || mode === "area"
-      ? "__row__"
-      : mode === "box"
-        ? (eligible.categories[0] ?? "__none__")
-        : xOptions[0]);
-
-  const y =
-    selection.y ??
-    (mode === "heatmap"
-      ? (eligible.categories[1] ?? eligible.categories[0])
-      : mode === "pie"
-        ? "__none__"
-        : eligible.numeric[
-            mode === "scatter" && eligible.numeric.length > 1 ? 1 : 0
-          ]);
-
-  const group =
-    selection.group ??
-    (mode === "line" ||
-    mode === "area" ||
-    mode === "scatter" ||
-    mode === "heatmap"
-      ? "__none__"
-      : undefined);
-
-  const hasDuplicateBarLabels = useMemo(() => {
-    if (mode !== "bar" || !x) return false;
-    const seen = new Set<unknown>();
-    for (const { row } of rows) {
-      const value = row[x];
-      if (value === null || value === undefined) continue;
-      if (seen.has(value)) return true;
-      seen.add(value);
-    }
-    return false;
-  }, [mode, rows, x]);
-
-  const aggregate: AggregateKind =
-    selection.aggregate ??
-    (mode === "bar" ? (hasDuplicateBarLabels ? "sum" : "raw") : "mean");
-
+  const { eligible, xOptions, current } = useMemo(
+    () => settings ?? chartSettings(rows, columns, selection),
+    [settings, rows, columns, selection],
+  );
+  const { kind: mode, x, y, group, aggregate = "mean" } = current;
   const effectiveGroup = group && group !== "__none__" ? group : undefined;
   const effectiveY = y && y !== "__none__" ? y : undefined;
   const effectiveX = x && x !== "__none__" ? x : undefined;
@@ -758,7 +692,8 @@ export default function DatasetCharts({
     ],
   );
 
-  const { icon: Icon, label } = KINDS[mode];
+  const Icon = icons[mode];
+  const label = chartLabels[mode];
   const scopeLabel =
     page !== undefined ? `dataset page ${page}` : "query result";
   return (
@@ -787,20 +722,18 @@ export default function DatasetCharts({
                 className="border border-border"
               >
                 <SelectGroup>
-                  {Object.entries(KINDS).map(
-                    ([value, { label: name, icon: ItemIcon }]) => (
-                      <SelectItem key={value} value={value}>
-                        <span className="inline-flex items-center gap-2">
-                          <ItemIcon
-                            size={14}
-                            aria-hidden="true"
-                            className="text-muted-foreground"
-                          />
-                          <span>{name}</span>
-                        </span>
-                      </SelectItem>
-                    ),
-                  )}
+                  {Object.entries(icons).map(([value, ItemIcon]) => (
+                    <SelectItem key={value} value={value}>
+                      <span className="inline-flex items-center gap-2">
+                        <ItemIcon
+                          size={14}
+                          aria-hidden="true"
+                          className="text-muted-foreground"
+                        />
+                        <span>{chartLabels[value as ChartKind]}</span>
+                      </span>
+                    </SelectItem>
+                  ))}
                 </SelectGroup>
               </SelectContent>
             </Select>
@@ -847,9 +780,9 @@ export default function DatasetCharts({
                     className="border border-border"
                   >
                     <SelectGroup>
-                      {AGGREGATES.map((item) => (
-                        <SelectItem key={item.value} value={item.value}>
-                          {item.label}
+                      {Object.entries(aggregateLabels).map(([key, name]) => (
+                        <SelectItem key={key} value={key}>
+                          {name}
                         </SelectItem>
                       ))}
                     </SelectGroup>
@@ -1007,6 +940,8 @@ export default function DatasetCharts({
             {included.toLocaleString()} of {rows.length.toLocaleString()}{" "}
             {page !== undefined ? "displayed" : "result"}{" "}
             {rows.length === 1 ? "row" : "rows"} charted
+            {included < rows.length &&
+              ` · ${(rows.length - included).toLocaleString()} omitted`}
           </span>
         </div>
       </div>

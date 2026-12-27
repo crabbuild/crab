@@ -1,16 +1,23 @@
-import { useEffect, useMemo, useState } from "react";
-import { SearchIcon, SortAscIcon, SortDescIcon } from "@primer/octicons-react";
+import { formatCount } from "@/lib/format";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  SearchIcon,
+  SortAscIcon,
+  SortDescIcon,
+  XIcon,
+} from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
 import {
   InputGroup,
   InputGroupAddon,
+  InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { displayCell, type TableData } from "../model";
 
 const PAGE_SIZE = 100;
 
-type Sort = { column: number; direction: "ascending" | "descending" };
+export type Sort = { column: number; direction: "ascending" | "descending" };
 
 function compareCells(
   left: unknown,
@@ -33,32 +40,74 @@ function compareCells(
   return direction === "ascending" ? order : -order;
 }
 
-export function DataTable({ data, name }: { data: TableData; name: string }) {
-  const [query, setQuery] = useState("");
+export function matchingRows(rows: TableData["rows"], query: string) {
+  const term = query.trim().toLocaleLowerCase();
+  if (!term) return rows;
+  return rows.filter((row) =>
+    row.some((value) => displayCell(value).toLocaleLowerCase().includes(term)),
+  );
+}
+
+export function useTableRows(
+  data?: TableData,
+  initial?: { search?: string; sort?: Sort },
+) {
+  const [query, setQuery] = useState(initial?.search ?? "");
   const [page, setPage] = useState(0);
-  const [sort, setSort] = useState<Sort>();
+  const [sort, setSort] = useState<Sort | undefined>(initial?.sort);
   useEffect(() => {
-    setQuery("");
+    setQuery(initial?.search ?? "");
     setPage(0);
-    setSort(undefined);
-  }, [data]);
-  const filtered = useMemo(() => {
-    const term = query.trim().toLocaleLowerCase();
-    const rows = term
-      ? data.rows.filter((row) =>
-          row.some((value) =>
-            displayCell(value).toLocaleLowerCase().includes(term),
-          ),
-        )
-      : data.rows;
+    setSort(initial?.sort);
+  }, [data, initial]);
+  const ordered = useMemo(() => {
+    const rows = data?.rows ?? [];
     if (!sort) return rows;
     return [...rows].sort((left, right) =>
       compareCells(left[sort.column], right[sort.column], sort.direction),
     );
-  }, [data.rows, query, sort]);
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const current = Math.min(page, pages - 1);
-  const rows = filtered.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
+  }, [data, sort]);
+  // Only the grid paginates. Charts and downloads consume every matching row.
+  const filtered = useMemo(
+    () => matchingRows(ordered, query),
+    [ordered, query],
+  );
+  return {
+    query,
+    setQuery(value: string) {
+      setQuery(value);
+      setPage(0);
+    },
+    sort,
+    setSort,
+    page,
+    setPage,
+    ordered,
+    filtered,
+    searching: !!query.trim(),
+  };
+}
+
+export type TableRows = ReturnType<typeof useTableRows>;
+
+export function DataTable({ data, name }: { data: TableData; name: string }) {
+  const state = useTableRows(data);
+  return <DataExplorer data={data} name={name} state={state} />;
+}
+
+export function DataExplorer({
+  data,
+  name,
+  state,
+  children,
+}: {
+  data: TableData;
+  name: string;
+  state: TableRows;
+  children?: ReactNode;
+}) {
+  const { query, setQuery, filtered, searching } = state;
+  const search = useRef<HTMLInputElement>(null);
   if (!data.columns.length)
     return (
       <div className="file-preview-notice" role="status">
@@ -70,28 +119,74 @@ export function DataTable({ data, name }: { data: TableData; name: string }) {
       <header className="data-explorer-toolbar">
         <InputGroup className="data-search">
           <InputGroupInput
+            ref={search}
             aria-label="Search rows"
             type="search"
             value={query}
             placeholder="Search loaded rows"
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setPage(0);
-            }}
+            onChange={(event) => setQuery(event.target.value)}
           />
           <InputGroupAddon>
             <SearchIcon aria-hidden="true" />
           </InputGroupAddon>
+          {query && (
+            <InputGroupAddon align="inline-end">
+              <InputGroupButton
+                size="icon-xs"
+                aria-label="Clear search"
+                onClick={() => {
+                  setQuery("");
+                  search.current?.focus();
+                }}
+              >
+                <XIcon />
+              </InputGroupButton>
+            </InputGroupAddon>
+          )}
         </InputGroup>
-        <span className="muted">
-          {filtered.length.toLocaleString()} loaded
+        <span className="muted text-sm tabular-nums" role="status">
+          {searching && `${filtered.length.toLocaleString()} matching · `}
+          {data.rows.length.toLocaleString()} loaded
           {data.totalRows !== data.rows.length
             ? ` · ${data.totalRows.toLocaleString()} total`
             : ""}
           {" · "}
-          {data.columns.length.toLocaleString()} columns
+          {formatCount(data.columns.length, "column")}
         </span>
       </header>
+      {searching && !filtered.length ? (
+        <p className="m-0 px-3 py-6 text-center text-sm text-muted-foreground">
+          No loaded rows match this search.
+        </p>
+      ) : (
+        (children ?? <TableGrid data={data} name={name} state={state} />)
+      )}
+    </section>
+  );
+}
+
+function TableGrid({
+  data,
+  name,
+  state,
+}: {
+  data: TableData;
+  name: string;
+  state: TableRows;
+}) {
+  const { sort, setSort, page, setPage, filtered, searching } = state;
+  const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const current = Math.min(page, pages - 1);
+  const start = current * PAGE_SIZE;
+  const rows = filtered.slice(start, start + PAGE_SIZE);
+  const summary =
+    pages > 1
+      ? `Showing ${(start + 1).toLocaleString()}–${(start + rows.length).toLocaleString()} of ${filtered.length.toLocaleString()}`
+      : searching
+        ? "All matching rows are shown."
+        : "All loaded rows are shown.";
+  return (
+    <>
       <div className="data-grid-scroll" tabIndex={0}>
         <table className="data-grid">
           <caption className="sr-only">{name}</caption>
@@ -124,7 +219,7 @@ export function DataTable({ data, name }: { data: TableData; name: string }) {
                       setPage(0);
                     }}
                   >
-                    <span>{column}</span>
+                    <span title={column}>{column}</span>
                     {sort?.column === columnIndex &&
                       (sort.direction === "ascending" ? (
                         <SortAscIcon data-icon="inline-end" />
@@ -138,9 +233,9 @@ export function DataTable({ data, name }: { data: TableData; name: string }) {
           </thead>
           <tbody>
             {rows.map((row, rowIndex) => (
-              <tr key={current * PAGE_SIZE + rowIndex}>
+              <tr key={start + rowIndex}>
                 <th className="data-row-number" scope="row">
-                  {current * PAGE_SIZE + rowIndex + 1}
+                  {start + rowIndex + 1}
                 </th>
                 {data.columns.map((column, columnIndex) => (
                   <td
@@ -156,11 +251,7 @@ export function DataTable({ data, name }: { data: TableData; name: string }) {
         </table>
       </div>
       <footer className="data-explorer-footer">
-        <span className="muted">
-          {query && !filtered.length
-            ? "No loaded rows match this search."
-            : (data.note ?? "All loaded rows are shown.")}
-        </span>
+        <span className="muted">{data.note ?? summary}</span>
         {pages > 1 && (
           <div className="data-pagination">
             <Button
@@ -183,6 +274,6 @@ export function DataTable({ data, name }: { data: TableData; name: string }) {
           </div>
         )}
       </footer>
-    </section>
+    </>
   );
 }

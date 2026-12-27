@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
-import { short } from "@/lib/format";
+import { formatCount, short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { columnTypes, type Column, type Ready } from "./profile";
 import type { PendingPreparation } from "./preparation";
@@ -135,7 +135,7 @@ export function ProfileComparison({
             >
               {i ? "Selected" : "Base"} {short(side.rev)} ·{" "}
               {profile
-                ? profile.rows.toLocaleString() + " rows"
+                ? formatCount(profile.rows, "row")
                 : loading
                   ? "Loading profile…"
                   : "Profile unavailable · Open Data Studio"}
@@ -161,7 +161,7 @@ export function ProfileComparison({
               className="w-full text-left text-sm"
               aria-label="Schema and distribution comparison"
             >
-              <thead className="sticky top-0 bg-background">
+              <thead className="sticky top-0 bg-muted [&_th]:p-2">
                 <tr>
                   <th>Field</th>
                   {left && <th>Base</th>}
@@ -173,7 +173,7 @@ export function ProfileComparison({
                 {Array.from(names, (name) => (
                   <tr
                     key={name}
-                    className="border-t align-top [&>*]:min-w-28 [&>*]:p-2 [&>*]:break-words"
+                    className="border-t align-top [&>*]:min-w-28 [&>*]:p-2 [&>*]:wrap-anywhere"
                   >
                     <th>{name}</th>
                     {left && (

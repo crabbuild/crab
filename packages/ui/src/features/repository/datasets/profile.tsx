@@ -1,3 +1,4 @@
+import { formatCount } from "@/lib/format";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -155,10 +156,10 @@ function ColumnDetails({
     <section className="min-w-0 space-y-4 p-4" aria-label="Column profile">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="break-all font-mono text-base font-semibold">
+          <h3 className="m-0 break-all font-mono text-base font-semibold">
             {column.name || "Unnamed column"}
           </h3>
-          <p className="mt-1 text-xs text-muted-foreground">
+          <p className="mt-1 mb-0 text-xs text-muted-foreground">
             {kinds.map((kind) => TYPES[kind]).join(" · ") || "Null only"}
           </p>
         </div>
@@ -184,7 +185,7 @@ function ColumnDetails({
           <h4 className="flex items-center gap-2 text-sm font-semibold">
             <GraphIcon /> Numeric distribution
           </h4>
-          <dl className="grid grid-cols-3 gap-3">
+          <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] gap-3">
             <ValueCount label="Minimum" value={column.numeric.min} />
             <ValueCount label="Maximum" value={column.numeric.max} />
             <ValueCount label="Numeric values" value={column.types.number} />
@@ -233,9 +234,9 @@ function ProfileView({
     <section className="min-w-0 rounded-lg border" aria-label="Split profile">
       <header className="border-b px-4 py-3">
         <h2 className="font-semibold">Split profile</h2>
-        <p className="mt-1 text-sm tabular-nums text-muted-foreground">
-          {data.rows.toLocaleString()} {data.rows === 1 ? "row" : "rows"} across
-          the split · {data.columns.length.toLocaleString()} columns profiled
+        <p className="mt-1 mb-0 text-sm tabular-nums text-muted-foreground">
+          {formatCount(data.rows, "row")} across the split ·{" "}
+          {formatCount(data.columns.length, "column")} profiled
         </p>
         {data.sharded && (
           <p className="text-xs text-muted-foreground">

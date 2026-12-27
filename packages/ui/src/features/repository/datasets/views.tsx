@@ -1,13 +1,21 @@
 import { useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { chartLabels, aggregateLabels } from "./chart-data";
+import type { ChartParams } from "../files/previews/data/sql-chart";
 import { Input } from "@/components/ui/input";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { BookmarkIcon, LinkIcon, TrashIcon } from "@primer/octicons-react";
+import {
+  BookmarkIcon,
+  GraphIcon,
+  LinkIcon,
+  TrashIcon,
+} from "@primer/octicons-react";
 import type { Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
@@ -82,12 +90,13 @@ export function CopyLink({ href, label }: { href: string; label: string }) {
       {status === "Select link" ? (
         <Input
           aria-label="Pinned link"
+          className="order-last"
           readOnly
           onFocus={(e) => e.target.select()}
           value={new URL(href, location.origin).href}
         />
       ) : (
-        <span role="status" className="text-xs">
+        <span role="status" className="order-last text-xs empty:sr-only">
           {status}
         </span>
       )}
@@ -98,7 +107,9 @@ export function CopyLink({ href, label }: { href: string; label: string }) {
 export function ViewTools({
   view,
   params,
+  chart,
 }: {
+  chart?: ChartParams;
   view: StudioView;
   params: Record<string, string | undefined>;
 }) {
@@ -107,7 +118,63 @@ export function ViewTools({
     view.account,
     view.repo.id,
   ]);
-  const href = pinned(view, params);
+  const [draft, setDraft] = useState(false);
+  const edited = chart && chart.sql !== params.sql;
+  const includeChart = chart && !(edited && draft);
+  const href = pinned(view, includeChart ? { ...params, ...chart } : params);
+  const preview = chart && (
+    <>
+      {edited && (
+        <label className="flex items-center gap-2 text-xs">
+          <Checkbox
+            checked={draft}
+            onCheckedChange={(checked) => setDraft(checked === true)}
+          />
+          Use edited draft instead of the chart’s SQL
+        </label>
+      )}
+      {includeChart && (
+        <div className="grid gap-1 rounded-md bg-muted px-3 py-2 text-xs wrap-anywhere">
+          <strong className="flex items-center gap-1.5 text-sm">
+            <GraphIcon />
+            {chartLabels[chart.chart]}
+          </strong>
+          <span>
+            {[
+              chart.x === "__row__" ? "Source row" : chart.x,
+              chart.y,
+              chart.group,
+              chart.aggregate && aggregateLabels[chart.aggregate],
+            ]
+              .filter((value) => value && value !== "__none__")
+              .join(" · ")}
+          </span>
+          {chart.sort && (
+            <span>
+              Sort by {chart.sort} {chart.desc ? "↓" : "↑"}
+            </span>
+          )}
+          {chart.search && (
+            <span>
+              Search included ·{" "}
+              <strong className="whitespace-pre-wrap">{chart.search}</strong>
+            </span>
+          )}
+        </div>
+      )}
+      {edited && (
+        <pre className="m-0 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded-md border p-2 text-xs">
+          {includeChart ? chart.sql : params.sql}
+        </pre>
+      )}
+      <p className="m-0 text-xs text-muted-foreground">
+        {includeChart
+          ? "The link includes SQL and chart settings. Run the query to see results."
+          : "Includes the edited SQL draft only."}
+      </p>
+    </>
+  );
+
   const [views, setViews] = useState<Saved[]>([]);
   const [message, setMessage] = useState("");
   function save(next: Saved[]) {
@@ -120,11 +187,38 @@ export function ViewTools({
     }
   }
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-1">
-      <CopyLink key={href} href={href} label="Copy view" />
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      {chart ? (
+        <Popover
+          onOpenChange={(open) => {
+            if (open) setDraft(false);
+          }}
+        >
+          <PopoverTrigger asChild>
+            <Button type="button" size="sm" variant="outline">
+              <LinkIcon /> Copy view
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent
+            aria-label="Share pinned view"
+            collisionPadding={16}
+            align="start"
+            className="max-h-(--radix-popover-content-available-height) max-w-[calc(100vw-2rem)] gap-2 overflow-auto p-3"
+          >
+            <p className="m-0 text-sm font-medium">Share pinned view</p>
+            {preview}
+            <div className="flex flex-wrap items-center gap-2">
+              <CopyLink key={href} href={href} label="Copy link" />
+            </div>
+          </PopoverContent>
+        </Popover>
+      ) : (
+        <CopyLink key={href} href={href} label="Copy view" />
+      )}
       <Popover
         onOpenChange={(open) => {
           if (open) {
+            setDraft(false);
             setViews(load(key));
             setMessage("");
           }
@@ -137,10 +231,13 @@ export function ViewTools({
           </Button>
         </PopoverTrigger>
         <PopoverContent
-          align="end"
-          className="max-w-[calc(100vw-2rem)] space-y-2"
+          aria-label="Saved views"
+          collisionPadding={16}
+          align={chart ? "start" : "end"}
+          className="max-h-(--radix-popover-content-available-height) max-w-[calc(100vw-2rem)] gap-2 overflow-auto p-3"
         >
-          <p className="text-sm font-medium">Saved in this browser</p>
+          <p className="m-0 text-sm font-medium">Saved in this browser</p>
+          {preview}
           <form
             className="flex gap-2"
             onSubmit={(e) => {
@@ -164,23 +261,24 @@ export function ViewTools({
               required
               maxLength={80}
             />
-            <Button type="submit" size="sm">
-              Save view
-            </Button>
+            <Button type="submit">Save view</Button>
           </form>
-          <p role="status" className="text-xs">
+          <p role="status" className="m-0 text-xs empty:sr-only">
             {message}
           </p>
-          <ul className="max-h-60 divide-y overflow-auto">
+          <ul className="max-h-60 divide-y overflow-auto empty:hidden">
             {views.map((v) => (
               <li
                 key={v.name}
                 className="flex items-center justify-between gap-1"
               >
                 <Link
-                  className="break-all text-sm hover:underline"
+                  className="flex min-w-0 items-center gap-1.5 break-all text-sm hover:underline"
                   href={v.href}
                 >
+                  {new URL(v.href, location.origin).searchParams.has(
+                    "chart",
+                  ) && <GraphIcon aria-label="Chart" className="shrink-0" />}
                   {v.name}
                 </Link>
                 <Button

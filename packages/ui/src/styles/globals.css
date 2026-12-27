@@ -8947,6 +8947,9 @@ html:has(.mobile-file-tree[data-state="open"]) {
 .data-search {
   width: min(360px, 100%);
 }
+.data-search input::-webkit-search-cancel-button {
+  display: none;
+}
 .data-grid-scroll {
   max-height: min(68vh, 760px);
   overflow: auto;
@@ -8989,11 +8992,17 @@ html:has(.mobile-file-tree[data-state="open"]) {
   justify-content: space-between;
   width: 100%;
   min-width: 72px;
+  padding-inline: 0;
+}
+.data-sort span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .data-grid .data-row-number {
   position: sticky;
   left: 0;
   z-index: 1;
+  width: 48px;
   min-width: 48px;
   color: var(--muted-foreground);
   text-align: right;
@@ -9032,7 +9041,6 @@ html:has(.mobile-file-tree[data-state="open"]) {
 .data-workbench-badges {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   gap: --spacing(1.5);
   flex-wrap: wrap;
   color: var(--muted-foreground);
@@ -9056,10 +9064,12 @@ html:has(.mobile-file-tree[data-state="open"]) {
 }
 .data-query-heading {
   min-height: 28px;
+  row-gap: --spacing(2);
   margin-bottom: --spacing(2);
 }
 .data-query-history-heading {
   display: flex;
+  padding-top: --spacing(2);
   align-items: center;
   justify-content: space-between;
   gap: --spacing(2);
@@ -9114,6 +9124,7 @@ html:has(.mobile-file-tree[data-state="open"]) {
 }
 .data-query-history li button {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: --spacing(0.5);
   width: 100%;
   min-width: 0;
@@ -9176,19 +9187,30 @@ html:has(.mobile-file-tree[data-state="open"]) {
   border-right: 1px solid var(--border);
   background: var(--secondary);
 }
-.data-schema header {
+/* Keep the schema trigger beside the toolbar while results span both columns. */
+@media (width > 640px) {
+  .data-workbench-body:has(.data-schema-heading[aria-expanded="false"]) {
+    .data-schema {
+      display: flex;
+      grid-row: auto;
+    }
+    .data-results {
+      display: contents;
+    }
+    .data-results > :not(.data-results-toolbar) {
+      grid-column: 1 / -1;
+      min-width: 0;
+    }
+  }
+}
+.data-schema-heading {
   display: flex;
   align-items: center;
+  gap: --spacing(2);
+  width: 100%;
   min-height: 48px;
   padding: 7px --spacing(3);
   border-bottom: 1px solid var(--border);
-}
-.data-schema header > div {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: --spacing(2);
-  width: 100%;
 }
 .data-schema-body {
   min-width: 0;
@@ -9196,11 +9218,12 @@ html:has(.mobile-file-tree[data-state="open"]) {
 .data-schema-search {
   margin: --spacing(2) --spacing(3);
 }
-.data-schema header strong {
+.data-schema-heading strong {
   font-family: var(--font-mono);
   font-size: var(--text-caption);
 }
-.data-schema header span {
+.data-schema-heading span {
+  margin-inline-start: auto;
   color: var(--muted-foreground);
   font-size: var(--text-xs);
 }
@@ -9224,12 +9247,14 @@ html:has(.mobile-file-tree[data-state="open"]) {
   padding: --spacing(1) --spacing(2.5) --spacing(1) --spacing(3);
   color: var(--muted-foreground);
   font-size: var(--text-xs);
+}
+.data-schema-relation > div small {
+  flex-shrink: 0;
   text-transform: uppercase;
 }
 .data-schema-relation > div button {
   min-width: 0;
-  max-width: 100%;
-  text-transform: none;
+  flex-shrink: 1;
 }
 .data-schema-relation > ol {
   padding: 0;
@@ -9242,7 +9267,7 @@ html:has(.mobile-file-tree[data-state="open"]) {
 }
 .data-schema-relation li > button {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) fit-content(7rem);
   gap: 1px --spacing(2);
   align-items: center;
   width: 100%;
@@ -9250,7 +9275,9 @@ html:has(.mobile-file-tree[data-state="open"]) {
   padding: --spacing(1) --spacing(2.5) --spacing(1) --spacing(3);
   text-align: start;
 }
-.data-schema-relation li span {
+.data-schema-relation li span,
+.data-schema-relation li code {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9260,7 +9287,7 @@ html:has(.mobile-file-tree[data-state="open"]) {
   font-size: var(--text-xs);
 }
 .data-schema-relation li small {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
   color: var(--muted-foreground);
   font-size: var(--text-xs);
   text-transform: uppercase;
@@ -9981,41 +10008,68 @@ html:has(.mobile-file-tree[data-state="open"]) {
   }
   .data-workbench-body {
     grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
   }
   .data-schema {
+    display: block;
+    grid-row: auto;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
+  .data-schema-heading[data-state="closed"] {
+    border-bottom: 0;
+  }
   .data-schema-relations {
-    display: flex;
-    max-height: 120px;
-    overflow: auto;
+    max-height: min(50vh, 20rem);
   }
-  .data-schema-relation {
-    flex: 0 0 auto;
-    border-inline-end: 1px solid var(--border);
+  .data-schema-relation + .data-schema-relation {
+    border-top: 1px solid var(--border);
   }
-  .data-schema-relation > ol {
-    display: flex;
+  .data-schema-relation li > button {
+    grid-template-columns: auto repeat(2, minmax(0, 1fr)) auto;
+    min-height: 44px;
   }
-  .data-schema-relation li {
-    flex: 0 0 auto;
+  .data-schema-relation li span,
+  .data-schema-relation li code {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
-  .data-query-actions,
-  .data-results-toolbar {
+  .data-schema-relation li small {
+    grid-column: auto;
+  }
+  .data-query-actions {
     align-items: stretch;
     flex-direction: column;
   }
-  .data-query-primary-actions,
+  .data-results-toolbar {
+    flex-wrap: wrap;
+    gap: --spacing(2);
+  }
   .data-results-actions {
-    justify-content: space-between;
+    display: contents;
+  }
+  .data-results-toolbar:has(.data-result-downloads) .data-query-stats {
+    order: 1;
+    flex-basis: 100%;
   }
   .data-query-primary-actions > *,
   .data-result-downloads > * {
     flex: 1;
   }
+  .data-result-downloads {
+    gap: --spacing(1);
+    padding-inline-start: 0;
+    border-inline-start: 0;
+  }
+  .data-result-downloads > button {
+    padding-inline: --spacing(1.5);
+  }
   .data-query-presets {
-    overflow-x: auto;
+    justify-content: space-between;
+    gap: --spacing(1);
+  }
+  .data-query-presets > button {
+    padding-inline: --spacing(1);
   }
   .data-query-history-content {
     grid-template-columns: minmax(0, 1fr);

@@ -1,17 +1,19 @@
 import { displayCell, type TableData } from "../model";
-import { DataTable } from "./explorer";
+import { DataExplorer, type TableRows } from "./explorer";
 
 export function QueryPlan({
   data,
   engine,
+  state,
 }: {
   data: TableData;
   engine: "DuckDB" | "SQLite";
+  state: TableRows;
 }) {
   return (
     <section className="data-query-plan" aria-label="Query plan" tabIndex={0}>
       {engine === "SQLite" ? (
-        <DataTable data={data} name="Query plan steps" />
+        <DataExplorer data={data} name="Query plan steps" state={state} />
       ) : (
         data.rows.map(([name, text], index) => (
           <section key={index}>

@@ -24,7 +24,7 @@ function Comparison({
 }) {
   const id = useId();
   return (
-    <div className="grid min-w-28 flex-1 gap-1.5">
+    <div className="grid min-w-36 flex-1 gap-1.5">
       <label htmlFor={id} className="text-xs font-medium">
         Comparison
       </label>
@@ -191,7 +191,7 @@ export function FilterForm({
             />
           </label>
         ))}
-      <Button type="submit" size="sm" variant="secondary">
+      <Button type="submit" variant="secondary" className="max-sm:w-full">
         <CheckIcon /> Apply filter
       </Button>
       {error && (
@@ -237,7 +237,7 @@ export function IntegerFilterForm({
       }}
     >
       <Comparison op={op} setOp={setOp} />
-      <label className="grid min-w-44 gap-1.5 text-xs font-medium">
+      <label className="grid min-w-44 flex-1 gap-1.5 text-xs font-medium wrap-anywhere">
         {column} {OPERATORS.find(([value]) => value === op)?.[1].toLowerCase()}
         <Input
           name="value"
@@ -249,7 +249,7 @@ export function IntegerFilterForm({
           onChange={() => setError("")}
         />
       </label>
-      <Button type="submit" size="sm" variant="secondary">
+      <Button type="submit" variant="secondary" className="max-sm:w-full">
         <CheckIcon /> Apply filter
       </Button>
       {error && (

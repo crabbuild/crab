@@ -21,7 +21,11 @@ import {
   defaultDataQuery,
   type QueryRelation,
 } from "./files/previews/data/query";
-import { QueryResults, Schema } from "./files/previews/data/workbench";
+import {
+  QueryResults,
+  Schema,
+  useSqlResultView,
+} from "./files/previews/data/workbench";
 import { dataInput, topLevelColumns, type TableSource } from "./table-rows";
 import { QueryHistory } from "./table-history";
 import { runQuery, type Execution, type Input as Source } from "./table-query";
@@ -250,7 +254,7 @@ export default function ServerSQL(props: Props) {
   const [active, setActive] = useState(1);
   const next = useRef(2);
   const tab = tabs.find((t) => t.id === active)!;
-  const [view, setView] = useState<"table" | "chart">("table");
+  const [view, setView] = useSqlResultView();
   const [submitted, setSubmitted] = useState<string>();
   const [submitting, setSubmitting] = useState(false);
   const [running, setRunning] = useState<number>();
@@ -268,7 +272,6 @@ export default function ServerSQL(props: Props) {
     const added = { ...fresh(next.current++), ...draft };
     setTabs((items) => [...items, added]);
     setActive(added.id);
-    setView("table");
   }
   function bind(name: string) {
     setOther(name);
@@ -314,7 +317,6 @@ export default function ServerSQL(props: Props) {
       });
     setSubmitting(background);
     setRunning(active);
-    setView("table");
     change({ result: undefined, error: undefined, notice: undefined });
     try {
       const result = await runQuery(
@@ -460,10 +462,7 @@ export default function ServerSQL(props: Props) {
                 size="sm"
                 variant={active === item.id ? "outline" : "ghost"}
                 aria-pressed={active === item.id}
-                onClick={() => {
-                  setActive(item.id);
-                  setView("table");
-                }}
+                onClick={() => setActive(item.id)}
               >
                 <span className="max-w-36 truncate">
                   {item.name || "Untitled"}
