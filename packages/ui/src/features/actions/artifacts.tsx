@@ -1,3 +1,4 @@
+import { ReportIssue } from "@/features/issues/source";
 import { useCallback, useState } from "react";
 import {
   ArrowLeft,
@@ -242,6 +243,11 @@ export function Artifacts({
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
+                      <ReportIssue
+                        run={run.id}
+                        attempt={run.attempt}
+                        artifact={a}
+                      />
                       <Button
                         size="icon-sm"
                         variant="ghost"

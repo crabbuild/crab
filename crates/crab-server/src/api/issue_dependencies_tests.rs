@@ -366,3 +366,96 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
     browser.run(&["close"]).await;
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_watch_notifies_only_on_the_last_open_blocker_and_targets_each_dependent() {
+    let (h, alice, bob) = issues(&["Ship", "Tests", "Docs", "Publish"]).await;
+    for (child, blocker) in [(1, 2), (1, 3), (4, 3)] {
+        update(
+            &h,
+            &alice,
+            &format!("{REPO}/issues/{child}/dependencies/blocked_by/{blocker}"),
+            true,
+            0,
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    for child in [1, 4] {
+        h.write(
+            Method::PUT,
+            &format!("{REPO}/issues/{child}/subscription"),
+            &bob,
+            json!({"mode":"state_changes","version":0}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+    }
+    let inbox = "/api/notifications?reason=issue_unblocked";
+    for blocker in [2, 3] {
+        h.write(
+            Method::PATCH,
+            &format!("{REPO}/issues/{blocker}"),
+            &alice,
+            json!({"version":1,"state":"closed"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        // Each acknowledgement advances one subject, even on the same source.
+        for _ in 0..3 {
+            h.deliver_notifications("team", "private").await;
+        }
+        let page = h.json(inbox, &bob).await;
+        let mut titles: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["title"].as_str().unwrap())
+            .collect();
+        titles.sort_unstable();
+        if blocker == 2 {
+            assert!(titles.is_empty());
+        } else {
+            assert_eq!(titles, ["Publish", "Ship"]);
+        }
+    }
+    assert_eq!(h.json(inbox, &alice).await["items"], json!([]));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unlinking_the_last_live_blocker_notifies_once_even_on_retry() {
+    let (h, alice, bob) = issues(&["Publish", "Sign off"]).await;
+    let edge = format!("{BLOCKED}/2");
+    update(&h, &alice, &edge, true, 0)
+        .await
+        .error_for_status()
+        .unwrap();
+    h.write(
+        Method::PUT,
+        &format!("{REPO}/issues/1/subscription"),
+        &bob,
+        json!({"mode":"state_changes","version":0}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let inbox = "/api/notifications?reason=issue_unblocked";
+    let mut previous = None;
+    for _ in 0..2 {
+        update(&h, &alice, &edge, false, 1)
+            .await
+            .error_for_status()
+            .unwrap();
+        h.deliver_notifications("team", "private").await;
+        let page = h.json(inbox, &bob).await;
+        assert_eq!(page["items"][0]["title"], "Publish");
+        if let Some(first) = previous.replace(page.clone()) {
+            assert_eq!(page, first);
+        }
+    }
+    h.close().await;
+}

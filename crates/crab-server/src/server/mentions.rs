@@ -517,6 +517,7 @@ async fn deliver(
                         subject: event.target.subject(),
                         activity: event.version,
                         before: watch.before,
+                        unblocked: watch.unblocked.map(|(number, _)| number),
                     },
                 )
                 .await,
@@ -530,11 +531,19 @@ async fn deliver(
             .filter_map(|actor| scope.access(&actor).map(|access| (actor, access)))
             .collect();
         if !candidates.is_empty() && scope.current(server, repo).await? {
+            let reason = if let Some((number, id)) = watch.unblocked {
+                notice.target =
+                    crate::cells::repository::collaboration::Target::Issue { number }.into();
+                notice.id = id;
+                Reason::IssueUnblocked
+            } else {
+                Reason::Subscribed
+            };
             publish(
                 server,
                 client,
                 &notice,
-                watched_recipients(client, candidates, Reason::Subscribed).await?,
+                watched_recipients(client, candidates, reason).await?,
             )
             .await?;
         }

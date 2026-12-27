@@ -202,3 +202,116 @@ async fn mixed_query_kinds_counts_and_scoped_cursors_share_the_authoritative_sna
     assert_eq!(pulls.matching, 3);
     fixtures::close(&server).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relationship_search_excludes_pulls_and_invalidates_cursors_on_detach() {
+    let server = fixtures::fixture().await;
+    let cell = server
+        .cells()
+        .unwrap()
+        .repository(server.repositories.values()[0].id)
+        .unwrap();
+    seed(&cell).await;
+    let parent = |child, parent, version| projects::Request {
+        request_id: Uuid::now_v7(),
+        actor: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
+        can_write: true,
+        can_triage: false,
+        issue_type: None,
+        cancel: false,
+        command: projects::Command::Parent {
+            child,
+            parent,
+            version,
+        },
+    };
+    for child in [2, 3] {
+        assert!(matches!(
+            write::<projects::Change>(&cell, parent(child, Some(child - 1), 0)).await,
+            projects::Outcome::Applied { .. }
+        ));
+    }
+    let search = |query: &str| SearchInput {
+        query: Some(query.into()),
+        ..Default::default()
+    };
+    for (query, expected) in [
+        ("parent-issue:#1", vec![2]),
+        ("descendant-of:1", vec![3, 2]),
+        ("has:parent-issue", vec![3, 2]),
+        ("has:sub-issue", vec![2, 1]),
+        ("no:parent-issue", vec![1]),
+        ("has:sub-issue -has:parent-issue", vec![1]),
+    ] {
+        let page = cell
+            .client
+            .query::<ListDiscussions>(&cell.target, None, search(query))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(
+            subjects(&page),
+            expected
+                .into_iter()
+                .map(|n| (SubjectKind::Issue, n))
+                .collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+    for query in ["-is:blocked", "is:issue OR has:sub-issue"] {
+        let denied = cell
+            .client
+            .query::<ListDiscussions>(
+                &cell.target,
+                None,
+                SearchInput {
+                    public_reader: true,
+                    ..search(query)
+                },
+            )
+            .await;
+        assert!(matches!(denied, Err(crate::cells::Error::Invalid(_))));
+    }
+    let input = SearchInput {
+        limit: 1,
+        ..search("descendant-of:1")
+    };
+    let first = cell
+        .client
+        .query::<ListDiscussions>(&cell.target, None, input.clone())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(first.matching, 2);
+    assert!(matches!(
+        write::<projects::Change>(&cell, parent(2, None, 1)).await,
+        projects::Outcome::Applied { .. }
+    ));
+    let stale = cell
+        .client
+        .query::<ListDiscussions>(
+            &cell.target,
+            None,
+            SearchInput {
+                before: first.next,
+                ..input
+            },
+        )
+        .await;
+    assert!(matches!(stale, Err(crate::cells::Error::StaleSearch)));
+    let roots = cell
+        .client
+        .query::<ListDiscussions>(&cell.target, None, search("no:parent-issue"))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        subjects(&roots),
+        [(SubjectKind::Issue, 2), (SubjectKind::Issue, 1)]
+    );
+    fixtures::close(&server).await;
+}

@@ -311,7 +311,7 @@ export function CreateIssueModal({
                                 setBody(body + "\n\n" + initialBody)
                               }
                             >
-                              Insert timestamp link
+                              Insert source link
                             </Button>
                           )}
                         <Editor

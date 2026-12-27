@@ -27,6 +27,25 @@ describe("discussion Markdown", () => {
     expect(html).toContain('aria-label="Run tests"');
   });
 
+  it("enables only real tasks in editable descriptions and counts nested and ordered tasks", () => {
+    const source =
+      "Checklist\n\n- [X] Parent\n  - [ ] Child\n\n1. [ ] Ordered\n\n```\n- [x] Example\n```";
+    const html = renderToStaticMarkup(
+      <DiscussionMarkdown tasks={{ save: () => {}, pending: false }}>
+        {source}
+      </DiscussionMarkdown>,
+    );
+    expect(html).toContain("1 of 3 tasks complete");
+    expect(html.match(/<input[^>]+>/g)).toHaveLength(3);
+    expect(html).not.toMatch(/<input[^>]* disabled=/);
+    const readOnly = renderToStaticMarkup(
+      <DiscussionMarkdown tasks={{ pending: false }}>
+        {source}
+      </DiscussionMarkdown>,
+    );
+    expect(readOnly.match(/<input[^>]* disabled=/g)).toHaveLength(3);
+  });
+
   it("presents external images as explicit links without loading third-party image requests", () => {
     const html = renderToStaticMarkup(
       <DiscussionMarkdown>

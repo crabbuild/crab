@@ -8,7 +8,7 @@ Git refs unless a pull request merge publishes a ref update.
 | Task | Start here |
 | --- | --- |
 | File an issue | [Profiles](#prepare-and-use-account-profiles) and [templates](#open-an-issue-from-a-repository-template) |
-| Find or organize work | [Search](#search-issues-and-pull-requests), [saved views](#save-private-issue-views) and [triage](#bulk-discussion-triage) |
+| Find or organize work | [Search](#search-issues-and-pull-requests), [saved views](#save-issue-views) and [triage](#bulk-discussion-triage) |
 | Review a change | [Review requests](#request-pull-request-reviews) and [inline threads](#inline-review-threads) |
 | Land a change | [Test a merge](#test-a-prospective-merge), [merge directly](#merge-a-pull-request) or [queue it](#merge-a-pull-request-through-the-queue) |
 | Recover a missing response | [Retry an unchanged request](#retry-creations-safely) |
@@ -629,8 +629,20 @@ Issue details, issue lists, and repository and organization Projects show
 **Blocked** when an open issue has at least one open blocker. Closing the last
 open blocker clears the badge on the next read.
 
-Reopening a blocker restores
-it while the relationship is active. Project rows expose the badge only to
+Closing or unlinking the final open blocker queues an `issue_unblocked`
+notification for the open issue. The dependent issue’s followers, including
+state-change subscribers, and repository issue watchers are eligible.
+Normal mute, unsubscribe, actor exclusion and access rules apply. The
+notification identifies the dependent issue. A direct mention or assignment
+retains priority in the inbox.
+
+The close transaction reads the reverse dependency index and checks the
+remaining live blockers. Each direction is limited to 50 issues. One watch
+outbox document records the transition and stable delivery IDs. Workers
+advance one page of watchers for one issue per acknowledgement. No new
+background scan or polling loop is required.
+
+Reopening a blocker restores the badge while the relationship is active. Project rows expose the badge only to
 readers with access to the source repository. Planning status remains editable
 independently of the dependency graph.
 Repository Project links open directly and support browser reloads.
@@ -1079,11 +1091,26 @@ bare array; update all native peers together. No older-output reader is supporte
 Integration-account author syntax, mention search predicates and complete
 involvement predicates remain open.
 
-## Save private issue views
+## Search issue relationships
+
+Repository members can combine these filters with other search terms.
+Issue numbers resolve in each searched repository. A subtree excludes its root.
+
+| Filter | Matches |
+| --- | --- |
+| `parent-issue:42` | Direct children of #42 |
+| `descendant-of:42` | Descendants at all levels, including closed work |
+| `has:parent-issue` / `no:parent-issue` | Issues with / without a parent |
+| `has:sub-issue` | Issues with at least one child |
+| `is:blocked` | Open issues with an open blocker |
+| `is:blocking` | Open issues blocking other open issues |
+| `is:ready` | Open issues with no open blockers |
+
+## Save issue views
 
 `GET /api/repos/{owner}/{name}/issue-views` returns `{version, items}` for the
 current qualified account and immutable repository UUID. Each item contains
-`{id, name, query, sort, direction}`. `PUT` replaces that collection with the
+`{id, name, icon, query, sort, direction}`. `PUT` replaces that collection with the
 expected `version`; an exact retry recovers a completed write, and a stale
 change returns `409`.
 
@@ -1102,6 +1129,11 @@ from authentication and the route, never accepted from the request body.
 Storage uses native Directory documents and needs no schema migration or
 discussion-index rebuild. Update native peers together.
 
+`GET /api/repos/{owner}/{name}/issue-views/shared` reads the separate
+repository collection for signed-in members. Maintainers can use `PUT` on
+that route with the same version and validation rules. The repository cell
+rejects edits while archived. Switching visibility starts a new draft.
+
 The Issues sidebar groups Assigned to me, Created by me, Mentioned and Recent
 activity above Views, Projects, Milestones and Labels. Mentioned opens the
 repository’s issue mention notifications, since mention search predicates remain
@@ -1109,7 +1141,7 @@ unfinished.
 
 Recent activity sorts open issues by latest update. Save view copies
 the current query, sort and direction; opening a saved view applies those values
-to the normal issue list. Views stay private to the account across devices.
+to the normal issue list. Personal views stay private to the account across devices.
 
 ### Populate the author menu
 
@@ -1190,11 +1222,14 @@ Reassigning a handle invalidates its old cursor even without a repository mutati
 queries or index contents return 409 `stale_search_cursor`. Restart at the first
 page to obtain a fresh snapshot. Comment pagination remains numeric.
 
-The current discussion index format is 15. It retains qualified author identities,
+The current discussion index format is 19. It retains qualified author identities,
 milestone catalog entries and stable actor assignment keys, and adds searchable
 assignment name snapshots, transactional reviewer relationships and per-source
 commenter identities, transactional contribution text/FTS, latest-review/decision
-references, chronological conversation references, and lock state.
+references, chronological conversation references, lock state, issue types,
+check summaries, merge queue membership and dependency edges. Format 18
+upgrades by copying active dependency edges in batches of eight. Issue
+hierarchy filters use the existing Projects relationship indexes.
 
 Older indexes report `outdated`. Format 14 upgrades in place by copying canonical lock
 records in bounded issue and pull phases. Earlier formats rebuild other derived

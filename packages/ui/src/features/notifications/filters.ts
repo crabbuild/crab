@@ -1,6 +1,7 @@
 import {
   AtSignIcon,
   BellIcon,
+  UnlockIcon,
   GitPullRequestIcon,
   MoveRightIcon,
   TagIcon,
@@ -13,6 +14,11 @@ export const reasons = {
     label: "Watched updates",
     summary: "Watched discussion",
     icon: BellIcon,
+  },
+  issue_unblocked: {
+    label: "Unblocked issues",
+    summary: "Issue unblocked",
+    icon: UnlockIcon,
   },
   assigned: {
     label: "Assignments",

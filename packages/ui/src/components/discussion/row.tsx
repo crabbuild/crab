@@ -1,3 +1,4 @@
+import type { MouseEventHandler } from "react";
 import { PullRollups } from "@/features/pull-requests/rollups";
 import { TreeLines, StackToggle, type TreePosition } from "./tree";
 import { PullRowActions } from "@/features/pull-requests/row-actions";
@@ -9,10 +10,12 @@ import {
   ChevronDown,
   ChevronRight,
   CircleSlashIcon,
+  Eye,
 } from "lucide-react";
 import { IssueClosedIcon, IssueOpenedIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { LabelBadges } from "@/features/labels/selection";
+import { IssueTableRow, type TableLayout } from "@/features/issues/table";
 import type { IssueListItem } from "@/features/issues/model";
 import type { PullListItem } from "@/features/pull-requests/model";
 import {
@@ -39,10 +42,16 @@ export function DiscussionRow({
   position,
   selecting,
   pullList,
+  onPreview,
+  onOpen,
+  table,
 }: {
   position?: TreePosition;
   selecting?: boolean;
   pullList?: boolean;
+  table?: TableLayout;
+  onPreview?: (trigger: HTMLElement) => void;
+  onOpen?: MouseEventHandler<HTMLAnchorElement>;
   item: DiscussionItem;
   repo: Repository;
   selection?: {
@@ -77,23 +86,70 @@ export function DiscussionRow({
         }
       : { view: "issues", issue: String(item.number) },
   );
+  const checkbox = selection && (
+    <Checkbox
+      className="discussion-row-checkbox"
+      aria-label={`Select ${item.kind === "pull" ? "pull request" : "issue"} #${item.number}: ${item.title}`}
+      checked={selection.checked}
+      disabled={selection.disabled}
+      onCheckedChange={() => selection.toggle(false)}
+      onClick={(event) => {
+        if (event.shiftKey) {
+          event.preventDefault();
+          selection.toggle(true);
+        }
+      }}
+    />
+  );
+  const link = (
+    <Link
+      className="issue-link"
+      onClick={onOpen}
+      href={href}
+      title={item.title}
+      aria-keyshortcuts={onPreview ? "Space" : undefined}
+      onKeyDown={(event) => {
+        if (
+          !onPreview ||
+          event.key !== " " ||
+          event.altKey ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey
+        )
+          return;
+        event.preventDefault();
+        onPreview(event.currentTarget);
+      }}
+    >
+      {item.title}
+    </Link>
+  );
+  const preview = onPreview && (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className="self-center text-muted-foreground hover:text-foreground group-hover/row:text-foreground"
+      title="Preview issue (Space)"
+      aria-haspopup="dialog"
+      aria-label={`Preview issue #${item.number}`}
+      onClick={(event) => onPreview(event.currentTarget)}
+    >
+      <Eye />
+    </Button>
+  );
+  if (table && item.kind === "issue")
+    return (
+      <IssueTableRow item={item} repo={repo} layout={table}>
+        {checkbox}
+        <span className="text-xs text-muted-foreground">#{item.number}</span>
+        <span className="min-w-0 flex-1">{link}</span>
+        {preview}
+      </IssueTableRow>
+    );
   return (
-    <li>
-      {selection && (
-        <Checkbox
-          className="discussion-row-checkbox"
-          aria-label={`Select ${item.kind === "pull" ? "pull request" : "issue"} #${item.number}: ${item.title}`}
-          checked={selection.checked}
-          disabled={selection.disabled}
-          onCheckedChange={() => selection.toggle(false)}
-          onClick={(event) => {
-            if (event.shiftKey) {
-              event.preventDefault();
-              selection.toggle(true);
-            }
-          }}
-        />
-      )}
+    <li className="group/row">
+      {checkbox}
       {position && (
         <TreeLines lines={position.lines} expanded={position.expanded} />
       )}
@@ -107,9 +163,7 @@ export function DiscussionRow({
       <div className="discussion-row-main">
         <div className="discussion-row-content">
           <div className="discussion-row-title">
-            <Link className="issue-link" href={href} title={item.title}>
-              {item.title}
-            </Link>
+            {link}
             {hierarchy && hierarchy.progress.total > 0 && (
               <span className="ms-2 inline-flex items-center gap-1.5 align-middle text-xs tabular-nums text-muted-foreground">
                 <Progress
@@ -242,6 +296,7 @@ export function DiscussionRow({
       </div>
       <AssigneeAvatars assignees={item.assignees} />
       <DiscussionCommentCount count={item.comment_count} href={href} />
+      {preview}
       {pull?.head_ref && <PullRowActions repo={repo} number={pull.number} />}
     </li>
   );

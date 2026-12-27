@@ -7,15 +7,11 @@ import {
 } from "@/components/discussion/conversation/lock";
 import { SubIssues } from "@/features/projects/discussion";
 import { Author } from "@/components/discussion/author";
-import { BlockedBadge } from "@/components/discussion/blocked-badge";
-import { IssueTypeBadge } from "@/components/discussion/issue-type-badge";
 import { Reactions } from "@/components/discussion/reactions";
 import { repoHref } from "@/lib/repository-route";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 
-import { CircleSlashIcon } from "lucide-react";
-import { IssueClosedIcon, IssueOpenedIcon } from "@primer/octicons-react";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -29,35 +25,12 @@ import { useReturnFocus } from "@/components/discussion/hooks";
 
 import type { Issue, IssueTransfer } from "./model";
 import { timestamp } from "@/components/discussion/time";
+import { IssueSummary } from "./summary";
 import { Comments } from "./comments";
 import { PinIssue } from "./pins";
 import { IssueDependencies } from "./dependencies";
 import { IssueTypeControl } from "./type";
 import { IssueMove } from "./move-issue";
-
-function IssueBadge({ issue }: { issue: Issue }) {
-  const { state, state_reason: reason } = issue;
-  const notPlanned = state === "closed" && reason === "not_planned";
-  return (
-    <span
-      className={`issue-state ${notPlanned ? "not-planned" : state}`}
-      aria-live="polite"
-    >
-      {state === "open" ? (
-        <IssueOpenedIcon />
-      ) : notPlanned ? (
-        <CircleSlashIcon className="size-4" />
-      ) : (
-        <IssueClosedIcon />
-      )}
-      {state === "open"
-        ? "Open"
-        : notPlanned
-          ? "Closed as not planned"
-          : "Closed"}
-    </span>
-  );
-}
 
 export function IssueDetail({
   repo,
@@ -110,10 +83,39 @@ export function IssueDetail({
     const timer = window.setTimeout(refresh, 1500);
     return () => window.clearTimeout(timer);
   }, [refresh, resource.loading, transfer?.state]);
+  const sections = [
+    [
+      "Description",
+      ".discussion-main > .discussion-card, .discussion-main > .discussion-compose",
+    ],
+    ...(!repo.public_read_only ? [["Hierarchy", ".project-sub-issues"]] : []),
+    ["Activity", ".issue-comments"],
+    ["Details", ".discussion-detail-metadata"],
+  ];
+  const back = (
+    <Link
+      href={repoHref(repo, { view: "issues" })}
+      onClick={(event) => {
+        if (
+          history.state?.issueOrigin !== repo.id ||
+          event.button ||
+          event.ctrlKey ||
+          event.metaKey ||
+          event.shiftKey ||
+          event.altKey
+        )
+          return;
+        event.preventDefault();
+        history.back();
+      }}
+    >
+      ← Back to issues
+    </Link>
+  );
   if (transfer) {
     return (
       <section className="issues-page issue-detail">
-        <Link href={repoHref(repo, { view: "issues" })}>← Back to issues</Link>
+        {back}
         <p className="notice" role="status">
           {transfer.state === "ready"
             ? "Opening the transferred issue…"
@@ -134,10 +136,21 @@ export function IssueDetail({
     );
   }
   const current = issue ?? loaded;
-  if (!current) return <Result state={resource}>{() => null}</Result>;
+  if (!current || resource.unavailable)
+    return <Result state={resource}>{() => null}</Result>;
+  const canEdit = current.can_edit && !repo.archived && !repo.public_read_only;
+  async function saveTasks(body: string) {
+    if (!current || !canEdit || resource.loading || mutation.pending) return;
+    const updated = await mutation.run<Issue>(
+      endpoint(repo, `issues/${number}`),
+      "PATCH",
+      { version: current.version, body },
+    );
+    if (updated) accept(updated);
+  }
   return (
     <section className="issues-page issue-detail">
-      <Link href={repoHref(repo, { view: "issues" })}>← Back to issues</Link>
+      {back}
       <div className="issue-title-row">
         <h2>
           {current.title} <span className="muted">#{current.number}</span>
@@ -147,6 +160,7 @@ export function IssueDetail({
             variant="outline"
             size="sm"
             onClick={() => {
+              mutation.reset();
               resource.retry();
               conversationLock?.refresh();
               setHierarchyRefresh((epoch) => epoch + 1);
@@ -155,7 +169,7 @@ export function IssueDetail({
           >
             Refresh
           </Button>
-          {current.can_edit && !repo.archived && (
+          {canEdit && (
             <Button
               variant="outline"
               ref={editTrigger}
@@ -168,15 +182,7 @@ export function IssueDetail({
           )}
         </div>
       </div>
-      <p className="issue-meta">
-        <IssueBadge issue={current} />
-        {current.blocked && <BlockedBadge />}
-        {current.issue_type && <IssueTypeBadge type={current.issue_type} />}
-        <span className="muted">
-          <Author author={current.author} /> opened this issue{" "}
-          {timestamp(current.created_at)}
-        </span>
-      </p>
+      <IssueSummary current={current} />
       {resource.error && (
         <p className="notice error" role="alert">
           {resource.error}
@@ -188,7 +194,37 @@ export function IssueDetail({
         csrf={csrf}
         onChanged={() => setMetadataEpoch((value) => value + 1)}
       />
-      <div className="discussion-detail-layout">
+      <nav
+        aria-label="Issue sections"
+        className="sticky top-0 z-10 mb-4 flex min-w-0 items-center gap-1 overflow-x-auto border-b bg-background py-1"
+      >
+        <span
+          className="mr-auto hidden min-w-0 truncate pr-4 text-sm font-medium lg:block"
+          aria-hidden="true"
+        >
+          <span className="text-muted-foreground">#{current.number}</span>{" "}
+          {current.title}
+        </span>
+        {sections.map(([label, selector]) => (
+          <Button
+            key={label}
+            size="xs"
+            variant="ghost"
+            onClick={(event) => {
+              const section = event.currentTarget
+                .closest(".issue-detail")
+                ?.querySelector<HTMLElement>(selector);
+              if (!section) return;
+              section.tabIndex = -1;
+              section.focus({ preventScroll: true });
+              section.scrollIntoView({ block: "start" });
+            }}
+          >
+            {label}
+          </Button>
+        ))}
+      </nav>
+      <div className="discussion-detail-layout [&_.discussion-main>*]:scroll-mt-14 [&>aside]:scroll-mt-14">
         <div className="discussion-main">
           {editing ? (
             <EditIssue
@@ -220,7 +256,19 @@ export function IssueDetail({
                   />
                 )}
               </header>
-              <DiscussionMarkdown>{current.body}</DiscussionMarkdown>
+              <DiscussionMarkdown
+                tasks={{
+                  save: canEdit ? saveTasks : undefined,
+                  pending:
+                    mutation.pending || resource.loading || mutation.conflict,
+                }}
+              >
+                {current.body}
+              </DiscussionMarkdown>
+              <Failure message={mutation.error} />
+              {mutation.conflict && (
+                <p role="status">Refresh this issue before updating tasks.</p>
+              )}
               <Reactions
                 repo={repo}
                 target={`issues/${number}`}
@@ -229,18 +277,17 @@ export function IssueDetail({
               />
             </article>
           )}
-          {!repo.public_read_only && (
-            <SubIssues repo={repo} issue={current} refresh={hierarchyRefresh} />
-          )}
-          <Comments
-            repo={repo}
-            issue={current}
-            version={`${current.version}:${metadataEpoch}`}
-            csrf={csrf}
-            disabled={editing}
-            refreshing={resource.loading}
-            onChanged={resource.retry}
-          />
+          <SubIssues repo={repo} issue={current} refresh={hierarchyRefresh}>
+            <Comments
+              repo={repo}
+              issue={current}
+              version={`${current.version}:${metadataEpoch}`}
+              csrf={csrf}
+              disabled={editing || mutation.pending}
+              refreshing={resource.loading}
+              onChanged={resource.retry}
+            />
+          </SubIssues>
         </div>
         <DiscussionMetadata
           repo={repo}
@@ -278,6 +325,8 @@ export function IssueDetail({
               csrf={csrf}
               issue={number}
               blocked={current.blocked}
+              title={current.title}
+              state={current.state}
               onChanged={() => {
                 setMetadataEpoch((value) => value + 1);
                 resource.retry();

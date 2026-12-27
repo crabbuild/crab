@@ -172,3 +172,29 @@ fn field_completion_replaces_the_whole_atom_and_rejects_negative_field_directive
     assert_eq!(result.items[0].value, "in:title,body");
     assert!(complete(&input("-in:", 4)).items.is_empty());
 }
+
+#[test]
+fn relationship_suggestions_preserve_negation_and_validate_issue_numbers() {
+    for (prefix, expected) in [
+        ("par", "parent-issue:"),
+        ("desc", "descendant-of:"),
+        ("-has:s", "-has:sub-issue"),
+        ("is:blo", "is:blocked"),
+        ("is:rea", "is:ready"),
+    ] {
+        assert_eq!(
+            complete(&input(prefix, prefix.len())).items[0].value,
+            expected
+        );
+    }
+    for invalid in [
+        "parent-issue:0",
+        "parent-issue:#",
+        "descendant-of:+1",
+        "descendant-of:9007199254740992",
+        "has:unknown",
+        "state:blocked",
+    ] {
+        assert!(Query::parse(Some(invalid)).is_err(), "{invalid}");
+    }
+}

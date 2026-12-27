@@ -11,7 +11,9 @@ for lost replies and unfinished submissions.
 2. Apply with Enter or **Search**. Preview the results, sort and page.
    **More filters** exposes extra choices on narrow screens.
 3. In Issues, choose **Save view**, enter a name and choose an icon.
-   Views are private to your account and repository across sessions.
+   Personal views stay private. To publish a view for repository members,
+   open **Views → Repository**, apply filters and choose **Save view**.
+   Maintainers can edit and delete shared views in active repositories.
 
 | Control | Behavior |
 | --- | --- |
@@ -35,6 +37,33 @@ selection, versioned changes and recovery. Require current Triage access and
 the original repository UUID. Apply only metadata deltas. Search the full
 milestone catalog. See [coverage](../../../crab/docs/architecture/github-ui-parity.md).
 
+## Preview and triage issues
+
+1. Click the eye beside an issue or focus its title and press **Space**.
+2. Press **J** or **K** to move through visible issues. Drag the left edge
+   or use its arrow keys to resize on desktop.
+3. Assign, label, close or reopen the issue. Choose **Browse hierarchy**
+   to see children outside the page. The drawer stays read-only during
+   bulk selection. **Open issue** opens the full conversation.
+4. Press **Escape** to return to the original row. After edits, the list
+   refreshes. An older page restarts at the first page with the same filters.
+   After opening the full issue, **Back to issues** returns to the filtered
+   page and restores collapsed branches and row focus when the row is present.
+
+Try `is:ready`, `is:blocked` or `is:blocking` to triage open work.
+Use `parent-issue:42` for direct children or `descendant-of:42` for all
+levels. Combine these with `is:open` to hide closed issues.
+
+Choose **Table** on an issues-only page to compare progress, ownership and
+parents. **Columns** and **Group issues by** persist in this browser. Group
+counts cover the current page. Issues with multiple labels or assignees
+appear once under the complete set. Keyboard navigation and range selection
+follow displayed order.
+
+In **Views**, choose **Personal** for private searches or **Repository**
+for searches shared with members. Maintainers can edit repository views.
+Switching between these collections clears the draft search.
+
 ## Browse an issue hierarchy
 
 1. Open **Issues** and choose **Tree**. Matching children appear under
@@ -53,12 +82,50 @@ outside the page or filter. The progress bar counts all closed direct
 children, including those outside the results. Public read-only views omit
 the hierarchy.
 
-With Triage access, use **Add sub-issue** to create or link an issue.
+With Triage access, type a title below the tree and press **Enter** to
+create a child. Use **Add sub-issue** for a description or an existing issue.
 Use the arrows to reorder children. **Change parent** moves the current
 issue and its descendants. **Remove parent** detaches that branch.
 
 See the [hierarchy tests](../tests/browser/issue-hierarchy.e2e.ts) for
 keyboard navigation and retry after a failed branch load.
+
+On the full issue, use the section bar to jump between the description,
+hierarchy, activity and details. Project memberships show status, priority,
+dates and populated custom fields. Select a progress count in a Project
+to open the issue’s descendants.
+
+## Trace blockers
+
+Choose **View dependency map** in issue metadata. The map places blockers
+before the selected issue and dependent work after it. Select a neighbor to
+follow that path, use **Back** to retrace it, or open the center link for
+the full discussion. Closed issues remain visible as history.
+
+Open **My work → Issues** and select **Created by me** or **Assigned to me**.
+For open issues, choose **Ready**, **Blocked**, **Blocking others** or
+**With sub-issues** to search across member repositories. **Unblocked
+notifications** opens unread updates about the last blocker closing or
+being removed from an issue you follow.
+
+## Start an issue from data or a workflow
+
+Use **New issue** on a dataset split, a data file or a workflow run.
+On an artifact, use the plus button beside the download action. The editable
+description links to the exact commit or run attempt. Artifact drafts also
+include the SHA-256 digest. SQL, filters, log output and artifact contents
+stay out of the draft. If a saved draft exists, choose **Insert source link**
+to add the reference.
+
+## Track tasks and follow up on comments
+
+On an issue you can edit, check a Markdown task in the description to save
+its state. Progress counts nested tasks. If someone changed the description,
+refresh the issue before trying again.
+
+With Triage access, open a visible comment’s menu and choose **Create
+sub-issue**. Review the title, source link and quoted excerpt before saving.
+The original comment stays in the conversation.
 
 ## Create or update an issue
 

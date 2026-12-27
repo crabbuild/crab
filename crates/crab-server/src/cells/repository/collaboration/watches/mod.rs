@@ -488,6 +488,7 @@ pub(crate) struct Query {
     pub subject: Subject,
     pub activity: u64,
     pub before: Option<Key>,
+    pub unblocked: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -506,27 +507,39 @@ impl Read for ListWatchers {
     type Output = Option<WatchPage>;
 
     fn execute(context: &mut Transaction<'_>, input: Query) -> Result<Self::Output> {
-        if mentions::earlier_follow(context, input.subject, input.activity)? {
-            return Ok(None);
-        }
         let event = activity::event(context, input.activity, Some(input.subject))?
             .ok_or(Error::Invalid("Watch activity is missing"))?;
-        let state_changed = matches!(
-            event.action,
-            activity::Action::Closed
-                | activity::Action::IssueClosed { .. }
-                | activity::Action::Reopened
-                | activity::Action::Merged
-        );
+        let subject = if let Some(number) = input.unblocked {
+            if !matches!(
+                event.action,
+                activity::Action::IssueClosed { .. }
+                    | activity::Action::DependencyChanged { active: false, .. }
+            ) {
+                return Err(Error::Invalid("Invalid issue unblock source"));
+            }
+            Subject {
+                kind: SubjectKind::Issue,
+                number,
+            }
+        } else {
+            input.subject
+        };
+        if mentions::earlier_follow(context, subject, input.activity)? {
+            return Ok(None);
+        }
+        let state_changed = input.unblocked.is_some()
+            || matches!(
+                event.action,
+                activity::Action::Closed
+                    | activity::Action::IssueClosed { .. }
+                    | activity::Action::Reopened
+                    | activity::Action::Merged
+            );
         // Merge both index pages before picking a cursor. A reader following
         // this discussion and the repository can receive only one notice.
         let rows: BTreeMap<_, _> = watcher_keys(context, WATCHERS, input.before)?
             .into_iter()
-            .chain(watcher_keys(
-                context,
-                &thread_index(input.subject),
-                input.before,
-            )?)
+            .chain(watcher_keys(context, &thread_index(subject), input.before)?)
             .collect();
         let more = rows.len() > PAGE_SIZE;
         let mut last = None;
@@ -539,7 +552,7 @@ impl Read for ListWatchers {
             {
                 continue;
             }
-            let thread = thread_subscription(context, input.subject, key)?;
+            let thread = thread_subscription(context, subject, key)?;
             if thread.after >= input.activity {
                 continue;
             }
@@ -548,7 +561,7 @@ impl Read for ListWatchers {
                 ThreadMode::Follow => true,
                 ThreadMode::StateChanges => state_changed,
                 ThreadMode::Inherit => {
-                    let after = match input.subject.kind {
+                    let after = match subject.kind {
                         SubjectKind::Issue => repo.issues_after,
                         SubjectKind::Pull => repo.pulls_after,
                     };

@@ -1,3 +1,4 @@
+import { IssueSource } from "@/features/issues/source";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { RepositoryStar } from "./star";
 import { RepositoryWatch } from "@/features/notifications/preferences";
@@ -590,7 +591,13 @@ function RepositoryPane({
   const showCodeSearch = view !== "code-search";
   const showViewForks = Boolean(forkNetwork && view !== "forks");
   return (
-    <>
+    <IssueSource.Provider
+      value={
+        account && !publicReader && !repo.archived
+          ? { repo, csrf, codeTheme: { theme, codeThemes } }
+          : null
+      }
+    >
       {repo.fork && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm text-muted-foreground">
           {forkSource ? (
@@ -940,7 +947,7 @@ function RepositoryPane({
                 }
               >
                 <IssueViews
-                  key={`${account}:${repo.id}`}
+                  key={`${account}:${repo.id}:${url.searchParams.get("scope")}`}
                   repo={repo}
                   csrf={csrf}
                   account={account}
@@ -1541,7 +1548,7 @@ function RepositoryPane({
           </Result>
         )}
       </div>
-    </>
+    </IssueSource.Provider>
   );
 }
 

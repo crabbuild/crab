@@ -11,7 +11,7 @@ pub(in crate::cells::repository) fn initialize(context: &Transaction<'_>) -> Res
     planning::initialize(context)
 }
 
-pub(super) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
+pub(in crate::cells::repository) fn ensure_ready(context: &Transaction<'_>) -> Result<()> {
     match context.document::<u8>(KEY)? {
         Some(1) => planning::ensure_ready(context),
         None => Err(Error::SchemaUnavailable),

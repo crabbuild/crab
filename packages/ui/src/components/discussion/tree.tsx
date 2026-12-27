@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
   Layers,
   List,
   ListTree,
+  Table2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -12,6 +13,7 @@ import type { DiscussionItem } from "@/components/discussion/row";
 import { useBrowserPreference } from "@/lib/browser-preference";
 import { stacks, type StackNode } from "@/features/pull-requests/stack";
 import type { PullListItem } from "@/features/pull-requests/model";
+import { useIssueTable } from "@/features/issues/table";
 import type { IssueListItem } from "@/features/issues/model";
 
 interface IssueNode {
@@ -70,14 +72,53 @@ export function useDiscussionTree(
 ) {
   const [view, setView] = useBrowserPreference(
     pulls ? "crab-pull-layout" : "crab-issue-layout",
-    ["tree", "list"],
+    pulls ? ["tree", "list"] : ["tree", "list", "table"],
   );
+  const [restore] = useState(() => {
+    if (pulls || typeof history === "undefined") return;
+    const entry:
+      | { scope: string; ids: number[]; href: string; scroll: number }
+      | undefined = history.state?.issueList;
+    return entry?.scope === scope ? entry : undefined;
+  });
   const [folds, setFolds] = useState<{ scope: string; ids: number[] }>({
     scope,
-    ids: [],
+    ids: restore?.ids ?? [],
   });
   const folded = folds.scope === scope ? folds.ids : [];
-  const list = useRef<HTMLUListElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const restored = useRef(false);
+  // A history entry owns its folds and focus. Wait for the requested page
+  // before restoring scroll because the loading skeleton is much shorter.
+  useLayoutEffect(() => {
+    if (
+      restored.current ||
+      restore?.scope !== scope ||
+      !items.length ||
+      !list.current
+    )
+      return;
+    restored.current = true;
+    const link = Array.from(
+      list.current.querySelectorAll<HTMLAnchorElement>(".issue-link"),
+    ).find((row) => row.getAttribute("href") === restore.href);
+    window.scrollTo({ top: restore.scroll, behavior: "instant" });
+    link?.focus({ preventScroll: true });
+    link?.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+      behavior: "instant",
+    });
+  }, [items, restore, scope]);
+  function remember(href: string) {
+    history.replaceState(
+      {
+        ...history.state,
+        issueList: { scope, ids: folded, href, scroll: window.scrollY },
+      },
+      "",
+    );
+  }
   useEffect(() => {
     function move(event: KeyboardEvent) {
       if (
@@ -159,6 +200,10 @@ export function useDiscussionTree(
   // The first matching row anchors the group in the current sort, even
   // when that row is hidden. Keyboard and bulk actions share visible order.
   const seen = new Set<DiscussionItem[]>();
+  const issues =
+    !pulls && items.every((item) => item.kind === "issue") ? items : [];
+  const tableLayout = useIssueTable(view === "table" ? issues : []);
+  const table = tableLayout.visible.length ? tableLayout : undefined;
   const tree = roots.length > 0 && view === "tree";
   const visible = tree
     ? items.flatMap((item) => {
@@ -168,10 +213,11 @@ export function useDiscussionTree(
         seen.add(group);
         return group;
       })
-    : items;
-  const toolbar = (roots.length > 0 ||
-    (!pulls &&
-      items.some((item) => item.kind === "issue" && item.hierarchy))) && (
+    : (table?.visible ?? items);
+  const showTree =
+    roots.length > 0 ||
+    (!pulls && items.some((item) => item.kind === "issue" && item.hierarchy));
+  const toolbar = (showTree || issues.length > 0) && (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-xs text-muted-foreground">
       <ToggleGroup
         className="discussion-segments text-foreground"
@@ -179,34 +225,75 @@ export function useDiscussionTree(
         size="sm"
         spacing={0}
         aria-label={pulls ? "Pull request layout" : "Issue layout"}
-        value={view}
+        value={table ? "table" : view === "tree" && showTree ? "tree" : "list"}
         onValueChange={(value) => {
-          if (value === "list" || value === "tree") setView(value);
+          if (
+            value === "list" ||
+            value === "tree" ||
+            (value === "table" && !pulls)
+          )
+            setView(value);
         }}
       >
         <ToggleGroupItem value="list">
           <List />
           List
         </ToggleGroupItem>
-        <ToggleGroupItem value="tree">
-          <ListTree />
-          Tree
-        </ToggleGroupItem>
+        {showTree && (
+          <ToggleGroupItem value="tree">
+            <ListTree />
+            Tree
+          </ToggleGroupItem>
+        )}
+        {issues.length > 0 && (
+          <ToggleGroupItem value="table">
+            <Table2 />
+            Table
+          </ToggleGroupItem>
+        )}
       </ToggleGroup>
-      <span>
-        {pulls
-          ? `${positions.size} PRs in ${roots.length} ${roots.length === 1 ? "stack" : "stacks"} on this page`
-          : roots.length
-            ? `${positions.size} related issues on this page`
-            : "No related issues on this page"}
-      </span>
+      {table
+        ? table.controls
+        : showTree && (
+            <span>
+              {pulls
+                ? `${positions.size} PRs in ${roots.length} ${roots.length === 1 ? "stack" : "stacks"} on this page`
+                : roots.length
+                  ? `${positions.size} related issues on this page`
+                  : "No related issues on this page"}
+            </span>
+          )}
+      {!pulls && tree && (
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={() => {
+            setFolds({
+              scope,
+              ids: folded.length
+                ? []
+                : roots.map(
+                    (root) => ("issue" in root ? root.issue : root.pull).number,
+                  ),
+            });
+          }}
+        >
+          {folded.length ? "Expand all" : "Collapse all"}
+        </Button>
+      )}
       <span className="ml-auto hidden items-center gap-1.5 lg:flex [&_kbd]:rounded-sm [&_kbd]:border [&_kbd]:bg-muted [&_kbd]:px-1">
         <kbd>J</kbd>
-        <kbd>K</kbd> Navigate <kbd className="ml-2">Enter</kbd> Open
+        <kbd>K</kbd> Navigate{" "}
+        {!pulls && (
+          <>
+            <kbd className="ml-2">Space</kbd> Preview
+          </>
+        )}{" "}
+        <kbd className="ml-2">Enter</kbd> Open
       </span>
     </div>
   );
-  return { visible, positions, tree, list, toolbar };
+  return { visible, positions, tree, list, toolbar, table, remember };
 }
 
 export function StackToggle({

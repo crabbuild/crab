@@ -3,6 +3,7 @@ import type { Element, Root, RootContent } from "hast";
 import { useContext, type ReactNode } from "react";
 import { Link } from "@/components/navigation/link";
 import { useRequest, type Repository } from "@/lib/api";
+import { issueTasks } from "./issue-tasks";
 import { MarkdownRenderer } from "./markdown-renderer";
 import { DiscussionRepository } from "./repository-context";
 import { type ReferenceSearch } from "./editor-suggestions";
@@ -82,15 +83,51 @@ function PlainReference({
   return href ? <a href={href}>{children}</a> : <>{children}</>;
 }
 
-export function DiscussionMarkdown({ children }: { children: string }) {
+export function DiscussionMarkdown({
+  children,
+  tasks,
+}: {
+  children: string;
+  tasks?: { save?: (body: string) => void; pending: boolean };
+}) {
   const repository = useContext(DiscussionRepository);
   const rehypePlugins: NonNullable<StreamdownProps["rehypePlugins"]> = [
     [discussionReferences, { source: children, repository }],
   ];
+  if (tasks) rehypePlugins.push([issueTasks, children]);
+  const checklist: Pick<
+    NonNullable<StreamdownProps["components"]>,
+    "input"
+  > = tasks
+    ? {
+        input: ({ node }) => {
+          const offset = node?.properties.dataTaskOffset;
+          const checked = Boolean(node?.properties.checked);
+          return (
+            <input
+              type="checkbox"
+              aria-label={String(node?.properties.ariaLabel ?? "Task")}
+              checked={checked}
+              disabled={!tasks.save || typeof offset !== "number"}
+              aria-disabled={tasks.pending}
+              onChange={() => {
+                if (tasks.pending || typeof offset !== "number") return;
+                tasks.save?.(
+                  children.slice(0, offset) +
+                    (checked ? " " : "x") +
+                    children.slice(offset + 1),
+                );
+              }}
+            />
+          );
+        },
+      }
+    : {};
   return (
     <MarkdownRenderer
       rehypePlugins={rehypePlugins}
       components={{
+        ...checklist,
         img: ({ src, alt }) =>
           typeof src === "string" && attachmentImage.test(src) ? (
             <img

@@ -50,6 +50,8 @@ pub(crate) struct Event {
     pub follow: Option<FollowSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_origin: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remaining_unblocked: Vec<(u64, Uuid)>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone)]
@@ -101,6 +103,7 @@ impl TransferMentions {
             watch: None,
             follow: None,
             transfer_origin: Some(origin),
+            remaining_unblocked: Vec::new(),
         };
         context.put_document(&key(event.id, event.created_at_ms), &event)
     }
@@ -163,6 +166,8 @@ fn enqueue_follow(context: &Transaction<'_>, event: Event) -> Result<()> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Watch {
     pub before: Option<watches::Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblocked: Option<(u64, Uuid)>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -254,7 +259,20 @@ impl Mutation for Acknowledge {
             if let Some(next) = input.next {
                 // Another worker may have replayed this page. Advance only
                 // from the cursor used to select its recipients.
-                event.watch = Some(Watch { before: Some(next) });
+                event.watch = Some(Watch {
+                    before: Some(next),
+                    ..expected
+                });
+                context.put_document(&key, &event)?;
+                return Ok(MutationResult::Success(()));
+            }
+            // Keep the original outbox key until every dependent is complete.
+            // Each subject has a stable notice ID across retries and pages.
+            if let Some(target) = event.remaining_unblocked.pop() {
+                event.watch = Some(Watch {
+                    before: None,
+                    unblocked: Some(target),
+                });
                 context.put_document(&key, &event)?;
                 return Ok(MutationResult::Success(()));
             }
@@ -304,6 +322,7 @@ pub(in crate::cells::repository) fn record(
                 event,
             }),
             transfer_origin: None,
+            remaining_unblocked: Vec::new(),
         },
     )
 }
@@ -346,6 +365,7 @@ pub(in crate::cells::repository) fn review_requested(
                     event: id,
                 }),
                 transfer_origin: None,
+                remaining_unblocked: Vec::new(),
             },
         )?;
     }
@@ -391,6 +411,7 @@ pub(in crate::cells::repository) fn assigned(
                 event,
             }),
             transfer_origin: None,
+            remaining_unblocked: Vec::new(),
         },
     )
 }
@@ -437,11 +458,26 @@ impl Mutation for Enroll {
 }
 
 pub(super) fn watched(context: &Transaction<'_>, source: &super::activity::Event) -> Result<()> {
-    if !watches::active(context, source)?
-        && !earlier_follow(context, source.target.subject(), source.number)?
-    {
-        return Ok(());
-    }
+    let mut remaining_unblocked: Vec<_> = super::dependencies::newly_unblocked(context, source)?
+        .into_iter()
+        .map(|number| (number, Uuid::now_v7()))
+        .collect();
+    // One bounded outbox document per activity, even for bulk closures.
+    // A final unlink already targets the newly ready issue, so replace
+    // its ordinary subscription update instead of delivering it twice.
+    let replaces_update = !remaining_unblocked.is_empty()
+        && matches!(source.action, activity::Action::DependencyChanged { .. });
+    let ordinary = !replaces_update
+        && (watches::active(context, source)?
+            || earlier_follow(context, source.target.subject(), source.number)?);
+    let unblocked = if ordinary {
+        None
+    } else {
+        let Some(target) = remaining_unblocked.pop() else {
+            return Ok(());
+        };
+        Some(target)
+    };
     let event = Event {
         id: Uuid::now_v7(),
         target: source.target,
@@ -452,7 +488,11 @@ pub(super) fn watched(context: &Transaction<'_>, source: &super::activity::Event
         current: Vec::new(),
         reviewers: Vec::new(),
         assignees: Vec::new(),
-        watch: Some(Watch::default()),
+        watch: Some(Watch {
+            before: None,
+            unblocked,
+        }),
+        remaining_unblocked,
         follow: None,
         transfer_origin: None,
     };

@@ -1,3 +1,7 @@
+import { useState, type MouseEvent } from "react";
+import { IssueTable } from "@/features/issues/table";
+import { IssuePreview } from "@/features/issues/preview";
+import type { IssueListItem } from "@/features/issues/model";
 import { useBrowserPreference } from "@/lib/browser-preference";
 import { CircleDotIcon, GitPullRequestIcon } from "lucide-react";
 import {
@@ -42,14 +46,24 @@ export function DiscussionResults({
   const filters = discussionFilters(url);
   const before = url.searchParams.get("before") ?? undefined;
   const query = url.searchParams.get("q") ?? "";
+  const [preview, setPreview] = useState<{
+    scope: string;
+    trigger: HTMLElement;
+    items: IssueListItem[];
+    initial: number;
+  }>();
+  const [revision, setRevision] = useState(0);
   const page = useRequest<DiscussionPage<DiscussionItem>>(
     endpoint(repo, view, { ...filters, before }),
+    undefined,
+    undefined,
+    revision ? { revision } : undefined,
   );
-  const scope = url.pathname + url.search;
+  const scope = repo.id + url.pathname + url.search;
   const layout = useDiscussionTree(
     page.data?.items ?? [],
     view === "pulls",
-    repo.id + scope,
+    scope,
   );
   const bulk = useBulkEdit(
     repo,
@@ -84,9 +98,81 @@ export function DiscussionResults({
     page.data?.assigned_to_me,
     page.data?.review_requested_from_me,
   );
+  function openIssue(event: MouseEvent<HTMLAnchorElement>) {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    )
+      return;
+    const destination = event.currentTarget.getAttribute("href");
+    if (!destination) return;
+    event.preventDefault();
+    layout.remember(destination);
+    navigate(destination);
+    history.replaceState({ ...history.state, issueOrigin: repo.id }, "");
+  }
+  const rows = layout.visible.map((item) => (
+    <DiscussionRow
+      key={`${item.kind}:${item.number}`}
+      item={item}
+      table={layout.table}
+      onOpen={
+        view === "issues" && item.kind === "issue" ? openIssue : undefined
+      }
+      onPreview={
+        view === "issues" && item.kind === "issue" && !bulk.identityChanged
+          ? (trigger) => {
+              const items = layout.visible.filter(
+                (row) => row.kind === "issue",
+              );
+              setPreview({
+                scope,
+                trigger,
+                items,
+                initial: items.indexOf(item),
+              });
+            }
+          : undefined
+      }
+      position={layout.tree ? layout.positions.get(item) : undefined}
+      selecting={!!bulk.selected.length}
+      pullList={view === "pulls"}
+      repo={repo}
+      selection={
+        selectable || bulk.selected.length
+          ? {
+              checked: bulk.checked(item),
+              disabled: !selectable || bulk.locked || bulk.identityChanged,
+              toggle: (range) => bulk.toggle(item, range),
+            }
+          : undefined
+      }
+    />
+  ));
   const Icon = view === "issues" ? CircleDotIcon : GitPullRequestIcon;
   return (
     <>
+      {preview && preview.scope === scope && !bulk.identityChanged && (
+        <IssuePreview
+          {...preview}
+          onOpen={openIssue}
+          repo={repo}
+          csrf={csrf}
+          selecting={Boolean(bulk.selected.length || bulk.recovering)}
+          onClose={(changed) => {
+            setPreview(undefined);
+            // Refresh once after triage. A label change can remove the active
+            // match, so keep the navigation order stable until the drawer closes.
+            if (!changed) return;
+            if (before) navigate(href(filters));
+            else setRevision((value) => value + 1);
+          }}
+        />
+      )}
       {before && (
         <Link className="discussion-page-reset" href={href(filters)}>
           Back to first page
@@ -96,7 +182,7 @@ export function DiscussionResults({
         timing={page.timing}
         label={view === "issues" ? "Issues" : "Pull requests"}
       >
-        <div className="issue-list-panel panel">
+        <div className="issue-list-panel panel" ref={layout.list}>
           <div className="discussion-toolbar">
             {selection && (
               <div className="discussion-toolbar-selection">{selection}</div>
@@ -123,9 +209,10 @@ export function DiscussionResults({
                 {layout.toolbar && (
                   <div inert={!!bulk.selected.length}>{layout.toolbar}</div>
                 )}
-                {data.items.length ? (
+                {layout.table ? (
+                  <IssueTable layout={layout.table}>{rows}</IssueTable>
+                ) : data.items.length ? (
                   <ul
-                    ref={layout.list}
                     className="issue-list"
                     data-density={density}
                     data-pulls={view === "pulls" || undefined}
@@ -137,30 +224,7 @@ export function DiscussionResults({
                         : undefined
                     }
                   >
-                    {layout.visible.map((item) => (
-                      <DiscussionRow
-                        key={`${item.kind}:${item.number}`}
-                        item={item}
-                        position={
-                          layout.tree ? layout.positions.get(item) : undefined
-                        }
-                        selecting={!!bulk.selected.length}
-                        pullList={view === "pulls"}
-                        repo={repo}
-                        selection={
-                          selectable || bulk.selected.length
-                            ? {
-                                checked: bulk.checked(item),
-                                disabled:
-                                  !selectable ||
-                                  bulk.locked ||
-                                  bulk.identityChanged,
-                                toggle: (range) => bulk.toggle(item, range),
-                              }
-                            : undefined
-                        }
-                      />
-                    ))}
+                    {rows}
                   </ul>
                 ) : (
                   <Empty className="min-h-64 py-12">

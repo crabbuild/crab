@@ -60,6 +60,29 @@ pub(crate) struct Update {
 }
 
 impl Update {
+    pub(crate) fn apply(self, current: Collection) -> Result<Outcome> {
+        self.validate().map_err(Error::Invalid)?;
+        // Exact retries recover lost replies. Keep the empty collection's version
+        // after deletion so an older save cannot recreate a removed view.
+        if current.items == self.items
+            && (current.version == self.version || current.version == self.version + 1)
+        {
+            return Ok(Outcome::Saved(current));
+        }
+        if current.version != self.version {
+            return Ok(Outcome::Conflict);
+        }
+        let version = current
+            .version
+            .checked_add(1)
+            .filter(|v| *v <= MAX_VERSION)
+            .ok_or(Error::Invalid("Issue view version limit reached"))?;
+        Ok(Outcome::Saved(Collection {
+            version,
+            items: self.items,
+        }))
+    }
+
     pub(crate) fn validate(&self) -> std::result::Result<(), &'static str> {
         if self.version > MAX_VERSION || self.items.len() > 24 {
             return Err("Save up to 24 issue views with a valid version");
@@ -147,29 +170,15 @@ impl Mutation for ReplaceViews {
     type Output = Outcome;
 
     fn execute(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        input.update.validate().map_err(Error::Invalid)?;
         let current = load(context, &input.scope)?;
-        // Exact retries recover lost replies. Keep the empty collection's version
-        // after deletion so an older save cannot recreate a removed view.
-        if current.items == input.update.items
-            && (current.version == input.update.version
-                || current.version == input.update.version + 1)
-        {
-            return Ok(MutationResult::Success(Outcome::Saved(current)));
-        }
-        if current.version != input.update.version {
+        let version = current.version;
+        let Outcome::Saved(saved) = input.update.apply(current)? else {
             return Ok(MutationResult::Rejected(Outcome::Conflict));
-        }
-        let version = current
-            .version
-            .checked_add(1)
-            .filter(|v| *v <= MAX_VERSION)
-            .ok_or(Error::Invalid("Issue view version limit reached"))?;
-        let (actor, _) = accounts::ensure(context, &input.scope.identity)?;
-        let saved = Collection {
-            version,
-            items: input.update.items,
         };
+        if saved.version == version {
+            return Ok(MutationResult::Success(Outcome::Saved(saved)));
+        }
+        let (actor, _) = accounts::ensure(context, &input.scope.identity)?;
         // Bounded names and the search language's 256-character query limit keep
         // all 24 views within the native 128 KiB document budget.
         context.put_document(&key(actor, input.scope.repository), &saved)?;

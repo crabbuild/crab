@@ -365,6 +365,17 @@ fn criteria(
     subject_kind: Option<SubjectKind>,
 ) -> crate::cells::Result<Criteria> {
     let query = Query::parse(input.query.as_deref()).map_err(crate::cells::Error::Invalid)?;
+    if input.public_reader && query.uses_relationships() {
+        return Err(crate::cells::Error::Invalid(
+            "Issue relationship filters require repository access",
+        ));
+    }
+    if query
+        .expression
+        .has_term(|term| matches!(term, Term::Hierarchy(_)))
+    {
+        crate::cells::repository::projects::preparation::ensure_ready(context)?;
+    }
     if input.public_reader && query.uses_merge_queue() {
         return Err(crate::cells::Error::Invalid(
             "Merge queue filters require repository access",
@@ -796,6 +807,8 @@ fn scoped_expression(
             Term::Unmerged => "d.kind = 1 AND d.state <> 2".into(),
             Term::Queued => "d.kind = 1 AND d.state = 0 AND d.number IN (SELECT pull FROM discussion_index_merge_queue)".into(),
             Term::Draft(draft) => format!("d.kind = 1 AND d.draft = {}",u8::from(*draft)),
+            Term::Hierarchy(filter) => filter.sql(|number| bindings.bind(SqlValue::Integer(number))),
+            Term::Dependency(filter) => filter.sql(),
             Term::Locked(locked) => {
                 if bindings.archived {
                     u8::from(*locked).to_string()

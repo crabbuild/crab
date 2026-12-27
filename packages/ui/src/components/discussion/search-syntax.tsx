@@ -7,6 +7,7 @@ import {
   GitBranchIcon,
   GitPullRequestIcon,
   HashIcon,
+  ListTreeIcon,
   MessageSquareIcon,
   SearchIcon,
   SquareIcon,
@@ -17,6 +18,9 @@ import {
 
 const icons = new Map<string, LucideIcon>([
   ["is", CircleDotIcon],
+  ["has", ListTreeIcon],
+  ["parent-issue", ListTreeIcon],
+  ["descendant-of", ListTreeIcon],
   ["state", CircleDotIcon],
   ["draft", GitPullRequestIcon],
   ["created", CalendarDaysIcon],

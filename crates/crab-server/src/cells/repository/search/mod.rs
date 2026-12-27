@@ -16,9 +16,11 @@ pub(crate) mod labels;
 pub(crate) mod milestones;
 mod navigation;
 pub(crate) mod people;
+mod relationships;
 pub(crate) mod reviews;
 mod text;
 pub(crate) use navigation::Choice;
+use relationships::{Dependency, Hierarchy};
 pub(crate) mod results;
 
 const MAX_TERMS: usize = 64;
@@ -71,6 +73,8 @@ enum Term {
     Queued,
     Draft(bool),
     Locked(bool),
+    Hierarchy(Hierarchy),
+    Dependency(Dependency),
     Missing(Metadata),
 }
 
@@ -91,6 +95,11 @@ impl Query {
     pub(crate) fn uses_merge_queue(&self) -> bool {
         self.expression
             .has_term(|term| matches!(term, Term::Queued))
+    }
+
+    pub(crate) fn uses_relationships(&self) -> bool {
+        self.expression
+            .has_term(|term| matches!(term, Term::Hierarchy(_) | Term::Dependency(_)))
     }
 
     pub(crate) fn uses_check_status(&self) -> bool {
@@ -418,6 +427,17 @@ fn atom_expression(atom: &str) -> Result<Expression, &'static str> {
             }),
             "milestone" => Term::Milestone(unquote(value)?.to_lowercase()),
             "type" => Term::IssueType(unquote(value)?.to_lowercase()),
+            "parent-issue" => Term::Hierarchy(Hierarchy::Parent(relationships::issue_number(
+                &unquote(value)?,
+            )?)),
+            "descendant-of" => Term::Hierarchy(Hierarchy::Descendant(relationships::issue_number(
+                &unquote(value)?,
+            )?)),
+            "has" => match unquote(value)?.to_ascii_lowercase().as_str() {
+                "sub-issue" => Term::Hierarchy(Hierarchy::HasChildren),
+                "parent-issue" => Term::Hierarchy(Hierarchy::HasParent),
+                _ => return Err("Search has qualifier supports sub-issue and parent-issue"),
+            },
             "is" | "state" => match unquote(value)?.to_ascii_lowercase().as_str() {
                 "open" => Term::State(SubjectState::Open),
                 "closed" => Term::State(SubjectState::Closed),
@@ -425,6 +445,15 @@ fn atom_expression(atom: &str) -> Result<Expression, &'static str> {
                     Term::State(SubjectState::Merged)
                 }
                 "unmerged" if qualifier.eq_ignore_ascii_case("is") => Term::Unmerged,
+                "blocked" if qualifier.eq_ignore_ascii_case("is") => {
+                    Term::Dependency(Dependency::Blocked)
+                }
+                "blocking" if qualifier.eq_ignore_ascii_case("is") => {
+                    Term::Dependency(Dependency::Blocking)
+                }
+                "ready" if qualifier.eq_ignore_ascii_case("is") => {
+                    Term::Dependency(Dependency::Ready)
+                }
                 "queued" if qualifier.eq_ignore_ascii_case("is") => Term::Queued,
                 "locked" if qualifier.eq_ignore_ascii_case("is") => Term::Locked(true),
                 "unlocked" if qualifier.eq_ignore_ascii_case("is") => Term::Locked(false),
@@ -442,6 +471,7 @@ fn atom_expression(atom: &str) -> Result<Expression, &'static str> {
                     return Err("Search no qualifier cannot be negated");
                 }
                 match unquote(value)?.to_ascii_lowercase().as_str() {
+                    "parent-issue" => Term::Hierarchy(Hierarchy::NoParent),
                     "label" => Term::Missing(Metadata::Label),
                     "assignee" => Term::Missing(Metadata::Assignee),
                     "milestone" => Term::Missing(Metadata::Milestone),
@@ -449,7 +479,7 @@ fn atom_expression(atom: &str) -> Result<Expression, &'static str> {
                     "reason" => Term::Missing(Metadata::Reason),
                     _ => {
                         return Err(
-                            "Search no qualifier supports label, assignee, milestone, type and reason",
+                            "Search no qualifier supports label, assignee, milestone, type, parent-issue and reason",
                         );
                     }
                 }

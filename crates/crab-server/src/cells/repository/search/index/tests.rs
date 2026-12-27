@@ -550,6 +550,7 @@ pub(in crate::cells::repository) enum IndexFixtureInput {
     Format14,
     Format15,
     Format17,
+    Format18,
     ShortDeadline { number: u64 },
 }
 
@@ -564,6 +565,13 @@ impl Mutation for IndexFixture {
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         let deadline = match input {
+            IndexFixtureInput::Format18 => {
+                let mut current = state(context)?.unwrap();
+                current.format = 18;
+                context.put_document(STATE_KEY, &current)?;
+                context.install_schema("DROP TABLE discussion_index_dependencies;")?;
+                None
+            }
             IndexFixtureInput::Format17 => {
                 let mut current = state(context)?.unwrap();
                 current.format = 17;
@@ -1043,5 +1051,123 @@ async fn format_15_preparation_pages_existing_issue_type_assignments() {
         .await;
         assert_eq!(result.matching, expected);
     }
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn format_18_preserves_open_dependency_filters_across_batches_and_state_changes() {
+    use collaboration::dependencies::{Direction as Edge, Edit, Outcome, Set};
+
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    for _ in 1..=11 {
+        create(&cell, "Track work", "").await;
+    }
+    let edit = |number, active, version| Edit {
+        pair: Edge::BlockedBy.pair(1, number),
+        active,
+        version,
+        actor: actor(),
+    };
+    for number in 2..=11 {
+        assert!(matches!(
+            write::<Set>(&cell, edit(number, true, 0)).await,
+            Outcome::Applied(_)
+        ));
+    }
+    assert!(matches!(
+        write::<Set>(&cell, edit(11, false, 1)).await,
+        Outcome::Applied(_)
+    ));
+    let search = |query: &str| SearchInput {
+        query: Some(query.into()),
+        ..Default::default()
+    };
+    assert_eq!(numbers(&page(&cell, search("is:blocked")).await), [1]);
+    let SearchIndexStatus::Ready {
+        generation: previous,
+        ..
+    } = cell
+        .client
+        .query::<GetSearchIndexStatus>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("index not ready");
+    };
+    write::<IndexFixture>(&cell, IndexFixtureInput::Format18).await;
+    let generation = Uuid::now_v7();
+    let mut result = write::<RebuildIndex>(
+        &cell,
+        RebuildSearchInput::Begin {
+            expected: Some(previous),
+            generation,
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        let RebuildSearchOutcome::Progress {
+            status: SearchIndexStatus::Building { progress, .. },
+        } = result
+        else {
+            panic!("missing dependency batch");
+        };
+        assert_eq!(progress.phase, SearchIndexPhase::IssueDependencies);
+        result = write::<RebuildIndex>(
+            &cell,
+            RebuildSearchInput::Step {
+                generation,
+                version: progress.version,
+            },
+        )
+        .await;
+    }
+    assert!(matches!(
+        result,
+        RebuildSearchOutcome::Progress {
+            status: SearchIndexStatus::Ready { .. }
+        }
+    ));
+    assert_eq!(
+        numbers(&page(&cell, search("is:blocking")).await),
+        [10, 9, 8, 7, 6, 5, 4, 3, 2]
+    );
+    for number in 3..=10 {
+        assert!(matches!(
+            write::<Set>(&cell, edit(number, false, 1)).await,
+            Outcome::Applied(_)
+        ));
+    }
+    assert!(matches!(
+        write::<UpdateIssue>(
+            &cell,
+            UpdateIssueInput {
+                number: 2,
+                actor: actor(),
+                can_triage: true,
+                can_moderate: false,
+                version: 1,
+                title: None,
+                body: None,
+                state: Some(1),
+                state_reason: None,
+                label_ids: None,
+                assignees: None,
+            }
+        )
+        .await,
+        UpdateIssueOutcome::Updated(_)
+    ));
+    assert_eq!(
+        page(&cell, search("is:blocking OR is:blocked"))
+            .await
+            .matching,
+        0
+    );
+    assert_eq!(
+        numbers(&page(&cell, search("is:ready")).await),
+        [11, 10, 9, 8, 7, 6, 5, 4, 3, 1]
+    );
     fixtures::close(&server).await;
 }

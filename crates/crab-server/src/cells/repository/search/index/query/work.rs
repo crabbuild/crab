@@ -149,6 +149,7 @@ impl Read for ListWorkspaceWork {
             || criteria.query.uses_review_teams()
             || criteria.query.has_dates()
             || criteria.query.uses_merge_queue()
+            || criteria.query.uses_relationships()
             || matches!(input.search.sort, Sort::Comments | Sort::Reactions)
         {
             // Workspace continuations merge repository pages. A team roster

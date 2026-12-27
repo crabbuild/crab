@@ -1,3 +1,4 @@
+import { ReportIssue } from "@/features/issues/source";
 import { Artifacts, useArtifactDownload, type Artifact } from "./artifacts";
 import { Caches } from "./caches";
 import { Skipped } from "./skipped";
@@ -1765,6 +1766,7 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                           Cancel run
                         </Button>
                       )}
+                    <ReportIssue run={id} attempt={attempt} />
                     <RunMenu
                       repo={repo}
                       run={id}
@@ -1998,6 +2000,11 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                                       {artifact.name}.zip
                                     </span>
                                   </Button>
+                                  <ReportIssue
+                                    run={id}
+                                    attempt={attempt}
+                                    artifact={artifact}
+                                  />
                                   <span className="text-xs text-muted-foreground">
                                     {formatBytes(artifact.bytes)} · Expires{" "}
                                     {date(artifact.expires_ms / 1000)}

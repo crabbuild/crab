@@ -3,6 +3,7 @@ import { useRef, type KeyboardEvent, type PointerEvent } from "react";
 
 type Props = {
   className: string;
+  side?: "left" | "right";
   label: string;
   controls: string;
   value: number;
@@ -21,6 +22,7 @@ function clamp(value: number, min: number, max: number) {
 
 export function PaneResizer({
   className,
+  side = "left",
   label,
   controls,
   value,
@@ -35,6 +37,7 @@ export function PaneResizer({
   const drag = useRef<{ pointerId: number; x: number; value: number } | null>(
     null,
   );
+  const direction = side === "right" ? -1 : 1;
   const update = (next: number) => onChange(clamp(next, min, max));
   return (
     <Button
@@ -53,8 +56,8 @@ export function PaneResizer({
       onDoubleClick={() => update(defaultValue)}
       onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
         let next: number | undefined;
-        if (event.key === "ArrowLeft") next = value - step;
-        if (event.key === "ArrowRight") next = value + step;
+        if (event.key === "ArrowLeft") next = value - direction * step;
+        if (event.key === "ArrowRight") next = value + direction * step;
         if (event.key === "Home") next = min;
         if (event.key === "End") next = max;
         if (next === undefined) return;
@@ -81,7 +84,7 @@ export function PaneResizer({
         const delta = event.clientX - drag.current.x;
         const distance =
           unit === "percent" ? (delta / bounds.width) * 100 : delta;
-        update(drag.current.value + distance);
+        update(drag.current.value + direction * distance);
       }}
       onPointerUp={(event: PointerEvent<HTMLButtonElement>) => {
         if (

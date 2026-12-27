@@ -17,6 +17,7 @@ import {
   TargetIcon,
   ZapIcon,
   LockKeyholeIcon,
+  UsersIcon,
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -156,7 +157,14 @@ export function IssueViews({
   url: URL;
 }) {
   const id = useId();
-  const path = endpoint(repo, "issue-views");
+  const shared = url.searchParams.get("scope") === "repository";
+  const scope = shared ? "repository" : undefined;
+  const editable =
+    !shared ||
+    (!repo.archived &&
+      !repo.public_read_only &&
+      (repo.can_admin || repo.can_maintain));
+  const path = endpoint(repo, shared ? "issue-views/shared" : "issue-views");
   const resource = useRequest<Collection>(account ? path : null, repo.id);
   const mutation = useMutation(csrf, repo);
   const [saved, setSaved] = useState<Collection>();
@@ -179,6 +187,7 @@ export function IssueViews({
   function href(values: Record<string, string | undefined>) {
     return repoHref(repo, {
       view: "issue-views",
+      scope,
       saved: selected?.id,
       ...values,
     });
@@ -186,6 +195,7 @@ export function IssueViews({
   function viewHref(view?: View) {
     return repoHref(repo, {
       view: "issue-views",
+      scope,
       saved: view?.id,
       q: view?.query,
       sort: view?.sort,
@@ -193,7 +203,7 @@ export function IssueViews({
     });
   }
   function begin(base: Collection) {
-    if (!selected && base.items.length >= 24) return;
+    if (!editable || (!selected && base.items.length >= 24)) return;
     mutation.reset();
     // Capture exactly the applied search and collection version. Retrying a lost
     // response must send the same identifier and write, rather than duplicate it.
@@ -281,6 +291,7 @@ export function IssueViews({
               <Button
                 disabled={
                   !account ||
+                  !editable ||
                   !collection ||
                   mutation.pending ||
                   mutation.conflict ||
@@ -295,6 +306,43 @@ export function IssueViews({
             </DialogTrigger>
           </div>
         </div>
+        {account && !repo.public_read_only && (
+          <ToggleGroup
+            type="single"
+            aria-label="View visibility"
+            className="discussion-segments mt-4"
+            spacing={0}
+            value={shared ? "repository" : "personal"}
+            disabled={mutation.pending}
+            onValueChange={(value) => {
+              if (!value) return;
+              // Crossing the visibility boundary starts a clean draft. A
+              // private query should never be published by switching tabs.
+              navigate(
+                repoHref(repo, {
+                  view: "issue-views",
+                  scope: value === "repository" ? value : undefined,
+                }),
+              );
+            }}
+          >
+            <ToggleGroupItem value="personal">
+              <LockKeyholeIcon />
+              Personal
+            </ToggleGroupItem>
+            <ToggleGroupItem value="repository">
+              <UsersIcon />
+              Repository
+            </ToggleGroupItem>
+          </ToggleGroup>
+        )}
+        {shared && !editable && (
+          <p className="mt-2 text-xs text-muted-foreground">
+            {repo.archived
+              ? "Archived repository views are read-only."
+              : "Maintainers can save and delete repository views."}
+          </p>
+        )}
         {account ? (
           <Result
             state={{ ...resource, data: collection }}
@@ -345,11 +393,15 @@ export function IssueViews({
                   variant="secondary"
                   className="col-start-2 row-start-1 justify-self-end sm:col-start-3 sm:justify-self-start"
                 >
-                  <LockKeyholeIcon
-                    data-icon="inline-start"
-                    aria-hidden="true"
-                  />
-                  Only you
+                  {shared ? (
+                    <>
+                      <UsersIcon data-icon="inline-start" /> Members
+                    </>
+                  ) : (
+                    <>
+                      <LockKeyholeIcon data-icon="inline-start" /> Only you
+                    </>
+                  )}
                 </Badge>
                 {changed && (
                   <span
@@ -364,7 +416,7 @@ export function IssueViews({
                     No saved views yet
                   </span>
                 )}
-                {selected && (
+                {selected && editable && (
                   <Button
                     className="col-span-2 justify-self-start sm:col-span-1 sm:col-start-4 sm:row-start-1 sm:justify-self-end"
                     variant="ghost"
@@ -445,8 +497,9 @@ export function IssueViews({
                   {selected ? "Save changes to view" : "Save a view"}
                 </DialogTitle>
                 <DialogDescription>
-                  Save these applied filters and sort order. Only you can see
-                  this view.
+                  {shared
+                    ? "All repository members can see these filters and sort order. Maintainers can edit this view."
+                    : "Save these applied filters and sort order. Only you can see this view."}
                 </DialogDescription>
               </DialogHeader>
               <FieldGroup className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3">

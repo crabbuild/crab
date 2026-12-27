@@ -1733,6 +1733,17 @@ test("native Actions downloads an artifact from the displayed run", async ({
   await expect(files.getByRole("alert")).toContainText(
     "Could not download test-report",
   );
+  await expect(
+    page.getByRole("button", { name: "New issue for workflow run" }),
+  ).toBeVisible();
+  await files
+    .getByRole("button", { name: "New issue for test-report" })
+    .click();
+  const description = page.getByRole("textbox", { name: "Add a description" });
+  await expect(description).toHaveValue(
+    new RegExp("/actions/runs/" + id + "[?]attempt=1"),
+  );
+  expect(await description.inputValue()).toContain("a".repeat(64));
 });
 
 test("native Actions waits for the first log, follows new parts and stops at expiry", async ({
@@ -5768,6 +5779,12 @@ test("Data Studio copies runnable private split examples at the selected commit"
     });
   });
   await page.goto("/team/project/datasets/main");
+  await page.getByRole("button", { name: "New issue for dataset" }).click();
+  const description = page.getByRole("textbox", { name: "Add a description" });
+  await expect(description).toHaveValue(
+    new RegExp("/datasets/" + oid + "[?]config=reviews&split=validation"),
+  );
+  await page.keyboard.press("Escape");
   const trigger = page.getByRole("button", { name: "Use with…" });
   await trigger.click();
   await expect(page.getByRole("menuitem")).toHaveText([

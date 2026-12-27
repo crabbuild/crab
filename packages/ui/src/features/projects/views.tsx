@@ -34,6 +34,7 @@ import {
   TableCell,
   TableRow,
 } from "@/components/ui/table";
+import { repoHref } from "@/lib/repository-route";
 import { Link } from "@/components/navigation/link";
 import { cn } from "@/lib/utils";
 import type { Repository } from "@/lib/api";
@@ -118,12 +119,22 @@ export function ItemTitle({
               Sub-issue of #{row.parent.subject.number}
             </Link>
           )}
-          {!!row.progress?.total && (
-            <span>
-              <ListTreeIcon aria-hidden="true" />
-              {row.progress.closed}/{row.progress.total}
-            </span>
-          )}
+          {!!row.progress?.total &&
+            !row.restricted &&
+            source &&
+            row.work?.subject.kind === "issue" && (
+              <Link
+                href={repoHref(source, {
+                  view: "issues",
+                  q: `is:issue descendant-of:${row.work.subject.number}`,
+                  repository_id: row.repository?.id,
+                })}
+                aria-label={`View descendants of #${row.work.subject.number}, ${row.progress.closed} of ${row.progress.total} sub-issues closed`}
+              >
+                <ListTreeIcon aria-hidden="true" />
+                {row.progress.closed}/{row.progress.total}
+              </Link>
+            )}
         </div>
       </div>
     </div>

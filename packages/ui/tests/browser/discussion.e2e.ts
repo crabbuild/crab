@@ -806,3 +806,97 @@ test("long author names wrap without displacing the comment menu", async ({
     page.getByRole("menuitem", { name: "Copy link", exact: true }),
   ).toBeVisible();
 });
+
+test("checking an issue task preserves the source and rejects concurrent changes", async ({
+  page,
+}) => {
+  const f = await openDiscussion(page);
+  const source = "- [x] First\n  - [ ] Next\n\n```\n- [ ] Example\n```";
+  f.changeIssue(source);
+  await page.reload();
+  const task = page.getByRole("checkbox", { name: "Next", exact: true });
+  const saved = page.waitForRequest(
+    (request) =>
+      request.method() === "PATCH" &&
+      new URL(request.url()).pathname.endsWith("/issues/1"),
+  );
+  await task.click();
+  expect((await saved).postDataJSON()).toEqual({
+    version: 2,
+    body: source.replace("[ ] Next", "[x] Next"),
+  });
+  await expect(task).toBeChecked();
+  await expect(page.getByText("2 of 2 tasks complete")).toBeVisible();
+  await page.reload();
+  await expect(task).toBeChecked();
+  f.changeIssue("Another edit");
+  await task.click();
+  await expect(
+    page.getByText("Refresh this issue before updating tasks."),
+  ).toBeVisible();
+  await expect(task).toBeChecked();
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.getByText("Another edit")).toBeVisible();
+});
+
+test("a comment can start an editable child issue without changing the comment", async ({
+  page,
+}) => {
+  const f = await openDiscussion(page);
+  await expect(
+    page.getByRole("button", { name: "Add sub-issue", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Comment #1 actions" }).click();
+  await page.getByRole("menuitem", { name: "Create sub-issue" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add a sub-issue" });
+  await expect(dialog.getByLabel("Title", { exact: true })).toHaveValue(
+    "Original comment",
+  );
+  await expect(dialog.getByLabel("Description", { exact: true })).toHaveValue(
+    "[Original comment](/team/project/issues/1#issuecomment-1)\n\n> Original comment",
+  );
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(f.comments[0].body).toBe("Original comment");
+});
+
+test("issue sidebar includes populated project fields with status", async ({
+  page,
+}) => {
+  await openDiscussion(page);
+  await page.route(
+    (url) => url.pathname.endsWith("/issues/1/projects"),
+    (route) =>
+      route.fulfill({
+        json: {
+          can_manage: false,
+          items: [
+            {
+              project: {
+                id: "planning",
+                definition: {
+                  name: "Launch",
+                  fields: [
+                    { id: "size", name: "Estimate" },
+                    { id: "unset", name: "Empty field" },
+                  ],
+                },
+              },
+              item: {
+                status: "In progress",
+                priority: 2,
+                values: { size: "8 points" },
+                end: "2026-06-15",
+              },
+            },
+          ],
+        },
+      }),
+  );
+  await page.reload();
+  const sidebar = page.locator(".discussion-projects");
+  await expect(sidebar.getByText("Estimate")).toBeVisible();
+  await expect(sidebar.getByText("8 points")).toBeVisible();
+  await expect(sidebar.getByText("High")).toBeVisible();
+  await expect(sidebar.getByText("Empty field")).toHaveCount(0);
+});

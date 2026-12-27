@@ -103,6 +103,23 @@ test("a dependency retries a lost reply and can be removed from the opposite iss
   const blocker = blocked.getByRole("link", {
     name: "#2 Approve release notes",
   });
+  await expect(blocker).toBeVisible();
+  await page.getByRole("button", { name: "Close issue dependencies" }).click();
+  await page.getByRole("button", { name: "View dependency map" }).click();
+  const map = page.getByRole("dialog", { name: "Dependency map" });
+  await map.getByRole("button", { name: /Approve release notes/ }).click();
+  await expect(
+    map.getByRole("link", { name: "#2 Approve release notes" }),
+  ).toBeVisible();
+  await expect(
+    map.getByRole("region", { name: "Blocking", exact: true }),
+  ).toContainText("Release the app");
+  await map.getByRole("button", { name: "Back to #1" }).click();
+  await expect(
+    map.getByRole("link", { name: "#1 Release the app" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Issue dependencies" }).click();
   await blocker.click();
   await expect(page).toHaveURL(/\/issues\/2$/);
   await page.getByRole("button", { name: "Issue dependencies" }).click();
