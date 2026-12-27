@@ -52,7 +52,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
 | `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
 | `server/http/boundary.rs` | Binds browser mutation headers to the stable repository UUID. The public catalog exposes that UUID. |
-| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. |
+| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. |
 | `src/repository/mod.rs` | Pinned reads and maintenance. |
 | `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
 | `peer/` | Private peer transport. TLS lives in `peer/tls/`. |
@@ -87,6 +87,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `git/` | Native Git, object, receive, and LFS endpoints and their route assembly. Also answers at GitHub's `/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone URLs from. |
 | `git/keepalive.rs` | Starts a slow push or fetch reply early and keeps its connection from going idle. |
+| `git/replies.rs` | Fetch replies that carry a small pack in one piece, their memory, and the ones that a node keeps for later clones. |
 | `git/go_import.rs` | Answers Go module discovery (`?go-get=1`) for repository paths from the router fallback, using the path alone. |
 | `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. Pushes and frequent fetches keep a session open. `worker.rs` installs accepted pushes at the origin and recovers them. |
 | `git/receive/fence.rs` | Moves a repository between logged pushes and publications that write object storage directly. |
@@ -108,7 +109,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. |
 | `src/cells/network.rs`, `src/cells/network.cjs` | Carries connections of Actions jobs to the servers named in their approval, over a container exec. The host checks the name and opens every connection. |
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
-| `src/cells/recent.rs` | Access answers that pushes of the same moment share, and the time that each may still rely on one. |
+| `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
@@ -495,6 +496,9 @@ These are the cross-path rules. Read them before changing any owner above.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
 - The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries. Recovery reads every page of the log before it installs, because the origin can already show a head from any of them.
 - Pushes and reads of an open push log session continue one opened Git view. Take it from `PushLog::git_view` or `Turn::git_view`, and never change a view in place.
+- The `Append` of a push reports whether webhook deliveries wait, and only then does the push wake their sender. A wake for every push would make each next append wait for the sender's reads.
+- The `Append` keeps no transport receipt. It finds its own repetition by the transactions of its group, which are new for every attempt. Any other operation that must not run twice needs the receipt.
+- A maintenance pass that no reader asked for builds no browse indexes while accepted pushes wait for object storage. The next push would replace them. Its `BranchMove` pass, or the poll, builds them once the log is empty.
 - Direct Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
 - Their branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
 - An Actions push event needs no private root while its branch reaches its commit. `cells/repository/actions/lines.rs` tracks the branches with such events. If a publication rewrites or deletes one, `git/receive/action_push.rs` derives a root for the previous tip from the public update and immutable plan. Each created ref stores the object list of its whole history and leaves its head object behind, so never add one for a commit that another ref keeps. For direct publication require one Git transaction and a durable publication decision before handing off the event or the root. Keep private edits out of user commands and webhook payloads. Read a command's receipt through `requested_edits`, because it also names these roots.
@@ -512,6 +516,8 @@ These are the cross-path rules. Read them before changing any owner above.
 - On one owner, queue receive recovery and final publication separately. Release the local turn before taking ref leases or preparing packs. The Repository Cell epoch and storage leases still fence publication across owners.
 - Share GC admission only within the same physical repository and owner epoch. Pin uploads before checking both gates. Keep separate decision pins until durable materialization. Recheck policy versions in the Cell decision. See [managed push admission](DESIGN.md#admit-managed-git-pushes).
 - Only share Git advertisements between callers admitted before the origin read starts. A new head can be visible under an unchanged root. An open push log session answers them from its live view.
+- An owner lists and fetches refs with a proof of ownership that is up to 100 ms old. So a new owner calls `PushLog::outlast_leases` before it shows a ref that the last one may not have. Add that wait to any new path that does. Every other request needs a proof of its own.
+- Open a repository with `without_ref_namespace(git::ACTIONS_EVENTS)` wherever a client can name a commit. A private Actions root keeps a commit for its run and must show it to no client.
 - Only a fetch may use refs that a client listed up to ten seconds earlier, and only if they name every commit that it wants. They can lack later pushes, so nothing else may read them. See `Repository::listed`.
 - Renames and name-changing transfers check the current name's active rules under the source policy lease before catalog publication.
 - `server/repository_route.rs` rechecks current authority before serving a historical address.
@@ -520,9 +526,9 @@ These are the cross-path rules. Read them before changing any owner above.
 
 - Classic branch protection and active branch rulesets can require merge queues.
 - A logged push holds none of these leases. The Cell checks the repository's own policy version in the append. Access and organization policy bind it by time instead: it must execute within `git_log::AUTHORITY_TTL` of starting to read them.
-- Pushes share access reads only inside `cells::recent::authorize`, through `app::push_membership`. Lower the push's own authority to the one that comes back. Never refuse a push, start a direct publication or serve a fork on a shared answer: read again.
+- Pushes and fetches share access reads only inside `cells::recent::authorize`, through `app::push_membership` and `app::fetch_membership`. Lower the push's own authority to the one that comes back. Never refuse a request, start a direct publication or serve a fork on a shared answer: read again.
 - Send the Repository Cell only the `Append` of a push to an open session. The Cell answers nothing until its earlier commits are durable, so every other request waits for them. Keep what a push needs from that Cell in the session, and compare it in the append.
-- So every change that can refuse a push awaits `settings::Authority::settled()` once it is durable, after it releases its lease and before it reports success. Add that wait to any new command that removes access or tightens policy.
+- So every change that can refuse a push or a fetch awaits `settings::Authority::settled()` once it is durable, after it releases its lease and before it reports success. Add that wait to any new command that removes access or tightens policy, and to every reply that finds such a command applied by an earlier attempt.
 - The policy lease covers neither a credential nor the collaborators of a repository, and a direct publication can spend minutes storing its capsule. `fence::admit` therefore reads both again right before the decision, which has the same time limit as an append.
 - Keep the refs that a direct publication replaces (`PushLog::replace`) only once it holds the publication turn. A view from before can lack a push that a client already lists.
 - Classic protection transitions share the branch ref lease with direct publication.
