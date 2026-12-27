@@ -30,30 +30,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-
-const theme = EditorView.theme({
-  "&": {
-    backgroundColor: "var(--background)",
-    color: "var(--foreground)",
-    fontSize: "var(--text-caption)",
-  },
-  // The enclosing editor surface draws one focus boundary around its gutter.
-  "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
-  ".cm-content": { padding: "12px 0", caretColor: "var(--foreground)" },
-  ".cm-line": { padding: "0 12px" },
-  ".cm-gutters": {
-    backgroundColor: "var(--background)",
-    color: "var(--muted-foreground)",
-    border: "0",
-  },
-  ".cm-lineNumbers .cm-gutterElement": { minWidth: "40px", padding: "0 8px" },
-  ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--foreground)" },
-  ".cm-selectionBackground, ::selection": {
-    backgroundColor: "var(--secondary) !important",
-  },
-  ".cm-placeholder": { color: "var(--muted-foreground)" },
-});
+import { codeEditorTheme } from "@/components/ui/code-editor-theme";
 
 export function focusFileEditor(editor: { focus(): void } | null) {
   // The header can already be handling recovery when branch data arrives.
@@ -111,7 +88,7 @@ export function CodeEditor({
         history(),
         drawSelection(),
         bracketMatching(),
-        theme,
+        codeEditorTheme,
         placeholder("Enter file contents here"),
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         config.of([]),

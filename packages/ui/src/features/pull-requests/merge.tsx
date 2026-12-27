@@ -448,20 +448,11 @@ export function MergePanel({
                     ? "1 conflicting file"
                     : `${preview.data.conflicts.length} conflicting files`}{" "}
                   between <code>{branch(pull.head_ref)}</code> and{" "}
-                  <code>{branch(pull.base_ref)}</code>.
-                  <span className="mt-2 flex flex-wrap gap-1.5">
-                    {preview.data.conflicts.slice(0, 3).map((file) => (
-                      <code key={file.path} className="break-all">
-                        {file.path}
-                      </code>
-                    ))}
-                    {preview.data.conflicts.length > 3 && (
-                      <span>+{preview.data.conflicts.length - 3} more</span>
-                    )}
-                  </span>
+                  <code>{branch(pull.base_ref)}</code>. Resolve these files in
+                  the browser or update the branch with Git.
                 </>
               ) : (
-                "Resolve the conflicts with Git and push the updated branch."
+                "Resolve the conflicts with Git and push the updated branch. Binary, structural and oversized conflicts require a local merge."
               )
             ) : conflict === "changed" ? (
               "The comparison changed. Refresh before merging."
@@ -597,6 +588,7 @@ export function MergePanel({
           {!queued &&
             !unavailable &&
             !needsUpdate &&
+            conflict !== "conflict" &&
             requirements.head_up_to_date === false && (
               <p className="merge-blocked-note">
                 The head branch is behind the base branch.{" "}

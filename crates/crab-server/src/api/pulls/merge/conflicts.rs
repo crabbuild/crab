@@ -53,7 +53,13 @@ impl Mode {
                 ));
             }
             if edit.text.lines().any(|line| {
-                line.starts_with("<<<<<<< ") || line == "=======" || line.starts_with(">>>>>>> ")
+                let line = line.trim();
+                line == "======="
+                    || ["<<<<<<<", ">>>>>>>", "|||||||"].iter().any(|marker| {
+                        line.strip_prefix(marker).is_some_and(|tail| {
+                            tail.is_empty() || tail.starts_with(char::is_whitespace)
+                        })
+                    })
             }) {
                 return Err(Error::Resolution(
                     "Remove all conflict markers before committing",

@@ -1,4 +1,4 @@
-import { ChevronDownIcon, SyncIcon } from "@primer/octicons-react";
+import { ChevronDownIcon, FileIcon, SyncIcon } from "@primer/octicons-react";
 import { useImperativeHandle, useReducer, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
@@ -34,22 +34,26 @@ type Submission = UpdateInput & { method?: "rebase" };
 
 type ConflictCheck = "checking" | "conflict" | "changed" | "unknown";
 
-// Share one read with the update controls. A conflict preview builds the
-// three-way comparison, so only request it for an actionable merge.
+// Fork writers can resolve conflicts without permission to merge upstream.
+// Only upstream mergers need the separate base-retarget check.
 export function useBranchPreview(repo: Repository, pull?: PullRequest) {
   const head = pull?.head_repository ?? repo;
   const scope = pull?.head_repository ? "upstream-pulls" : "pulls";
   const action = `${scope}/${pull?.number}/update-branch`;
   const url = endpoint(head, action);
   const previewUrl = endpoint(head, action, { conflicts: "true" });
-  const check =
-    pull?.can_update_branch &&
+  const checkTarget =
+    pull &&
+    (pull.can_update_branch || !!pull.head_repository) &&
+    !pull.merge_pending &&
     (pull.can_merge || !!pull.merge_requirements.bypass_options?.length);
+  const check =
+    pull?.can_update_branch && (!!pull.head_repository || checkTarget);
   const revision = pull && `${pull.version}:${pull.base_oid}:${pull.head_oid}`;
   const preview = useRequest<{
     update: UpdateInput | null;
     rebase_blocked?: boolean;
-    conflicts?: { path: string }[];
+    conflicts?: { path: string; path_hex: string }[];
   }>(
     pull?.can_update_branch ? (check ? previewUrl : url) : null,
     head.id,
@@ -81,7 +85,7 @@ export function useBranchPreview(repo: Repository, pull?: PullRequest) {
   // the exact branch and commit when opening the confirmation form.
   const [attempt, checkBase] = useReducer((n: number) => n + 1, 0);
   const destination = useRequest<{ retarget: BranchRetarget | null }>(
-    check
+    checkTarget
       ? endpoint(repo, "branches/deletion", {
           name: branch(pull.base_ref),
           expected_oid: pull.base_oid,
@@ -106,7 +110,7 @@ export function useBranchPreview(repo: Repository, pull?: PullRequest) {
     conflict,
     parent,
     checkBase,
-    checkingBase: check && destination.revision !== attempt,
+    checkingBase: checkTarget && destination.revision !== attempt,
     baseError: destination.error,
   };
 }
@@ -130,10 +134,10 @@ export function BranchUpdate({
 }) {
   const head = pull.head_repository ?? repo;
   const baseName = pull.head_repository
-    ? `${repo.name}:${branch(pull.base_ref)}`
+    ? `${repo.owner}/${repo.name}:${branch(pull.base_ref)}`
     : branch(pull.base_ref);
   const headName = pull.head_repository
-    ? `${head.name}:${branch(pull.head_ref)}`
+    ? `${head.owner}/${head.name}:${branch(pull.head_ref)}`
     : branch(pull.head_ref);
   const { url, previewUrl, preview, update, changed, conflict } = comparison;
   const mutation = useMutation(csrf, head);
@@ -175,6 +179,8 @@ export function BranchUpdate({
     setDependents(children);
     setConfirmation(update);
   });
+  const resolving =
+    conflict === "conflict" || mutation.code === "branch_update_conflict";
   if (!update && !failure && !retry) return null;
 
   function refreshed() {
@@ -199,6 +205,51 @@ export function BranchUpdate({
     else if (input.method === "rebase") panel.current?.focus();
   }
 
+  if (update && !changed && resolving) {
+    const files = preview.data?.conflicts;
+    return (
+      <section
+        ref={panel}
+        tabIndex={-1}
+        aria-label="Resolve branch conflicts"
+        className="flex flex-wrap items-start justify-between gap-3 border-t p-4"
+      >
+        {files?.length ? (
+          <ul
+            className="grid min-w-0 gap-1 text-sm"
+            aria-label="Conflicting files"
+          >
+            {files.map((file) => (
+              <li
+                key={file.path_hex}
+                className="flex items-start gap-2 break-all"
+              >
+                <FileIcon className="mt-0.5 shrink-0 text-muted-foreground" />
+                {file.path}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <span className="break-words">
+            Changes from <code>{baseName}</code> conflict with{" "}
+            <code>{headName}</code>.
+          </span>
+        )}
+        <ResolveConflicts
+          url={url}
+          previewUrl={previewUrl}
+          head={head}
+          baseName={baseName}
+          headName={headName}
+          suggestedBranch={`resolve-pr-${pull.number}`}
+          csrf={csrf}
+          comparison={update}
+          refresh={refreshed}
+        />
+      </section>
+    );
+  }
+
   return (
     <section
       ref={panel}
@@ -207,18 +258,11 @@ export function BranchUpdate({
       className="grid gap-2 border-t p-4 sm:grid-cols-[1fr_auto] sm:items-center"
     >
       <div className="min-w-0 text-sm">
-        {update && conflict === "conflict" ? (
-          <span>
-            Resolve conflicting files here or push a resolution with Git.
-          </span>
-        ) : (
-          update && (
-            <p className="[overflow-wrap:anywhere]">
-              Bring changes from <code>{baseName}</code> at{" "}
-              <code>{short(update.base_oid)}</code> into <code>{headName}</code>
-              .
-            </p>
-          )
+        {update && (
+          <p className="[overflow-wrap:anywhere]">
+            Bring changes from <code>{baseName}</code> at{" "}
+            <code>{short(update.base_oid)}</code> into <code>{headName}</code>.
+          </p>
         )}
         {changed && (
           <p role="alert">The comparison changed. Refresh before updating.</p>
@@ -244,20 +288,7 @@ export function BranchUpdate({
         )}
       </div>
       <div className="flex flex-wrap gap-2">
-        {update &&
-        !changed &&
-        (conflict === "conflict" ||
-          mutation.code === "branch_update_conflict") ? (
-          <ResolveConflicts
-            url={url}
-            previewUrl={previewUrl}
-            head={head}
-            suggestedBranch={`resolve-pr-${pull.number}`}
-            csrf={csrf}
-            comparison={update}
-            refresh={refreshed}
-          />
-        ) : retry ? (
+        {retry ? (
           <Button
             variant="outline"
             size="sm"

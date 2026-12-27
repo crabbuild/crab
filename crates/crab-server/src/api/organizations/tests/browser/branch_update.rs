@@ -157,36 +157,21 @@ pub(super) async fn resolve_fork(
             ])
             .await;
     };
-    click("Update branch").await;
     click("Resolve conflicts").await;
-    let editor = "[role='dialog'] textarea";
+    let editor = "[role='dialog'] [role='textbox']";
     browser.run(&["wait", editor]).await;
     let marked = browser
         .run(&[
             "eval",
-            "document.querySelector('[role=dialog] textarea').value",
+            "document.querySelector('[role=dialog] [role=textbox]').innerText",
         ])
         .await;
     assert!(marked.contains("<<<<<<< PR head") && marked.contains(">>>>>>> Base branch"));
     assert!(marked.contains("fork version") && marked.contains("upstream version"));
-    browser
-        .run(&["fill", editor, "resolved in the browser\n"])
-        .await;
+    click("Keep both").await;
     click("Mark as resolved").await;
-    click("Commit merge").await;
     browser
-        .run(&["wait", "--text", "The head branch requires a pull request"])
-        .await;
-    browser
-        .run(&[
-            "find",
-            "role",
-            "checkbox",
-            "click",
-            "--name",
-            "Create a branch and update this pull request",
-            "--exact",
-        ])
+        .run(&["wait", "--text", "Branch rules prevent a merge commit"])
         .await;
     h.drop_next_branch_update_reply
         .store(true, Ordering::SeqCst);
@@ -202,7 +187,7 @@ pub(super) async fn resolve_fork(
     );
     assert_eq!(
         git(checkout, &["show", "FETCH_HEAD:README.md"]).await,
-        "resolved in the browser"
+        "fork version\nupstream version"
     );
     click("Retry commit").await;
     browser

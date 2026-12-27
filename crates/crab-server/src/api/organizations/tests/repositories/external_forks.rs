@@ -260,6 +260,34 @@ async fn a_foreign_private_fork_keeps_destination_ownership_and_inherits_source_
     ).await.error_for_status().unwrap().json().await.unwrap();
     assert_eq!(copied["commit"], feature);
 
+    // Alice owns the upstream and Bob owns the fork. Each can only read the other side.
+    let base = git::success(local.path(), &["rev-parse", "main"]).await;
+    let created: Value = repository_write(
+        &h,
+        Method::POST,
+        &format!("{source_route}/pulls"),
+        &bob,
+        source_id,
+        json!({
+            "request_id": Uuid::now_v7(), "title": "Update library", "body": "",
+            "base_ref": "refs/heads/main", "head_ref": "refs/heads/feature",
+            "head_repository": fork_id, "expected": {"base_oid": base, "head_oid": feature},
+        }),
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let pull_path = format!("{source_route}/pulls/{}", created["number"]);
+    for (viewer, writes_head) in [(&bob, true), (&alice, false)] {
+        let view = h.json(&pull_path, viewer).await;
+        assert_eq!(view["can_update_branch"], writes_head);
+        assert_eq!(view["can_apply_suggestions"], writes_head);
+        assert_eq!(view["can_merge"], !writes_head);
+    }
+
     let mut policy = h.json(&destination_policy, &bob).await;
     policy["member_creation"] = json!(true);
     policy["member_creation_visibility"] = json!("public");

@@ -152,11 +152,17 @@ async fn require_active(
     Ok(())
 }
 
+struct Comparison {
+    base_oid: String,
+    head_oid: String,
+    default_ref: String,
+}
+
 async fn capture(
     server: &Server,
     destination: &Destination,
     pull: &storage::PullRequest,
-) -> Result<Option<(String, String, bool)>> {
+) -> Result<Option<Comparison>> {
     let head = destination.head.open_git_view().await?;
     let Some(head_oid) = head.refs().get(&pull.head_ref) else {
         return Ok(None);
@@ -170,8 +176,14 @@ async fn capture(
     let Some(base_oid) = base_oid else {
         return Ok(None);
     };
-    let includes_base = super::git::head_contains_base(&head, &pull.head_ref, &base_oid).await?;
-    Ok(Some((base_oid, head_oid.clone(), includes_base)))
+    if super::git::head_contains_base(&head, &pull.head_ref, &base_oid).await? {
+        return Ok(None);
+    }
+    Ok(Some(Comparison {
+        base_oid,
+        head_oid: head_oid.clone(),
+        default_ref: head.head().to_owned(),
+    }))
 }
 
 async fn preview(
@@ -211,19 +223,16 @@ async fn preview_destination(
         return Err(Error::Archived);
     }
     let _read = crate::api::read_admission::acquire_bulk(server).map_err(|_| Error::MergeBusy)?;
-    let ready = capture(server, &destination, &pull).await?.and_then(
-        |(base_oid, head_oid, includes_base)| {
-            (!includes_base).then(|| Input {
-                request_id: Uuid::now_v7(),
-                version: pull.version,
-                base_oid,
-                head_oid,
-                method: UpdateMethod::MergeCommit,
-                resolutions: None,
-                new_branch: None,
-            })
-        },
-    );
+    let comparison = capture(server, &destination, &pull).await?;
+    let ready = comparison.as_ref().map(|tips| Input {
+        request_id: Uuid::now_v7(),
+        version: pull.version,
+        base_oid: tips.base_oid.clone(),
+        head_oid: tips.head_oid.clone(),
+        method: UpdateMethod::MergeCommit,
+        resolutions: None,
+        new_branch: None,
+    });
     let conflicts = if let Some(update) = ready.as_ref().filter(|_| input.conflicts) {
         let git = git_for_update(server, destination.discussion(), &pull).await?;
         let head = crate::api::statuses::parse_oid(&update.head_oid)?;
@@ -235,25 +244,34 @@ async fn preview_destination(
         vec![]
     };
     let grant = destination.permit(server, principal).await?;
-    let rebase_blocked = if ready.is_some() {
+    let mut rebase_blocked = false;
+    let mut merge_blocked = false;
+    let mut head_is_default = false;
+    if let Some(tips) = comparison {
         let policy = settings::load_ref_policy(server, &destination.head).await?;
-        let default_ref = policy.default_ref(&destination.head).await?;
         let teams = policy.organization_teams(server, &grant).await?;
         let actor = grant
             .bypass_context(destination.head.id)
             .organization_teams(teams.as_deref());
-        policy
-            .active()?
-            .matches(&pull.head_ref, &default_ref)
-            .any(|(id, rule)| {
-                rule.blocks_force_push() && !rule.allows_bypass(actor.for_rule(id), false)
-            })
-    } else {
-        false
-    };
-    Ok(Json(
-        json!({"update":ready, "conflicts":conflicts, "rebase_blocked":rebase_blocked}),
-    ))
+        // A resolution pushes a two-parent commit to the head repository.
+        // Publication rechecks policy, including any replacement branch.
+        head_is_default = pull.head_ref == tips.default_ref;
+        merge_blocked = policy.protections.protection(&pull.head_ref).is_some();
+        for (id, rule) in policy.active()?.matches(&pull.head_ref, &tips.default_ref) {
+            if !rule.allows_bypass(actor.for_rule(id), false) {
+                rebase_blocked |= rule.blocks_force_push();
+                merge_blocked |=
+                    rule.restrict_updates || rule.requires_pull() || rule.require_linear_history;
+            }
+        }
+    }
+    Ok(Json(json!({
+        "update": ready,
+        "conflicts": conflicts,
+        "rebase_blocked": rebase_blocked,
+        "merge_blocked": merge_blocked,
+        "head_is_default": head_is_default,
+    })))
 }
 
 async fn update(
@@ -361,10 +379,7 @@ async fn update_destination(
     let read = crate::api::read_admission::acquire_bulk(&server).map_err(|_| Error::MergeBusy)?;
     if capture(&server, &destination, &pull)
         .await?
-        .as_ref()
-        .is_none_or(|(base, head, includes_base)| {
-            *includes_base || *base != input.base_oid || *head != input.head_oid
-        })
+        .is_none_or(|tips| tips.base_oid != input.base_oid || tips.head_oid != input.head_oid)
     {
         return Err(Error::BranchUpdateChanged);
     }

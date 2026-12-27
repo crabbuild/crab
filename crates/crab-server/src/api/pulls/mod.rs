@@ -354,23 +354,23 @@ async fn pull_view<'a>(
         .filter(|merge| can_write && actor.is_some_and(|actor| same_author(&merge.author, actor)))
         .map(|merge| &merge.request_id);
     let same_author = actor.is_some_and(|actor| same_author(&pull.author, actor));
-    let can_write_head = if can_write
-        && pull.state == PullState::Open
-        && pull.merge_pending.is_none()
-        && current.is_some()
-    {
-        let upstream = crate::repository::settings::load_lifecycle(server, repo).await?;
-        if let Some(fork) = &head_repository {
-            !upstream.archived
-                && !crate::repository::settings::load_lifecycle(server, fork)
-                    .await?
-                    .archived
+    let can_write_head =
+        if pull.state == PullState::Open && pull.merge_pending.is_none() && current.is_some() {
+            // Updates and suggestions publish to the head. Losing fork access
+            // removes those actions without hiding the upstream discussion.
+            let writable = if let Some(fork) = &head_repository {
+                match git::require_fork_writer(server, repo, &grant.principal, fork).await {
+                    Ok(()) => !settings::load_lifecycle(server, fork).await?.archived,
+                    Err(Error::Forbidden | Error::NotFound) => false,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                pull.head_repository.is_none() && can_write
+            };
+            writable && !settings::load_lifecycle(server, repo).await?.archived
         } else {
-            !upstream.archived && pull.head_repository.is_none()
-        }
-    } else {
-        false
-    };
+            false
+        };
     Ok(json!({
         "draft": pull.draft,
         "number": pull.number,

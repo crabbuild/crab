@@ -268,6 +268,9 @@ async fn updates_only_the_head_and_rejects_stale_protected_and_conflicting_input
     .await
     .error_for_status()
     .unwrap();
+    assert_eq!(preview["merge_blocked"], false);
+    assert_eq!(preview["head_is_default"], false);
+    assert_eq!(h.json(UPDATE, &writer).await["merge_blocked"], true);
     let blocked = h
         .write(Method::POST, UPDATE, &writer, preview["update"].clone())
         .await;
@@ -378,6 +381,7 @@ async fn updates_only_the_head_and_rejects_stale_protected_and_conflicting_input
         json!([readme]),
         json!([readme, summary, {"path_hex":crate::api::encode_hex(b"BASE-ONLY.txt"),"text":"overwrite the clean addition"}]),
         json!([{ "path_hex":conflicts[0]["path_hex"], "text":marked }, summary]),
+        json!([{ "path_hex":conflicts[0]["path_hex"], "text":"resolved\r\n  >>>>>>>\r\n" }, summary]),
     ] {
         assert_eq!(
             h.write(Method::POST, UPDATE, &writer, resolve(&preview, invalid))
