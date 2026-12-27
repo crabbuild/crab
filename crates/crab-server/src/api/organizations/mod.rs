@@ -49,6 +49,7 @@ pub(super) struct OrganizationView {
     actor: Uuid,
     role: Role,
     can_create: bool,
+    package_registries: bool,
 }
 
 #[derive(Serialize)]
@@ -145,6 +146,7 @@ async fn load_own(server: &Server, principal: &Principal, id: Uuid) -> Result<Or
         organization: view.organization,
         role: view.role,
         can_create,
+        package_registries: server.billing.is_none() && server.package_storage.is_some(),
         actor,
     })
 }

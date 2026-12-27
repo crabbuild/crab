@@ -31,6 +31,7 @@ async function fixture(page: Page) {
     writes: unknown[];
     fail: boolean;
     metadataVisible: boolean;
+    packagesEnabled: boolean;
     projectPolicy: OrganizationProjectPolicy;
     policy: {
       version: number;
@@ -67,6 +68,7 @@ async function fixture(page: Page) {
     writes: [],
     fail: false,
     metadataVisible: true,
+    packagesEnabled: true,
     policy: {
       version: 0,
       member_creation: false,
@@ -184,6 +186,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           organization: state.organization,
+          package_registries: state.packagesEnabled,
           role: state.role,
           actor: alice,
         },
@@ -212,6 +215,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           organization: state.organization,
+          package_registries: state.packagesEnabled,
           role: state.role,
           actor: alice,
         },
@@ -3665,6 +3669,28 @@ test("a saved external connector keeps its authorized endpoint on the manual for
   await expect(url).toBeEditable();
   await expect(url).toHaveValue("");
   await expect(page.getByLabel("Connector bearer token")).toHaveValue("");
+});
+
+test("disabled registries stay out of organization navigation and requests", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.packagesEnabled = false;
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/package-registries"))
+      requests.push(request.url());
+  });
+  await page.goto(root);
+  await expect(
+    page.getByRole("heading", { name: state.organization.name }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: /packages/i })).toHaveCount(0);
+  await page.goto(root + "?tab=packages");
+  await expect(
+    page.getByText("Package registries are unavailable on this server."),
+  ).toBeVisible();
+  expect(requests).toEqual([]);
 });
 
 test("package directory pages by slug and only loads activity on demand", async ({

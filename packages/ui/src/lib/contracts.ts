@@ -200,7 +200,7 @@ export type Reinstatement = { version: number, role: OrganizationRole, };
 export type InvitationView = { organization: Organization | null, invitation: Invitation | null, reinstatement?: Reinstatement, };
 
 // prettier-ignore
-export type OrganizationView = { organization: Organization, actor: string, role: OrganizationRole, can_create: boolean, };
+export type OrganizationView = { organization: Organization, actor: string, role: OrganizationRole, can_create: boolean, package_registries: boolean, };
 
 // prettier-ignore
 export type OrganizationPage<T> = { items: Array<T>, next: string | null, revision: number, };

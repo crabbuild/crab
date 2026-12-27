@@ -41,18 +41,17 @@ export function OrganizationOverview({
   role,
   csrf,
   onInvited,
+  packagesEnabled,
 }: {
   organization: Organization;
   role: OrganizationRole;
   csrf: string;
   onInvited: () => void;
+  packagesEnabled: boolean;
 }) {
   const endpoint = `/api/organizations/${organization.id}`;
   const repositories = useRequest<Repositories>(
     `/api/repos?${new URLSearchParams({ organization: organization.id, limit: "6" })}`,
-  );
-  const registries = useRequest<RegistriesResponse>(
-    `/api/owners/${encodeURIComponent(organization.handle)}/package-registries?limit=4&include_usage=false`,
   );
   const members = useRequest<OrganizationMembers>(`${endpoint}/members`);
   return (
@@ -209,89 +208,7 @@ export function OrganizationOverview({
               }
             </Result>
           </section>
-          <section aria-labelledby="overview-packages" className="min-w-0">
-            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-              <h2
-                id="overview-packages"
-                className="m-0 text-base font-semibold"
-              >
-                Packages
-              </h2>
-              <Link
-                className="text-sm"
-                href={organizationHref(organization, "?tab=packages")}
-              >
-                View all packages
-              </Link>
-            </div>
-            <Result state={registries} timingLabel="Package registries">
-              {({ registries: items }) =>
-                items.length ? (
-                  <ul
-                    aria-label="Package registries"
-                    className="m-0 grid list-none gap-3 p-0 sm:grid-cols-2"
-                  >
-                    {items.map((reg) => {
-                      const prof = ecosystemProfile(reg.ecosystem);
-                      return (
-                        <li
-                          key={reg.id}
-                          className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
-                        >
-                          <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span
-                              className={`flex size-6 shrink-0 items-center justify-center rounded border ${prof.accentTileClass}`}
-                            >
-                              <EcosystemIcon
-                                ecosystem={reg.ecosystem}
-                                className="size-3.5"
-                              />
-                            </span>
-                            <Link
-                              href={organizationHref(
-                                organization,
-                                `?tab=packages&ecosystem=${encodeURIComponent(reg.ecosystem)}&registry=${encodeURIComponent(reg.slug)}`,
-                              )}
-                              className="min-w-0 font-semibold wrap-anywhere"
-                            >
-                              {reg.display_name || reg.slug}
-                            </Link>
-                            <Badge
-                              variant="outline"
-                              className={`font-mono ${prof.accentBadgeClass}`}
-                            >
-                              {prof.shortLabel}
-                            </Badge>
-                            <Badge variant="outline">
-                              {visibilityLabel(reg.visibility)}
-                            </Badge>
-                          </div>
-                          {reg.description && (
-                            <p
-                              dir="auto"
-                              className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
-                            >
-                              {reg.description}
-                            </p>
-                          )}
-                          <p className="m-0 font-mono text-xs text-muted-foreground tabular-nums">
-                            {reg.owner}/{reg.slug}
-                          </p>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ) : (
-                  <p
-                    role="status"
-                    className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground"
-                  >
-                    No package registries created in this organization yet.
-                  </p>
-                )
-              }
-            </Result>
-          </section>
+          {packagesEnabled && <RegistryOverview organization={organization} />}
         </div>
         <aside aria-labelledby="overview-people" className="grid min-w-0 gap-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -353,5 +270,93 @@ export function OrganizationOverview({
         </aside>
       </div>
     </>
+  );
+}
+
+function RegistryOverview({ organization }: { organization: Organization }) {
+  const registries = useRequest<RegistriesResponse>(
+    `/api/owners/${encodeURIComponent(organization.handle)}/package-registries?limit=4&include_usage=false`,
+  );
+  return (
+    <section aria-labelledby="overview-packages" className="min-w-0">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 id="overview-packages" className="m-0 text-base font-semibold">
+          Packages
+        </h2>
+        <Link
+          className="text-sm"
+          href={organizationHref(organization, "?tab=packages")}
+        >
+          View all packages
+        </Link>
+      </div>
+      <Result state={registries} timingLabel="Package registries">
+        {({ registries: items }) =>
+          items.length ? (
+            <ul
+              aria-label="Package registries"
+              className="m-0 grid list-none gap-3 p-0 sm:grid-cols-2"
+            >
+              {items.map((reg) => {
+                const prof = ecosystemProfile(reg.ecosystem);
+                return (
+                  <li
+                    key={reg.id}
+                    className="grid min-w-0 content-start gap-1.5 rounded-lg border p-4"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span
+                        className={`flex size-6 shrink-0 items-center justify-center rounded border ${prof.accentTileClass}`}
+                      >
+                        <EcosystemIcon
+                          ecosystem={reg.ecosystem}
+                          className="size-3.5"
+                        />
+                      </span>
+                      <Link
+                        href={organizationHref(
+                          organization,
+                          `?tab=packages&ecosystem=${encodeURIComponent(reg.ecosystem)}&registry=${encodeURIComponent(reg.slug)}`,
+                        )}
+                        className="min-w-0 font-semibold wrap-anywhere"
+                      >
+                        {reg.display_name || reg.slug}
+                      </Link>
+                      <Badge
+                        variant="outline"
+                        className={`font-mono ${prof.accentBadgeClass}`}
+                      >
+                        {prof.shortLabel}
+                      </Badge>
+                      <Badge variant="outline">
+                        {visibilityLabel(reg.visibility)}
+                      </Badge>
+                    </div>
+                    {reg.description && (
+                      <p
+                        dir="auto"
+                        className="m-0 line-clamp-2 text-sm wrap-anywhere text-muted-foreground"
+                      >
+                        {reg.description}
+                      </p>
+                    )}
+                    <p className="m-0 font-mono text-xs text-muted-foreground tabular-nums">
+                      {reg.owner}/{reg.slug}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p
+              role="status"
+              className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground"
+            >
+              No package registries created in this organization yet.
+            </p>
+          )
+        }
+      </Result>
+    </section>
   );
 }
