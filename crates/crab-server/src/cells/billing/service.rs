@@ -171,34 +171,25 @@ fn record(ctx: &Transaction<'_>, e: Evidence) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-pub(crate) enum Work {
-    Activate(Uuid),
-    Project(Uuid),
-}
-
 pub(crate) struct Next;
 
 impl Read for Next {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 14;
     type Input = ();
-    type Output = Option<Work>;
+    type Output = Option<Uuid>;
 
     fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
-        let pending=ctx.query("SELECT organization FROM billing_checkout WHERE pending=1 ORDER BY organization LIMIT 1",&[])?;
-        let id = |b: &[u8]| Uuid::from_slice(b).map_err(|_| Error::SchemaUnavailable);
-        if let Some([Blob(payer)]) = pending.rows.first().map(Vec::as_slice) {
-            return Ok(Some(Work::Project(id(payer)?)));
-        }
         let due=ctx.query(
             "SELECT organization FROM billing_checkout WHERE activated IS NULL AND paid_ms IS NOT NULL
-             AND activate_ms<=? AND refresh_ms IS NULL ORDER BY activate_ms,organization LIMIT 1",
+             AND activate_ms<=? AND ready=1 ORDER BY activate_ms,organization LIMIT 1",
             &[Integer(ctx.now_ms())],
         )?;
         match due.rows.first().map(Vec::as_slice) {
             None => Ok(None),
-            Some([Blob(payer)]) => Ok(Some(Work::Activate(id(payer)?))),
+            Some([Blob(payer)]) => Ok(Some(
+                Uuid::from_slice(payer).map_err(|_| Error::SchemaUnavailable)?,
+            )),
             _ => Err(Error::SchemaUnavailable),
         }
     }
@@ -214,10 +205,10 @@ impl Mutation for Claim {
 
     fn execute(ctx: &mut Transaction<'_>, payer: Uuid) -> Result<MutationResult<Self::Output>> {
         let now = ctx.now_ms();
-        let rows=ctx.query(
+        let rows = ctx.query(
             "UPDATE billing_checkout SET activate_ms=? WHERE organization=? AND activated IS NULL
-             AND ready=1 AND paid_ms IS NOT NULL AND activate_ms<=? AND refresh_ms IS NULL RETURNING attempt,actor",
-            &[Integer(now+10_000),key(payer)?,Integer(now)],
+             AND ready=1 AND paid_ms IS NOT NULL AND activate_ms<=? RETURNING attempt,actor",
+            &[Integer(now + 10_000), key(payer)?, Integer(now)],
         )?;
         Ok(MutationResult::Success(
             match rows.rows.first().map(Vec::as_slice) {
@@ -247,9 +238,9 @@ impl Mutation for Activate {
         // Admission runs on this same Cell. An earlier shadow transfer must
         // be terminal and quiet before its bytes can be excluded from rating.
         let applied = ctx.query(
-            "UPDATE billing_checkout SET activated=?1,pending=1,activate_ms=NULL
+            "UPDATE billing_checkout SET activated=?1,activate_ms=NULL,refresh_ms=NULL
              WHERE organization=?2 AND attempt=?3 AND actor=?4 AND ready=1 AND activated IS NULL
-             AND paid_ms<=?1*1000 AND refresh_ms IS NULL
+             AND paid_ms<=?1*1000
              AND NOT EXISTS(SELECT 1 FROM billing_deliveries WHERE organization=?2 AND export=0
                   AND (terminal=0 OR admitted_at>=?1 OR (confirmed_bytes>0 AND checkpoint_us>?1*1000000)))
              AND EXISTS(
@@ -283,7 +274,7 @@ impl Mutation for Cancel {
         let (cutoff, expires) =
             crate::billing::service_deadlines(now).ok_or(Error::Invalid("invalid billing date"))?;
         let rows=ctx.query(
-            "UPDATE billing_checkout SET cancellation=coalesce(cancellation,?),expires=coalesce(expires,?),pending=1
+            "UPDATE billing_checkout SET cancellation=coalesce(cancellation,?),expires=coalesce(expires,?)
              WHERE organization=? AND activated<=? RETURNING cancellation,expires",
             &[Integer(cutoff),Integer(expires),key(payer)?,Integer(now)],
         )?;
@@ -294,27 +285,6 @@ impl Mutation for Cancel {
                 _ => return Err(Error::SchemaUnavailable),
             },
         ))
-    }
-}
-
-pub(crate) struct Projected;
-
-impl Mutation for Projected {
-    const CLASS: &'static str = CLASS;
-    const ID: u32 = 31;
-    type Input = (Uuid, i64, Option<i64>);
-    type Output = ();
-
-    fn execute(
-        ctx: &mut Transaction<'_>,
-        (payer, start, cancel): Self::Input,
-    ) -> Result<MutationResult<()>> {
-        // An activation acknowledgement can arrive after cancellation.
-        ctx.query(
-            "UPDATE billing_checkout SET pending=0 WHERE organization=? AND activated=? AND cancellation IS ?",
-            &[key(payer)?,Integer(start),cancel.map_or(Null,Integer)],
-        )?;
-        Ok(MutationResult::Success(()))
     }
 }
 

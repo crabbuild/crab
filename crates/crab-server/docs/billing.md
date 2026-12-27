@@ -958,6 +958,9 @@ Keep PostgreSQL configured and back up both stores together. The
 startup and skips completed imports. PostgreSQL still coordinates repository
 baselines, ownership changes and the catalog cursor.
 Activation, provisional estimates and storage reviews still use that metadata.
+The database retains a payer row for repository foreign keys. Read checkout
+consent, activation and cancellation dates from Cellar. A successful Stripe
+confirmation retires the refresh request and queues activation atomically.
 
 Cellar now stores [Git publication evidence](../src/cells/billing/publication.rs),
 [checkpoint transitions](../src/cells/billing/roots.rs),
@@ -975,7 +978,10 @@ operations and signed webhook receipts in pages of 128. The meter import
 includes the collection hold, deliveries, storage observations, retention
 intervals, reviews, certificates, seals, payments, credits and disputes.
 It also copies storage limits, distinct claims, pending deletion marks, LFS
-grace deadlines, transfer fences, lifecycle events and catalog cursors.
+grace deadlines, transfer fences, lifecycle events, catalog cursors and
+interrupted history sweeps. A sweep keeps its original grace period and
+retry deadline. A worker must resolve pending deletion claims before
+releasing its recorded fence.
 Startup checks each imported balance against the sum of its distinct keys.
 Activation evidence is copied one receipt at a time. Keep the old writers
 offline. An interrupted copy restarts on the next launch.

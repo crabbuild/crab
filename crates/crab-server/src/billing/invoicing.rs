@@ -170,9 +170,7 @@ impl Billing {
     }
 
     async fn complete_setup(&self, server: &Server, session_id: &str) -> Result<(), Error> {
-        if let Some(organization) = self.checkout().complete(server, session_id).await? {
-            self.project_checkout(organization, session_id).await?;
-        }
+        self.checkout().complete(server, session_id).await?;
         Ok(())
     }
 

@@ -130,7 +130,6 @@ pub(crate) enum Change {
     Session { customer: String, session: String },
     Expired(String),
     Confirm { customer: String, session: String },
-    Projected(String),
 }
 
 pub(crate) struct Apply;
@@ -173,18 +172,12 @@ impl Mutation for Apply {
                 "UPDATE billing_checkout SET refresh_ms=NULL WHERE organization=? AND attempt=? AND session=? AND ready=0",
                 &[payer,id,Text(session)],
             )?,
-            // Leave confirmed consent on the queue until activation can see it.
-            // A crash between stores must never repeat the Stripe mutation.
+            // Acknowledge the Stripe refresh and queue activation together.
+            // Replaying a confirmed session cannot move its original consent time.
             Change::Confirm{customer,session}=>ctx.query(
-                "UPDATE billing_checkout SET ready=1,paid_ms=coalesce(paid_ms,?1),activate_ms=coalesce(activate_ms,?1)
+                "UPDATE billing_checkout SET ready=1,refresh_ms=NULL,paid_ms=coalesce(paid_ms,?1),activate_ms=coalesce(activate_ms,?1)
                  WHERE organization=?2 AND attempt=?3 AND customer=?4 AND session=?5",
                 &[Integer(now),payer,id,Text(customer),Text(session)],
-            )?,
-            Change::Projected(session)=>ctx.query(
-                "UPDATE billing_checkout SET refresh_ms=NULL,paid_ms=coalesce(paid_ms,?1),
-                     activate_ms=coalesce(activate_ms,?1)
-                 WHERE organization=?2 AND attempt=?3 AND session=?4 AND ready=1",
-                &[Integer(now),payer,id,Text(session)],
             )?,
         };
         let setup = if changed.rows_affected == 1 {
@@ -207,7 +200,7 @@ impl Mutation for Claim {
     fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<MutationResult<Self::Output>> {
         let rows = ctx.query(
             "UPDATE billing_checkout SET refresh_ms=? WHERE organization=(
-               SELECT organization FROM billing_checkout WHERE refresh_ms<=?
+               SELECT organization FROM billing_checkout WHERE ready=0 AND refresh_ms<=?
                ORDER BY refresh_ms,organization LIMIT 1) RETURNING session",
             &[Integer(ctx.now_ms() + 60_000), Integer(ctx.now_ms())],
         )?;

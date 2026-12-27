@@ -1,18 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
+use sqlx_core::query_as::query_as;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
     app,
     auth::tenant_access,
-    cells::{
-        Address,
-        billing::service::{self, Work},
-        directory::LookupIdentities,
-    },
+    cells::{Address, billing::service, directory::LookupIdentities},
     server::{Server, organization_membership},
 };
 
@@ -154,15 +150,8 @@ impl Billing {
     }
 
     pub(super) async fn activate_next(self: &Arc<Self>, server: &Arc<Server>) -> Result<(), Error> {
-        let organization = match self
-            .cells
-            .query::<service::Next>(Address::Billing, None, ())
-            .await?
-            .output
-        {
-            None => return Ok(()),
-            Some(Work::Project(payer)) => return self.project_service(payer).await,
-            Some(Work::Activate(payer)) => payer,
+        let Some(organization) = self.read::<service::Next>(()).await? else {
+            return Ok(());
         };
         let deployment = match self.deployment(server).await {
             Ok(deployment) if deployment.audit_digest.is_some() => deployment,
@@ -285,21 +274,12 @@ impl Billing {
         }
         scopes.sort_by_key(|scope| scope.repository);
         let manifest = serde_json::to_string(&scopes).map_err(Error::ActivationEncoding)?;
-        let mut tx = self.pool.begin().await?;
-        let current: Option<Uuid> = query_scalar(
-            "SELECT organization FROM crab_billing_accounts WHERE organization=$1 AND setup_attempt=$2
-             AND authorizing_actor=$3 AND payment_ready AND activated_at IS NULL FOR UPDATE",
-        ).bind(organization).bind(setup).bind(actor).fetch_optional(&mut *tx).await?;
-        if current.is_none() || lease.is_cancelled() {
-            return Ok(());
-        }
-        let activated: i64 =
-            query_scalar("SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint")
-                .fetch_one(&mut *tx)
-                .await?;
         if lease.is_cancelled() {
             return Ok(());
         }
+        // Activate compares the actor, setup attempt and paid boundary while
+        // serializing against deliveries in the same Cell transaction.
+        let activated = super::now();
         let evidence = service::Evidence {
             organization,
             attempt: setup,
@@ -308,21 +288,7 @@ impl Billing {
             activated,
             scopes: manifest,
         };
-        if !write::<service::Activate>(&self.cells, evidence)
-            .await?
-            .output
-        {
-            return Ok(());
-        }
-        // A failed SQL commit leaves the activation queued for usage projection.
-        let result=query(
-            "UPDATE crab_billing_accounts SET activated_at=$2 WHERE organization=$1 AND activated_at IS NULL"
-        ).bind(organization).bind(activated).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
-            return Err(Error::Reconcile);
-        }
-        tx.commit().await?;
-        write::<service::Projected>(&self.cells, (organization, activated, None)).await?;
+        write::<service::Activate>(&self.cells, evidence).await?;
         Ok(())
     }
 
@@ -330,32 +296,10 @@ impl Billing {
         &self,
         organization: Uuid,
     ) -> Result<(i64, i64), Error> {
-        let terms = write::<service::Cancel>(&self.cells, organization)
+        write::<service::Cancel>(&self.cells, organization)
             .await?
             .output
-            .ok_or(Error::Conflict)?;
-        self.project_service(organization).await?;
-        Ok(terms)
-    }
-
-    async fn project_service(&self, payer: Uuid) -> Result<(), Error> {
-        let account = self.account(payer).await?.ok_or(Error::Reconcile)?;
-        let activated = account.activated_at.ok_or(Error::Reconcile)?;
-        // Never move a previously projected cutoff or clear a concurrent
-        // cancellation when replaying an interrupted activation.
-        let result=query(
-            "UPDATE crab_billing_accounts SET activated_at=$2,cancellation_at=coalesce(cancellation_at,$3),
-                    export_ends_at=coalesce(export_ends_at,$4)
-             WHERE organization=$1 AND payment_ready AND (activated_at IS NULL OR activated_at=$2)
-               AND ($3::bigint IS NULL OR cancellation_at IS NULL OR (cancellation_at=$3 AND export_ends_at=$4))",
-        ).bind(payer).bind(activated).bind(account.cancellation_at).bind(account.export_ends_at)
-          .execute(&self.pool).await?;
-        if result.rows_affected() != 1 {
-            return Err(Error::Reconcile);
-        }
-        write::<service::Projected>(&self.cells, (payer, activated, account.cancellation_at))
-            .await?;
-        Ok(())
+            .ok_or(Error::Conflict)
     }
 }
 

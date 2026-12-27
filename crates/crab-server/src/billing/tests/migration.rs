@@ -303,7 +303,7 @@ async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart(
         Some(session)
     );
     assert_eq!(write::<Claim>(cells, ()).await.unwrap().output, None);
-    // Simulate losing the worker after the durable Stripe confirmation and before projection.
+    // Lose the worker immediately after Cellar confirms Stripe consent.
     billing
         .checkout()
         .change(
@@ -342,8 +342,15 @@ async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart(
         .await
         .unwrap();
     assert_eq!(confirmed, Some(payer));
-    reopened.project_checkout(payer, session).await.unwrap();
-    assert!(projected().await.unwrap());
+    // A restart must make consent available to activation without repairing SQL.
+    assert!(!projected().await.unwrap());
+    assert_eq!(
+        reopened
+            .read::<crate::cells::billing::service::Next>(())
+            .await
+            .unwrap(),
+        Some(payer)
+    );
     assert!(
         reopened
             .account(payer)
@@ -363,7 +370,7 @@ async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires disposable PostgreSQL with a test merchant"]
-async fn imported_activation_preserves_evidence_and_repairs_an_unprojected_cancellation() {
+async fn imported_activation_preserves_evidence_and_cancellation_across_restart() {
     use crate::billing::write;
     use crate::cells::billing::service::{Cancel, Inspect, Qualification};
     let old = restoration::billing_harness().await;
@@ -424,7 +431,7 @@ async fn imported_activation_preserves_evidence_and_repairs_an_unprojected_cance
             .as_deref(),
         Some("[]")
     );
-    // Lose the response after Cellar commits but before SQL sees the cutoff.
+    // Lose the cancellation response and reopen from durable Cellar state.
     let deadlines = write::<Cancel>(cells, payer).await.unwrap().output.unwrap();
     let fresh = Arc::new(
         super::super::Billing::open(&restoration::billing_config(), cells.clone())
@@ -432,14 +439,11 @@ async fn imported_activation_preserves_evidence_and_repairs_an_unprojected_cance
             .unwrap(),
     );
     fresh.activate_next(&h.server).await.unwrap();
-    let projected = sqlx_core::query_as::query_as::<_, (i64, i64)>(
-        "SELECT cancellation_at,export_ends_at FROM crab_billing_accounts WHERE organization=$1",
-    )
-    .bind(payer)
-    .fetch_one(&fresh.pool)
-    .await
-    .unwrap();
-    assert_eq!(projected, deadlines);
+    let saved = fresh.account(payer).await.unwrap().unwrap();
+    assert_eq!(
+        (saved.cancellation_at, saved.export_ends_at),
+        (Some(deadlines.0), Some(deadlines.1))
+    );
     assert_eq!(fresh.schedule_cancellation(payer).await.unwrap(), deadlines);
 }
 
@@ -1076,4 +1080,68 @@ async fn custody_fences_shared_claims_and_replays_the_unprojected_audit_page() {
         .await
         .unwrap();
     assert_eq!(balance(source).await.unwrap().output, Some((None, 0)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn startup_preserves_interrupted_sweep_and_never_reimports_a_released_fence() {
+    use crate::cells::billing::{
+        history::{Change, Find, Lookup, Update},
+        physical::Target,
+    };
+    let old = restoration::billing_harness().await;
+    let pool = &old.server.billing.as_ref().unwrap().pool;
+    let repository = Uuid::now_v7();
+    let organization = Uuid::now_v7();
+    query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,created_at,plan_revision)
+        VALUES($1,$1,$1,0,1)").bind(organization).execute(pool).await.unwrap();
+    let entered = "f".repeat(64);
+    let plan =
+        serde_json::json!({"organization":organization,"epoch":1,"entered":entered}).to_string();
+    query("INSERT INTO crab_billing_history_retirements(repository,organization,ownership_epoch,placement_generation,
+        before_digest,fence_id,expires_at,keep_last,entered_digest,retired_digest,released_digest,state,
+        captures_pruned_at,reclamation,sweep_finished_at)
+        VALUES($1,$2,1,1,repeat('a',64),repeat('b',64),100,2,repeat('c',64),repeat('d',64),repeat('e',64),
+        'applied',now()-interval '2 days',$3::text::jsonb,now())")
+        .bind(repository).bind(organization).bind(plan).execute(pool).await.unwrap();
+    old.close().await;
+    let harness = restoration::billing_harness().await;
+    let billing = harness.server.billing.as_ref().unwrap();
+    let row = billing
+        .read::<Lookup>((repository, Find::Sweep(1)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.pruned_ms.is_some() && row.finished_ms.is_some());
+    assert_eq!(row.retry_ms, 0);
+    let scope = Target {
+        organization,
+        repository,
+        epoch: 1,
+        generation: 1,
+    };
+    let release = Change::Release(scope, row.job.before, entered);
+    assert!(
+        crate::billing::write::<Update>(&billing.cells, (repository, release))
+            .await
+            .unwrap()
+            .output
+    );
+    let fresh =
+        crate::billing::Billing::open(&restoration::billing_config(), billing.cells.clone())
+            .await
+            .unwrap();
+    assert!(
+        fresh
+            .read::<Lookup>((repository, Find::Busy))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let row = fresh
+        .read::<Lookup>((repository, Find::Latest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.reclaimed_ms.is_some());
 }

@@ -1000,7 +1000,7 @@ async fn signed_event_identity_and_paid_invoices_survive_replay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkout_rejects_superseded_consent_and_retries_confirmed_projection() {
+async fn checkout_rejects_superseded_consent_and_stops_refreshing_after_confirmation() {
     use checkout::{Apply, BySession, Change, Claim};
     let runtime = start().await;
     let client = &runtime.client;
@@ -1089,14 +1089,14 @@ async fn checkout_rejects_superseded_consent_and_retries_confirmed_projection() 
         .unwrap()
         .output
         .unwrap();
+    let claim = || client.command::<Claim>(target, identity(), ());
+    assert_eq!(claim().await.unwrap().output.as_deref(), Some(current));
     let confirmed = change(next, confirm(current))
         .await
         .unwrap()
         .output
         .unwrap();
     assert!(confirmed.ready);
-    let claim = || client.command::<Claim>(target, identity(), ());
-    assert_eq!(claim().await.unwrap().output.as_deref(), Some(current));
     assert_eq!(claim().await.unwrap().output, None);
     assert_eq!(
         client
@@ -1106,11 +1106,14 @@ async fn checkout_rejects_superseded_consent_and_retries_confirmed_projection() 
             .output,
         Some(confirmed)
     );
-    change(next, Change::Projected(current.into()))
-        .await
-        .unwrap()
-        .output
-        .unwrap();
+    assert!(
+        change(next, confirm(current))
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .ready
+    );
     assert!(
         change(next, Change::Begin { actor })
             .await
@@ -1122,10 +1125,8 @@ async fn checkout_rejects_superseded_consent_and_retries_confirmed_projection() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn activation_and_cancellation_survive_stale_acknowledgements_without_postgres() {
-    use service::{
-        Activate, Approve, Cancel, Claim, Evidence, Inspect as Proof, Next, Projected, Status, Work,
-    };
+async fn activation_and_cancellation_survive_concurrent_retries_without_postgres() {
+    use service::{Activate, Approve, Cancel, Claim, Evidence, Inspect as Proof, Next, Status};
     let runtime = start().await;
     let client = &runtime.client;
     let target = Address::Billing;
@@ -1150,11 +1151,7 @@ async fn activation_and_cancellation_survive_stale_acknowledgements_without_post
             customer: customer.clone(),
             session: session.clone(),
         },
-        Change::Confirm {
-            customer,
-            session: session.clone(),
-        },
-        Change::Projected(session),
+        Change::Confirm { customer, session },
     ] {
         client
             .command::<checkout::Apply>(target, identity(), (organization, attempt, change))
@@ -1206,12 +1203,9 @@ async fn activation_and_cancellation_survive_stale_acknowledgements_without_post
     assert_eq!(b.unwrap().output, Some(deadlines));
     assert_eq!(deadlines.1 - deadlines.0, 30 * 86400);
     assert_eq!(Some(deadlines), crate::billing::service_deadlines(start));
-    let ack =
-        |cutoff| client.command::<Projected>(target, identity(), (organization, start, cutoff));
-    ack(None).await.unwrap();
+    assert!(!activate(actor, start).await.unwrap().output);
+    assert_eq!(cancel().await.unwrap().output, Some(deadlines));
     let next = || client.query::<Next>(target, None, ());
-    assert!(matches!(next().await.unwrap().output,Some(Work::Project(id)) if id==organization));
-    ack(Some(deadlines.0)).await.unwrap();
     assert!(next().await.unwrap().output.is_none());
     let saved = client
         .query::<Status>(target, None, organization)
@@ -1698,6 +1692,8 @@ async fn history_sweep_rechecks_grace_and_rejects_a_replaced_fence() {
     assert!(!change(Change::Finish(before.clone(), stale.clone())).await);
     assert!(change(Change::Finish(before.clone(), enter.clone())).await);
     assert!(!change(Change::Release(scope, before.clone(), stale)).await);
+    let stale_owner = physical::Target { epoch: 2, ..scope };
+    assert!(!change(Change::Release(stale_owner, before.clone(), enter.clone())).await);
     assert!(change(Change::Release(scope, before.clone(), enter)).await);
     let latest = client
         .query::<Lookup>(address, None, (repository, Find::Latest))

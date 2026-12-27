@@ -1,4 +1,3 @@
-use crate::cells::billing::checkout::{ByPayer, Change};
 use crate::cells::billing::service::{self, Account};
 use crate::cells::{Address, CellClient, MutationIdentity, application::Mutation};
 use std::{path::PathBuf, time::Duration};
@@ -545,49 +544,10 @@ impl Billing {
         }
     }
 
-    // Usage and activation still reference the account row. Serialize projections
-    // and re-read Cellar under the lock so an expired attempt cannot overwrite its successor.
-    async fn project_checkout(&self, organization: Uuid, session: &str) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query::query(
-            "SELECT organization FROM crab_billing_accounts WHERE organization=$1 FOR UPDATE",
-        )
-        .bind(organization)
-        .fetch_one(&mut *tx)
-        .await?;
-        let setup = self
-            .cells
-            .query::<ByPayer>(Address::Billing, None, organization)
-            .await?
-            .output
-            .filter(|s| s.session.as_deref() == Some(session))
-            .ok_or(Error::Conflict)?;
-        let changed=sqlx::query::query(
-            "UPDATE crab_billing_accounts SET setup_attempt=$2,created_at=$3,stripe_customer=$4,
-                checkout_session=$5,payment_ready=$6,
-                payment_ready_at=CASE WHEN $6 THEN COALESCE(payment_ready_at,clock_timestamp()) ELSE payment_ready_at END
-             WHERE organization=$1 AND authorizing_actor=$7 AND (stripe_customer IS NULL OR stripe_customer=$4)
-                AND (NOT payment_ready OR ($6 AND setup_attempt=$2 AND checkout_session=$5))",
-        ).bind(organization).bind(setup.attempt).bind(setup.created).bind(setup.customer)
-            .bind(session).bind(setup.ready).bind(setup.actor).execute(&mut *tx).await?;
-        if changed.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
-        tx.commit().await?;
-        if setup.ready {
-            self.checkout()
-                .change(
-                    organization,
-                    setup.attempt,
-                    Change::Projected(session.to_owned()),
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn setup(&self, organization: Uuid, actor: Uuid) -> Result<String, Error> {
         let account = self.checkout().begin(organization, actor).await?;
+        // Repository baseline headers still reference the payer by foreign key.
+        // Stripe state and service deadlines live exclusively in the Billing Cell.
         sqlx::query::query(
             "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt, created_at, plan_revision)
                 VALUES ($1, $2, $3, $4, 1) ON CONFLICT (organization) DO NOTHING",
@@ -598,11 +558,10 @@ impl Billing {
         .bind(account.created)
         .execute(&self.pool)
         .await?;
-        let (session, url) = self
+        let (_, url) = self
             .checkout()
             .session(account, &self.return_url(organization))
             .await?;
-        self.project_checkout(organization, &session).await?;
         Ok(url)
     }
 

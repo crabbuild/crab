@@ -125,7 +125,7 @@ impl Read for InspectQueue {
             "SELECT EXISTS(SELECT 1 FROM billing_import WHERE traffic_ready=1),
                EXISTS(SELECT 1 FROM billing_import WHERE checkout_ready=1),
                EXISTS(SELECT 1 FROM billing_import WHERE service_ready=1),
-               EXISTS(SELECT 1 FROM billing_checkout WHERE refresh_ms<=?1),
+               EXISTS(SELECT 1 FROM billing_checkout WHERE ready=0 AND refresh_ms<=?1),
                EXISTS(SELECT 1 FROM billing_events WHERE processed=0 AND retry_ms<=?1),
                coalesce((SELECT min(received_ms) FROM billing_events WHERE processed=0),?1),
                coalesce((SELECT min(started) FROM billing_operations WHERE unresolved=1),?1/1000),

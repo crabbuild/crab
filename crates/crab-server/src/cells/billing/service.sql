@@ -4,10 +4,8 @@ ALTER TABLE billing_checkout ADD COLUMN activate_ms INTEGER;
 ALTER TABLE billing_checkout ADD COLUMN activated INTEGER;
 ALTER TABLE billing_checkout ADD COLUMN cancellation INTEGER;
 ALTER TABLE billing_checkout ADD COLUMN expires INTEGER;
-ALTER TABLE billing_checkout ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX billing_activation_due ON billing_checkout(activate_ms,organization)
     WHERE activated IS NULL AND paid_ms IS NOT NULL;
-CREATE INDEX billing_service_pending ON billing_checkout(organization) WHERE pending=1;
 
 CREATE TABLE billing_deployment (
     fingerprint TEXT PRIMARY KEY CHECK(length(fingerprint)=64),

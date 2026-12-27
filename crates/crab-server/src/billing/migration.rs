@@ -1006,8 +1006,8 @@ impl Billing {
         Ok(())
     }
 
-    // Backdated fixtures bypass Stripe and the activation worker. Install the
-    // same service window in the Cell and its usage projection.
+    // Backdated fixtures bypass Stripe and the activation worker. Copy their
+    // service windows from the fixture database into the Billing Cell.
     #[cfg(test)]
     pub(crate) async fn seed_service(&self, payer: Uuid) {
         use crate::cells::billing::service::{self, Legacy};

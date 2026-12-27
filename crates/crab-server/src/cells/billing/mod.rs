@@ -371,7 +371,6 @@ pub(in crate::cells) fn dispatch_mutation(
         service::Claim::ID => invoke_mutation::<service::Claim>(context, input),
         service::Activate::ID => invoke_mutation::<service::Activate>(context, input),
         service::Cancel::ID => invoke_mutation::<service::Cancel>(context, input),
-        service::Projected::ID => invoke_mutation::<service::Projected>(context, input),
         service::Import::ID => invoke_mutation::<service::Import>(context, input),
         #[cfg(test)]
         service::Fixture::ID => invoke_mutation::<service::Fixture>(context, input),
