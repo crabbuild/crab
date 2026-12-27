@@ -61,6 +61,22 @@ impl Mutation for RebuildIndex {
                         "discussion index generation is invalid",
                     ));
                 }
+                context.install_schema(include_str!("issue_activity.sql"))?;
+                if current
+                    .as_ref()
+                    .is_some_and(|state| state.format == 20 && state.progress.is_none())
+                {
+                    // The projection rows are unchanged. Only the writer triggers differ.
+                    context.put_document(
+                        STATE_KEY,
+                        &State {
+                            format: FORMAT,
+                            generation,
+                            progress: None,
+                        },
+                    )?;
+                    return progress(context);
+                }
                 context.install_schema(include_str!("issue_order.sql"))?;
                 if current
                     .as_ref()

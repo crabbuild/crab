@@ -233,7 +233,9 @@ impl Mutation for SetReaction {
         } else {
             context.put_document(&key, &counts)?;
         }
-        if matches!(input.target, Target::Issue { .. } | Target::Pull { .. }) {
+        if let Target::Issue { number } = input.target {
+            super::super::search::index::issue_reaction(context, number, input.kind, count)?;
+        } else if matches!(input.target, Target::Pull { .. }) {
             super::super::search::index::dirty(context, input.target.subject())?;
         }
         advance_revision(context)?;

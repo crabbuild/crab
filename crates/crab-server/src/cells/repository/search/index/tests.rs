@@ -218,6 +218,7 @@ async fn comments_reactions_and_rejected_edits_keep_index_totals_consistent() {
     for _ in 0..2 {
         create(&cell, "Discussion", "").await;
     }
+    write::<IndexFixture>(&cell, IndexFixtureInput::PreventIssueReplacement).await;
     assert!(matches!(
         write::<CreateComment>(
             &cell,
@@ -264,6 +265,30 @@ async fn comments_reactions_and_rejected_edits_keep_index_totals_consistent() {
         assert_eq!(issue.comment_count, 1);
         assert_eq!(issue.reaction_count, 2);
     }
+    for kind in [reactions::Kind::Heart, reactions::Kind::ThumbsUp] {
+        assert!(matches!(
+            write::<reactions::SetReaction>(
+                &cell,
+                reactions::Selection {
+                    target: Target::Issue { number: 1 },
+                    kind,
+                    active: false,
+                    actor: actor()
+                }
+            )
+            .await,
+            reactions::Outcome::Applied(_)
+        ));
+    }
+    let result = page(
+        &cell,
+        SearchInput {
+            query: Some("is:issue reactions:0".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(numbers(&result), [2, 1]);
     let rejected = write::<UpdateIssue>(
         &cell,
         UpdateIssueInput {
@@ -552,6 +577,7 @@ pub(in crate::cells::repository) enum IndexFixtureInput {
     Format17,
     Format18,
     Format19,
+    PreventIssueReplacement,
     ShortDeadline { number: u64 },
 }
 
@@ -566,6 +592,14 @@ impl Mutation for IndexFixture {
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         let deadline = match input {
+            IndexFixtureInput::PreventIssueReplacement => {
+                context.install_schema(
+                    "CREATE TRIGGER reject_issue_replacement
+                    BEFORE DELETE ON discussion_index WHEN OLD.kind=0 BEGIN
+                    SELECT RAISE(ABORT,'replaced issue document'); END;",
+                )?;
+                None
+            }
             IndexFixtureInput::Format19 => {
                 let mut current = state(context)?.unwrap();
                 current.format = 19;

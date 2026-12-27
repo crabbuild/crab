@@ -115,15 +115,6 @@ END;
 CREATE TRIGGER IF NOT EXISTS discussion_pull_delete AFTER DELETE ON repository_pulls BEGIN
     INSERT INTO discussion_index_dirty VALUES (1, OLD.number) ON CONFLICT DO NOTHING;
 END;
-CREATE TRIGGER IF NOT EXISTS discussion_issue_comment_insert AFTER INSERT ON repository_issue_comments BEGIN
-    INSERT INTO discussion_index_dirty VALUES (0, NEW.issue_number) ON CONFLICT DO NOTHING;
-END;
-CREATE TRIGGER IF NOT EXISTS discussion_issue_comment_update AFTER UPDATE ON repository_issue_comments BEGIN
-    INSERT INTO discussion_index_dirty VALUES (0, NEW.issue_number) ON CONFLICT DO NOTHING;
-END;
-CREATE TRIGGER IF NOT EXISTS discussion_issue_comment_delete AFTER DELETE ON repository_issue_comments BEGIN
-    INSERT INTO discussion_index_dirty VALUES (0, OLD.issue_number) ON CONFLICT DO NOTHING;
-END;
 CREATE TRIGGER IF NOT EXISTS discussion_pull_comment_insert AFTER INSERT ON repository_pull_comments BEGIN
     INSERT INTO discussion_index_dirty VALUES (1, NEW.pull_number) ON CONFLICT DO NOTHING;
 END;

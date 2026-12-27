@@ -8,12 +8,13 @@ use crate::cells::repository::collaboration::{Subject, SubjectKind};
 use crate::cells::repository::{MAX_NUMBER, SqlBatch, integer, result_u64, statement};
 
 const STATE_KEY: &str = "discussion-search/v1/state";
-const FORMAT: u16 = 20;
+const FORMAT: u16 = 21;
 const BATCH: usize = 8;
 pub(super) const MAX_DIRTY: usize = 128;
 
 pub(in crate::cells::repository) mod locks;
 mod projection;
+pub(in crate::cells::repository) use projection::issue_reaction;
 mod query;
 pub(crate) mod references;
 pub(crate) use query::{Direction, LabelSummary, Page, SearchInput, Sort, work};
@@ -121,6 +122,7 @@ pub(super) fn revision(context: &Transaction<'_>) -> crate::cells::Result<u64> {
 pub(crate) fn initialize(context: &Transaction<'_>, generation: Uuid) -> crate::cells::Result<()> {
     context.install_schema(include_str!("schema.sql"))?;
     context.install_schema(include_str!("issue_order.sql"))?;
+    context.install_schema(include_str!("issue_activity.sql"))?;
     locks::install(context)?;
     super::super::issues::issue_type::search::install(context)?;
     super::super::checks::summary::install(context)?;
