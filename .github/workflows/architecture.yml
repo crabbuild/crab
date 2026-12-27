@@ -204,8 +204,9 @@ jobs:
   cell-runtime-rustfs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
-    # Leave time after cold server builds for Iceberg, Hub and restart proofs.
-    timeout-minutes: ${{ inputs.hub_large && 150 || 120 }}
+    # A cold single-job contract build takes up to 40 minutes. Reserve the
+    # remaining time for recovery, Iceberg, Hub and restart proofs.
+    timeout-minutes: ${{ inputs.hub_large && 170 || 140 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
