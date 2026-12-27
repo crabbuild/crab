@@ -38,6 +38,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import { reviewAsset } from "./asset-review";
 import { DiffView } from "./file";
 import type { DiffReviewState, DiffTarget } from "./model";
 import { changePanelId } from "./model";
@@ -181,8 +182,13 @@ export function ChangeWorkspace({
     () => (isViewed ? changes.filter(isViewed).length : 0),
     [changes, isViewed],
   );
+  const assetCount = useMemo(
+    () => (reviewWorkspace ? changes.filter(reviewAsset).length : 0),
+    [changes, reviewWorkspace],
+  );
   const fileSummary = filters.open ? review?.fileSummary : undefined;
   const extraFilters = !!(
+    filters.assets ||
     filters.kind ||
     filters.extensions?.length ||
     filters.open
@@ -665,6 +671,20 @@ export function ChangeWorkspace({
               <FocusIcon aria-hidden="true" />
               Focus mode
             </Button>
+            {assetCount > 0 &&
+              (assetCount < changes.length || filters.assets) && (
+                <Button
+                  size="sm"
+                  variant={filters.assets ? "secondary" : "outline"}
+                  aria-pressed={!!filters.assets}
+                  title="Filter to images, PDFs, audio and video"
+                  onClick={() =>
+                    updateFilters({ ...filters, assets: !filters.assets })
+                  }
+                >
+                  Assets {assetCount}
+                </Button>
+              )}
             {viewMode === "all" && isViewed && (
               <Button
                 size="sm"

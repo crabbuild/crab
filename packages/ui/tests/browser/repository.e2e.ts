@@ -5,7 +5,7 @@ import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { strToU8, zipSync } from "fflate";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import initSqlJs from "sql.js";
-import { emptyIssueTemplates } from "./fixtures";
+import { emptyIssueTemplates, sampleWav } from "./fixtures";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -7945,24 +7945,6 @@ test("format-aware previews explore data, office files, media, and databases loc
   ).toBeVisible();
   await expect(page.getByText(/00000000\s+08 03 12 00 ff 00/)).toBeVisible();
 });
-
-function sampleWav(seconds = 4) {
-  const rate = 8000;
-  const audio = Buffer.alloc(44 + seconds * rate, 128);
-  audio.write("RIFF", 0);
-  audio.writeUInt32LE(audio.length - 8, 4);
-  audio.write("WAVEfmt ", 8);
-  audio.writeUInt32LE(16, 16);
-  audio.writeUInt16LE(1, 20);
-  audio.writeUInt16LE(1, 22);
-  audio.writeUInt32LE(rate, 24);
-  audio.writeUInt32LE(rate, 28);
-  audio.writeUInt16LE(1, 32);
-  audio.writeUInt16LE(8, 34);
-  audio.write("data", 36);
-  audio.writeUInt32LE(audio.length - 44, 40);
-  return audio;
-}
 
 test("audio previews play and pause using the shared media controls", async ({
   page,

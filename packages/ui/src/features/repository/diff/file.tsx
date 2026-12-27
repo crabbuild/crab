@@ -36,6 +36,7 @@ import type {
   InlineDiffThread,
 } from "./model";
 import { RepositoryMarkdown } from "../files/markdown";
+import { AssetReview, reviewAsset } from "./asset-review";
 import { TableFileDiff } from "./table-file-diff";
 import { commentedLinesCss } from "./highlights";
 import { EditNavigation } from "./edit-navigation";
@@ -252,6 +253,7 @@ export function DiffView({
         completeReviewJump.current?.();
       },
       unsafeCSS:
+        "[data-no-newline] > span { opacity: 0.8; }" +
         (theme === "light" ? lightChangeContrast : darkChangeContrast) +
         (commentHighlightCss ?? ""),
       ...(review
@@ -291,6 +293,7 @@ export function DiffView({
     if (oldFile) return { oldFile, newFile: null };
     return null;
   }, [state.data]);
+  const asset = review && state.data ? reviewAsset(change) : undefined;
   const omitted = Boolean(
     state.data &&
     (state.data.old?.text === null || state.data.new?.text === null),
@@ -537,13 +540,23 @@ export function DiffView({
           {review?.renderFileActions?.(change)}
         </div>
       </div>
-      {!isCollapsed && state.data && (
-        <TableFileDiff repo={repo} file={state.data} />
-      )}
+      {!isCollapsed &&
+        state.data &&
+        (asset ? (
+          <AssetReview
+            key={`${state.data.base}:${state.data.commit}`}
+            repo={repo}
+            pathHex={change.path_hex}
+            file={state.data}
+            descriptor={asset}
+          />
+        ) : (
+          <TableFileDiff repo={repo} file={state.data} />
+        ))}
       {isCollapsed ? null : load ? (
         <Result state={state}>
           {() =>
-            largeText ? (
+            asset && omitted ? null : largeText ? (
               <div className="notice diff-content-omitted">
                 <strong>This file is too large to display in the diff.</strong>
                 <p>
