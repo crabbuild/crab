@@ -204,8 +204,9 @@ jobs:
   cell-runtime-rustfs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
-    # Leave time after cold server builds for Iceberg, Hub and restart proofs.
-    timeout-minutes: ${{ inputs.hub_large && 150 || 120 }}
+    # A cold single-job contract build takes up to 40 minutes. Reserve the
+    # remaining time for recovery, Iceberg, Hub and restart proofs.
+    timeout-minutes: ${{ inputs.hub_large && 170 || 140 }}
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -254,7 +255,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
 
       - name: Verify server and browser contracts
-        run: npm run contracts:check --prefix packages/ui
+        # This builds the full server test binary. Match the main Rust job's
+        # single build slot to limit overlapping compiler and linker work.
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: /usr/bin/time -v npm run contracts:check --prefix packages/ui
 
       - name: Install AWS CLI and TLS proxy
         run: |

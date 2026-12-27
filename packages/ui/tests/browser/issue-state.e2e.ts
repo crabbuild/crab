@@ -84,6 +84,9 @@ test("close reasons, stale changes and reopening retain the comment draft", asyn
   await expect(page.locator(".issue-state")).toHaveText(
     "Closed as not planned",
   );
+  await expect(
+    page.getByRole("button", { name: "Reopen issue" }),
+  ).toBeFocused();
   await page
     .getByLabel("Comment", { exact: true })
     .fill("Keep this unfinished comment");
@@ -103,6 +106,9 @@ test("close reasons, stale changes and reopening retain the comment draft", asyn
   await page
     .getByRole("button", { name: "Refresh issue before retrying" })
     .click();
+  await expect(
+    page.getByRole("button", { name: "Reopen issue" }),
+  ).toBeFocused();
   await page.getByRole("button", { name: "Reopen issue", exact: true }).click();
   await expect(page.locator(".issue-state.open")).toHaveText("Open");
   expect(issue.closed_at).toBeNull();

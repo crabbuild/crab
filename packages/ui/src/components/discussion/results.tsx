@@ -257,8 +257,18 @@ export function DiscussionResults({
                     >
                       {layout.organizing ? "Done organizing" : "Organize tree"}
                     </Button>
-                    {layout.organizing &&
-                      "Drag a handle or click it to move. Siblings follow saved priority."}
+                    {layout.organizing && (
+                      <>
+                        Drag a handle or click it to move. Siblings follow saved
+                        priority.
+                        <span
+                          data-issue-drop={0}
+                          className="ml-auto rounded border border-dashed px-3 py-1.5 data-[drop]:border-primary data-[drop]:bg-accent"
+                        >
+                          Drop to make root
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
                 {editable && editor.status}

@@ -1102,6 +1102,19 @@ bare array; update all native peers together. No older-output reader is supporte
 Integration-account author syntax, mention search predicates and complete
 involvement predicates remain open.
 
+### Measure issue list work
+
+Run `cargo test --locked -p crab-server --lib issue_page_read_budget -- --nocapture`
+from the workspace root. The native fixture reports elapsed time for 1, 10 and
+30 open issues and limits the number of SQL, document and prefix reads used to
+assemble summaries. Elapsed time is diagnostic and varies with the host.
+
+At debug level the `discussion page` event separates counts, candidate selection
+and summary serialization in microseconds. It includes the returned row count,
+serialized summary bytes and whether this was a continuation. Query text, cursor
+contents and issue titles are excluded. These timings end before label and HTTP
+enrichment. Cell reads do not correspond one-to-one to object store requests.
+
 ## Search issue relationships
 
 Repository members can combine these filters with other search terms.

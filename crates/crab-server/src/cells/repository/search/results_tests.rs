@@ -15,6 +15,64 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
         .output
 }
 
+async fn create_issue(cell: &RepositoryCell, actor: &RepositoryAuthor) {
+    assert!(matches!(
+        write::<CreateIssue>(
+            cell,
+            CreateIssueInput {
+                metadata: Default::default(),
+                submission_id: *Uuid::now_v7().as_bytes(),
+                author: actor.clone(),
+                title: "Shared searchable title".into(),
+                body: "Shared searchable body".into(),
+            }
+        )
+        .await,
+        CreateIssueOutcome::Created(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_page_read_budget() {
+    let server = fixtures::fixture().await;
+    let cell = server
+        .cells()
+        .unwrap()
+        .repository(server.repositories.values()[0].id)
+        .unwrap();
+    let actor = RepositoryAuthor {
+        issuer: "https://identity.test".into(),
+        subject: "alice".into(),
+        name: "Alice".into(),
+    };
+    for _ in 0..30 {
+        create_issue(&cell, &actor).await;
+    }
+    for limit in [1, 10, 30] {
+        let input = SearchInput {
+            limit,
+            query: Some("is:issue is:open".into()),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let page = cell
+            .client
+            .query::<ListDiscussions>(&cell.target, None, input)
+            .await
+            .unwrap()
+            .output;
+        eprintln!(
+            "issues={limit} summary_reads={} elapsed={:?}",
+            page.summary_reads,
+            started.elapsed()
+        );
+        assert_eq!(page.items.len(), usize::from(limit));
+        assert_eq!(page.matching, 30);
+        assert!(page.summary_reads > 0 && page.summary_reads <= 7 * usize::from(limit));
+    }
+    fixtures::close(&server).await;
+}
+
 async fn seed(cell: &RepositoryCell) {
     let actor = RepositoryAuthor {
         issuer: "https://identity.test".into(),
@@ -22,20 +80,7 @@ async fn seed(cell: &RepositoryCell) {
         name: "Alice".into(),
     };
     for number in 1..=3 {
-        assert!(matches!(
-            write::<CreateIssue>(
-                cell,
-                CreateIssueInput {
-                    metadata: Default::default(),
-                    submission_id: *Uuid::now_v7().as_bytes(),
-                    author: actor.clone(),
-                    title: "Shared searchable title".into(),
-                    body: "Shared searchable body".into(),
-                }
-            )
-            .await,
-            CreateIssueOutcome::Created(_)
-        ));
+        create_issue(cell, &actor).await;
         assert!(matches!(
             write::<CreatePull>(
                 cell,

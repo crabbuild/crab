@@ -289,6 +289,8 @@ test("repository metadata can be managed and assigned to an issue", async ({
   await expect(
     metadata.getByRole("link", { name: "maintainer", exact: true }),
   ).toHaveAttribute("href", "/-/users/00000000-0000-4000-8000-000000000002");
+  await expect(metadata.getByLabel("Edit assignees")).toBeFocused();
+  await expect(metadata.getByLabel("Edit assignees")).toBeInViewport();
   await expectNoAccessibilityViolations(page);
 
   await page.goto("/team/project/labels");

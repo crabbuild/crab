@@ -53,6 +53,13 @@ pub(crate) struct SqlResultSet {
     pub rows_affected: u64,
 }
 
+// Cell handlers are synchronous. Taking a delta around a read isolates its
+// storage calls even when other fixtures are active on different threads.
+#[cfg(test)]
+thread_local! {
+    pub(super) static READ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Transaction<'a> {
     storage: &'a Storage,
     now_ms: i64,
@@ -107,6 +114,8 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn document<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        #[cfg(test)]
+        READ_CALLS.set(READ_CALLS.get() + 1);
         self.storage
             .get(key)
             .map_err(Error::sdk)?
@@ -213,6 +222,8 @@ impl<'a> Transaction<'a> {
         options.prefix = Some(prefix.to_owned());
         options.limit = Some(limit);
         let mut bytes = 0usize;
+        #[cfg(test)]
+        READ_CALLS.set(READ_CALLS.get() + 1);
         self.storage
             .list(&options)
             .map_err(Error::sdk)?
@@ -246,6 +257,8 @@ impl<'a> Transaction<'a> {
     }
 
     pub(crate) fn query(&self, sql: &str, parameters: &[SqlValue]) -> Result<SqlResultSet> {
+        #[cfg(test)]
+        READ_CALLS.set(READ_CALLS.get() + 1);
         let mut cursor = self
             .storage
             .sql_cursor(sql, parameters)
