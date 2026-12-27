@@ -645,25 +645,39 @@ pub(super) async fn verify_restoration(
         .capture_retained_payloads(&h.server, &restored, &cancel)
         .await
         .unwrap();
-    let events: Vec<(String, i64, Uuid, i64)> = query_as(
-        "SELECT action, ownership_epoch, event, catalog_revision
-         FROM crab_billing_repository_lifecycle
-         WHERE organization = $1 AND repository = $2 ORDER BY catalog_revision",
-    )
-    .bind(organization)
-    .bind(id)
-    .fetch_all(pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::lifecycle::{List, Scope};
+    let mut events = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<List>(
+            crate::cells::Address::Billing,
+            None,
+            (Scope::Repository(organization, id), None),
+        )
+        .await
+        .unwrap()
+        .output
+        .rows;
+    events.sort_by_key(|e| e.revision);
     let [deleted, restored_event] = events.as_slice() else {
-        panic!("expected the exact deletion and restoration: {events:?}");
+        panic!(
+            "expected the exact deletion and restoration, received {} events",
+            events.len()
+        );
     };
-    assert_eq!((&*deleted.0, deleted.1), ("deleted", epoch));
     assert_eq!(
-        (&*restored_event.0, restored_event.1),
+        (deleted.action.as_str(), deleted.ownership_epoch),
+        ("deleted", epoch)
+    );
+    assert_eq!(
+        (
+            restored_event.action.as_str(),
+            restored_event.ownership_epoch
+        ),
         ("restored", restored_epoch)
     );
-    assert!(restored_event.3 > deleted.3);
+    assert!(restored_event.revision > deleted.revision);
     for (source, initial) in [
         (
             "SELECT id, ownership_epoch, retirement_event FROM crab_billing_asset_baselines
@@ -681,7 +695,7 @@ pub(super) async fn verify_restoration(
         let [retired, active] = records.as_slice() else {
             panic!("expected separate retired and restored baselines: {records:?}");
         };
-        assert_eq!(*retired, (initial, epoch, Some(deleted.2)));
+        assert_eq!(*retired, (initial, epoch, Some(deleted.event)));
         assert_ne!(active.0, initial);
         assert_eq!((active.1, active.2), (restored_epoch, None));
     }
