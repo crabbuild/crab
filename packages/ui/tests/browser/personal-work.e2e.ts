@@ -99,6 +99,29 @@ test("personal work filters, pages, and recovers a changed access scope on mobil
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     390,
   );
+  await page.route(
+    (url) => url.pathname === "/api/discussion-search",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.get("q")).toBe("is:open assignee:@me is:ready");
+      expect(params.get("kind")).toBe("issue");
+      return route.fulfill({
+        json: { items: [], next: params.has("after") ? null : "another" },
+      });
+    },
+  );
+  await page.getByRole("link", { name: "Assigned to me" }).click();
+  await page.getByRole("link", { name: "Ready", exact: true }).click();
+  await expect(page.getByText("No matching issues.")).toBeVisible();
+  await page.getByRole("link", { name: "Next page" }).click();
+  await expect(page.getByRole("link", { name: "First page" })).toHaveAttribute(
+    "href",
+    /queue=is%3Aready/,
+  );
+  await page.getByRole("link", { name: "All open" }).click();
+  await expect(
+    page.getByRole("link", { name: "Update the runbook" }),
+  ).toBeVisible();
 });
 
 test("workspace search shares its query, sort, and scope across pages", async ({

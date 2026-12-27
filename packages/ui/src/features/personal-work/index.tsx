@@ -37,6 +37,14 @@ const states: [State, string][] = [
   ["all", "All states"],
 ];
 
+const queues = [
+  ["", "All open"],
+  ["is:ready", "Ready"],
+  ["is:blocked", "Blocked"],
+  ["is:blocking", "Blocking others"],
+  ["has:sub-issue", "With sub-issues"],
+] as const;
+
 export function PersonalWork({ url }: { url: URL }) {
   const kind = url.searchParams.get("kind") === "issue" ? "issue" : "pull";
   const relationValue = url.searchParams.get("relation");
@@ -53,8 +61,27 @@ export function PersonalWork({ url }: { url: URL }) {
       : "open";
   const filter = { kind, relation, state } satisfies Filter;
   const after = url.searchParams.get("after") ?? undefined;
+  const issues = kind === "issue" && state === "open";
+  const queueFilter = issues
+    ? queues.find(([q]) => q === url.searchParams.get("queue"))?.[0]
+    : undefined;
+  function issueHref(term?: string, cursor?: string) {
+    const path = href(filter, cursor);
+    return term ? path + "&queue=" + encodeURIComponent(term) : path;
+  }
+  // Use one cursor for the selected queue across all repositories. Filtering
+  // a personal-work page locally would miss matches on later pages.
+  const actor = relation === "assigned" ? "assignee:@me" : "author:@me";
+  const searchParams = new URLSearchParams({
+    kind,
+    q: `is:open ${actor} ${queueFilter ?? ""}`,
+    sort: "updated",
+  });
+  if (after) searchParams.set("after", after);
   const result = useRequest<WorkPage>(
-    `/api/personal-work?${query(filter, after)}`,
+    queueFilter
+      ? `/api/discussion-search?${searchParams}`
+      : `/api/personal-work?${query(filter, after)}`,
   );
   const review = relation === "review_requested";
   const [search, setSearch] = useState("");
@@ -74,7 +101,9 @@ export function PersonalWork({ url }: { url: URL }) {
         )
       : [];
   const { visible, controls, actions, queue } = useReviewQueue(matches, oldest);
-  const repositories = new Set(visible.map((item) => item.repository.id)).size;
+  const repositories = new Set(
+    (review ? visible : (page?.items ?? [])).map((item) => item.repository.id),
+  ).size;
   return (
     <section
       className="mx-auto grid w-full min-w-0 max-w-5xl gap-5 p-4 md:p-6"
@@ -157,6 +186,59 @@ export function PersonalWork({ url }: { url: URL }) {
           </nav>
         )}
       </div>
+      {issues && (
+        <section className="grid gap-2" aria-label="My issues">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="mr-auto text-lg font-semibold">My issues</h2>
+            <Button size="sm" variant="ghost" asChild>
+              <Link
+                href={inboxHref({
+                  view: "unread",
+                  reason: "issue_unblocked",
+                  kind: "issue",
+                })}
+              >
+                Unblocked notifications
+              </Link>
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={result.retry}
+              disabled={result.loading}
+            >
+              Refresh
+            </Button>
+          </div>
+          <nav className="flex flex-wrap gap-1" aria-label="Issue queue">
+            {queues.map(([term, label]) => {
+              const active = term === (queueFilter ?? "");
+              return (
+                <Button
+                  key={term}
+                  size="sm"
+                  variant={active ? "secondary" : "ghost"}
+                  asChild
+                >
+                  <Link
+                    aria-current={active ? "page" : undefined}
+                    href={issueHref(term)}
+                  >
+                    {label}
+                  </Link>
+                </Button>
+              );
+            })}
+          </nav>
+          {page && (
+            <p role="status" className="m-0 text-sm text-muted-foreground">
+              {page.items.length} on this page · {repositories}{" "}
+              {repositories === 1 ? "repository" : "repositories"}
+              {queueFilter && " · Recently updated · Member repositories"}
+            </p>
+          )}
+        </section>
+      )}
       {review && (
         <section className="grid min-w-0 gap-3" aria-label="Review inbox">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -210,14 +292,14 @@ export function PersonalWork({ url }: { url: URL }) {
       )}
       <WorkResults
         reviewActions={review ? actions : undefined}
-        sort={review ? "updated" : "created"}
+        sort={review || queueFilter ? "updated" : "created"}
         result={
           review && page
             ? { ...result, data: { ...page, items: visible } }
             : result
         }
         after={after}
-        href={(cursor) => href(filter, cursor)}
+        href={(cursor) => issueHref(queueFilter, cursor)}
         emptyMessage={
           review
             ? page?.items.length

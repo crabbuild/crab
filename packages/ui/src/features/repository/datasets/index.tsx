@@ -1,3 +1,4 @@
+import { ReportIssue } from "@/features/issues/source";
 import type { CodeThemes } from "@/lib/code-theme";
 import { RepositoryMarkdown } from "../files/markdown";
 import { Link } from "@/components/navigation/link";
@@ -849,6 +850,14 @@ export default function RepositoryDatasets({
               }),
             )
           }
+        />
+      )}
+      {commit && (browsing ? file : selectedConfig && selectedSplit) && (
+        <ReportIssue
+          commit={commit}
+          file={browsing ? file : undefined}
+          config={browsing ? undefined : selectedConfig}
+          split={browsing ? undefined : selectedSplit}
         />
       )}
       {commitLink && (

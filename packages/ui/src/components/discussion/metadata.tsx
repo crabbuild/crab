@@ -275,20 +275,7 @@ function AssigneePicker({
   );
 }
 
-export function DiscussionMetadata({
-  repo,
-  assignees = [],
-  labels = [],
-  canAssign = false,
-  canLabel = false,
-  version,
-  path,
-  csrf,
-  onSaved,
-  children,
-  allowIssueClosure,
-  reviewers,
-}: {
+type FieldProps = {
   repo: Repository;
   assignees?: RepositoryAssignee[];
   labels?: RepositoryLabel[];
@@ -298,16 +285,21 @@ export function DiscussionMetadata({
   path: string;
   csrf: string;
   onSaved: () => void;
-  children?: ReactNode;
-  allowIssueClosure?: boolean;
-  reviewers?: ReactNode;
-}) {
+};
+
+export function DiscussionFields({
+  repo,
+  assignees = [],
+  labels = [],
+  canAssign = false,
+  canLabel = false,
+  version,
+  path,
+  csrf,
+  onSaved,
+}: FieldProps) {
   return (
-    <aside
-      className="discussion-metadata discussion-detail-metadata"
-      aria-label="Metadata"
-    >
-      {reviewers}
+    <>
       <section className="metadata-section">
         <header>
           {canAssign ? (
@@ -381,6 +373,28 @@ export function DiscussionMetadata({
           <p className="muted">None yet</p>
         )}
       </section>
+    </>
+  );
+}
+
+export function DiscussionMetadata({
+  children,
+  allowIssueClosure,
+  reviewers,
+  ...fields
+}: FieldProps & {
+  children?: ReactNode;
+  allowIssueClosure?: boolean;
+  reviewers?: ReactNode;
+}) {
+  const { repo, path, version, csrf, onSaved } = fields;
+  return (
+    <aside
+      className="discussion-metadata discussion-detail-metadata"
+      aria-label="Metadata"
+    >
+      {reviewers}
+      <DiscussionFields {...fields} />
       {!repo.public_read_only && (
         <>
           <MilestonePicker

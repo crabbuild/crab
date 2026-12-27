@@ -1,7 +1,8 @@
 import { IssuePath, SubIssue, type Tree } from "@/features/issues/hierarchy";
 import type { Issue } from "@/features/issues/model";
 import { Progress } from "@/components/ui/progress";
-import { useEffect, useRef, useState } from "react";
+import { CreateSubIssue } from "@/components/discussion/conversation/comment-actions";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -33,6 +34,7 @@ import { useProjectCommands, CommandError } from "./commands";
 import { WorkPicker } from "./item";
 import {
   blankItem,
+  priorities,
   projectHref,
   type Work,
   type Project,
@@ -102,6 +104,27 @@ export function DiscussionProjects({
                     {project.definition.name}
                   </Link>
                   <Badge variant="secondary">{item.status}</Badge>
+                  {subject.kind === "issue" && (
+                    <dl className="grid w-full min-w-0 grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-1 text-xs [overflow-wrap:anywhere]">
+                      {[
+                        ["Priority", priorities[item.priority]],
+                        ["Start", item.start],
+                        ["Due", item.end],
+                        ...project.definition.fields.map((field) => [
+                          field.name,
+                          item.values[field.id],
+                        ]),
+                      ].map(
+                        ([name, value], index) =>
+                          value && (
+                            <div key={index} className="contents">
+                              <dt className="text-muted-foreground">{name}</dt>
+                              <dd>{value}</dd>
+                            </div>
+                          ),
+                      )}
+                    </dl>
+                  )}
                 </li>
               ))}
             </ul>
@@ -246,21 +269,48 @@ export function SubIssues({
   repo,
   issue,
   refresh,
+  readOnly,
+  children,
 }: {
+  readOnly?: boolean;
+  children?: ReactNode;
   repo: Repository;
   issue: Issue;
   refresh: number;
 }) {
   const { number } = issue;
   const resource = useRequest<{ hierarchy: Tree; can_manage: boolean }>(
-    endpoint(repo, `issues/${number}/hierarchy`, { limit: "100" }),
+    repo.public_read_only
+      ? null
+      : endpoint(repo, `issues/${number}/hierarchy`, { limit: "100" }),
     repo.id,
     undefined,
     { revision: refresh },
   );
-  const [mode, setMode] = useState<"parent" | "child">();
+  const [editor, setEditor] = useState<{
+    mode: "parent" | "child";
+    source?: { title: string; body: string };
+  }>();
+  function fromComment(text: string, href: string) {
+    const title = Array.from(text.trim().split(/\r?\n/, 1)[0])
+      .slice(0, 256)
+      .join("");
+    const normalized = text.trim().replace(/\r\n?/g, "\n");
+    const quote = Array.from(normalized).slice(0, 2048).join("");
+    const body = `[Original comment](${href})\n\n${quote.replace(/^/gm, "> ")}${quote.length < normalized.length ? "…" : ""}`;
+    setEditor({ mode: "child", source: { title, body } });
+  }
   const commands = useProjectCommands();
   const list = useRef<HTMLUListElement>(null);
+  const [quickTitle, setQuickTitle] = useState("");
+  const submitted = useRef<number | null>(null);
+  useEffect(() => {
+    if (commands.locked || submitted.current === null) return;
+    // A recovered command can succeed after the original request timed out.
+    // Clear only the submitted title, and keep it on rejection or cancellation.
+    if (commands.generation !== submitted.current) setQuickTitle("");
+    submitted.current = null;
+  }, [commands.locked, commands.generation]);
   const restoreFocus = useRef<{
     child: number;
     position: "before" | "after";
@@ -300,8 +350,9 @@ export function SubIssues({
     if (outcome?.outcome === "rejected") resource.retry();
   }
   const headerTree = resource.data?.hierarchy;
-  const canManageHeader = resource.data?.can_manage;
-  return (
+  const canManage = resource.data?.can_manage && !repo.archived && !readOnly;
+  if (repo.public_read_only) return <>{children}</>;
+  const hierarchy = (
     <section className="project-sub-issues">
       <header>
         <div>
@@ -319,11 +370,11 @@ export function SubIssues({
             </div>
           )}
         </div>
-        {canManageHeader && !repo.archived && (
+        {canManage && (
           <Button
             variant="outline"
             size="sm"
-            onClick={() => setMode("child")}
+            onClick={() => setEditor({ mode: "child" })}
             disabled={commands.locked}
           >
             <PlusIcon data-icon="inline-start" />
@@ -332,7 +383,7 @@ export function SubIssues({
         )}
       </header>
       <Result state={resource} timingLabel="Sub-issues">
-        {({ hierarchy: tree, can_manage }) => (
+        {({ hierarchy: tree }) => (
           <>
             {tree.parent || tree.children.length ? (
               <nav key={refresh} aria-label="Issue hierarchy">
@@ -350,8 +401,7 @@ export function SubIssues({
                         tree={tree}
                         index={index}
                       >
-                        {can_manage &&
-                          !repo.archived &&
+                        {canManage &&
                           order &&
                           tree.children.length > 1 &&
                           (["before", "after"] as const).map((position) => {
@@ -392,12 +442,46 @@ export function SubIssues({
                 No parent or sub-issues.
               </p>
             )}
-            {can_manage && !repo.archived && (
-              <div className="flex flex-wrap gap-1 border-t px-2 py-1">
+            {canManage && (
+              <div className="flex flex-wrap items-center gap-1 border-t p-2">
+                <form
+                  className="mr-auto flex min-w-0 flex-1 basis-60 items-center gap-2"
+                  onSubmit={async (event) => {
+                    event.preventDefault();
+                    if (!quickTitle.trim() || commands.locked) return;
+                    submitted.current = commands.generation;
+                    const result = await commands.submit(repo, {
+                      kind: "sub_issue",
+                      parent: number,
+                      title: quickTitle.trim(),
+                      body: "",
+                    });
+                    if (result?.outcome === "applied") setQuickTitle("");
+                    if (result) submitted.current = null;
+                  }}
+                >
+                  <Input
+                    className="h-8"
+                    aria-label="New sub-issue title"
+                    placeholder="Add a sub-issue by title"
+                    value={quickTitle}
+                    maxLength={256}
+                    onChange={(event) => setQuickTitle(event.target.value)}
+                    disabled={commands.locked}
+                  />
+                  <Button
+                    type="submit"
+                    variant="outline"
+                    size="sm"
+                    disabled={commands.locked || !quickTitle.trim()}
+                  >
+                    Create
+                  </Button>
+                </form>
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => setMode("parent")}
+                  onClick={() => setEditor({ mode: "parent" })}
                   disabled={commands.locked}
                 >
                   {tree.parent ? "Change parent" : "Set parent"}
@@ -421,13 +505,13 @@ export function SubIssues({
                 )}
               </div>
             )}
-            {mode && (
+            {editor && (
               <HierarchyEditor
                 repo={repo}
                 number={number}
                 tree={tree}
-                mode={mode}
-                onClose={() => setMode(undefined)}
+                {...editor}
+                onClose={() => setEditor(undefined)}
               />
             )}
           </>
@@ -435,23 +519,37 @@ export function SubIssues({
       </Result>
     </section>
   );
+  // Reuse the hierarchy grant and command recovery for comment conversions.
+  // Conversation drafts stay mounted while the hierarchy refreshes.
+  return (
+    <>
+      {hierarchy}
+      <CreateSubIssue.Provider
+        value={canManage && !commands.locked ? fromComment : undefined}
+      >
+        {children}
+      </CreateSubIssue.Provider>
+    </>
+  );
 }
 function HierarchyEditor({
   repo,
   number,
   tree,
   mode,
+  source,
   onClose,
 }: {
   repo: Repository;
   number: number;
   tree: Tree;
   mode: "parent" | "child";
+  source?: { title: string; body: string };
   onClose: () => void;
 }) {
   const [work, setWork] = useState<Work>();
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
+  const [title, setTitle] = useState(source?.title ?? "");
+  const [body, setBody] = useState(source?.body ?? "");
   const commands = useProjectCommands();
   const selected = useRequest<{ hierarchy: Tree; can_manage: boolean }>(
     work && mode === "child"

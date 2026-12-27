@@ -1,9 +1,16 @@
-import { useState, type ReactNode, type RefObject } from "react";
+import {
+  createContext,
+  useContext,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   CheckIcon,
   CopyIcon,
   EllipsisIcon,
   LinkIcon,
+  ListPlusIcon,
   PencilIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -15,6 +22,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+
+export const CreateSubIssue = createContext<
+  ((body: string, href: string) => void) | undefined
+>(undefined);
 
 export function CommentActions({
   href,
@@ -33,6 +44,7 @@ export function CommentActions({
   edit?: { label: string; run: () => void };
   moderation: ReactNode;
 }) {
+  const createSubIssue = useContext(CreateSubIssue);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState("");
   const [error, setError] = useState<string>();
@@ -97,6 +109,11 @@ export function CommentActions({
                 }}
               >
                 <CopyIcon aria-hidden="true" /> Copy Markdown
+              </DropdownMenuItem>
+            )}
+            {createSubIssue && body && (
+              <DropdownMenuItem onSelect={() => createSubIssue(body, href)}>
+                <ListPlusIcon aria-hidden="true" /> Create sub-issue
               </DropdownMenuItem>
             )}
           </DropdownMenuGroup>

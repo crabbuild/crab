@@ -407,3 +407,40 @@ test("icon picker supports keyboard selection and cancel leaves private views un
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(f.writes).toEqual([]);
 });
+
+test("repository views are isolated from private filters and persist on reload", async ({
+  page,
+}) => {
+  const personal = await fixture(page);
+  let shared: Collection = { version: 0, items: [] };
+  await page.route(
+    (url) => url.pathname.endsWith("/issue-views/shared"),
+    (route) => {
+      if (route.request().method() === "PUT") {
+        const body = route.request().postDataJSON() as Collection;
+        expect(body.version).toBe(shared.version);
+        shared = { version: shared.version + 1, items: body.items };
+      }
+      return route.fulfill({ json: shared });
+    },
+  );
+  await page.goto("/team/project/issues/views?q=personal");
+  const visibility = page.getByRole("radiogroup", { name: "View visibility" });
+  await visibility.getByRole("radio", { name: "Repository" }).click();
+  await expect(page.getByText("Members", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Search issues", exact: true }),
+  ).toHaveValue("is:issue is:open");
+  await applySearch(page, "is:blocked OR has:sub-issue");
+  await save(page, "Release risks");
+  const saved = page.getByRole("combobox", { name: "Saved view", exact: true });
+  await expect(saved).toContainText("Release risks");
+  expect(shared.items).toMatchObject([
+    { query: "is:blocked OR has:sub-issue" },
+  ]);
+  await page.reload();
+  await expect(saved).toContainText("Release risks");
+  await visibility.getByRole("radio", { name: "Personal" }).click();
+  await expect(page.getByText("No saved views yet")).toBeVisible();
+  expect(personal.writes).toHaveLength(0);
+});
