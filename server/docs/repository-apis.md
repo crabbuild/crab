@@ -539,10 +539,20 @@ check the original request ID even if the Ask has expired.
 
 ### Attach a source
 
-Choose **Ask about file** from an ordinary UTF-8 file on a branch. Select
-1–100 lines, then check the commit and provider before sending. The file
-limit is 256 KiB. Crab reads at most 4 KiB of the selected text and reports
-truncation. The browser sends the selection, never the file contents.
+Open an ordinary UTF-8 file up to 256 KiB on a branch.
+
+1. In **Code**, click a line number. Shift-click a second number to extend
+   the range. A permalink such as `#L7-L9` also selects those lines.
+2. Choose **Ask about lines 7–9** for that selection. With no selection,
+   **Ask about file** starts with the first 100 lines or fewer.
+3. Review or edit **From line** and **Through line**. Select 1–100 lines
+   and check the commit and provider before sending. Reopen the source if
+   the branch moved.
+
+The browser sends the path, range and revision without copying the source
+text into the request. Crab attaches up to 4 KiB and reports truncation.
+The selection supplies initial context. The agent can still request other
+authorized reads at the same commit.
 
 **Additional disclosure.** Set `review_context = true` only for a disposable
 repository approved for sharing PR comparisons, reviews and job logs.

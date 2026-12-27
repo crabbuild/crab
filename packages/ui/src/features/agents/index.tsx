@@ -219,8 +219,8 @@ export default function Agents({
     { revision: detail?.revision },
   );
   const file = !id && selection.get("from_file");
-  const [start, setStart] = useState(1);
-  const [end, setEnd] = useState(Number(selection.get("lines") ?? 1));
+  const [start, setStart] = useState(Number(selection.get("from_line") ?? 1));
+  const [end, setEnd] = useState(Number(selection.get("through_line") ?? 1));
   const invalidRange =
     !!file &&
     (!Number.isSafeInteger(start) ||

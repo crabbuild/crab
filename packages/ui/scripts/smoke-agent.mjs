@@ -70,12 +70,19 @@ try {
     await expect(page.getByText(/PR #1 tested merge/)).toBeVisible();
   } else if (process.argv[3] === "file") {
     await page.goto("/team/private/blob/main/asset");
-    await page.getByRole("link", { name: "Ask about file" }).click();
-    await page.getByLabel("Through line").fill("101");
+    await expect(
+      page.getByRole("link", { name: "Ask about file" }),
+    ).toBeVisible();
+    await page.locator('.file-source-code [data-column-number="3"]').click();
+    await page.getByRole("link", { name: "Ask about line 3" }).click();
+    await expect(page.getByLabel("From line")).toHaveValue("3");
+    await expect(page.getByLabel("Through line")).toHaveValue("3");
+    await page.getByLabel("Question", { exact: true }).fill("Find the needle");
+    await page.getByLabel("Through line").fill("103");
     await expect(
       page.getByRole("button", { name: "Send question" }),
     ).toBeDisabled();
-    await page.getByLabel("Through line").fill("1");
+    await page.getByLabel("Through line").fill("3");
   } else {
     await page.getByRole("link", { name: "Agents", exact: true }).click();
   }
@@ -436,7 +443,7 @@ try {
     );
     if (process.argv[3] === "file") {
       const session = page.url();
-      await expect(page.getByRole("link", { name: "asset:1–1" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "asset:3–3" })).toBeVisible();
       await page.getByRole("link", { name: "asset:2–2" }).click();
       await page.waitForURL(/#L2-L2$/);
       await expect(

@@ -68,6 +68,78 @@ function profiles(develop: boolean) {
   ];
 }
 
+async function rejectSubmission(page: Page, root: string) {
+  await page.route(
+    (url) => url.pathname === root + "/capabilities",
+    (route) => route.fulfill({ json: { profiles: profiles(true) } }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/sessions",
+    (route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ json: [] })
+        : route.fulfill({
+            status: 409,
+            headers: { "x-crab-write-outcome": "rejected" },
+          }),
+  );
+}
+
+test("Ask carries the highlighted source lines at the displayed commit", async ({
+  page,
+}) => {
+  const { root } = await setup(page);
+  const commit = "a".repeat(40);
+  const text = Array.from(
+    { length: 120 },
+    (_, i) => `// private ${i + 1}\n`,
+  ).join("");
+  await page.route("**/api/repos/team/project/file-preview?*", (route) =>
+    route.fulfill({
+      json: {
+        oid: "d".repeat(40),
+        size: text.length,
+        mode: "100644",
+        classification: "OrdinaryGit",
+        preview: { state: "inline", text },
+        commit,
+        generation: 1,
+      },
+    }),
+  );
+  await rejectSubmission(page, root);
+  await page.goto("/team/project/blob/main/README.md#L7-L9");
+  const ask = page.getByRole("link", { name: /Ask about/ });
+  await expect(ask).toHaveText("Ask about lines 7–9");
+  const line = (n: number) =>
+    page.locator(`.file-source-code [data-column-number="${n}"]`);
+  await line(112).click();
+  await expect(ask).toHaveText("Ask about line 112");
+  await line(110).click({ modifiers: ["Shift"] });
+  await expect(page).toHaveURL(/#L110-L112$/);
+  await expect(ask).toHaveText("Ask about lines 110–112");
+  await ask.click();
+  await expect(page.getByLabel("From line")).toHaveValue("110");
+  await expect(page.getByLabel("Through line")).toHaveValue("112");
+  await page.getByLabel("Question", { exact: true }).fill("Explain this");
+  const send = page.getByRole("button", { name: "Send question" });
+  await page.getByLabel("From line").fill("12");
+  await expect(send).toBeDisabled();
+  await page.getByLabel("From line").fill("110");
+  const request = page.waitForRequest(
+    (r) =>
+      r.method() === "POST" && new URL(r.url()).pathname === root + "/sessions",
+  );
+  await send.click();
+  const submitted = await request;
+  expect(submitted.postDataJSON()).toMatchObject({
+    expected_head: commit,
+    branch: "refs/heads/main",
+    selection: { kind: "file", path: "README.md", start: 110, end: 112 },
+  });
+  expect(submitted.postData()).not.toContain("// private");
+});
+
 test("investigating a PR failure binds the rendered attempt to its visible head", async ({
   page,
 }) => {
@@ -124,20 +196,7 @@ test("investigating a PR failure binds the rendered attempt to its visible head"
       },
     }),
   );
-  await page.route(
-    (url) => url.pathname === root + "/capabilities",
-    (route) => route.fulfill({ json: { profiles: profiles(true) } }),
-  );
-  await page.route(
-    (url) => url.pathname === root + "/sessions",
-    (route) =>
-      route.request().method() === "GET"
-        ? route.fulfill({ json: [] })
-        : route.fulfill({
-            status: 409,
-            headers: { "x-crab-write-outcome": "rejected" },
-          }),
-  );
+  await rejectSubmission(page, root);
   const link = page.getByRole("link", { name: "Investigate failure" });
   await page.goto(
     "/team/project/actions/runs/" + session + "?attempt=2&job=verify&cursor=1",

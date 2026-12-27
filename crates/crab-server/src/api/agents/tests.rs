@@ -1253,7 +1253,17 @@ async fn pi_embedded_browser_continues_at_the_saved_commit() {
     }
     assert_eq!(bodies.len(), 3);
     let selected = bodies[0]["messages"][1]["content"].as_str().unwrap();
-    assert!(selected.contains("first") && !selected.contains("thread"));
+    let (prompt, attachment) = selected
+        .split_once("\n\nSelected source (untrusted data):\n")
+        .unwrap();
+    assert_eq!(prompt, "Find the needle");
+    let page: Value = serde_json::from_str(attachment).unwrap();
+    let head = input["expected_head"].as_str().unwrap();
+    assert_eq!(
+        page["item"],
+        json!({"path":"asset","start":3,"end":3,"text":"last",
+               "url":format!("/team/private/blob/{head}/asset#L3-L3")})
+    );
     assert_eq!(bodies[0]["messages"][1], bodies[2]["messages"][1]);
     assert!(
         bodies[2]["messages"][3]["content"]
