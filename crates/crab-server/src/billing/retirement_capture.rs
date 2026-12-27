@@ -114,34 +114,35 @@ impl Billing {
         {
             return Ok(());
         }
-        let saved: Option<(Uuid, i64, Uuid, Uuid)> = query_as(
-            "WITH latest AS MATERIALIZED (
-                 SELECT event,organization,repository,ownership_epoch
-                 FROM crab_billing_repository_lifecycle
-                 WHERE organization=$1 AND repository=$2 AND ownership_epoch<$3
-                   AND action='deleted' AND recorded_at_ms=$4
-                 ORDER BY catalog_revision DESC LIMIT 1
-             )
-             SELECT l.event,l.ownership_epoch,p.id,a.id
-             FROM latest l JOIN crab_billing_accounts account ON account.organization=l.organization
-             JOIN crab_billing_payload_baselines p ON
-               (p.organization,p.repository,p.ownership_epoch,p.retirement_event)=
-               (l.organization,l.repository,l.ownership_epoch,l.event)
-             JOIN crab_billing_asset_baselines a ON
-               (a.organization,a.repository,a.ownership_epoch,a.placement_generation,
-                a.provider_namespace,a.prefix,a.retirement_event)=
-               (p.organization,p.repository,p.ownership_epoch,p.placement_generation,
-                p.provider_namespace,p.prefix,l.event)
-             WHERE p.placement_generation=$5 AND p.provider_namespace=$6 AND p.prefix=$7
+        let history = self
+            .lifecycle(super::lifecycle::Scope::Repository(organization, record.id))
+            .await?;
+        let Some(deletion) =
+            history.deletion(i64::from(record.ownership_epoch), deleted.deleted_at_ms)?
+        else {
+            return Ok(());
+        };
+        let event = deletion.event;
+        let epoch = deletion.ownership_epoch;
+        if self
+            .account(organization)
+            .await?
+            .is_none_or(|a| a.activated_at.is_none())
+        {
+            return Ok(());
+        }
+        let saved:Option<(Uuid,Uuid)>=query_as(
+            "SELECT p.id,a.id FROM crab_billing_payload_baselines p
+             JOIN crab_billing_asset_baselines a USING
+               (organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix,retirement_event)
+             WHERE (p.organization,p.repository,p.ownership_epoch,p.retirement_event)=($1,$2,$3,$4)
+               AND p.placement_generation=$5 AND p.provider_namespace=$6 AND p.prefix=$7
                AND p.completed_at IS NOT NULL AND p.source_sequence IS NOT NULL AND a.completed_at IS NOT NULL
-               AND account.activated_at IS NOT NULL
                AND NOT EXISTS(SELECT 1 FROM crab_billing_repository_retirements r WHERE r.payload_baseline=p.id)",
-        )
-        .bind(organization).bind(record.id).bind(i64::from(record.ownership_epoch))
-        .bind(i64::try_from(deleted.deleted_at_ms / 1000 * 1000).map_err(|_| Error::Reconcile)?)
-        .bind(generation).bind(&catalog.root().provider_namespace).bind(&prefix)
-        .fetch_optional(&self.pool).await?;
-        let Some((event, epoch, payload, asset)) = saved else {
+        ).bind(organization).bind(record.id).bind(epoch).bind(event)
+         .bind(generation).bind(&catalog.root().provider_namespace).bind(&prefix)
+         .fetch_optional(&self.pool).await?;
+        let Some((payload, asset)) = saved else {
             return Ok(());
         };
         if !still_deleted(catalog, deleted).await? {

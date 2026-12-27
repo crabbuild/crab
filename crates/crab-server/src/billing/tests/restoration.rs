@@ -148,14 +148,21 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
     .fetch_one(&billing.pool)
     .await
     .unwrap();
-    let event =
-        |action| {
-            query_scalar::<_,Uuid>(
-        "SELECT event FROM crab_billing_repository_lifecycle WHERE repository=$1 AND action=$2",
-    ).bind(id).bind(action).fetch_one(&billing.pool)
-        };
-    let deleted = event("deleted").await.unwrap();
-    let resumed = event("restored").await.unwrap();
+    use crate::billing::lifecycle::Scope;
+    let events = billing
+        .lifecycle(Scope::Repository(organization, id))
+        .await
+        .unwrap();
+    let event = |action: &str| {
+        events
+            .rows
+            .iter()
+            .find(|r| r.action == action)
+            .unwrap()
+            .event
+    };
+    let deleted = event("deleted");
+    let resumed = event("restored");
     let bytes: i64 = query_scalar(
         "SELECT SUM(encoded_bytes)::bigint FROM crab_billing_payload_objects WHERE baseline=$1",
     )
@@ -183,12 +190,13 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
         .await
         .unwrap();
     for (event, at) in [(deleted, retired_at), (resumed, restored_at)] {
-        query("UPDATE crab_billing_repository_lifecycle SET recorded_at_ms=$2,observed_by_ms=$2+500 WHERE event=$1")
-            .bind(event)
-            .bind(at * 1000)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        let changed = crate::billing::write::<crate::cells::billing::lifecycle::Backdate>(
+            &billing.cells,
+            (event, at * 1000, 500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed.output, 1);
     }
     tx.commit().await.unwrap();
 
@@ -296,13 +304,25 @@ async fn deletion_replays_unprojected_git_and_assets_while_tombstoned() {
     let terminal: (Uuid, i64, i64) = query_as(
         "SELECT r.event,r.git_sequence,r.asset_sequence FROM crab_billing_repository_retirements r
          JOIN crab_billing_repository_inceptions i ON i.payload_baseline=r.payload_baseline
-         JOIN crab_billing_repository_lifecycle l ON l.event=r.event AND l.repository=i.repository
-         WHERE i.repository=$1 AND l.action='deleted'",
+         WHERE i.repository=$1",
     )
     .bind(id)
     .fetch_one(&billing.pool)
     .await
     .unwrap();
+    let events = billing
+        .lifecycle(crate::billing::lifecycle::Scope::Repository(
+            organization,
+            id,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        events
+            .rows
+            .iter()
+            .any(|r| r.action == "deleted" && r.event == terminal.0)
+    );
     assert_eq!((terminal.1, terminal.2), (1, 1));
 
     let replacement_id = replacement["id"].as_str().unwrap();

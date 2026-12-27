@@ -22,3 +22,5 @@ CREATE TABLE billing_catalog_projection (
     observed_ms INTEGER NOT NULL,
     PRIMARY KEY (organization,previous)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX billing_lifecycle_clock ON billing_lifecycle(repository,event,observed_ms)
+    WHERE action IN ('transferred_out','transferred_in');

@@ -53,10 +53,9 @@ pub(crate) struct Writer {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Change {
-    Start,
     Clear,
     Append(Vec<Interval>),
-    Publish(sources::Certificate),
+    Certify(sources::Certificate, Vec<(Uuid, i64)>),
 }
 
 pub(crate) struct Project;
@@ -72,28 +71,25 @@ impl Mutation for Project {
         (w, change): Self::Input,
     ) -> Result<MutationResult<bool>> {
         let args = [key(w.payer)?, Integer(w.period), key(w.id)?];
-        if matches!(change, Change::Start) {
-            let started=ctx.query("INSERT INTO billing_retention_windows(organization,period_start,writer)
-                VALUES(?,?,?) ON CONFLICT(organization,period_start) DO UPDATE SET writer=excluded.writer
-                WHERE proof IS NULL",&args)?;
-            return Ok(MutationResult::Success(started.rows_affected == 1));
-        }
         let rows=ctx.query("SELECT writer,proof FROM billing_retention_windows WHERE organization=? AND period_start=?",&args[..2])?;
         let Some([Blob(owner), proof]) = rows.rows.first().map(Vec::as_slice) else {
             return Err(Error::SchemaUnavailable);
         };
         if let Text(saved) = proof {
-            // SQL may have rolled back after the Cell committed. Only the
-            // same verified inventory may repair its period projection.
+            let Change::Certify(c, _) = &change else {
+                // Clear reserves false for more pages. A stale worker must stop.
+                return Err(Error::Invalid("retention window already certified"));
+            };
             return Ok(MutationResult::Success(
-                matches!(change,Change::Publish(ref c) if saved==&c.evidence_digest && c.organization==w.payer && c.period_start==w.period),
+                saved == &c.evidence_digest
+                    && c.organization == w.payer
+                    && c.period_start == w.period,
             ));
         }
         if owner != w.id.as_bytes() {
             return Err(Error::Invalid("superseded retention writer"));
         }
         match change {
-            Change::Start => return Err(Error::Invalid("invalid retention state")),
             Change::Clear => {
                 let removed = ctx.query(
                     "DELETE FROM billing_retained WHERE id IN (SELECT id FROM billing_retained
@@ -107,14 +103,11 @@ impl Mutation for Project {
                     insert(ctx, w.payer, Some(w.period), row)?;
                 }
             }
-            Change::Publish(c) => {
-                if c.organization != w.payer || c.period_start != w.period {
-                    return Err(Error::Invalid("wrong retention window"));
+            Change::Certify(c, clocks) => {
+                if !review::finish(ctx, w, &c, clocks)? {
+                    return Ok(MutationResult::Rejected(false));
                 }
-                let digest = c.evidence_digest.clone();
-                sources::record(ctx, "retention", c, false, false)?;
-                ctx.query("UPDATE billing_retention_windows SET proof=?3 WHERE organization=?1 AND period_start=?2",
-                    &[key(w.payer)?,Integer(w.period),Text(digest)])?;
+                publish(ctx, w, c)?;
             }
         }
         Ok(MutationResult::Success(true))
@@ -192,4 +185,17 @@ impl Read for Intervals {
             })
             .collect()
     }
+}
+
+fn publish(ctx: &Transaction<'_>, w: Writer, c: sources::Certificate) -> Result<()> {
+    if c.organization != w.payer || c.period_start != w.period {
+        return Err(Error::Invalid("wrong retention window"));
+    }
+    let digest = c.evidence_digest.clone();
+    sources::record(ctx, "retention", c, false, false)?;
+    ctx.query(
+        "UPDATE billing_retention_windows SET proof=?3 WHERE organization=?1 AND period_start=?2",
+        &[key(w.payer)?, Integer(w.period), Text(digest)],
+    )?;
+    Ok(())
 }

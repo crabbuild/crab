@@ -31,13 +31,10 @@ impl Billing {
         if !record.is_fresh_browser_reservation() {
             return Ok(());
         }
-        let active: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts
-                             WHERE organization=$1 AND activated_at IS NOT NULL)",
-        )
-        .bind(organization)
-        .fetch_one(&self.pool)
-        .await?;
+        let active = self
+            .account(organization)
+            .await?
+            .is_some_and(|a| a.activated_at.is_some());
         if !active {
             return Ok(());
         }

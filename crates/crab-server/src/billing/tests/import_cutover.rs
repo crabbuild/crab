@@ -135,18 +135,22 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
     );
     // A manifest accepted before the bounds migration still has to pass
     // the same observation check when the invoice worker sees it.
-    query(
-        "INSERT INTO crab_billing_storage_coverage
-           (organization,period_start,period_end,active_start,active_end,audit_digest,manifest)
-           VALUES ($1,$2,$3,$2,$3,repeat('a',64),$4::text::jsonb)",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .bind(previous.end)
-    .bind(impossible.to_string())
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::{meter, review};
+    let legacy = review::Review {
+        organization,
+        period: previous.start,
+        period_end: previous.end,
+        active_start: previous.start,
+        active_end: previous.end,
+        audit: "a".repeat(64),
+        manifest: impossible.clone(),
+        approved_ms: previous.end * 1000,
+        retry_ms: 0,
+        certified: false,
+    };
+    crate::billing::write::<meter::Import>(&billing.cells, meter::Page::FixtureStorage(legacy))
+        .await
+        .unwrap();
     assert!(matches!(
         billing.certify_storage_period().await,
         Err(super::super::Error::Reconcile)

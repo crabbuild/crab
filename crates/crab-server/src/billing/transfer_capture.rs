@@ -22,6 +22,7 @@ use super::{
     storage_coverage::has_origin_token,
 };
 
+use super::lifecycle::Scope;
 use crate::cells::billing::physical::{Completed, Phase, Target};
 
 impl Billing {
@@ -181,63 +182,94 @@ impl Billing {
     ) -> Result<(), Error> {
         // Only a complete outgoing audit through a newer catalog revision
         // proves that the original acceptance lost its conditional write.
-        let pending: Vec<(Uuid, Uuid, i64)> = query_as(
-            "SELECT event,repository,prepared_revision FROM crab_billing_repository_transfers t
-             WHERE source=ANY($1) AND prepared_revision<=$2 AND new_payload IS NULL
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle l
-                   WHERE (l.organization,l.repository,l.ownership_epoch)=(t.source,t.repository,t.outgoing_epoch)
-                     AND l.action='transferred_out')
-             ORDER BY prepared_revision,event LIMIT 64",
-        )
-        .bind(replayed)
-        .bind(i64::try_from(revision).map_err(|_| Error::Reconcile)?)
-        .fetch_all(&self.pool)
-        .await?;
-        for (event, repository, prepared) in pending {
-            check_cancel(&server.cancellation)?;
-            if u64::try_from(prepared).map_err(|_| Error::Reconcile)? == revision {
-                // On a quiet catalog, wait for the accepting handler to leave
-                // its lease and fence any delayed request at the same revision.
-                let Some(repo) = server.repositories.by_id(repository) else {
-                    continue;
-                };
-                let fenced = settings::with_ownership_lease(server, &repo, |cancel| async move {
-                    if cancel.is_cancelled() {
-                        return Ok(false);
-                    }
-                    catalog
-                        .fence_transfer(revision, repository, event)
-                        .await
-                        .map_err(crate::app::repository_access_error)
-                })
-                .await
-                .map_err(|error| Error::RootMutation(Box::new(error)))?;
-                if !fenced {
+        let mut cursor: Option<(i64, Uuid)> = None;
+        let mut remaining = 64;
+        let through = i64::try_from(revision).map_err(|_| Error::Reconcile)?;
+        loop {
+            let pending: Vec<(Uuid, Uuid, i64, Uuid, i64)> = query_as(
+                "SELECT event,repository,prepared_revision,source,outgoing_epoch
+                 FROM crab_billing_repository_transfers
+                 WHERE source=ANY($1) AND prepared_revision<=$2 AND new_payload IS NULL
+                   AND ($3::bigint IS NULL OR (prepared_revision,event)>($3,$4))
+                 ORDER BY prepared_revision,event LIMIT 64",
+            )
+            .bind(replayed)
+            .bind(through)
+            .bind(cursor.map(|(rev, _)| rev))
+            .bind(cursor.map(|(_, id)| id))
+            .fetch_all(&self.pool)
+            .await?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let last = pending.len() < 64;
+            // An accepted transfer can still be waiting for destination
+            // baselines. Page past it without issuing one Cell read per pin.
+            let epochs = pending
+                .iter()
+                .map(|&(_, repo, _, org, epoch)| (org, repo, epoch))
+                .collect();
+            let departed = self
+                .read::<crate::cells::billing::lifecycle::Departed>(epochs)
+                .await?;
+            for (event, repository, prepared, _, _) in pending {
+                cursor = Some((prepared, event));
+                check_cancel(&server.cancellation)?;
+                if departed.contains(&repository) {
                     continue;
                 }
-            }
+                if remaining == 0 {
+                    return Ok(());
+                }
+                remaining -= 1;
+                if prepared == through {
+                    // On a quiet catalog, wait for the accepting handler to leave
+                    // its lease and fence any delayed request at the same revision.
+                    let Some(repo) = server.repositories.by_id(repository) else {
+                        continue;
+                    };
+                    let fenced =
+                        settings::with_ownership_lease(server, &repo, |cancel| async move {
+                            if cancel.is_cancelled() {
+                                return Ok(false);
+                            }
+                            catalog
+                                .fence_transfer(revision, repository, event)
+                                .await
+                                .map_err(crate::app::repository_access_error)
+                        })
+                        .await
+                        .map_err(|error| Error::RootMutation(Box::new(error)))?;
+                    if !fenced {
+                        continue;
+                    }
+                }
 
-            let mut tx = self.pool.begin().await?;
-            let discarded: Option<(Uuid, i64,Uuid,i64)> = query_as(
-                "DELETE FROM crab_billing_repository_transfers
-                 WHERE event=$1 AND new_payload IS NULL RETURNING destination,placement_generation,source,outgoing_epoch",
-            )
-            .bind(event)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((destination, generation, organization, epoch)) = discarded {
-                let target = Target {
-                    organization,
-                    repository,
-                    generation,
-                    epoch,
-                };
-                self.transfer_claims(event, target, destination, Phase::Discard)
-                    .await?;
+                let mut tx = self.pool.begin().await?;
+                let discarded: Option<(Uuid, i64, Uuid, i64)> = query_as(
+                    "DELETE FROM crab_billing_repository_transfers
+                     WHERE event=$1 AND new_payload IS NULL
+                     RETURNING destination,placement_generation,source,outgoing_epoch",
+                )
+                .bind(event)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((destination, generation, organization, epoch)) = discarded {
+                    let target = Target {
+                        organization,
+                        repository,
+                        generation,
+                        epoch,
+                    };
+                    self.transfer_claims(event, target, destination, Phase::Discard)
+                        .await?;
+                }
+                tx.commit().await?;
             }
-            tx.commit().await?;
+            if last {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     pub(super) async fn complete_transfer(
@@ -266,17 +298,10 @@ impl Billing {
         let event = cutover.event;
         let row = query(
             "SELECT t.source,t.outgoing_epoch,t.old_payload,t.old_asset,t.git_sequence,t.root_record,t.root_etag,t.root_version,
-                    t.asset_sequence,t.asset_digest,t.new_payload
+                    t.asset_sequence,t.asset_digest,t.new_payload,t.prepared_revision
              FROM crab_billing_repository_transfers t
-             JOIN crab_billing_repository_lifecycle o ON
-               (o.event,o.organization,o.repository,o.ownership_epoch)=(t.event,t.source,t.repository,t.outgoing_epoch)
-             JOIN crab_billing_repository_lifecycle n ON
-               (n.event,n.organization,n.repository,n.ownership_epoch)=(t.event,t.destination,t.repository,t.incoming_epoch)
              WHERE (t.event,t.repository,t.destination,t.incoming_epoch,t.placement_generation,t.provider_namespace,t.prefix)
-                 = ($1,$2,$3,$4,$5,$6,$7)
-               AND o.action='transferred_out' AND n.action='transferred_in'
-               AND o.catalog_revision=t.prepared_revision+1
-               AND o.catalog_revision=n.catalog_revision AND o.recorded_at_ms=n.recorded_at_ms",
+                 = ($1,$2,$3,$4,$5,$6,$7)",
         ).bind(event).bind(record.id).bind(destination).bind(i64::from(cutover.epoch)).bind(generation)
          .bind(&catalog.root().provider_namespace).bind(layout.repo_prefix()).fetch_optional(&self.pool).await?;
         let Some(row) = row else {
@@ -289,6 +314,39 @@ impl Billing {
             generation,
             epoch: row.try_get("outgoing_epoch")?,
         };
+        let outgoing = self
+            .lifecycle(Scope::Epoch(source, record.id, target.epoch))
+            .await?;
+        let incoming = self
+            .lifecycle(Scope::Epoch(
+                destination,
+                record.id,
+                i64::from(cutover.epoch),
+            ))
+            .await?;
+        let revision = row
+            .try_get::<i64, _>("prepared_revision")?
+            .checked_add(1)
+            .ok_or(Error::Reconcile)?;
+        let matching = |r: &&crate::cells::billing::lifecycle::Record| {
+            r.event == event && r.revision == revision
+        };
+        let Some(sent) = outgoing
+            .rows
+            .iter()
+            .filter(matching)
+            .find(|r| r.action == "transferred_out")
+        else {
+            return Ok(false);
+        };
+        if !incoming
+            .rows
+            .iter()
+            .filter(matching)
+            .any(|r| r.action == "transferred_in" && r.recorded_at_ms == sent.recorded_at_ms)
+        {
+            return Ok(false);
+        }
         if row.try_get::<Option<Uuid>, _>("new_payload")?.is_some() {
             // A crash can leave the inventory committed before the source
             // release. Retry only that gap, avoiding a write every poll.
@@ -351,11 +409,18 @@ impl Billing {
                 .await?;
         let payload = Uuid::now_v7();
         let asset = Uuid::now_v7();
-        let retirement: Option<Uuid> = query_scalar(
-            "SELECT event FROM crab_billing_repository_lifecycle
-             WHERE organization=$1 AND repository=$2 AND ownership_epoch=$3 AND action IN ('deleted','transferred_out')
-             ORDER BY catalog_revision LIMIT 1",
-        ).bind(destination).bind(record.id).bind(i64::from(cutover.epoch)).fetch_optional(&mut *tx).await?;
+        let retirement = self
+            .lifecycle(Scope::Epoch(
+                destination,
+                record.id,
+                i64::from(cutover.epoch),
+            ))
+            .await?
+            .rows
+            .into_iter()
+            .filter(|r| r.outgoing())
+            .min_by_key(|r| r.revision)
+            .map(|r| r.event);
         query(
             "WITH payload AS (
                 INSERT INTO crab_billing_payload_baselines

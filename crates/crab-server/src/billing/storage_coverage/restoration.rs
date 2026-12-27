@@ -10,7 +10,7 @@ use super::{Error, Scope, Window};
 pub(super) struct Restoration {
     pub(super) event: Uuid,
     previous_epoch: i64,
-    committed_at_ms: i64,
+    pub(super) committed_at_ms: i64,
 }
 
 impl Restoration {
@@ -47,22 +47,14 @@ impl Restoration {
         previous: &Scope,
     ) -> Result<i64, Error> {
         let terminal = previous.retirement.as_ref().ok_or(Error::Reconcile)?;
-        let recorded: bool = query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM crab_billing_repository_lifecycle deleted
-                JOIN crab_billing_repository_lifecycle restored USING (organization,repository)
-                WHERE deleted.organization=$1 AND deleted.repository=$2
-                  AND deleted.ownership_epoch=$3 AND deleted.action='deleted' AND deleted.event=$4
-                  AND restored.ownership_epoch=$5 AND restored.action='restored' AND restored.event=$6
-                  AND restored.recorded_at_ms <= $7 AND deleted.catalog_revision < restored.catalog_revision
-                  AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle other
-                    WHERE other.organization=$1 AND other.repository=$2
-                      AND other.catalog_revision > deleted.catalog_revision
-                      AND other.catalog_revision < restored.catalog_revision))",
-        ).bind(window.payer).bind(scope.repository).bind(previous.ownership_epoch).bind(terminal.event)
-            .bind(scope.ownership_epoch).bind(self.event).bind(self.committed_at_ms)
-            .fetch_one(&mut *tx).await?;
-        if !recorded {
+        let (deleted, restored) = window
+            .history
+            .predecessor(scope.repository, scope.ownership_epoch, terminal.event)
+            .ok_or(Error::Reconcile)?;
+        if deleted.ownership_epoch != previous.ownership_epoch
+            || restored.event != self.event
+            || restored.recorded_at_ms > self.committed_at_ms
+        {
             return Err(Error::Reconcile);
         }
 

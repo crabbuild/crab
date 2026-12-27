@@ -380,6 +380,20 @@ impl Billing {
         Ok(billing)
     }
 
+    async fn payers(&self) -> Result<std::collections::HashSet<Uuid>, Error> {
+        let mut cursor = None;
+        let mut payers = std::collections::HashSet::new();
+        loop {
+            let page = self.read::<service::Payers>(cursor).await?;
+            cursor = page.last().copied();
+            let done = page.len() < crate::cells::billing::webhooks::PAGE;
+            payers.extend(page);
+            if done {
+                return Ok(payers);
+            }
+        }
+    }
+
     async fn account(&self, organization: Uuid) -> Result<Option<Account>, Error> {
         Ok(self
             .cells

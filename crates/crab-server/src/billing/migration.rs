@@ -290,6 +290,20 @@ impl Billing {
             (extract(epoch FROM protected_at)*1000000)::bigint,
             CASE WHEN expiry_retry_at='-infinity' THEN 0 ELSE ceil(extract(epoch FROM expiry_retry_at)*1000)::bigint END)::text
             FROM crab_billing_lfs_upload_protection ORDER BY repository,placement_generation,object_key",Page::Protections).await?;
+        self.import_rows("SELECT json_build_array(event,committed_at_ms)::text FROM crab_billing_repository_transfers
+            WHERE committed_at_ms IS NOT NULL ORDER BY event",Page::TransferClocks).await?;
+        // Each manifest can occupy the full management request allowance.
+        let mut reviews=sqlx_core::query_scalar::query_scalar::<_,String>(
+            "SELECT json_build_object('organization',organization,'period',period_start,'period_end',period_end,
+             'active_start',active_start,'active_end',active_end,'audit',audit_digest,'manifest',manifest,
+             'approved_ms',floor(extract(epoch FROM approved_at)*1000)::bigint,
+             'retry_ms',CASE WHEN retry_after='-infinity' THEN 0 ELSE ceil(extract(epoch FROM retry_after)*1000)::bigint END,
+             'certified',certified_at IS NOT NULL)::text FROM crab_billing_storage_coverage ORDER BY organization,period_start"
+        ).fetch(&self.pool);
+        while let Some(raw) = reviews.try_next().await? {
+            let r = serde_json::from_str(&raw).map_err(Error::MeterImport)?;
+            write::<meter::Import>(&self.cells, Page::StorageReviews(vec![r])).await?;
+        }
         write::<meter::Import>(&self.cells, Page::Finish).await?;
         Ok(())
     }

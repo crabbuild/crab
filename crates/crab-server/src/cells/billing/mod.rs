@@ -25,6 +25,7 @@ pub(crate) mod meter;
 pub(crate) mod payments;
 pub(crate) mod physical;
 pub(crate) mod retention;
+pub(crate) mod review;
 pub(crate) mod service;
 pub(crate) mod settlement;
 pub(crate) mod sources;
@@ -112,6 +113,7 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
         context.install_schema(include_str!("settlement.sql"))?;
         context.install_schema(include_str!("physical.sql"))?;
         context.install_schema(include_str!("lifecycle.sql"))?;
+        context.install_schema(include_str!("review.sql"))?;
     }
     Ok(())
 }
@@ -205,6 +207,12 @@ pub(in crate::cells) fn dispatch_read(
         physical::Balance::ID => invoke_read::<physical::Balance>(context, input),
         physical::Pending::ID => invoke_read::<physical::Pending>(context, input),
         physical::Held::ID => invoke_read::<physical::Held>(context, input),
+        review::Lookup::ID => invoke_read::<review::Lookup>(context, input),
+        review::Due::ID => invoke_read::<review::Due>(context, input),
+        service::Payers::ID => invoke_read::<service::Payers>(context, input),
+        lifecycle::List::ID => invoke_read::<lifecycle::List>(context, input),
+        lifecycle::Departed::ID => invoke_read::<lifecycle::Departed>(context, input),
+        lifecycle::Head::ID => invoke_read::<lifecycle::Head>(context, input),
         lifecycle::Replay::ID => invoke_read::<lifecycle::Replay>(context, input),
         settlement::Due::ID => invoke_read::<settlement::Due>(context, input),
         collection::Hold::ID => invoke_read::<collection::Hold>(context, input),
@@ -267,6 +275,10 @@ pub(in crate::cells) fn dispatch_mutation(
         physical::SetLimit::ID => invoke_mutation::<physical::SetLimit>(context, input),
         physical::Apply::ID => invoke_mutation::<physical::Apply>(context, input),
         physical::Transfer::ID => invoke_mutation::<physical::Transfer>(context, input),
+        #[cfg(test)]
+        lifecycle::Backdate::ID => invoke_mutation::<lifecycle::Backdate>(context, input),
+        review::Submit::ID => invoke_mutation::<review::Submit>(context, input),
+        review::Claim::ID => invoke_mutation::<review::Claim>(context, input),
         lifecycle::Advance::ID => invoke_mutation::<lifecycle::Advance>(context, input),
         meter::Import::ID => invoke_mutation::<meter::Import>(context, input),
         delivery_review::Approve::ID => invoke_mutation::<delivery_review::Approve>(context, input),

@@ -44,6 +44,7 @@ CREATE TABLE billing_storage_transfers (
     source BLOB NOT NULL REFERENCES billing_checkout(organization),
     destination BLOB NOT NULL REFERENCES billing_checkout(organization),
     epoch INTEGER NOT NULL,
+    committed_ms INTEGER,
     state TEXT NOT NULL CHECK(state IN ('prepared','completed','discarded')),
     CHECK(source<>destination)
 ) STRICT, WITHOUT ROWID;

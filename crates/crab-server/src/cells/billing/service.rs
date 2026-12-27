@@ -457,3 +457,24 @@ impl Read for Inspect {
         }
     }
 }
+
+pub(crate) struct Payers;
+
+impl Read for Payers {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 49;
+    type Input = Option<Uuid>;
+    type Output = Vec<Uuid>;
+
+    fn execute(ctx: &mut Transaction<'_>, after: Self::Input) -> Result<Self::Output> {
+        let lower = after
+            .map(key)
+            .transpose()?
+            .unwrap_or_else(|| Blob(Vec::new()));
+        ctx.query("SELECT organization FROM billing_checkout WHERE organization>? ORDER BY organization LIMIT ?",
+            &[lower,Integer(webhooks::PAGE as i64)])?.rows.into_iter().map(|row|match row.as_slice(){
+            [Blob(bytes)]=>Uuid::from_slice(bytes).map_err(|_|Error::SchemaUnavailable),
+            _=>Err(Error::SchemaUnavailable),
+        }).collect()
+    }
+}

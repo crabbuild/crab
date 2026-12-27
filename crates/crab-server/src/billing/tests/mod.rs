@@ -1150,7 +1150,7 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
     let manifest =
         serde_json::json!({"period_start":period.start,"audit_digest":audit,"scopes":scopes});
     billing
-        .save_storage_approval(payer, period, &audit, &manifest.to_string())
+        .save_storage_approval(payer, period, &audit, manifest, None)
         .await
         .unwrap();
     billing.certify_storage_period().await.unwrap();

@@ -550,7 +550,8 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
             Address,
             billing::{
                 checkout,
-                retention::{Change, Interval, Project, Writer},
+                retention::{Change, Interval, Project},
+                review, service,
             },
         },
         tests::http::Harness,
@@ -560,16 +561,9 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
     let cells = h.server.cells().unwrap();
     cells.initialize(Address::Billing).await.unwrap();
     let payer = Uuid::now_v7();
-    let month = Period::at(OffsetDateTime::now_utc()).unwrap();
-    let first = Writer {
-        payer,
-        period: month.start,
-        id: Uuid::now_v7(),
-    };
-    let next = Writer {
-        id: Uuid::now_v7(),
-        ..first
-    };
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let month =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
     let certificate = |digest: &str| crate::cells::billing::sources::Certificate {
         organization: payer,
         period_start: month.start,
@@ -593,25 +587,36 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
     write::<crate::cells::billing::payments::BindMerchant>(&cells, "acct_fixture".into())
         .await
         .unwrap();
-    write::<checkout::Import>(
-        &cells,
-        vec![(
-            checkout::Setup {
-                organization: payer,
-                actor: Uuid::now_v7(),
-                attempt: Uuid::now_v7(),
-                created: month.start,
-                customer: None,
-                session: None,
-                ready: false,
-            },
-            None,
-        )],
-    )
-    .await
-    .unwrap();
-    write::<Project>(&cells, (first, Change::Start))
+    let setup = checkout::Setup {
+        organization: payer,
+        actor: Uuid::now_v7(),
+        attempt: Uuid::now_v7(),
+        created: month.start,
+        customer: Some("cus_fixture".into()),
+        session: None,
+        ready: true,
+    };
+    let active = service::Legacy {
+        payer,
+        paid_ms: Some(month.start * 1000),
+        retry_ms: 0,
+        activated: Some(month.start),
+        cancel: None,
+        end: None,
+    };
+    write::<service::Fixture>(&cells, (setup, active))
         .await
+        .unwrap();
+    let submit = |audit: String, replace| {
+        let body = serde_json::json!({"period_start":month.start,"audit_digest":audit,"scopes":[]});
+        write::<review::Submit>(&cells, (payer, month.start, audit, body, replace))
+    };
+    let lookup = || cells.query::<review::Lookup>(Address::Billing, None, (payer, month.start));
+    submit("a".repeat(64), None).await.unwrap().output.unwrap();
+    let first = write::<review::Claim>(&cells, Uuid::now_v7())
+        .await
+        .unwrap()
+        .output
         .unwrap();
     write::<Project>(&cells, (first, Change::Append(vec![row(0, 7), row(2, 9)])))
         .await
@@ -620,11 +625,32 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
         .await
         .unwrap();
     assert!(!staged.1);
-    write::<Project>(&cells, (next, Change::Start))
+    let prior = lookup().await.unwrap().output.unwrap();
+    assert!(
+        submit("b".repeat(64), Some(prior.approved_ms - 1))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    submit("b".repeat(64), Some(prior.approved_ms))
         .await
+        .unwrap()
+        .output
         .unwrap();
     assert!(
-        write::<Project>(&cells, (first, Change::Publish(certificate("a"))))
+        !write::<Project>(&cells, (first, Change::Certify(certificate("a"), vec![])))
+            .await
+            .unwrap()
+            .output
+    );
+    let next = write::<review::Claim>(&cells, Uuid::now_v7())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(
+        write::<Project>(&cells, (first, Change::Certify(certificate("a"), vec![])))
             .await
             .is_err()
     );
@@ -645,7 +671,7 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
         ("0".into(), true)
     );
     assert!(
-        write::<Project>(&cells, (next, Change::Publish(certificate("d"))))
+        write::<Project>(&cells, (next, Change::Certify(certificate("d"), vec![])))
             .await
             .unwrap()
             .output
@@ -656,8 +682,14 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
             .unwrap(),
         ((133 * 7).to_string(), true)
     );
+    assert!(lookup().await.unwrap().output.unwrap().certified);
     assert!(
-        !write::<Project>(&cells, (first, Change::Publish(certificate("e"))))
+        write::<Project>(&cells, (first, Change::Clear))
+            .await
+            .is_err()
+    );
+    assert!(
+        !write::<Project>(&cells, (first, Change::Certify(certificate("e"), vec![])))
             .await
             .unwrap()
             .output
@@ -855,7 +887,7 @@ async fn custody_fences_shared_claims_and_replays_the_unprojected_audit_page() {
         billing::write,
         cells::billing::{
             checkout,
-            lifecycle::{Advance, Event, Replay},
+            lifecycle::{Advance, Event, Head, List, Replay, Scope},
             physical::{Apply, Balance, Change, Outcome, Phase, SetLimit, Target, Transfer},
             service,
         },
@@ -940,11 +972,58 @@ async fn custody_fences_shared_claims_and_replays_the_unprojected_audit_page() {
         )
     };
     let observed = advance().await.unwrap().output.unwrap();
-    assert!(advance().await.unwrap().output.is_none());
-    let second = write::<Advance>(&cells, (source, "next".into(), "later".into(), Vec::new()))
+    let candidates = vec![
+        (source, target.repository, 1),
+        (source, sibling.repository, 1),
+    ];
+    let departed = cells
+        .query::<crate::cells::billing::lifecycle::Departed>(Address::Billing, None, candidates)
         .await
-        .unwrap();
+        .unwrap()
+        .output;
+    assert_eq!(departed, vec![target.repository]);
+    assert!(advance().await.unwrap().output.is_none());
+    let affected = (2..=141).map(|epoch| (target.repository, epoch)).collect();
+    let change = Event {
+        action: "deleted".into(),
+        event: Uuid::now_v7(),
+        revision: 2,
+        recorded_ms: 2000,
+        affected,
+    };
+    let second = write::<Advance>(
+        &cells,
+        (source, "next".into(), "later".into(), vec![change]),
+    )
+    .await
+    .unwrap();
     assert!(second.output.is_some());
+    assert_eq!(
+        cells
+            .query::<Head>(Address::Billing, None, source)
+            .await
+            .unwrap()
+            .output,
+        "later"
+    );
+    let list = |cursor| cells.query::<List>(Address::Billing, None, (Scope::Payer(source), cursor));
+    let first = list(None).await.unwrap().output;
+    let last = first.rows.last().unwrap();
+    let second = list(Some((
+        last.repository,
+        last.ownership_epoch,
+        last.action.clone(),
+    )))
+    .await
+    .unwrap()
+    .output;
+    assert_eq!(first.cursor, second.cursor);
+    let epochs = first
+        .rows
+        .iter()
+        .chain(&second.rows)
+        .map(|e| e.ownership_epoch);
+    assert!(epochs.eq(1..=141));
     let replay = cells
         .query::<Replay>(Address::Billing, None, (source, "{}".into()))
         .await

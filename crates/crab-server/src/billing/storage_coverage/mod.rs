@@ -20,6 +20,7 @@ use crate::{
 use super::{Billing, Error, assets::matches_placement, rating::Period};
 
 mod restoration;
+use crate::cells::billing::review;
 use restoration::Restoration;
 
 const SOURCE_CLOCK_BOUNDS: &str = include_str!("source_clock_bounds.sql");
@@ -89,8 +90,10 @@ pub(crate) struct Coverage {
 }
 
 struct Window {
+    history: super::lifecycle::History,
+    transfers: Vec<(Uuid, i64)>,
     cells: std::sync::Arc<CellClient>,
-    writer: Option<Writer>,
+    writer: Writer,
     payer: Uuid,
     start: i64,
     end: i64,
@@ -134,29 +137,28 @@ impl Billing {
         for scope in &mut approval.scopes {
             scope.asset_clocks.sort_by_key(|clock| clock.sequence);
         }
-        let manifest = serde_json::to_string(&approval).map_err(Error::StorageManifest)?;
-        let prior: Option<bool> = query_scalar(
-            "SELECT audit_digest=$3 AND manifest=$4::text::jsonb FROM crab_billing_storage_coverage
-             WHERE organization=$1 AND period_start=$2",
-        )
-        .bind(organization)
-        .bind(period.start)
-        .bind(&approval.audit_digest)
-        .bind(&manifest)
-        .fetch_optional(&self.pool)
-        .await?;
-        if prior == Some(true) {
-            return self
-                .storage_coverage(organization, period.start)
-                .await?
-                .ok_or(Error::Reconcile);
+        let manifest = serde_json::to_value(&approval).map_err(Error::StorageManifest)?;
+        let prior = self
+            .read::<review::Lookup>((organization, period.start))
+            .await?;
+        if let Some(r) = prior.as_ref()
+            && r.audit == approval.audit_digest
+            && r.manifest == manifest
+        {
+            return Ok(Coverage {
+                period_start: r.period,
+                active_start: r.active_start,
+                active_end: r.active_end,
+                audit_digest: approval.audit_digest,
+                certified: r.certified,
+            });
         }
-        let past_end: bool =
-            query_scalar("SELECT $1::bigint <= EXTRACT(epoch FROM clock_timestamp())")
-                .bind(period.end)
-                .fetch_one(&self.pool)
-                .await?;
-        if !past_end {
+        if prior.as_ref().is_some_and(|r| r.certified)
+            || self
+                .account(organization)
+                .await?
+                .is_none_or(|a| a.observed_at < period.end)
+        {
             return Err(Error::Conflict);
         }
         let catalog = server.catalog().ok_or(Error::Reconcile)?;
@@ -212,8 +214,14 @@ impl Billing {
         if latest.version != document.version {
             return Err(Error::Conflict);
         }
-        self.save_storage_approval(organization, period, &approval.audit_digest, &manifest)
-            .await
+        self.save_storage_approval(
+            organization,
+            period,
+            &approval.audit_digest,
+            manifest,
+            prior,
+        )
+        .await
     }
 
     async fn verify_live_cut(&self, server: &Server, scope: &Scope) -> Result<(), Error> {
@@ -255,58 +263,36 @@ impl Billing {
         payer: Uuid,
         period: Period,
         audit: &str,
-        manifest: &str,
+        offered: serde_json::Value,
+        prior: Option<review::Review>,
     ) -> Result<Coverage, Error> {
-        let mut tx = self.pool.begin().await?;
-        // Serialize approvals while allowing the certificate insert to check its
-        // account foreign key before it releases the existing coverage row.
-        let active: Option<(i64, i64)> = query_as(
-            "SELECT GREATEST(activated_at,$2), LEAST(COALESCE(cancellation_at,$3),$3)
-             FROM crab_billing_accounts WHERE organization=$1 AND payment_ready AND activated_at IS NOT NULL
-               AND $3 <= EXTRACT(epoch FROM clock_timestamp()) FOR NO KEY UPDATE",
-        )
-        .bind(payer).bind(period.start).bind(period.end)
-        .fetch_optional(&mut *tx).await?;
-        let (active_start, active_end) = active.ok_or(Error::Conflict)?;
-        if active_start >= active_end {
-            return Err(Error::Conflict);
-        }
-        let prior: Option<(bool, bool, bool, String)> = query_as(
-            "SELECT (period_end,active_start,active_end)=($3,$4,$5),
-                    audit_digest=$6 AND manifest=$7::text::jsonb, certified_at IS NOT NULL, manifest::text
-             FROM crab_billing_storage_coverage WHERE organization=$1 AND period_start=$2 FOR UPDATE",
-        )
-        .bind(payer).bind(period.start).bind(period.end).bind(active_start).bind(active_end)
-        .bind(audit).bind(manifest).fetch_optional(&mut *tx).await?;
-        let certified = if let Some((true, true, certified, _)) = &prior {
-            *certified
-        } else {
-            if let Some((same_window, _, certified, previous)) = &prior {
-                // A pre-migration audit or conflicting transfer clock can leave a
-                // pending row that now fails certification. Only that row can be corrected.
-                if !*same_window
-                    || *certified
-                    || source_clocks_fit(&mut tx, payer, previous).await?
-                {
-                    return Err(Error::Conflict);
-                }
-            }
-            if !source_clocks_fit(&mut tx, payer, manifest).await? {
+        let mut replace = None;
+        let history = self
+            .lifecycle(super::lifecycle::Scope::Payer(payer))
+            .await?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        if let Some(r) = prior {
+            if r.certified
+                || source_clocks_fit(&mut tx, payer, &r.manifest.to_string(), &history).await?
+            {
                 return Err(Error::Conflict);
             }
-            query(
-                "INSERT INTO crab_billing_storage_coverage
-                     (organization, period_start, period_end, active_start, active_end, audit_digest, manifest)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7::text::jsonb)
-                 ON CONFLICT (organization,period_start) DO UPDATE SET
-                    audit_digest=EXCLUDED.audit_digest, manifest=EXCLUDED.manifest,
-                    approved_at=EXCLUDED.approved_at, retry_after=EXCLUDED.retry_after",
-            )
-            .bind(payer).bind(period.start).bind(period.end).bind(active_start).bind(active_end)
-            .bind(audit).bind(manifest).execute(&mut *tx).await?;
-            false
-        };
+            replace = Some(r.approved_ms);
+        }
+        if !source_clocks_fit(&mut tx, payer, &offered.to_string(), &history).await? {
+            return Err(Error::Conflict);
+        }
         tx.commit().await?;
+        let (active_start, active_end, certified) = super::write::<review::Submit>(
+            &self.cells,
+            (payer, period.start, audit.to_owned(), offered, replace),
+        )
+        .await?
+        .output
+        .ok_or(Error::Conflict)?;
         Ok(Coverage {
             period_start: period.start,
             active_start,
@@ -321,82 +307,65 @@ impl Billing {
         payer: Uuid,
         start: i64,
     ) -> Result<Option<Coverage>, Error> {
-        let saved: Option<(i64, i64, String, bool)> = query_as(
-            "SELECT active_start, active_end, audit_digest, certified_at IS NOT NULL
-             FROM crab_billing_storage_coverage WHERE organization=$1 AND period_start=$2",
-        )
-        .bind(payer)
-        .bind(start)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(saved.map(
-            |(active_start, active_end, audit_digest, certified)| Coverage {
-                period_start: start,
-                active_start,
-                active_end,
-                audit_digest,
-                certified,
-            },
-        ))
+        Ok(self
+            .read::<review::Lookup>((payer, start))
+            .await?
+            .map(|r| Coverage {
+                period_start: r.period,
+                active_start: r.active_start,
+                active_end: r.active_end,
+                audit_digest: r.audit,
+                certified: r.certified,
+            }))
     }
 
     pub(super) async fn certify_storage_period(&self) -> Result<(), Error> {
-        let next: Option<(Uuid, i64)> = query_as(
-            "UPDATE crab_billing_storage_coverage r SET retry_after=clock_timestamp()+interval '1 minute'
-             WHERE (r.organization,r.period_start) = (
-                 SELECT organization,period_start FROM crab_billing_storage_coverage
-                 WHERE certified_at IS NULL AND retry_after <= clock_timestamp()
-                 ORDER BY retry_after,period_start,organization LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING r.organization,r.period_start",
-        ).fetch_optional(&self.pool).await?;
-        let Some((organization, month)) = next else {
+        if !self.read::<review::Due>(()).await? {
             return Ok(());
-        };
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
-            .await?;
-        type PeriodApproval = (Uuid, i64, i64, i64, i64, i64, String, String);
-        let candidate: Option<PeriodApproval> = query_as(
-            "SELECT r.organization, r.period_start, r.period_end, r.active_start, r.active_end,
-                    floor(EXTRACT(epoch FROM r.approved_at)*1000)::bigint, r.audit_digest, r.manifest::text
-             FROM crab_billing_storage_coverage r JOIN crab_billing_accounts a USING (organization)
-             WHERE r.organization=$1 AND r.period_start=$2 AND r.certified_at IS NULL
-               AND a.payment_ready AND a.activated_at IS NOT NULL
-               AND r.active_start=GREATEST(a.activated_at,r.period_start)
-               AND r.active_end=LEAST(COALESCE(a.cancellation_at,r.period_end),r.period_end)
-             FOR UPDATE OF r SKIP LOCKED",
-        ).bind(organization).bind(month).fetch_optional(&mut *tx).await?;
-        let Some((payer, start, end, active_start, active_end, observed, audit, body)) = candidate
+        }
+        let Some(writer) = super::write::<review::Claim>(&self.cells, Uuid::now_v7())
+            .await?
+            .output
         else {
             return Ok(());
         };
+        let payer = writer.payer;
+        let start = writer.period;
+        let r = self
+            .read::<review::Lookup>((payer, start))
+            .await?
+            .ok_or(Error::Reconcile)?;
+        let (end, active_start, active_end, observed, audit) = (
+            r.period_end,
+            r.active_start,
+            r.active_end,
+            r.approved_ms,
+            r.audit,
+        );
+        let body = r.manifest.to_string();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
         let manifest: Approval = serde_json::from_str(&body).map_err(Error::StorageManifest)?;
         if manifest.period_start != start || manifest.audit_digest != audit {
             return Err(Error::Reconcile);
         }
-        if !source_clocks_fit(&mut tx, payer, &body).await? {
+        let history = self
+            .lifecycle(super::lifecycle::Scope::Payer(payer))
+            .await?;
+        if !source_clocks_fit(&mut tx, payer, &body, &history).await? {
             return Err(Error::Reconcile);
         }
-        // The review row lock serializes jobs. A generation also fences
-        // delayed Cell commands from a worker whose transaction was lost.
-        let writer = Writer {
-            payer,
-            period: start,
-            id: Uuid::now_v7(),
-        };
-        let staging = super::write::<Project>(&self.cells, (writer, Change::Start))
+        while !super::write::<Project>(&self.cells, (writer, Change::Clear))
             .await?
-            .output;
-        if staging {
-            while !super::write::<Project>(&self.cells, (writer, Change::Clear))
-                .await?
-                .output
-            {}
-        }
-        let window = Window {
+            .output
+        {}
+        let mut window = Window {
+            history,
+            transfers: Vec::new(),
             cells: self.cells.clone(),
-            writer: staging.then_some(writer),
+            writer,
             payer,
             start: active_start,
             end: active_end,
@@ -408,16 +377,16 @@ impl Billing {
             proof.update(&number.to_be_bytes());
         }
         proof.update(body.as_bytes());
-        verify_lifecycle_inventory(&mut tx, &window, &manifest.scopes).await?;
+        verify_lifecycle_inventory(&window, &manifest.scopes)?;
         for scope in &manifest.scopes {
-            project_scope(&mut tx, &window, scope, &manifest.scopes, &mut proof).await?;
+            project_scope(&mut tx, &mut window, scope, &manifest.scopes, &mut proof).await?;
         }
         let (quantity, consistent) = super::close::retained_total(
             &self.cells,
             payer,
             active_start,
             active_end,
-            window.writer.map(|w| w.id),
+            Some(window.writer.id),
         )
         .await?;
         if !consistent {
@@ -432,21 +401,13 @@ impl Billing {
             quantity,
             evidence_digest: proof.finalize().to_hex().to_string(),
         };
-        if !super::write::<Project>(&self.cells, (writer, Change::Publish(c)))
+        tx.commit().await?;
+        if !super::write::<Project>(&self.cells, (writer, Change::Certify(c, window.transfers)))
             .await?
             .output
         {
             return Err(Error::Reconcile);
         }
-        query(
-            "UPDATE crab_billing_storage_coverage SET certified_at=clock_timestamp()
-               WHERE organization=$1 AND period_start=$2",
-        )
-        .bind(payer)
-        .bind(start)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         Ok(())
     }
 }
@@ -487,7 +448,39 @@ async fn source_clocks_fit(
     connection: &mut PgConnection,
     payer: Uuid,
     body: &str,
+    history: &super::lifecycle::History,
 ) -> Result<bool, Error> {
+    // An older rejected review can be corrected only if its original
+    // immutable observations no longer substantiate every offered clock.
+    let Ok(manifest) = serde_json::from_str::<Approval>(body) else {
+        return Ok(false);
+    };
+    for scope in &manifest.scopes {
+        let records = history.epoch(scope.repository, scope.ownership_epoch);
+        let witnessed = |id: Uuid, at: i64, action: Option<&str>| {
+            records.iter().any(|r| {
+                r.event == id
+                    && r.committed_ms.is_none_or(|ms| ms == at)
+                    && action.map_or_else(|| r.outgoing(), |a| r.action == a)
+                    && (r.recorded_at_ms..=r.observed_by_ms).contains(&at)
+            })
+        };
+        if scope
+            .retirement
+            .as_ref()
+            .is_some_and(|c| !witnessed(c.event, c.committed_at_ms, None))
+            || scope
+                .transfer
+                .as_ref()
+                .is_some_and(|c| !witnessed(c.event, c.committed_at_ms, Some("transferred_in")))
+            || scope
+                .restoration
+                .as_ref()
+                .is_some_and(|c| !witnessed(c.event, c.committed_at_ms, Some("restored")))
+        {
+            return Ok(false);
+        }
+    }
     Ok(query_scalar(SOURCE_CLOCK_BOUNDS)
         .bind(payer)
         .bind(body)
@@ -495,21 +488,15 @@ async fn source_clocks_fit(
         .await?)
 }
 
-async fn verify_lifecycle_inventory(
-    tx: &mut PgConnection,
-    window: &Window,
-    scopes: &[Scope],
-) -> Result<(), Error> {
-    let changes: Vec<(Uuid, i64, Uuid, String)> = query_as(
-        "SELECT repository, ownership_epoch, event, action FROM crab_billing_repository_lifecycle
-         WHERE organization=$1 AND recorded_at_ms >= $2 AND recorded_at_ms <= $3",
-    )
-    .bind(window.payer)
-    .bind(window.start * 1000)
-    .bind(window.approved_at_ms)
-    .fetch_all(tx)
-    .await?;
-    for (repository, epoch, event, action) in changes {
+fn verify_lifecycle_inventory(window: &Window, scopes: &[Scope]) -> Result<(), Error> {
+    for change in &window.history.rows {
+        if !(window.start * 1000..=window.approved_at_ms).contains(&change.recorded_at_ms) {
+            continue;
+        }
+        let repository = change.repository;
+        let epoch = change.ownership_epoch;
+        let event = change.event;
+        let action = &change.action;
         if !scopes.iter().any(|scope| {
             scope.repository == repository
                 && scope.ownership_epoch == epoch
@@ -537,7 +524,7 @@ async fn verify_lifecycle_inventory(
 
 async fn project_scope(
     tx: &mut PgConnection,
-    window: &Window,
+    window: &mut Window,
     scope: &Scope,
     scopes: &[Scope],
     proof: &mut blake3::Hasher,
@@ -589,13 +576,15 @@ async fn project_scope(
     else {
         return Err(Error::Reconcile);
     };
+    let events = window
+        .history
+        .epoch(scope.repository, scope.ownership_epoch);
     let finish = if let Some(retired) = &scope.retirement {
-        let transferred: Option<bool> = query_scalar(
-            "SELECT action='transferred_out' FROM crab_billing_repository_lifecycle WHERE organization=$1 AND repository=$2
-               AND ownership_epoch=$3 AND event=$4 AND action IN ('deleted','transferred_out')",
-        ).bind(window.payer).bind(scope.repository).bind(scope.ownership_epoch).bind(retired.event)
-          .fetch_optional(&mut *tx).await?;
-        let transferred = transferred.ok_or(Error::Reconcile)?;
+        let exit = events
+            .iter()
+            .find(|r| r.event == retired.event && r.outgoing())
+            .ok_or(Error::Reconcile)?;
+        let transferred = exit.action == "transferred_out";
         if retired.committed_at_ms > window.approved_at_ms || retired.committed_at_ms <= 0 {
             return Err(Error::Reconcile);
         }
@@ -606,18 +595,10 @@ async fn project_scope(
     } else {
         // A later deletion may be projected after this review, but a scope
         // already retired before approval requires an exact terminal witness.
-        let retired_earlier: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle
-             WHERE organization=$1 AND repository=$2 AND ownership_epoch=$3
-               AND action IN ('deleted','transferred_out') AND recorded_at_ms <= $4)",
-        )
-        .bind(window.payer)
-        .bind(scope.repository)
-        .bind(scope.ownership_epoch)
-        .bind(window.approved_at_ms)
-        .fetch_one(&mut *tx)
-        .await?;
-        if retired_earlier {
+        if events
+            .iter()
+            .any(|r| r.outgoing() && r.recorded_at_ms <= window.approved_at_ms)
+        {
             return Err(Error::Reconcile);
         }
         window.approved_at_ms
@@ -700,7 +681,7 @@ async fn project_scope(
 
 async fn verify_transfer_clock(
     tx: &mut PgConnection,
-    window: &Window,
+    window: &mut Window,
     scope: &Scope,
     cut: &OwnershipCut,
     incoming: bool,
@@ -708,24 +689,22 @@ async fn verify_transfer_clock(
     // Both payers must use the same qualified boundary. Only period
     // certification commits it, so a failed audit cannot freeze the clock.
     let recorded = query(
-        "UPDATE crab_billing_repository_transfers t SET committed_at_ms=$6
-         FROM crab_billing_repository_lifecycle l
+        "SELECT 1 FROM crab_billing_repository_transfers t
          WHERE t.event=$1 AND t.repository=$2 AND t.new_payload IS NOT NULL AND t.new_asset IS NOT NULL
-           AND l.event=t.event AND l.organization=$3 AND l.repository=t.repository AND l.ownership_epoch=$4
-           AND l.recorded_at_ms <= $6 AND $6 <= $7 AND $6 > 0
-           AND (t.committed_at_ms IS NULL OR t.committed_at_ms=$6)
+           AND $6::bigint <= $7::bigint AND $6 > 0
            AND (
-             ($5 AND l.action='transferred_in'
+             ($5
                 AND (t.destination,t.incoming_epoch,t.new_payload,t.new_asset)=($3,$4,$8,$9))
-             OR (NOT $5 AND l.action='transferred_out'
+             OR (NOT $5
                 AND (t.source,t.outgoing_epoch,t.old_payload,t.old_asset)=($3,$4,$8,$9))
            )",
     ).bind(cut.event).bind(scope.repository).bind(window.payer).bind(scope.ownership_epoch).bind(incoming)
      .bind(cut.committed_at_ms).bind(window.approved_at_ms).bind(scope.payload_baseline).bind(scope.asset_baseline)
-     .execute(tx).await?;
-    if recorded.rows_affected() != 1 {
+     .fetch_optional(tx).await?;
+    if recorded.is_none() {
         return Err(Error::Reconcile);
     }
+    window.transfers.push((cut.event, cut.committed_at_ms));
     Ok(())
 }
 
@@ -926,9 +905,8 @@ async fn project_intervals(
                 source_digest: identity,
             });
         }
-        if let Some(writer) = window.writer
-            && !intervals.is_empty()
-            && !super::write::<Project>(&window.cells, (writer, Change::Append(intervals)))
+        if !intervals.is_empty()
+            && !super::write::<Project>(&window.cells, (window.writer, Change::Append(intervals)))
                 .await?
                 .output
         {

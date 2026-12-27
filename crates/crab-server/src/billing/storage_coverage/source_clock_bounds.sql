@@ -5,18 +5,6 @@ WITH scopes AS MATERIALIZED (
         payload_baseline uuid, asset_baseline uuid, asset_clocks jsonb,
         retirement jsonb, restoration jsonb, transfer jsonb, import_committed_at_ms bigint
     )
-), catalog_cuts AS (
-    SELECT scope.repository, scope.ownership_epoch, cut.event, cut.committed_at_ms, offered.actions
-    FROM scopes scope
-    CROSS JOIN LATERAL (
-        VALUES (scope.retirement, ARRAY['deleted','transferred_out']),
-               (scope.restoration, ARRAY['restored']),
-               (scope.transfer, ARRAY['transferred_in'])
-    ) AS offered(evidence, actions)
-    CROSS JOIN LATERAL jsonb_to_record(COALESCE(offered.evidence,'{}'::jsonb)) AS cut(
-        event uuid, committed_at_ms bigint
-    )
-    WHERE offered.evidence IS NOT NULL
 )
 SELECT NOT EXISTS (
     SELECT 1 FROM scopes scope
@@ -28,26 +16,6 @@ SELECT NOT EXISTS (
         WHERE (receipt.repository,receipt.sequence,receipt.digest) =
                   (scope.repository,clock.sequence,clock.receipt_digest)
           AND clock.committed_at_ms BETWEEN (receipt.receipt->>'recorded_at_ms')::bigint AND receipt.observed_by_ms
-    )
-) AND NOT EXISTS (
-    SELECT 1 FROM catalog_cuts cut
-    WHERE NOT EXISTS (
-        SELECT 1 FROM crab_billing_repository_lifecycle lifecycle
-        WHERE (lifecycle.organization,lifecycle.repository,lifecycle.ownership_epoch,lifecycle.event) =
-                  ($1,cut.repository,cut.ownership_epoch,cut.event)
-          AND lifecycle.action = ANY(cut.actions)
-          AND cut.committed_at_ms BETWEEN lifecycle.recorded_at_ms AND lifecycle.observed_by_ms
-          AND NOT EXISTS (
-              SELECT 1 FROM crab_billing_repository_lifecycle other
-              WHERE (other.repository,other.event) = (lifecycle.repository,lifecycle.event)
-                AND other.action IN ('transferred_out','transferred_in')
-                AND cut.committed_at_ms > other.observed_by_ms
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM crab_billing_repository_transfers transfer
-              WHERE (transfer.repository,transfer.event) = (lifecycle.repository,lifecycle.event)
-                AND transfer.committed_at_ms <> cut.committed_at_ms
-          )
     )
 ) AND NOT EXISTS (
     SELECT 1 FROM scopes scope

@@ -125,8 +125,12 @@ impl Billing {
             return Ok(None);
         };
         let (snapshot, _) = catalog.load_snapshot().await.map_err(Error::AssetCatalog)?;
-        let head = serde_json::to_string(&snapshot.organization_audit_start(organization))
-            .map_err(Error::LifecycleEncoding)?;
+        let history = self
+            .lifecycle(super::lifecycle::Scope::Payer(organization))
+            .await?;
+        if !history.caught_up(snapshot.organization_audit_start(organization))? {
+            return Ok(None);
+        }
         let mut ids = Vec::new();
         let mut epochs = Vec::new();
         let mut placements = Vec::new();
@@ -163,7 +167,8 @@ impl Billing {
             .bind(&epochs)
             .bind(&placements)
             .bind(&prefixes)
-            .bind(head)
+            .bind(&history.cursor)
+            .bind(history.encoded()?)
             .fetch_one(&mut *tx)
             .await;
         match total {

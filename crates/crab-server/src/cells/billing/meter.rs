@@ -238,6 +238,10 @@ pub(crate) enum Page {
     Reviews(Vec<delivery_review::Window>),
     Frozen(Vec<(Uuid, i64)>),
     Protections(Vec<(Uuid, i64, String, i64, i64)>),
+    StorageReviews(Vec<review::Review>),
+    TransferClocks(Vec<(Uuid, i64)>),
+    #[cfg(test)]
+    FixtureStorage(review::Review),
     Claims(Vec<physical::Claim>),
     Limits(Vec<(Uuid, Option<i64>, i64)>),
     Transfers(Vec<(Uuid, Uuid, i64, Uuid, Uuid, i64, String)>),
@@ -260,7 +264,10 @@ impl Mutation for Import {
 
     fn execute(ctx: &mut Transaction<'_>, page: Page) -> Result<MutationResult<()>> {
         #[cfg(test)]
-        let fixture = matches!(&page, Page::Fixture(_) | Page::FixtureSources(_));
+        let fixture = matches!(
+            &page,
+            Page::Fixture(_) | Page::FixtureSources(_) | Page::FixtureStorage(_)
+        );
         #[cfg(not(test))]
         let fixture = false;
         if !fixture
@@ -362,6 +369,20 @@ impl Mutation for Import {
                 for (repo, generation, k, at, retry) in rows {
                     ctx.query("INSERT INTO billing_lfs_protection(repository,generation,object_key,protected_us,retry_ms)
                     VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",&[key(repo)?,Integer(generation),Text(k),Integer(at),Integer(retry)])?;
+                }
+            }
+            Page::StorageReviews(rows) => {
+                for r in rows {
+                    review::insert(ctx, r)?;
+                }
+            }
+            #[cfg(test)]
+            Page::FixtureStorage(r) => review::insert(ctx, r)?,
+            Page::TransferClocks(rows) => {
+                for (event, ms) in rows {
+                    if !review::bind_clock(ctx, event, ms)? {
+                        return Err(Error::Invalid("inconsistent transfer clock"));
+                    }
                 }
             }
             Page::Claims(rows) => {

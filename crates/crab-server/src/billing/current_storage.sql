@@ -3,10 +3,10 @@ WITH live AS (
         AS live(repository,ownership_epoch,placement_generation,prefix)
 ), lifecycle AS (
     SELECT l.repository,l.ownership_epoch,l.event,l.action,
-           COALESCE(t.committed_at_ms,l.recorded_at_ms) / 1000 AS seconds
-    FROM crab_billing_repository_lifecycle l
-    LEFT JOIN crab_billing_repository_transfers t USING (event,repository)
-    WHERE l.organization=$1
+           COALESCE(l.committed_ms,l.recorded_at_ms) / 1000 AS seconds
+    FROM jsonb_to_recordset($10::text::jsonb) AS l(
+        repository uuid,ownership_epoch bigint,event uuid,action text,recorded_at_ms bigint,committed_ms bigint
+    )
 ), scopes AS (
     SELECT p.repository,p.ownership_epoch,p.placement_generation,p.provider_namespace,p.prefix,
            p.id AS payload,p.source_sequence,p.projected_step,p.projected_sequence,p.projected_root_digest,
@@ -44,9 +44,7 @@ WITH live AS (
       AND p.source_sequence IS NOT NULL AND p.projected_step IS NOT NULL
       AND (exit.seconds IS NULL OR exit.seconds>$2)
 ), covers_inventory AS (
-    SELECT COALESCE((SELECT COALESCE(cursor::jsonb->'applied','null') FROM crab_billing_catalog_cursors WHERE organization=$1), 'null')=$9::text::jsonb
-        AND NOT EXISTS (SELECT 1 FROM crab_billing_catalog_cursors WHERE organization=$1
-            AND NULLIF(cursor::jsonb->'window','null') IS NOT NULL)
+    SELECT COALESCE((SELECT cursor FROM crab_billing_catalog_cursors WHERE organization=$1),'{}')=$9
         AND NOT EXISTS (
             SELECT 1 FROM live WHERE NOT EXISTS (
                 SELECT 1 FROM scopes s WHERE (s.repository,s.ownership_epoch,s.placement_generation,s.prefix) =

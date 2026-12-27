@@ -432,13 +432,13 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     .await
     .unwrap();
     assert_eq!(changed.rows_affected(), 2);
-    query("UPDATE crab_billing_repository_lifecycle SET recorded_at_ms=$2,
-             observed_by_ms=$2+CASE WHEN action='transferred_in' THEN 2000 ELSE 1000 END WHERE event=$1")
-        .bind(event)
-        .bind(cut * 1000)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    let changed = crate::billing::write::<crate::cells::billing::lifecycle::Backdate>(
+        &billing.cells,
+        (event, cut * 1000, 1000),
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.output, 2);
     tx.commit().await.unwrap();
     // Reuse measured bytes and placement evidence at the fixture's backdated cut.
     use crate::cells::billing::meter;

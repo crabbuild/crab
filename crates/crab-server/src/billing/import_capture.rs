@@ -38,9 +38,10 @@ impl Billing {
         else {
             return Ok(false);
         };
-        let active: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts WHERE organization=$1 AND activated_at IS NOT NULL)",
-        ).bind(organization).fetch_one(&self.pool).await?;
+        let active = self
+            .account(organization)
+            .await?
+            .is_some_and(|a| a.activated_at.is_some());
         if !active || record.application == RepositoryApplicationState::CellReady {
             return Ok(false);
         }

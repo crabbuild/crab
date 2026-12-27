@@ -584,8 +584,8 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
     };
     use crate::cells::billing::{
         delivery_review,
-        retention::{Change, Project, Writer},
-        service,
+        retention::{Change, Project},
+        review, service,
         sources::Certificate,
     };
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
@@ -614,11 +614,18 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
     );
     delivery_coverage::certify(&cells).await.unwrap();
     assert!(close::seal(&cells).await.unwrap().is_none());
-    let writer = Writer {
-        payer: organization,
-        period: prior.start,
-        id: Uuid::now_v7(),
-    };
+    let audit = "c".repeat(64);
+    let manifest = serde_json::json!({"period_start":prior.start,"audit_digest":audit,"scopes":[]});
+    write::<review::Submit>(&cells, (organization, prior.start, audit, manifest, None))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let writer = write::<review::Claim>(&cells, Uuid::now_v7())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
     let storage = Certificate {
         organization,
         period_start: prior.start,
@@ -628,12 +635,12 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
         quantity: "0".into(),
         evidence_digest: "c".repeat(64),
     };
-    write::<Project>(&cells, (writer, Change::Start))
-        .await
-        .unwrap();
-    write::<Project>(&cells, (writer, Change::Publish(storage)))
-        .await
-        .unwrap();
+    assert!(
+        write::<Project>(&cells, (writer, Change::Certify(storage, vec![])))
+            .await
+            .unwrap()
+            .output
+    );
     let mut close = close::seal(&cells).await.unwrap().unwrap();
     let attempts = close.load_seal(&cells).await.unwrap();
     stripe.lose_reply_for(format!("{}-draft", intent(organization, prior.start)));

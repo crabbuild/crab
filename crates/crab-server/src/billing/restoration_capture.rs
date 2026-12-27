@@ -41,13 +41,10 @@ impl Billing {
         {
             return Ok(());
         }
-        let enrolled: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts
-                            WHERE organization=$1 AND activated_at IS NOT NULL)",
-        )
-        .bind(restore.organization)
-        .fetch_one(&self.pool)
-        .await?;
+        let enrolled = self
+            .account(restore.organization)
+            .await?
+            .is_some_and(|a| a.activated_at.is_some());
         if !enrolled {
             return Ok(());
         }
@@ -80,19 +77,16 @@ impl Billing {
             let prefix = layout.repo_prefix();
             let mut tx = self.pool.begin().await?;
             lock_lifecycle(organization, &mut tx).await?;
-            let deleted: Option<Uuid> = query_scalar(
-                "SELECT event FROM crab_billing_repository_lifecycle
-                 WHERE organization=$1 AND repository=$2 AND ownership_epoch < $3 AND action='deleted'
-                   AND recorded_at_ms=$4
-                 ORDER BY catalog_revision DESC LIMIT 1",
-            )
-            .bind(organization)
-            .bind(repository)
-            .bind(epoch)
-            .bind(i64::try_from(entry.deleted_at_ms / 1000 * 1000).map_err(|_| Error::Reconcile)?)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let event = deleted.ok_or(Error::Reconcile)?;
+            let history = self
+                .lifecycle(super::lifecycle::Scope::Repository(
+                    organization,
+                    repository,
+                ))
+                .await?;
+            let event = history
+                .deletion(epoch, entry.deleted_at_ms)?
+                .ok_or(Error::Reconcile)?
+                .event;
             let existing: bool = query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM crab_billing_restoration_captures r
                     JOIN crab_billing_payload_baselines p ON p.id=r.payload_baseline
@@ -231,27 +225,23 @@ impl Billing {
         else {
             return Ok(true);
         };
-        let old: Option<(i64, Uuid, Uuid)> = query_as(
-            "SELECT deleted.ownership_epoch,p.id,a.id FROM crab_billing_repository_lifecycle deleted
-             JOIN crab_billing_repository_lifecycle restored USING (organization,repository)
-             JOIN crab_billing_payload_baselines p ON
-               (p.repository,p.organization,p.ownership_epoch,p.retirement_event)=
-               (deleted.repository,deleted.organization,deleted.ownership_epoch,deleted.event)
-             JOIN crab_billing_asset_baselines a ON
-               (a.repository,a.organization,a.ownership_epoch,a.placement_generation,a.provider_namespace,a.prefix,a.retirement_event)=
-               (p.repository,p.organization,p.ownership_epoch,p.placement_generation,p.provider_namespace,p.prefix,p.retirement_event)
-             WHERE deleted.repository=$1 AND deleted.organization=$2 AND deleted.event=$3
-               AND deleted.action='deleted' AND restored.action='restored' AND restored.ownership_epoch=$4
+        let history = self
+            .lifecycle(super::lifecycle::Scope::Repository(organization, record.id))
+            .await?;
+        let Some((deleted, _)) = history.predecessor(record.id, epoch, event) else {
+            return Ok(false);
+        };
+        let outgoing_epoch = deleted.ownership_epoch;
+        let old:Option<(Uuid,Uuid)>=query_as(
+            "SELECT p.id,a.id FROM crab_billing_payload_baselines p
+             JOIN crab_billing_asset_baselines a USING
+                 (repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,retirement_event)
+             WHERE p.repository=$1 AND p.organization=$2 AND p.retirement_event=$3 AND p.ownership_epoch=$4
                AND p.placement_generation=$5 AND p.provider_namespace=$6 AND p.prefix=$7
-               AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL
-               AND deleted.catalog_revision<restored.catalog_revision
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle other
-                   WHERE other.organization=$2 AND other.repository=$1
-                     AND other.catalog_revision>deleted.catalog_revision
-                     AND other.catalog_revision<restored.catalog_revision)",
-        ).bind(record.id).bind(organization).bind(event).bind(epoch).bind(generation)
+               AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL",
+        ).bind(record.id).bind(organization).bind(event).bind(outgoing_epoch).bind(generation)
          .bind(&catalog.root().provider_namespace).bind(layout.repo_prefix()).fetch_optional(&self.pool).await?;
-        let Some((outgoing_epoch, old_payload, old_asset)) = old else {
+        let Some((old_payload, old_asset)) = old else {
             return Ok(false);
         };
         let root = RootSnapshot::from_provider_observation(

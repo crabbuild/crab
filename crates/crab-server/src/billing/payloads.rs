@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use crab_metadata::capsule_protocol::{
     HistorySegment, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, PackSourceDescriptor,
@@ -53,12 +49,7 @@ impl Billing {
     }
 
     pub(crate) async fn capture_payloads(&self, server: &Server) -> Result<(), Error> {
-        let accounts: HashSet<Uuid> =
-            query_scalar("SELECT organization FROM crab_billing_accounts")
-                .fetch_all(&self.pool)
-                .await?
-                .into_iter()
-                .collect();
+        let accounts = self.payers().await?;
         if accounts.is_empty() {
             return Ok(());
         }
@@ -112,17 +103,19 @@ impl Billing {
         let Some(organization) = repository.owning_organization() else {
             return Ok(());
         };
-        let enrolled: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts WHERE organization = $1)
-              AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle
-                               WHERE organization = $1 AND repository = $2 AND ownership_epoch = $3 AND action IN ('deleted','transferred_out'))",
-        )
-        .bind(organization)
-        .bind(repository.id)
-        .bind(i64::from(repository.ownership_epoch))
-        .fetch_one(&self.pool)
-        .await?;
-        if !enrolled {
+        let current = super::lifecycle::Scope::Epoch(
+            organization,
+            repository.id,
+            i64::from(repository.ownership_epoch),
+        );
+        if self.account(organization).await?.is_none()
+            || self
+                .lifecycle(current)
+                .await?
+                .rows
+                .iter()
+                .any(|r| r.outgoing())
+        {
             return Ok(());
         }
         let _permit = tokio::select! {
@@ -235,6 +228,15 @@ impl Billing {
         let epoch = i64::from(binding.ownership_epoch);
         let mut tx = self.pool.begin().await?;
         super::lifecycle::lock_lifecycle(organization, &mut tx).await?;
+        if self
+            .lifecycle(current)
+            .await?
+            .rows
+            .iter()
+            .any(|r| r.outgoing() || r.action == "transferred_in")
+        {
+            return Err(Error::Reconcile);
+        }
         let proposed = Uuid::now_v7();
         let baseline: Option<(Uuid, i32, bool)> = query_as(
             "INSERT INTO crab_billing_payload_baselines AS saved
@@ -242,11 +244,6 @@ impl Billing {
                  prefix, root_digest, view_digest, source_sequence, root_record, frontier_digest)
              SELECT $1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::bigint,
                     $6::text, $7::text, $8::text, $9::text, $10::bigint, $11::bytea, $12::text
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM crab_billing_repository_lifecycle
-                 WHERE organization = $3 AND repository = $2 AND ownership_epoch = $4
-                   AND action IN ('deleted','transferred_out','transferred_in')
-             )
              ON CONFLICT (repository) WHERE retirement_event IS NULL AND source_sequence IS NOT NULL
              DO UPDATE SET repository = EXCLUDED.repository
              WHERE (saved.organization, saved.ownership_epoch, saved.placement_generation,

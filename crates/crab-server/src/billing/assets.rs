@@ -41,11 +41,7 @@ impl Billing {
 
     pub(crate) async fn capture_assets(&self, server: &Server) -> Result<(), Error> {
         let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
-        let accounts = query_scalar::<_, Uuid>("SELECT organization FROM crab_billing_accounts")
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
+        let accounts = self.payers().await?;
         if accounts.is_empty() {
             return Ok(());
         }
@@ -244,11 +240,14 @@ impl Billing {
             } else {
                 // The receiver must start from its pinned handoff even when
                 // writes have already advanced both native positions.
-                let transfer: bool = query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle
-                       WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND action='transferred_in')",
-                ).bind(repository.id).bind(organization).bind(epoch).fetch_one(&self.pool).await?;
-                if transfer {
+                let scope = super::lifecycle::Scope::Epoch(organization, repository.id, epoch);
+                if self
+                    .lifecycle(scope)
+                    .await?
+                    .rows
+                    .iter()
+                    .any(|r| r.action == "transferred_in")
+                {
                     return Ok(());
                 }
                 (Uuid::now_v7(), None, None)
@@ -309,6 +308,16 @@ impl Billing {
             let mut tx = self.pool.begin().await?;
             if previous.is_none() {
                 super::lifecycle::lock_lifecycle(organization, &mut tx).await?;
+                let scope = super::lifecycle::Scope::Epoch(organization, repository.id, epoch);
+                if self
+                    .lifecycle(scope)
+                    .await?
+                    .rows
+                    .iter()
+                    .any(|r| r.outgoing() || r.action == "transferred_in")
+                {
+                    return Ok(());
+                }
             }
             let changed = if let Some(previous) = previous {
                 query(
@@ -326,11 +335,7 @@ impl Billing {
                      SELECT $1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::bigint,
                          $6::text, $7::text, $8::bigint, $9::text, $10::text,
                          CASE WHEN $10::text IS NULL THEN statement_timestamp() END
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM crab_billing_repository_lifecycle
-                         WHERE organization = $3 AND repository = $2 AND ownership_epoch = $4
-                           AND action IN ('deleted','transferred_out','transferred_in')
-                     ) ON CONFLICT DO NOTHING",
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(id).bind(repository.id).bind(organization).bind(epoch).bind(generation).bind(provider)
                 .bind(prefix).bind(sequence).bind(digest).bind(next.as_deref())

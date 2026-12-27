@@ -979,6 +979,14 @@ before catalog publication. Verified receiver inventory permits release of
 the sender’s claims. Recovery of a rejected transfer requires proof that the
 catalog write can no longer succeed.
 
+[Storage approvals](../src/cells/billing/review.rs) are imported one
+manifest at a time. Cellar assigns a writer to each due month and retries
+after one minute. A replacement must identify the same pending approval
+whose clocks failed verification. The worker checks asset and Git evidence
+against the inventory snapshot. Cellar commits both payers’ transfer time,
+the retention certificate and the approval status together. A superseded
+writer cannot publish its interval pages.
+
 A worker claims one webhook event for five minutes. Failed reconciliation
 retries after one minute. Duplicate events preserve the original deadline.
 
