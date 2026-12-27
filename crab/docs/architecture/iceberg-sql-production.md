@@ -1,6 +1,6 @@
 # Production plan for server-side SQL in Crab Tables
 
-**Status — implementation proposal.** Baseline `0e36518a7` on the Iceberg
+**Status — first implementation in progress.** Baseline `0e36518a7` on the Iceberg
 development branch. Server SQL remains in preview. New endpoints, records,
 limits and service objectives below are proposed until demonstrated on a
 recorded deployment.
@@ -39,7 +39,17 @@ for execution modes that pass its correctness and resource tests. Keep
 writes, cross-repository joins, arbitrary functions, JDBC/ODBC and shared
 result caching outside this release. A compute grant conveys no write access.
 
-### Current constraints
+### First increment
+
+The [native worker preview](iceberg-query.md#native-worker-preview) tracks
+the implemented subset. SQL-G adds bounded exit reasons and phase timings.
+SQL-A covers opt-in local restart through maintenance. SQL-B separates
+displaced results from recent history within a second bounded window.
+SQL-C reserves interactive capacity. SQL-D versions child startup. SQL-E
+reuses surviving peers across waves of pending slots. SQL-F adds integer
+column averages. All release gates below remain open.
+
+### Constraints at the baseline
 
 | Path | Existing behavior | User-visible consequence |
 | --- | --- | --- |
@@ -524,7 +534,7 @@ restore and a tagged replay after compaction.
 
 ### G1. Classify failures before introducing retries
 
-The current child returns exit code 2 for errors and suppresses stderr.
+At the baseline the child returned exit code 2 for errors and suppressed stderr.
 Replace the generic error with a small versioned error frame carrying a
 bounded code, phase and optional numeric limit. Classify signals and
 missing frames in the parent. Keep raw engine messages, SQL literals,

@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
-    scan_plan::{BOUNDS, DONE, Operation, ScanPlan},
+    scan_plan::{BOUNDS, DONE, Operation, ScanPlan, WORKER_HELLO, WorkerFailure},
     scheduler,
     snapshot::{Bound, InputScan, Pinned},
 };
@@ -35,6 +35,7 @@ use crate::{
     app,
     auth::Principal,
     cells::repository::iceberg_query::{Action, Attempt, Change, Input, Job, Outcome, Part},
+    metrics::SqlPhase,
     repository::Repository,
     server::Server,
 };
@@ -171,6 +172,13 @@ async fn submit(
     request.tables()?;
     let account = blake3::hash(&super::tree::canonical(&(&actor.issuer, &actor.subject))?);
     let submission = crate::cells::repository::iceberg_history::Submission {
+        restart: (background && recover).then(|| {
+            crate::cells::repository::iceberg_query::Restart {
+                actor: actor.clone(),
+                ownership: repository.ownership_epoch,
+                placement: repository.identity.placement_generation(),
+            }
+        }),
         owner: history::owner(&repository, &actor)?,
         statement_hash: blake3::hash(request.sql.as_bytes()).to_hex().to_string(),
         statement: if recover {
@@ -213,10 +221,16 @@ async fn submit(
         request: request.request_id,
         lease: Uuid::now_v7(),
     };
+    let queued = std::time::Instant::now();
     let ticket = server
         .iceberg
         .coordinators
-        .enter(account, repository.organization)?;
+        .enter(account, repository.organization)
+        .inspect_err(|_| {
+            server
+                .metrics
+                .record_sql(SqlPhase::Admission, false, queued.elapsed())
+        })?;
     let comparison = comparison
         .map(|spec| {
             server.iceberg.comparisons.register(
@@ -231,10 +245,14 @@ async fn submit(
         || server.cancellation.child_token(),
         |c| c.stop.child_token(),
     );
-    let (permit, bulk) = tokio::select! {
-        _ = cancel.cancelled() => return Err(busy()),
-        result = ticket.acquire(&server, background) => result?,
+    let admission = tokio::select! {
+        _ = cancel.cancelled() => Err(busy()),
+        result = ticket.acquire(&server, background) => result,
     };
+    server
+        .metrics
+        .record_sql(SqlPhase::Admission, admission.is_ok(), queued.elapsed());
+    let (permit, bulk, class) = admission?;
     ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
@@ -249,6 +267,7 @@ async fn submit(
     let task = server.receives.spawn(timing::scope(started, async move {
         Phase::Admit.end();
         let _bulk = bulk;
+        let _class = class;
         let deadline = request.deadline();
         let candidate = tokio::select! {
             _ = cancel.cancelled() => return Err(busy()),
@@ -498,6 +517,7 @@ async fn run(
     lease: Attempt,
     resume: Option<Job>,
 ) -> Result<(String, String, Vec<u8>), CatalogError> {
+    let started = std::time::Instant::now();
     let commit = reader.commit();
     let result = tokio::select! {
         biased;
@@ -519,7 +539,12 @@ async fn run(
     };
     // A decoder may pull another group until the worker finishes. Drop
     // the read pin only after the worker exits or is cancelled.
-    let (rows, bytes) = reader.finish(result).await?;
+    let output = reader.finish(result).await;
+    catalog
+        .server
+        .metrics
+        .record_sql(SqlPhase::Execution, output.is_ok(), started.elapsed());
+    let (rows, bytes) = output?;
     let inputs = request
         .inputs
         .iter()
@@ -544,37 +569,56 @@ pub(super) async fn persisted(
     repo: &Arc<Repository>,
     job: &Job,
 ) -> Result<(Catalog, Request), CatalogError> {
+    let catalog = restore_catalog(
+        server,
+        repo,
+        &job.actor,
+        job.ownership,
+        job.placement,
+        &job.commit,
+    )
+    .await?;
+    let mut request: Request = serde_json::from_str(&job.request).map_err(|_| busy())?;
+    request.background = job.background;
+    Ok((catalog, request))
+}
+
+async fn restore_catalog(
+    server: &Arc<Server>,
+    repo: &Arc<Repository>,
+    identity: &crate::auth::Identity,
+    ownership: u32,
+    placement: u64,
+    commit: &str,
+) -> Result<Catalog, CatalogError> {
     if server.s3.is_none()
-        || repo.ownership_epoch != job.ownership
-        || repo.identity.placement_generation() != job.placement
+        || repo.ownership_epoch != ownership
+        || repo.identity.placement_generation() != placement
     {
         return Err(busy());
     }
     // Peer and recovery work must recheck the durable grant without borrowing
     // the scheduling browser session or the maintenance worker's write ceiling.
-    let actor = Principal::table_query(repo.id, job.actor.clone());
+    let actor = Principal::table_query(repo.id, identity.clone());
     let principal = access::require(server, repo, &actor).await?;
-    let mut request: Request = serde_json::from_str(&job.request).map_err(|_| busy())?;
-    request.background = job.background;
-    Ok((
-        Catalog {
-            server: server.clone(),
-            repository: repo.clone(),
-            principal,
-            reference: job.commit.clone(),
-        },
-        request,
-    ))
+    Ok(Catalog {
+        server: server.clone(),
+        repository: repo.clone(),
+        principal,
+        reference: commit.to_owned(),
+    })
 }
 
 pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, request: Uuid) {
     if server.iceberg.pressure.stalled()
-        || server.iceberg.fleet.is_none()
         || !server.accepts_new_cells()
         || !scheduler::has_capacity(server)
     {
         return;
     }
+    let Ok(_class) = server.iceberg.background.clone().try_acquire_owned() else {
+        return;
+    };
     let Ok(_permit) = server.iceberg.queries.clone().try_acquire_owned() else {
         return;
     };
@@ -585,15 +629,46 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         request,
         lease: Uuid::now_v7(),
     };
-    let (job, background) = match change(server, repo, lease, Action::Resume).await {
-        Ok(Outcome::Resumed(job)) => (job, false),
-        Ok(Outcome::RecoverBackground(job)) => (job, true),
-        _ => return,
+    let started = std::time::Instant::now();
+    let Ok(outcome) = change(server, repo, lease, Action::Resume).await else {
+        return;
     };
+    let background = !matches!(outcome, Outcome::Resumed(_));
     let result = async {
-        let (catalog, request) = persisted(server, repo, &job).await?;
+        let (catalog, request, resume, deadline) = match outcome {
+            Outcome::Restart {
+                scope,
+                commit,
+                statement,
+                remaining_ms,
+            } => {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
+                let catalog = restore_catalog(
+                    server,
+                    repo,
+                    &scope.actor,
+                    scope.ownership,
+                    scope.placement,
+                    &commit,
+                )
+                .await?;
+                let mut input: Request = serde_json::from_str(&statement).map_err(|_| busy())?;
+                if input.request_id != request {
+                    return Err(CatalogError::Internal(
+                        "SQL restart binding mismatch".into(),
+                    ));
+                }
+                input.background = true;
+                (catalog, input, None, deadline)
+            }
+            Outcome::Resumed(job) | Outcome::RecoverBackground(job) => {
+                let (catalog, input) = persisted(server, repo, &job).await?;
+                let deadline = input.deadline();
+                (catalog, input, Some(job), deadline)
+            }
+            _ => return Ok(None),
+        };
         let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
-        let deadline = request.deadline();
         let output = run(
             &catalog,
             reader,
@@ -601,13 +676,18 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
             &server.cancellation,
             deadline,
             lease,
-            Some(job),
+            resume,
         )
         .await?;
         authorize(&catalog).await?;
-        Ok(output)
+        Ok(Some(output))
     }
     .await;
+    let result = match result {
+        Ok(None) => return,
+        Ok(Some(output)) => Ok(output),
+        Err(error) => Err(error),
+    };
     let action = match &result {
         Err(CatalogError::Unavailable(_)) => Action::Defer,
         _ if background => Action::Finish {
@@ -618,6 +698,11 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         Err(_) => Action::Release,
     };
     let finished = change(server, repo, lease, action).await;
+    server.metrics.record_sql(
+        SqlPhase::Recovery,
+        result.is_ok() && finished.is_ok(),
+        started.elapsed(),
+    );
     tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && finished.is_ok(),
         deferred=matches!(result, Err(CatalogError::Unavailable(_))) && finished.is_ok(), "Iceberg query recovery");
 }
@@ -758,10 +843,10 @@ impl Worker {
             .create(super::scan_plan::SPILL_BYTES, &server.cancellation)
             .await
             .map_err(|_| busy())?;
-        Self::spawn(Some(scratch))
+        Self::spawn(Some(scratch)).await
     }
 
-    pub(crate) fn spawn(
+    pub(crate) async fn spawn(
         scratch: Option<crate::local_disk::StagingDirectory>,
     ) -> Result<Self, CatalogError> {
         #[cfg(test)]
@@ -791,7 +876,17 @@ impl Worker {
                 busy()
             })?;
         let stdin = child.stdin.take().ok_or_else(busy)?;
-        let stdout = child.stdout.take().ok_or_else(busy)?;
+        let mut stdout = child.stdout.take().ok_or_else(busy)?;
+        let mut hello = [0; WORKER_HELLO.len()];
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_exact(&mut hello))
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        if &hello != WORKER_HELLO {
+            return Err(CatalogError::Unavailable(
+                "Incompatible SQL worker protocol".into(),
+            ));
+        }
         Ok(Self {
             child,
             stdin,
@@ -809,13 +904,26 @@ impl Worker {
     }
 
     async fn exit(&mut self) -> Result<(), CatalogError> {
-        match self.child.wait().await.map_err(|_| busy())?.code() {
-            Some(0) => Ok(()),
-            Some(2) => Err(CatalogError::BadRequest(
-                "Unsupported SQL, table projection or query limit exceeded".into(),
-            )),
-            _ => Err(busy()),
+        let status = self.child.wait().await.map_err(|_| busy())?;
+        if status.success() {
+            return Ok(());
         }
+        let failures = [
+            WorkerFailure::UnsupportedSql,
+            WorkerFailure::ResultLimit,
+            WorkerFailure::ResourceLimit,
+            WorkerFailure::SpillLimit,
+            WorkerFailure::ExecutionFailed,
+        ];
+        if let Some(reason) = failures
+            .into_iter()
+            .find(|reason| status.code() == Some(*reason as i32))
+        {
+            tracing::debug!(?reason, "SQL worker rejected execution");
+            return Err(CatalogError::Worker(reason));
+        }
+        tracing::warn!(%status, "SQL worker exited unexpectedly");
+        Err(CatalogError::Unavailable("SQL worker was lost".into()))
     }
 
     pub(super) async fn plans(&mut self) -> Result<Vec<ScanPlan>, CatalogError> {
@@ -953,7 +1061,11 @@ impl Worker {
     }
 
     pub(super) async fn control(&mut self, expected: u8) -> Result<(), CatalogError> {
-        if self.stdout.read_u8().await.map_err(|_| busy())? != expected {
+        let Ok(control) = self.stdout.read_u8().await else {
+            self.exit().await?;
+            return Err(busy());
+        };
+        if control != expected {
             return Err(busy());
         }
         Ok(())

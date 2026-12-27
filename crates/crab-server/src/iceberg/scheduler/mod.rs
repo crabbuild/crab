@@ -401,6 +401,28 @@ async fn run_remote(
     checkpoint(&catalog, task, &job, &bytes, metrics).await
 }
 
+// A persisted plan can outlive the fleet that sized it. Reuse a peer
+// only after its previous dispatch succeeds, at most one RPC per slot.
+async fn assign_pending<F: Future<Output = bool>>(
+    pending: &[usize],
+    workers: usize,
+    send: impl Fn(usize, usize) -> F,
+) -> Vec<bool> {
+    let mut available: Vec<_> = (0..workers).collect();
+    let mut replies = Vec::with_capacity(pending.len());
+    while !available.is_empty() && replies.len() < pending.len() {
+        let wave = pending[replies.len()..].iter().zip(&available);
+        let results = join_all(wave.map(|(&slot, &peer)| send(slot, peer))).await;
+        available = available
+            .into_iter()
+            .zip(&results)
+            .filter_map(|(peer, &ok)| ok.then_some(peer))
+            .collect();
+        replies.extend(results);
+    }
+    replies
+}
+
 async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page>) -> bool {
     let Ok(authority) = peer.address.parse::<axum::http::uri::Authority>() else {
         return false;
@@ -462,6 +484,11 @@ async fn receive(
         .map_err(|_| busy())?;
         let (task, page): (Task, Option<Page>) =
             serde_json::from_slice(&bytes).map_err(|_| busy())?;
+        let _class = task
+            .background
+            .then(|| server.iceberg.background.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| busy())?;
         let deadline = start + remote_time(page.as_ref(), task.background);
         tokio::time::timeout_at(deadline, run_remote(server.clone(), task, page))
             .await
@@ -674,14 +701,16 @@ impl Assignment<'_, '_> {
             // Compact the pending list before assigning peers. A recovered slot
             // must not strand a healthy peer while another slot is outstanding.
             let pending: Vec<_> = (1..partitions).filter(|&i| !reused[i]).collect();
-            let peers = join_all(pending.iter().zip(self.peers).map(|(&i, peer)| {
-                dispatch(
-                    self.fleet,
-                    peer,
-                    task(i),
-                    if stage == 0 { self.pages.get(i) } else { None },
-                )
-            }));
+            let peers = assign_pending(&pending, self.peers.len(), |i, peer| async move {
+                has_capacity(&self.catalog.server)
+                    && dispatch(
+                        self.fleet,
+                        &self.peers[peer],
+                        task(i),
+                        if stage == 0 { self.pages.get(i) } else { None },
+                    )
+                    .await
+            });
             let owner = async {
                 if reused[0] {
                     drop(initial.take());

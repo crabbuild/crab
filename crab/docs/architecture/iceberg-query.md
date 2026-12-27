@@ -17,8 +17,9 @@ Follow [one query](#one-query-from-http-to-results), then compare the
 ## Native worker preview
 
 Deploy one `crab-server` executable. The server starts a copy of itself as
-an isolated worker for each SQL execution. Both use the same protocol by
-construction. No extra build feature or worker service is required.
+an isolated worker for each SQL execution. The parent waits up to five seconds
+for the child’s versioned greeting before sending SQL or schemas.
+No extra build feature or worker service is required.
 Use a dedicated qualification deployment with authentication and S3 enabled.
 Server SQL requires a browser session, current table read access and S3 access.
 
@@ -137,18 +138,24 @@ result has already rotated out. Start a new request for a fresh execution.
   compute and repository access. An inaccessible or rotated result returns
   404 to an otherwise authorized reader. Removing compute blocks both reads.
 - Results over 64 KiB get status `result_too_large` with the measured size.
-  Foreground output stays ephemeral. An admission evicts the oldest inactive
-  entry and deletes its result atomically when full. Idle repositories keep
-  these records indefinitely. This window cannot serve as a compliance log.
-- A lost local attempt becomes interrupted after its lease. Once a distributed
-  plan is registered, a replacement coordinator can finish under a new lease
-  and publish to the original ID. The receipt outlives the 15-minute retry
-  window by one lease for recovery. Shutdown can cancel a running attempt.
+  Foreground output stays ephemeral. When the history window fills, admission
+  removes the oldest inactive entry and its saved SQL. The last 24 displaced
+  background results remain addressable by ID for up to 24 hours from
+  completion. The deadline limits reads of displaced results only. Cleanup
+  happens on replacement, so idle repositories can retain bytes indefinitely.
+- With both `background=true` and `recover=true`, the maintenance pass can
+  reclaim a lost local attempt after lease expiry. It checks the original
+  actor’s grant and repository generations and reopens the bound commit
+  within the remaining execution and retry windows. A missing pin can still
+  prevent recovery. Without saved SQL a lost local attempt is interrupted.
+  Once registered, a distributed plan replaces this restart path. The new
+  owner publishes to the original run ID. Shutdown can cancel running work.
 
 For a single local query, admission and completion still use two Cell mutations.
-Each touches one metadata page. Completion adds at most one encoded result
-document. The per-repository live result budget is 1.5 MiB raw or about 2 MiB
-base64 plus a metadata document bounded by 128 KiB. Recovery adds one
+Each touches the recent metadata page. Displacing a saved result can also
+read and update one delivery page and delete one old payload. Completion
+adds at most one encoded result document. The two windows together hold up
+to 3 MiB raw or about 4 MiB base64 plus two metadata pages of at most 128 KiB each. Recovery adds one
 document per opted-in run, up to 64 KiB encoded or 1.5 MiB per repository.
 It is written on admission and deleted with the receipt. A statement list
 reads one extra Cell document per matching recoverable run, at most 24.
@@ -265,6 +272,8 @@ on the deployment and compaction schedule.
   the smaller of CPU job credits and half the effective memory divided
   by 640 MiB, clamped to one through four slots. With enough credits,
   2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
+  On multi-slot hosts background execution and recovery share a quota of
+  one fewer slot. A single-slot host shares its worker across classes.
   Each replica admits up to eight coordinators including waiters, two
   per account and three per organization across repositories. Accepted
   contenders have 12 seconds total to wait for coordination pressure
@@ -278,13 +287,17 @@ on the deployment and compaction schedule.
   a successor or deliver output. A retry with changed inputs returns 409.
 - The [worker](../../../crates/crab-server/src/sql_worker/mod.rs)
   accepts one read-only SELECT with comparisons, IN, BETWEEN, null tests,
-  inner joins, grouping, count, sum, min, max, ordering and limit. No table functions,
+  inner joins, grouping, count, sum, min, max, integer column averages,
+  ordering and limit. No table functions,
   external scans, writes or scalar subqueries. It applies delete masks
   before SQL. It binds flat columns by Parquet field ID, preserves stored
   nulls and supplies initial defaults for absent fields. Ungrouped integer
   [sums](../../../crates/crab-server/src/sql_worker/sum.rs) reduce
   typed Arrow buffers into 128-bit totals without a decimal array per batch.
-  Empty and all-null inputs return null. Grouped and distinct sums keep
+  Non-distinct integer `AVG` tracks a 128-bit sum and a non-null count,
+  returning Float64. Global averages run locally. Grouped exchanges send
+  rows to the key owner. Empty and all-null inputs return null.
+  Grouped and distinct sums keep
   DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
 - Each input can span more than 16 MiB of data. Admission now charges
   [selected ranges](#range-planning) and rows. DataFusion receives a
@@ -298,6 +311,15 @@ on the deployment and compaction schedule.
   projections and omitted identity partition fields.
 
 ### Diagnosing slow SQL
+
+Use the `crab_iceberg_sql_phase_seconds` histogram to compare admission,
+execution and recovery. The `phase` and `outcome` labels distinguish failed
+attempts from successful ones. Recovery includes execution time.
+Worker exit codes map to fixed HTTP `error.reason` values for foreground
+requests. Check `UNSUPPORTED_SQL`, `RESULT_LIMIT`, `RESOURCE_LIMIT`,
+`SPILL_LIMIT` and `EXECUTION_FAILED`. A lost child returns HTTP 503.
+The server discards worker stderr.
+
 
 Successful foreground SQL responses include [Server-Timing](../../../crates/crab-server/src/iceberg/query/timing.rs)
 durations in milliseconds. The [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs)

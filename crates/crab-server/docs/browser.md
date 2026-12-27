@@ -482,7 +482,9 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   **Reopen** copies a retained statement into a fresh tab. For a different
   binding, use **Open original revision** first. Edit and run explicitly.
   SQL includes literal values. Clear **Keep SQL in my private server history**
-  before running to omit recovery. This preference stays in this browser
+  before running to omit saved statements. Saved SQL also lets the server
+  restart a lost local background attempt at its original commit while
+  the query is eligible for recovery. This preference stays in this browser
   per account and repository. Save important SQL before its receipt rotates.
 - **Column lineage** traces an executed result to its input fields. Choose
   a source to filter direct outputs. Columns used to decide which rows,

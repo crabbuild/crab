@@ -1525,7 +1525,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
         auth::Identity,
         cells::repository::{
             iceberg_history::{Completion, History, State, Submission},
-            iceberg_query::{Action, Attempt, Job, Outcome},
+            iceberg_query::{Action, Attempt, Job, Outcome, Restart},
         },
         iceberg::query::change,
     };
@@ -1550,8 +1550,23 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
             digest: "digest".into(),
             commit: Some("pin".into()),
             submission: Submission {
+                restart: Some(Restart {
+                    actor: Identity {
+                        issuer: "test".into(),
+                        subject: "actor".into(),
+                        name: "Actor".into(),
+                    },
+                    ownership: 1,
+                    placement: 1,
+                }),
                 background: true,
-                statement: None,
+                statement: Some(
+                    serde_json::from_value(json!({
+                        "request_id": original.request, "rev": "dev", "sql": "SELECT id FROM data",
+                        "inputs": [{"alias":"data","namespace":["sales"],"table":"orders"}]
+                    }))
+                    .unwrap(),
+                ),
                 owner: "actor".into(),
                 statement_hash: "hash".into(),
             },
@@ -1559,8 +1574,30 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     )
     .await
     .unwrap();
+    submit(original, Action::Defer).await.unwrap();
+    let replacement = Attempt {
+        lease: Uuid::now_v7(),
+        ..original
+    };
+    let Outcome::Restart {
+        scope,
+        commit,
+        statement,
+        remaining_ms,
+    } = submit(replacement, Action::Resume).await.unwrap()
+    else {
+        panic!("expected recovery before plan registration");
+    };
+    assert_eq!(scope.actor.subject, "actor");
+    assert_eq!(commit, "pin");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&statement).unwrap()["request_id"],
+        original.request.to_string()
+    );
+    assert!((1..=720_000).contains(&remaining_ms));
+    assert!(submit(original, Action::Renew).await.is_err());
     submit(
-        original,
+        replacement,
         Action::Start(Job {
             background: true,
             actor: Identity {
@@ -1580,7 +1617,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     )
     .await
     .unwrap();
-    submit(original, Action::Defer).await.unwrap();
+    submit(replacement, Action::Defer).await.unwrap();
     assert!(matches!(
         submit(successor, Action::Resume).await.unwrap(),
         Outcome::RecoverBackground(_)
@@ -1610,6 +1647,82 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     .unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(bytes.as_deref(), Some("Yg=="));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_result_survives_foreground_history_rotation_only_for_its_owner() {
+    use crate::{
+        app,
+        cells::repository::{
+            iceberg_history::{Completion, History, State, Submission},
+            iceberg_query::{Action, Attempt, Change, Input},
+        },
+    };
+    let h = Harness::with_ci_key("iceberg-result-rotation").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let mut original = None;
+    for index in 0..25 {
+        let attempt = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let background = index == 0;
+        if background {
+            original = Some(attempt.lease);
+        }
+        let begin = Action::Begin {
+            digest: "digest".into(),
+            commit: Some("pin".into()),
+            submission: Submission {
+                restart: None,
+                statement: None,
+                background,
+                owner: "actor".into(),
+                statement_hash: "hash".into(),
+            },
+        };
+        let finish = Action::Finish {
+            defer: false,
+            done: Completion {
+                state: State::Completed,
+                inputs: Some("[]".into()),
+                result_bytes: 1,
+                ipc: background.then(|| "YQ==".into()),
+            },
+        };
+        let inputs = [begin, finish]
+            .into_iter()
+            .map(|action| Input { attempt, action })
+            .collect();
+        cell.client
+            .command::<Change>(&cell.target, app::mutation_identity().unwrap(), inputs)
+            .await
+            .unwrap();
+    }
+    let (recent, _) = cell
+        .client
+        .query::<History>(&cell.target, None, ("actor".into(), None, false))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(recent.len(), 24);
+    assert!(recent.iter().all(|run| Some(run.id) != original));
+    for (owner, expected) in [("actor", Some("YQ==")), ("other", None)] {
+        let (runs, result) = cell
+            .client
+            .query::<History>(&cell.target, None, (owner.into(), original, false))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(result.as_deref(), expected);
+        assert_eq!(runs.len(), usize::from(expected.is_some()));
+    }
     h.close().await;
 }
 
@@ -1653,6 +1766,7 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
                 digest: "digest".into(),
                 commit: Some("pin".into()),
                 submission: Submission {
+                    restart: None,
                     owner: "actor".into(),
                     statement: Some(statement),
                     background: false,

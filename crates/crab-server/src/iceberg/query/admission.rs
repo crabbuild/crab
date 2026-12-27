@@ -2,6 +2,7 @@
 use super::{CatalogError, Duration, Server, busy, read_admission};
 use crate::cells::runtime::SERVING_LEASE;
 use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -48,13 +49,35 @@ impl Ticket {
         &self,
         server: &Server,
         background: bool,
-    ) -> Result<(tokio::sync::OwnedSemaphorePermit, read_admission::Admission), CatalogError> {
+    ) -> Result<
+        (
+            OwnedSemaphorePermit,
+            read_admission::Admission,
+            Option<OwnedSemaphorePermit>,
+        ),
+        CatalogError,
+    > {
         let pressure = &server.iceberg.pressure;
         let queue = async {
             loop {
                 if !server.accepts_query_work() || !pressure.ready(background).await {
                     return Err(busy());
                 }
+                // Wait for the class quota first. A queued background query
+                // must never hold the interactive slot or a Git read permit.
+                let class = if background {
+                    Some(
+                        server
+                            .iceberg
+                            .background
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| busy())?,
+                    )
+                } else {
+                    None
+                };
                 let worker = server
                     .iceberg
                     .queries
@@ -71,7 +94,7 @@ impl Ticket {
                 // Pressure can change while awaiting a slot. Release both
                 // permits before sleeping so existing work can finish.
                 if !(pressure.stalled() || background && pressure.local_only()) {
-                    return Ok((worker, bulk));
+                    return Ok((worker, bulk, class));
                 }
             }
         };
@@ -122,6 +145,31 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn background_saturation_leaves_interactive_admission_open() {
+        let server = crate::tests::server::fixture_without_cells().await;
+        let quota = &server.iceberg.background;
+        let full = quota
+            .try_acquire_many(quota.available_permits() as u32)
+            .unwrap();
+        let ticket = |user| {
+            server
+                .iceberg
+                .coordinators
+                .enter(blake3::hash(user), None)
+                .unwrap()
+        };
+        let queued = ticket(b"queued");
+        let mut pending = std::pin::pin!(queued.acquire(&server, true));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let foreground = ticket(b"interactive");
+        let admitted = foreground.acquire(&server, false).await.unwrap();
+        drop(admitted);
+        drop(full);
+        drop(pending.await.unwrap());
+        server.shutdown_runtimes().await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn short_stalls_queue_without_occupying_worker_or_read_slots() {

@@ -125,6 +125,12 @@ pub(crate) struct Input {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
+    Restart {
+        scope: Restart,
+        commit: String,
+        statement: String,
+        remaining_ms: u64,
+    },
     Existing(Uuid),
     Unresolved,
     Claimed(Option<String>),
@@ -146,8 +152,23 @@ struct Binding {
     background: Option<Uuid>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Restart {
+    pub actor: Identity,
+    pub ownership: u32,
+    pub placement: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Local {
+    scope: Restart,
+    deadline: i64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Local>,
     binding: Option<Binding>,
     active: Option<(Attempt, i64)>,
     work: Option<Work>,
@@ -166,7 +187,9 @@ impl Ledger {
     }
 
     fn due(&self, now: i64) -> Option<Uuid> {
-        self.work.as_ref()?;
+        if self.work.is_none() && self.local.is_none() {
+            return None;
+        }
         if let Some((attempt, until)) = self.active {
             return (until <= now).then_some(attempt.request);
         }
@@ -182,11 +205,16 @@ impl Ledger {
             }
             // Reclaim abandoned chunks even if no client requests this
             // repository again. An expired ID must never start new reads.
-            if !self.retained(request, now) {
+            if !self.recoverable(request, now) {
+                self.local = None;
                 self.active = None;
                 self.sealed = None;
                 self.work = None;
                 return Outcome::Accepted;
+            }
+            if self.local.is_some() {
+                self.active = Some((attempt, now + LEASE_MS));
+                return Outcome::Claimed(self.binding.as_ref().and_then(|b| b.commit.clone()));
             }
             let Some(work) = &self.work else {
                 return Outcome::Expired;
@@ -270,6 +298,8 @@ impl Ledger {
                     }) =>
             {
                 let count = job.partitions * if job.exchange.is_some() { 2 } else { 1 };
+                // After registration only the fingerprinted plan can resume.
+                self.local = None;
                 self.work = Some(Work {
                     job,
                     slots: (0..count).map(|_| None).collect(),
@@ -288,7 +318,7 @@ impl Ledger {
             }
             // A healthy owner can relinquish after a transient failure instead
             // of waiting for crash detection. Expiry fences its late workers.
-            Action::Defer if self.work.is_some() => {
+            Action::Defer if self.work.is_some() || self.local.is_some() => {
                 self.active = Some((attempt, now));
             }
             Action::Release | Action::Defer => {
@@ -411,10 +441,14 @@ impl Ledger {
         Ok(())
     }
 
+    fn recoverable(&self, request: Uuid, now: i64) -> bool {
+        self.retained(request, now)
+            && (self.work.is_some() || self.local.as_ref().is_some_and(|job| job.deadline > now))
+    }
+
     fn available(&self, now: i64) -> bool {
-        self.active.is_none_or(|(a, until)| {
-            until <= now && (self.work.is_none() || !self.retained(a.request, now))
-        })
+        self.active
+            .is_none_or(|(a, until)| until <= now && !self.recoverable(a.request, now))
     }
 }
 
@@ -607,16 +641,27 @@ fn claim(
         cx.delete_document(&old)?;
     }
     let binding = ledger.binding.as_mut().ok_or(Error::Unavailable)?;
-    if let Some(submission) = submission {
+    if let Some(mut submission) = submission {
         if submission.background {
             binding.background = Some(attempt.lease);
+            // Only opt-in SQL is retained for a local restart. Share the
+            // statement document with history instead of storing a second copy.
+            if submission.statement.is_some()
+                && let Some(scope) = submission.restart.take()
+            {
+                let budget = crate::iceberg::scan_plan::BACKGROUND_SECONDS as i64 * 1000;
+                ledger.local = Some(Local {
+                    scope,
+                    deadline: binding.expires.min(now + budget),
+                });
+            }
         }
         batch.history.begin(
             cx,
             attempt,
             submission,
             binding.commit.clone(),
-            now + LEASE_MS,
+            ledger.local.as_ref().map_or(now, |job| job.deadline) + LEASE_MS,
         )?;
     }
     if previous.as_ref() != Some(&*binding) {
@@ -712,8 +757,8 @@ fn change(
         (action, None)
     };
     let cleanup = matches!(action, Action::Release)
-        || matches!(action, Action::Defer) && ledger.work.is_none()
-        || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
+        || matches!(action, Action::Defer) && ledger.work.is_none() && ledger.local.is_none()
+        || matches!(action, Action::Resume) && !ledger.recoverable(attempt.request, now);
     if let Action::Complete {
         spill,
         slot,
@@ -742,9 +787,12 @@ fn change(
             }
         }
         let registering = matches!(action, Action::Start(_))
-            || matches!(action, Action::Renew) && ledger.work.is_none();
+            || matches!(action, Action::Renew) && ledger.work.is_none() && ledger.local.is_none();
         let outcome = ledger.apply(now, attempt, action);
-        if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
+        if !matches!(
+            outcome,
+            Outcome::Resumed(_) | Outcome::Claimed(Some(_)) | Outcome::Accepted
+        ) {
             return Ok(MutationResult::Rejected(outcome));
         }
         let background = ledger.binding.as_ref().and_then(|b| b.background);
@@ -762,6 +810,19 @@ fn change(
             history.retain_for_recovery(cx, run, until + LEASE_MS)?;
         }
         let outcome = match outcome {
+            Outcome::Claimed(Some(commit)) => {
+                let job = ledger.local.as_ref().ok_or(Error::Unavailable)?;
+                let run = background.ok_or(Error::Unavailable)?;
+                let statement = cx
+                    .document::<crate::iceberg::query::Request>(&history::statement_key(run))?
+                    .ok_or(Error::Unavailable)?;
+                Outcome::Restart {
+                    scope: job.scope.clone(),
+                    commit,
+                    statement: serde_json::to_string(&statement)?,
+                    remaining_ms: job.deadline.saturating_sub(now).max(0) as u64,
+                }
+            }
             Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
             other => other,
         };
@@ -824,6 +885,52 @@ mod tests {
             pages: Vec::new(),
             fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn local_recovery_fences_late_owners_and_preserves_the_first_deadline() {
+        let first = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let now = (first.request.as_u128() >> 80) as i64;
+        let next = Attempt {
+            lease: Uuid::now_v7(),
+            ..first
+        };
+        let mut ledger = Ledger::default();
+        ledger.apply(
+            now,
+            first,
+            Action::Claim {
+                digest: "d".into(),
+                commit: Some("original".into()),
+            },
+        );
+        ledger.binding.as_mut().unwrap().background = Some(first.lease);
+        ledger.local = Some(Local {
+            scope: Restart {
+                actor: job().actor,
+                ownership: 1,
+                placement: 1,
+            },
+            deadline: now + 2 * LEASE_MS,
+        });
+        let mut saved: Ledger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let later = now + LEASE_MS;
+        assert_eq!(saved.due(later - 1), None);
+        assert_eq!(saved.due(later), Some(first.request));
+        assert!(!saved.available(later));
+        assert_eq!(
+            saved.apply(later, next, Action::Resume),
+            Outcome::Claimed(Some("original".into()))
+        );
+        assert_eq!(saved.apply(later, first, Action::Release), Outcome::Expired);
+        let end = later + LEASE_MS;
+        assert!(saved.available(end));
+        assert_eq!(saved.apply(end, first, Action::Resume), Outcome::Accepted);
+        assert_eq!(saved.due(end), None);
     }
 
     #[test]

@@ -13,6 +13,17 @@ fn snapshot() -> RuntimeSnapshot {
 }
 
 #[test]
+fn sql_phase_duration_includes_failed_attempts() {
+    let metrics = Metrics::new().unwrap();
+    metrics.record_sql(SqlPhase::Execution, false, Duration::from_secs(3));
+    assert!(
+        metrics.render(snapshot()).contains(
+            r#"crab_iceberg_sql_phase_seconds_count{phase="execution",outcome="error"} 1"#
+        )
+    );
+}
+
+#[test]
 fn git_cache_counts_misses_and_shared_fills_by_operation() {
     use crab_remote_git::{CacheAccess, CacheOutcome, RemoteGitMetrics};
     let metrics = Metrics::new().unwrap();

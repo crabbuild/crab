@@ -15,6 +15,8 @@ use serde_json::json;
 #[derive(Debug, serde::Deserialize, serde::Serialize, thiserror::Error)]
 pub(crate) enum CatalogError {
     #[error("{0}")]
+    Worker(super::scan_plan::WorkerFailure),
+    #[error("{0}")]
     BadRequest(String),
     #[error("{0}")]
     NotAuthorized(String),
@@ -53,7 +55,12 @@ impl CatalogError {
 
     fn status(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "BadRequestException"),
+            Self::Worker(super::scan_plan::WorkerFailure::ExecutionFailed) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailureException")
+            }
+            Self::Worker(_) | Self::BadRequest(_) => {
+                (StatusCode::BAD_REQUEST, "BadRequestException")
+            }
             Self::NotAuthorized(_) => (StatusCode::UNAUTHORIZED, "NotAuthorizedException"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "ForbiddenException"),
             Self::NoSuchNamespace(_) => (StatusCode::NOT_FOUND, "NoSuchNamespaceException"),
@@ -79,9 +86,12 @@ impl CatalogError {
 impl IntoResponse for CatalogError {
     fn into_response(self) -> Response {
         let (status, kind) = self.status();
-        let body = json!({
+        let mut body = json!({
             "error": {"message": self.to_string(), "type": kind, "code": status.as_u16()}
         });
+        if let Self::Worker(failure) = self {
+            body["error"]["reason"] = json!(failure);
+        }
         let mut response = (status, Json(body)).into_response();
         if status == StatusCode::SERVICE_UNAVAILABLE {
             response

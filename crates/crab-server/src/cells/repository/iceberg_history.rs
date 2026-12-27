@@ -7,12 +7,16 @@ use crate::cells::{Error, Result};
 use crate::iceberg::query::Request;
 
 const KEY: &str = "iceberg-history";
+const DELIVERIES: &str = "iceberg-deliveries";
+const DELIVERY_MS: i64 = 24 * 60 * 60_000;
 // One metadata page per repository. Keep IPC separate so refresh never reads rows.
 const LIMIT: usize = 24;
 pub(crate) const MAX_BACKGROUND_BYTES: usize = 64 << 10;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Submission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<super::iceberg_query::Restart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<Box<Request>>,
     pub owner: String,
@@ -71,7 +75,7 @@ fn result_key(id: Uuid) -> String {
     format!("iceberg-result/{id}")
 }
 
-fn statement_key(id: Uuid) -> String {
+pub(super) fn statement_key(id: Uuid) -> String {
     format!("iceberg-statement/{id}")
 }
 
@@ -121,13 +125,26 @@ impl Page {
                 .iter()
                 .position(|e| e.run.state != State::Running)
                 .ok_or(Error::Unavailable)?;
-            let receipt = entries.remove(index);
-            let old = receipt.run;
+            let mut receipt = entries.remove(index);
+            let old = &receipt.run;
             if receipt.recoverable {
                 cx.delete_document(&statement_key(old.id))?;
+                receipt.recoverable = false;
             }
             if old.background && old.state == State::Completed {
-                cx.delete_document(&result_key(old.id))?;
+                // A burst of foreground requests must not break a pending
+                // download. Keep a separate bounded page without statements.
+                receipt.until = old.finished_ms.ok_or(Error::Unavailable)? + DELIVERY_MS;
+                if receipt.until <= cx.now_ms() {
+                    cx.delete_document(&result_key(old.id))?;
+                } else {
+                    let mut page = cx.document::<Vec<Receipt>>(DELIVERIES)?.unwrap_or_default();
+                    if page.len() == LIMIT {
+                        cx.delete_document(&result_key(page.remove(0).run.id))?;
+                    }
+                    page.push(receipt);
+                    cx.put_document(DELIVERIES, &page)?;
+                }
             }
         }
         // Keep potentially large statements off the shared 128 KiB page.
@@ -217,7 +234,7 @@ impl Read for History {
         cx: &mut Transaction<'_>,
         (owner, result, statements): Self::Input,
     ) -> Result<Self::Output> {
-        let runs = receipts(cx)?
+        let mut runs = receipts(cx)?
             .into_iter()
             .rev()
             .filter(|e| e.owner == owner && result.is_none_or(|id| id == e.run.id))
@@ -231,6 +248,16 @@ impl Read for History {
                 Ok(e.run)
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Some(id) = result
+            && runs.is_empty()
+            && let Some(entry) = cx
+                .document::<Vec<Receipt>>(DELIVERIES)?
+                .unwrap_or_default()
+                .into_iter()
+                .find(|e| e.run.id == id && e.owner == owner && e.until > cx.now_ms())
+        {
+            runs.push(entry.run);
+        }
         let bytes = if let Some(id) = result
             && runs
                 .first()

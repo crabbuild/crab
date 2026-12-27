@@ -703,3 +703,44 @@ async fn column_profile_counts_live_repetitions_and_excludes_nulls_from_frequenc
         &[2, 1]
     );
 }
+
+#[tokio::test]
+async fn integer_average_preserves_cancellation_nulls_and_delete_masks() {
+    use datafusion::arrow::array::Float64Array;
+    let sql = "select avg(renamed) from t";
+    for values in [vec![], vec![None; 3]] {
+        assert!(first(input(sql, &values, &[])).await.column(0).is_null(0));
+    }
+    let values = [Some(i64::MAX), Some(6), None, Some(-i64::MAX), Some(100)];
+    for query in [sql, "select avg(renamed) from t group by reused"] {
+        let batch = first(input(query, &values, &[4])).await;
+        let result = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(result.value(0), 2.0);
+        let hints = fixture(input(query, &[], &[]), true).await.unwrap();
+        let scans: Vec<ScanPlan> = serde_json::from_slice(&hints).unwrap();
+        assert!(!scans[0].additive && scans[0].grouped_key.is_none());
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_distinguish_rejected_plans_and_result_limits() {
+    for sql in [
+        "select secret_literal from t",
+        "select avg(distinct renamed) from t",
+        "select avg(1) from t",
+    ] {
+        let error = fixture(input(sql, &[], &[]), true).await.unwrap_err();
+        assert_eq!(classify(error.as_ref()), WorkerFailure::UnsupportedSql);
+    }
+    let error = fixture(input("select * from t", &vec![Some(1); 10_001], &[]), false)
+        .await
+        .unwrap_err();
+    assert_eq!(classify(error.as_ref()), WorkerFailure::ResultLimit);
+    let mut output = vec![0; MAX_RESULT];
+    let error = ResultBuffer(&mut output).write_all(b"x").unwrap_err();
+    assert_eq!(classify(&error), WorkerFailure::ResultLimit);
+}

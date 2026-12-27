@@ -69,7 +69,15 @@ pub(crate) struct Metrics {
     inner: Arc<MetricsInner>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SqlPhase {
+    Admission,
+    Execution,
+    Recovery,
+}
+
 struct MetricsInner {
+    sql_seconds: [[Histogram; 2]; 3],
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
@@ -132,6 +140,17 @@ impl Metrics {
         Ok(Self {
             inner: Arc::new(MetricsInner {
                 handle: recorder.handle(),
+                sql_seconds: ["admission", "execution", "recovery"].map(|phase| {
+                    ["error", "ok"].map(|outcome| {
+                        recorder.register_histogram(
+                            &key(
+                                "crab_iceberg_sql_phase_seconds",
+                                &[("phase", phase), ("outcome", outcome)],
+                            ),
+                            &METADATA,
+                        )
+                    })
+                }),
                 git: git::GitReadMetrics::new(&recorder),
                 webhooks: webhooks::WebhookMetrics::new(&recorder),
                 billing: BillingMetrics::new(&recorder),
@@ -235,6 +254,10 @@ impl Metrics {
                 }),
             }),
         })
+    }
+
+    pub(crate) fn record_sql(&self, phase: SqlPhase, ok: bool, elapsed: Duration) {
+        self.inner.sql_seconds[phase as usize][usize::from(ok)].record(elapsed.as_secs_f64());
     }
 
     pub(crate) fn datasets(&self) -> &DatasetMetrics {
@@ -600,6 +623,11 @@ impl Drop for ObservedBody {
 }
 
 fn describe_metrics(recorder: &impl Recorder) {
+    recorder.describe_histogram(
+        KeyName::from_const_str("crab_iceberg_sql_phase_seconds"),
+        Some(Unit::Seconds),
+        "Iceberg SQL phase duration by phase and outcome, including failed attempts.".into(),
+    );
     describe_counter(
         recorder,
         "crab_auth_unclaimed_callback_failures_total",
