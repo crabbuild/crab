@@ -576,6 +576,7 @@ pub(in crate::cells::repository) struct IndexFixture;
 
 #[derive(Deserialize, Serialize)]
 pub(in crate::cells::repository) enum IndexFixtureInput {
+    DependencyGraph { edges: u64 },
     Format14,
     Format15,
     Format17,
@@ -597,6 +598,15 @@ impl Mutation for IndexFixture {
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         let deadline = match input {
+            IndexFixtureInput::DependencyGraph { edges } => {
+                context.query(
+                    "INSERT INTO discussion_index_dependencies(blocked,blocker)
+                     SELECT a.number,b.number FROM repository_issues a JOIN repository_issues b
+                     ON a.number<b.number ORDER BY a.number,b.number LIMIT ?",
+                    &[integer(edges)?],
+                )?;
+                None
+            }
             IndexFixtureInput::PreventIssueReplacement => {
                 context.install_schema(
                     "CREATE TRIGGER reject_issue_replacement
@@ -1116,6 +1126,41 @@ async fn format_15_preparation_pages_existing_issue_type_assignments() {
         assert_eq!(result.matching, expected);
     }
     fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sparse_and_dense_dependencies_page_distinct_open_endpoints() {
+    for edges in [3, 100, 101] {
+        let server = fixtures::fixture().await;
+        let cell = cell(&server);
+        for _ in 0..16 {
+            create(&cell, "Milestone", "").await;
+        }
+        write::<IndexFixture>(&cell, IndexFixtureInput::DependencyGraph { edges }).await;
+        for (query, range) in [
+            ("is:blocked", 1..=if edges == 3 { 1 } else { 10 }),
+            ("is:blocking", 2..=if edges == 3 { 4 } else { 16 }),
+        ] {
+            let expected = range.rev().collect::<Vec<_>>();
+            let mut input = SearchInput {
+                query: Some(format!("is:issue is:open {query}")),
+                limit: 3,
+                ..Default::default()
+            };
+            let mut seen = Vec::new();
+            loop {
+                let result = page(&cell, input.clone()).await;
+                assert_eq!(result.matching, expected.len() as u64);
+                seen.extend(numbers(&result));
+                input.before = result.next;
+                if input.before.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected, "{edges} edges, {query}");
+        }
+        fixtures::close(&server).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

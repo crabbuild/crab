@@ -519,7 +519,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     let totals = if issue_only {
         context.query("SELECT state,total FROM discussion_issue_totals", &[])?
     } else {
-        let (source, predicate) = search_plan(&base, &mut bindings, true)?;
+        let (source, predicate) = search_plan(context, &base, &mut bindings, true)?;
         let count_filter = format!("{kind_clause} AND ({predicate})");
         context.query(&format!(
             "{} SELECT d.state, COUNT(*) FROM {source} {} WHERE {count_filter} GROUP BY d.state",
@@ -551,7 +551,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
     let counted = std::time::Instant::now();
     let kind_clause = kind_filter(subject_kind, &mut bindings);
-    let (source, predicate) = search_plan(&query.expression, &mut bindings, false)?;
+    let (source, predicate) = search_plan(context, &query.expression, &mut bindings, false)?;
     let filter = format!("{kind_clause} AND ({predicate})");
     let matching = match &navigation {
         super::super::navigation::StateNavigation::State { selected, .. } => match selected {
@@ -754,6 +754,7 @@ fn kind_filter(subject_kind: Option<SubjectKind>, bindings: &mut Bindings<'_>) -
 }
 
 fn search_plan(
+    context: &Transaction<'_>,
     expression: &Expression,
     bindings: &mut Bindings<'_>,
     counting: bool,
@@ -765,6 +766,7 @@ fn search_plan(
         part => std::slice::from_ref(part),
     };
     let mut source = None;
+    let mut consider_dependencies = true;
     let mut predicates = Vec::with_capacity(parts.len());
     for part in parts {
         let predicate = match part {
@@ -778,16 +780,32 @@ fn search_plan(
                     "1".into()
                 },
             ),
-            // Preserve early LIMIT and sort-index seeks for dependency pages.
             Expression::Term {
                 value: Term::Dependency(filter),
                 ..
-            } if counting
+            } if consider_dependencies
                 && source.is_none()
                 && let Some(ids) = filter.open_neighbors() =>
             {
-                source = Some(ids);
-                "d.state=0".into()
+                // Allow two full pages or one edge per 64 issues, whichever
+                // is larger. Cap both the probe and the candidate sort so
+                // dense graphs keep the ordered scan and early LIMIT.
+                consider_dependencies = false;
+                if counting
+                    || context
+                        .query(
+                            "SELECT 1 FROM discussion_index_dependencies LIMIT 1 OFFSET
+                             (SELECT min(4096,max(100,sum(total)/64)) FROM discussion_issue_totals)",
+                            &[],
+                        )?
+                        .rows
+                        .is_empty()
+                {
+                    source = Some(ids);
+                    "d.state=0".into()
+                } else {
+                    filter.sql()
+                }
             }
             _ => scoped_expression(part, bindings, Fields::ALL)?,
         };
