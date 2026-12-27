@@ -2003,6 +2003,7 @@ async fn upload_package_asset_handler(
         allow_multi_asset: true,
     };
     let auth = protocols::AuthorizedProtocol {
+        grant: crate::packages::oci::auth::PublishGrant::Owner(principal),
         registry: record,
         actor,
     };

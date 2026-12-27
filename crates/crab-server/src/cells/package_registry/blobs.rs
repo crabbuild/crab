@@ -77,6 +77,7 @@ impl Mutation for CommitDirectBlob {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         if input.image.is_empty() || input.digest.is_empty() || input.locator_id.is_nil() {
             return Err(Error::Invalid("invalid direct blob commit input"));
         }
@@ -147,6 +148,7 @@ impl Mutation for MountBlob {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(blob) = load_repo_blob(context, &input.source_image, &input.digest)? else {
             return Ok(MutationResult::Rejected(MountBlobOutcome::NotFound));
         };

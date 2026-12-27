@@ -294,7 +294,7 @@ pub(crate) struct ListSummariesInput {
     pub limit: usize,
     /// Browser pages start after this name, empty on the first page.
     /// Offset-based clients omit it and need the exact match count.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
 }
 
@@ -438,10 +438,10 @@ pub(in crate::cells) fn initialize(
         context.install_schema(INDEXES_SQL)?;
     }
     let retention_table = context.query(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_retention'",
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('registry_retention','pkg_restores')",
         &[],
     )?;
-    if retention_table.rows.is_empty() {
+    if retention_table.rows.len() != 2 {
         context.install_schema(retention::TABLE_SQL)?;
     }
     Ok(())
@@ -455,6 +455,7 @@ pub(in crate::cells) fn dispatch_read(
     match operation {
         deleted::ListDeleted::ID => invoke_read::<deleted::ListDeleted>(context, input),
         GetRegistry::ID => invoke_read::<GetRegistry>(context, input),
+        tokens::ListTokensV1::ID => invoke_read::<tokens::ListTokensV1>(context, input),
         tokens::ListTokens::ID => invoke_read::<tokens::ListTokens>(context, input),
         tokens::VerifyToken::ID => invoke_read::<tokens::VerifyToken>(context, input),
         uploads::GetUpload::ID => invoke_read::<uploads::GetUpload>(context, input),

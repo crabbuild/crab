@@ -69,6 +69,9 @@ impl Mutation for ExpireUpload {
 pub(super) enum StateIndexProbe {
     /// Leaves the registry as one created before the index.
     Drop,
+    /// Simulates an existing registry before cursor and recovery support.
+    DropRegistryAdditions,
+    RegistryAdditions,
     /// Plans a join from tags to live versions.
     PlanTagJoin,
 }
@@ -91,6 +94,26 @@ impl Mutation for InspectStateIndex {
                 context.install_schema("DROP INDEX pkg_versions_state;")?;
                 Vec::new()
             }
+            StateIndexProbe::DropRegistryAdditions => {
+                context.install_schema(
+                    "DROP INDEX registry_tokens_by_creation;
+                    DROP INDEX pkg_versions_deleted;
+                    DROP INDEX oci_manifests_deleted;
+                    DROP TABLE pkg_restores;",
+                )?;
+                Vec::new()
+            }
+            StateIndexProbe::RegistryAdditions => context
+                .query(
+                    "SELECT name FROM sqlite_master WHERE name IN (
+                    'registry_tokens_by_creation', 'pkg_versions_deleted',
+                    'oci_manifests_deleted', 'pkg_restores') ORDER BY name",
+                    &[],
+                )?
+                .rows
+                .iter()
+                .map(|row| super::req_text(&row[0]))
+                .collect::<Result<_>>()?,
             StateIndexProbe::PlanTagJoin => context
                 .query(
                     "EXPLAIN QUERY PLAN
@@ -399,6 +422,41 @@ async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore()
             .output
             .is_none()
     );
+
+    let original = client
+        .query::<super::tokens::ListTokensV1>(addr, None, ())
+        .await
+        .unwrap()
+        .output;
+    let paged = client
+        .query::<super::tokens::ListTokens>(
+            addr,
+            None,
+            super::tokens::ListTokensInput {
+                before: None,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(original, paged.tokens);
+    assert!(original[0].revoked_at_ms.is_some());
+    let denied = client
+        .command::<CommitDirectBlob>(
+            addr,
+            id(),
+            CommitDirectBlobInput {
+                image: "app".into(),
+                digest: format!("sha256:{}", "ab".repeat(32)),
+                size: 32,
+                locator_id: Uuid::now_v7(),
+                storage_kind: BlobStorageKind::Whole,
+                actor: format!("token:{tok_id}"),
+            },
+        )
+        .await;
+    assert!(matches!(denied, Err(crate::cells::Error::AccessDenied)));
 
     // Upload offset tracking and mismatch rejection.
     let upload_id = Uuid::now_v7();
@@ -992,6 +1050,51 @@ async fn older_registries_gain_the_version_state_index() {
             .any(|plan| plan.contains("COVERING INDEX pkg_versions_state")),
         "{plans:?}"
     );
+    shutdown(node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_an_existing_registry_adds_recovery_state_without_republishing() {
+    let original = asset("tool", "1");
+    let (local, node, addr) = registry_with("generic", vec![original.clone()]).await;
+    node.client
+        .command::<InspectStateIndex>(addr, id(), StateIndexProbe::DropRegistryAdditions)
+        .await
+        .unwrap();
+    shutdown(node).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let additions = node
+        .client
+        .command::<InspectStateIndex>(addr, id(), StateIndexProbe::RegistryAdditions)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        additions,
+        [
+            "oci_manifests_deleted",
+            "pkg_restores",
+            "pkg_versions_deleted",
+            "registry_tokens_by_creation"
+        ]
+    );
+    let restored = node
+        .client
+        .query::<ResolvePackageAsset>(
+            addr,
+            None,
+            ResolvePackageAssetInput {
+                package: Some(original.package),
+                version: Some(original.version),
+                filename: Some(original.filename),
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(restored.blob.locator_id, original.locator_id);
     shutdown(node).await;
 }
 

@@ -210,11 +210,30 @@ pub(crate) struct TokenPage {
     pub more: bool,
 }
 
+// During a coordinated upgrade, draining callers still send null to operation
+// 12 and decode a bare array. A page must never be sent on that wire contract.
+pub(super) struct ListTokensV1;
+
+impl Read for ListTokensV1 {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 12;
+    type Input = ();
+    type Output = Vec<TokenSummary>;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+        let first = ListTokensInput {
+            before: None,
+            limit: 200,
+        };
+        Ok(ListTokens::execute(context, first)?.tokens)
+    }
+}
+
 pub(crate) struct ListTokens;
 
 impl Read for ListTokens {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 12;
+    const ID: u32 = 14;
     type Input = ListTokensInput;
     type Output = TokenPage;
 
@@ -347,4 +366,27 @@ impl Read for VerifyToken {
             policy_revision: metadata.policy_revision,
         }))
     }
+}
+
+// Protocol authentication binds the actor before reading the body. Recheck
+// the registry-owned grant in the transaction that makes the write visible.
+// Account grants live outside this Cell and are checked by the HTTP caller.
+pub(super) fn require_writer(context: &Transaction<'_>, actor: &str) -> Result<()> {
+    let Some(id) = actor.strip_prefix("token:") else {
+        return Ok(());
+    };
+    let token = Uuid::parse_str(id).map_err(|_| Error::AccessDenied)?;
+    let active = context.query(
+        "SELECT 1 FROM registry_tokens WHERE token_id = ?
+         AND scope IN ('write', 'admin') AND revoked_at_ms IS NULL
+         AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
+        &[
+            SqlValue::Blob(token.as_bytes().to_vec()),
+            SqlValue::Integer(context.now_ms()),
+        ],
+    )?;
+    if active.rows.is_empty() {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
 }

@@ -1068,22 +1068,35 @@ pub(crate) async fn admit_registry(
     request: Request,
     next: Next,
 ) -> Response {
+    let response = registry_request(&server, &readers, request, next).await;
+    server.metrics.registry_response(response.status());
+    response
+}
+
+async fn registry_request(
+    server: &Arc<Server>,
+    readers: &tokio::sync::Semaphore,
+    request: Request,
+    next: Next,
+) -> Response {
     if !request.method().is_safe() {
-        return admit(State(server), request, next).await;
+        return admit(State(server.clone()), request, next).await;
     }
     let Ok(_reader) = readers.try_acquire() else {
         return crate::api::read_admission::busy();
     };
+    let start = Instant::now();
     let _permit = tokio::select! {
         () = server.cancellation.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         result = tokio::time::timeout(Duration::from_secs(2), server.app_admission.acquire()) => {
+            server.metrics.registry_wait(start.elapsed());
             match result {
                 Ok(Ok(permit)) => permit,
                 _ => return crate::api::read_admission::busy(),
             }
         }
     };
-    run_admitted(&server, request, next).await
+    run_admitted(server, request, next).await
 }
 
 async fn run_admitted(server: &Server, request: Request, next: Next) -> Response {

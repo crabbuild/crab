@@ -172,6 +172,9 @@ impl From<crate::packages::PackageError> for OciError {
                 Self::new(OciErrorCode::BlobUploadInvalid, msg)
             }
             crate::packages::PackageError::Storage(err) => err.into(),
+            crate::packages::PackageError::Cell(crate::cells::Error::AccessDenied) => {
+                Self::denied("registry write access was revoked")
+            }
             crate::packages::PackageError::Unavailable | crate::packages::PackageError::Cell(_) => {
                 Self::new(OciErrorCode::Unavailable, "package registry unavailable")
             }
@@ -194,7 +197,10 @@ impl From<crate::packages::storage::PackageStorageError> for OciError {
 }
 
 impl From<crate::cells::Error> for OciError {
-    fn from(_: crate::cells::Error) -> Self {
+    fn from(error: crate::cells::Error) -> Self {
+        if matches!(error, crate::cells::Error::AccessDenied) {
+            return Self::denied("registry write access was revoked");
+        }
         Self::new(OciErrorCode::Unavailable, "registry metadata unavailable")
     }
 }

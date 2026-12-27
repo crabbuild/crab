@@ -113,6 +113,7 @@ impl Mutation for PutManifest {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         if input.image.is_empty()
             || input.digest.is_empty()
             || input.publication_id.is_nil()
@@ -289,6 +290,7 @@ impl Mutation for DeleteManifestOrTag {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let now = now_u64(context.now_ms())?;
         if input.reference.starts_with("sha256:") {
             let Some(existing) =

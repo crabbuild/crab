@@ -1,4 +1,12 @@
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     body::Body,
@@ -36,6 +44,7 @@ pub(crate) struct CellClient {
 // Queue hot registry reads before the Cell's serial execution path.
 // Keep fixed space and release the guard before any retry or transfer.
 struct RegistryReads {
+    retries: AtomicU64,
     catalog: Mutex<()>,
     registries: [Mutex<()>; 256],
 }
@@ -43,6 +52,7 @@ struct RegistryReads {
 impl Default for RegistryReads {
     fn default() -> Self {
         Self {
+            retries: AtomicU64::default(),
             catalog: Mutex::default(),
             registries: std::array::from_fn(|_| Mutex::default()),
         }
@@ -200,6 +210,10 @@ impl CellClient {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn registry_retries(&self) -> u64 {
+        self.registry_reads.retries.load(Ordering::Relaxed)
     }
 
     pub(crate) fn close_admission(&self) {
@@ -504,6 +518,9 @@ impl CellClient {
                 } else if !is_mutation {
                     // Only a mutation has a receipt for an ambiguous failure.
                     return result;
+                }
+                if self.registry_reads.queue(target).is_some() {
+                    self.registry_reads.retries.fetch_add(1, Ordering::Relaxed);
                 }
                 first = false;
             }

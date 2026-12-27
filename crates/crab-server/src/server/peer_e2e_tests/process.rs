@@ -46,7 +46,7 @@ fn client_builder() -> reqwest::ClientBuilder {
 }
 
 pub(super) struct ProcessFixture {
-    binary: PathBuf,
+    pub(super) binary: PathBuf,
     pub(super) storage_endpoint: String,
     pub(super) local: tempfile::TempDir,
     pub(super) provider: Arc<Provider>,

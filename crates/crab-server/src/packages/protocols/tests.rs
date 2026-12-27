@@ -1112,6 +1112,63 @@ async fn identical_uploads_keep_one_stored_object() {
     close(&server).await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_upload_is_rejected_after_staging_and_cannot_publish() {
+    use crate::tests::requests::Requests;
+    let mut server = fixture().await;
+    let requests = Arc::new(Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
+    Arc::get_mut(&mut server).unwrap().package_storage = Some(
+        crate::packages::PackageStorageRoot::new(store.clone(), "test".into()),
+    );
+    let app = http::router(server.clone());
+    let reg = create_registry(
+        &app,
+        "acme",
+        "files",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let writer = create_token(&app, reg.id, "publisher", TokenScope::Write).await;
+    let reader = create_token(&app, reg.id, "reader", TokenScope::Read).await;
+    let uri = "/pkg/acme/files/generic/tool/1/file";
+    requests.refuse(".crab/packages/");
+    let failed = send(&app, "PUT", uri, &writer.secret, "partial").await;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    requests.release();
+    requests.take();
+    requests.hold(".crab/packages/");
+    let publish = send(&app, "PUT", uri, &writer.secret, "bytes");
+    let revoke = async {
+        let path = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            requests.arrival("PUT", ".crab/packages/"),
+        )
+        .await
+        .unwrap();
+        crate::packages::revoke_registry_token(&server, reg.id, writer.summary.token_id, "local")
+            .await
+            .unwrap();
+        requests.release();
+        path
+    };
+    let (reply, path) = tokio::join!(publish, revoke);
+    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    assert!(matches!(
+        store.head(&object_store::path::Path::from(path)).await,
+        Err(crab_storage::StorageError::NotFound { .. })
+    ));
+    assert_eq!(
+        send(&app, "GET", uri, &reader.secret, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    close(&server).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn npm_deprecate_marks_and_clears_versions() {
     let server = fixture().await;
@@ -2495,7 +2552,7 @@ async fn browser_download_requires_membership_and_streams_only_live_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the matching embedded UI, Node.js and Playwright Chromium"]
+#[ignore = "requires the embedded UI, Playwright Chromium and registry client toolchains"]
 async fn embedded_registry_browser_round_trip() {
     use crate::tests::http::{Harness, organizations::bootstrap};
 
@@ -2506,7 +2563,7 @@ async fn embedded_registry_browser_round_trip() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/ui/tests/qualification/package-registry.mjs");
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(180),
+        std::time::Duration::from_secs(600),
         tokio::process::Command::new("node")
             .arg(script)
             .arg(&h.origin)
@@ -2517,6 +2574,7 @@ async fn embedded_registry_browser_round_trip() {
     .await;
     h.close().await;
     let output = output.unwrap().unwrap();
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(
         output.status.success(),
         "{}",

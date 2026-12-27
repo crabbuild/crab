@@ -394,9 +394,9 @@ impl Read for GetRegistryRoute {
 pub(crate) struct ListOwnerRegistriesInput {
     pub owner: String,
     pub after_slug: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecosystem: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
     pub limit: usize,
 }

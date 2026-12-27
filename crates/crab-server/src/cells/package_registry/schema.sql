@@ -226,6 +226,13 @@ CREATE TABLE IF NOT EXISTS pkg_tag_history (
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS pkg_restores (
+    package TEXT NOT NULL,
+    version TEXT NOT NULL,
+    restored_at_ms INTEGER NOT NULL CHECK (restored_at_ms >= 0),
+    PRIMARY KEY (package, version)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS registry_retention (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     delete_after_days INTEGER NOT NULL CHECK (delete_after_days BETWEEN 0 AND 3650),

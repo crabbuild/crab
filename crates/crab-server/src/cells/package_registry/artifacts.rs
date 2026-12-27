@@ -237,6 +237,7 @@ impl Mutation for PublishPackageAsset {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let meta = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         if input.package.is_empty()
             || input.version.is_empty()
             || input.filename.is_empty()
@@ -293,6 +294,32 @@ impl Mutation for PublishPackageAsset {
                     return Ok(MutationResult::Rejected(
                         PublishPackageOutcome::VersionExists,
                     ));
+                }
+                // A client can lose the reply after commit. Replaying a file
+                // must not move a tag back from a later release or duplicate audit events.
+                let existing_asset = context.query(
+                    "SELECT digest, size FROM pkg_assets
+                     WHERE package = ? AND version = ? AND filename = ?",
+                    &[
+                        SqlValue::Text(input.package.clone()),
+                        SqlValue::Text(input.version.clone()),
+                        SqlValue::Text(input.filename.clone()),
+                    ],
+                )?;
+                if let Some(row) = existing_asset.rows.first() {
+                    if req_text(&row[0])? != input.digest || req_u64(&row[1])? != input.size {
+                        return Ok(MutationResult::Rejected(
+                            PublishPackageOutcome::AssetConflict,
+                        ));
+                    }
+                    let blob = load_blob(context, &input.digest)?
+                        .ok_or(Error::Invalid("published package blob is missing"))?;
+                    return Ok(MutationResult::Success(PublishPackageOutcome::Published {
+                        publication_id: ver.publication_id,
+                        created_version: false,
+                        created_asset: false,
+                        discard_staged_blob: blob.locator_id != input.locator_id,
+                    }));
                 }
                 // Merge newly supplied metadata if the existing multi-asset version had empty fields.
                 let merged_summary = if ver.summary.is_empty() {
@@ -376,45 +403,25 @@ impl Mutation for PublishPackageAsset {
             now,
         )?;
 
-        let existing_asset = context.query(
-            "SELECT digest, size FROM pkg_assets WHERE package = ? AND version = ? AND filename = ?",
+        context.query(
+            "INSERT INTO pkg_assets(
+                package, version, filename, digest, sha1, sha512_sri, md5,
+                media_type, size, asset_metadata_json, created_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
-                SqlValue::Text(input.package.clone()),
-                SqlValue::Text(input.version.clone()),
-                SqlValue::Text(input.filename.clone()),
+                SqlValue::Text(asset.package),
+                SqlValue::Text(asset.version),
+                SqlValue::Text(asset.filename),
+                SqlValue::Text(asset.digest),
+                opt_sql_text(asset.sha1),
+                opt_sql_text(asset.sha512_sri),
+                opt_sql_text(asset.md5),
+                SqlValue::Text(asset.media_type),
+                SqlValue::Integer(asset.size as i64),
+                opt_sql_text(asset.asset_metadata_json),
+                SqlValue::Integer(asset.created_at_ms as i64),
             ],
         )?;
-        let created_asset = if let Some(row) = existing_asset.rows.first() {
-            let prev_digest = req_text(&row[0])?;
-            let prev_size = req_u64(&row[1])?;
-            if prev_digest != input.digest || prev_size != input.size {
-                return Ok(MutationResult::Rejected(
-                    PublishPackageOutcome::AssetConflict,
-                ));
-            }
-            false
-        } else {
-            context.query(
-                "INSERT INTO pkg_assets(
-                    package, version, filename, digest, sha1, sha512_sri, md5,
-                    media_type, size, asset_metadata_json, created_at_ms
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    SqlValue::Text(asset.package),
-                    SqlValue::Text(asset.version),
-                    SqlValue::Text(asset.filename),
-                    SqlValue::Text(asset.digest),
-                    opt_sql_text(asset.sha1),
-                    opt_sql_text(asset.sha512_sri),
-                    opt_sql_text(asset.md5),
-                    SqlValue::Text(asset.media_type),
-                    SqlValue::Integer(asset.size as i64),
-                    opt_sql_text(asset.asset_metadata_json),
-                    SqlValue::Integer(asset.created_at_ms as i64),
-                ],
-            )?;
-            true
-        };
 
         for tag in input.tags {
             if !tag.is_empty() {
@@ -446,7 +453,7 @@ impl Mutation for PublishPackageAsset {
         Ok(MutationResult::Success(PublishPackageOutcome::Published {
             publication_id,
             created_version,
-            created_asset,
+            created_asset: true,
             discard_staged_blob: blob.locator_id != input.locator_id,
         }))
     }
@@ -491,6 +498,7 @@ impl Mutation for SetPackageTag {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(ver) = load_version(context, &input.package, &input.target_version)? else {
             return Ok(MutationResult::Rejected(
                 SetPackageTagOutcome::TargetNotFound,
@@ -572,6 +580,7 @@ impl Mutation for DeletePackageTag {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let rows = context.query(
             "SELECT version FROM pkg_tags WHERE package = ? AND tag = ?",
             &[
@@ -649,6 +658,7 @@ impl Mutation for SetPackageYank {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(SetPackageYankOutcome::NotFound));
         };
@@ -724,6 +734,7 @@ impl Mutation for SoftDeletePackageVersion {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(false));
         };
@@ -768,6 +779,10 @@ pub(super) fn tombstone_version(
             ],
         )?;
     }
+    context.query(
+        "DELETE FROM pkg_restores WHERE package = ? AND version = ?",
+        &coordinate,
+    )?;
     context.query(
         "DELETE FROM pkg_tags WHERE package = ? AND version = ?",
         &coordinate,
@@ -845,6 +860,15 @@ impl Mutation for RestorePackageVersion {
                 SqlValue::Integer(now as i64),
                 SqlValue::Text(input.package.clone()),
                 SqlValue::Text(input.version.clone()),
+            ],
+        )?;
+        context.query(
+            "INSERT INTO pkg_restores(package, version, restored_at_ms) VALUES (?, ?, ?)
+             ON CONFLICT(package,version) DO UPDATE SET restored_at_ms=excluded.restored_at_ms",
+            &[
+                SqlValue::Text(input.package.clone()),
+                SqlValue::Text(input.version.clone()),
+                SqlValue::Integer(now as i64),
             ],
         )?;
         record_event(

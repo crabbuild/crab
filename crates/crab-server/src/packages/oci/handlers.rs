@@ -42,7 +42,7 @@ use crate::{
     packages::{
         cell_identity, cells, package_storage,
         storage::{MAX_MANIFEST_BYTES, RangeParseError, parse_single_byte_range},
-        valid_sha256_digest,
+        valid_sha256_digest, valid_tag,
     },
     server::Server,
 };
@@ -110,6 +110,22 @@ pub(crate) async fn dispatch(
                 "method not allowed",
             )),
         },
+        OciRoute::Manifest { reference, .. }
+            if !(valid_sha256_digest(&reference) || valid_tag(&reference)) =>
+        {
+            // OCI treats an unresolvable lookup as missing. Mutations still
+            // reject malformed tags before accepting bytes or touching a Cell.
+            if matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+                return Err(OciError::new(
+                    OciErrorCode::ManifestUnknown,
+                    "manifest unknown",
+                ));
+            }
+            Err(OciError::new(
+                OciErrorCode::TagInvalid,
+                "invalid manifest reference",
+            ))
+        }
         OciRoute::Manifest { repo, reference } => match method {
             axum::http::Method::PUT => {
                 handle_manifest_put(&server, &headers, &repo, &reference, body).await
@@ -214,18 +230,29 @@ async fn handle_upload_initiate(
             )
             .await?;
         let cells = cells(server)?;
-        let output = cells
-            .command::<CommitDirectBlob>(
-                Address::PackageRegistry(auth.registry.id),
-                cell_identity()?,
-                CommitDirectBlobInput {
-                    image: repo.image.clone(),
-                    digest: staged.digest.clone(),
-                    size: staged.size,
-                    locator_id: staged.locator_id,
-                    storage_kind: staged.storage_kind,
-                    actor: auth.actor,
-                },
+        let output = auth
+            .grant
+            .commit(
+                server,
+                &auth.registry,
+                cells.command::<CommitDirectBlob>(
+                    Address::PackageRegistry(auth.registry.id),
+                    cell_identity()?,
+                    CommitDirectBlobInput {
+                        image: repo.image.clone(),
+                        digest: staged.digest.clone(),
+                        size: staged.size,
+                        locator_id: staged.locator_id,
+                        storage_kind: staged.storage_kind,
+                        actor: auth.actor,
+                    },
+                ),
+                storage.delete_blob_best_effort(
+                    auth.registry.id,
+                    auth.registry.storage_generation,
+                    staged.locator_id,
+                    staged.storage_kind,
+                ),
             )
             .await?
             .output;
@@ -333,6 +360,9 @@ async fn handle_upload_patch(
             "upload session not found",
         ));
     };
+    if upload.actor != auth.actor {
+        return Err(OciError::denied("upload belongs to another publisher"));
+    }
     if upload.state != UploadState::Active {
         return Err(OciError::new(
             OciErrorCode::BlobUploadUnknown,
@@ -365,18 +395,24 @@ async fn handle_upload_patch(
         )
         .await?;
 
-    let outcome = cells
-        .command::<AppendUploadPart>(
-            Address::PackageRegistry(auth.registry.id),
-            cell_identity()?,
-            AppendUploadPartInput {
-                upload_id,
-                image: repo.image.clone(),
-                expected_offset,
-                length: staged_part.length,
-                object_key: staged_part.object_key.clone(),
-                sha256: staged_part.sha256_hex,
-            },
+    let outcome = auth
+        .grant
+        .commit(
+            server,
+            &auth.registry,
+            cells.command::<AppendUploadPart>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                AppendUploadPartInput {
+                    upload_id,
+                    image: repo.image.clone(),
+                    expected_offset,
+                    length: staged_part.length,
+                    object_key: staged_part.object_key.clone(),
+                    sha256: staged_part.sha256_hex,
+                },
+            ),
+            storage.delete_keys_best_effort(std::slice::from_ref(&staged_part.object_key)),
         )
         .await?
         .output;
@@ -384,7 +420,7 @@ async fn handle_upload_patch(
         AppendPartOutcome::Appended(record) => record,
         AppendPartOutcome::NotFound | AppendPartOutcome::Closed => {
             storage
-                .delete_keys_best_effort(&[staged_part.object_key])
+                .delete_keys_best_effort(std::slice::from_ref(&staged_part.object_key))
                 .await;
             return Err(OciError::new(
                 OciErrorCode::BlobUploadUnknown,
@@ -393,7 +429,7 @@ async fn handle_upload_patch(
         }
         AppendPartOutcome::OffsetMismatch { committed_offset } => {
             storage
-                .delete_keys_best_effort(&[staged_part.object_key])
+                .delete_keys_best_effort(std::slice::from_ref(&staged_part.object_key))
                 .await;
             return Err(OciError::range_not_satisfiable(committed_offset));
         }
@@ -446,6 +482,9 @@ async fn handle_upload_put(
             "upload session not found",
         ));
     };
+    if upload.actor != auth.actor {
+        return Err(OciError::denied("upload belongs to another publisher"));
+    }
     if upload.state == UploadState::Completed
         && upload.final_digest.as_deref() == Some(digest.as_str())
     {
@@ -478,19 +517,30 @@ async fn handle_upload_put(
         )
         .await?;
 
-    let outcome = cells
-        .command::<CompleteUpload>(
-            Address::PackageRegistry(auth.registry.id),
-            cell_identity()?,
-            CompleteUploadInput {
-                upload_id,
-                image: repo.image.clone(),
-                digest: staged.digest.clone(),
-                size: staged.size,
-                locator_id: staged.locator_id,
-                storage_kind: staged.storage_kind,
-                actor: auth.actor,
-            },
+    let outcome = auth
+        .grant
+        .commit(
+            server,
+            &auth.registry,
+            cells.command::<CompleteUpload>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                CompleteUploadInput {
+                    upload_id,
+                    image: repo.image.clone(),
+                    digest: staged.digest.clone(),
+                    size: staged.size,
+                    locator_id: staged.locator_id,
+                    storage_kind: staged.storage_kind,
+                    actor: auth.actor,
+                },
+            ),
+            storage.delete_blob_best_effort(
+                auth.registry.id,
+                upload.storage_generation,
+                staged.locator_id,
+                staged.storage_kind,
+            ),
         )
         .await?
         .output;
@@ -607,7 +657,7 @@ async fn handle_blob_get_or_head(
         return Ok(with_v2_header(response));
     }
 
-    let transfer = read_admission::acquire_query(server)
+    let transfer = read_admission::acquire_registry(server)
         .await
         .map_err(|_| OciError::new(OciErrorCode::Unavailable, "package downloads are busy"))?;
     let storage = package_storage(server)?;
@@ -672,25 +722,35 @@ async fn handle_manifest_put(
     }
     let tag = (!is_digest_ref).then(|| reference.to_owned());
     let cells = cells(server)?;
-    let outcome = cells
-        .command::<PutManifest>(
-            Address::PackageRegistry(auth.registry.id),
-            cell_identity()?,
-            PutManifestInput {
-                image: repo.image.clone(),
-                digest: staged.digest.clone(),
-                tag,
-                publication_id: Uuid::now_v7(),
-                media_type: parsed.media_type,
-                artifact_type: parsed.artifact_type,
-                subject_digest: parsed.subject_digest.clone(),
-                size: staged.size,
-                locator_id: staged.locator_id,
-                config_digest: parsed.config_digest,
-                annotations_json: parsed.annotations_json,
-                edges: parsed.edges,
-                actor: auth.actor,
-            },
+    let outcome = auth
+        .grant
+        .commit(
+            server,
+            &auth.registry,
+            cells.command::<PutManifest>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                PutManifestInput {
+                    image: repo.image.clone(),
+                    digest: staged.digest.clone(),
+                    tag,
+                    publication_id: Uuid::now_v7(),
+                    media_type: parsed.media_type,
+                    artifact_type: parsed.artifact_type,
+                    subject_digest: parsed.subject_digest.clone(),
+                    size: staged.size,
+                    locator_id: staged.locator_id,
+                    config_digest: parsed.config_digest,
+                    annotations_json: parsed.annotations_json,
+                    edges: parsed.edges,
+                    actor: auth.actor,
+                },
+            ),
+            storage.delete_manifest_best_effort(
+                auth.registry.id,
+                auth.registry.storage_generation,
+                staged.locator_id,
+            ),
         )
         .await?
         .output;
