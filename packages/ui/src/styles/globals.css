@@ -3143,7 +3143,7 @@ html:has(.change-workspace-full) {
   gap: var(--row-gap);
   padding: var(--row-y) --spacing(2.5);
   color: var(--foreground);
-  border-radius: var(--radius-md);
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
 }
 .stack-choice:hover {
   background: var(--muted);
