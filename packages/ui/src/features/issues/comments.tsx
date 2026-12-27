@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { Issue } from "./model";
 import { IssueStateControls } from "./state";
 import { Conversation } from "@/components/discussion/conversation";
@@ -26,6 +27,16 @@ export function Comments({
 }) {
   const target = "issues/" + issue.number;
   const comment = useCommentSubmission(repo, target, csrf);
+  // Metadata writes refresh this issue too. Only a state command or its
+  // conflict retry should return focus to the composer after the read.
+  const [refreshingState, setRefreshingState] = useState(false);
+  function refreshState() {
+    setRefreshingState(true);
+    onChanged();
+  }
+  useEffect(() => {
+    if (!refreshing) setRefreshingState(false);
+  }, [refreshing]);
   const href = repoHref(repo, { view: "issues", issue: String(issue.number) });
   return (
     <section className="issue-comments" aria-label="Discussion">
@@ -48,7 +59,7 @@ export function Comments({
               comment={comment}
               busy={busy}
               readOnly={repo.archived}
-              onStateChanged={onChanged}
+              onStateChanged={refreshState}
               actions={(change, withComment) =>
                 issue.can_close &&
                 !repo.archived && (
@@ -61,13 +72,13 @@ export function Comments({
                       Boolean(comment.intent)
                     }
                     pending={comment.pending && comment.intent === "state"}
-                    refreshing={refreshing}
+                    refreshing={refreshingState}
                     conflict={comment.conflict}
                     withComment={withComment}
                     onChange={change}
                     onRefresh={() => {
                       comment.review();
-                      onChanged();
+                      refreshState();
                     }}
                   />
                 )
