@@ -44,7 +44,8 @@ async fn github_history_resumes_after_git_is_readable_without_refetching_git() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let routes = Router::new()
-        .route("/repos/org/source/labels", get(|| async {
+        .route("/repos/org/source/labels", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["user-agent"], "crab-server");
             Json(json!([
                 {"id":17,"name":"BUG","color":"aaaaaa","description":null},
                 {"id":18,"name":"release","color":"EFAB01","description":"Ship it"}

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use crab_git::fetch_wire::{self, AdvertisedRef, Capabilities};
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use gix_hash::ObjectId;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, USER_AGENT};
 
 use super::ImportError;
 
@@ -70,6 +70,8 @@ impl Remote {
                     _ => "",
                 }
             ))
+            // GitHub rejects the smart HTTP client's git/ user agent on REST routes.
+            .header(USER_AGENT, "crab-server")
             .header(ACCEPT, "application/vnd.github+json")
             .timeout(Duration::from_secs(60));
         bounded(send(self.authorized(request)).await?, 32 * 1024 * 1024).await
