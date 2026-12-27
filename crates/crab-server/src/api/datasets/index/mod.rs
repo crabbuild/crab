@@ -39,6 +39,7 @@ pub(super) use db::scalar;
     )
 )]
 mod features;
+use features::ClassNames;
 pub(crate) use features::{Feature, FeatureError, Features};
 mod options;
 pub(super) use options::{OptionError, Options};

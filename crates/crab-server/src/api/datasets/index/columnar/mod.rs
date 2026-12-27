@@ -123,7 +123,10 @@ fn encode(
             "Parquet file exceeds the columnar preparation limits or has invalid fields",
         ));
     }
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        class_names: Features::arrow_class_names(reader.schema()),
+        ..Stats::default()
+    };
     for batch in reader.with_batch_size(BLOCK_ROWS).build()? {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);

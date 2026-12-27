@@ -1,3 +1,4 @@
+import base64
 import gzip
 import hashlib
 import io
@@ -67,8 +68,20 @@ configs:
     )
     (commit.parent / "typed").write_text(typed.oid)
     api.create_repo("alice/edits", repo_type="dataset", private=True)
-    api.upload_file(repo_id="alice/edits", repo_type="dataset", path_in_repo="train.jsonl",
-                    path_or_fileobj=b'{"label":"before","id":9007199254740993}\n')
+    row = (b'{"label":"before","id":9007199254740993,"photo":"img.png",'
+           b'"messages":[{"role":"user","content":"Describe the image"}]}\n')
+    image = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    api.create_commit(
+        repo_id="alice/edits",
+        repo_type="dataset",
+        operations=[
+            CommitOperationAdd(path_in_repo="train.jsonl", path_or_fileobj=row),
+            CommitOperationAdd(path_in_repo="img.png", path_or_fileobj=image),
+        ],
+        commit_message="Add review example and its image",
+    )
 elif sys.argv[1] == "viewer":
     revision = (commit.parent / "typed").read_text()
 

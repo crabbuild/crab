@@ -4,6 +4,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import {
   ColumnsIcon,
@@ -242,11 +243,13 @@ export function useGrid(columns: string[], gutter = 52) {
 }
 
 export function GridCell({
+  children,
   value,
   text = displayCell(value),
   style,
   first,
 }: {
+  children?: ReactNode;
   value: unknown;
   text?: string;
   style?: CSSProperties;
@@ -264,6 +267,8 @@ export function GridCell({
     }
   }
   function navigate(e: KeyboardEvent<HTMLTableCellElement>) {
+    // Embedded media controls own Enter and arrow keys while focused.
+    if (e.target !== e.currentTarget) return;
     if (
       e.key === "Enter" ||
       ((e.metaKey || e.ctrlKey) &&
@@ -303,7 +308,7 @@ export function GridCell({
         if (!e.currentTarget.contains(e.relatedTarget)) setStatus(undefined);
       }}
     >
-      {text}
+      {children ?? text}
       {status && (
         <button
           type="button"

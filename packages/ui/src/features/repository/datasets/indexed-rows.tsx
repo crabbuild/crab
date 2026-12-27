@@ -48,7 +48,7 @@ import {
   type ChartSelection,
   type DatasetRow,
 } from "./chart-data";
-import type { FilterSeed } from "./model";
+import { classNameFor, type FilterSeed } from "./model";
 import {
   IndexPreparing,
   preparationPoll,
@@ -521,7 +521,11 @@ function RowBrowser({
                   {OPERATORS.find(
                     ([operator]) => operator === c.op,
                   )?.[1].toLowerCase()}{" "}
-                  {c.value}
+                  {classNameFor(
+                    profile?.class_names,
+                    c.column,
+                    Number(c.value),
+                  ) ?? c.value}
                   <Button
                     size="icon-xs"
                     variant="ghost"

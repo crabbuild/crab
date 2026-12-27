@@ -80,6 +80,16 @@ try {
   await expect(
     overview.getByRole("link", { name: /default \/ train/ }),
   ).toHaveAttribute("aria-current", "page");
+  const rows = studio.getByRole("table", { name: "Dataset rows" });
+  await expect(rows.getByRole("cell", { name: "pos · 1" })).toBeVisible({
+    timeout: 45000,
+  });
+  await rows
+    .getByRole("combobox", { name: "Filter label by class" })
+    .selectOption({ label: "neg" });
+  await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
+  await expect(rows.getByRole("cell", { name: "neg · 0" })).toBeVisible();
+  await expect(rows.getByRole("cell", { name: "red apple" })).toHaveCount(0);
   await studio.getByRole("link", { name: "SQL workbench" }).click();
   assert.equal(new URL(page.url()).pathname, new URL(pinned, base).pathname);
   const sql = studio.getByRole("region", { name: "SQL workbench" });
@@ -98,9 +108,14 @@ try {
   // Use a separate private fixture for Git writes, keeping the streamed source
   // unchanged. Check the original large integer directly in the committed bytes.
   await page.goto("/alice/edits/datasets/main");
+  await rows.getByText("Show image · img.png").click({ timeout: 45000 });
+  await expect(rows.getByRole("img", { name: "img.png" })).toBeVisible();
   await studio
     .getByRole("button", { name: "Inspect row 1", exact: true })
     .click({ timeout: 45000 });
+  await expect(studio.getByLabel("messages timeline")).toContainText(
+    "Describe the image",
+  );
   await studio.getByText("Edit a cell on a new branch").click();
   await expect(studio.getByRole("dialog", { name: "Row 1" })).toContainText(
     "JSON value",
@@ -130,7 +145,10 @@ try {
   const blob = await page.request.get(
     "/api/repos/alice/edits/blob?rev=" + edit.oid + "&path_hex=" + path,
   );
-  assert.equal(await blob.text(), '{"label":"after","id":9007199254740993}\n');
+  assert.equal(
+    await blob.text(),
+    '{"label":"after","id":9007199254740993,"photo":"img.png","messages":[{"role":"user","content":"Describe the image"}]}\n',
+  );
   await expect(page).toHaveURL(/\/compare\//);
   await page
     .getByRole("button", { name: "Create pull request", exact: true })

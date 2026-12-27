@@ -131,6 +131,43 @@ fn declared_features_fix_the_arrow_schema() {
 }
 
 #[test]
+fn native_parquet_profiles_require_matching_class_names_across_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["first", "second"].map(|name| dir.path().join(name));
+    let parquet = |names: &str| {
+        let yaml = format!("- name: label\n  dtype: {{class_label: {{names: [{names}]}}}}");
+        convert(&[r#"{"label":1}"#], Some(&features(&yaml))).unwrap()
+    };
+    std::fs::write(&paths[0], parquet("neg, pos")).unwrap();
+    for (names, expected) in [
+        ("neg, pos", serde_json::json!({"label":["neg","pos"]})),
+        ("pos, neg", serde_json::json!({})),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(&paths[1], parquet(names)).unwrap();
+        super::super::db::build(
+            root.path(),
+            &paths,
+            Format::Parquet,
+            Compression::None,
+            &Options::default(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let profile: Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("profile.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            profile
+                .get("class_names")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+            expected
+        );
+    }
+}
+
+#[test]
 fn nested_labels_use_names_before_ids_and_preserve_nulls() {
     let declared = features(
         r#"

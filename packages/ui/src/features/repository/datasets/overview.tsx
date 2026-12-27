@@ -1,11 +1,7 @@
 import { Link } from "@/components/navigation/link";
-import { formatCount, short } from "@/lib/format";
+import { formatCount } from "@/lib/format";
 import type { Repository } from "@/lib/api";
-import {
-  ChevronDownIcon,
-  DatabaseIcon,
-  GitCommitIcon,
-} from "@primer/octicons-react";
+import { ChevronDownIcon, DatabaseIcon } from "@primer/octicons-react";
 import type { DatasetManifest, DatasetSplit } from "./model";
 
 const labels = new Map([
@@ -71,37 +67,33 @@ export function DatasetOverview({
   return (
     <section
       aria-label="Dataset overview"
-      className="min-w-0 space-y-2 rounded-lg border bg-gradient-to-br from-muted/40 to-background px-4 py-3"
+      className="min-w-0 rounded-lg border bg-muted/20 px-3 py-2"
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <h2 className="m-0 flex min-w-0 items-center gap-2 text-base font-semibold">
+      <details className="group peer min-w-0 text-sm">
+        <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1">
           <DatabaseIcon className="shrink-0" />
-          <span className="break-all">
+          <span
+            className="min-w-0 flex-1 truncate font-semibold"
+            title={repo.owner + "/" + repo.name}
+          >
             {repo.owner}/{repo.name}
           </span>
-        </h2>
-        {repo.visibility && (
-          <span className="rounded border px-1.5 text-xs capitalize">
-            {repo.visibility}
+          {repo.visibility && (
+            <span className="hidden rounded border px-1.5 text-xs capitalize sm:inline">
+              {repo.visibility}
+            </span>
+          )}
+          <span className="text-xs font-medium text-muted-foreground">
+            {formatCount(configs.size, "configuration")} ·{" "}
+            {formatCount(manifest.splits.length, "split")}
           </span>
-        )}
-        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground sm:ml-auto">
-          <GitCommitIcon />
-          <code title={manifest.commit}>{short(manifest.commit)}</code>
-        </span>
-      </div>
-      {repo.description && (
-        <p className="m-0 line-clamp-2 text-sm break-words text-muted-foreground">
-          {repo.description}
-        </p>
-      )}
-      <DatasetTags tags={manifest.tags} />
-      <details className="group text-sm">
-        <summary className="flex w-fit cursor-pointer list-none items-center gap-2 font-medium">
-          {formatCount(configs.size, "configuration")} ·{" "}
-          {formatCount(manifest.splits.length, "split")}
           <ChevronDownIcon className="group-open:rotate-180" />
         </summary>
+        {repo.description && (
+          <p className="mt-2 text-sm break-words text-muted-foreground">
+            {repo.description}
+          </p>
+        )}
         <nav
           aria-label="All dataset splits"
           className="mt-2 max-h-60 divide-y overflow-auto rounded-md border bg-background"
@@ -126,6 +118,11 @@ export function DatasetOverview({
           ))}
         </nav>
       </details>
+      {manifest.tags?.length ? (
+        <div className="mt-2 hidden peer-open:block sm:block">
+          <DatasetTags tags={manifest.tags} />
+        </div>
+      ) : null}
     </section>
   );
 }

@@ -506,7 +506,8 @@ to search repositories by name or description. Select a
 format, modality, language, license, task or size from the current page to
 filter results. The filter stays active across pages, including empty ones.
 Open a result to inspect its pinned revision. Expand the configuration and
-split counts to jump to another split. Select a metadata chip to find
+split counts to read the description, reveal metadata on mobile or jump to
+another split. Select a metadata chip to find
 other datasets with the same tag.
 
 Open **Datasets** in a repository to browse and query data. The revision
@@ -520,6 +521,13 @@ them at the selected commit and automatically queues eligible default-branch
 splits. Open **Dataset card** for the rendered description. **Import provenance**
 opens the committed `huggingface-source.json` when present. Its upstream
 revisions can differ from the local Git commit.
+
+In **Rows**, declared class labels show a name and the stored numeric ID.
+Select a class in its column header to filter by ID. Copying a cell and
+exporting JSONL keep the raw value. A missing or inconsistent class dictionary
+leaves IDs visible. Open a repository image, audio clip or video in its cell
+to load it at the selected commit. Inspect a row to expand structured fields,
+read conversations and compare the original row JSON.
 
 Without README mappings, Crab recognizes conventional names such as
 `data/train-00000-of-00002.parquet`, `validation.jsonl`, and `test/data.csv`.

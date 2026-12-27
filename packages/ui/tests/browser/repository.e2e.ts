@@ -12536,6 +12536,110 @@ test("Data Studio opens a shared large-split sort as a draft until explicitly ru
   expect(scans).toBe(1);
 });
 
+test("Data Studio decodes class names and sends numeric filters at the selected commit", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const address = { commit: oid, config: "default", split: "train" };
+  const items = [0, 1, -1, 3, null].map((label, row_idx) => ({
+    row_idx,
+    row: { label, details: { score: row_idx } },
+  }));
+  const filters: string[] = [];
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    expect(searchParams.get("rev")).toBe(oid);
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          definition: "readme",
+          tags: [
+            "format:csv",
+            "modality:text",
+            "language:en",
+            "license:mit",
+            "task_categories:text-classification",
+            "size_categories:n<1K",
+          ],
+          splits: [{ ...address, files: ["train.csv"], viewer: true }],
+        },
+      });
+    const ready = { ...address, state: "ready", rows: items.length };
+    if (pathname.endsWith("/index")) return route.fulfill({ json: ready });
+    if (pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...ready,
+          class_names: { label: ["Negative", "Positive"] },
+          columns: [],
+        },
+      });
+    const filtered = pathname.endsWith("/filter");
+    if (filtered) {
+      expect(searchParams.get("column")).toBe("label");
+      expect(searchParams.get("op")).toBe("eq");
+      filters.push(String(searchParams.get("value")));
+    }
+    return route.fulfill({
+      json: {
+        ...address,
+        next_offset: null,
+        rows: filtered
+          ? items.filter(
+              ({ row }) => String(row.label) === searchParams.get("value"),
+            )
+          : items,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const grid = page.getByRole("table", { name: "Dataset rows" });
+  const positive = grid.getByRole("cell", {
+    name: "Positive · 1",
+    exact: true,
+  });
+  await expect(positive).toBeVisible();
+  await expect(
+    grid.getByRole("cell", { name: "Unlabeled · -1" }),
+  ).toBeVisible();
+  await expect(
+    grid.getByRole("cell", { name: "3", exact: true }),
+  ).toBeVisible();
+  await expect(
+    grid.getByRole("cell", { name: "NULL", exact: true }),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(positive).toBeInViewport({ ratio: 1 });
+  const overview = page.getByRole("region", { name: "Dataset overview" });
+  await overview.locator("summary").click();
+  await expect(overview.getByText("License · mit")).toBeVisible();
+  await overview.locator("summary").click();
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expectNoAccessibilityViolations(page);
+  await positive.press("Enter");
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("1");
+  await grid
+    .getByRole("combobox", { name: "Filter label by class" })
+    .selectOption({ label: "Negative" });
+  await expect(positive).toHaveCount(0);
+  await expect(grid.getByRole("cell", { name: "Negative · 0" })).toBeVisible();
+  expect(filters).toEqual(["0"]);
+  await grid
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click();
+  const row = page.getByRole("dialog", { name: "Row 1" });
+  await expect(row.getByLabel("Row JSON")).toContainText('"label": 0');
+  await row.getByText("1 field", { exact: true }).click();
+  await expect(row.locator("details pre")).toContainText('"score": 0');
+  await page.getByRole("button", { name: "Remove condition 1" }).click();
+  await expect(positive).toBeVisible();
+});
+
 test("Data Studio compares commits, previews pinned media and proposes a JSONL cell change", async ({
   page,
   context,
@@ -12616,7 +12720,9 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
       },
     }),
   );
+  let imageReads = 0;
   await page.route("**/api/repos/team/project/blob?*", (route) => {
+    imageReads++;
     const params = new URL(route.request().url()).searchParams;
     expect(params.get("rev")).toBe(oid);
     expect(params.get("path_hex")).toBe(pathHex("img.png"));
@@ -12640,6 +12746,16 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
     });
   });
   await page.goto("/team/project/datasets/main");
+  const grid = page.getByRole("table", { name: "Dataset rows" });
+  const image = grid.getByText("Show image · img.png");
+  await expect(image).toBeVisible();
+  await expect(grid.getByText("1 message · Hello")).toBeVisible();
+  expect(imageReads).toBe(0);
+  await image.press("Enter");
+  await expect(grid.getByRole("img", { name: "img.png" })).toBeVisible();
+  expect(imageReads).toBe(1);
+  await image.press("Enter");
+  await expect(grid.getByRole("img")).toHaveCount(0);
   await page.getByText("Lineage, quality and releases").click();
   await page.getByLabel("Compare with revision").selectOption(pathParent);
   await expect(page.getByText("Type changed")).toBeVisible();

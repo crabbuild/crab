@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Compression, Error, Feature, Format, PARQUET_BYTES, SOURCE_LIMIT,
+    ClassNames, Compression, Error, Feature, Features, Format, PARQUET_BYTES, SOURCE_LIMIT,
     options::{Encoding, HeaderRow, Options},
 };
 
@@ -719,7 +719,7 @@ pub(super) fn typed(
     options: &Options,
     budget: &mut Budget,
     mut add: impl FnMut(Value) -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<ClassNames, Error> {
     if let Some(features) = &options.features {
         let labels = Labels::fields(features.columns());
         let schema = Arc::new(features.to_arrow());
@@ -756,7 +756,7 @@ pub(super) fn typed(
             flush(&mut decoder)?;
         }
         output.close()?;
-        return Ok(());
+        return Ok(features.class_names());
     }
     let mut stream = None;
     for path in paths {
@@ -780,9 +780,9 @@ pub(super) fn typed(
             sink.flush()?;
         }
     }
-    let (_, sink) = stream.ok_or(Error::Invalid)?;
+    let (schema, sink) = stream.ok_or(Error::Invalid)?;
     sink.close()?;
-    Ok(())
+    Ok(Features::arrow_class_names(&schema))
 }
 
 pub(super) fn write(

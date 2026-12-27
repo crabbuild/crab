@@ -46,6 +46,7 @@ export type Column = {
   categories: { value: string | boolean; count: number }[];
 };
 export type Ready = {
+  class_names?: Record<string, string[]>;
   state: "ready";
   commit: string;
   config: string;

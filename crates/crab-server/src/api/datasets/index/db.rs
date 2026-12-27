@@ -6,7 +6,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Compression, Error, Format, INDEX_BYTES, Options, SOURCE_BYTES, convert, profile::Profiles,
+    ClassNames, Compression, Error, Features, Format, INDEX_BYTES, Options, SOURCE_BYTES, convert,
+    profile::Profiles,
 };
 use crate::api::datasets::rows::{Condition, Operator, Predicate, Row, Selection, Sort, variants};
 
@@ -78,6 +79,7 @@ pub(super) fn build(
     let tx = db.transaction()?;
     let mut ordinal = 0i64;
     let mut profiles = Profiles::default();
+    let mut classes = ClassNames::new();
     let typed =
         format == Format::Arrow || (format != Format::Parquet && options.features.is_some());
     {
@@ -155,9 +157,9 @@ pub(super) fn build(
                 add,
             );
             budget.check()?;
-            result?;
+            classes = result?;
         } else {
-            for path in paths {
+            for (i, path) in paths.iter().enumerate() {
                 let file = std::fs::File::open(path)?;
                 if format == Format::Parquet {
                     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
@@ -168,6 +170,14 @@ pub(super) fn build(
                         return Err(Error::Input(
                             "A Parquet row group exceeds the indexing limit",
                         ));
+                    }
+                    // Never apply the first shard's label order to a file
+                    // that lacks the declaration or assigns different IDs.
+                    if i == 0 {
+                        classes = Features::arrow_class_names(reader.schema());
+                    } else if !classes.is_empty() {
+                        let next = Features::arrow_class_names(reader.schema());
+                        classes.retain(|name, names| next.get(name) == Some(names));
                     }
                     for batch in reader.with_batch_size(512).build()? {
                         convert::index_batch(&batch?, &mut add)?;
@@ -182,7 +192,7 @@ pub(super) fn build(
         }
     }
     tx.commit()?;
-    profiles.write(&db, root, ordinal as u64, cancel)?;
+    profiles.write(&db, root, ordinal as u64, classes, cancel)?;
     if format != Format::Parquet && !typed {
         convert::write(&db, root.join("converted.parquet"), cancel)?;
     }
