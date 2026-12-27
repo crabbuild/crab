@@ -607,6 +607,9 @@ pub(in crate::cells) fn dispatch_read(
         }
         asset_retention::List::ID => invoke_read::<asset_retention::List>(context, input),
         asset_retention::Baseline::ID => invoke_read::<asset_retention::Baseline>(context, input),
+        asset_retention::VerifyEmpty::ID => {
+            invoke_read::<asset_retention::VerifyEmpty>(context, input)
+        }
         git_publication::Admit::ID => invoke_read::<git_publication::Admit>(context, input),
         git_publication::GetPending::ID => {
             invoke_read::<git_publication::GetPending>(context, input)

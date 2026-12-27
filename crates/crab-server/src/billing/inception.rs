@@ -98,28 +98,32 @@ impl Billing {
         {
             return Err(Error::Reconcile);
         }
-        require_empty_assets(&cells, repository).await?;
+        // Use the repository Cell's clock for both baselines and the receipt.
+        // Database skew can otherwise put inception after the first publication.
+        let verified_ms = require_empty_assets(&cells, repository).await?;
 
         let payload = Uuid::now_v7();
         let asset = Uuid::now_v7();
         query(
-            "WITH payload AS (
+            "WITH observed AS (
+                 SELECT TIMESTAMPTZ 'epoch' + $11::bigint * interval '1 millisecond' AS verified_at
+             ), payload AS (
                  INSERT INTO crab_billing_payload_baselines
                      (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
                       root_digest,view_digest,next_source,completed_at,source_sequence,root_record,frontier_digest,
                       projected_sequence,projected_step,projected_root_digest)
-                 VALUES ($1,$3,$4,0,1,$5,$6,$7,$8,1,statement_timestamp(),0,$9,$10,0,0,$7) RETURNING id
+                 VALUES ($1,$3,$4,0,1,$5,$6,$7,$8,1,(SELECT verified_at FROM observed),0,$9,$10,0,0,$7) RETURNING id
              ), asset AS (
                  INSERT INTO crab_billing_asset_baselines
                      (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
                       head_sequence,completed_at)
-                 VALUES ($2,$3,$4,0,1,$5,$6,0,statement_timestamp()) RETURNING id
-             ) INSERT INTO crab_billing_repository_inceptions (repository,organization,payload_baseline,asset_baseline)
-                SELECT $3,$4,payload.id,asset.id FROM payload CROSS JOIN asset",
+                 VALUES ($2,$3,$4,0,1,$5,$6,0,(SELECT verified_at FROM observed)) RETURNING id
+             ) INSERT INTO crab_billing_repository_inceptions (repository,organization,payload_baseline,asset_baseline,verified_at)
+                SELECT $3,$4,payload.id,asset.id,observed.verified_at FROM payload CROSS JOIN asset CROSS JOIN observed",
         ).bind(payload).bind(asset).bind(repository).bind(organization)
             .bind(&catalog.root().provider_namespace).bind(capture.layout().repo_prefix())
             .bind(view.root().digest()).bind(view.state_digest()).bind(view.root().bytes().as_ref())
-            .bind(frontier).execute(&mut *tx).await?;
+            .bind(frontier).bind(verified_ms).execute(&mut *tx).await?;
         self.publish_payload(payload, None, 0).await?;
         self.save_assets(asset, Vec::new(), Some((0, None))).await?;
         tx.commit().await?;
@@ -130,30 +134,10 @@ impl Billing {
 pub(super) async fn require_empty_assets(
     cells: &crate::cells::CellClient,
     repository: Uuid,
-) -> Result<(), Error> {
-    let releases = cells
-        .query::<asset_retention::Baseline>(repository, None, None)
+) -> Result<i64, Error> {
+    cells
+        .query::<asset_retention::VerifyEmpty>(repository, None, ())
         .await?
         .output
-        .ok_or(Error::Reconcile)?;
-    if releases.head.is_some() || !releases.references.is_empty() {
-        return Err(Error::Reconcile);
-    }
-    let cursor = releases.next.ok_or(Error::Reconcile)?;
-    let attachments = cells
-        .query::<asset_retention::Baseline>(
-            repository,
-            None,
-            Some(asset_retention::Continuation { head: None, cursor }),
-        )
-        .await?
-        .output
-        .ok_or(Error::Reconcile)?;
-    if attachments.head.is_some()
-        || !attachments.references.is_empty()
-        || attachments.next.is_some()
-    {
-        return Err(Error::Reconcile);
-    }
-    Ok(())
+        .ok_or(Error::Reconcile)
 }

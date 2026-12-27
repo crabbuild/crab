@@ -79,7 +79,8 @@ async fn mid_month_creation_rates_the_first_native_publication() {
                 floor(EXTRACT(epoch FROM i.verified_at)*1000)::bigint
          FROM crab_billing_repository_inceptions i JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline
          JOIN crab_billing_asset_baselines a ON a.id=i.asset_baseline
-         WHERE i.repository=$1 AND p.source_sequence=0 AND a.head_sequence=0",
+         WHERE i.repository=$1 AND p.source_sequence=0 AND a.head_sequence=0
+           AND p.completed_at=i.verified_at AND a.completed_at=i.verified_at",
     ).bind(repository_id).fetch_one(&billing.pool).await.unwrap();
     use crate::cells::billing::publication;
     let (receipt, o) = billing
