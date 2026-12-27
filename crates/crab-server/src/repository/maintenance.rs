@@ -7,12 +7,30 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::cells::repository::projection::SourceIdentity;
+use crate::{cells::repository::projection::SourceIdentity, git::receive::push_log::PushLog};
 
-const CAPSULE_THRESHOLD: u32 = 32;
+pub(super) const CAPSULE_THRESHOLD: u32 = 32;
 pub(crate) const FOREGROUND_CAPSULE_THRESHOLD: u32 = 56;
 const PASS_BUDGET: Duration = Duration::from_secs(3 * 60);
+/// The most bytes of pending pushes that this server opens, also for a checkpoint.
 const CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Pending bytes that make a checkpoint due however few pushes hold them. Released
+/// clients show a file only while less than 128 MiB are pending.
+pub(crate) const DUE_BYTES: u64 = 64 * 1024 * 1024;
+/// Pending bytes at which the next push waits for a checkpoint.
+const FOREGROUND_BYTES: u64 = CHECKPOINT_BYTES / 2;
+
+/// Whether a push that moves these refs has to wait for a checkpoint first.
+///
+/// `limit` is the number of pushes that one ref may have pending.
+pub(crate) fn is_full<'a>(
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    mut refs: impl Iterator<Item = &'a str>,
+    limit: u32,
+) -> bool {
+    view.frontier_bytes() >= FOREGROUND_BYTES
+        || refs.any(|name| view.ref_capsule_count(name) >= limit)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -28,7 +46,8 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Pass {
-    ForegroundCheckpoint,
+    /// Only a checkpoint, if at least this many pushes are pending.
+    ForegroundCheckpoint(u32),
     BackgroundMaintenance,
 }
 
@@ -39,19 +58,22 @@ async fn publish(
     observer: Option<&dyn RootTransitionObserver>,
 ) -> Result<bool> {
     let result = match pass {
-        Pass::ForegroundCheckpoint => crab_remote::checkpoint::publish_capsule_checkpoint_observed(
-            layout,
-            CAPSULE_THRESHOLD,
-            CHECKPOINT_BYTES,
-            cancel,
-            observer,
-        )
-        .await
-        .map(|result| result.work),
+        Pass::ForegroundCheckpoint(least) => {
+            crab_remote::checkpoint::publish_capsule_checkpoint_observed(
+                layout,
+                least,
+                CHECKPOINT_BYTES,
+                cancel,
+                observer,
+            )
+            .await
+            .map(|result| result.work)
+        }
         Pass::BackgroundMaintenance => {
             crab_remote::checkpoint::maintain_capsule_repository_observed(
                 layout,
                 CAPSULE_THRESHOLD,
+                DUE_BYTES,
                 CHECKPOINT_BYTES,
                 cancel,
                 observer,
@@ -98,6 +120,14 @@ pub(crate) struct ProjectionContext {
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) options: RepositoryOptions,
     pub(crate) probes: crate::repository::BrowseProbes,
+    /// Log whose next write supersedes the indexes, unless a reader waits for them.
+    pub(crate) push_log: Option<Arc<PushLog>>,
+}
+
+impl ProjectionContext {
+    fn is_superseded(&self) -> bool {
+        self.push_log.as_ref().is_some_and(|log| log.is_ahead())
+    }
 }
 
 pub(crate) async fn run(
@@ -125,6 +155,9 @@ pub(crate) async fn run(
             permit = admission.acquire_owned() => permit.map_err(|_| Error::Cancelled)?,
         };
         let can_project = publish(&layout, pass, &cancel, observer.as_deref()).await?;
+        // An index names one exact state of all refs, and building it costs what the
+        // whole repository holds. Leave it to the pass that follows the last push.
+        let projection = projection.filter(|projection| !projection.is_superseded());
         if can_project
             && !cancel.is_cancelled()
             && let Some(projection) = projection
@@ -261,7 +294,7 @@ mod tests {
             Ok(false)
         ));
         assert!(matches!(
-            finish_checkpoint(busy(), Pass::ForegroundCheckpoint),
+            finish_checkpoint(busy(), Pass::ForegroundCheckpoint(1)),
             Err(Error::Checkpoint(_))
         ));
     }
@@ -276,7 +309,7 @@ mod tests {
             Err(Error::Cancelled)
         ));
         assert!(matches!(
-            finish_budgeted_pass(Err(Error::Cancelled), false, Pass::ForegroundCheckpoint),
+            finish_budgeted_pass(Err(Error::Cancelled), false, Pass::ForegroundCheckpoint(1)),
             Err(Error::Cancelled)
         ));
     }

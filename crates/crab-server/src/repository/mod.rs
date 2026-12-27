@@ -12,7 +12,11 @@ use crate::{
     RepositoryConfig, Result, cells::repository::projection::SourceIdentity,
     git::receive::push_log::PushLog, server::Server,
 };
-use crab_read::capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryView};
+use crab_metadata::capsule_protocol::VisibilityReconciliation;
+use crab_read::{
+    FetchNegotiation,
+    capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryView},
+};
 use crab_remote_git::{RemoteGitRepository, RepositoryIdentity, RepositoryOptions, RepositoryRefs};
 use crab_storage::{Store, StoreLayout};
 use std::{
@@ -470,6 +474,7 @@ impl Repository {
         let cancel = server.cancellation.clone();
         let probes = self.browse_probes.clone();
         let push_log = Arc::clone(&self.push_log);
+        let is_awaited = matches!(trigger, MaintenanceTrigger::Repair);
         let maintenance = maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
@@ -484,6 +489,7 @@ impl Repository {
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
                 probes: probes.clone(),
+                push_log: (!is_awaited).then(|| Arc::clone(&push_log)),
             }),
         );
         *state = MaintenanceState {
@@ -517,16 +523,21 @@ impl Repository {
         Ok(MaintenanceSchedule::Started)
     }
 
+    /// Checkpoint the pending pushes of `view`, unless another pass already did.
     pub(crate) async fn checkpoint_now(
         &self,
         server: &Server,
+        view: &crab_read::capsule_protocol::CapsuleRepositoryView,
         cancellation: &CancellationToken,
     ) -> Result<()> {
+        // A few large pushes can fill a repository, too.
+        let pending = u32::try_from(view.capsule_count()?).unwrap_or(u32::MAX);
+        let least = pending.min(maintenance::CAPSULE_THRESHOLD);
         crate::repository::maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
             cancellation.clone(),
-            crate::repository::maintenance::Pass::ForegroundCheckpoint,
+            crate::repository::maintenance::Pass::ForegroundCheckpoint(least),
             crate::billing::root_transitions::observer(server, self)?,
             None,
         )
@@ -720,6 +731,23 @@ impl Repository {
         Ok(Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?))
     }
 
+    /// Open the Git view of `capture`, reading only what the view of an open push log
+    /// session lacks.
+    async fn continued_view(
+        &self,
+        capture: &CapsuleRepositoryCapture,
+    ) -> Result<CapsuleRepositoryView> {
+        // Those views read from the origin, and `capture` may read through a CDN.
+        let live = match self.edge_reads {
+            Some(_) => None,
+            None => self.push_log.git_view().await?,
+        };
+        Ok(match live {
+            Some(live) => capture.git_view_after(&live, GIT_VIEW_LIMITS).await?,
+            None => capture.git_view(GIT_VIEW_LIMITS).await?,
+        })
+    }
+
     pub(crate) async fn open_capsule_repository(
         &self,
         server: &Server,
@@ -782,16 +810,15 @@ impl Repository {
         let Some(listed) = self.push_log.listed(wants) else {
             return Ok(opened);
         };
-        let wants = wants
-            .iter()
-            .filter_map(|want| want.as_slice().try_into().ok());
-        let visible = opened.0.git_visibility().await?;
-        let visible = visible.contains_any(&wants.collect::<Vec<_>>()).await;
-        if !visible
-            .map_err(crab_read::ReadError::from)?
-            .contains(&false)
-        {
-            return Ok(opened);
+        if let VisibilityReconciliation::Paged(closures) = opened.0.git_visibility().await? {
+            // `options` can hide refs, and such a ref shows a client nothing.
+            let refs = opened.1.refs();
+            let shown = FetchNegotiation::open(&closures, refs, wants, &[], cancellation).await;
+            match shown.map(drop) {
+                Ok(()) => return Ok(opened),
+                Err(crab_read::ReadError::UnauthorizedObject) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         let (layout, identity) = (&self.layout, &self.identity);
         let repository =
@@ -966,7 +993,7 @@ impl Repository {
         let rebuild = async {
             let view = match retained {
                 Some(view) => view,
-                None => capture.git_view(GIT_VIEW_LIMITS).await?,
+                None => self.continued_view(&capture).await?,
             };
             Self::open_browse(
                 view.with_browse_indexes(indexes),

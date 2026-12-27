@@ -7,7 +7,7 @@
 
 use std::{
     sync::LazyLock,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -56,6 +56,9 @@ pub(crate) const MAX_REFS: usize = 256;
 pub(crate) const MAX_GROUP: usize = 32;
 /// How long a client can repeat a push and learn that it already committed.
 const RECEIPT_TTL_MS: i64 = 60 * 60 * 1000;
+/// Expired receipts that one group may delete. This also catches up behind a full one.
+const MAX_EXPIRED: usize = 48;
+const _: () = assert!(MAX_EXPIRED > MAX_GROUP);
 /// How long a push may rely on the access and organization policy that it read.
 ///
 /// Every host must use the same limit, because a change to either waits for it.
@@ -63,23 +66,33 @@ const AUTHORITY_TTL: Duration = Duration::from_millis(500);
 /// Time that a group of pushes needs from the check of its first one to its commit.
 const GROUP_TIME: Duration = Duration::from_millis(100);
 
-/// Moment until which a push may commit, on the clock of its owner's process.
+/// Moment until which a push may commit, on the clocks of its owner's process.
 ///
 /// Access and organization policy live in other Cells, so an append cannot prove
 /// them itself. It proves instead that they were read a moment ago.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(transparent)]
-pub(crate) struct Authority(u64);
+pub(crate) struct Authority {
+    /// Milliseconds since the process started. This clock can stand still while the
+    /// host is suspended.
+    steady: u64,
+    /// Milliseconds since 1970. This clock can be set back.
+    wall: u64,
+}
 
 impl Authority {
-    fn clock() -> Duration {
+    fn after(time: Duration) -> Self {
         static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-        START.elapsed()
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+        let end = |clock: Duration| (clock + time).as_millis() as u64;
+        Self {
+            steady: end(START.elapsed()),
+            wall: end(wall.unwrap_or_default()),
+        }
     }
 
     /// Take this before the first read that authorizes the push.
     pub(crate) fn begin() -> Self {
-        Self((Self::clock() + AUTHORITY_TTL).as_millis() as u64)
+        Self::after(AUTHORITY_TTL)
     }
 
     pub(crate) fn is_current(self) -> bool {
@@ -91,8 +104,14 @@ impl Authority {
         self.lasts(AUTHORITY_TTL / 2)
     }
 
+    /// Whether to read again now, so that later pushes need not wait for it.
+    pub(crate) fn is_aging(self) -> bool {
+        !self.lasts(AUTHORITY_TTL * 3 / 4)
+    }
+
     fn lasts(self, time: Duration) -> bool {
-        (Self::clock() + time).as_millis() < u128::from(self.0)
+        let end = Self::after(time);
+        end.steady < self.steady && end.wall < self.wall
     }
 
     /// Wait until no push can commit with access or policy that it read earlier.
@@ -273,7 +292,7 @@ pub(crate) struct Group {
     pub(crate) session: Uuid,
     /// Next sequence when this session loaded the log.
     pub(crate) opened: u64,
-    /// Owner epoch of the submitting process, whose clock [`Authority`] uses.
+    /// Owner epoch of the submitting process, whose clocks [`Authority`] uses.
     pub(crate) epoch: u64,
     /// Exact policy that the owner evaluated for each push.
     pub(crate) policy: PolicyVersion,
@@ -281,6 +300,8 @@ pub(crate) struct Group {
     pub(crate) auto_merge: bool,
     /// Latest contiguous entry that the owner has installed.
     pub(crate) applied: u64,
+    /// Latest position that the session knew when it sent this group.
+    pub(crate) seen: u64,
     /// No two of them change the same ref.
     pub(crate) pushes: Vec<Submission>,
 }
@@ -308,6 +329,9 @@ pub(crate) struct Submission {
 pub(crate) enum Outcome {
     Accepted {
         sequence: u64,
+        /// Whether webhook deliveries of the repository wait for their sender.
+        #[serde(default)]
+        delivers: bool,
     },
     /// The log moved outside this session. Load it again before retrying.
     Stale,
@@ -441,20 +465,6 @@ impl State {
             request: push.request,
         };
         context.put_document(&expiry_key(sequence), &expiry)?;
-        // Two removals for each new receipt always catch up with a busier past.
-        for (key, expired) in context.documents_after::<Expiry>(EXPIRIES, None, 2)? {
-            if expired.at_ms > context.now_ms() {
-                break;
-            }
-            let receipt = request_key(&expired.request);
-            // A later publication of this request has its own expiry.
-            if let Some(latest) = context.document::<Receipt>(&receipt)?
-                && expiry_key(latest.sequence) == key
-            {
-                context.delete_document(&receipt)?;
-            }
-            context.delete_document(&key)?;
-        }
         if let Some(recent) = &mut push.hints.recent {
             let transaction = push.entry.accepted.transaction_id();
             recent.intent.transaction = transaction.ok().map(str::to_owned);
@@ -468,6 +478,62 @@ impl State {
         }
         Ok(sequence)
     }
+}
+
+/// Outcomes of a group that ran before, if this is its repetition.
+///
+/// The owner repeats an append whose reply was lost, and the first one may have
+/// committed. Its pushes then left receipts with their transactions, which no other
+/// attempt shares.
+fn repeated(
+    context: &Transaction<'_>,
+    group: &Group,
+) -> Result<Option<MutationResult<Vec<Outcome>>>> {
+    let mut sequences = Vec::with_capacity(group.pushes.len());
+    for push in &group.pushes {
+        sequences.push(
+            match context.document::<Receipt>(&request_key(&push.request))? {
+                Some(receipt) if receipt.transaction == push.transaction => Some(receipt.sequence),
+                // The refs of a push stay locked until its append has returned. So if
+                // the same request has committed since, nobody waits for this one.
+                Some(receipt) if receipt.sequence > group.seen => {
+                    let outcomes = vec![Outcome::Stale; group.pushes.len()];
+                    return Ok(Some(MutationResult::Rejected(outcomes)));
+                }
+                _ => None,
+            },
+        );
+    }
+    if sequences.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let delivers = webhooks::is_due(context)?;
+    let outcomes = sequences.into_iter().map(|sequence| match sequence {
+        Some(sequence) => Outcome::Accepted { sequence, delivers },
+        // The first append refused it.
+        None => Outcome::Expired,
+    });
+    Ok(Some(MutationResult::Success(outcomes.collect())))
+}
+
+/// Delete the oldest expired receipts after a group has added `new` ones.
+fn expire_receipts(context: &Transaction<'_>, new: usize) -> Result<()> {
+    // More removals than new receipts always catch up with a busier past.
+    let limit = (2 * new).min(MAX_EXPIRED);
+    for (key, expired) in context.documents_after::<Expiry>(EXPIRIES, None, limit)? {
+        if expired.at_ms > context.now_ms() {
+            break;
+        }
+        let receipt = request_key(&expired.request);
+        // A later publication of this request has its own expiry.
+        if let Some(latest) = context.document::<Receipt>(&receipt)?
+            && expiry_key(latest.sequence) == key
+        {
+            context.delete_document(&receipt)?;
+        }
+        context.delete_document(&key)?;
+    }
+    Ok(())
 }
 
 /// Commit pushes, and tell the outcome of each in order.
@@ -485,12 +551,14 @@ impl Mutation for Append {
         context: &mut Transaction<'_>,
         group: Group,
     ) -> Result<MutationResult<Vec<Outcome>>> {
-        let pushes = group.pushes;
-        let count = pushes.len();
+        let count = group.pushes.len();
         if group.session.is_nil() || !(1..=MAX_GROUP).contains(&count) {
             return Err(Error::Invalid("incompatible Git log group"));
         }
-        pushes.iter().try_for_each(validate)?;
+        group.pushes.iter().try_for_each(validate)?;
+        if let Some(outcomes) = repeated(context, &group)? {
+            return Ok(outcomes);
+        }
         let refuse = |outcome| Ok(MutationResult::Rejected(vec![outcome; count]));
         if context.owner_epoch()? != group.epoch {
             return refuse(Outcome::Stale);
@@ -514,10 +582,11 @@ impl Mutation for Append {
         }
         state.advance(group.applied)?;
         state.trim(context, APPEND_TRIM * count as u64)?;
+        let first = state.next;
         let mut outcomes = Vec::with_capacity(count);
         // Earliest end of an authority that an accepted push relies on.
         let mut granted: Option<Authority> = None;
-        for push in pushes {
+        for push in group.pushes {
             let authority = push.authority;
             // One authority that ends before the commit would refuse the whole group.
             outcomes.push(if !authority.lasts(GROUP_TIME) {
@@ -531,19 +600,29 @@ impl Mutation for Append {
                 if !push.publish_actions(context)? {
                     return refuse(Outcome::Busy);
                 }
-                let sequence = state.record(context, push)?;
-                Outcome::Accepted { sequence }
+                Outcome::Accepted {
+                    sequence: state.record(context, push)?,
+                    delivers: false,
+                }
             });
         }
-        match granted {
-            // Storing them took time too, and only the commit makes them count.
-            Some(granted) if !granted.is_current() => refuse(Outcome::Expired),
-            Some(_) => {
-                context.put_document(STATE, &state)?;
-                Ok(MutationResult::Success(outcomes))
+        let Some(granted) = granted else {
+            return Ok(MutationResult::Rejected(outcomes));
+        };
+        context.put_document(STATE, &state)?;
+        expire_receipts(context, (state.next - first) as usize)?;
+        // Asking the Cell after each push would delay the next append.
+        let is_due = webhooks::is_due(context)?;
+        for outcome in &mut outcomes {
+            if let Outcome::Accepted { delivers, .. } = outcome {
+                *delivers = is_due;
             }
-            None => Ok(MutationResult::Rejected(outcomes)),
         }
+        // Storing them took time too, and only the commit makes them count.
+        if !granted.is_current() {
+            return refuse(Outcome::Expired);
+        }
+        Ok(MutationResult::Success(outcomes))
     }
 }
 
@@ -679,4 +758,4 @@ impl Read for FindRequest {
 
 #[cfg(test)]
 #[path = "git_log_tests.rs"]
-mod tests;
+pub(super) mod tests;

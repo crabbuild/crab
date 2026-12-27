@@ -1,18 +1,21 @@
 use super::*;
 use uuid::Uuid;
 
-pub(in crate::cells) fn initialize(
+/// Checks that this Cell belongs to `repository`, or creates its tables.
+///
+/// Returns whether it found the tables. A transaction that creates them can
+/// still be undone.
+pub(in crate::cells) fn identify(
     context: &Transaction<'_>,
     repository: Uuid,
     create: bool,
-    operation: u32,
-    mutation: bool,
-) -> crate::cells::Result<()> {
+) -> crate::cells::Result<bool> {
     let tables = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repository_identity'",
         &[],
     )?;
-    if tables.rows.is_empty() {
+    let found = !tables.rows.is_empty();
+    if !found {
         // Serving must not recreate a Cell whose catalog already says ready.
         // Only explicit initialization of an unpublished repository creates it.
         if !create {
@@ -46,6 +49,15 @@ pub(in crate::cells) fn initialize(
             "repository Cell identity does not match its catalog",
         ));
     }
+    Ok(found)
+}
+
+/// Refuses an operation whose records a preparation has yet to convert.
+pub(in crate::cells) fn ensure_ready(
+    context: &Transaction<'_>,
+    operation: u32,
+    mutation: bool,
+) -> crate::cells::Result<()> {
     let maintenance = matches!(
         (operation, mutation),
         (crate::cells::application::INITIALIZE, false)

@@ -109,8 +109,8 @@ async fn catalog_readers_share_only_the_next_undispatched_view() {
         .await
         .unwrap();
     read(target, Some(1)).await.unwrap();
-    let (push, _) = crate::cells::recent::authorize(read(target, None)).await;
-    push.unwrap();
+    let push = crate::cells::recent::authorize(read(target, None)).await;
+    push.unwrap().0.unwrap();
     assert_eq!(script.bodies.lock().unwrap().len(), 3);
 
     drop(active);

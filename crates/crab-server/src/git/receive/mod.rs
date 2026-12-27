@@ -19,11 +19,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::{
-    auth::Principal,
-    cells::repository::suggestions::SuggestionVersion,
-    repository::Repository,
-    server::{Server, webhooks},
-    transfer_admission::GIT_WAIT,
+    auth::Principal, cells::repository::suggestions::SuggestionVersion, repository::Repository,
+    server::Server, transfer_admission::GIT_WAIT,
 };
 
 mod action_push;
@@ -893,11 +890,6 @@ pub(crate) async fn receive(
         };
         // Free the place before the client can send its next push.
         drop(place);
-        // The reply may have started before this push committed, or its client
-        // may be gone, so no response can wake the webhook sender for it.
-        if completed.is_ok() {
-            webhooks::wake(&worker_server, &entry);
-        }
         if let Err(Err(error)) = send.send(completed) {
             tracing::error!(error = ?error, "disconnected Git receive failed");
         }

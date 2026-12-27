@@ -729,7 +729,7 @@ async fn foreground_checkpoint_preserves_headroom_before_the_hard_bound() {
         crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD
     );
 
-    repo.checkpoint_now(&server, &CancellationToken::new())
+    repo.checkpoint_now(&server, &before, &CancellationToken::new())
         .await
         .unwrap();
     let checkpoint = repo.open_view().await.unwrap();
@@ -745,6 +745,12 @@ async fn foreground_checkpoint_preserves_headroom_before_the_hard_bound() {
     let after = repo.open_view().await.unwrap();
     assert_eq!(after.refs().get("refs/heads/main"), Some(&result.1));
     assert_eq!(after.ref_capsule_count("refs/heads/main"), 1);
+    // One large push can fill a repository just as well.
+    repo.checkpoint_now(&server, &after, &CancellationToken::new())
+        .await
+        .unwrap();
+    let folded = repo.open_view().await.unwrap();
+    assert_eq!(folded.ref_capsule_count("refs/heads/main"), 0);
     close(&server).await;
 }
 

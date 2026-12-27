@@ -323,66 +323,62 @@ impl CellClient {
             Delivery::Mutation(identity) => Some(identity),
             _ => None,
         };
-        let request = application::Request {
+        let bytes = bytes::Bytes::from(serde_json::to_vec(&application::Request {
             target,
             operation,
             mutation,
-            input: serde_json::to_value(input)?,
+            input,
             minimum,
-        };
-        let bytes = bytes::Bytes::from(serde_json::to_vec(&request)?);
+        })?);
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(Error::Invalid("Cell request exceeds its byte limit"));
         }
-        let is_mutation = request.mutation.is_some();
+        let is_mutation = mutation.is_some();
         // Every future that awaits a Cell would otherwise embed several copies.
-        let send = Box::pin(async {
-            #[cfg(test)]
-            self.sent.lock().unwrap().push(Sent {
-                target,
-                operation,
-                is_mutation,
-            });
-            let started = std::time::Instant::now();
-            let result = self
-                .send(
+        let deliver = |client: Self, bytes| {
+            Box::pin(async move {
+                #[cfg(test)]
+                client.sent.lock().unwrap().push(Sent {
                     target,
-                    bytes.clone(),
-                    is_mutation,
-                    snapshot,
                     operation,
-                    budget,
-                )
-                .await;
-            tracing::debug!(
-                class = ?target.class(),
-                operation,
-                is_mutation,
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-                failed = result.is_err(),
-                "Cell request completed"
-            );
-            result
-        });
+                    is_mutation,
+                });
+                let started = std::time::Instant::now();
+                let result = client
+                    .send(target, bytes, is_mutation, snapshot, operation, budget)
+                    .await;
+                tracing::debug!(
+                    class = ?target.class(),
+                    operation,
+                    is_mutation,
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    failed = result.is_err(),
+                    "Cell request completed"
+                );
+                result
+            })
+        };
         if is_mutation || minimum.is_some() {
-            return send.await;
+            return deliver(self.clone(), bytes).await;
         }
         let reply = if Recent::applies() {
-            self.recent
-                .answer(bytes.clone(), async { Ok(send.await?.0) })
-                .await?
+            let ask = || {
+                let delivered = deliver(self.clone(), bytes.clone());
+                async { Ok(delivered.await?.0) }
+            };
+            self.recent.answer(bytes.clone(), ask).await?
         } else if let Address::Catalog(partition) = target
             && operation == ReadView::ID
         {
             // Queue time counts against the original request deadline.
-            let read = self
-                .recent
-                .catalog_view(partition, async { Ok(send.await?.0) });
+            let read = self.recent.catalog_view(partition, async {
+                Ok(deliver(self.clone(), bytes).await?.0)
+            });
             tokio::time::timeout(budget, read)
                 .await
                 .map_err(Error::sdk)??
         } else {
-            return send.await;
+            return deliver(self.clone(), bytes).await;
         };
         Ok((reply, CommandTiming::default()))
     }

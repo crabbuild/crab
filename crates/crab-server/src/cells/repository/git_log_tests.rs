@@ -39,6 +39,14 @@ fn oid(value: u8) -> String {
     format!("{value:040x}")
 }
 
+/// The answer to a push of a repository without webhooks.
+fn accepted_at(sequence: u64) -> Outcome {
+    Outcome::Accepted {
+        sequence,
+        delivers: false,
+    }
+}
+
 /// One owner session that appends ref changes.
 struct Owner {
     _server: std::sync::Arc<Server>,
@@ -49,6 +57,7 @@ struct Owner {
     session: Uuid,
     opened: u64,
     applied: u64,
+    seen: u64,
     heads: BTreeMap<String, CapsuleRefHead>,
 }
 
@@ -73,6 +82,7 @@ impl Owner {
             session: Uuid::now_v7(),
             opened: 0,
             applied: 0,
+            seen: 0,
             heads: BTreeMap::new(),
         };
         let page = owner.load(0).await;
@@ -152,7 +162,8 @@ impl Owner {
         )
         .await
         .unwrap();
-        let leaf = encode_leaf(&logged.leaf);
+        let bytes = logged.leaf.bytes().clone();
+        let leaf = encode_leaf(&bytes);
         let submission = Submission {
             authority: Authority::begin(),
             request: request(plan),
@@ -169,7 +180,7 @@ impl Owner {
             closure: None,
             webhooks: None,
         };
-        (self.group(vec![submission]), logged.leaf)
+        (self.group(vec![submission]), bytes)
     }
 
     fn group(&self, pushes: Vec<Submission>) -> Group {
@@ -183,6 +194,7 @@ impl Owner {
             },
             auto_merge: false,
             applied: self.applied,
+            seen: self.seen,
             pushes,
         }
     }
@@ -213,9 +225,10 @@ impl Owner {
     /// Append an entry that has to be accepted, and show its refs.
     async fn commit(&mut self, push: Group) -> u64 {
         let accepted = push.pushes[0].entry.accepted.clone();
-        let Outcome::Accepted { sequence } = self.append(push).await else {
+        let Outcome::Accepted { sequence, .. } = self.append(push).await else {
             panic!("the append was not accepted");
         };
+        self.seen = sequence;
         for moved in &accepted.refs {
             let shown = self.heads.get(&moved.name);
             let shown = shown.map(|head| head.visible(&BTreeSet::new()));
@@ -264,6 +277,7 @@ impl Owner {
         let state = self.load(0).await.state;
         self.session = Uuid::now_v7();
         (self.opened, self.applied) = (state.next, state.applied);
+        self.seen = state.next - 1;
     }
 
     /// Accept a direct decision, then record its completion.
@@ -390,7 +404,7 @@ async fn an_append_replay_before_installation_charges_the_workflow_once() {
             .command::<Append>(owner.cell.target, request, input)
             .await
             .unwrap();
-        assert_eq!(result.output, [Outcome::Accepted { sequence: 1 }]);
+        assert_eq!(result.output, [accepted_at(1)]);
     }
     assert_eq!(owner.load(0).await.entries.len(), 1);
     assert!(matches!(
@@ -410,7 +424,7 @@ async fn an_accepted_entry_keeps_its_exact_leaf_until_the_origin_has_it() {
         accepted, chunks, ..
     } = push.pushes[0].entry.clone();
     assert!(chunks > CHUNKS_PER_PAGE);
-    assert_eq!(owner.append(push).await, Outcome::Accepted { sequence: 1 });
+    assert_eq!(owner.append(push).await, accepted_at(1));
 
     let page = owner.load(0).await;
     assert!(!page.state.is_settled());
@@ -522,8 +536,7 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
     }
     assert!(owner.load(0).await.state.is_settled());
     let allowed = owner.change(1, &refs[..MAX_REFS]).await;
-    let accepted = Outcome::Accepted { sequence: 1 };
-    assert_eq!(owner.append(allowed).await, accepted);
+    assert_eq!(owner.append(allowed).await, accepted_at(1));
     fixtures::close(&owner._server).await;
 }
 
@@ -548,7 +561,7 @@ async fn a_page_holds_the_largest_entries_that_the_log_takes() {
         let push = largest(plan, "n").await;
         assert!(push.pushes[0].entry.fits());
         let sequence = u64::from(plan) + 1;
-        assert_eq!(owner.append(push).await, Outcome::Accepted { sequence });
+        assert_eq!(owner.append(push).await, accepted_at(sequence));
     }
     let page = owner.load(0).await;
     assert_eq!(page.entries.len(), PAGE);
@@ -576,6 +589,77 @@ async fn a_repeated_request_finds_its_latest_transaction() {
     owner.settle(owner.epoch, 3).await.unwrap();
     assert_eq!(owner.read::<FindRequest>(request(1)).await, Some(latest));
     assert_eq!(owner.read::<FindRequest>(request(3)).await, None);
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_group_commits_nothing_again() {
+    let owner = Owner::start().await;
+    let late = owner.change(1, &[("refs/heads/late", Some(1))]).await;
+    let mut pushes = late.pushes;
+    pushes[0].authority = Authority::after(GROUP_TIME / 2);
+    let one = owner.change(2, &[("refs/heads/one", Some(1))]).await;
+    pushes.extend(one.pushes);
+    let bytes = serde_json::to_vec(&owner.group(pushes)).unwrap();
+    for _ in 0..2 {
+        let group = serde_json::from_slice(&bytes).unwrap();
+        let outcomes = owner.write::<Append>(group).await;
+        assert_eq!(outcomes, [Outcome::Expired, accepted_at(1)]);
+    }
+    assert_eq!(owner.load(0).await.entries.len(), 1);
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repetition_that_arrives_after_its_refs_moved_commits_nothing() {
+    let mut owner = Owner::start().await;
+    let topic = "refs/heads/topic";
+    let create = owner.change(1, &[(topic, Some(1))]).await;
+    let bytes = serde_json::to_vec(&create).unwrap();
+    owner.commit(create).await;
+    let delete = owner.change(2, &[(topic, None)]).await;
+    owner.commit(delete).await;
+    let again = owner.change(1, &[(topic, Some(1))]).await;
+    owner.commit(again).await;
+    let late = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(owner.append(late).await, Outcome::Stale);
+    fixtures::close(&owner._server).await;
+}
+
+/// Append pushes once every receipt so far has expired.
+pub(in crate::cells::repository) struct AppendLater;
+
+impl Mutation for AppendLater {
+    const CLASS: &'static str = Append::CLASS;
+    const ID: u32 = 65_506;
+    type Input = Group;
+    type Output = Vec<Outcome>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        group: Group,
+    ) -> Result<MutationResult<Vec<Outcome>>> {
+        context.wait(RECEIPT_TTL_MS + 1);
+        Append::execute(context, group)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_deletes_the_two_oldest_expired_receipts() {
+    let mut owner = Owner::start().await;
+    for plan in 1..=5 {
+        owner.accept(plan).await;
+    }
+    let (mut push, _) = owner.prepare(6, 64).await;
+    push.pushes[0].authority = Authority::begin();
+    owner.write::<AppendLater>(push).await;
+    let mut left = Vec::new();
+    for plan in 1..=6 {
+        if owner.read::<FindRequest>(request(plan)).await.is_some() {
+            left.push(plan);
+        }
+    }
+    assert_eq!(left, [3, 4, 5, 6]);
     fixtures::close(&owner._server).await;
 }
 
@@ -657,6 +741,18 @@ async fn a_policy_change_rejects_an_append() {
     fixtures::close(&owner._server).await;
 }
 
+#[test]
+fn an_authority_ends_on_either_clock() {
+    let current = Authority::begin();
+    let suspended = Authority { wall: 0, ..current };
+    let set_back = Authority {
+        steady: 0,
+        ..current
+    };
+    let is_current = [current, suspended, set_back].map(Authority::is_current);
+    assert_eq!(is_current, [true, false, false]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_cannot_commit_after_a_reported_access_change() {
     let owner = Owner::start().await;
@@ -677,14 +773,12 @@ async fn a_group_commits_every_push_that_is_still_authorized() {
     let mut owner = Owner::start().await;
     let branch = async |name| owner.change(1, &[(name, Some(1))]).await.pushes;
     let mut pushes = branch("refs/heads/late").await;
-    let soon = Authority::clock() + GROUP_TIME / 2;
-    pushes[0].authority = Authority(soon.as_millis() as u64);
+    pushes[0].authority = Authority::after(GROUP_TIME / 2);
     pushes.extend(branch("refs/heads/one").await);
     pushes.extend(branch("refs/heads/two").await);
     let outcomes = owner.write::<Append>(owner.group(pushes)).await;
-    let accepted = [1, 2].map(|sequence| Outcome::Accepted { sequence });
     assert_eq!(outcomes[0], Outcome::Expired);
-    assert_eq!(outcomes[1..], accepted);
+    assert_eq!(outcomes[1..], [1, 2].map(accepted_at));
 
     let page = owner.load(0).await;
     let entries = page.entries.iter();
@@ -722,7 +816,7 @@ async fn a_group_has_a_limited_number_of_pushes() {
         assert!(command.await.is_err());
     }
     let outcomes = owner.write::<Append>(group(MAX_GROUP).await).await;
-    let accepted = (1..=MAX_GROUP as u64).map(|sequence| Outcome::Accepted { sequence });
+    let accepted = (1..=MAX_GROUP as u64).map(accepted_at);
     assert!(outcomes.into_iter().eq(accepted));
     fixtures::close(&owner._server).await;
 }
@@ -789,7 +883,11 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
     let (deliveries, state, open) = effects().await;
     assert!(deliveries.is_empty() && state == 0 && open == 1);
 
-    let accepted = Outcome::Accepted { sequence: 1 };
+    // Its owner learns from the answer that the sender has work.
+    let accepted = Outcome::Accepted {
+        sequence: 1,
+        delivers: true,
+    };
     assert_eq!(owner.append(push().await).await, accepted);
     let (deliveries, state, open) = effects().await;
     let [delivery] = deliveries.as_slice() else {
