@@ -597,6 +597,10 @@ jobs:
           run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_transaction_recovery
           run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate
           run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_query_coordinator_loss
+          run_case crab-server iceberg::tests::preview::query::rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows
+          run_case crab-server iceberg::tests::preview::query::background_retries_keep_one_private_result_and_recheck_access
+          run_case crab-server iceberg::tests::preview::query::sql_alarm_reopens_the_accepted_commit_after_coordinator_loss
+          run_case crab-server iceberg::tests::preview::query::two_replicas_reduce_once_after_losing_a_completed_task
           run_case crab-server iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access
           run_case crab-server iceberg::tests::preview::rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows
           run_case crab-cli cmd::gc::captured_index_tests::iceberg_tables::rustfs_repository_sweep_preserves_tagged_rows
