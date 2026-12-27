@@ -38,6 +38,7 @@ function sources(run: IcebergRun): IcebergQueryInput[] {
 
 export function QueryHistory({
   repo,
+  csrf,
   commit,
   submitted,
   revision,
@@ -47,6 +48,7 @@ export function QueryHistory({
   recovery,
 }: {
   revision: number;
+  csrf: string;
   recovery?: string;
   inputs: Source[];
   onOpen: (sql: string) => void;
@@ -71,7 +73,16 @@ export function QueryHistory({
     setView("table");
     setError(undefined);
   }
-  const capture = useRequestLifetime({ scope: repo.id, reset: clearResult });
+  const [cancelling, setCancelling] = useState<string>();
+  const [cancelError, setCancelError] = useState<string>();
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    reset() {
+      clearResult();
+      setCancelling(undefined);
+      setCancelError(undefined);
+    },
+  });
   useEffect(() => () => pending.current?.abort(), []);
   async function toggleResult(run: IcebergRun) {
     clearResult();
@@ -97,6 +108,7 @@ export function QueryHistory({
       setOpen(true);
       setSearch("");
       setPinned(false);
+      setCancelError(undefined);
       clearResult();
     }
   }, [submitted]);
@@ -106,6 +118,34 @@ export function QueryHistory({
     undefined,
     { revision },
   );
+  async function cancelRun(id: string) {
+    const lifetime = capture();
+    setCancelling(id);
+    setCancelError(undefined);
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, "tables/queries/" + encodeURIComponent(id)),
+        {
+          method: "DELETE",
+          headers: {
+            "X-Crab-Repository-Id": repo.id,
+            "X-CSRF-Token": csrf,
+          },
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      if (!response.ok) throw new Error();
+      // Completion can win the race. Show the committed state from history.
+      history.retry();
+    } catch {
+      if (lifetime.current())
+        setCancelError(
+          "Could not confirm cancellation. Refresh history to check the run.",
+        );
+    } finally {
+      if (lifetime.current()) setCancelling(undefined);
+    }
+  }
   return (
     <details
       className="min-w-0 border-b px-4 py-3 text-xs max-sm:px-2"
@@ -153,12 +193,14 @@ export function QueryHistory({
               disabled={history.loading}
               onClick={() => {
                 clearResult();
+                setCancelError(undefined);
                 history.retry();
               }}
             >
               <RotateCwIcon data-icon="inline-start" /> Refresh history
             </Button>
           </div>
+          {cancelError && <p role="alert">{cancelError}</p>}
           <Result state={history}>
             {(history) => {
               if (!history.length)
@@ -260,6 +302,19 @@ export function QueryHistory({
                           {run.background && <span>Background</span>}
                           {run.finished_ms !== null && (
                             <span>{run.finished_ms - run.started_ms} ms</span>
+                          )}
+                          {run.background && run.state === "running" && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              className="ml-auto"
+                              disabled={!!cancelling}
+                              onClick={() => void cancelRun(run.id)}
+                            >
+                              {cancelling === run.id
+                                ? "Cancelling…"
+                                : "Cancel run"}
+                            </Button>
                           )}
                           {run.background && run.state === "completed" && (
                             <Button

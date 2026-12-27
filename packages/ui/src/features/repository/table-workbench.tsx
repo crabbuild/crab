@@ -449,6 +449,7 @@ export default function ServerSQL(props: Props) {
       <div className="grid grid-cols-2 has-[details[open]]:grid-cols-1">
         <QueryHistory
           repo={repo}
+          csrf={csrf}
           commit={commit}
           inputs={inputs}
           submitted={submitted}

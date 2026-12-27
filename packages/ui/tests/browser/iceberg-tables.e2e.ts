@@ -1255,10 +1255,19 @@ test("admins grant and revoke compute independently of membership", async ({
   expect(revision).toBe(2);
 });
 
-test("background history separates pinned results and never polls while closed", async ({
-  page,
-}) => {
+async function backgroundHistory(page: Page, cancelled = false) {
   const { lifecycle } = await mockPullRequest(page);
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "fixture-csrf",
+        sign_in_id: "iceberg-session",
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    }),
+  );
   const { tableFromArrays, tableToIPC } = await import("apache-arrow");
   const body = Buffer.from(tableToIPC(tableFromArrays({ orders: [42] })));
   const id = "019a4aad-1d00-70a0-99b9-955beb9d40e7";
@@ -1283,9 +1292,24 @@ test("background history separates pinned results and never polls while closed",
     result_bytes: body.byteLength,
     statement_hash: "fingerprint",
   };
-  let lists = 0;
-  let downloads = 0;
-  let submitted = 0;
+  const counts = { lists: 0, downloads: 0, submitted: 0, cancellations: 0 };
+  const terminal = cancelled
+    ? { ...run, state: "cancelled", inputs: null, result_bytes: 0 }
+    : run;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/queries/" + id),
+    (route) => {
+      const request = route.request();
+      expect(request.method()).toBe("DELETE");
+      expect(request.headers()["x-crab-repository-id"]).toBe(
+        lifecycle.repositoryId,
+      );
+      expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      counts.cancellations++;
+      if (counts.cancellations === 1) return route.fulfill({ status: 503 });
+      return route.fulfill({ json: terminal });
+    },
+  );
   await page.route(
     (url) => url.pathname.endsWith("/tables"),
     (route) =>
@@ -1317,7 +1341,7 @@ test("background history separates pinned results and never polls while closed",
   await page.route(
     (url) => url.pathname.endsWith("/tables/query"),
     (route) => {
-      submitted++;
+      counts.submitted++;
       expect(
         new URL(route.request().url()).searchParams.get("background"),
       ).toBe("true");
@@ -1330,7 +1354,7 @@ test("background history separates pinned results and never polls while closed",
     (route) => {
       const result = new URL(route.request().url()).searchParams.get("result");
       if (result) {
-        downloads++;
+        counts.downloads++;
         expect(result).toBe(id);
         return route.fulfill({
           contentType: "application/vnd.apache.arrow.stream",
@@ -1341,12 +1365,12 @@ test("background history separates pinned results and never polls while closed",
           body,
         });
       }
-      lists++;
+      counts.lists++;
       return route.fulfill({
         json: [
-          lists === 1
+          counts.lists === 1
             ? { ...run, state: "running", finished_ms: null, inputs: null }
-            : run,
+            : terminal,
           {
             ...run,
             id: "other-revision",
@@ -1365,9 +1389,16 @@ test("background history separates pinned results and never polls while closed",
   const bench = page.getByRole("region", { name: "SQL workbench" });
   const submit = bench.getByRole("button", { name: "Run in background" });
   await expect(submit).toBeVisible();
-  expect(lists).toBe(0);
+  expect(counts.lists).toBe(0);
   await submit.click();
   await expect(bench.getByText("running", { exact: true })).toBeVisible();
+  return { bench, counts };
+}
+
+test("background history separates pinned results and never polls while closed", async ({
+  page,
+}) => {
+  const { bench, counts } = await backgroundHistory(page);
   await bench.getByRole("button", { name: "Refresh history" }).click();
   await expect(bench.getByText(/schema 2 · snapshot 712/)).toBeVisible();
   const search = bench.getByRole("searchbox", { name: "Search query history" });
@@ -1382,15 +1413,47 @@ test("background history separates pinned results and never polls while closed",
   await expect(
     bench.getByRole("button", { name: "View result" }),
   ).toBeVisible();
-  expect(lists).toBe(2);
-  expect(downloads).toBe(0);
+  expect(counts.lists).toBe(2);
+  expect(counts.downloads).toBe(0);
   await bench.getByRole("button", { name: "View result" }).click();
   await expect(
     bench.getByRole("cell", { name: "42", exact: true }),
   ).toBeVisible();
-  expect(downloads).toBe(1);
-  expect(submitted).toBe(1);
+  expect(counts.downloads).toBe(1);
+  expect(counts.submitted).toBe(1);
 });
+
+for (const cancelled of [false, true]) {
+  const winner = cancelled ? "cancellation" : "completion";
+  test(
+    "background history preserves the winning " +
+      winner +
+      " after a failed cancel",
+    async ({ page }) => {
+      const { bench, counts } = await backgroundHistory(page, cancelled);
+      const cancel = bench.getByRole("button", { name: "Cancel run" });
+      await cancel.click();
+      await expect(
+        bench.getByText(/Could not confirm cancellation/),
+      ).toBeVisible();
+      await expect(bench.getByText("running", { exact: true })).toBeVisible();
+      await cancel.click();
+      await expect(cancel).toHaveCount(0);
+      expect(counts.cancellations).toBe(2);
+      await expect(
+        bench.getByText(/Could not confirm cancellation/),
+      ).toHaveCount(0);
+      await expect(
+        bench.getByText(cancelled ? "cancelled" : "completed", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        bench.getByRole("button", { name: "View result" }),
+      ).toHaveCount(cancelled ? 0 : 1);
+      expect(counts.lists).toBe(2);
+      expect(counts.downloads).toBe(0);
+    },
+  );
+}
 
 test("overview searches wide schemas without starting compute or file reads", async ({
   page,

@@ -476,7 +476,10 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 - **Run in background** submits the same pinned inputs. You can leave the
   page after acknowledgement. Open **Query history** and choose **Refresh
   history** to see status, commit, input snapshots, scan bytes and retained
-  size. **View result** opens a completed background result up to 64 KiB.
+  size. **Cancel run** stops a running background query. If completion
+  wins, the result stays available. If the request fails, refresh history
+  to check the state before retrying. **View result** opens a completed
+  background result up to 64 KiB.
   Reduce larger outputs or run them interactively. History shows your own
   runs from the repository's 24-entry window. Active runs keep their slots.
   **Reopen** copies a retained statement into a fresh tab. For a different

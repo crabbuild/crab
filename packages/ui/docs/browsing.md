@@ -306,6 +306,10 @@ Only **Run on server** should add a history entry.
 
 Search **Query history** by SQL, table, run ID, status, commit or snapshot.
 **This commit** limits the list and totals to the displayed Git revision.
+Choose **Cancel run** on a running background query, then check the
+refreshed status. If the query completed first, **View result** still
+opens its retained output. After an error, use **Refresh history** to
+confirm the state.
 With statement recovery enabled, run SQL, reload and choose **Reopen**.
 Edit the new tab and rerun to see a fresh result. The original tab stays
 intact. SQL literals remain in private history until the receipt rotates.
