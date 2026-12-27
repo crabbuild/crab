@@ -30,8 +30,8 @@ Scoped rules for `crates/`. Root `AGENTS.md` also applies.
 - `crab-staging` — local segment staging, chunk indexes, prepared push plans, multipart resume, compaction, and recovery.
 - `crab-coordination` — push locks, write coordination, and feature-gated DynamoDB, Spanner, and Cosmos DB active-active backends.
 - `crab-lfs` — Git LFS object layout, storage access, and integrity checks; pointer parsing remains in `crab-git`.
-- `crab-server` embeds the published Cellar 0.4.0 native SDK. Cellar owns
-  reusable runtime, persistence, and peer protocol contracts.
+- `crab-server` embeds the Cellar native SDK, at the revision that the workspace
+  manifest names. Cellar owns reusable runtime, persistence, and peer protocol contracts.
 
 ### Read, Cache, and Virtual Filesystems
 
@@ -89,7 +89,7 @@ crab-types
 
 ## Cellar Boundary
 
-`crab-server` embeds the published Cellar native SDK. Product HTTP,
+`crab-server` embeds the Cellar native SDK. Product HTTP,
 authorization, cloud configuration, and deployment policy stay here. Reusable
 runtime and LTX mechanics belong in [Cellar](https://github.com/crabbuild/cellar).
 Read `crates/crab-server/CELLAR.md` for the storage boundary and verification

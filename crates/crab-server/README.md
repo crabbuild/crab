@@ -54,7 +54,7 @@ uses Git over HTTPS for managed repositories and can also
 ## How it works
 
 Crab owns HTTP authorization, product policy, the repository catalog, and Git
-publication. The embedded [Cellar 0.4.0](https://github.com/crabbuild/cellar)
+publication. The embedded [Cellar](https://github.com/crabbuild/cellar)
 SDK runs one native Cell per repository, plus Cells for organizations and the
 account directory. Cellar owns Cell execution, leases, routing, SQLite/LTX
 persistence, and output durability.

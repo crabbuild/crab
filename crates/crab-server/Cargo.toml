@@ -29,7 +29,7 @@ blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
 cellar = { workspace = true }
-cellar-container = "=0.4.0"
+cellar-container = { workspace = true }
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
 crab-types = { workspace = true }
@@ -71,7 +71,7 @@ parquet = { version = "=59.3.1", default-features = false, features = ["arrow", 
 parquet-format-safe = "=0.2.4"
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
 object_store = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls", "socks", "stream"] }
+reqwest = { workspace = true, features = ["rustls-tls", "stream"] }
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 rustls = "0.23"

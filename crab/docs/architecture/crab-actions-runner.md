@@ -87,7 +87,7 @@ showed overlapping times. These samples include idle traffic and polling.
 ### Integration with the Repository Cell push log
 
 The measurements above predate [the push log](https://github.com/crabbuild/crab/pull/1027).
-The server now uses Cellar 0.4.0. Pushes follow two paths.
+They also predate the current Cellar revision. Pushes follow two paths.
 
 | Publication | What commits the event |
 | --- | --- |
@@ -1389,12 +1389,12 @@ compiler in the runner image, package registries and a larger disk.
 
 #### Cellar qualification
 
-Crab's lockfile resolves the same 0.3.0 SDK artifact as the published
-adapter's test lock. The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
-runs the adapter's original `child_execution` and `named_allocations` suites.
-Six support files live outside the published packages. The script reads
-their committed bytes from a local Cellar checkout using the revision recorded
-by both crates. It leaves the checkout and registry untouched.
+The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
+runs the adapter's original `child_execution` and `named_allocations` suites
+at the Cellar revision that `Cargo.lock` pins for both the SDK and the adapter.
+It clones that commit from a local Cellar checkout into the scratch directory,
+so the suites use Cellar's own lock and fixtures. It leaves the checkout
+untouched.
 
 On macOS the published 0.2.4 adapter passed all seven child execution
 tests and the named allocation recovery test. The adapter and Crab
@@ -1409,7 +1409,7 @@ cases before it stopped. Keep these failures open until repeated
 qualification succeeds under load.
 
 From the repository root, use Python 3.11 or newer and a short scratch path
-for the Unix socket. Set `cellar` to a local checkout containing the release
+for the Unix socket. Set `cellar` to a local checkout containing the pinned
 commit. Once the locked dependencies are cached, set `CARGO_NET_OFFLINE=true`
 to repeat the tests without network access.
 
@@ -1468,8 +1468,8 @@ Build the [test](../../../crates/crab-server/tests/actions/runsc/main.rs) from t
 repository root with the same scratch and Cellar checkout as above. Set
 `target` to the VM's Rust target, for example `aarch64-unknown-linux-gnu`.
 Cross-compiling needs a matching C/C++ toolchain and Cargo linker. The
-script registers a test in the temporary adapter manifest and uses the
-published dependency lock unchanged.
+script registers a test in the temporary adapter manifest and uses Cellar's
+dependency lock unchanged.
 
 ```sh
 python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch" --linux-target "$target"
