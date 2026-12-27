@@ -1,6 +1,6 @@
 import { useIssueEditor } from "@/features/issues/editor";
 import { Button } from "@/components/ui/button";
-import { useState, type MouseEvent } from "react";
+import { useMemo, useState, type MouseEvent } from "react";
 import { IssueTable, type Workspace } from "@/features/issues/table";
 import { IssuePreview } from "@/features/issues/preview";
 import type { IssueListItem } from "@/features/issues/model";
@@ -131,7 +131,10 @@ export function DiscussionResults({
     !bulk.identityChanged &&
     !bulk.locked &&
     !bulk.selected.length;
-  const issues = layout.visible.filter((item) => item.kind === "issue");
+  const issues = useMemo(
+    () => layout.visible.filter((item) => item.kind === "issue"),
+    [layout.visible],
+  );
   const row = (item: DiscussionItem) => (
     <DiscussionRow
       key={`${item.kind}:${item.number}`}
@@ -150,14 +153,11 @@ export function DiscussionResults({
       onPreview={
         view === "issues" && item.kind === "issue" && !bulk.identityChanged
           ? (trigger) => {
-              const items = layout.visible.filter(
-                (row) => row.kind === "issue",
-              );
               setPreview({
                 scope,
                 trigger,
-                items,
-                initial: items.indexOf(item),
+                items: issues,
+                initial: issues.indexOf(item),
               });
             }
           : undefined

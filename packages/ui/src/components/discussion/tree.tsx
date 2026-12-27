@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -173,79 +173,97 @@ export function useDiscussionTree(
 
   const [editing, setEditing] = useState(false);
   const organizing = editing && view === "tree" && !pulls;
-  const roots = pulls
-    ? stacks(items.filter((item) => item.kind === "pull"))
-    : issueTrees(items, organizing);
-  const positions = new Map<DiscussionItem, TreePosition>();
-  const groups = new Map<DiscussionItem, DiscussionItem[]>();
-  for (const root of roots) {
-    const group: DiscussionItem[] = [];
-    function visit(
-      node: StackNode<PullListItem> | IssueNode,
-      lines: boolean[],
-      hidden: boolean,
-      parent?: number,
-    ) {
-      const item = "pull" in node ? node.pull : node.issue;
-      const id = item.number;
-      const collapsible = node.children.length > 0 && (!pulls || !parent);
-      const expanded =
-        node.children.length > 0 && !(collapsible && folded.includes(id));
-      const position: TreePosition = { parent, lines, expanded };
-      positions.set(item, position);
-      groups.set(item, group);
-      if (!hidden) group.push(item);
-      let size = 1;
-      node.children.forEach((child, i) => {
-        // Cap the visual indent for narrow screens. Each row also links
-        // to its immediate parent, even beyond the last visible guide.
-        size += visit(
-          child,
-          [...lines.slice(-3), i < node.children.length - 1],
-          hidden || !expanded,
-          id,
-        );
-      });
-      if (collapsible) {
-        position.size = size;
-        position.toggle = () =>
-          setFolds({
-            scope,
-            ids: expanded ? [...folded, id] : folded.filter((n) => n !== id),
+  const { roots, positions, ordered, tree, stacksOnly, stackGroups, showTree } =
+    useMemo(() => {
+      const folded = folds.scope === scope ? folds.ids : [];
+      const collapsed = new Set(folded);
+      const roots = pulls
+        ? stacks(items.filter((item) => item.kind === "pull"))
+        : issueTrees(items, organizing);
+      const positions = new Map<DiscussionItem, TreePosition>();
+      const groups = new Map<DiscussionItem, DiscussionItem[]>();
+      for (const root of roots) {
+        const group: DiscussionItem[] = [];
+        function visit(
+          node: StackNode<PullListItem> | IssueNode,
+          lines: boolean[],
+          hidden: boolean,
+          parent?: number,
+        ) {
+          const item = "pull" in node ? node.pull : node.issue;
+          const id = item.number;
+          const collapsible = node.children.length > 0 && (!pulls || !parent);
+          const expanded =
+            node.children.length > 0 && !(collapsible && collapsed.has(id));
+          const position: TreePosition = { parent, lines, expanded };
+          positions.set(item, position);
+          groups.set(item, group);
+          if (!hidden) group.push(item);
+          let size = 1;
+          node.children.forEach((child, i) => {
+            // Cap the visual indent for narrow screens. Each row also links
+            // to its immediate parent, even beyond the last visible guide.
+            size += visit(
+              child,
+              [...lines.slice(-3), i < node.children.length - 1],
+              hidden || !expanded,
+              id,
+            );
           });
+          if (collapsible) {
+            position.size = size;
+            position.toggle = () =>
+              setFolds({
+                scope,
+                ids: expanded
+                  ? [...folded, id]
+                  : folded.filter((n) => n !== id),
+              });
+          }
+          return size;
+        }
+        const total = visit(root, [], false);
+        if (pulls && view === "stacks") {
+          group.forEach((item, index) => {
+            positions.get(item)!.step = `${index + 1}/${total}`;
+          });
+        }
       }
-      return size;
-    }
-    const total = visit(root, [], false);
-    if (pulls && view === "stacks") {
-      group.forEach((item, index) => {
-        positions.get(item)!.step = `${index + 1}/${total}`;
-      });
-    }
-  }
-  // The first matching row anchors the group in the current sort, even
-  // when that row is hidden. Keyboard and bulk actions share visible order.
-  const seen = new Set<DiscussionItem[]>();
+      // The first matching row anchors the group in the current sort, even
+      // when that row is hidden. Keyboard and bulk actions share visible order.
+      const seen = new Set<DiscussionItem[]>();
+      const stacksOnly = pulls && view === "stacks" && items.length > 0;
+      const tree = stacksOnly || (roots.length > 0 && view === "tree");
+      const ordered = tree
+        ? items.flatMap((item) => {
+            const group = groups.get(item);
+            if (!group) return stacksOnly ? [] : [item];
+            if (seen.has(group)) return [];
+            seen.add(group);
+            return group;
+          })
+        : items;
+      const showTree =
+        roots.length > 0 ||
+        (!pulls &&
+          items.some((item) => item.kind === "issue" && item.hierarchy));
+      return {
+        roots,
+        positions,
+        ordered,
+        tree,
+        stacksOnly,
+        stackGroups: stacksOnly ? [...seen] : undefined,
+        showTree,
+      };
+    }, [items, pulls, organizing, view, folds, scope]);
   const issues =
     !pulls && items.every((item) => item.kind === "issue") ? items : [];
   const table =
     workspace && issues.length && view !== "list" && view !== "tree"
       ? issueTable(issues, workspace)
       : undefined;
-  const stacksOnly = pulls && view === "stacks" && items.length > 0;
-  const tree = stacksOnly || (roots.length > 0 && view === "tree");
-  const visible = tree
-    ? items.flatMap((item) => {
-        const group = groups.get(item);
-        if (!group) return stacksOnly ? [] : [item];
-        if (seen.has(group)) return [];
-        seen.add(group);
-        return group;
-      })
-    : (table?.visible ?? items);
-  const showTree =
-    roots.length > 0 ||
-    (!pulls && items.some((item) => item.kind === "issue" && item.hierarchy));
+  const visible = table?.visible ?? ordered;
   const toolbar = (selecting: boolean) =>
     (showTree || stacksOnly || issues.length > 0) && (
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-xs text-muted-foreground">
@@ -358,7 +376,7 @@ export function useDiscussionTree(
     setEditing,
     treeView: view === "tree" && showTree && !pulls,
     visible,
-    stackGroups: stacksOnly ? [...seen] : undefined,
+    stackGroups,
     positions,
     tree,
     list,

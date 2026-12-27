@@ -749,3 +749,81 @@ test("preview rolls back a failed close and accepts the next receipt without a G
   ).toBeEnabled();
   expect(reads).toBe(1);
 });
+
+test("drag feedback keeps rows still and Escape leaves the keyboard move form available", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/projects/commands"))
+      writes.push(request.method());
+  });
+  await page.goto(issues);
+  await page.getByRole("button", { name: "Organize tree" }).click();
+  const handle = page.getByRole("button", { name: "Move issue #4" });
+  const row = page
+    .locator(".issue-list li")
+    .filter({ hasText: "Prepare documentation" });
+  await handle.hover();
+  const before = (await row.boundingBox())!;
+  await page.mouse.down();
+  await page.mouse.move(before.x + 30, before.y + before.height / 2, {
+    steps: 8,
+  });
+  await expect(row).toHaveAttribute("data-drop", "inside");
+  expect(await row.boundingBox()).toEqual(before);
+  await page.mouse.move(before.x + 30, before.y + 2);
+  await expect(row).toHaveAttribute("data-drop", "before");
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(row).not.toHaveAttribute("data-drop", /.+/);
+  await expect(page.getByLabel("New parent number")).toHaveCount(0);
+  await handle.press("Enter");
+  await expect(page.getByLabel("New parent number")).toBeFocused();
+  await expect(page.getByRole("button", { name: "Move up" })).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+test("sibling drops use the complete branch order and root drops use the edge version", async ({
+  page,
+}) => {
+  const reads = await setup(page);
+  const moves: unknown[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/projects/commands"),
+    (route) => {
+      moves.push(route.request().postDataJSON().command);
+      return route.fulfill({
+        json: { outcome: "applied", project: null, version: 2 },
+      });
+    },
+  );
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  await page.goto(issues);
+  await page.getByRole("button", { name: "Organize tree" }).click();
+  const handle = page.getByRole("button", { name: "Move issue #4" });
+  await handle.dragTo(
+    page.locator(".issue-list li").filter({ hasText: "Prepare documentation" }),
+    { targetPosition: { x: 40, y: 3 } },
+  );
+  await expect(page.getByText("Updated #4", { exact: false })).toBeVisible();
+  expect(reads).toEqual([2]);
+  await page
+    .getByRole("button", { name: "Move issue #3" })
+    .dragTo(page.getByText("Drop to make root"));
+  await expect
+    .poll(() => moves)
+    .toEqual([
+      {
+        kind: "reorder_sub_issue",
+        child: 4,
+        parent: 2,
+        sibling: 3,
+        position: "before",
+        order_token: "order",
+      },
+      { kind: "parent", child: 3, parent: null, version: 1 },
+    ]);
+});
