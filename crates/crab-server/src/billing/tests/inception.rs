@@ -117,6 +117,7 @@ async fn mid_month_creation_rates_the_first_native_publication() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    billing.seed_attempts().await;
     let report = overview().await;
     let usage = &report["current_usage"];
     let seconds = usage["observed_through"].as_i64().unwrap() - (recorded_ms / 1000);
@@ -187,15 +188,9 @@ async fn mid_month_creation_rates_the_first_native_publication() {
         .unwrap();
     assert_eq!(reply.status(), StatusCode::OK);
     billing.certify_storage_period().await.unwrap();
-    let recorded: String = query_scalar(
-        "SELECT quantity::text FROM crab_billing_period_sources
-        WHERE organization=$1 AND period_start=$2 AND source='retention'",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let recorded = certificate(billing, organization, previous.start, "retention")
+        .await
+        .0;
     assert_eq!(
         recorded,
         (i128::from(encoded) * i128::from(previous.end - published)).to_string()

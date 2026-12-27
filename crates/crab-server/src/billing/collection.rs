@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use sqlx_core::{self as sqlx, from_row::FromRow, row::Row};
-use sqlx_postgres::PgRow;
+use crate::cells::billing::collection::{self, Action, Job, PeriodKey};
 use uuid::Uuid;
 
 use crate::cells::{
@@ -78,34 +77,45 @@ impl Billing {
         if !valid_id(invoice_id, "in_") {
             return Err(Error::StripeMismatch);
         }
-        let mut tx = self.pool.begin().await?;
-        // Keep collection paused until the verified invoice binding commits.
-        let paused: bool = sqlx::query_scalar::query_scalar(
-            "SELECT collection_paused FROM crab_billing_merchant FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !paused {
+        let key = (organization, period_start);
+        self.with_claim(Job::Recover(key), self.recover(key, invoice_id))
+            .await?
+            .ok_or(Error::Conflict)
+    }
+
+    async fn period(&self, key: PeriodKey) -> Result<Close, Error> {
+        let row = self
+            .read::<collection::Lookup>(key)
+            .await?
+            .ok_or(Error::Conflict)?;
+        Ok(Close {
+            coverage_digest: row.evidence,
+            organization: key.0,
+            stripe_customer: row.customer,
+            stripe_invoice: row.invoice,
+            usage: row.usage,
+        })
+    }
+
+    async fn recover(
+        &self,
+        (organization, period_start): PeriodKey,
+        invoice_id: &str,
+    ) -> Result<(), Error> {
+        let mut close = self.period((organization, period_start)).await?;
+        let account = self.account(organization).await?.ok_or(Error::Conflict)?;
+        if !account.payment_ready
+            || account
+                .activated_at
+                .is_none_or(|t| t > close.usage.active_start)
+            || close.usage.period_end > now()
+            || close
+                .stripe_invoice
+                .as_deref()
+                .is_some_and(|id| id != invoice_id)
+        {
             return Err(Error::Conflict);
         }
-        let mut close: Close = sqlx::query_as::query_as(
-            "SELECT p.organization, p.coverage_digest, p.period_start, p.period_end, p.active_start, p.active_end,
-                    p.stored_byte_seconds::text AS stored_byte_seconds, p.downloaded_bytes,
-                    p.measured_through, p.stripe_invoice,
-                    a.stripe_customer
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             WHERE p.organization=$1 AND p.period_start=$2 AND p.coverage_digest ~ '^[0-9a-f]{64}$'
-               AND p.period_end <= $3 AND a.payment_ready AND a.activated_at <= p.active_start
-               AND (p.invoice_status IS NULL OR p.stripe_invoice=$4)
-             FOR NO KEY UPDATE OF p",
-        )
-        .bind(organization)
-        .bind(period_start)
-        .bind(now())
-        .bind(invoice_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Conflict)?;
         let attempts = close.load_seal(&self.cells).await?;
         if !valid_id(&close.stripe_customer, "cus_")
             || close
@@ -160,7 +170,6 @@ impl Billing {
                         .await?;
                 }
             }
-            tx.commit().await?;
             return Ok(());
         }
         if total == 0
@@ -173,73 +182,74 @@ impl Billing {
         }
         // An existing binding can carry newer webhook evidence. Refresh it
         // using the same ordering rules as normal invoice reconciliation.
-        close.bind_issued(self, &mut tx, &invoice).await?;
-        tx.commit().await?;
+        self.save_payment(organization, period_start, Some(&invoice), None, 0)
+            .await?;
         self.refresh_invoice(invoice_id).await
     }
 
     pub(super) async fn collect_next(&self) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let paused: bool = sqlx::query_scalar::query_scalar(
-            "SELECT collection_paused FROM crab_billing_merchant FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if paused {
-            return Ok(());
-        }
-        // The period lock serializes collectors. Cellar commits each intent
-        // independently so a lost Stripe reply cannot reset the retry window.
-        let period: Option<Close> = sqlx::query_as::query_as(
-            "SELECT p.organization, p.coverage_digest, p.period_start, p.period_end, p.active_start, p.active_end,
-                    p.stored_byte_seconds::text AS stored_byte_seconds, p.downloaded_bytes,
-                    p.measured_through, p.stripe_invoice,
-                    a.stripe_customer
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             WHERE p.invoice_status IS NULL AND p.collection_retry_after <= NOW()
-               AND p.coverage_digest ~ '^[0-9a-f]{64}$' AND a.payment_ready
-               AND a.activated_at <= p.active_start AND p.period_end <= $1
-               AND (a.cancellation_at IS NULL OR p.active_end <= a.cancellation_at)
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_deliveries d
-                   WHERE d.organization = p.organization AND d.period_start = p.period_start
-                   AND NOT d.export AND NOT d.terminal)
-             ORDER BY p.collection_retry_after, p.period_start, p.organization
-             LIMIT 1 FOR NO KEY UPDATE OF p SKIP LOCKED",
-        )
-        .bind(now())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(mut period) = period else {
+        let Some(key) = self.read::<collection::Due>(()).await? else {
             return Ok(());
         };
-        let attempts = period.load_seal(&self.cells).await?;
-        let organization = period.organization;
-        let start = period.usage.period_start;
-        if period.usage.charges()?.total()? == 0 {
-            sqlx::query::query(
-                "UPDATE crab_billing_periods SET invoice_status = 'no_charge', invoice_total_cents = 0
-                 WHERE organization = $1 AND period_start = $2",
-            ).bind(organization).bind(start).execute(&mut *tx).await?;
-            self.save_payment(organization, start, None, None, 0)
-                .await?;
-            tx.commit().await?;
-            return Ok(());
+        self.with_claim(Job::Collect(key), self.issue(key)).await?;
+        Ok(())
+    }
+
+    async fn issue(&self, key: PeriodKey) -> Result<(), Error> {
+        let mut close = self.period(key).await?;
+        let attempts = close.load_seal(&self.cells).await?;
+        let invoice = if close.usage.charges()?.total()? == 0 {
+            None
+        } else {
+            Some(self.issuer().collect(&close, attempts).await?)
+        };
+        self.save_payment(key.0, key.1, invoice.as_ref(), None, 0)
+            .await
+    }
+
+    // Keep ownership across provider calls. Stop polling the operation well
+    // before expiry on renewal failure. Cancellation leaves a bounded claim.
+    pub(super) async fn with_claim<T>(
+        &self,
+        job: Job,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<Option<T>, Error> {
+        use tokio::time::{Duration, Instant, sleep_until, timeout_at};
+        let step = Duration::from_millis((collection::LEASE_MS / 3) as u64);
+        let mut issued = Instant::now();
+        let id = Uuid::now_v7();
+        if !super::write::<collection::Claim>(&self.cells, (job, id))
+            .await?
+            .output
+        {
+            return Ok(None);
         }
-        let result = self.issuer().collect(&period, attempts).await;
-        match &result {
-            Ok(invoice) => {
-                period.bind_issued(self, &mut tx, invoice).await?;
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                biased;
+                ()=sleep_until(issued+step)=>{
+                    let deadline=issued+step*2;
+                    issued=Instant::now();
+                    let update=super::write::<collection::Update>(&self.cells,(id,Action::Renew));
+                    if issued>=deadline || !timeout_at(deadline,update).await.map_err(|_|Error::Conflict)??.output{
+                        return Err(Error::Conflict);
+                    }
+                }
+                result=&mut work=>break result
             }
-            Err(_) => {
-                sqlx::query::query(
-                    "UPDATE crab_billing_periods SET collection_retry_after = NOW() + INTERVAL '1 minute'
-                        WHERE organization = $1 AND period_start = $2",
-                )
-                .bind(organization).bind(start).execute(&mut *tx).await?;
-            }
+        };
+        let action = match job {
+            Job::Collect(key) if result.is_err() => Action::Retry(key),
+            _ => Action::Release,
+        };
+        if !super::write::<collection::Update>(&self.cells, (id, action))
+            .await?
+            .output
+        {
+            return Err(Error::Conflict);
         }
-        tx.commit().await?;
-        result.map(|_| ())
+        result.map(Some)
     }
 }
 
@@ -485,39 +495,6 @@ impl Close {
             .ok_or(Error::Reconcile)
     }
 
-    async fn bind_issued(
-        &self,
-        billing: &Billing,
-        conn: &mut sqlx_postgres::PgConnection,
-        invoice: &Invoice,
-    ) -> Result<(), Error> {
-        let changed = sqlx::query::query(
-            "UPDATE crab_billing_periods SET stripe_invoice=$3, invoice_status=$4,
-                 invoice_total_cents=$5, next_payment_at=$6
-             WHERE organization=$1 AND period_start=$2 AND invoice_status IS NULL",
-        )
-        .bind(self.organization)
-        .bind(self.usage.period_start)
-        .bind(&invoice.id)
-        .bind(&invoice.status)
-        .bind(invoice.total)
-        .bind(invoice.next_payment())
-        .execute(conn)
-        .await?;
-        if changed.rows_affected() == 1 {
-            billing
-                .save_payment(
-                    self.organization,
-                    self.usage.period_start,
-                    Some(invoice),
-                    None,
-                    0,
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
     fn matching_lines(
         &self,
         invoice: &Invoice,
@@ -611,17 +588,5 @@ impl UsageRow {
             stored,
             self.downloaded_bytes,
         )
-    }
-}
-
-impl FromRow<'_, PgRow> for Close {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            organization: row.try_get("organization")?,
-            coverage_digest: row.try_get("coverage_digest")?,
-            stripe_customer: row.try_get("stripe_customer")?,
-            stripe_invoice: row.try_get("stripe_invoice")?,
-            usage: UsageRow::from_row(row)?,
-        })
     }
 }

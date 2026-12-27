@@ -231,15 +231,9 @@ async fn restored_storage_resumes_at_the_catalog_cutover() {
         StatusCode::OK
     );
     billing.certify_storage_period().await.unwrap();
-    let recorded: String = query_scalar(
-        "SELECT quantity::text FROM crab_billing_period_sources
-        WHERE organization=$1 AND period_start=$2 AND source='retention'",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let recorded = certificate(billing, organization, previous.start, "retention")
+        .await
+        .0;
     let retained_seconds = (retired_at - previous.start) + (previous.end - restored_at);
     assert_eq!(
         recorded,

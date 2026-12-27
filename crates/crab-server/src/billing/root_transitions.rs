@@ -6,7 +6,7 @@ use crab_storage::{ETag, Store, StoreLayout};
 use crab_write::{WriteError, capsule_protocol::RootTransitionObserver};
 use futures_util::TryStreamExt;
 use object_store::ObjectMeta;
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
+use sqlx_core::{query::query, query_as::query_as};
 use uuid::Uuid;
 
 use crate::{
@@ -100,12 +100,11 @@ impl Observer {
     }
 
     async fn stage(&self, before: &RootSnapshot, candidate: &RootRecord) -> Result<(), Error> {
-        if !query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts WHERE organization = $1)",
-        )
-        .bind(self.owner.organization)
-        .fetch_one(&self.billing.pool)
-        .await?
+        if self
+            .billing
+            .account(self.owner.organization)
+            .await?
+            .is_none()
         {
             return Ok(());
         }
@@ -138,16 +137,9 @@ impl Observer {
                 };
                 (key, source.object_size())
             });
-            let mut tx = self.billing.pool.begin().await?;
-            super::capacity::reserve_at(
-                &mut tx,
-                self.owner,
-                self.repository,
-                self.placement,
-                objects,
-            )
-            .await?;
-            tx.commit().await?;
+            self.billing
+                .reserve_at(self.owner, self.repository, self.placement, objects)
+                .await?;
         }
         let change = self.change(before.record(), candidate);
         let saved = query(

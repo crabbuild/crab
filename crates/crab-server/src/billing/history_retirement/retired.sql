@@ -1,9 +1,5 @@
 SELECT item.family, item.object_key, item.encoded_bytes, item.provider_etag, item.provider_version,
-       item.provider_last_modified_ms,
-       EXISTS (SELECT 1 FROM crab_billing_lfs_upload_protection upload
-               WHERE (upload.repository,upload.placement_generation,upload.object_key) =
-                     (retire.repository,retire.placement_generation,item.object_key)
-                 AND upload.protected_at > statement_timestamp() - $6::bigint * interval '1 second')
+       item.provider_last_modified_ms
 FROM crab_billing_history_retirements retire
 JOIN crab_billing_payload_baselines previous
   ON (previous.repository,previous.organization,previous.ownership_epoch,previous.placement_generation) =
@@ -21,11 +17,7 @@ JOIN crab_billing_payload_objects item
   ON (item.baseline,item.capture_sequence,item.object_key) =
      (lifetime.baseline,lifetime.opened_sequence,lifetime.object_key)
 WHERE retire.repository=$1 AND retire.placement_generation=$2 AND retire.before_digest=$3
-  AND (item.family='lfs' OR (item.family='xet' AND EXISTS (
-      SELECT 1 FROM crab_billing_storage_claims claim
-      WHERE (claim.organization,claim.repository,claim.placement_generation,claim.object_key) =
-            ($4,$1,$2,item.object_key) AND claim.encoded_bytes=item.encoded_bytes
-  )))
+  AND item.family IN ('lfs','xet')
   AND NOT EXISTS (
       SELECT 1 FROM crab_billing_payload_baselines later
       JOIN crab_billing_payload_intervals retained

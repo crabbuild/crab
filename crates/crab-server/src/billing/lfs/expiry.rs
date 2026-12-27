@@ -4,7 +4,7 @@ use crab_coordination::{CoordinationError, DEFAULT_GC_FENCE_TTL, GcFenceHeartbea
 use crab_metadata::capsule_protocol::load_root;
 use crab_remote::repository_gc;
 use crab_storage::StorageError;
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
+use sqlx_core::query_as::query_as;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -14,11 +14,10 @@ use crate::{
     server::Server,
 };
 
-use super::{Billing, Error, UPLOAD_GRACE_SECONDS, object_path, placement};
-use crate::billing::{
-    assets::matches_placement,
-    capacity::{self, Release},
-};
+use super::{Billing, Error, object_path, target};
+use crate::billing::assets::matches_placement;
+use crate::billing::write;
+use crate::cells::billing::lfs::{Due, Expire, GRACE_SECONDS, Step};
 
 impl Billing {
     pub(in crate::billing) async fn expire_unlinked_lfs(
@@ -42,7 +41,7 @@ impl Billing {
             server,
             repository,
             cancel,
-            Duration::from_secs(2 * UPLOAD_GRACE_SECONDS as u64),
+            Duration::from_secs(2 * GRACE_SECONDS as u64),
         )
         .await
     }
@@ -57,19 +56,7 @@ impl Billing {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let generation = placement(repository)?;
-        let due: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_lfs_upload_protection
-              WHERE repository=$1 AND placement_generation=$2
-                AND protected_at <= statement_timestamp() - $3::bigint * interval '1 second'
-                AND expiry_retry_at <= statement_timestamp())",
-        )
-        .bind(repository.id)
-        .bind(generation)
-        .bind(UPLOAD_GRACE_SECONDS)
-        .fetch_one(&self.pool)
-        .await?;
-        if !due {
+        if self.read::<Due>(target(repository)?).await?.is_empty() {
             return Ok(());
         }
         let layout = &repository.layout;
@@ -138,17 +125,22 @@ impl Billing {
         if snapshot.record().root().gc_fence().is_some() {
             return Ok(());
         }
-        let generation = placement(repository)?;
+        let scope = target(repository)?;
+        let (keys, tokens): (Vec<_>, Vec<_>) = self.read::<Due>(scope).await?.into_iter().unzip();
+        if keys.is_empty() {
+            return Ok(());
+        }
         let candidates: Vec<(String, i64, bool)> = query_as(include_str!("upload_expiry.sql"))
             .bind(repository.id)
-            .bind(generation)
-            .bind(UPLOAD_GRACE_SECONDS)
+            .bind(scope.generation)
+            .bind(&keys)
             .bind(&catalog.root().provider_namespace)
             .bind(layout.repo_prefix())
             .bind(repository.owning_organization())
             .bind(i64::from(repository.ownership_epoch))
             .bind(snapshot.record().digest())
             .bind(sequence)
+            .bind(&tokens)
             .fetch_all(&self.pool)
             .await?;
         if candidates.is_empty() || cancel.is_cancelled() {
@@ -161,7 +153,7 @@ impl Billing {
         let provider_seconds = u64::try_from(provider_time).map_err(|_| Error::Reconcile)?;
         let cutoff = SystemTime::UNIX_EPOCH
             .checked_add(Duration::from_secs(provider_seconds) + age_advance)
-            .and_then(|now| now.checked_sub(Duration::from_secs(UPLOAD_GRACE_SECONDS as u64)))
+            .and_then(|now| now.checked_sub(Duration::from_secs(GRACE_SECONDS as u64)))
             .ok_or(Error::Reconcile)?;
         let store = layout.store();
         let readers = store
@@ -182,19 +174,10 @@ impl Billing {
             if !linked {
                 // Delay fresh or failed objects before dispatching provider work.
                 // A bad claim therefore cannot block the next eligible batch.
-                let retry = query(
-                    "UPDATE crab_billing_lfs_upload_protection
-                    SET expiry_retry_at=statement_timestamp() + interval '10 minutes'
-                    WHERE repository=$1 AND placement_generation=$2 AND object_key=$3
-                      AND (EXTRACT(EPOCH FROM protected_at)*1000000)::bigint=$4",
-                )
-                .bind(repository.id)
-                .bind(generation)
-                .bind(&key)
-                .bind(protected_at)
-                .execute(&self.pool)
-                .await?;
-                if retry.rows_affected() == 0 {
+                if !write::<Expire>(&self.cells, (scope, key.clone(), protected_at, Step::Defer))
+                    .await?
+                    .output
+                {
                     continue;
                 }
                 let path = object_path(repository, &key)?;
@@ -231,22 +214,8 @@ impl Billing {
                     Err(error) => return Err(Error::AssetStorage(error)),
                 }
             }
-            let mut tx = self.pool.begin().await?;
-            let removed = query(
-                "DELETE FROM crab_billing_lfs_upload_protection
-                WHERE repository=$1 AND placement_generation=$2 AND object_key=$3
-                  AND (EXTRACT(EPOCH FROM protected_at)*1000000)::bigint=$4",
-            )
-            .bind(repository.id)
-            .bind(generation)
-            .bind(&key)
-            .bind(protected_at)
-            .execute(&mut *tx)
-            .await?;
-            if !linked && removed.rows_affected() == 1 {
-                capacity::release(&mut tx, repository, Release::Collected(&[key])).await?;
-            }
-            tx.commit().await?;
+            let step = if linked { Step::Linked } else { Step::Removed };
+            write::<Expire>(&self.cells, (scope, key, protected_at, step)).await?;
         }
         Ok(())
     }

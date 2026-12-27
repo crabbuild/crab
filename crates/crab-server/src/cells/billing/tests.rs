@@ -1229,3 +1229,80 @@ async fn activation_and_cancellation_survive_stale_acknowledgements_without_post
     );
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release benchmark of physical claims on a growing payer"]
+async fn physical_capacity() {
+    let runtime = start().await;
+    let client = &runtime.client;
+    let cell = Address::Billing;
+    client.initialize(cell).await.unwrap();
+    let organization = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    client
+        .command::<checkout::Apply>(
+            cell,
+            identity(),
+            (
+                organization,
+                Uuid::now_v7(),
+                checkout::Change::Begin { actor },
+            ),
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let scope = physical::Target {
+        organization,
+        repository: Uuid::now_v7(),
+        generation: 1,
+        epoch: 1,
+    };
+    let mut expected = 0;
+    // Retain prior batches. Scanning the payer instead of probing by key
+    // makes even a small publication progressively more expensive.
+    for keys in [1, 16, 128] {
+        for clients in [1, 8] {
+            let sample = |batch| async move {
+                let objects = (0..keys)
+                    .map(|i| (format!("payload/{keys}/{clients}/{batch}/{i:064x}"), 1024))
+                    .collect();
+                let start = Instant::now();
+                let result = client
+                    .command::<physical::Apply>(
+                        cell,
+                        identity(),
+                        (scope, physical::Change::Reserve(objects)),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.output, physical::Outcome::Applied);
+                start.elapsed()
+            };
+            let start = Instant::now();
+            let mut latency = stream::iter(0..256)
+                .map(sample)
+                .buffer_unordered(clients)
+                .collect::<Vec<_>>()
+                .await;
+            let throughput = latency.len() as f64 / start.elapsed().as_secs_f64();
+            latency.sort_unstable();
+            let percentile = |p: usize| latency[(latency.len() * p).div_ceil(100) - 1].as_micros();
+            println!(
+                "cellar Physical keys={keys} clients={clients} batches/s={throughput:.1} p50_us={} p95_us={} p99_us={}",
+                percentile(50),
+                percentile(95),
+                percentile(99)
+            );
+            expected += keys * 256 * 1024;
+            let balance = client
+                .query::<physical::Balance>(cell, None, organization)
+                .await
+                .unwrap()
+                .output;
+            assert_eq!(balance, Some((None, expected)));
+        }
+    }
+    runtime.shutdown().await.unwrap();
+}

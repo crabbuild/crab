@@ -1,11 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use sqlx_core as sqlx;
+use crate::cells::billing::collection::{Hold, SetHold};
 use uuid::Uuid;
 
 use crate::cells::{
     Address,
-    billing::{checkout, payments, webhooks},
+    billing::{checkout, payments, settlement, webhooks},
 };
 use crate::server::Server;
 
@@ -71,20 +71,11 @@ impl Billing {
     }
 
     async fn reconcile_issued_invoice(&self) -> Result<(), Error> {
-        let invoice = sqlx::query_scalar::query_scalar::<_, String>(
-            "UPDATE crab_billing_periods SET invoice_refresh_after = NOW() + CASE
-                WHEN invoice_status IN ('open', 'uncollectible') THEN INTERVAL '5 minutes'
-                ELSE INTERVAL '1 day' END
-             WHERE stripe_invoice = (
-                SELECT stripe_invoice FROM crab_billing_periods
-                WHERE stripe_invoice IS NOT NULL AND invoice_refresh_after <= NOW()
-                ORDER BY invoice_refresh_after, stripe_invoice
-                LIMIT 1 FOR UPDATE SKIP LOCKED
-             ) RETURNING stripe_invoice",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(invoice) = invoice {
+        if let Some(invoice) = self.read::<settlement::Due>(()).await?
+            && super::write::<settlement::Claim>(&self.cells, invoice.clone())
+                .await?
+                .output
+        {
             self.refresh_invoice(&invoice).await?;
         }
         Ok(())
@@ -194,13 +185,7 @@ impl Billing {
         id: &str,
         issue: Option<(&str, i64)>,
     ) -> Result<(), Error> {
-        let binding: Option<(Uuid, i64, String, i64)> = sqlx::query_as::query_as(
-            "SELECT p.organization, p.period_start, a.stripe_customer, p.invoice_total_cents FROM crab_billing_periods p
-             JOIN crab_billing_accounts a USING (organization) WHERE stripe_invoice = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let binding = self.read::<settlement::Binding>(id.into()).await?;
         let Some((organization, start, customer, total)) = binding else {
             return Ok(());
         };
@@ -215,16 +200,10 @@ impl Billing {
         organization: Uuid,
         start: i64,
     ) -> Result<String, Error> {
-        let (id, customer, total): (String, String, i64) = sqlx::query_as::query_as(
-            "SELECT p.stripe_invoice, a.stripe_customer, p.invoice_total_cents
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             WHERE p.organization=$1 AND p.period_start=$2 AND p.invoice_status='open'",
-        )
-        .bind(organization)
-        .bind(start)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Conflict)?;
+        let (id, customer, total) = self
+            .read::<settlement::Open>((organization, start))
+            .await?
+            .ok_or(Error::Conflict)?;
         // Retrieve hosted links on demand. They expire and must stay out of
         // the ledger and browser overview.
         self.sync_payment(&id, organization, start, &customer, total, None)
@@ -287,34 +266,24 @@ impl Billing {
         let problem = snapshot
             .payment_issue()?
             .or_else(|| issue.map(|(kind, _)| kind));
-        let mut tx = self.pool.begin().await?;
-        let updated: Option<(Option<String>,i64)> = sqlx::query_as::query_as(
-            "UPDATE crab_billing_periods SET invoice_status = $2,
-                next_payment_at = $3, payment_issue = CASE WHEN $2 <> 'open' THEN NULL
-                    WHEN $5 = 0 THEN COALESCE($4, payment_issue)
-                    WHEN $5 > payment_issue_at OR ($5 = payment_issue_at AND $4 = 'action_required')
-                    THEN $4 ELSE payment_issue END,
-                payment_issue_at = GREATEST(payment_issue_at, $5)
-             WHERE stripe_invoice = $1 AND organization=$6 AND period_start=$7 AND
-             (invoice_status IS NULL OR invoice_status IN ('draft', 'open') OR invoice_status = $2
-                OR (invoice_status = 'uncollectible' AND $2 IN ('paid', 'void'))) RETURNING payment_issue, payment_issue_at",
-        )
-        .bind(id)
-        .bind(&invoice.status)
-        .bind(invoice.next_payment())
-        .bind(problem)
-        .bind(issue.map_or(0, |(_, created)| created))
-        .bind(organization)
-        .bind(start)
-        .fetch_optional(&mut *tx)
-        .await?;
         // A concurrent payment webhook can settle the invoice during the GET.
-        let Some((issue, issue_at)) = updated else {
-            return Ok(None);
+        // A rejected stale update must not return an obsolete hosted URL.
+        let payment = payments::Payment {
+            payer: organization,
+            period: start,
+            invoice: Some(id.to_owned()),
+            total,
+            status: invoice.status.clone(),
+            next: invoice.next_payment(),
+            issue: problem.map(str::to_owned),
+            issue_at: issue.map_or(0, |(_, created)| created),
         };
-        self.save_payment(organization, start, Some(invoice), issue, issue_at)
-            .await?;
-        tx.commit().await?;
+        if !super::write::<payments::Reconcile>(&self.cells, payment)
+            .await?
+            .output
+        {
+            return Ok(None);
+        }
         if invoice.status != "open" {
             return Ok(None);
         }
@@ -325,21 +294,21 @@ impl Billing {
     }
 
     pub(crate) async fn collection_paused(&self) -> Result<bool, Error> {
-        Ok(
-            sqlx::query_scalar::query_scalar("SELECT collection_paused FROM crab_billing_merchant")
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        Ok(self.read::<Hold>(()).await?.0)
     }
 
     pub(crate) async fn set_collection_paused(&self, paused: bool) -> Result<(), Error> {
-        // The merchant row's shared collection lock drains any Stripe draft
-        // mutation already in progress before acknowledging a pause.
-        sqlx::query::query("UPDATE crab_billing_merchant SET collection_paused = $1")
-            .bind(paused)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        super::write::<SetHold>(&self.cells, paused).await?;
+        loop {
+            let (current, drained) = self.read::<Hold>(()).await?;
+            if current != paused {
+                return Err(Error::Conflict);
+            }
+            if drained {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 

@@ -16,25 +16,32 @@ use crate::{
 use super::{
     Billing, Error,
     assets::matches_placement,
-    capacity,
     payloads::{check_cancel, frontier_digest},
     restoration_capture::verify_custody,
     retirement_capture::RetirementCut,
     storage_coverage::has_origin_token,
 };
 
+use crate::cells::billing::physical::{Completed, Phase, Target};
+
 impl Billing {
     pub(crate) async fn accounts_can_transfer(
         &self,
         organizations: &[Uuid],
     ) -> Result<bool, Error> {
-        let count: i64 = query_scalar(
-            "SELECT COUNT(*) FROM crab_billing_accounts
-             WHERE organization=ANY($1) AND payment_ready
-               AND activated_at <= EXTRACT(epoch FROM statement_timestamp())
-               AND (cancellation_at IS NULL OR cancellation_at > EXTRACT(epoch FROM statement_timestamp()))",
-        ).bind(organizations).fetch_one(&self.pool).await?;
-        Ok(count as usize == organizations.len())
+        for (index, &org) in organizations.iter().enumerate() {
+            let Some(a) = self.account(org).await? else {
+                return Ok(false);
+            };
+            if organizations[..index].contains(&org)
+                || !a.payment_ready
+                || a.activated_at.is_none_or(|at| at > a.observed_at)
+                || a.cancellation_at.is_some_and(|at| at <= a.observed_at)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) async fn prepare_transfer(
@@ -143,8 +150,25 @@ impl Billing {
         if prepared.rows_affected() != 1 {
             return Err(Error::Conflict);
         }
-        capacity::reserve_transfer(&mut tx, repository, destination).await?;
+        // Persist the recoverable intent before freezing the source. Never
+        // publish until Cellar has atomically copied and fenced its claims.
         tx.commit().await?;
+        let target = Target {
+            organization: source,
+            repository: repository.id,
+            generation,
+            epoch,
+        };
+        if let Err(error) = self
+            .transfer_claims(event, target, destination, Phase::Prepare)
+            .await
+        {
+            if matches!(error, Error::StorageLimit | Error::Conflict) {
+                query("DELETE FROM crab_billing_repository_transfers WHERE event=$1 AND new_payload IS NULL")
+                    .bind(event).execute(&self.pool).await?;
+            }
+            return Err(error);
+        }
         Ok(event)
     }
 
@@ -194,15 +218,22 @@ impl Billing {
             }
 
             let mut tx = self.pool.begin().await?;
-            let discarded: Option<(Uuid, i64)> = query_as(
+            let discarded: Option<(Uuid, i64,Uuid,i64)> = query_as(
                 "DELETE FROM crab_billing_repository_transfers
-                 WHERE event=$1 AND new_payload IS NULL RETURNING destination,placement_generation",
+                 WHERE event=$1 AND new_payload IS NULL RETURNING destination,placement_generation,source,outgoing_epoch",
             )
             .bind(event)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some((destination, generation)) = discarded {
-                capacity::release_transfer(&mut tx, destination, repository, generation).await?;
+            if let Some((destination, generation, organization, epoch)) = discarded {
+                let target = Target {
+                    organization,
+                    repository,
+                    generation,
+                    epoch,
+                };
+                self.transfer_claims(event, target, destination, Phase::Discard)
+                    .await?;
             }
             tx.commit().await?;
         }
@@ -251,10 +282,22 @@ impl Billing {
         let Some(row) = row else {
             return Ok(false);
         };
+        let source: Uuid = row.try_get("source")?;
+        let target = Target {
+            organization: source,
+            repository: record.id,
+            generation,
+            epoch: row.try_get("outgoing_epoch")?,
+        };
         if row.try_get::<Option<Uuid>, _>("new_payload")?.is_some() {
+            // A crash can leave the inventory committed before the source
+            // release. Retry only that gap, avoiding a write every poll.
+            if !self.read::<Completed>(event).await? {
+                self.transfer_claims(event, target, destination, Phase::Complete)
+                    .await?;
+            }
             return Ok(true);
         }
-        let source: Uuid = row.try_get("source")?;
         let mut outgoing = record.clone();
         outgoing.ownership_epoch = u32::try_from(row.try_get::<i64, _>("outgoing_epoch")?)
             .map_err(|_| Error::Reconcile)?;
@@ -357,10 +400,11 @@ impl Billing {
             return Err(Error::Reconcile);
         }
         verify_custody(&mut tx, &layout, payload, asset, cut.git).await?;
-        capacity::release_transfer(&mut tx, source, record.id, generation).await?;
         query("UPDATE crab_billing_repository_transfers SET new_payload=$2,new_asset=$3 WHERE event=$1")
             .bind(event).bind(payload).bind(asset).execute(&mut *tx).await?;
         tx.commit().await?;
+        self.transfer_claims(event, target, destination, Phase::Complete)
+            .await?;
         if let Some(live) = server.repositories.by_id(record.id)
             && retirement.is_none()
             && cutover.epoch == record.ownership_epoch

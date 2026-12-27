@@ -14,12 +14,22 @@ use super::{
 #[cfg(test)]
 pub(super) mod batch;
 pub(crate) mod checkout;
+pub(crate) mod collection;
 pub(crate) mod custody;
+pub(crate) mod delivery_review;
 mod egress;
 pub(crate) mod ledger;
+pub(crate) mod lfs;
+pub(crate) mod lifecycle;
+pub(crate) mod meter;
 pub(crate) mod payments;
+pub(crate) mod physical;
+pub(crate) mod retention;
 pub(crate) mod service;
+pub(crate) mod settlement;
+pub(crate) mod sources;
 mod uploads;
+pub(crate) mod usage;
 pub(crate) mod webhooks;
 
 pub(crate) use egress::{ImportEgress, ReserveEgress, SetEgress, Window};
@@ -88,6 +98,20 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
             .is_empty()
     {
         context.install_schema(include_str!("service.sql"))?;
+    }
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_deliveries'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("meter.sql"))?;
+        context.install_schema(include_str!("settlement.sql"))?;
+        context.install_schema(include_str!("physical.sql"))?;
+        context.install_schema(include_str!("lifecycle.sql"))?;
     }
     Ok(())
 }
@@ -161,6 +185,37 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        delivery_review::Lookup::ID => invoke_read::<delivery_review::Lookup>(context, input),
+        delivery_review::Ready::ID => invoke_read::<delivery_review::Ready>(context, input),
+        retention::Intervals::ID => invoke_read::<retention::Intervals>(context, input),
+        sources::Lookup::ID => invoke_read::<sources::Lookup>(context, input),
+        sources::Ready::ID => invoke_read::<sources::Ready>(context, input),
+        sources::Ages::ID => invoke_read::<sources::Ages>(context, input),
+        settlement::Binding::ID => invoke_read::<settlement::Binding>(context, input),
+        settlement::Revision::ID => invoke_read::<settlement::Revision>(context, input),
+        settlement::History::ID => invoke_read::<settlement::History>(context, input),
+        #[cfg(test)]
+        settlement::HasBalance::ID => invoke_read::<settlement::HasBalance>(context, input),
+        settlement::Open::ID => invoke_read::<settlement::Open>(context, input),
+        #[cfg(test)]
+        lfs::Status::ID => invoke_read::<lfs::Status>(context, input),
+        lfs::Protected::ID => invoke_read::<lfs::Protected>(context, input),
+        lfs::Due::ID => invoke_read::<lfs::Due>(context, input),
+        physical::Completed::ID => invoke_read::<physical::Completed>(context, input),
+        physical::Balance::ID => invoke_read::<physical::Balance>(context, input),
+        physical::Pending::ID => invoke_read::<physical::Pending>(context, input),
+        physical::Held::ID => invoke_read::<physical::Held>(context, input),
+        lifecycle::Replay::ID => invoke_read::<lifecycle::Replay>(context, input),
+        settlement::Due::ID => invoke_read::<settlement::Due>(context, input),
+        collection::Hold::ID => invoke_read::<collection::Hold>(context, input),
+        collection::Lookup::ID => invoke_read::<collection::Lookup>(context, input),
+        collection::Latest::ID => invoke_read::<collection::Latest>(context, input),
+        collection::Pending::ID => invoke_read::<collection::Pending>(context, input),
+        collection::Due::ID => invoke_read::<collection::Due>(context, input),
+        usage::Attempts::ID => invoke_read::<usage::Attempts>(context, input),
+        usage::History::ID => invoke_read::<usage::History>(context, input),
+        usage::Measure::ID => invoke_read::<usage::Measure>(context, input),
+        usage::Pending::ID => invoke_read::<usage::Pending>(context, input),
         payments::Attempts::ID => invoke_read::<payments::Attempts>(context, input),
         service::Status::ID => invoke_read::<service::Status>(context, input),
         service::Expired::ID => invoke_read::<service::Expired>(context, input),
@@ -189,6 +244,36 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     let result = match operation {
+        retention::Project::ID => invoke_mutation::<retention::Project>(context, input),
+        sources::Finish::ID => invoke_mutation::<sources::Finish>(context, input),
+        settlement::Note::ID => invoke_mutation::<settlement::Note>(context, input),
+        settlement::Apply::ID => invoke_mutation::<settlement::Apply>(context, input),
+        settlement::Claim::ID => invoke_mutation::<settlement::Claim>(context, input),
+        collection::SetHold::ID => invoke_mutation::<collection::SetHold>(context, input),
+        collection::Claim::ID => invoke_mutation::<collection::Claim>(context, input),
+        collection::Update::ID => invoke_mutation::<collection::Update>(context, input),
+        #[cfg(test)]
+        collection::Schedule::ID => invoke_mutation::<collection::Schedule>(context, input),
+        meter::Admit::ID => invoke_mutation::<meter::Admit>(context, input),
+        meter::Checkpoint::ID => invoke_mutation::<meter::Checkpoint>(context, input),
+        meter::Fence::ID => invoke_mutation::<meter::Fence>(context, input),
+        meter::Waive::ID => invoke_mutation::<meter::Waive>(context, input),
+        meter::Observe::ID => invoke_mutation::<meter::Observe>(context, input),
+        #[cfg(test)]
+        physical::BlockRelease::ID => invoke_mutation::<physical::BlockRelease>(context, input),
+        #[cfg(test)]
+        lfs::Age::ID => invoke_mutation::<lfs::Age>(context, input),
+        lfs::Expire::ID => invoke_mutation::<lfs::Expire>(context, input),
+        physical::SetLimit::ID => invoke_mutation::<physical::SetLimit>(context, input),
+        physical::Apply::ID => invoke_mutation::<physical::Apply>(context, input),
+        physical::Transfer::ID => invoke_mutation::<physical::Transfer>(context, input),
+        lifecycle::Advance::ID => invoke_mutation::<lifecycle::Advance>(context, input),
+        meter::Import::ID => invoke_mutation::<meter::Import>(context, input),
+        delivery_review::Approve::ID => invoke_mutation::<delivery_review::Approve>(context, input),
+        delivery_review::Freeze::ID => invoke_mutation::<delivery_review::Freeze>(context, input),
+        delivery_review::Published::ID => {
+            invoke_mutation::<delivery_review::Published>(context, input)
+        }
         payments::Import::ID => invoke_mutation::<payments::Import>(context, input),
         service::Approve::ID => invoke_mutation::<service::Approve>(context, input),
         service::Claim::ID => invoke_mutation::<service::Claim>(context, input),

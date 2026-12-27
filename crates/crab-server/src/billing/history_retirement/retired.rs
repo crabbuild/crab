@@ -6,20 +6,9 @@ use sqlx_core::query_as::query_as;
 use tokio_util::sync::CancellationToken;
 
 use super::{Billing, Error, Repository};
-use crate::billing::{
-    lfs::{UPLOAD_GRACE_SECONDS, object_path},
-    root_transitions::placement,
-};
+use crate::billing::{lfs::object_path, root_transitions::placement};
 
-type Retired = (
-    String,
-    String,
-    i64,
-    Option<String>,
-    Option<String>,
-    i64,
-    bool,
-);
+type Retired = (String, String, i64, Option<String>, Option<String>, i64);
 
 #[derive(Default)]
 pub(super) struct Candidates {
@@ -43,10 +32,11 @@ impl Billing {
             .bind(job)
             .bind(repository.owning_organization().ok_or(Error::Reconcile)?)
             .bind(i64::from(repository.ownership_epoch))
-            .bind(UPLOAD_GRACE_SECONDS)
             .fetch(&self.pool);
         let mut candidates = Candidates::default();
-        while let Some((family, key, size, etag, version, modified, upload)) = tokio::select! {
+        let scope = crate::billing::capacity::target(repository)?;
+        let mut xet = Vec::new();
+        while let Some((family, key, size, etag, version, modified)) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ReadError::Cancelled.into()),
             item = retired.try_next() => item?,
@@ -63,11 +53,7 @@ impl Billing {
                 if path.as_ref() != key {
                     return Err(Error::Reconcile);
                 }
-                if modified >= cutoff_ms {
-                    candidates.deferred = true;
-                } else {
-                    candidates.xet_claims.push(key);
-                }
+                xet.push((key, size, modified));
                 continue;
             }
             let path = object_path(repository, &key)?;
@@ -93,10 +79,39 @@ impl Billing {
             {
                 continue;
             }
-            if upload || modified >= cutoff_ms {
+            if modified >= cutoff_ms {
                 candidates.deferred = true;
             } else {
                 candidates.lfs.push(origin);
+            }
+        }
+        let origins = std::mem::take(&mut candidates.lfs);
+        for page in origins.chunks(128) {
+            let keys = page.iter().map(|m| m.location.to_string()).collect();
+            let protected = self
+                .read::<crate::cells::billing::lfs::Protected>((scope, keys))
+                .await?;
+            for origin in page {
+                if protected.iter().any(|k| k == origin.location.as_ref()) {
+                    candidates.deferred = true;
+                } else {
+                    candidates.lfs.push(origin.clone());
+                }
+            }
+        }
+        for page in xet.chunks(128) {
+            let keys = page.iter().map(|(key, _, _)| key.clone()).collect();
+            let claims = self
+                .read::<crate::cells::billing::physical::Held>((scope, keys))
+                .await?;
+            for (key, size, modified) in page {
+                if claims.iter().any(|(k, n)| k == key && n == size) {
+                    if *modified >= cutoff_ms {
+                        candidates.deferred = true
+                    } else {
+                        candidates.xet_claims.push(key.clone());
+                    }
+                }
             }
         }
         Ok(candidates)

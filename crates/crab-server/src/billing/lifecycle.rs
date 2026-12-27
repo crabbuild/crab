@@ -7,7 +7,8 @@ use crate::catalog::{
     audit::{Action, Entry, Position},
 };
 
-use super::{Billing, Error};
+use super::{Billing, Error, write};
+use crate::cells::billing::lifecycle::{Advance, Event, Page, Replay};
 
 const PAGE_SIZE: usize = 64;
 
@@ -73,6 +74,15 @@ impl Billing {
         if cursor.window.is_none() && head == anchor {
             return Ok(true);
         }
+        // A crash after capture must replay the original observation time,
+        // even when the catalog has since moved on to a different head.
+        if let Some(page) = self
+            .read::<Replay>((organization, previous.clone()))
+            .await?
+        {
+            self.project_lifecycle(organization, previous, page).await?;
+            return Ok(false);
+        }
         let head = head.ok_or(Error::Reconcile)?;
         if anchor.is_some_and(|position| head.revision < position.revision) {
             return Err(Error::Reconcile);
@@ -99,7 +109,7 @@ impl Billing {
                 .map_err(Error::AssetCatalog)?;
             window.next = entry.previous;
             if !entry.lifecycle.is_empty() {
-                events.push(entry);
+                events.push(normalize(entry)?);
             }
         }
         if window.next == anchor {
@@ -108,6 +118,40 @@ impl Billing {
         }
         let captured = cursor.applied == Some(head) && cursor.window.is_none();
         let next = serde_json::to_string(&cursor).map_err(Error::LifecycleEncoding)?;
+        let Some(observed_ms) = write::<Advance>(
+            &self.cells,
+            (organization, previous.clone(), next.clone(), events.clone()),
+        )
+        .await?
+        .output
+        else {
+            return Ok(false);
+        };
+        let applied = self
+            .project_lifecycle(
+                organization,
+                previous,
+                Page {
+                    next,
+                    events,
+                    observed_ms,
+                },
+            )
+            .await?;
+        Ok(applied && captured)
+    }
+
+    async fn project_lifecycle(
+        &self,
+        organization: Uuid,
+        previous: String,
+        page: Page,
+    ) -> Result<bool, Error> {
+        let Page {
+            next,
+            events,
+            observed_ms,
+        } = page;
         let mut tx = self.pool.begin().await?;
         // Audit links run newest to oldest. A retirement is keyed by its exact
         // outgoing epoch, so seeing a restoration first cannot retire it.
@@ -124,18 +168,14 @@ impl Billing {
             return Ok(false);
         }
         for event in events {
-            save_lifecycle(organization, event, &mut tx).await?;
+            save_lifecycle(organization, event, observed_ms, &mut tx).await?;
         }
         tx.commit().await?;
-        Ok(captured)
+        Ok(true)
     }
 }
 
-async fn save_lifecycle(
-    organization: Uuid,
-    entry: Entry,
-    tx: &mut sqlx_postgres::PgConnection,
-) -> Result<(), Error> {
+fn normalize(entry: Entry) -> Result<Event, Error> {
     let action = match entry.action {
         Action::Deleted => "deleted",
         Action::Restored => "restored",
@@ -143,28 +183,44 @@ async fn save_lifecycle(
         Action::TransferredIn => "transferred_in",
         _ => return Err(Error::Reconcile),
     };
-    let (repositories, epochs): (Vec<Uuid>, Vec<i64>) = entry
-        .lifecycle
-        .into_iter()
-        .map(|row| (row.0, i64::from(row.1)))
-        .unzip();
-    let event = entry.position.id;
+    Ok(Event {
+        action: action.into(),
+        event: entry.position.id,
+        revision: i64::try_from(entry.position.revision).map_err(|_| Error::Reconcile)?,
+        recorded_ms: i64::try_from(entry.occurred_at_ms).map_err(|_| Error::Reconcile)?,
+        affected: entry
+            .lifecycle
+            .into_iter()
+            .map(|row| (row.0, i64::from(row.1)))
+            .collect(),
+    })
+}
+
+async fn save_lifecycle(
+    organization: Uuid,
+    entry: Event,
+    observed_ms: i64,
+    tx: &mut sqlx_postgres::PgConnection,
+) -> Result<(), Error> {
+    let action = entry.action.as_str();
+    let event = entry.event;
+    let (repositories, epochs): (Vec<_>, Vec<_>) = entry.affected.into_iter().unzip();
     let rows = query(
         "INSERT INTO crab_billing_repository_lifecycle AS saved
-            (organization, repository, ownership_epoch, action, event, catalog_revision, recorded_at_ms)
-         SELECT $1::uuid, affected.repository, affected.epoch, $2::text, $3::uuid, $4::bigint, $5::bigint
+            (organization, repository, ownership_epoch, action, event, catalog_revision, recorded_at_ms, observed_by_ms)
+         SELECT $1::uuid, affected.repository, affected.epoch, $2::text, $3::uuid, $4::bigint, $5::bigint, $8::bigint
            FROM UNNEST($6::uuid[], $7::bigint[]) AS affected(repository, epoch)
          ON CONFLICT (organization, repository, ownership_epoch, action) DO UPDATE SET event = EXCLUDED.event
          WHERE (saved.event, saved.catalog_revision, saved.recorded_at_ms)
              = (EXCLUDED.event, EXCLUDED.catalog_revision, EXCLUDED.recorded_at_ms)",
     ).bind(organization).bind(action).bind(event)
-        .bind(i64::try_from(entry.position.revision).map_err(|_| Error::Reconcile)?)
-        .bind(i64::try_from(entry.occurred_at_ms).map_err(|_| Error::Reconcile)?)
-        .bind(&repositories).bind(&epochs).execute(&mut *tx).await?;
+        .bind(entry.revision)
+        .bind(entry.recorded_ms)
+        .bind(&repositories).bind(&epochs).bind(observed_ms).execute(&mut *tx).await?;
     if rows.rows_affected() != repositories.len() as u64 {
         return Err(Error::Reconcile);
     }
-    if matches!(entry.action, Action::Deleted | Action::TransferredOut) {
+    if matches!(action, "deleted" | "transferred_out") {
         query(
             "WITH affected AS (SELECT * FROM UNNEST($3::uuid[], $4::bigint[]) AS repo(repository, epoch)),
              assets AS (

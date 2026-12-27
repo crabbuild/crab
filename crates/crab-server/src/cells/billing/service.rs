@@ -244,12 +244,15 @@ impl Mutation for Activate {
         if e.activated <= 0 || e.activated > ctx.now_ms() / 1000 {
             return Ok(MutationResult::Success(false));
         }
-        // Both approvals must precede the same quiet whole second that the
-        // delivery ledger checked while holding the payer lock.
+        // Admission runs on this same Cell. An earlier shadow transfer must
+        // be terminal and quiet before its bytes can be excluded from rating.
         let applied = ctx.query(
             "UPDATE billing_checkout SET activated=?1,pending=1,activate_ms=NULL
              WHERE organization=?2 AND attempt=?3 AND actor=?4 AND ready=1 AND activated IS NULL
-             AND paid_ms<=?1*1000 AND refresh_ms IS NULL AND EXISTS(
+             AND paid_ms<=?1*1000 AND refresh_ms IS NULL
+             AND NOT EXISTS(SELECT 1 FROM billing_deliveries WHERE organization=?2 AND export=0
+                  AND (terminal=0 OR admitted_at>=?1 OR (confirmed_bytes>0 AND checkpoint_us>?1*1000000)))
+             AND EXISTS(
                  SELECT 1 FROM billing_deployment WHERE fingerprint=?5 AND approved_ms<=?1*1000)",
             &[
                 Integer(e.activated),

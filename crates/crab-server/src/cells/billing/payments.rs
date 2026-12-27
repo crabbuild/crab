@@ -230,7 +230,9 @@ impl Mutation for Reconcile {
              VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(organization,period) DO UPDATE SET
                status=excluded.status,next_payment=excluded.next_payment,
                issue=CASE WHEN excluded.status<>'open' THEN NULL
-                          WHEN excluded.issue_at>=issue_at THEN excluded.issue ELSE issue END,
+                          WHEN excluded.issue_at=0 THEN coalesce(excluded.issue,issue)
+                          WHEN excluded.issue_at>issue_at OR (excluded.issue_at=issue_at AND excluded.issue='action_required')
+                          THEN excluded.issue ELSE issue END,
                issue_at=max(issue_at,excluded.issue_at)
              WHERE invoice IS excluded.invoice AND total=excluded.total AND
                (status='open' OR status=excluded.status OR
@@ -240,6 +242,10 @@ impl Mutation for Reconcile {
               Text(p.status),p.next.map_or(Null,Integer),p.issue.map_or(Null,Text),Integer(p.issue_at)],
         )?;
         if !result.rows.is_empty() {
+            ctx.query(
+                "UPDATE billing_seals SET collect_ms=NULL WHERE organization=? AND period=?",
+                &[key(p.payer)?, Integer(p.period)],
+            )?;
             resolve(ctx, p.payer, p.period)?;
         }
         Ok(MutationResult::Success(!result.rows.is_empty()))

@@ -131,9 +131,9 @@ returns. These checks leave existing invoices intact.
 
 The worker rechecks the current private repository placements. It requires
 completed Git/Xet/LFS and asset baselines projected through their native heads.
-The worker locks delivery admission for the payer and waits for a quiet
-whole second after the last shadow download. Cellar records the service
-start and repository evidence together. The UTC start cannot predate
+The Billing Cell serializes activation with delivery admission. It waits
+for a quiet whole second after the last shadow download and records the
+service start and repository evidence together. The UTC start cannot predate
 payment confirmation or deployment approval. The first invoice prorates
 from that start.
 
@@ -448,7 +448,7 @@ cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
 
 Use an empty storage root and create each test billing account before its
 first repository. Set a positive byte limit over private management before
-opening intake. Use one provider root per ledger and PostgreSQL Read Committed.
+opening intake. Use one provider root per ledger.
 
 ```sh
 crab-server --config server.toml billing storage --organization "$organization"
@@ -458,8 +458,10 @@ crab-server --config server.toml billing storage --organization "$organization" 
 
 The response reports `max_bytes` and `reserved_bytes`. An unset limit is
 `null`. Reservations start with the billing account, even without a limit.
-Replicas lock the account and reserve each distinct encoded object key once.
-A retry must agree on size.
+The [Billing Cell](../src/cells/billing/physical.rs) reserves each distinct
+encoded key once per payer. Each batch commits in full or rolls back.
+A retry must agree on size. [LFS upload protection](../src/cells/billing/lfs.rs)
+commits with the reservation. Renewal invalidates any pending expiry for that key.
 
 A shared Xet key counts once per payer while
 any repository in that payer holds it. Lowering the limit preserves existing
@@ -477,16 +479,11 @@ limit allows new writes immediately.
 
 Use the operational balance to admit writes. The Billing page and invoices
 use only verified retention intervals. A reservation can outlast a failed
-write, a lost transfer response or a retired reference. To investigate a
-stalled history sweep, inspect outstanding checks on the billing database.
-
-```sql
-SELECT organization, repository, placement_generation, sweep_digest,
-       count(*) AS pending_keys
-FROM crab_billing_storage_claims
-WHERE sweep_digest IS NOT NULL
-GROUP BY organization, repository, placement_generation, sweep_digest;
-```
+write, a lost transfer response or a retired reference. For a stalled history
+sweep, check the storage balance through private management and inspect the
+history retirement job. Cellar marks claims before deletion. A worker
+recovering a marked batch rechecks up to 64 keys at a time and releases
+only missing objects whose marks still match. Reuse clears the old mark.
 
 Restore provider access and worker connectivity and allow the sweep to
 resume. Never reset the counter or release shared keys from one repository's
@@ -787,9 +784,16 @@ separately qualified placement evidence.
 
 The worker seals a period only after both source records are certified for the
 same UTC month and service window. Their totals must match the physical
-retention intervals and terminal delivery checkpoints. A download waiting
-for the payer's period-close lock uses the database clock once admitted.
-The closing worker checks terminal delivery evidence under that same lock.
+retention intervals and terminal delivery checkpoints. The [delivery meter](../src/cells/billing/meter.rs) uses the Cell clock
+at admission. A freeze excludes new paid attempts from the reviewed month.
+The worker hashes terminal attempts in UUID order, 128 at a time.
+
+The [retention meter](../src/cells/billing/retention.rs) stages one review
+at a time per payer and month. Retries fence older writers and replace only
+unpublished pages. The Cell publishes the intervals and certificate together.
+[Period close](../src/billing/close.rs) recounts the union of overlapping
+references to each physical object across page boundaries. A size, identity
+or quantity mismatch quarantines the month before Stripe collection.
 
 Use private management to inspect, pause, or resume Stripe draft collection.
 
@@ -799,7 +803,9 @@ crab-server --config server.toml billing collection pause
 crab-server --config server.toml billing collection resume
 ```
 
-Pausing waits for any active draft reconciliation. Usage ingestion and status
+The [Billing Cell](../src/cells/billing/collection.rs) grants one renewable
+90-second claim per period. A pause blocks new collection and waits for
+active claims to finish or expire. Resume drains recovery claims first. Usage ingestion and status
 updates for issued invoices continue during the hold. Stripe can still attempt
 payment on an already finalized invoice. Keep billing configured while
 recovering publications that already hold a billing receipt.
@@ -826,11 +832,11 @@ Back up the Cellar root alongside the billing database.
 1. Pause collection on the running deployment and keep a read-only copy of
    the original ledger for comparison. Record the Stripe account and the
    latest durable capture and invoice positions before restoring.
-2. Isolate the restored database from every Crab Server worker. The merchant
-   row in the backup carries the pause state from its own recovery point.
-   Before starting workers on the restored database, set
-   `crab_billing_merchant.collection_paused` to `true` there and verify that
-   the row belongs to the intended Stripe test account.
+2. Isolate both stores from writers. Verify the Stripe account and restore
+   the matching Cellar root and PostgreSQL capture database. Preserve the
+   latest Cellar receipts when testing a PostgreSQL-only restore. After
+   import, only the Cellar hold controls collection. Use a recovery point
+   taken with collection paused and keep the old deployment offline.
 3. Compare the restored payer/customer bindings, period intents, journal,
    invoices, payment attempts, credits, refunds, and disputes with the
    original ledger and Stripe. Check Stripe for the stable intent even when
@@ -862,7 +868,8 @@ review. Resolve missing periods and ambiguous Stripe evidence before resuming.
 Run the ledger backup fixtures with PostgreSQL client tools
 (`pg_dump` and `pg_restore`) and a disposable database role with `CREATEDB`.
 Each fixture takes a backup before any Stripe invoice mutation and restores
-the whole ledger into a second database on the same PostgreSQL 17 instance.
+the SQL capture database on the same PostgreSQL 17 instance while retaining
+the Billing Cell and its newer Stripe receipts.
 The paid fixture recovers the original $39.00 sandbox invoice and $1.00
 credit.
 
@@ -883,8 +890,8 @@ operator's cutover to the restored deployment.
 ### Monitor the billing ledger
 
 The private management `/metrics` endpoint includes a ledger sample every
-30 seconds when billing is configured. The sampler reads PostgreSQL
-and Cellar independently of Stripe requests and period close. The Helm chart's
+30 seconds when billing is configured. The sampler reads Cellar
+independently of Stripe requests and period close. The Helm chart's
 Prometheus rules aggregate shared ledger ages by release and ignore a replica's
 backlog values when its sample is stale.
 
@@ -946,19 +953,34 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 
 ## Stage the billing ledger in Cellar
 
-Keep PostgreSQL configured and backed up. The worker still reads repository
-baselines and delivery checkpoints there. Usage capture, certification,
-settlement and historical reports also require PostgreSQL.
+Keep PostgreSQL configured and backed up. Startup, repository baselines,
+inventory projection, history retirement jobs, provisional storage estimates
+and verification of storage manifests still use PostgreSQL.
 The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
 
 Drain all older servers before the first start. Startup imports egress limits,
 spent windows, upload policies, multipart sessions, reservations, recovery
 receipts, checkout attempts, deployment approvals, service dates, invoice
-operations and Stripe deliveries in pages of 128. Activation evidence is copied one receipt at a
-time. Keep the old writers offline. An interrupted copy restarts on the next launch. After the last
-page, the Cell owns egress, upload admission, multipart cleanup, signed
-webhook receipts, retries and queue age. A worker claims one event for five minutes. Failed reconciliation
-retries after one minute. Duplicate deliveries preserve the original deadline.
+operations and signed webhook receipts in pages of 128. The meter import
+includes the collection hold, deliveries, storage observations, retention
+intervals, reviews, certificates, seals, payments, credits and disputes.
+It also copies storage limits, distinct claims, pending deletion marks, LFS
+grace deadlines, transfer fences, lifecycle events and catalog cursors.
+Startup checks each imported balance against the sum of its distinct keys.
+Activation evidence is copied one receipt at a time. Keep the old writers
+offline. An interrupted copy restarts on the next launch.
+
+[Lifecycle capture](../src/billing/lifecycle.rs) reads up to 64 audit
+entries per page. Cellar commits the events, cursor and observation time
+together. Inventory workers replay missed pages from Cellar in cursor order.
+The PostgreSQL inventory copy still serializes retirement with new baselines.
+A transfer reserves the receiver’s capacity and fences the sender together
+before catalog publication. Verified receiver inventory permits release of
+the sender’s claims. Recovery of a rejected transfer requires proof that the
+catalog write can no longer succeed.
+
+A worker claims one webhook event for five minutes. Failed reconciliation
+retries after one minute. Duplicate events preserve the original deadline.
 
 The [checkout worker](../src/billing/checkout.rs) uses Cellar for the owner,
 customer, consent attempt, session and retry deadline. A completed setup
@@ -975,13 +997,15 @@ before processing new enrollments. Repeating cancellation preserves both dates.
 
 PostgreSQL backups alone cannot restore this state. Restore the Cellar root
 with the database. Never roll back to a worker that reads the SQL queue.
-Period close saves certified quantities in Cellar before the SQL commit.
-PostgreSQL selects and locks a period for collection. The
+Period close saves certified quantities and the seal in Cellar. The
 [issuer](../src/billing/collection.rs) checks sealed usage, request digests,
 original attempt times and recovered line IDs in Cellar before dispatch.
 A conflicting receipt or invoice holds the operation. The owner’s pending
 status and the unresolved invoice alert read the same Cellar journal.
 A successful invoice binding clears the alert for that period.
+[Settlement](../src/cells/billing/settlement.rs) records payment state,
+credit notes, refund links and dispute balances. The owner sees standalone
+refunds net of any amount already represented by an active credit note.
 
 Use the private management listener to stage one consistent snapshot.
 Staging replaces the previous snapshot after verification, including its
@@ -1016,7 +1040,7 @@ Cellar storage backend. Staging does not switch database authority.
 ## Compare capacity reservations with Cellar
 
 The capacity batch worker runs only in tests.
-PostgreSQL remains authoritative. The comparison creates synthetic payers and
+The comparison creates synthetic payers and
 uses a disposable PostgreSQL 17 container and a local Cellar node with object
 durability. It needs Docker and the embedded UI build. It uses no Stripe account.
 
@@ -1029,6 +1053,16 @@ python3 crates/crab-server/tests/qualify_billing_capacity.py
 To measure the same six workloads without Docker or a database URL, run
 `python3 crates/crab-server/tests/qualify_billing_capacity.py --cellar-only`.
 This reports Cellar medians without making a PostgreSQL parity claim.
+
+To measure physical reservations through the Cellar client, run this
+separate benchmark. It keeps each batch in the same payer and checks the
+balance after each series of 256 batches. It reports throughput and latency
+for 1, 16 and 128 keys with one or eight clients.
+
+```sh
+cargo test --release --locked -p crab-server --lib \
+  cells::billing::tests::physical_capacity -- --exact --ignored --nocapture
+```
 
 To compare a change with an earlier Cellar build, save the earlier
 `crab-server` release library test executable outside the build cache before
@@ -1087,7 +1121,7 @@ makes no cloud calls.
 
 ### Local batching results
 
-**Keep PostgreSQL authoritative.** Neither experiment passed the
+Neither of these historical batching experiments passed the
 PostgreSQL and previous-build checks together. Each experiment ran three
 comparisons of three rounds each on a shared 12-core Mac with Cellar 0.4.0,
 a SQLite development bucket and disposable PostgreSQL 17 containers.

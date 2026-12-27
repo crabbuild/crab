@@ -39,7 +39,7 @@ impl Grant {
     }
 
     pub(super) async fn reserve(
-        billing: &Billing,
+        cells: &crate::cells::CellClient,
         payer: Uuid,
         requested: usize,
         segment_end: i64,
@@ -48,10 +48,9 @@ impl Grant {
         // capacity but must never spend a previous second's reservation.
         let requested = i32::try_from(requested).map_err(|_| Error::Reconcile)?;
         let started = Instant::now();
-        let Some(grant) =
-            super::write::<ReserveEgress>(&billing.cells, (payer, requested, segment_end))
-                .await?
-                .output
+        let Some(grant) = super::write::<ReserveEgress>(cells, (payer, requested, segment_end))
+            .await?
+            .output
         else {
             return Ok(None);
         };

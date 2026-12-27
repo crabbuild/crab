@@ -15,10 +15,7 @@ async fn stage_paused_billing_ledger_and_verify_repeated_copy() {
             .oneshot(axum::http::Request::post(path).body(Body::empty()).unwrap())
     };
     assert_eq!(stage().await.unwrap().status(), StatusCode::CONFLICT);
-    query("UPDATE crab_billing_merchant SET collection_paused=true")
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    billing.set_collection_paused(true).await.unwrap();
     query(
         "INSERT INTO crab_billing_webhooks(event,kind,stripe_object)
            SELECT 'evt_'||i,'invoice.paid','in_'||i FROM generate_series(1,260) i",
@@ -106,10 +103,7 @@ async fn restored_postgres_cannot_restart_a_staged_invoice_attempt() {
     let h = restoration::billing_harness().await;
     let billing = h.server.billing.as_ref().unwrap();
     let payer = Uuid::now_v7();
-    query("UPDATE crab_billing_merchant SET collection_paused=true")
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    billing.set_collection_paused(true).await.unwrap();
     query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,created_at,plan_revision)
            VALUES($1,$1,$1,0,1)").bind(payer).execute(&billing.pool).await.unwrap();
     let usage = UsageRow {
@@ -495,4 +489,462 @@ async fn startup_imports_unfinished_draft_and_line_receipts_before_collection() 
             >= 2 * 86400
     );
     after.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn imported_meter_certifies_multiple_pages_without_legacy_attempts() {
+    use crate::cells::billing::usage;
+    let old = restoration::billing_harness().await;
+    let pool = &old.server.billing.as_ref().unwrap().pool;
+    let payer = Uuid::now_v7();
+    let repo = Uuid::now_v7();
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let month =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
+    query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,
+            created_at,plan_revision,payment_ready,payment_ready_at,activated_at)
+           VALUES ($1,gen_random_uuid(),gen_random_uuid(),$2::bigint-10,1,true,to_timestamp($2::bigint-5),$2)")
+        .bind(payer).bind(month.start).execute(pool).await.unwrap();
+    query("INSERT INTO crab_billing_deliveries(attempt,organization,repository,ownership_epoch,period_start,
+        confirmed_bytes,terminal,checkpointed_at,admitted_at,placement_generation,meter_revision,surface)
+        SELECT gen_random_uuid(),$1,$2,1,$3,1,true,to_timestamp($3::bigint+1),$3::bigint+1,1,$4,'browser'
+        FROM generate_series(1,129)")
+        .bind(payer).bind(repo).bind(month.start).bind(METER_REVISION).execute(pool).await.unwrap();
+    query("INSERT INTO crab_billing_native_storage VALUES ($1,$2,'project',1,1,repeat('a',64),$3::bigint+1,14,28,42,$3)")
+        .bind(payer).bind(repo).bind(month.start).execute(pool).await.unwrap();
+    query("INSERT INTO crab_billing_delivery_coverage(organization,period_start,period_end,
+        active_start,active_end,meter_revision,audit_digest) VALUES ($1,$2,$3,$2,$3,$4,repeat('b',64))")
+        .bind(payer).bind(month.start).bind(month.end).bind(METER_REVISION).execute(pool).await.unwrap();
+    old.close().await;
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    query("DROP TABLE crab_billing_deliveries,crab_billing_native_storage,crab_billing_delivery_coverage,crab_billing_period_sources")
+        .execute(&billing.pool).await.unwrap();
+    billing.certify_delivery_period().await.unwrap();
+    let window = billing
+        .delivery_coverage(payer, month.start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(window.certified);
+    assert_eq!(
+        certificate(billing, payer, month.start, "delivery").await.0,
+        "129"
+    );
+    let rows = billing
+        .read::<usage::History>((payer, month.start, None))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].bytes.as_deref(), Some("129"));
+    assert_eq!(rows[0].git_bytes, Some(14));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages() {
+    use crate::{
+        billing::{close::retained_total, write},
+        cells::{
+            Address,
+            billing::{
+                checkout,
+                retention::{Change, Interval, Project, Writer},
+            },
+        },
+        tests::http::Harness,
+    };
+    let h = Harness::new(false).await;
+    assert!(h.server.billing.is_none());
+    let cells = h.server.cells().unwrap();
+    cells.initialize(Address::Billing).await.unwrap();
+    let payer = Uuid::now_v7();
+    let month = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let first = Writer {
+        payer,
+        period: month.start,
+        id: Uuid::now_v7(),
+    };
+    let next = Writer {
+        id: Uuid::now_v7(),
+        ..first
+    };
+    let certificate = |digest: &str| crate::cells::billing::sources::Certificate {
+        organization: payer,
+        period_start: month.start,
+        measured_through: month.end,
+        active_start: month.start,
+        active_end: month.end,
+        quantity: "931".into(),
+        evidence_digest: digest.repeat(64),
+    };
+    let placement = Uuid::now_v7();
+    let row = |offset: i64, bytes| Interval {
+        repository: Uuid::now_v7(),
+        ownership_epoch: 1,
+        placement,
+        object_digest: "b".repeat(64),
+        retained_from: month.start + offset,
+        retained_until: Some(month.start + offset + 5),
+        encoded_bytes: bytes,
+        source_digest: "c".repeat(64),
+    };
+    write::<crate::cells::billing::payments::BindMerchant>(&cells, "acct_fixture".into())
+        .await
+        .unwrap();
+    write::<checkout::Import>(
+        &cells,
+        vec![(
+            checkout::Setup {
+                organization: payer,
+                actor: Uuid::now_v7(),
+                attempt: Uuid::now_v7(),
+                created: month.start,
+                customer: None,
+                session: None,
+                ready: false,
+            },
+            None,
+        )],
+    )
+    .await
+    .unwrap();
+    write::<Project>(&cells, (first, Change::Start))
+        .await
+        .unwrap();
+    write::<Project>(&cells, (first, Change::Append(vec![row(0, 7), row(2, 9)])))
+        .await
+        .unwrap();
+    let staged = retained_total(&cells, payer, month.start, month.end, Some(first.id))
+        .await
+        .unwrap();
+    assert!(!staged.1);
+    write::<Project>(&cells, (next, Change::Start))
+        .await
+        .unwrap();
+    assert!(
+        write::<Project>(&cells, (first, Change::Publish(certificate("a"))))
+            .await
+            .is_err()
+    );
+    assert!(
+        write::<Project>(&cells, (next, Change::Clear))
+            .await
+            .unwrap()
+            .output
+    );
+    let spans = (0..129).map(|offset| row(offset, 7)).collect();
+    write::<Project>(&cells, (next, Change::Append(spans)))
+        .await
+        .unwrap();
+    assert_eq!(
+        retained_total(&cells, payer, month.start, month.end, None)
+            .await
+            .unwrap(),
+        ("0".into(), true)
+    );
+    assert!(
+        write::<Project>(&cells, (next, Change::Publish(certificate("d"))))
+            .await
+            .unwrap()
+            .output
+    );
+    assert_eq!(
+        retained_total(&cells, payer, month.start, month.end, None)
+            .await
+            .unwrap(),
+        ((133 * 7).to_string(), true)
+    );
+    assert!(
+        !write::<Project>(&cells, (first, Change::Publish(certificate("e"))))
+            .await
+            .unwrap()
+            .output
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_drains_before_recovery_and_rejects_a_late_payment_snapshot() {
+    use crate::{
+        billing::{UsageRow, write},
+        cells::billing::{
+            checkout,
+            collection::{Action, Claim, Due, Hold, Job, SetHold, Update},
+            payments::{BindMerchant, Payment, Reconcile, Seal},
+            service, settlement,
+        },
+        tests::http::Harness,
+    };
+    let h = Harness::new(false).await;
+    assert!(h.server.billing.is_none());
+    let cells = h.server.cells().unwrap();
+    cells.initialize(Address::Billing).await.unwrap();
+    let payer = Uuid::now_v7();
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let month =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
+    let key = (payer, month.start);
+    let customer = "cus_fixture".to_string();
+    write::<BindMerchant>(&cells, "acct_fixture".into())
+        .await
+        .unwrap();
+    let setup = checkout::Setup {
+        organization: payer,
+        actor: Uuid::now_v7(),
+        attempt: Uuid::now_v7(),
+        created: month.start,
+        customer: Some(customer.clone()),
+        session: None,
+        ready: true,
+    };
+    let active = service::Legacy {
+        payer,
+        paid_ms: Some(month.start * 1000),
+        retry_ms: 0,
+        activated: Some(month.start),
+        cancel: None,
+        end: None,
+    };
+    write::<service::Fixture>(&cells, (setup, active))
+        .await
+        .unwrap();
+    let usage = UsageRow {
+        period_start: month.start,
+        period_end: month.end,
+        active_start: month.start,
+        active_end: month.end,
+        stored_byte_seconds: "0".into(),
+        downloaded_bytes: 0,
+        measured_through: month.end,
+    };
+    write::<Seal>(&cells, (payer, customer, "f".repeat(64), usage))
+        .await
+        .unwrap();
+    let token = Uuid::now_v7();
+    let claim = |job, id| write::<Claim>(&cells, (job, id));
+    assert!(claim(Job::Collect(key), token).await.unwrap().output);
+    assert!(
+        !claim(Job::Collect(key), Uuid::now_v7())
+            .await
+            .unwrap()
+            .output
+    );
+    write::<SetHold>(&cells, true).await.unwrap();
+    let hold = || cells.query::<Hold>(Address::Billing, None, ());
+    assert_eq!(hold().await.unwrap().output, (true, false));
+    let recovery = Uuid::now_v7();
+    assert!(!claim(Job::Recover(key), recovery).await.unwrap().output);
+    assert!(
+        write::<Update>(&cells, (token, Action::Release))
+            .await
+            .unwrap()
+            .output
+    );
+    assert_eq!(hold().await.unwrap().output, (true, true));
+    assert!(claim(Job::Recover(key), recovery).await.unwrap().output);
+    let save = |status: &str| {
+        write::<Reconcile>(
+            &cells,
+            Payment {
+                payer,
+                period: month.start,
+                invoice: Some("in_fixture".into()),
+                total: 3900,
+                status: status.into(),
+                next: None,
+                issue: None,
+                issue_at: 0,
+            },
+        )
+    };
+    assert!(save("paid").await.unwrap().output);
+    assert!(!save("open").await.unwrap().output);
+    assert!(
+        write::<Update>(&cells, (recovery, Action::Release))
+            .await
+            .unwrap()
+            .output
+    );
+    write::<SetHold>(&cells, false).await.unwrap();
+    assert_eq!(
+        cells
+            .query::<Due>(Address::Billing, None, ())
+            .await
+            .unwrap()
+            .output,
+        None
+    );
+    let correction = |status: &str| settlement::Adjustment {
+        id: "re_fixture".into(),
+        invoice: "in_fixture".into(),
+        payment: "ip_fixture".into(),
+        charge: "ch_fixture".into(),
+        kind: "refund".into(),
+        amount: 150,
+        created: month.end,
+        status: status.into(),
+        balances: vec![],
+    };
+    assert!(
+        write::<settlement::Apply>(&cells, (0, correction("succeeded")))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        !write::<settlement::Apply>(&cells, (0, correction("pending")))
+            .await
+            .unwrap()
+            .output
+    );
+    let credit = |voided| settlement::Credit {
+        note: "cn_fixture".into(),
+        invoice: "in_fixture".into(),
+        amount: 100,
+        created: month.end,
+        voided,
+        links: vec![("re_fixture".into(), 100)],
+    };
+    for (voided, expected) in [(false, (100, 50)), (true, (0, 150)), (false, (0, 150))] {
+        write::<settlement::Note>(&cells, credit(voided))
+            .await
+            .unwrap();
+        let rows = cells
+            .query::<settlement::History>(Address::Billing, None, (payer, None, 12))
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "paid");
+        assert_eq!(
+            (rows[0].credited_cents, rows[0].standalone_refund_cents),
+            expected
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custody_fences_shared_claims_and_replays_the_unprojected_audit_page() {
+    use crate::{
+        billing::write,
+        cells::billing::{
+            checkout,
+            lifecycle::{Advance, Event, Replay},
+            physical::{Apply, Balance, Change, Outcome, Phase, SetLimit, Target, Transfer},
+            service,
+        },
+        tests::http::Harness,
+    };
+    let h = Harness::new(false).await;
+    let cells = h.server.cells().unwrap();
+    cells.initialize(Address::Billing).await.unwrap();
+    let source = Uuid::now_v7();
+    let destination = Uuid::now_v7();
+    for payer in [source, destination] {
+        let setup = checkout::Setup {
+            organization: payer,
+            actor: Uuid::now_v7(),
+            attempt: Uuid::now_v7(),
+            created: 1,
+            customer: Some(format!("cus_{}", payer.simple())),
+            session: None,
+            ready: true,
+        };
+        let active = service::Legacy {
+            payer,
+            paid_ms: Some(1000),
+            retry_ms: 0,
+            activated: Some(1),
+            cancel: None,
+            end: None,
+        };
+        write::<service::Fixture>(&cells, (setup, active))
+            .await
+            .unwrap();
+    }
+    let target = Target {
+        organization: source,
+        repository: Uuid::now_v7(),
+        generation: 1,
+        epoch: 1,
+    };
+    let sibling = Target {
+        repository: Uuid::now_v7(),
+        ..target
+    };
+    let reserve = |t| write::<Apply>(&cells, (t, Change::Reserve(vec![("shared".into(), 8)])));
+    let balance = |payer| cells.query::<Balance>(Address::Billing, None, payer);
+    let (a, b) = tokio::join!(reserve(target), reserve(sibling));
+    assert_eq!(a.unwrap().output, Outcome::Applied);
+    assert_eq!(b.unwrap().output, Outcome::Applied);
+    assert_eq!(balance(source).await.unwrap().output, Some((None, 8)));
+    let event = Uuid::now_v7();
+    let transfer = |phase| write::<Transfer>(&cells, (event, target, destination, phase));
+    write::<SetLimit>(&cells, (destination, 7)).await.unwrap();
+    assert_eq!(
+        transfer(Phase::Prepare).await.unwrap().output,
+        Outcome::Limit
+    );
+    assert_eq!(
+        balance(destination).await.unwrap().output,
+        Some((Some(7), 0))
+    );
+    assert_eq!(reserve(target).await.unwrap().output, Outcome::Applied);
+    write::<SetLimit>(&cells, (destination, 8)).await.unwrap();
+    assert_eq!(
+        transfer(Phase::Prepare).await.unwrap().output,
+        Outcome::Applied
+    );
+    assert_eq!(reserve(target).await.unwrap().output, Outcome::Conflict);
+    let advance = || {
+        write::<Advance>(
+            &cells,
+            (
+                source,
+                "{}".into(),
+                "next".into(),
+                vec![Event {
+                    action: "transferred_out".into(),
+                    event,
+                    revision: 1,
+                    recorded_ms: 1000,
+                    affected: vec![(target.repository, 1)],
+                }],
+            ),
+        )
+    };
+    let observed = advance().await.unwrap().output.unwrap();
+    assert!(advance().await.unwrap().output.is_none());
+    let second = write::<Advance>(&cells, (source, "next".into(), "later".into(), Vec::new()))
+        .await
+        .unwrap();
+    assert!(second.output.is_some());
+    let replay = cells
+        .query::<Replay>(Address::Billing, None, (source, "{}".into()))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(replay.next, "next");
+    assert_eq!(replay.events[0].event, event);
+    assert_eq!(replay.observed_ms, observed);
+    for _ in 0..2 {
+        assert_eq!(
+            transfer(Phase::Complete).await.unwrap().output,
+            Outcome::Applied
+        );
+    }
+    assert_eq!(
+        balance(destination).await.unwrap().output,
+        Some((Some(8), 8))
+    );
+    assert_eq!(balance(source).await.unwrap().output, Some((None, 8)));
+    assert_eq!(reserve(target).await.unwrap().output, Outcome::Conflict);
+    write::<Apply>(&cells, (sibling, Change::Collect(vec!["shared".into()])))
+        .await
+        .unwrap();
+    assert_eq!(balance(source).await.unwrap().output, Some((None, 0)));
 }

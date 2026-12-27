@@ -27,17 +27,23 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     .await
     .unwrap();
     billing.seed_service(organization).await;
-    query(
-        "INSERT INTO crab_billing_period_sources
-           (organization,period_start,source,measured_through,active_start,active_end,quantity,
-            evidence_digest,quarantined_at)
-         VALUES ($1,$2,'delivery',$3,$2,$3,0,repeat('a',64),NULL),
-                ($1,$2,'retention',$3,$2,$3,0,repeat('a',64),NOW())",
+    use crate::cells::billing::{meter, sources::Certificate};
+    let source = || Certificate {
+        organization,
+        period_start: previous.start,
+        measured_through: previous.end,
+        active_start: previous.start,
+        active_end: previous.end,
+        quantity: "0".into(),
+        evidence_digest: "a".repeat(64),
+    };
+    write::<meter::Import>(
+        &billing.cells,
+        meter::Page::FixtureSources(vec![
+            ("delivery".into(), source(), false, false),
+            ("retention".into(), source(), true, false),
+        ]),
     )
-    .bind(organization)
-    .bind(previous.start)
-    .bind(previous.end)
-    .execute(&billing.pool)
     .await
     .unwrap();
     let pending = billing
@@ -62,6 +68,7 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     .execute(&billing.pool)
     .await
     .unwrap();
+    billing.seed_attempts().await;
     use crate::cells::billing::webhooks::{Event, Import};
     let ms = now() * 1000;
     let event = || Event {
@@ -236,22 +243,22 @@ async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
     .bind(may)
     .execute(&billing.pool).await.unwrap();
     billing.seed_service(payer).await;
-    let record = |start, end, active, status: &'static str| {
-        query(
-            "INSERT INTO crab_billing_periods
-             (organization,period_start,period_end,active_start,active_end,stored_byte_seconds,
-              downloaded_bytes,measured_through,coverage_digest,invoice_status,invoice_total_cents)
-             VALUES ($1,$2,$3,$4,$3,0,0,$3,repeat('b',64),$5,$6)",
+    let record = |period, status: &str| {
+        super::super::write::<crate::cells::billing::payments::Reconcile>(
+            &billing.cells,
+            crate::cells::billing::payments::Payment {
+                payer,
+                period,
+                invoice: None,
+                total: if status == "paid" { 3900 } else { 0 },
+                status: status.into(),
+                next: None,
+                issue: None,
+                issue_at: 0,
+            },
         )
-        .bind(payer)
-        .bind(start)
-        .bind(end)
-        .bind(active)
-        .bind(status)
-        .bind(if status == "paid" { 3900_i64 } else { 0 })
-        .execute(&billing.pool)
     };
-    record(mar, apr, mar, "paid").await.unwrap();
+    assert!(record(mar, "paid").await.unwrap().output);
     let pending = billing.pending_period(payer, may).await.unwrap();
     assert_eq!(
         serde_json::to_value(pending).unwrap(),
@@ -259,7 +266,7 @@ async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
             "period_start": feb, "period_end": mar, "status": "verifying_usage"
         })
     );
-    record(feb, mar, mar - 1, "no_charge").await.unwrap();
+    assert!(record(feb, "no_charge").await.unwrap().output);
     assert!(billing.pending_period(payer, may).await.unwrap().is_none());
     harness.close().await;
 }

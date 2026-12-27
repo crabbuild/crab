@@ -174,15 +174,9 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
         submit_storage_audit(&harness, organization, &alternate).await,
         StatusCode::CONFLICT
     );
-    let recorded: String = query_scalar(
-        "SELECT quantity::text FROM crab_billing_period_sources
-         WHERE organization=$1 AND period_start=$2 AND source='retention'",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let recorded = certificate(billing, organization, previous.start, "retention")
+        .await
+        .0;
     assert_eq!(
         recorded,
         (i128::from(bytes) * i128::from(previous.end - cut)).to_string()

@@ -108,6 +108,7 @@ async fn exercise_ledger_restore(partial: bool) {
         .bind(Uuid::now_v7()).bind(organization).bind(Uuid::now_v7()).bind(previous.start)
         .bind(i64::try_from(251 * GIB).unwrap()).bind(METER_REVISION)
         .execute(&billing.pool).await.unwrap();
+        billing.seed_attempts().await;
     }
     certify_empty_storage(&original, organization, previous).await;
     billing
@@ -219,17 +220,13 @@ async fn exercise_ledger_restore(partial: bool) {
     );
     server.billing = Some(billing.clone());
     let restored = Arc::new(server);
-    let before: (Option<String>, i64) = sqlx_core::query_as::query_as(
-        "SELECT stripe_invoice, (SELECT COUNT(*) FROM crab_billing_invoice_operations
-           WHERE organization=$1 AND period_start=$2)
-         FROM crab_billing_periods WHERE organization=$1 AND period_start=$2",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert_eq!(before, (None, 0));
+    let before:(i64,i64)=sqlx_core::query_as::query_as(
+        "SELECT (SELECT COUNT(*) FROM crab_billing_periods WHERE organization=$1 AND period_start=$2),
+        (SELECT COUNT(*) FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2)"
+    ).bind(organization).bind(previous.start).fetch_one(&billing.pool).await.unwrap();
+    assert_eq!(before, (0, 0));
+    let saved = sealed(&billing, organization, previous.start).await;
+    assert_eq!(saved.invoice.as_deref(), (!partial).then_some(id.as_str()));
     assert!(billing.collection_paused().await.unwrap());
     billing.collect_next().await.unwrap();
 
@@ -301,11 +298,7 @@ async fn exercise_ledger_restore(partial: bool) {
             .post(&path, None, &[("description", "Crab Team")])
             .await
             .unwrap();
-        query("UPDATE crab_billing_periods SET collection_retry_after=NOW() WHERE organization=$1")
-            .bind(organization)
-            .execute(&billing.pool)
-            .await
-            .unwrap();
+        schedule(&billing, organization, previous.start, 0).await;
         billing.collect_next().await.unwrap();
         pay_invoice(&billing, &id).await;
         billing.refresh_invoice(&id).await.unwrap();

@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use sqlx_core::query_as::query_as;
+
 use tower::ServiceExt as _;
 
 use crate::tests::{http::organizations, s3};
@@ -131,14 +131,13 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
     // still flushing its final delivery checkpoint.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let attempts: Vec<(String, i64, bool)> = query_as(
-                "SELECT surface,confirmed_bytes,terminal FROM crab_billing_deliveries
-                WHERE organization=$1 ORDER BY surface",
-            )
-            .bind(payer)
-            .fetch_all(&billing.pool)
-            .await
-            .unwrap();
+            let mut attempts: Vec<_> = billing
+                .deliveries(payer)
+                .await
+                .into_iter()
+                .map(|a| (a.surface.unwrap(), a.confirmed_bytes, a.terminal))
+                .collect();
+            attempts.sort();
             if attempts.iter().all(|row| row.2) {
                 assert_eq!(
                     attempts,
@@ -172,14 +171,12 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
     drop(stream);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let checkpoint: Option<i64> = query_scalar(
-                "SELECT confirmed_bytes FROM crab_billing_deliveries
-                WHERE organization=$1 AND surface='lfs' AND terminal",
-            )
-            .bind(payer)
-            .fetch_optional(&billing.pool)
-            .await
-            .unwrap();
+            let checkpoint = billing
+                .deliveries(payer)
+                .await
+                .into_iter()
+                .find(|a| a.surface.as_deref() == Some("lfs") && a.terminal)
+                .map(|a| a.confirmed_bytes);
             if let Some(bytes) = checkpoint {
                 assert_eq!(bytes, prefix.len() as i64);
                 break;
@@ -269,14 +266,100 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
     }
     assert!((1..=4).contains(&delivered.len()));
     assert_eq!(delivered, &b"0123456789"[..delivered.len()]);
-    let segments: Vec<(bool, i64)> = query_as(
-        "SELECT export,confirmed_bytes FROM crab_billing_deliveries
-        WHERE organization=$1 AND terminal ORDER BY export",
-    )
-    .bind(payer)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    let mut segments: Vec<_> = billing
+        .deliveries(payer)
+        .await
+        .into_iter()
+        .filter(|a| a.terminal)
+        .map(|a| (a.export, a.confirmed_bytes))
+        .collect();
+    segments.sort();
     assert_eq!(segments, vec![(false, 0), (true, delivered.len() as i64)]);
     harness.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_payload_and_latest_footprint_share_a_cellar_usage_page() {
+    use crate::{
+        billing::{delivery, write},
+        cells::{
+            Address,
+            billing::{checkout, meter, service, usage},
+        },
+        tests::http::Harness,
+    };
+    let h = Harness::new(false).await;
+    assert!(h.server.billing.is_none());
+    let cells = h.server.cells().unwrap();
+    cells.initialize(Address::Billing).await.unwrap();
+    let organization = Uuid::now_v7();
+    let start = now() - 5;
+    let setup = checkout::Setup {
+        organization,
+        actor: Uuid::now_v7(),
+        attempt: Uuid::now_v7(),
+        created: start,
+        customer: None,
+        session: None,
+        ready: true,
+    };
+    let service = service::Legacy {
+        payer: organization,
+        paid_ms: Some(start * 1000),
+        retry_ms: 0,
+        activated: Some(start),
+        cancel: None,
+        end: None,
+    };
+    write::<service::Fixture>(&cells, (setup, service))
+        .await
+        .unwrap();
+    let target = Delivery {
+        organization,
+        repository: Uuid::now_v7(),
+        ownership_epoch: 1,
+        placement_generation: 1,
+        repository_name: "sample".into(),
+    };
+    let repository = target.repository;
+    let at = now();
+    let period = Period::at(OffsetDateTime::now_utc()).unwrap();
+    for (observed_at, git_bytes) in [(at, 14), (at - 1, 99)] {
+        let sample = meter::Sample {
+            source: target.source(1).unwrap(),
+            observed_at,
+            state_digest: "a".repeat(64),
+            git_bytes,
+            xet_bytes: 28,
+            lfs_bytes: 42,
+        };
+        write::<meter::Observe>(&cells, sample).await.unwrap();
+    }
+    let response = Response::new(Body::from("hello"));
+    let body = delivery::observe(&cells, target, Surface::Browser, response)
+        .await
+        .into_body();
+    assert_eq!(body.collect().await.unwrap().to_bytes(), "hello");
+    let input = (organization, period.start, period.start, period.end);
+    let totals = cells
+        .query::<usage::Measure>(Address::Billing, None, input)
+        .await
+        .unwrap()
+        .output;
+    assert!(!totals.incomplete && !totals.open);
+    assert_eq!(totals.download.as_deref(), Some("5"));
+    let rows = cells
+        .query::<usage::History>(Address::Billing, None, (organization, period.start, None))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.repository, repository);
+    assert_eq!(row.bytes.as_deref(), Some("5"));
+    assert_eq!(
+        (row.git_bytes, row.xet_bytes, row.lfs_bytes),
+        (Some(14), Some(28), Some(42))
+    );
+    h.close().await;
 }

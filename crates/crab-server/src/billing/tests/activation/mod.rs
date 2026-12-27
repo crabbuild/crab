@@ -301,16 +301,11 @@ async fn stripe_checkout_activates_after_native_qualification() {
         .unwrap();
     let scopes: Value = serde_json::from_str(&evidence).unwrap();
     assert_eq!(scopes[0]["repository"], json!(repository));
-    let shadow_before_cutoff: bool = query_scalar(
-        "SELECT BOOL_AND(admitted_at<$2 AND terminal AND checkpointed_at<=to_timestamp($2))
-         FROM crab_billing_deliveries WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(activated_at)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert!(shadow_before_cutoff);
+    let shadow = billing.deliveries(organization).await;
+    assert!(!shadow.is_empty());
+    assert!(shadow.iter().all(|d| d.admitted_at < activated_at
+        && d.terminal
+        && d.checkpoint_us <= activated_at * 1_000_000));
     browser.run(&["open", &billing_page]).await;
     browser
         .run(&["wait", "--text", "Schedule cancellation"])
@@ -578,13 +573,20 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
             .is_some_and(|id| id.starts_with("pm_"))
     );
 
-    // Exercise the production issuer with a sealed, completed service month.
-    // A dropped response must rediscover the one sandbox invoice by intent.
+    // Move the service fixture back one month. Certify and seal through
+    // the production Cellar paths before dropping the first draft reply.
     use crate::billing::{
-        Error, UsageRow,
-        collection::{Close, Issuer},
+        Error, close,
+        collection::Issuer,
+        delivery_coverage,
         invoicing::intent,
         stripe::{Invoice, Page},
+    };
+    use crate::cells::billing::{
+        delivery_review,
+        retention::{Change, Project, Writer},
+        service,
+        sources::Certificate,
     };
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let prior =
@@ -593,21 +595,46 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
         cells: &cells,
         stripe: &stripe,
     };
-    let mut close = Close {
-        organization,
-        stripe_customer: saved.customer.unwrap(),
-        stripe_invoice: None,
-        coverage_digest: "a".repeat(64),
-        usage: UsageRow {
-            period_start: prior.start,
-            period_end: prior.end,
-            active_start: prior.start,
-            active_end: prior.end,
-            stored_byte_seconds: "0".to_owned(),
-            downloaded_bytes: 0,
-            measured_through: prior.end,
-        },
+    let legacy = service::Legacy {
+        payer: organization,
+        paid_ms: Some(prior.start * 1000),
+        retry_ms: 0,
+        activated: Some(prior.start),
+        cancel: None,
+        end: None,
     };
+    write::<service::Fixture>(&cells, (saved, legacy))
+        .await
+        .unwrap();
+    assert!(
+        write::<delivery_review::Approve>(&cells, (organization, prior.start, "b".repeat(64)))
+            .await
+            .unwrap()
+            .output
+    );
+    delivery_coverage::certify(&cells).await.unwrap();
+    assert!(close::seal(&cells).await.unwrap().is_none());
+    let writer = Writer {
+        payer: organization,
+        period: prior.start,
+        id: Uuid::now_v7(),
+    };
+    let storage = Certificate {
+        organization,
+        period_start: prior.start,
+        measured_through: prior.end,
+        active_start: prior.start,
+        active_end: prior.end,
+        quantity: "0".into(),
+        evidence_digest: "c".repeat(64),
+    };
+    write::<Project>(&cells, (writer, Change::Start))
+        .await
+        .unwrap();
+    write::<Project>(&cells, (writer, Change::Publish(storage)))
+        .await
+        .unwrap();
+    let mut close = close::seal(&cells).await.unwrap().unwrap();
     let attempts = close.load_seal(&cells).await.unwrap();
     stripe.lose_reply_for(format!("{}-draft", intent(organization, prior.start)));
     assert!(matches!(

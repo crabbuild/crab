@@ -361,14 +361,19 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         retained_asset,
         (note.len() as i64, asset_meta.version, asset_meta.e_tag)
     );
-    let amounts: Vec<(Uuid, i64)> = query_as(
-        "SELECT organization,SUM(confirmed_bytes)::bigint FROM crab_billing_deliveries
-         WHERE repository=$1 AND terminal GROUP BY organization ORDER BY organization",
-    )
-    .bind(id)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    let mut amounts = Vec::new();
+    let mut delivered = Vec::new();
+    for payer in [source, destination] {
+        let rows: Vec<_> = billing
+            .deliveries(payer)
+            .await
+            .into_iter()
+            .filter(|a| a.source.repository == id && a.terminal)
+            .collect();
+        amounts.push((payer, rows.iter().map(|a| a.confirmed_bytes).sum::<i64>()));
+        delivered.extend(rows);
+    }
+    amounts.sort_unstable();
     let sender_bytes = i64::try_from(before.len()).unwrap();
     let receiver_bytes = i64::try_from(after.len() + published.len() + attached.len()).unwrap();
     let mut expected = vec![(source, sender_bytes), (destination, receiver_bytes)];
@@ -434,21 +439,24 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         .execute(&mut *tx)
         .await
         .unwrap();
-    // Terminal live attempts are immutable. Copy their measured payloads
-    // through the normal admission trigger into the closed fixture period.
-    let replayed = query(
-        "INSERT INTO crab_billing_deliveries
-          (attempt,organization,repository,ownership_epoch,period_start,confirmed_bytes,terminal,
-           admitted_at,checkpointed_at,repository_name,placement_generation,meter_revision,surface)
-         SELECT gen_random_uuid(),organization,repository,ownership_epoch,$2,confirmed_bytes,true,
-                CASE WHEN organization=$3 THEN $4::bigint ELSE $5::bigint END,
-                to_timestamp(CASE WHEN organization=$3 THEN $4::bigint ELSE $5::bigint END),
-                repository_name,placement_generation,meter_revision,surface
-         FROM crab_billing_deliveries WHERE repository=$1 AND period_start=$6 AND terminal AND NOT export",
-    ).bind(id).bind(previous.start).bind(source).bind(first+1).bind(second+1)
-      .bind(current.start).execute(&mut *tx).await.unwrap();
-    assert_eq!(replayed.rows_affected(), 4);
     tx.commit().await.unwrap();
+    // Reuse measured bytes and placement evidence at the fixture's backdated cut.
+    use crate::cells::billing::meter;
+    assert_eq!(delivered.len(), 4);
+    for a in &mut delivered {
+        assert!(!a.export);
+        a.attempt = Uuid::now_v7();
+        a.period_start = previous.start;
+        a.admitted_at = if a.source.organization == source {
+            first + 1
+        } else {
+            second + 1
+        };
+        a.checkpoint_us = a.admitted_at * 1_000_000;
+    }
+    super::super::write::<meter::Import>(&billing.cells, meter::Page::Fixture(delivered))
+        .await
+        .unwrap();
     let outgoing = json!({
         "repository":id,"ownership_epoch":0,"placement_generation":1,"payload_baseline":out_payload,
         "asset_baseline":out_asset,"payload_step":old_step,"payload_digest":old_digest,"asset_sequence":0,
@@ -494,15 +502,9 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             StatusCode::OK
         );
         billing.certify_storage_period().await.unwrap();
-        let rated: String = query_scalar(
-            "SELECT quantity::text FROM crab_billing_period_sources
-             WHERE organization=$1 AND period_start=$2 AND source='retention'",
-        )
-        .bind(payer)
-        .bind(previous.start)
-        .fetch_one(&billing.pool)
-        .await
-        .unwrap();
+        let rated = certificate(billing, payer, previous.start, "retention")
+            .await
+            .0;
         assert_eq!(rated, byte_seconds.to_string());
     }
     for (payer, _) in &customers {
@@ -529,10 +531,12 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             receiver_bytes,
         ),
     ] {
-        let closed: (String, i64, Option<String>) = query_as(
-            "SELECT stored_byte_seconds::text,downloaded_bytes,stripe_invoice
-             FROM crab_billing_periods WHERE organization=$1 AND period_start=$2 AND coverage_digest IS NOT NULL",
-        ).bind(payer).bind(previous.start).fetch_one(&billing.pool).await.unwrap();
+        let saved = sealed(billing, payer, previous.start).await;
+        let closed = (
+            saved.usage.stored_byte_seconds,
+            saved.usage.downloaded_bytes,
+            saved.invoice,
+        );
         assert_eq!(closed, (storage.to_string(), downloaded, None));
         assert!(attempts(billing, payer, previous.start).await.is_empty());
         let before_collection: super::super::stripe::Page<super::super::stripe::Invoice> = billing
@@ -568,10 +572,8 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
         billing.collect_next().await.unwrap();
     }
     for payer in [source, destination] {
-        let (invoice, customer): (String, String) = query_as(
-            "SELECT p.stripe_invoice,a.stripe_customer FROM crab_billing_periods p
-             JOIN crab_billing_accounts a USING (organization) WHERE p.organization=$1 AND p.period_start=$2",
-        ).bind(payer).bind(previous.start).fetch_one(&billing.pool).await.unwrap();
+        let saved = sealed(billing, payer, previous.start).await;
+        let (invoice, customer) = (saved.invoice.unwrap(), saved.customer);
         let paid: super::super::stripe::Invoice = billing
             .stripe
             .post(

@@ -295,19 +295,10 @@ impl Billing {
         if current.is_none() || lease.is_cancelled() {
             return Ok(());
         }
-        // Take the same payer lock as delivery admission. Use a fresh statement
-        // so a pre-activation request that committed while we waited is visible.
-        // A quiet whole-second boundary keeps that traffic out of paid usage.
-        let quiet:Option<i64>=query_scalar(
-            "WITH cutoff AS MATERIALIZED (SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint AS start)
-             SELECT start FROM cutoff WHERE NOT EXISTS (
-                 SELECT 1 FROM crab_billing_deliveries d WHERE d.organization=$1 AND NOT d.export
-                   AND (NOT d.terminal OR d.admitted_at>=cutoff.start
-                        OR (d.confirmed_bytes>0 AND d.checkpointed_at>to_timestamp(cutoff.start))))"
-        ).bind(organization).fetch_optional(&mut *tx).await?;
-        let Some(activated) = quiet else {
-            return Ok(());
-        };
+        let activated: i64 =
+            query_scalar("SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint")
+                .fetch_one(&mut *tx)
+                .await?;
         if lease.is_cancelled() {
             return Ok(());
         }
@@ -325,8 +316,7 @@ impl Billing {
         {
             return Ok(());
         }
-        // Cellar owns the decision. Keep the admission lock until the usage
-        // projection is visible. A failed commit leaves durable work for Next.
+        // A failed SQL commit leaves the activation queued for usage projection.
         let result=query(
             "UPDATE crab_billing_accounts SET activated_at=$2 WHERE organization=$1 AND activated_at IS NULL"
         ).bind(organization).bind(activated).execute(&mut *tx).await?;

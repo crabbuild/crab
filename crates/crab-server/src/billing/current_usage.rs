@@ -1,5 +1,5 @@
 use serde::Serialize;
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
+use sqlx_core::{query::query, query_scalar::query_scalar};
 use uuid::Uuid;
 
 use crate::server::Server;
@@ -7,7 +7,6 @@ use crate::server::Server;
 use super::{
     Account, Billing, Error,
     assets::matches_placement,
-    delivery::METER_REVISION,
     quantity,
     rating::{self, GIB, Period},
 };
@@ -48,19 +47,16 @@ impl Billing {
                 )
             });
         let (start, end) = window.unwrap_or((period.end, period.end));
-        let (download, export, observed, incomplete): (Option<String>, Option<String>, Option<i64>, bool) = query_as(
-            "SELECT (SUM(confirmed_bytes) FILTER (WHERE NOT export AND admitted_at >= $3 AND admitted_at < $4))::text,
-                    (SUM(confirmed_bytes) FILTER (WHERE export))::text,
-                    floor(EXTRACT(epoch FROM MAX(checkpointed_at) FILTER (WHERE NOT export AND admitted_at >= $3 AND admitted_at < $4)))::bigint,
-                    COALESCE(BOOL_OR(
-                        CASE WHEN admitted_at < $3 THEN NOT terminal OR
-                             (confirmed_bytes > 0 AND checkpointed_at > to_timestamp($3))
-                        ELSE incomplete OR meter_revision IS DISTINCT FROM $5 OR admitted_at >= $4 END
-                    ) FILTER (WHERE NOT export),false)
-             FROM crab_billing_deliveries WHERE organization=$1 AND (period_start=$2 OR
-                  (period_start<$2 AND NOT export AND admitted_at<$3 AND checkpointed_at>to_timestamp($3)))",
-        ).bind(organization).bind(period.start).bind(start).bind(end).bind(METER_REVISION)
-          .fetch_one(&self.pool).await?;
+        use crate::cells::billing::usage::{Measure, Totals};
+        let Totals {
+            download,
+            export,
+            observed,
+            incomplete,
+            ..
+        } = self
+            .read::<Measure>((organization, period.start, start, end))
+            .await?;
         let export = export
             .as_deref()
             .map(parse_quantity)

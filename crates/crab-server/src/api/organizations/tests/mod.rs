@@ -194,19 +194,16 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .await
         .unwrap();
     let wait_for_delivery = |expected, export| {
-        let pool = &pool;
+        let billing = h.server.billing.as_ref().unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async move {
             loop {
-                let bytes: i64 = sqlx_core::query_scalar::query_scalar(
-                    "SELECT COALESCE(SUM(confirmed_bytes), 0)::bigint FROM crab_billing_deliveries
-                  WHERE organization = $1 AND repository = $2 AND terminal AND export = $3",
-                )
-                .bind(organization)
-                .bind(id)
-                .bind(export)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+                let bytes = billing
+                    .deliveries(organization)
+                    .await
+                    .into_iter()
+                    .filter(|a| a.source.repository == id && a.terminal && a.export == export)
+                    .map(|a| a.confirmed_bytes)
+                    .sum::<i64>();
                 if bytes >= expected {
                     break bytes;
                 }
@@ -554,11 +551,24 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         export_bytes
     );
     assert_eq!(read_billing("").await["export_download_gib"], "0.000");
-    let attributed: Vec<(String, i64, i64, i32)> = sqlx_core::query_as::query_as(
-        "SELECT surface, SUM(confirmed_bytes)::bigint, placement_generation, meter_revision
-         FROM crab_billing_deliveries WHERE organization = $1 AND repository = $2 AND terminal AND export
-         GROUP BY surface, placement_generation, meter_revision ORDER BY surface",
-    ).bind(organization).bind(id).fetch_all(&pool).await.unwrap();
+    let mut totals = std::collections::BTreeMap::new();
+    for a in backend
+        .deliveries(organization)
+        .await
+        .into_iter()
+        .filter(|a| a.source.repository == id && a.terminal && a.export)
+    {
+        let group = (
+            a.surface.unwrap(),
+            a.source.placement_generation.unwrap(),
+            a.meter_revision.unwrap(),
+        );
+        *totals.entry(group).or_insert(0_i64) += a.confirmed_bytes;
+    }
+    let attributed: Vec<_> = totals
+        .into_iter()
+        .map(|((surface, placement, revision), bytes)| (surface, bytes, placement, revision))
+        .collect();
     let placement = i64::try_from(restored.identity.placement_generation()).unwrap();
     assert_eq!(
         attributed,

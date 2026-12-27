@@ -3,7 +3,7 @@
 use crate::cells::billing::{
     ImportEgress, Ticket, checkout,
     custody::{ImportUploads, Imported},
-    webhooks,
+    meter, webhooks,
 };
 use futures_util::TryStreamExt;
 use sqlx_core::{query::query, query_as::query_as, sql_str::AssertSqlSafe};
@@ -14,6 +14,13 @@ use crate::cells::{
     Address, CellClient,
     billing::ledger::{self, Manifest, Part},
 };
+
+// Preserve microseconds at the paid boundary, including sub-millisecond
+// checkpoints on either side of midnight in the old ledger.
+const ATTEMPTS: &str = "SELECT (to_jsonb(d) || jsonb_build_object(
+    'checkpoint_us',(extract(epoch FROM d.checkpointed_at)*1000000)::bigint,
+    'waived_us',(extract(epoch FROM d.waived_at)*1000000)::bigint))::text
+    FROM crab_billing_deliveries d ORDER BY attempt";
 
 struct Import<'a> {
     cells: &'a CellClient,
@@ -143,6 +150,9 @@ impl Billing {
         if !queue.service_ready {
             self.import_service().await?;
         }
+        if !queue.meter_ready {
+            self.import_meter().await?;
+        }
         if queue.imported {
             return Ok(());
         }
@@ -203,6 +213,111 @@ impl Billing {
                 return Ok(());
             }
         }
+    }
+
+    async fn import_meter(&self) -> Result<(), Error> {
+        use meter::Page;
+        let paused = sqlx_core::query_scalar::query_scalar(
+            "SELECT collection_paused FROM crab_billing_merchant",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        write::<meter::Import>(&self.cells, Page::Hold(paused)).await?;
+        self.import_rows("SELECT json_build_array(p.organization,a.stripe_customer,p.coverage_digest,
+            to_jsonb(p)||jsonb_build_object('stored_byte_seconds',p.stored_byte_seconds::text),
+            CASE WHEN p.collection_retry_after='infinity' THEN 9223372036854775807
+                 WHEN p.collection_retry_after='-infinity' THEN 0 ELSE floor(extract(epoch FROM p.collection_retry_after)*1000)::bigint END)::text
+            FROM crab_billing_periods p JOIN crab_billing_accounts a USING(organization)
+            WHERE p.coverage_digest IS NOT NULL ORDER BY p.organization,p.period_start",Page::Seals).await?;
+        self.import_rows(ATTEMPTS, Page::Attempts).await?;
+        self.import_rows(
+            "SELECT json_build_array(organization,to_jsonb(r))::text
+            FROM crab_billing_retained_objects r
+            ORDER BY organization,placement,object_digest,repository,ownership_epoch,retained_from",
+            Page::Retained,
+        )
+        .await?;
+        self.import_rows(
+            "SELECT to_jsonb(s)::text FROM crab_billing_native_storage s
+             ORDER BY organization,period_start,repository,ownership_epoch,placement_generation",
+            Page::Samples,
+        )
+        .await?;
+        self.import_rows("SELECT json_build_array(organization,delivery_frozen_through)::text FROM crab_billing_accounts
+             WHERE delivery_frozen_through IS NOT NULL ORDER BY organization",Page::Frozen).await?;
+        self.import_rows("SELECT (to_jsonb(d) || jsonb_build_object('frozen',d.frozen_at IS NOT NULL,
+            'certified',d.frozen_at IS NOT NULL AND EXISTS(SELECT 1 FROM crab_billing_period_sources s
+             WHERE s.organization=d.organization AND s.period_start=d.period_start AND s.source='delivery')))::text
+             FROM crab_billing_delivery_coverage d ORDER BY d.organization,d.period_start",Page::Reviews).await?;
+        self.import_rows("SELECT json_build_array(s.source,to_jsonb(s)||jsonb_build_object('quantity',s.quantity::text),
+            s.quarantined_at IS NOT NULL,EXISTS(SELECT 1 FROM crab_billing_periods p
+            WHERE p.organization=s.organization AND p.period_start=s.period_start AND p.coverage_digest IS NOT NULL))::text
+            FROM crab_billing_period_sources s WHERE s.source='delivery' OR EXISTS(
+              SELECT 1 FROM crab_billing_storage_coverage r WHERE r.organization=s.organization AND r.period_start=s.period_start
+              AND (r.period_end,r.active_start,r.active_end)=(s.measured_through,s.active_start,s.active_end) AND r.certified_at IS NOT NULL)
+            ORDER BY s.organization,s.period_start,s.source",Page::Sources).await?;
+        self.import_rows("SELECT json_build_array(json_build_object('payer',organization,'period',period_start,
+            'invoice',stripe_invoice,'total',invoice_total_cents,'status',invoice_status,'next',next_payment_at,
+            'issue',payment_issue,'issue_at',payment_issue_at),floor(extract(epoch FROM invoice_refresh_after)*1000)::bigint)::text
+            FROM crab_billing_periods WHERE invoice_status IS NOT NULL ORDER BY organization,period_start",Page::Payments).await?;
+        self.import_rows("SELECT json_build_object('note',n.stripe_credit_note,'invoice',n.stripe_invoice,
+            'amount',n.amount_cents,'created',n.created_at,'voided',n.voided,'links',coalesce((
+              SELECT json_agg(json_build_array(r.stripe_refund,r.amount_cents) ORDER BY r.stripe_refund)
+              FROM crab_billing_credit_note_refunds r WHERE r.stripe_credit_note=n.stripe_credit_note),'[]'::json))::text
+            FROM crab_billing_credit_notes n ORDER BY n.stripe_credit_note",Page::Notes).await?;
+        self.import_rows("SELECT json_build_object('id',a.stripe_adjustment,'invoice',a.stripe_invoice,
+            'payment',a.stripe_invoice_payment,'charge',a.stripe_charge,'kind',a.kind,'amount',a.amount_cents,
+            'created',a.created_at,'status',a.status,'balances',coalesce((
+              SELECT json_agg(json_build_object('id',b.stripe_balance_transaction,'currency',b.currency,
+                'amount',b.amount,'fee',b.fee,'net',b.net) ORDER BY b.stripe_balance_transaction)
+              FROM crab_billing_dispute_balance_transactions b WHERE b.stripe_dispute=a.stripe_adjustment),'[]'::json))::text
+            FROM crab_billing_payment_adjustments a ORDER BY a.stripe_adjustment",Page::Adjustments).await?;
+        self.import_rows("SELECT json_build_array(organization,object_key,repository,placement_generation,encoded_bytes,sweep_digest)::text
+            FROM crab_billing_storage_claims ORDER BY organization,object_key,repository,placement_generation",Page::Claims).await?;
+        self.import_rows(
+            "SELECT json_build_array(organization,storage_max_bytes,storage_reserved_bytes)::text
+            FROM crab_billing_accounts ORDER BY organization",
+            Page::Limits,
+        )
+        .await?;
+        self.import_rows("SELECT json_build_array(event,repository,placement_generation,source,destination,outgoing_epoch,
+            CASE WHEN new_payload IS NULL THEN 'prepared' ELSE 'completed' END)::text
+            FROM crab_billing_repository_transfers ORDER BY event",Page::Transfers).await?;
+        self.import_rows("SELECT json_build_array(organization,repository,ownership_epoch,action,event,catalog_revision,recorded_at_ms,observed_by_ms)::text
+            FROM crab_billing_repository_lifecycle ORDER BY organization,repository,ownership_epoch,action",Page::Lifecycle).await?;
+        self.import_rows("SELECT json_build_array(organization,cursor)::text FROM crab_billing_catalog_cursors ORDER BY organization",Page::Cursors).await?;
+        self.import_rows("SELECT json_build_array(repository,placement_generation,object_key,
+            (extract(epoch FROM protected_at)*1000000)::bigint,
+            CASE WHEN expiry_retry_at='-infinity' THEN 0 ELSE ceil(extract(epoch FROM expiry_retry_at)*1000)::bigint END)::text
+            FROM crab_billing_lfs_upload_protection ORDER BY repository,placement_generation,object_key",Page::Protections).await?;
+        write::<meter::Import>(&self.cells, Page::Finish).await?;
+        Ok(())
+    }
+
+    async fn import_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &'static str,
+        page: fn(Vec<T>) -> meter::Page,
+    ) -> Result<(), Error> {
+        let mut rows = sqlx_core::query_scalar::query_scalar::<_, String>(sql).fetch(&self.pool);
+        let mut items = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            items.push(serde_json::from_str(&row).map_err(Error::MeterImport)?);
+            if items.len() == webhooks::PAGE {
+                write::<meter::Import>(&self.cells, page(std::mem::take(&mut items))).await?;
+            }
+        }
+        if !items.is_empty() {
+            write::<meter::Import>(&self.cells, page(items)).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn seed_attempts(&self) {
+        self.import_rows(ATTEMPTS, meter::Page::Fixture)
+            .await
+            .unwrap();
     }
 
     async fn import_uploads(&self) -> Result<(), Error> {
@@ -287,16 +402,22 @@ impl Billing {
     }
 
     pub(crate) async fn stage_cellar(&self) -> Result<Manifest, Error> {
+        self.with_claim(
+            crate::cells::billing::collection::Job::Stage,
+            self.copy_ledger(),
+        )
+        .await?
+        .ok_or(Error::Conflict)
+    }
+
+    async fn copy_ledger(&self) -> Result<Manifest, Error> {
         let cells = &self.cells;
-        // Hold the merchant lock until publication. Resuming collection cannot
-        // race the copy, and other writers remain visible only to a later run.
         let mut tx = self
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .await?;
         let merchant: Option<String> = sqlx_core::query_scalar::query_scalar(
-            "SELECT stripe_account FROM crab_billing_merchant WHERE collection_paused
-             AND pg_try_advisory_xact_lock(hashtextextended('crab.billing.stage',0)) FOR SHARE",
+            "SELECT stripe_account FROM crab_billing_merchant WHERE pg_try_advisory_xact_lock(hashtextextended('crab.billing.stage',0)) FOR SHARE",
         )
         .fetch_optional(&mut *tx)
         .await?;

@@ -1,7 +1,5 @@
+use crate::cells::billing::settlement::{self, Balance};
 use serde::Deserialize;
-use sqlx_core::{query::query, query_as::query_as};
-use sqlx_postgres::PgConnection;
-use uuid::Uuid;
 
 use super::{
     Billing, Error,
@@ -86,16 +84,7 @@ struct Adjustment {
     livemode: Option<bool>,
     status: String,
     #[serde(default)]
-    balance_transactions: Vec<BalanceTransaction>,
-}
-
-#[derive(Deserialize)]
-struct BalanceTransaction {
-    id: String,
-    currency: String,
-    amount: i64,
-    fee: i64,
-    net: i64,
+    balance_transactions: Vec<Balance>,
 }
 
 #[derive(Deserialize)]
@@ -160,11 +149,9 @@ impl Billing {
         if !valid_id(id, kind.prefix()) {
             return Err(Error::StripeMismatch);
         }
-        let mut tx = self.pool.begin().await?;
-        // Webhooks and polling can observe the same update concurrently. Read
-        // Stripe only after taking the lock so an older snapshot cannot win.
-        query("SELECT pg_advisory_xact_lock(hashtextextended('crab-billing-adjustment:' || $1::text, 0))")
-            .bind(id).execute(&mut *tx).await?;
+        // Read the revision before contacting Stripe. If another worker
+        // commits first, retry with a fresh snapshot instead of reverting it.
+        let revision = self.read::<settlement::Revision>(id.into()).await?;
         let adjustment: Adjustment = self
             .stripe
             .get(&format!("{}/{id}", kind.resource()))
@@ -176,7 +163,7 @@ impl Billing {
             return Err(Error::StripeMismatch);
         }
         let Some(payment) = self
-            .adjustment_invoice(&mut tx, &adjustment, expected_invoice)
+            .adjustment_invoice(&adjustment, expected_invoice)
             .await?
         else {
             return Ok(());
@@ -193,33 +180,34 @@ impl Billing {
             // Load any credit note links before publishing a standalone refund.
             self.reconcile_invoice_credits(&payment.invoice).await?;
         }
-        let saved = query(
-            "INSERT INTO crab_billing_payment_adjustments AS saved
-                (stripe_adjustment, stripe_invoice, stripe_invoice_payment, stripe_charge,
-                 kind, amount_cents, created_at, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (stripe_adjustment) DO UPDATE SET status = EXCLUDED.status
-             WHERE (saved.stripe_invoice, saved.stripe_invoice_payment, saved.stripe_charge,
-                    saved.kind, saved.amount_cents, saved.created_at)
-                 = (EXCLUDED.stripe_invoice, EXCLUDED.stripe_invoice_payment, EXCLUDED.stripe_charge,
-                    EXCLUDED.kind, EXCLUDED.amount_cents, EXCLUDED.created_at)",
-        )
-        .bind(id).bind(&payment.invoice).bind(&payment.id).bind(&adjustment.charge)
-        .bind(kind.object()).bind(adjustment.amount).bind(adjustment.created).bind(&adjustment.status)
-        .execute(&mut *tx).await?;
-        if saved.rows_affected() != 1 {
+        let balances = if matches!(kind, Kind::Dispute) {
+            validate_balances(&adjustment.balance_transactions)?;
+            adjustment.balance_transactions
+        } else {
+            Vec::new()
+        };
+        let record = settlement::Adjustment {
+            id: id.into(),
+            invoice: payment.invoice,
+            payment: payment.id,
+            charge: adjustment.charge.ok_or(Error::Reconcile)?,
+            kind: kind.object().into(),
+            amount: adjustment.amount,
+            created: adjustment.created,
+            status: adjustment.status,
+            balances,
+        };
+        if !super::write::<settlement::Apply>(&self.cells, (revision, record))
+            .await?
+            .output
+        {
             return Err(Error::Reconcile);
         }
-        if matches!(kind, Kind::Dispute) {
-            record_balance_transactions(&mut tx, id, &adjustment.balance_transactions).await?;
-        }
-        tx.commit().await?;
         Ok(())
     }
 
     async fn adjustment_invoice(
         &self,
-        tx: &mut PgConnection,
         adjustment: &Adjustment,
         expected_invoice: Option<&str>,
     ) -> Result<Option<InvoicePayment>, Error> {
@@ -269,14 +257,9 @@ impl Billing {
         {
             return Err(Error::Reconcile);
         }
-        let binding: Option<(Uuid, i64, String, i64)> = query_as(
-            "SELECT p.organization, p.period_start, a.stripe_customer, p.invoice_total_cents
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             WHERE p.stripe_invoice = $1",
-        )
-        .bind(&payment.invoice)
-        .fetch_optional(tx)
-        .await?;
+        let binding = self
+            .read::<settlement::Binding>(payment.invoice.clone())
+            .await?;
         let Some((organization, start, customer, total)) = binding else {
             return Ok(None);
         };
@@ -373,11 +356,7 @@ fn page_cursor<T>(
     Ok(Some(next))
 }
 
-async fn record_balance_transactions(
-    connection: &mut PgConnection,
-    dispute: &str,
-    transactions: &[BalanceTransaction],
-) -> Result<(), Error> {
+fn validate_balances(transactions: &[Balance]) -> Result<(), Error> {
     for transaction in transactions {
         if !valid_id(&transaction.id, "txn_")
             || transaction.currency.len() != 3
@@ -388,20 +367,6 @@ async fn record_balance_transactions(
             || transaction.amount.checked_sub(transaction.fee) != Some(transaction.net)
         {
             return Err(Error::StripeMismatch);
-        }
-        let saved = query(
-            "INSERT INTO crab_billing_dispute_balance_transactions AS saved
-               (stripe_balance_transaction, stripe_dispute, currency, amount, fee, net)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (stripe_balance_transaction) DO UPDATE SET net = EXCLUDED.net
-             WHERE (saved.stripe_dispute, saved.currency, saved.amount, saved.fee, saved.net)
-                 = (EXCLUDED.stripe_dispute, EXCLUDED.currency, EXCLUDED.amount, EXCLUDED.fee, EXCLUDED.net)",
-        )
-        .bind(&transaction.id).bind(dispute).bind(&transaction.currency)
-        .bind(transaction.amount).bind(transaction.fee).bind(transaction.net)
-        .execute(&mut *connection).await?;
-        if saved.rows_affected() != 1 {
-            return Err(Error::Reconcile);
         }
     }
     Ok(())

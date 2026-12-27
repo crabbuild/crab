@@ -56,7 +56,8 @@ mod transfer_capture;
 pub(crate) mod uploads;
 
 pub(crate) use current_usage::BillingCurrentUsage;
-use rating::{Charges, GIB, Period};
+pub(crate) use rating::Period;
+use rating::{Charges, GIB};
 use stripe::Stripe;
 
 pub(crate) const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
@@ -80,6 +81,8 @@ pub(crate) enum Error {
     Secret(#[source] std::io::Error),
     #[error("billing storage unavailable")]
     Database(#[from] sqlx::error::Error),
+    #[error("invalid billing meter import")]
+    MeterImport(#[source] serde_json::Error),
     #[error("could not initialize billing storage")]
     Schema(#[from] sqlx::migrate::MigrateError),
     #[error("could not read native billing evidence")]
@@ -235,7 +238,7 @@ pub(crate) struct BillingUsage {
     pub estimate_cents: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct BillingInvoice {
     pub period_start: i64,
@@ -289,6 +292,17 @@ async fn write<C: Mutation>(
 }
 
 impl Billing {
+    async fn read<Q: crate::cells::application::Read>(
+        &self,
+        input: Q::Input,
+    ) -> Result<Q::Output, Error> {
+        Ok(self
+            .cells
+            .query::<Q>(Address::Billing, None, input)
+            .await?
+            .output)
+    }
+
     pub(crate) async fn open(
         config: &BillingConfig,
         cells: std::sync::Arc<crate::cells::CellClient>,
@@ -451,19 +465,11 @@ impl Billing {
                 account.as_ref(),
             )
             .await?;
-        let usage = sqlx::query_as::query_as::<_, UsageRow>(
-            "SELECT period_start, period_end, active_start, active_end,
-                stored_byte_seconds::text AS stored_byte_seconds,
-                downloaded_bytes, measured_through FROM crab_billing_periods
-                WHERE organization = $1 AND period_start < $2 AND coverage_digest IS NOT NULL
-                ORDER BY period_start DESC LIMIT 1",
-        )
-        .bind(organization)
-        .bind(period.start)
-        .fetch_optional(&self.pool)
-        .await?
-        .map(UsageRow::summarize)
-        .transpose()?;
+        let usage = self
+            .read::<crate::cells::billing::collection::Latest>((organization, period.start))
+            .await?
+            .map(UsageRow::summarize)
+            .transpose()?;
         let invoices = self.invoice_history(organization, None, 12).await?;
         let activated_at = account.as_ref().and_then(|account| account.activated_at);
         let collection_paused = activated_at.is_some() && self.collection_paused().await?;
@@ -654,23 +660,6 @@ impl FromRow<'_, PgRow> for UsageRow {
             stored_byte_seconds: row.try_get("stored_byte_seconds")?,
             downloaded_bytes: row.try_get("downloaded_bytes")?,
             measured_through: row.try_get("measured_through")?,
-        })
-    }
-}
-
-impl FromRow<'_, PgRow> for BillingInvoice {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            period_start: row.try_get("period_start")?,
-            period_end: row.try_get("period_end")?,
-            status: row.try_get("status")?,
-            total_cents: row.try_get("total_cents")?,
-            credited_cents: row.try_get("credited_cents")?,
-            standalone_refund_cents: row.try_get("standalone_refund_cents")?,
-            dispute_status: row.try_get("dispute_status")?,
-            disputed_cents: row.try_get("disputed_cents")?,
-            next_payment_at: row.try_get("next_payment_at")?,
-            payment_issue: row.try_get("payment_issue")?,
         })
     }
 }

@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     cells::{
         CellClient,
+        billing::retention::{Change, Interval, Project, Writer},
         repository::{asset_retention, git_publication::BillingPosition},
     },
     repository::Repository,
@@ -88,8 +89,9 @@ pub(crate) struct Coverage {
 }
 
 struct Window {
+    cells: std::sync::Arc<CellClient>,
+    writer: Option<Writer>,
     payer: Uuid,
-    period: Period,
     start: i64,
     end: i64,
     approved_at_ms: i64,
@@ -376,9 +378,26 @@ impl Billing {
         if !source_clocks_fit(&mut tx, payer, &body).await? {
             return Err(Error::Reconcile);
         }
-        let window = Window {
+        // The review row lock serializes jobs. A generation also fences
+        // delayed Cell commands from a worker whose transaction was lost.
+        let writer = Writer {
             payer,
-            period: Period { start, end },
+            period: start,
+            id: Uuid::now_v7(),
+        };
+        let staging = super::write::<Project>(&self.cells, (writer, Change::Start))
+            .await?
+            .output;
+        if staging {
+            while !super::write::<Project>(&self.cells, (writer, Change::Clear))
+                .await?
+                .output
+            {}
+        }
+        let window = Window {
+            cells: self.cells.clone(),
+            writer: staging.then_some(writer),
+            payer,
             start: active_start,
             end: active_end,
             approved_at_ms: observed,
@@ -393,16 +412,32 @@ impl Billing {
         for scope in &manifest.scopes {
             project_scope(&mut tx, &window, scope, &manifest.scopes, &mut proof).await?;
         }
-        let (quantity, consistent) =
-            super::close::retained_total(&mut tx, payer, active_start, active_end).await?;
+        let (quantity, consistent) = super::close::retained_total(
+            &self.cells,
+            payer,
+            active_start,
+            active_end,
+            window.writer.map(|w| w.id),
+        )
+        .await?;
         if !consistent {
             return Err(Error::Reconcile);
         }
-        query("INSERT INTO crab_billing_period_sources
-                 (organization,period_start,source,measured_through,active_start,active_end,quantity,evidence_digest)
-               VALUES ($1,$2,'retention',$3,$4,$5,$6::text::numeric,$7)")
-            .bind(payer).bind(window.period.start).bind(window.period.end).bind(active_start).bind(active_end)
-            .bind(quantity).bind(proof.finalize().to_hex().to_string()).execute(&mut *tx).await?;
+        let c = crate::cells::billing::sources::Certificate {
+            organization: payer,
+            period_start: start,
+            measured_through: end,
+            active_start,
+            active_end,
+            quantity,
+            evidence_digest: proof.finalize().to_hex().to_string(),
+        };
+        if !super::write::<Project>(&self.cells, (writer, Change::Publish(c)))
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
         query(
             "UPDATE crab_billing_storage_coverage SET certified_at=clock_timestamp()
                WHERE organization=$1 AND period_start=$2",
@@ -841,6 +876,7 @@ async fn project_intervals(
         if page.is_empty() {
             return Ok(());
         }
+        let mut intervals = Vec::with_capacity(page.len());
         for (reference, key, opened, closed, bytes, etag, version) in page {
             cursor = (Some(reference), opened);
             let start = if opened == base {
@@ -879,17 +915,24 @@ async fn project_intervals(
             for number in [opened, start, end, bytes] {
                 proof.update(&number.to_be_bytes());
             }
-            let stored = query("INSERT INTO crab_billing_retained_objects AS saved
-                  (organization,repository,ownership_epoch,placement,object_digest,retained_from,retained_until,encoded_bytes,source_digest)
-                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                  ON CONFLICT (organization,placement,object_digest,repository,ownership_epoch,retained_from)
-                  DO UPDATE SET retained_until=GREATEST(saved.retained_until,EXCLUDED.retained_until)
-                  WHERE (saved.encoded_bytes,saved.source_digest) = (EXCLUDED.encoded_bytes,EXCLUDED.source_digest)")
-                .bind(window.payer).bind(scope.repository).bind(scope.ownership_epoch).bind(placement)
-                .bind(object).bind(start).bind(end).bind(bytes).bind(identity).execute(&mut *tx).await?;
-            if stored.rows_affected() != 1 {
-                return Err(Error::Reconcile);
-            }
+            intervals.push(Interval {
+                repository: scope.repository,
+                ownership_epoch: scope.ownership_epoch,
+                placement,
+                object_digest: object,
+                retained_from: start,
+                retained_until: Some(end),
+                encoded_bytes: bytes,
+                source_digest: identity,
+            });
+        }
+        if let Some(writer) = window.writer
+            && !intervals.is_empty()
+            && !super::write::<Project>(&window.cells, (writer, Change::Append(intervals)))
+                .await?
+                .output
+        {
+            return Err(Error::Reconcile);
         }
     }
 }

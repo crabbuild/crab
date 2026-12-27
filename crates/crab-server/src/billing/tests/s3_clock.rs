@@ -126,27 +126,11 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     assert!(after_upload > before_upload + abandoned.len() as i64);
     let origin = lfs.head(oid).await.unwrap();
     let key = origin.location.as_ref();
-    let set_due = || {
-        query(
-            "UPDATE crab_billing_lfs_upload_protection
-        SET expiry_retry_at='-infinity' WHERE repository=$1 AND object_key=$2",
-        )
-        .bind(id)
-        .bind(key)
-        .execute(&billing.pool)
-    };
-    let expiry_due = || {
-        query_scalar::<_, bool>(
-            "SELECT expiry_retry_at <= statement_timestamp()
-        FROM crab_billing_lfs_upload_protection WHERE repository=$1 AND object_key=$2",
-        )
-        .bind(id)
-        .bind(key)
-        .fetch_optional(&billing.pool)
-    };
-    query("UPDATE crab_billing_lfs_upload_protection SET protected_at=statement_timestamp()-interval '2 days'
-        WHERE repository=$1 AND object_key=$2")
-        .bind(id).bind(key).execute(&billing.pool).await.unwrap();
+    use crate::cells::billing::lfs::{Age, Status};
+    let scope = crate::billing::capacity::target(&repository).unwrap();
+    let set_due = || crate::billing::write::<Age>(&billing.cells, (scope, Some(key.to_string())));
+    let expiry_due = || billing.read::<Status>((scope, Some(key.to_string())));
+    assert_eq!(set_due().await.unwrap().output, 1);
 
     billing
         .capture_retained_payloads(&harness.server, &repository, cancel)

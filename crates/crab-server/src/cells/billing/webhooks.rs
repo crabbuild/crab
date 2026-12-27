@@ -103,6 +103,9 @@ pub(crate) struct Queue {
     pub imported: bool,
     pub checkout_ready: bool,
     pub service_ready: bool,
+    pub meter_ready: bool,
+    pub stale_delivery: bool,
+    pub stalled_seconds: i64,
     pub checkout_due: bool,
     pub due: bool,
     pub age_seconds: i64,
@@ -125,8 +128,12 @@ impl Read for InspectQueue {
                EXISTS(SELECT 1 FROM billing_checkout WHERE refresh_ms<=?1),
                EXISTS(SELECT 1 FROM billing_events WHERE processed=0 AND retry_ms<=?1),
                coalesce((SELECT min(received_ms) FROM billing_events WHERE processed=0),?1),
-               coalesce((SELECT min(started) FROM billing_operations WHERE unresolved=1),?1/1000)",
-            &[Integer(ctx.now_ms())],
+               coalesce((SELECT min(started) FROM billing_operations WHERE unresolved=1),?1/1000),
+               EXISTS(SELECT 1 FROM billing_import WHERE meter_ready=1),
+               EXISTS(SELECT 1 FROM billing_deliveries WHERE terminal=0 AND incomplete=0 AND checkpoint_us<?2),
+               coalesce((SELECT (?1*1000-min(checkpoint_us))/1000000 FROM billing_deliveries
+                            WHERE terminal=0 AND export=0 AND checkpoint_us<?2),0)",
+            &[Integer(ctx.now_ms()),Integer(ctx.now_ms()*1000-crate::billing::delivery::STALE_CHECKPOINT_SECONDS*1_000_000)],
         )?;
         let Some(
             [
@@ -137,6 +144,9 @@ impl Read for InspectQueue {
                 Integer(due),
                 Integer(oldest),
                 Integer(invoice),
+                Integer(meter),
+                Integer(stale),
+                Integer(stalled),
             ],
         ) = result.rows.first().map(Vec::as_slice)
         else {
@@ -146,6 +156,9 @@ impl Read for InspectQueue {
             imported: *ready == 1,
             checkout_ready: *checkout == 1,
             service_ready: *service == 1,
+            meter_ready: *meter == 1,
+            stale_delivery: *stale == 1,
+            stalled_seconds: *stalled,
             checkout_due: *refresh == 1,
             due: *due == 1,
             invoice_age_seconds: (ctx.now_ms() / 1000).saturating_sub(*invoice).max(0),
