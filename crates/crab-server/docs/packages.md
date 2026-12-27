@@ -225,8 +225,11 @@ is four PUTs, 144 GETs, eight HEADs, zero LISTs or DELETEs, 35 MiB sent and
 10 MiB received. Attempts include retries. Linux also records peak test
 process memory, including the source buffers used to verify each range.
 
-For the [coordinated upgrade drill](../src/server/peer_e2e_tests/package_registry.rs),
-use the same disposable RustFS environment. Set `CRAB_HTTP_CELL_TEST_BINARY`
+On registry server changes, Linux CI runs the
+[coordinated upgrade drill](../src/server/peer_e2e_tests/package_registry.rs)
+against the pull request base and saves both executable digests and the
+cutover times in `crab-registry.log`. To repeat it in the same disposable
+RustFS environment, set `CRAB_HTTP_CELL_TEST_BINARY`
 and `CRAB_HTTP_CELL_TEST_PREVIOUS_BINARY` to absolute paths to distinct
 candidate and previous Crab Server executables. Run from the repository root.
 

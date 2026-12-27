@@ -236,6 +236,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Include the PR merge commit's base parent for registry cutovers.
+          fetch-depth: 2
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -354,6 +357,7 @@ jobs:
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "crab_server" and .executable != null) | .executable')
           test -x "$binary"
           python3 -B crab/scripts/e2e/qualify_registry_storage.py "$binary" 2>&1 | tee -a "$evidence"
+          echo "REGISTRY_TEST_BINARY=$binary" >> "$GITHUB_ENV"
 
       - name: Verify native recovery, credential revocation, and protected merges
         run: |
@@ -563,6 +567,42 @@ jobs:
           python3 crates/crab-server/tests/qualify_cellar_process.py \
             --binary "$CARGO_TARGET_DIR/debug/crab-server" \
             --artifacts "${RUNNER_TEMP}/crab-cellar-process-proof"
+
+      # Run last because the base build replaces the server in the shared target.
+      - name: Verify registry upgrade and rollback against the PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          AWS_ALLOW_HTTP: "true"
+          AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+        run: |
+          set -euo pipefail
+          git cat-file -e "$BASE_SHA^{commit}"
+          if git diff --quiet "$BASE_SHA" HEAD -- \
+            crates/crab-server/src/packages/ crates/crab-server/src/api/packages.rs \
+            'crates/crab-server/src/cells/package_registry*' \
+            crates/crab-server/src/server/peer_e2e_tests/package_registry.rs; then
+            exit 0
+          fi
+          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          export CRAB_HTTP_CELL_TEST_BINARY="$RUNNER_TEMP/registry-candidate"
+          export CRAB_HTTP_CELL_TEST_PREVIOUS_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
+          cp "$CARGO_TARGET_DIR/debug/crab-server" "$CRAB_HTTP_CELL_TEST_BINARY"
+          git worktree add --detach "$RUNNER_TEMP/registry-base" "$BASE_SHA"
+          (
+            cd "$RUNNER_TEMP/registry-base"
+            npm ci --prefix packages/ui
+            npm run build --prefix packages/ui
+            cargo build -j 1 -p crab-server --locked --bin crab-server
+          )
+          evidence="$RUNNER_TEMP/crab-registry.log"
+          printf 'Registry base %s and candidate %s\n' "$BASE_SHA" "$GITHUB_SHA" | tee -a "$evidence"
+          sha256sum "$CRAB_HTTP_CELL_TEST_PREVIOUS_BINARY" "$CRAB_HTTP_CELL_TEST_BINARY" | tee -a "$evidence"
+          "$REGISTRY_TEST_BINARY" --exact --ignored --nocapture \
+            server::peer_e2e_tests::package_registry::rustfs_coordinated_registry_upgrade_and_rollback \
+            2>&1 | tee "$RUNNER_TEMP/cutover.log" | tee -a "$evidence"
+          grep -q 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cutover.log"
+
       - name: Retain RustFS storage timing
         if: always()
         run: |
