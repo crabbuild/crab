@@ -1143,6 +1143,7 @@ fn mixed_and_unsupported_splits_stay_listed_without_the_viewer() {
     let config = configs(&yaml).unwrap().unwrap().remove(0);
     let paths = ["a.csv", "b.jsonl", "c.xml", "d.txt.gz", "e.txt.gz"].map(String::from);
     let manifest = Manifest {
+        readme: None,
         version: 1,
         card: None,
         configurations: vec![Plan::new(config).unwrap().resolve(&paths, true).unwrap()],
@@ -1175,6 +1176,7 @@ fn overlapping_hub_patterns_survive_manifest_validation_in_order() {
     let config = configs(&yaml).unwrap().unwrap().remove(0);
     let paths = ["a.csv", "b.csv"].map(String::from);
     let manifest = Manifest {
+        readme: None,
         version: 1,
         card: None,
         configurations: vec![Plan::new(config).unwrap().resolve(&paths, true).unwrap()],

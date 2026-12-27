@@ -37,7 +37,7 @@ use crate::{
 };
 
 mod admission;
-mod card;
+pub(crate) mod card;
 mod commit;
 mod convert;
 mod copies;

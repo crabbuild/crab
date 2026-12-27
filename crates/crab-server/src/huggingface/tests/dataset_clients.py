@@ -27,6 +27,10 @@ if sys.argv[1] == "push":
     commit.write_text(result.oid)
     api.create_repo("alice/typed", repo_type="dataset", private=True)
     card = b"""---
+language: [en, fr]
+license: mit
+task_categories: [text-classification]
+size_categories: [n<1K]
 configs:
 - config_name: default
   data_files:

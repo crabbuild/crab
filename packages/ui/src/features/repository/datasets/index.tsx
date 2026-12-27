@@ -55,6 +55,7 @@ import {
 } from "@/components/ui/select";
 import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
+import { DatasetOverview } from "./overview";
 import { Lineage } from "./lineage";
 import { loadManifest } from "./manifest";
 import { IndexedRows } from "./indexed-rows";
@@ -425,6 +426,14 @@ function DatasetSplits({
   );
   return (
     <>
+      {split && (!panel || panel === "card") && (
+        <DatasetOverview
+          repo={repo}
+          manifest={manifest}
+          selected={split}
+          href={href}
+        />
+      )}
       {panel === "python" && split ? (
         <header className="min-w-0 border-b">
           <h1 className="sr-only">Data Studio</h1>

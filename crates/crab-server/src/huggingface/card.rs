@@ -60,6 +60,33 @@ fn header(readme: &str) -> Option<&str> {
     })
 }
 
+/// Bounded catalog facets from the resolved layout and the card already
+/// read during discovery. Free-form tags cannot supply a license or format.
+pub(crate) fn discovery_tags(readme: Option<&str>, builders: &[&str]) -> Vec<String> {
+    let card = readme.and_then(card_data);
+    let mut tags = Vec::new();
+    let formats: BTreeSet<_> = builders.iter().collect();
+    tags.extend(formats.iter().map(|format| format!("format:{format}")));
+    if !formats.is_empty() {
+        let modes = modalities(card.as_ref(), builders, &[]);
+        tags.extend(modes.iter().map(|mode| format!("modality:{mode}")));
+    }
+    if let Some(card) = card {
+        for key in ["license", "language", "task_categories", "size_categories"] {
+            let Some(value) = card.get(key) else { continue };
+            for value in strings(value).into_iter().take(8) {
+                let value = value.trim();
+                if !value.is_empty() && value.len() <= 100 && !value.chars().any(char::is_control) {
+                    tags.push(format!("{key}:{value}"));
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    tags.retain(|tag| seen.insert(tag.clone()));
+    tags
+}
+
 /// Hub tags: prefixed card values, then `format:`, `modality:` and
 /// `library:datasets` when `builders` names a resolved layout, then the
 /// card's own `tags`. `files` are every repository file path.
@@ -117,6 +144,15 @@ fn modalities(
     };
     for features in infos.iter().filter_map(|info| info.get("features")) {
         feature_modalities(features, &mut found);
+    }
+    if found.is_empty()
+        && let Some(configs) = card
+            .and_then(|card| card.get("configs"))
+            .and_then(Value::as_array)
+    {
+        for features in configs.iter().filter_map(|config| config.get("features")) {
+            feature_modalities(features, &mut found);
+        }
     }
     file_modalities(files, &mut found);
     if found.is_empty() {

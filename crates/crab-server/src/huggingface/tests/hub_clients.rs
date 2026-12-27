@@ -436,6 +436,9 @@ async fn stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commi
         h.json("/api/datasets?q=reviews", &cookie).await["items"][0]["commit"],
         rev
     );
+    let filtered = h.json("/api/datasets?tag=language%3Afr", &cookie).await;
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["items"][0]["name"], "typed");
     let worker = tokio::spawn(crate::api::datasets::run(h.server.clone()));
     let rows = tokio::time::timeout(std::time::Duration::from_secs(45), async {
         loop {

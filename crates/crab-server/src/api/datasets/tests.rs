@@ -530,8 +530,15 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
         h.json("/api/datasets?after=team%2Flibrary", &alice).await["items"][0]["name"],
         "private"
     );
+    let filtered = h.json("/api/datasets?tag=format%3Acsv", &alice).await;
+    assert_eq!(filtered["items"], json!([]));
+    assert_eq!(
+        filtered["facets"],
+        json!(["format:parquet", "modality:tabular"])
+    );
     let anonymous = h.json("/api/datasets", "").await;
     assert_eq!(anonymous["items"], json!([]));
+    assert_eq!(anonymous["facets"], json!([]));
 
     let root = "/api/repos/team/private/datasets";
     let train = format!("rev={commit}&config=default&split=train");

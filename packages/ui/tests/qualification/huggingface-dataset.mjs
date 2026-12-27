@@ -61,7 +61,27 @@ try {
   assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
 
   // Both compressed shards and their declared types must reach DuckDB.
-  await page.goto("/alice/typed/datasets/main?panel=sql");
+  await page.goto("/-/datasets");
+  const catalog = page.getByRole("region", { name: "Dataset catalog" });
+  await catalog
+    .getByRole("combobox", { name: "Filter datasets" })
+    .selectOption("language:fr");
+  await expect(
+    catalog.getByRole("link", { name: "alice/reviews" }),
+  ).toHaveCount(0);
+  const typed = catalog.getByRole("link", { name: "alice/typed" });
+  const pinned = await typed.getAttribute("href");
+  assert(pinned?.match(/\/datasets\/[0-9a-f]{40}\?/));
+  await typed.click();
+  const overview = studio.getByRole("region", { name: "Dataset overview" });
+  await expect(overview.getByText("License · mit")).toBeVisible();
+  await expect(overview.getByText("Format · CSV")).toBeVisible();
+  await overview.locator("summary").click();
+  await expect(
+    overview.getByRole("link", { name: /default \/ train/ }),
+  ).toHaveAttribute("aria-current", "page");
+  await studio.getByRole("link", { name: "SQL workbench" }).click();
+  assert.equal(new URL(page.url()).pathname, new URL(pinned, base).pathname);
   const sql = studio.getByRole("region", { name: "SQL workbench" });
   await expect(sql.getByText("2 rows across 2 files")).toBeVisible();
   await expect(sql.getByRole("cell", { name: "green pear" })).toBeVisible({

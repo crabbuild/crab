@@ -76,6 +76,21 @@ type Case = (
 );
 
 #[test]
+fn catalog_tags_use_resolved_formats_and_ignore_free_form_claims() {
+    let readme = "---\nlicense: mit\nlanguage: [en, fr, en]\ntags: ['license:other']\nconfigs:\n- features: [{name: photo, dtype: image}]\n---\n";
+    assert_eq!(
+        discovery_tags(Some(readme), &["csv", "csv"]),
+        [
+            "format:csv",
+            "modality:image",
+            "license:mit",
+            "language:en",
+            "language:fr"
+        ]
+    );
+}
+
+#[test]
 fn tags_follow_hub_derivation() {
     let gsm8k = json!({
         "tags": ["math-word-problems"],

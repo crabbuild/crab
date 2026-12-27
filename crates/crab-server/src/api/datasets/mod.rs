@@ -53,6 +53,8 @@ enum Definition {
 struct Manifest {
     #[serde(skip)]
     definition: Definition,
+    #[serde(skip)]
+    readme: Option<String>,
     version: u64,
     card: Option<String>,
     configurations: Vec<Configuration>,
@@ -263,6 +265,31 @@ impl Manifest {
         Ok(manifest)
     }
 
+    fn builders(&self) -> Vec<&'static str> {
+        self.configurations
+            .iter()
+            .flat_map(|config| &config.splits)
+            .filter_map(|split| match &split.source {
+                Source::Inventory(_) => Some("parquet"),
+                Source::Inline(inline) => {
+                    index::format(&inline.files)
+                        .ok()
+                        .map(|(format, _)| match format {
+                            index::Format::Parquet => "parquet",
+                            index::Format::Delimited(_) => "csv",
+                            index::Format::Json | index::Format::JsonLines => "json",
+                            index::Format::Text => "text",
+                            index::Format::Arrow => "arrow",
+                        })
+                }
+            })
+            .collect()
+    }
+
+    fn tags(&self) -> Vec<String> {
+        crate::huggingface::card::discovery_tags(self.readme.as_deref(), &self.builders())
+    }
+
     fn splits(&self) -> impl Iterator<Item = SplitView<'_>> {
         self.configurations.iter().flat_map(|config| {
             // Splits with unsupported options stay listed without the viewer, so
@@ -434,6 +461,7 @@ async fn splits(
         Ok::<_, Problem>(no_store(Json(json!({
             "commit": data.snapshot.commit_oid().to_string(),
             "card": data.manifest.card,
+            "tags": data.manifest.tags(),
             "definition": data.manifest.definition,
             "imported": imported,
             "splits": data.manifest.splits().collect::<Vec<_>>(),
@@ -447,12 +475,14 @@ async fn splits(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiscoveryQuery {
+    tag: Option<String>,
     q: Option<String>,
     after: Option<String>,
 }
 
 #[derive(Serialize)]
 struct CatalogItem {
+    tags: Vec<String>,
     id: uuid::Uuid,
     owner: String,
     name: String,
@@ -487,27 +517,7 @@ pub(crate) async fn card(
         Err(problem) if missing_manifest(&problem) => None,
         Err(problem) => return Err(problem),
     };
-    let builders = manifest.map(|manifest| {
-        manifest
-            .configurations
-            .iter()
-            .flat_map(|config| &config.splits)
-            .filter_map(|split| match &split.source {
-                Source::Inventory(_) => Some("parquet"),
-                Source::Inline(inline) => {
-                    index::format(&inline.files)
-                        .ok()
-                        .map(|(format, _)| match format {
-                            index::Format::Parquet => "parquet",
-                            index::Format::Delimited(_) => "csv",
-                            index::Format::Json | index::Format::JsonLines => "json",
-                            index::Format::Text => "text",
-                            index::Format::Arrow => "arrow",
-                        })
-                }
-            })
-            .collect()
-    });
+    let builders = manifest.as_ref().map(Manifest::builders);
     Ok(Card { readme, builders })
 }
 
@@ -531,7 +541,9 @@ async fn discover(
     Query(query): Query<DiscoveryQuery>,
 ) -> Result<Response, Problem> {
     let term = query.q.as_deref().unwrap_or("").trim();
-    if term.chars().count() > 200
+    if query.tag.as_ref().is_some_and(|tag| {
+        tag.len() > 128 || !tag.contains(':') || tag.chars().any(char::is_control)
+    }) || term.chars().count() > 200
         || term.chars().any(char::is_control)
         || query
             .after
@@ -582,6 +594,7 @@ async fn discover(
                         Err(error) => return Err(error.into()),
                     }
                     Ok(Some(CatalogItem {
+                        tags: data.manifest.tags(),
                         id: repo.id,
                         owner: repo.config.owner.clone(),
                         name: repo.config.name.clone(),
@@ -596,10 +609,21 @@ async fn discover(
             .collect::<Vec<Result<_, Problem>>>()
             .await;
         let mut unavailable = 0;
+        // Compute choices only from this authorized window. Filtering never
+        // expands the scan, even when a whole page has no matches.
+        let mut facets = std::collections::BTreeSet::new();
         let items: Vec<_> = checked
             .into_iter()
             .filter_map(|result| match result {
-                Ok(item) => item,
+                Ok(Some(item)) => {
+                    facets.extend(item.tags.iter().cloned());
+                    query
+                        .tag
+                        .as_ref()
+                        .is_none_or(|tag| item.tags.contains(tag))
+                        .then_some(item)
+                }
+                Ok(None) => None,
                 Err(_) => {
                     unavailable += 1;
                     None
@@ -607,7 +631,7 @@ async fn discover(
             })
             .collect();
         Ok::<_, Problem>(no_store(Json(
-            json!({ "items": items, "next": next, "unavailable": unavailable }),
+            json!({ "items": items, "facets": facets, "next": next, "unavailable": unavailable }),
         )))
     })
     .await
