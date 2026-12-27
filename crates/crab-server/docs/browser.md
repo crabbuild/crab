@@ -767,7 +767,11 @@ or Spark, then select **Copy Python**. For a README configuration on a server
 with a configured Hub URL, the Hugging Face example uses the repository ID,
 configuration, split and full commit hash.
 
-Install `datasets` first and run in
+For a version-1 split on a server with a Hub URL, choose **Dataset Viewer API**
+to preview the selected commit with the Python standard library. The example
+prints the resolved commit before the rows. Large previews may be truncated.
+
+For Hugging Face Datasets, install `datasets` first and run in
 a fresh Python process. Supply a Crab personal access token through `HF_TOKEN`
 for private data. The other examples install dependencies and load Parquet
 from the pinned source API.

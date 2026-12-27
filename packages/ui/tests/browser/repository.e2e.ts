@@ -12263,6 +12263,60 @@ test("Data Studio seeks by row and runs revision-pinned server counts on a colum
   await expect(page.getByText("Draft restored.")).toBeVisible();
 });
 
+test("Data Studio copies a pinned Viewer preview without fetching the split files", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const config = "english";
+  const split = "validation";
+  const reads: string[] = [];
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    reads.push(path);
+    return route.fulfill({
+      json: path.endsWith("/splits")
+        ? {
+            commit: oid,
+            definition: "layout",
+            splits: [
+              { config, split, viewer: true, files: ["validation.csv"] },
+            ],
+          }
+        : { state: "pending", job: null },
+    });
+  });
+  for (const scenario of ["huggingface", "huggingface-public"]) {
+    await page.goto("/team/project/datasets/main?scenario=" + scenario);
+    await page.getByRole("button", { name: "Use with…" }).click();
+    await page.getByRole("menuitem", { name: "Dataset Viewer API" }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "Use with Dataset Viewer API",
+    });
+    await dialog.getByRole("button", { name: "Copy Python" }).click();
+    await expect(dialog.getByRole("status")).toHaveText("Copied");
+    const code = await page.evaluate(() => navigator.clipboard.readText());
+    const url = new URL(code.match(/Request\("([^"]+)"\)/)?.[1] ?? "");
+    expect(url.origin + url.pathname).toBe(
+      "https://hub.crab.example/first-rows",
+    );
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      dataset: "team/project",
+      config,
+      split,
+      revision: oid,
+    });
+    expect(code).toContain('response.headers["X-Crab-Commit"]');
+    if (scenario === "huggingface") {
+      expect(code).toContain('"Bearer " + os.environ["HF_TOKEN"]');
+    } else {
+      expect(code).not.toMatch(/Authorization|HF_TOKEN/);
+    }
+    await expectNoAccessibilityViolations(page);
+  }
+  expect(reads.some((path) => path.endsWith("/source"))).toBe(false);
+});
+
 test("Data Studio shares a filtered view, a source row and a pinned Hub example", async ({
   page,
   context,
