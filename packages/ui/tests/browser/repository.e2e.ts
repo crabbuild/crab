@@ -4448,7 +4448,37 @@ test("SQL filtering spans pages within the result cap and resets on a new run", 
   await run.click();
   await expect(workbench.getByText(/1,000 row cap/)).toBeVisible();
   await search.fill("even");
-  await workbench.getByRole("button", { name: "Next", exact: true }).click();
+  const grid = workbench.locator(".data-grid-scroll");
+  const next = workbench.getByRole("button", { name: "Next", exact: true });
+  const previous = workbench.getByRole("button", {
+    name: "Previous",
+    exact: true,
+  });
+  const bottom = () =>
+    grid.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop;
+    });
+  expect(await bottom()).toBeGreaterThan(0);
+  await next.click();
+  await expect(
+    grid.getByRole("rowheader", { name: "101", exact: true }),
+  ).toBeInViewport();
+  await expect(grid).toHaveJSProperty("scrollTop", 0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await workbench.getByRole("button", { name: "Full screen results" }).click();
+  expect(await bottom()).toBeGreaterThan(0);
+  await previous.click();
+  await expect(grid).toHaveJSProperty("scrollTop", 0);
+  await expect(
+    grid.getByRole("rowheader", { name: "1", exact: true }),
+  ).toBeInViewport();
+  await next.click();
+  await expect(
+    workbench.getByRole("dialog", { name: "SQL results" }),
+  ).toHaveJSProperty("scrollTop", 0);
+  await workbench.getByRole("button", { name: "Exit full screen" }).click();
+  await page.setViewportSize({ width: 1280, height: 720 });
   await workbench.getByRole("button", { name: "Chart", exact: true }).click();
   await expect(
     workbench.getByText("40 of 500 result rows charted · 460 omitted"),
@@ -11913,6 +11943,20 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await expect(
     studio.getByRole("cell", { name: "9007199254740993" }),
   ).toBeVisible();
+  await page.goto(
+    `/team/project/datasets/${oid}?chart=categories&x=label&offset=1`,
+  );
+  const footer = studio
+    .getByRole("region", { name: "Indexed rows" })
+    .locator("footer");
+  await expect(footer).toContainText("From row 2");
+  await studio.getByRole("button", { name: "Back to start" }).click();
+  await expect(footer).toContainText("Page 1");
+  await studio.getByRole("button", { name: "Table", exact: true }).click();
+  await studio.getByRole("button", { name: "Next page" }).click();
+  await expect(
+    studio.getByRole("cell", { name: "9007199254740993" }),
+  ).toBeVisible();
   await studio.getByRole("spinbutton", { name: "Row number" }).fill("1");
   await studio.getByRole("button", { name: "Go to row" }).click();
   await expect(
@@ -11930,6 +11974,12 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await studio.getByRole("button", { name: "Run on server" }).click();
   await full;
   await expect(studio.getByText("2 source rows · Crab Server")).toBeVisible();
+  const scan = studio.getByRole("checkbox", { name: /Scan entire split/ });
+  await scan.uncheck();
+  await expect(studio.getByText("Full split", { exact: true })).toBeVisible();
+  await expect(studio.getByText("Next server run · Interactive")).toBeVisible();
+  await studio.getByRole("button", { name: "Restore scan" }).click();
+  await expect(scan).toBeChecked();
   const job = crypto.randomUUID();
   await page.route("**/api/repos/team/project/datasets/queries?*", (route) => {
     expect(route.request().method()).toBe("POST");
@@ -11957,6 +12007,7 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   );
   await studio.getByRole("button", { name: "Run in background" }).click();
   await expect(studio.getByText("background_count")).toBeVisible();
+  await expect(studio.getByText("Background · Full split")).toBeVisible();
   await studio
     .getByRole("textbox", { name: "Server SQL" })
     .fill("SELECT MAX(key) FROM data");
@@ -13616,6 +13667,16 @@ test("Data Studio server charts share, sort and download loaded rows without a s
     .getByRole("searchbox", { name: "Search rows" })
     .boundingBox();
   expect(source!.y + source!.height).toBeLessThanOrEqual(search!.y);
+  const scan = work.getByRole("checkbox", { name: /Scan entire split/ });
+  await scan.check();
+  await button("Full screen results").click();
+  const dialog = work.getByRole("dialog", { name: "SQL results" });
+  await expect(dialog.getByText("Interactive", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Next server run · Full split")).toBeVisible();
+  await button("Restore scan").click();
+  await expect(button("Restore scan")).toHaveCount(0);
+  await button("Exit full screen").click();
+  await expect(scan).not.toBeChecked();
   expect(scans).toBe(2);
   await editor.fill("SELECT * FROM data LIMIT 0");
   await button("Run on server").click();
@@ -13706,7 +13767,7 @@ test("Data Studio Rows shares a chart page and manages favorite views in folders
         json: {
           ...base,
           state: "ready",
-          rows: 30,
+          rows: 50,
           columns: url.pathname.endsWith("/profile") ? [] : undefined,
         },
       });
@@ -13716,12 +13777,10 @@ test("Data Studio Rows shares a chart page and manages favorite views in folders
       json: {
         ...base,
         next_offset: offset ? null : 25,
-        rows: [
-          {
-            row_idx: offset,
-            row: { site: offset ? "Harbour" : "Reef", n: 12 },
-          },
-        ],
+        rows: Array.from({ length: 25 }, (_, i) => ({
+          row_idx: offset + i,
+          row: { site: i ? "Lagoon" : offset ? "Harbour" : "Reef", n: 12 },
+        })),
       },
     });
   });
@@ -13777,6 +13836,23 @@ test("Data Studio Rows shares a chart page and manages favorite views in folders
     page.getByRole("region", { name: "Chart values" }),
   ).toContainText("Harbour");
   expect(reads).toEqual([0, 25, 25]);
+  await expect(
+    page.getByText("Page 2 · 25 of 25 displayed rows charted"),
+  ).toBeVisible();
+  const footer = page
+    .getByRole("region", { name: "Indexed rows" })
+    .locator("footer");
+  await expect(footer).toContainText("Page 2 · 26–50 of 50");
+  await selectTheme(page, "dark");
+  await expect(
+    page
+      .getByRole("img", { name: "Bar chart for dataset page 2" })
+      .locator("svg"),
+  ).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await button("Previous page").click();
+  await expect(footer).toContainText("Page 1");
+  await expect(button("Previous page")).toBeDisabled();
+  expect(reads).toEqual([0, 25, 25, 0]);
   href.searchParams.set("y", "removed");
   await page.goto(href.href);
   await expect(

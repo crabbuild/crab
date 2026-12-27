@@ -85,7 +85,7 @@ type Page =
       next_offset: number | null;
       next_cursor?: string | null;
     };
-const PAGE_SIZE = "25";
+const PAGE_SIZE = 25;
 const MAX_COLUMNS = 40;
 type Position = { offset: string } | { cursor: string };
 const FIRST_PAGE: Position[] = [{ offset: "0" }];
@@ -174,7 +174,7 @@ function RowBrowser({
       ...predicate,
       ...offsets.at(-1),
       ...(projected.length ? { columns: projected.join(",") } : {}),
-      length: PAGE_SIZE,
+      length: String(PAGE_SIZE),
     }),
     repo.id,
     undefined,
@@ -227,16 +227,26 @@ function RowBrowser({
     "offset" in position
       ? position.offset
       : String(page?.rows[0]?.row_idx ?? 0);
+  // A shared link has no paging history. Only plain aligned offsets can
+  // step back by page size. Filter and shard boundaries depend on the scan.
+  const first = offsets[0];
+  const start = "offset" in first ? Number(first.offset) : 0;
+  const numbered =
+    !start || (!index.sharded && action === "rows" && start % PAGE_SIZE === 0);
+  const pageLabel = numbered
+    ? "Page " + (start / PAGE_SIZE + offsets.length).toLocaleString()
+    : sort
+      ? "From result " + (Number(offset) + 1).toLocaleString()
+      : "From row " +
+        ((page?.rows[0]?.row_idx ?? Number(offset)) + 1).toLocaleString();
+  const atStart = offsets.length === 1 && start === 0;
   const nextPage = page?.next_cursor
     ? { cursor: page.next_cursor }
     : page?.next_offset != null && !index.sharded
       ? { offset: String(page.next_offset) }
       : null;
   const apply = (next: Selection) => {
-    if (
-      JSON.stringify(next) === JSON.stringify(selection) &&
-      offsets.length === 1
-    )
+    if (JSON.stringify(next) === JSON.stringify(selection) && atStart)
       state.retry();
     if (next.action === "search") setSort(undefined);
     setInitial(undefined);
@@ -596,7 +606,7 @@ function RowBrowser({
                     <DatasetCharts
                       rows={page.rows}
                       columns={visibleColumns}
-                      page={offsets.length}
+                      pageLabel={pageLabel}
                       settings={settings}
                       selection={chart}
                       onChange={(next) => {
@@ -652,7 +662,7 @@ function RowBrowser({
                     ? "This split has no rows."
                     : nextPage
                       ? "No matches in this range. Continue to the next range."
-                      : offsets.length === 1
+                      : atStart
                         ? "No rows match. Try another search or filter."
                         : "No matches in the remaining rows."}
                 </p>
@@ -678,9 +688,14 @@ function RowBrowser({
       {!!index.rows && (
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-sm">
           <p role="status" className="m-0 text-muted-foreground">
-            {page?.rows.length
-              ? `Page ${offsets.length} · ${page.rows.length} shown`
-              : ""}
+            {!!page?.rows.length && (
+              <>
+                {pageLabel} ·{" "}
+                {action === "rows" && !index.sharded && numbered
+                  ? `${(Number(offset) + 1).toLocaleString()}–${(Number(offset) + page.rows.length).toLocaleString()} of ${index.rows.toLocaleString()}`
+                  : `${page.rows.length} shown`}
+              </>
+            )}
             {columns.length > MAX_COLUMNS &&
               ` · First ${MAX_COLUMNS} columns shown.`}
           </p>
@@ -720,12 +735,18 @@ function RowBrowser({
                 variant="outline"
                 size="sm"
                 className="aria-disabled:opacity-50"
-                aria-disabled={offsets.length === 1}
+                aria-disabled={atStart}
                 onClick={() => {
                   if (offsets.length > 1) setOffsets(offsets.slice(0, -1));
+                  else if (numbered && start > PAGE_SIZE)
+                    setOffsets([{ offset: String(start - PAGE_SIZE) }]);
+                  else if (!atStart) setOffsets(FIRST_PAGE);
                 }}
               >
-                <ChevronLeftIcon /> Previous page
+                <ChevronLeftIcon />{" "}
+                {offsets.length === 1 && !numbered
+                  ? "Back to start"
+                  : "Previous page"}
               </Button>
               <Button
                 variant="outline"

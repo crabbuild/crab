@@ -384,6 +384,41 @@ export function ServerSql({
         : undefined;
   const resultScan = job ? "full" : request?.scan;
   const chartScan = table ? resultScan : initialFull ? "full" : undefined;
+  // A background job always covers the full split, independent of the
+  // checkbox that configures the next foreground run.
+  const resultFull = resultScan === "full";
+  const scopeChanged = sharded && full !== resultFull;
+  const scanLabel = job
+    ? "Background · Full split"
+    : !sharded
+      ? "Split summary"
+      : resultFull
+        ? "Full split"
+        : "Interactive";
+  const scanStatus = (
+    <span
+      role="status"
+      className="inline-flex flex-wrap items-center gap-1.5 font-sans text-xs"
+    >
+      <strong className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
+        {scanLabel}
+      </strong>
+      {scopeChanged && (
+        <>
+          <span className="font-medium text-warning-foreground">
+            Next server run · {full ? "Full split" : "Interactive"}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => setFull(resultFull)}
+          >
+            Restore scan
+          </Button>
+        </>
+      )}
+    </span>
+  );
   const running = data?.state === "running";
   return (
     <details
@@ -561,16 +596,20 @@ export function ServerSql({
                       setPreferred(next);
                     }}
                     stats={
-                      <span className="data-query-stats">
-                        {formatCount(data.source_rows, "source row")} · Crab
-                        Server
+                      <span className="data-query-stats flex-wrap">
+                        <span>
+                          {formatCount(data.source_rows, "source row")} · Crab
+                          Server
+                        </span>
+                        {scanStatus}
                       </span>
                     }
                   />
                 ) : (
-                  <p role="status" className="p-3">
-                    The query returned no rows.
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2 p-3">
+                    <span role="status">The query returned no rows.</span>
+                    {scanStatus}
+                  </div>
                 )}
               </div>
             ) : (
