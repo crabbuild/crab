@@ -931,10 +931,6 @@ pub(super) async fn interval_page(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one bounded projection binds the scope, clock and physical placement"
-)]
 async fn project_intervals(
     window: &Window,
     scope: &Scope,

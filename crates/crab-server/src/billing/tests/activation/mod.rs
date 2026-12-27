@@ -259,10 +259,26 @@ async fn stripe_checkout_activates_after_native_qualification() {
         )
         .await;
     assert_eq!(shadow.status(), StatusCode::OK);
-    let reset_schedule = || async {
-        billing.seed_service(organization).await;
+    // The first unqualified attempt owns the retry window. Wait for Cellar
+    // to offer it again without replacing real Stripe consent with fixture data.
+    let due = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            loop {
+                if let Some(payer) = billing
+                    .read::<crate::cells::billing::service::Next>(())
+                    .await
+                    .unwrap()
+                {
+                    assert_eq!(payer, organization);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .unwrap();
     };
-    reset_schedule().await;
+    due().await;
     billing.activate_next(&harness.server).await.unwrap();
     assert!(
         billing
@@ -277,8 +293,9 @@ async fn stripe_checkout_activates_after_native_qualification() {
         shadow.into_body().collect().await.unwrap().to_bytes(),
         "pre-activation bytes"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-    reset_schedule().await;
+    due().await;
+    let settled = billing.deliveries(organization).await;
+    assert!(!settled.is_empty() && settled.iter().all(|d| d.terminal));
     let (first, second) = tokio::join!(
         billing.activate_next(&harness.server),
         billing.activate_next(&harness.server)
