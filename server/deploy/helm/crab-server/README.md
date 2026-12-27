@@ -657,7 +657,7 @@ Clusters with the Prometheus Operator can install Crab's optional
 `PrometheusRule`. Its metadata labels must match the Prometheus
 `ruleSelector`. The scrape configuration must retain the standard `namespace`
 and `pod` target labels. Retain the `crab_release` label set by the
-`PodMonitor` so that billing alerts stay scoped to one release even when
+`PodMonitor` so that billing and Agent alerts stay scoped to one release even when
 pod names share a prefix.
 
 ```yaml
@@ -698,13 +698,14 @@ recorded workload evidence.
 
 ### Check alert coverage
 
-The same rule bundle includes the [managed billing alerts](../../../docs/billing.md#monitor-the-billing-ledger).
+The same rule bundle includes the [managed billing alerts](../../../docs/billing.md#monitor-the-billing-ledger)
+and [Crab Agent warnings](../../operations.md#monitor-crab-agent).
 To test alert evaluation, render this chart with the example team values in
 the `billing-test` namespace under release name `billing`. Enable the
 `PodMonitor` and `PrometheusRule` as above and leave `runbookUrl` empty.
-Save the rendered `PrometheusRule.spec` as `billing.rules.yaml` beside a
-copy of both alert test files from `qualification/` in your evidence directory.
-Run `promtool test rules billing-alerts.test.yaml registry-alerts.test.yaml` there.
+Save the rendered `PrometheusRule.spec` as `billing.rules.yaml` beside copies of
+`qualification/{billing,registry,agent}-alerts.test.yaml` in your evidence directory.
+Run `promtool test rules billing-alerts.test.yaml registry-alerts.test.yaml agent-alerts.test.yaml` there.
 
 ### Configure managed billing in Stripe test mode
 

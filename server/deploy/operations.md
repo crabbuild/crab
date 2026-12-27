@@ -158,8 +158,15 @@ queued session schedules another wake before local delivery. A retry can
 replay saved decisions without another provider request. Correlate it
 with `model_seconds_count` before estimating new calls.
 
-Alert on increases in `crab_agent_unconfirmed_calls_total`. Abrupt process
-death can prevent the local counter from advancing. After a crash check
+The optional [Helm rules](helm/crab-server/README.md#install-baseline-alert-rules)
+aggregate samples per namespace and release. They add no repository reads.
+
+| Warning | Trigger | Response |
+| --- | --- | --- |
+| `CrabAgentWorkerPressure` | Every evaluation for five minutes finds a rise in `capacity` or `lagged` misses for the same reason over the preceding five minutes | Compare claim delays with available slots and listener backlog. An isolated miss can recover on the next wake. |
+| `CrabAgentUnconfirmedModelCall` | A rise in `unconfirmed_calls_total` over 15 minutes, including interrupted requests | Compare the original session and repository debit with provider usage before retrying. The warning clears when the rise leaves the window, even if a debit remains unresolved. |
+
+Abrupt process death can prevent the local counter from advancing. After a crash check
 the [repository debit](../CELLAR.md#drain-the-agent-pilot), provider and
 saved session status before authorizing further spend. The
 maximum reservation normally exceeds the final charge. Subtracting these

@@ -1,0 +1,59 @@
+# Both suites exercise the same rendered release and PrometheusRule.
+rule_files:
+  - billing.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: unconfirmed model calls require reconciliation once per release
+    input_series:
+      - series: 'crab_agent_unconfirmed_calls_total{namespace="billing-test",crab_release="billing",pod="a"}'
+        values: '5 5 0 1+0x17'
+      - series: 'crab_agent_unconfirmed_calls_total{namespace="billing-test",crab_release="billing",pod="b"}'
+        values: '0 0 0 1+0x17'
+      - series: 'crab_agent_unconfirmed_calls_total{namespace="billing-test",crab_release="billing-canary",pod="billing-crab-server-c"}'
+        values: '0+1x20'
+      - series: 'crab_agent_unconfirmed_calls_total{namespace="other",crab_release="billing",pod="d"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - alertname: CrabAgentUnconfirmedModelCall
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: CrabAgentUnconfirmedModelCall
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {namespace: billing-test, release: billing, severity: warning}
+            exp_annotations:
+              summary: Crab Agent lost confirmation of a model decision
+              description: Check session status, repository debits and provider usage before authorizing more spend. A missing acknowledgement does not establish a charge.
+      - alertname: CrabAgentUnconfirmedModelCall
+        eval_time: 19m
+        exp_alerts: []
+
+  - name: sustained worker pressure excludes isolated misses and admission conflicts
+    input_series:
+      - series: 'crab_agent_missed_wakes_total{namespace="billing-test",crab_release="billing",pod="a",reason="capacity"}'
+        values: '0+1x7 7+0x8'
+      - series: 'crab_agent_missed_wakes_total{namespace="billing-test",crab_release="billing",pod="b",reason="lagged"}'
+        values: '0 1+0x6 2+1x7'
+      - series: 'crab_agent_missed_wakes_total{namespace="billing-test",crab_release="billing",pod="b",reason="admission"}'
+        values: '0+1x15'
+      - series: 'crab_agent_missed_wakes_total{namespace="billing-test",crab_release="billing-canary",pod="billing-crab-server-c",reason="capacity"}'
+        values: '0+1x15'
+    alert_rule_test:
+      - alertname: CrabAgentWorkerPressure
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: CrabAgentWorkerPressure
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {namespace: billing-test, release: billing, reason: capacity, severity: warning}
+            exp_annotations: &pressure
+              summary: Crab Agent workers keep missing notifications
+              description: Compare claim delays, active attempts and listener backlog. Check queued work before changing worker capacity.
+      - alertname: CrabAgentWorkerPressure
+        eval_time: 14m
+        exp_alerts:
+          - exp_labels: {namespace: billing-test, release: billing, reason: lagged, severity: warning}
+            exp_annotations: *pressure
+      - alertname: CrabAgentWorkerPressure
+        eval_time: 21m
+        exp_alerts: []

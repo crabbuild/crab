@@ -158,6 +158,31 @@ spec:
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}
+    - name: crab-server.agent
+      rules:
+        - alert: CrabAgentUnconfirmedModelCall
+          expr: sum by (namespace) (increase(crab_agent_unconfirmed_calls_total{ {{- $releaseSelector -}} }[15m])) > 0
+          labels:
+            severity: warning
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Crab Agent lost confirmation of a model decision
+            description: Check session status, repository debits and provider usage before authorizing more spend. A missing acknowledgement does not establish a charge.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabAgentWorkerPressure
+          expr: sum by (namespace, reason) (increase(crab_agent_missed_wakes_total{ {{- $releaseSelector }},reason=~"capacity|lagged"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Crab Agent workers keep missing notifications
+            description: Compare claim delays, active attempts and listener backlog. Check queued work before changing worker capacity.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
     - name: crab-server.billing
       rules:
       {{- $ages := list
