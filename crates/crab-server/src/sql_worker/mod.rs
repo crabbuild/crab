@@ -168,6 +168,9 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
     }
+    if matches!(operation, Operation::Partial) {
+        return partial::execute(query).await;
+    }
     let limit = match operation {
         Operation::Reduce { .. } => scan_plan::MAP_BYTES + 4,
         _ => MAX_RESULT,
@@ -199,6 +202,7 @@ fn frame(input: &mut Bytes) -> Result<Bytes> {
 struct Query {
     ctx: SessionContext,
     plan: LogicalPlan,
+    partial: Option<LogicalPlan>,
     plans: Vec<ScanPlan>,
     dataset: bool,
 }
@@ -293,9 +297,18 @@ async fn prepare(
     if rebind {
         plan = logical(&ctx, sql, aliases, dataset).await?;
     }
+    let partial = if !dataset
+        && let [scan] = plans.as_mut_slice()
+        && !scan.additive
+    {
+        partial::averages(&plan, scan)?
+    } else {
+        None
+    };
     Ok(Query {
         ctx,
         plan,
+        partial,
         plans,
         dataset,
     })

@@ -1,7 +1,7 @@
 # Server-side SQL for Crab Tables
 
 **Crab v2 preview, 18 December 2026.** Foreground and background queries
-can use up to 16 replicas for additive scalar scans and hash exchanges.
+can use up to 16 replicas for scalar reductions and hash exchanges.
 See [scale qualification](iceberg-scale-qualification.md) for production gates.
 Dedicated worker pools and
 general distributed planning remain proposals. The
@@ -315,8 +315,11 @@ on the deployment and compaction schedule.
   [sums](../../../crates/crab-server/src/sql_worker/sum.rs) reduce
   typed Arrow buffers into 128-bit totals without a decimal array per batch.
   Non-distinct integer `AVG` tracks a 128-bit sum and a non-null count,
-  returning Float64. Global averages run locally. Grouped exchanges send
-  rows to the key owner. Empty and all-null inputs return null.
+  returning Float64. For a single-table projection of counts, integer sums
+  and integer averages, each partition checkpoints the exact sum and
+  non-null count per average. The coordinator divides once after merging
+  all partitions. Grouped exchanges send rows to the key owner. Empty
+  and all-null inputs return null.
   Grouped and distinct sums keep
   DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
 - Each input can span more than 16 MiB of data. Admission now charges
@@ -552,7 +555,7 @@ records or vector positions per input. The scanner keeps masks compressed
 and emits offsets only for selected groups. The browser limits are separate.
 
 Planning reads count toward the task's 16,384 logical reads and 1 GiB per
-input. Distributed single-input scalar counts and integer sums have 2 GiB
+input. Distributed single-input scalar counts, integer sums and averages have 2 GiB
 per foreground task. Each distributed background scalar task has 72 GiB.
 The worker pipe has an independent cumulative allowance of the same size.
 Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
@@ -684,7 +687,7 @@ memory limits are unchanged. A 16-way scalar scan admits up to 32 GiB
 in the foreground or 1,152 GiB in the background before retries. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
-- A single-table projection of ungrouped counts and integer sums uses
+- A single-table projection of ungrouped counts, integer sums and averages uses
   [checked scalar reduction](../../../crates/crab-server/src/sql_worker/partial.rs).
 - A direct integer or string grouping key or a two-input, same-type
   integer or string inner equijoin can use

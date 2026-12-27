@@ -50,7 +50,9 @@ peer interruption and durable cleanup tracking remain open. SQL-B separates
 displaced results from recent history within a second bounded window.
 SQL-C reserves interactive capacity. SQL-D versions child startup. SQL-E
 reuses surviving peers across waves of pending slots. SQL-F adds integer
-column averages. All release gates below remain open.
+column averages with mergeable sum and count checkpoints for eligible
+single-table scalar queries. Grouped averages exchange the input rows.
+All release gates below remain open.
 
 ### Constraints at the baseline
 

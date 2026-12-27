@@ -367,7 +367,7 @@ async fn native_join_replays_the_pinned_revision_after_a_drop() {
 #[ignore = "build the debug crab-server binary first"]
 async fn two_replicas_reduce_once_after_losing_a_completed_task() {
     use datafusion::arrow::{
-        array::{Decimal128Array, Int64Array},
+        array::{Decimal128Array, Float64Array, Int64Array},
         ipc::reader::StreamReader,
     };
     use std::sync::atomic::Ordering;
@@ -382,53 +382,76 @@ async fn two_replicas_reduce_once_after_losing_a_completed_task() {
             .repositories
             .get(&("team".into(), "private".into()))
             .unwrap();
-        let request = json!({
-            "request_id": Uuid::now_v7(),
-            "rev": "dev",
-            "inputs": [{"alias": "t", "namespace": ["analytics"], "table": "first"}],
-            "sql": "SELECT count(*) AS n, sum(id) AS s FROM t WHERE id > 2"
-        });
-        for (busy, lost) in [(false, false), (true, false), (false, true), (false, false)] {
-            let permit = busy.then(|| peer.iceberg.queries.clone().try_acquire_owned().unwrap());
-            lose.store(lost, Ordering::Release);
-            let response = h
-                .http
-                .post(format!("{}/api/repos/team/private/tables/query", h.origin))
-                .header("cookie", &alice)
-                .header("origin", &h.origin)
-                .header("x-csrf-token", session["csrf"].as_str().unwrap())
-                .header("x-crab-repository-id", repo.id.to_string())
-                .json(&request)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let inputs: Value =
-                serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+        for (sql, expected, average) in [
+            (
+                "SELECT count(*) AS n, sum(id) AS s FROM t WHERE id > 2",
+                (4, 26),
+                None,
+            ),
+            (
+                "SELECT count(*) AS n, sum(id) AS s, avg(id) AS a FROM t WHERE id >= 2",
+                (5, 28),
+                Some(28.0 / 5.0),
+            ),
+        ] {
+            let request = json!({
+                "request_id": Uuid::now_v7(),
+                "rev": "dev",
+                "inputs": [{"alias": "t", "namespace": ["analytics"], "table": "first"}],
+                "sql": sql
+            });
+            for (busy, lost) in [(false, false), (true, false), (false, true), (false, false)] {
+                let permit =
+                    busy.then(|| peer.iceberg.queries.clone().try_acquire_owned().unwrap());
+                lose.store(lost, Ordering::Release);
+                let response = h
+                    .http
+                    .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+                    .header("cookie", &alice)
+                    .header("origin", &h.origin)
+                    .header("x-csrf-token", session["csrf"].as_str().unwrap())
+                    .header("x-crab-repository-id", repo.id.to_string())
+                    .json(&request)
+                    .send()
+                    .await
                     .unwrap();
-            let scan = &inputs[0]["scan"];
-            assert_eq!(scan["remote_groups"], u64::from(!busy && !lost), "{scan}");
-            assert_eq!(scan["task_replays"], u64::from(busy || lost), "{scan}");
-            assert_eq!(scan["reads"], 2, "{scan}");
-            assert!(!lose.load(Ordering::Acquire));
-            let bytes = response.bytes().await.unwrap();
-            let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
-            let row = rows.next().unwrap().unwrap();
-            let n = row
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0);
-            let sum = row
-                .column(1)
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .unwrap()
-                .value(0);
-            assert_eq!((row.num_rows(), n, sum), (1, 4, 26));
-            assert!(rows.next().is_none());
-            drop(permit);
+                assert_eq!(response.status(), StatusCode::OK);
+                let inputs: Value =
+                    serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+                        .unwrap();
+                let scan = &inputs[0]["scan"];
+                assert_eq!(scan["remote_groups"], u64::from(!busy && !lost), "{scan}");
+                assert_eq!(scan["task_replays"], u64::from(busy || lost), "{scan}");
+                assert_eq!(scan["reads"], 2, "{scan}");
+                assert!(!lose.load(Ordering::Acquire));
+                let bytes = response.bytes().await.unwrap();
+                let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+                let row = rows.next().unwrap().unwrap();
+                let n = row
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0);
+                let sum = row
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0);
+                assert_eq!((row.num_rows(), n, sum), (1, expected.0, expected.1));
+                if let Some(value) = average {
+                    // One file contributes three rows, the other only two.
+                    let avg = row
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    assert_eq!(avg.value(0), value);
+                }
+                assert!(rows.next().is_none());
+                drop(permit);
+            }
         }
         h.close().await;
     })

@@ -134,7 +134,7 @@ pub(super) async fn run(
     operation: Operation,
     mut next: impl FnMut() -> Result<Bytes>,
 ) -> Result<Vec<u8>> {
-    let scalar = query.plans.iter().all(|scan| scan.additive);
+    let scalar = query.plans.iter().all(|scan| scan.scalar());
     let exchange = query.plans.iter().all(|scan| scan.exchange.is_some());
     let parts = match operation {
         Operation::Merge { partitions } if scalar || exchange => partitions,
@@ -150,6 +150,9 @@ pub(super) async fn run(
             let mut bytes = next()?.to_vec();
             for _ in 1..parts {
                 bytes = partial::merge(&bytes, &next()?)?;
+            }
+            if query.partial.is_some() {
+                return partial::finalize(query, &bytes).await;
             }
             return Ok(bytes);
         }
