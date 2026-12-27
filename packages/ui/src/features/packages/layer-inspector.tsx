@@ -51,6 +51,7 @@ import {
   type RegistryRecord,
   type VersionsResponse,
 } from "./api";
+import { VersionActionDialog, type VersionAction } from "./deleted-versions";
 import { CopyButton } from "./copy-button";
 import { IntegrationDialog } from "./integration-dialog";
 
@@ -123,6 +124,7 @@ export function LayerInspector({
   const [integrateOpen, setIntegrateOpen] = useState(false);
   const [parentIndexRef, setParentIndexRef] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string>();
+  const [target, setTarget] = useState<VersionAction>();
   const [actionBusy, setActionBusy] = useState(false);
 
   const [aliasDigest, setAliasDigest] = useState("");
@@ -147,8 +149,14 @@ export function LayerInspector({
   );
 
   const versionsUrl = `/api/package-registries/${encodeURIComponent(registry.id)}/versions?image=${encodeURIComponent(image)}&limit=50`;
+  const [cursors, setCursors] = useState<string[]>([]);
+  const cursor = cursors.at(-1);
   const versionsState = useRequest<VersionsResponse>(
-    versionsUrl,
+    activeSubtab !== "versions"
+      ? null
+      : cursor
+        ? `${versionsUrl}&cursor=${encodeURIComponent(cursor)}`
+        : versionsUrl,
     undefined,
     undefined,
     { revision: rev },
@@ -210,46 +218,27 @@ export function LayerInspector({
     }
   }
 
-  async function deleteVersion(digest: string) {
-    setActionBusy(true);
-    setActionError(undefined);
-    try {
-      await mutatePackage(
-        csrf,
-        `/api/package-registries/${encodeURIComponent(registry.id)}/versions/${encodeURIComponent(digest)}?image=${encodeURIComponent(image)}`,
-        "DELETE",
-      );
-      setRev((v) => v + 1);
-    } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : "Failed to delete version",
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  }
-
-  async function restoreVersion(digest: string) {
-    setActionBusy(true);
-    setActionError(undefined);
-    try {
-      await mutatePackage(
-        csrf,
-        `/api/package-registries/${encodeURIComponent(registry.id)}/versions/${encodeURIComponent(digest)}/restore?image=${encodeURIComponent(image)}`,
-        "POST",
-      );
-      setRev((v) => v + 1);
-    } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : "Failed to restore version",
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  }
-
   return (
-    <div className="grid gap-5">
+    <div className="grid min-w-0 grid-cols-1 gap-5">
+      {owner && target && (
+        <VersionActionDialog
+          registry={registry}
+          csrf={csrf}
+          target={target}
+          onClose={() => setTarget(undefined)}
+          onChanged={() => {
+            // Deletion unassigns the tag in the URL. The digest still opens the deleted manifest.
+            if (
+              target.action === "delete" &&
+              target.version === inspectState.data?.manifest.digest &&
+              reference !== target.version
+            ) {
+              onSelectReference(target.version);
+            }
+            setRev((value) => value + 1);
+          }}
+        />
+      )}
       <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border bg-card p-4">
         <div className="grid min-w-0 gap-1.5">
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -281,10 +270,12 @@ export function LayerInspector({
                 : `:${reference}`}
             </Badge>
           </div>
-          <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
-            <span className="truncate">{pullCommand}</span>
-            <CopyButton value={pullCommand} label="Copy pull" size="xs" />
-          </div>
+          {inspectState.data?.manifest.deleted_at_ms === null && (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
+              <span className="truncate">{pullCommand}</span>
+              <CopyButton value={pullCommand} label="Copy pull" size="xs" />
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -311,6 +302,7 @@ export function LayerInspector({
             type="button"
             size="sm"
             variant="default"
+            disabled={inspectState.data?.manifest.deleted_at_ms !== null}
             onClick={() => setIntegrateOpen(true)}
           >
             <TerminalIcon />
@@ -357,7 +349,13 @@ export function LayerInspector({
                       size="xs"
                       variant="outline"
                       disabled={actionBusy}
-                      onClick={() => restoreVersion(data.manifest.digest)}
+                      onClick={() =>
+                        setTarget({
+                          name: image,
+                          version: data.manifest.digest,
+                          action: "restore",
+                        })
+                      }
                     >
                       <RotateCcwIcon />
                       Restore
@@ -516,7 +514,7 @@ export function LayerInspector({
               >
                 <TabsList
                   variant="line"
-                  className="w-full justify-start border-b pb-1"
+                  className="max-w-full justify-start overflow-x-auto border-b pb-1"
                 >
                   <TabsTrigger value="layers">
                     <LayersIcon />
@@ -1044,11 +1042,11 @@ export function LayerInspector({
                     <Card size="sm">
                       <CardHeader>
                         <CardTitle className="text-sm">
-                          CAS Tag Alias & Rollback
+                          Move or create a tag
                         </CardTitle>
                         <CardDescription>
-                          Move or create a mutable tag atomically with
-                          compare-and-swap protection.
+                          To move a tag, open the page containing it. If someone
+                          else changes the tag first, refresh and try again.
                         </CardDescription>
                       </CardHeader>
                       <CardContent>
@@ -1081,6 +1079,7 @@ export function LayerInspector({
                             type="submit"
                             disabled={
                               actionBusy ||
+                              !versionsState.data ||
                               !aliasTag.trim() ||
                               !aliasDigest.trim()
                             }
@@ -1209,10 +1208,14 @@ export function LayerInspector({
                                                 size="xs"
                                                 variant="ghost"
                                                 disabled={actionBusy}
+                                                aria-label={`Delete manifest ${ver.manifest.digest}`}
                                                 onClick={() =>
-                                                  deleteVersion(
-                                                    ver.manifest.digest,
-                                                  )
+                                                  setTarget({
+                                                    name: image,
+                                                    version:
+                                                      ver.manifest.digest,
+                                                    action: "delete",
+                                                  })
                                                 }
                                               >
                                                 <Trash2Icon />
@@ -1226,9 +1229,11 @@ export function LayerInspector({
                                               variant="outline"
                                               disabled={actionBusy}
                                               onClick={() =>
-                                                restoreVersion(
-                                                  ver.manifest.digest,
-                                                )
+                                                setTarget({
+                                                  name: image,
+                                                  version: ver.manifest.digest,
+                                                  action: "restore",
+                                                })
                                               }
                                             >
                                               <RotateCcwIcon />
@@ -1245,6 +1250,35 @@ export function LayerInspector({
                           )
                         }
                       </Result>
+                      {(cursor || versionsState.data?.next_digest) && (
+                        <div className="flex items-center justify-between gap-2 border-t p-3">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={!cursor || versionsState.loading}
+                            onClick={() => setCursors(cursors.slice(0, -1))}
+                          >
+                            Previous
+                          </Button>
+                          <span className="text-xs text-muted-foreground">
+                            Page {cursors.length + 1}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={
+                              !versionsState.data?.next_digest ||
+                              versionsState.loading
+                            }
+                            onClick={() => {
+                              const next = versionsState.data?.next_digest;
+                              if (next) setCursors([...cursors, next]);
+                            }}
+                          >
+                            Next
+                          </Button>
+                        </div>
+                      )}
                     </CardContent>
                   </Card>
 

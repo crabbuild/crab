@@ -127,6 +127,7 @@ export function OrganizationPage({
                 />
               ) : tab === "packages" ? (
                 <OrganizationPackages
+                  key={JSON.stringify([organization.id, actor, role])}
                   organization={organization}
                   owner={owner}
                   url={url}

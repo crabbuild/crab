@@ -52,7 +52,7 @@ export function OrganizationOverview({
     `/api/repos?${new URLSearchParams({ organization: organization.id, limit: "6" })}`,
   );
   const registries = useRequest<RegistriesResponse>(
-    `/api/owners/${encodeURIComponent(organization.handle)}/package-registries?limit=4`,
+    `/api/owners/${encodeURIComponent(organization.handle)}/package-registries?limit=4&include_usage=false`,
   );
   const members = useRequest<OrganizationMembers>(`${endpoint}/members`);
   return (
@@ -225,7 +225,7 @@ export function OrganizationOverview({
               </Link>
             </div>
             <Result state={registries} timingLabel="Package registries">
-              {({ registries: items, stats }) =>
+              {({ registries: items }) =>
                 items.length ? (
                   <ul
                     aria-label="Package registries"
@@ -233,7 +233,6 @@ export function OrganizationOverview({
                   >
                     {items.map((reg) => {
                       const prof = ecosystemProfile(reg.ecosystem);
-                      const s = stats?.[reg.id];
                       return (
                         <li
                           key={reg.id}
@@ -277,9 +276,6 @@ export function OrganizationOverview({
                           )}
                           <p className="m-0 font-mono text-xs text-muted-foreground tabular-nums">
                             {reg.owner}/{reg.slug}
-                            {s
-                              ? ` · ${s.package_count} ${s.package_count === 1 ? prof.itemLabel.toLowerCase() : prof.itemLabelPlural.toLowerCase()}`
-                              : ""}
                           </p>
                         </li>
                       );
