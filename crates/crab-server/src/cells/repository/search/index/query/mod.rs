@@ -519,10 +519,10 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     let totals = if issue_only {
         context.query("SELECT state,total FROM discussion_issue_totals", &[])?
     } else {
-        let predicate = expression(&base, &mut bindings)?;
+        let (source, predicate) = search_plan(&base, &mut bindings, true)?;
         let count_filter = format!("{kind_clause} AND ({predicate})");
         context.query(&format!(
-            "{} SELECT d.state, COUNT(*) FROM discussion_index d {} WHERE {count_filter} GROUP BY d.state",
+            "{} SELECT d.state, COUNT(*) FROM {source} {} WHERE {count_filter} GROUP BY d.state",
             bindings.head_cte(), bindings.head_joins()
         ), &bindings.values)?
     };
@@ -551,7 +551,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
     let counted = std::time::Instant::now();
     let kind_clause = kind_filter(subject_kind, &mut bindings);
-    let predicate = expression(&query.expression, &mut bindings)?;
+    let (source, predicate) = search_plan(&query.expression, &mut bindings, false)?;
     let filter = format!("{kind_clause} AND ({predicate})");
     let matching = match &navigation {
         super::super::navigation::StateNavigation::State { selected, .. } => match selected {
@@ -601,7 +601,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
             WHERE o.state={state}) WHERE {seek} ORDER BY sort_key {direction}, number {direction} LIMIT {limit}")
     } else {
         format!(
-            "{} SELECT number, sort_key, comments, reactions, kind FROM (SELECT d.kind, d.number, {order} AS sort_key, d.comments, d.reactions FROM discussion_index d {} WHERE {filter}) WHERE {seek} ORDER BY sort_key {direction}, number {direction}, kind {direction} LIMIT {limit}",
+            "{} SELECT number, sort_key, comments, reactions, kind FROM (SELECT d.kind, d.number, {order} AS sort_key, d.comments, d.reactions FROM {source} {} WHERE {filter}) WHERE {seek} ORDER BY sort_key {direction}, number {direction}, kind {direction} LIMIT {limit}",
             bindings.head_cte(),
             bindings.head_joins()
         )
@@ -753,11 +753,53 @@ fn kind_filter(subject_kind: Option<SubjectKind>, bindings: &mut Bindings<'_>) -
     }
 }
 
-fn expression(
+fn search_plan(
     expression: &Expression,
     bindings: &mut Bindings<'_>,
-) -> crate::cells::Result<String> {
-    scoped_expression(expression, bindings, Fields::ALL)
+    counting: bool,
+) -> crate::cells::Result<(String, String)> {
+    // Only a positive global conjunct can constrain the outer scan. Keep
+    // conditional, negated and additional relationships as membership tests.
+    let parts = match expression {
+        Expression::And(parts) => parts.as_slice(),
+        part => std::slice::from_ref(part),
+    };
+    let mut source = None;
+    let mut predicates = Vec::with_capacity(parts.len());
+    for part in parts {
+        let predicate = match part {
+            Expression::Term {
+                value: Term::Hierarchy(filter),
+                ..
+            } if source.is_none() => filter.sql(
+                |n| bindings.bind(SqlValue::Integer(n)),
+                |children| {
+                    source = Some(children);
+                    "1".into()
+                },
+            ),
+            // Preserve early LIMIT and sort-index seeks for dependency pages.
+            Expression::Term {
+                value: Term::Dependency(filter),
+                ..
+            } if counting
+                && source.is_none()
+                && let Some(ids) = filter.open_neighbors() =>
+            {
+                source = Some(ids);
+                "d.state=0".into()
+            }
+            _ => scoped_expression(part, bindings, Fields::ALL)?,
+        };
+        predicates.push(format!("({predicate})"));
+    }
+    let source = match source {
+        Some(ids) => format!(
+            "({ids}) matched CROSS JOIN discussion_index d ON d.kind=0 AND d.number=matched.child"
+        ),
+        None => "discussion_index d".into(),
+    };
+    Ok((source, predicates.join(" AND ")))
 }
 
 fn scoped_expression(
@@ -856,7 +898,7 @@ fn scoped_expression(
             Term::Unmerged => "d.kind = 1 AND d.state <> 2".into(),
             Term::Queued => "d.kind = 1 AND d.state = 0 AND d.number IN (SELECT pull FROM discussion_index_merge_queue)".into(),
             Term::Draft(draft) => format!("d.kind = 1 AND d.draft = {}",u8::from(*draft)),
-            Term::Hierarchy(filter) => filter.sql(|number| bindings.bind(SqlValue::Integer(number))),
+            Term::Hierarchy(filter) => filter.sql(|number| bindings.bind(SqlValue::Integer(number)), |children| format!("d.number IN ({children})")),
             Term::Dependency(filter) => filter.sql(),
             Term::Locked(locked) => {
                 if bindings.archived {

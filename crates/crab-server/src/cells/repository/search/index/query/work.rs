@@ -78,7 +78,8 @@ impl Read for ListWorkspaceWork {
             let mut bindings =
                 Bindings::new(&input.search, &criteria, context.now_ms(), Some(kind))?;
             let by_kind = kind_filter(Some(kind), &mut bindings);
-            let predicate = expression(&criteria.query.expression, &mut bindings)?;
+            let (source, predicate) =
+                search_plan(&criteria.query.expression, &mut bindings, false)?;
             let column =
                 sort_expression(input.search.sort, &criteria.query.expression, &mut bindings);
             let boundary = if let Some(after) = input.after {
@@ -111,10 +112,11 @@ impl Read for ListWorkspaceWork {
                         work.comments, item.author_issuer, item.author_subject, item.author_name
                      FROM (SELECT d.number, d.state, d.draft, d.created_at_ms, d.updated_at_ms,
                            d.comments, {column} AS sort_value
-                           FROM discussion_index d {} WHERE {by_kind} AND ({predicate}) AND {boundary}
+                           FROM {source} {} WHERE {by_kind} AND ({predicate}) AND {boundary}
                            ORDER BY {column} {order}, d.number {order} LIMIT {limit}) work
                      JOIN {table} item ON item.number = work.number",
-                    bindings.head_cte(), bindings.head_joins()
+                    bindings.head_cte(),
+                    bindings.head_joins()
                 ),
                 &bindings.values,
             )?;

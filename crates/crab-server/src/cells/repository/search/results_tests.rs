@@ -314,6 +314,10 @@ async fn relationship_search_excludes_pulls_and_invalidates_cursors_on_detach() 
     for (query, expected) in [
         ("parent-issue:#1", vec![2]),
         ("descendant-of:1", vec![3, 2]),
+        ("descendant-of:1 parent-issue:1", vec![2]),
+        ("is:issue -descendant-of:1", vec![1]),
+        ("parent-issue:1 OR parent-issue:2", vec![3, 2]),
+        ("is:issue is:open descendant-of:1", vec![3, 2]),
         ("has:parent-issue", vec![3, 2]),
         ("has:sub-issue", vec![2, 1]),
         ("no:parent-issue", vec![1]),

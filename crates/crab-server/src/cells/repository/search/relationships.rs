@@ -22,22 +22,26 @@ pub(super) fn issue_number(value: &str) -> Result<i64, &'static str> {
 }
 
 impl Hierarchy {
-    pub(super) fn sql(&self, bind: impl FnOnce(i64) -> String) -> String {
+    pub(super) fn sql(
+        &self,
+        bind: impl FnOnce(i64) -> String,
+        children: impl FnOnce(String) -> String,
+    ) -> String {
         let predicate = match *self {
-            Self::Parent(number) => format!(
-                "d.number IN (SELECT child FROM repository_issue_parents WHERE parent = {})",
+            Self::Parent(number) => children(format!(
+                "SELECT child FROM repository_issue_parents WHERE parent = {}",
                 bind(number)
-            ),
+            )),
             // Walk only the chosen subtree, using the same depth bound as reparenting.
-            Self::Descendant(number) => format!(
-                "d.number IN (WITH RECURSIVE subtree(child,depth) AS (
+            Self::Descendant(number) => children(format!(
+                "WITH RECURSIVE subtree(child,depth) AS (
                     SELECT child,1 FROM repository_issue_parents WHERE parent = {}
                     UNION ALL
                     SELECT p.child,s.depth+1 FROM subtree s
                     JOIN repository_issue_parents p ON p.parent=s.child WHERE s.depth < 15
-                ) SELECT child FROM subtree)",
+                ) SELECT child FROM subtree",
                 bind(number)
-            ),
+            )),
             Self::HasChildren => {
                 "EXISTS (SELECT 1 FROM repository_issue_parents WHERE parent=d.number)".into()
             }
@@ -65,6 +69,20 @@ pub(super) enum Dependency {
 }
 
 impl Dependency {
+    pub(super) fn open_neighbors(&self) -> Option<String> {
+        let (current, other) = match self {
+            Self::Blocked => ("blocked", "blocker"),
+            Self::Blocking => ("blocker", "blocked"),
+            Self::Ready => return None,
+        };
+        // Several open edges can match the same issue. Collapse those before
+        // joining to the header, otherwise counts include duplicates.
+        Some(format!(
+            "SELECT DISTINCT e.{current} AS child FROM discussion_index_dependencies e
+            CROSS JOIN repository_issues i ON i.number=e.{other} WHERE i.state=0"
+        ))
+    }
+
     pub(super) fn sql(&self) -> String {
         let (current, other, negate) = match self {
             Self::Blocked => ("blocked", "blocker", ""),
