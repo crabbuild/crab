@@ -839,15 +839,28 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
         const button = page.getByRole("button", {
           name: "Publish branch and open draft PR",
         });
-        await expect(page.getByText("npm test", { exact: true })).toHaveCount(
-          2,
-        );
+        const history = page.getByRole("region", {
+          name: "Conversation history",
+        });
+        await expect(
+          history.getByText("npm test", { exact: true }),
+        ).toHaveCount(2);
         await expect(
           page.getByText("Offline commands at revision 1 · Exit 1", {
             exact: true,
           }),
         ).toBeVisible();
-        const results = page.getByRole("region", { name: "Command result" });
+        const review = page.getByRole("region", { name: "Review changes" });
+        await review.getByText(/Offline commands at revision/).press("Enter");
+        await expect(
+          review.getByText("npm test", { exact: true }),
+        ).toBeVisible();
+        await expect(
+          review.getByRole("region", { name: "Command result" }),
+        ).toContainText("Failed · Exit 1");
+        await expect(review.getByText("npm run format")).toHaveCount(0);
+        await expect(review.getByText(/Exit 7/)).toHaveCount(0);
+        const results = history.getByRole("region", { name: "Command result" });
         await expect(results.nth(1)).toContainText(
           "Captured for possible import · src/code.ts, temp.ts",
         );
@@ -908,6 +921,9 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
         await expect(
           page.getByRole("link", { name: "Open pull request #42" }),
         ).toHaveAttribute("href", "/team/project/pull/42");
+        await expect(
+          page.getByRole("link", { name: "View pull request checks" }),
+        ).toHaveAttribute("href", "/team/project/pull/42/checks");
         expect(checks).toBe(1);
         expect(writes).toBe(scenario === "publish" ? 1 : 2);
         await expect(page.getByLabel("Follow-up")).toHaveCount(0);
@@ -951,7 +967,11 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
     },
   );
 
-async function previewSession(page: Page, browserPreview = false) {
+async function previewSession(
+  page: Page,
+  browserPreview = false,
+  commands?: AgentEvent[],
+) {
   const { root, session, lifecycle } = await setup(page);
   const usage = { input: 410, output: 125, microusd: 32 };
   const command = "npm test";
@@ -982,6 +1002,12 @@ async function previewSession(page: Page, browserPreview = false) {
     },
     { seq: 5, type: "completed" },
   ];
+  const available = profiles(true);
+  if (commands) {
+    events.splice(1, 2, ...commands);
+    events.forEach((event, i) => (event.seq = i + 1));
+    if (!commands.length) available[0].tools = ["read_file", "edit_files"];
+  }
   const now = Date.now();
   const detail: AgentSessionView = {
     session_id: session,
@@ -996,7 +1022,7 @@ async function previewSession(page: Page, browserPreview = false) {
       issue_version: null,
     },
     title: "Project filters",
-    revision: 5,
+    revision: events.length,
     last_seq: events.length,
     usage,
     resumable: false,
@@ -1024,7 +1050,7 @@ async function previewSession(page: Page, browserPreview = false) {
       const url = new URL(route.request().url());
       const path = url.pathname.slice(root.length);
       const json = (data: unknown) => route.fulfill({ json: data });
-      if (path === "/capabilities") return json({ profiles: profiles(true) });
+      if (path === "/capabilities") return json({ profiles: available });
       if (path === "/sessions") return json([detail]);
       if (path === "/sessions/" + session) {
         reads++;
@@ -1034,7 +1060,7 @@ async function previewSession(page: Page, browserPreview = false) {
         return json({ events, next: events.length, last_seq: events.length });
       if (path.endsWith("/changes"))
         return json({
-          revision: 5,
+          revision: events.length,
           workspace_revision: 1,
           browser_preview: browserPreview,
           digest: "reviewed",
@@ -1071,6 +1097,79 @@ async function previewSession(page: Page, browserPreview = false) {
     },
   };
 }
+
+test("mobile review separates command refusals, capacity, timeouts and unknown exits", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 740 });
+  const usage = { input: 80, output: 20, microusd: 8 };
+  const call = { type: "command_call", revision: 1, usage, seq: 0 } as const;
+  const receipt = {
+    type: "command_result",
+    revision: 1,
+    exit: null,
+    outputs: [],
+    output: null,
+    timeout: false,
+    truncated: false,
+    omitted: null,
+    seq: 0,
+  } satisfies AgentEvent;
+  const fixture = await previewSession(page, false, [
+    { ...call, command: "npm run build" },
+    {
+      type: "tool_result",
+      seq: 0,
+      omitted: "invalid_output_paths",
+      sources: [],
+      truncated: false,
+    },
+    { ...call, command: "npm run lint" },
+    { ...receipt, omitted: "sandbox_capacity" },
+    { ...call, command: "npm test" },
+    { type: "interrupted", seq: 0, reason: "worker" },
+    { type: "resumed", seq: 0, request_id: crypto.randomUUID() },
+    { ...receipt, omitted: "command_unknown" },
+    { ...call, command: "npm run check" },
+    {
+      ...receipt,
+      exit: 0,
+      timeout: true,
+      truncated: true,
+      output: "<img src='https://image.invalid/result'>",
+    },
+  ]);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  await expect(history.getByText(/failed or unconfirmed/)).toHaveCount(1);
+  await expect(history.getByText(/2 failed or unconfirmed/)).toBeVisible();
+  await page.getByRole("button", { name: "Review changes (1)" }).click();
+  const review = page.getByRole("region", { name: "Review changes" });
+  const summary = review.getByText(/Offline commands at revision/);
+  await expect(summary).toContainText(
+    "Skipped, Unavailable, No confirmed exit, Timed out",
+  );
+  await summary.click();
+  await expect(
+    review.getByText("Skipped · The requested output paths were invalid."),
+  ).toBeVisible();
+  const results = review.getByRole("region", { name: "Command result" });
+  await expect(results).toHaveCount(3);
+  await expect(results.nth(0)).toContainText("Unavailable");
+  await expect(results.nth(1)).toContainText("No confirmed exit");
+  await expect(review.getByText("npm test", { exact: true })).toBeVisible();
+  await expect(results.nth(2)).toContainText("Timed out");
+  await expect(results.nth(2)).toContainText("Truncated");
+  await expect(results.nth(2)).toContainText("<img src=");
+  await expect(results.nth(2).locator("img")).toHaveCount(0);
+  expect(fixture.external).toEqual([]);
+});
+
+test("review explains when offline commands are disabled", async ({ page }) => {
+  await previewSession(page, false, []);
+  await expect(
+    page.getByText("Offline commands are unavailable for this profile."),
+  ).toBeVisible();
+});
 
 test("idle deadlines remove the private review and list title without polling", async ({
   page,
@@ -1246,7 +1345,7 @@ test("review and conversation scroll independently and keep a mobile draft", asy
   await history.evaluate((el) => (el.scrollTop = 0));
   await expect(page.getByText(/Tool activity/)).toBeInViewport();
   await page.getByText(/Tool activity/).click();
-  await expect(page.getByText("npm test", { exact: true })).toBeHidden();
+  await expect(history.getByText("npm test", { exact: true })).toBeHidden();
   expect((await draft.boundingBox())!.y).toBe(y);
   const limits = page.locator("summary").filter({ hasText: "Limits" });
   await limits.click();

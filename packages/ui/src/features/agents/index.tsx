@@ -574,6 +574,7 @@ export default function Agents({
       csrf={csrf}
       detail={detail}
       changes={saved}
+      commandsAvailable={profile.tools.includes("run_command")}
       events={events}
       issueBlocked={issue.blocked && !saved.request_id}
       reload={() => {

@@ -664,15 +664,22 @@ private datasets and unrelated code out of the trial repository.
 2. Check that the profile advertises `run_command` and `import_files`. Choose **Develop**.
    Ask the agent to reproduce a failing test, fix the file with `edit_files`
    and repeat the test. Ask mode never exposes the command tool.
-3. Compare the `command_call` and `command_result` events. Each result
-   identifies the workspace revision. Check exit, timeout, truncation and
-   omissions. A null exit means no confirmed command exit. The UI marks
-   results from older revisions as outdated after a `workspace` event.
-   A guest exit is advisory and does not satisfy branch checks.
+3. In **Review changes**, expand **Offline commands** to compare each
+   command with its exit, timeout, output and omissions for this workspace
+   revision. Older results stay in the conversation marked **Outdated**.
+   **Skipped** means validation or checkout refused the command.
+   **Unavailable** indicates a capacity limit. A profile without command
+   support shows a separate notice.
 4. If Crab reports `command_unknown`, inspect the saved command before
    choosing **Resume from checkpoint**. The command may have run. Crab pauses the session
    and records the missing outcome. Resuming lets Pi make another decision,
    which could include requesting another command.
+5. After publication, choose **View pull request checks**. A guest exit
+   is advisory and does not satisfy branch checks.
+
+API clients can compare `command_call` and `command_result` by workspace
+revision. A null exit means no confirmed exit. A validation refusal before
+dispatch appears as a `tool_result` with an omission reason.
 
 Commands accept one shell line of up to 2,048 bytes. A fresh offline
 guest receives the pinned commit and acknowledged edits for each command.

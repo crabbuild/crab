@@ -5,6 +5,7 @@ import type { RootContent } from "mdast";
 import type { AgentEvent } from "@/lib/contracts";
 import { Link } from "@/components/navigation/link";
 import { FileText, Search, CheckCircle2, LoaderCircle } from "lucide-react";
+import { CommandResult, commandFailed } from "./commands";
 
 const parser = unified().use(remarkParse);
 
@@ -80,13 +81,6 @@ const failures = {
     "The sandbox was retired without a confirmed result. Resume to let the agent try again in a fresh workspace.",
   access_changed: "Authorization changed during this turn.",
 };
-
-export function commandStatus(
-  event: Extract<AgentEvent, { type: "command_result" }>,
-) {
-  if (event.timeout) return "Timed out";
-  return event.exit == null ? "No confirmed exit" : "Exit " + event.exit;
-}
 
 function Message({
   event,
@@ -166,55 +160,7 @@ function Message({
         </div>
       );
     case "command_result":
-      return (
-        <section
-          className="min-w-0 space-y-2 text-xs"
-          aria-label="Command result"
-        >
-          <p className="flex flex-wrap items-center gap-2">
-            <span
-              className={
-                event.exit === 0 && !event.timeout
-                  ? "font-medium"
-                  : "text-destructive"
-              }
-            >
-              {commandStatus(event)}
-            </span>
-            <span className="text-muted-foreground">
-              Revision {event.revision} · Untrusted output
-            </span>
-            {event.truncated && <span>Truncated</span>}
-          </p>
-          {event.output && (
-            <pre
-              dir="ltr"
-              className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 [overflow-wrap:anywhere]"
-            >
-              <code>{event.output}</code>
-            </pre>
-          )}
-          {event.outputs.length > 0 && (
-            <p className="[overflow-wrap:anywhere]">
-              Captured for possible import · {event.outputs.join(", ")}
-            </p>
-          )}
-          {event.omitted && (
-            <p>
-              {event.omitted === "capture_refused"
-                ? "No files captured. One or more outputs were missing, unsafe or too large."
-                : event.omitted === "capture_limit"
-                  ? "No files captured. The conversation has too little space left."
-                  : event.omitted.replaceAll("_", " ")}
-            </p>
-          )}
-          {event.revision < revision && (
-            <p className="font-medium">
-              Outdated result. The workspace changed after this command.
-            </p>
-          )}
-        </section>
-      );
+      return <CommandResult event={event} revision={revision} />;
     case "tool_call":
       return (
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -343,7 +289,7 @@ export function Transcript({
       (e) => e.type === "tool_call" || e.type === "command_call",
     ).length;
     const failures = group.filter(
-      (e) => e.type === "command_result" && e.exit !== 0,
+      (e) => e.type === "command_result" && commandFailed(e),
     ).length;
     items.push(
       <details

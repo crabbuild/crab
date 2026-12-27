@@ -12,7 +12,7 @@ import type {
 } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
-import { commandStatus } from "./messages";
+import { CommandReview } from "./commands";
 import { Preview } from "./preview";
 
 function Change({ file }: { file: AgentFile }) {
@@ -58,6 +58,7 @@ export function Review({
   detail,
   changes,
   events,
+  commandsAvailable,
   issueBlocked,
   reload,
   reconnect,
@@ -68,6 +69,7 @@ export function Review({
   detail: AgentSessionView;
   changes: AgentChanges;
   events: AgentEvent[];
+  commandsAvailable: boolean;
   issueBlocked: boolean;
   reload: () => void;
   reconnect: () => void;
@@ -82,10 +84,6 @@ export function Review({
   );
   const { proposal, request_id, commit, pull, revision, digest } = changes;
   const stale = changes.current_head !== detail.source.commit;
-  const results = events
-    .filter((event) => event.type === "command_result")
-    .filter((event) => event.revision === changes.workspace_revision)
-    .map(commandStatus);
   // A reply can disappear before the approval is even visible in /changes.
   // Retain just the request ID. The server owns the frozen proposal and the
   // two external identities once it accepts an approval from any tab.
@@ -246,6 +244,11 @@ export function Review({
           {changes.files.map((file) => (
             <Change file={file} key={file.path} />
           ))}
+          <CommandReview
+            events={events}
+            revision={changes.workspace_revision}
+            available={commandsAvailable}
+          />
           {proposal && (
             <div className="grid gap-2 rounded-lg border p-4">
               <h3 className="font-semibold">Draft pull request</h3>
@@ -255,14 +258,6 @@ export function Review({
               <p>Commit message · {proposal.message}</p>
               <strong>{proposal.title}</strong>
               <p className="whitespace-pre-wrap">{proposal.body}</p>
-              <p>
-                {results.length
-                  ? "Offline commands at revision " +
-                    changes.workspace_revision +
-                    " · " +
-                    results.join(", ")
-                  : "No command results for this revision."}
-              </p>
               <p>Run independent checks before merging.</p>
               {commit && (
                 <Link
@@ -273,12 +268,24 @@ export function Review({
                 </Link>
               )}
               {pull ? (
-                <Link
-                  className="underline"
-                  href={repoHref(repo, { view: "pulls", pull: String(pull) })}
-                >
-                  Open pull request #{pull}
-                </Link>
+                <div className="flex flex-wrap gap-x-4 gap-y-2">
+                  <Link
+                    className="underline"
+                    href={repoHref(repo, { view: "pulls", pull: String(pull) })}
+                  >
+                    Open pull request #{pull}
+                  </Link>
+                  <Link
+                    className="underline"
+                    href={repoHref(repo, {
+                      view: "pulls",
+                      pull: String(pull),
+                      pull_tab: "checks",
+                    })}
+                  >
+                    View pull request checks
+                  </Link>
+                </div>
               ) : stale && !pending ? (
                 <p role="alert">
                   The base changed. Start a new conversation to review the
