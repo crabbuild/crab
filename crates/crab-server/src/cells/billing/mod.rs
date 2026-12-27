@@ -19,6 +19,7 @@ pub(crate) mod collection;
 pub(crate) mod custody;
 pub(crate) mod delivery_review;
 mod egress;
+pub(crate) mod history;
 pub(crate) mod ledger;
 pub(crate) mod lfs;
 pub(crate) mod lifecycle;
@@ -133,6 +134,17 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
         context.install_schema(include_str!("roots.sql"))?;
         context.install_schema(include_str!("payload.sql"))?;
     }
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_history_jobs'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("history.sql"))?;
+    }
     Ok(())
 }
 
@@ -241,6 +253,9 @@ pub(in crate::cells) fn dispatch_read(
         payload::Pending::ID => invoke_read::<payload::Pending>(context, input),
         payload::Clocks::ID => invoke_read::<payload::Clocks>(context, input),
         payload::Heads::ID => invoke_read::<payload::Heads>(context, input),
+        history::Imported::ID => invoke_read::<history::Imported>(context, input),
+        history::Lookup::ID => invoke_read::<history::Lookup>(context, input),
+        history::Applied::ID => invoke_read::<history::Applied>(context, input),
         publication::Imported::ID => invoke_read::<publication::Imported>(context, input),
         publication::Manifest::ID => invoke_read::<publication::Manifest>(context, input),
         publication::Contents::ID => invoke_read::<publication::Contents>(context, input),
@@ -333,6 +348,8 @@ pub(in crate::cells) fn dispatch_mutation(
         payload::Import::ID => invoke_mutation::<payload::Import>(context, input),
         assets::Fork::ID => invoke_mutation::<assets::Fork>(context, input),
         payload::SaveHeads::ID => invoke_mutation::<payload::SaveHeads>(context, input),
+        history::Update::ID => invoke_mutation::<history::Update>(context, input),
+        history::Mark::ID => invoke_mutation::<history::Mark>(context, input),
         publication::Stage::ID => invoke_mutation::<publication::Stage>(context, input),
         publication::Seal::ID => invoke_mutation::<publication::Seal>(context, input),
         publication::Record::ID => invoke_mutation::<publication::Record>(context, input),

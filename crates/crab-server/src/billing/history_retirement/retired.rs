@@ -25,22 +25,33 @@ impl Billing {
         cancel: &CancellationToken,
     ) -> Result<Candidates, Error> {
         let layout = &repository.layout;
-        let context = query_as::<_, (Uuid, i64, String, Vec<Uuid>)>(include_str!("retired.sql"))
+        use crate::cells::billing::history::{Find, Lookup};
+        let prior = self
+            .read::<Lookup>((repository.id, Find::Before(job.to_owned())))
+            .await?
+            .filter(|r| r.reclamation.is_some())
+            .ok_or(Error::Reconcile)?
+            .job;
+        if prior.placement != placement(repository)? {
+            return Err(Error::Reconcile);
+        }
+        let context = query_as::<_, (Uuid, i64, Vec<Uuid>)>(include_str!("retired.sql"))
             .bind(repository.id)
             .bind(placement(repository)?)
-            .bind(job)
+            .bind(prior.organization)
             .bind(repository.owning_organization().ok_or(Error::Reconcile)?)
             .bind(i64::from(repository.ownership_epoch))
+            .bind(prior.epoch)
             .fetch_optional(&self.pool)
             .await?;
         let mut candidates = Candidates::default();
         let scope = crate::billing::capacity::target(repository)?;
         let mut xet = Vec::new();
-        let Some((baseline, through, digest, later)) = context else {
+        let Some((baseline, through, later)) = context else {
             return Ok(candidates);
         };
         let step = self
-            .read::<crate::cells::billing::payload::AppliedRoot>((baseline, digest, through))
+            .read::<crate::cells::billing::payload::AppliedRoot>((baseline, prior.retired, through))
             .await?
             .ok_or(Error::Reconcile)?;
         let mut scopes: Vec<_> = later.into_iter().map(|id| (id, -1)).collect();

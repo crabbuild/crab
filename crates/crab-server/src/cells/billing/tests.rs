@@ -1633,3 +1633,78 @@ async fn replay_publishes_heads_and_objects_together_and_preserves_missing_clock
     assert_eq!(clocks[0].observed_at_ms, None);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_sweep_rechecks_grace_and_rejects_a_replaced_fence() {
+    use history::{Change, Find, Job, Lookup, Record, Update};
+    let runtime = start().await;
+    let client = &runtime.client;
+    let address = Address::Billing;
+    client.initialize(address).await.unwrap();
+    let repository = Uuid::now_v7();
+    let organization = Uuid::now_v7();
+    let before = "a".repeat(64);
+    let change = async |input| {
+        client
+            .command::<Update>(address, identity(), (repository, input))
+            .await
+            .unwrap()
+            .output
+    };
+    let applied = || Record {
+        job: Job {
+            organization,
+            epoch: 1,
+            placement: 1,
+            before: before.clone(),
+            fence: "b".repeat(64),
+            expires_at: 1,
+            keep_last: 1,
+            entered: "c".repeat(64),
+            retired: "d".repeat(64),
+            released: "e".repeat(64),
+        },
+        created_us: 1,
+        state: "applied".into(),
+        pruned_ms: None,
+        reclamation: None,
+        finished_ms: None,
+        retry_ms: 0,
+        reclaimed_ms: None,
+    };
+    assert!(change(Change::Import(applied())).await);
+    assert!(change(Change::Import(applied())).await);
+    assert!(change(Change::Prune(before.clone())).await);
+    assert!(!change(Change::Import(applied())).await);
+    let enter = "f".repeat(64);
+    let plan = || {
+        Change::Plan(
+            1,
+            before.clone(),
+            serde_json::json!({"entered": enter, "organization":organization, "epoch":1})
+                .to_string(),
+        )
+    };
+    assert!(!change(plan()).await);
+    assert!(change(Change::Age).await);
+    assert!(change(plan()).await);
+    let scope = physical::Target {
+        repository,
+        organization,
+        generation: 1,
+        epoch: 1,
+    };
+    let stale = "0".repeat(64);
+    assert!(!change(Change::Finish(before.clone(), stale.clone())).await);
+    assert!(change(Change::Finish(before.clone(), enter.clone())).await);
+    assert!(!change(Change::Release(scope, before.clone(), stale)).await);
+    assert!(change(Change::Release(scope, before.clone(), enter)).await);
+    let latest = client
+        .query::<Lookup>(address, None, (repository, Find::Latest))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(latest.reclaimed_ms.is_some() && latest.reclamation.is_none());
+    runtime.shutdown().await.unwrap();
+}

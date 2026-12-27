@@ -1,9 +1,10 @@
+use crate::cells::billing::history;
 use crab_coordination::{CoordinationError, DEFAULT_GC_FENCE_TTL, GcFenceHeartbeat, GcFenceLease};
 use crab_metadata::capsule_protocol::{
     HistorySegmentPointer, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, RootRecord,
     load_history_chain, prune_retained_browse_indexes, prune_retained_capsule_sources,
 };
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
+use sqlx_core::query_scalar::query_scalar;
 use tokio_util::sync::CancellationToken;
 
 use super::{Billing, Error, Repository, Server, application, root, settings, verify_placement};
@@ -19,16 +20,11 @@ impl Billing {
             return Ok(());
         }
         let placement = crate::billing::root_transitions::placement(repository)?;
-        let pending: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_history_retirements
-             WHERE repository=$1 AND placement_generation=$2
-               AND state='applied' AND captures_pruned_at IS NULL)",
-        )
-        .bind(repository.id)
-        .bind(placement)
-        .fetch_one(&self.pool)
-        .await?;
-        if !pending {
+        if self
+            .read::<history::Lookup>((repository.id, history::Find::Prune(placement)))
+            .await?
+            .is_none()
+        {
             return Ok(());
         }
         let layout = &repository.layout;
@@ -50,7 +46,10 @@ impl Billing {
         let admission = &lease;
         let result = settings::with_ownership_lease(server, repository, |ownership| async move {
             let admitted = || async {
-                admission.read_retention_time().await.map_err(Error::HistoryCleanupLease)?;
+                admission
+                    .read_retention_time()
+                    .await
+                    .map_err(Error::HistoryCleanupLease)?;
                 if cleanup.is_cancelled() || ownership.is_cancelled() {
                     return Err(Error::PayloadRead(crab_read::ReadError::Cancelled));
                 }
@@ -59,26 +58,54 @@ impl Billing {
             async {
                 verify_placement(server, repository).await?;
                 let live = root(repository).await?;
-                let job:Option<(String,String,uuid::Uuid,i64)>=query_as(
-                    "SELECT job.before_digest,job.retired_digest,job.organization,job.ownership_epoch
-                     FROM crab_billing_history_retirements job
-                     WHERE job.repository=$1 AND job.placement_generation=$2 AND job.state='applied'
-                       AND job.captures_pruned_at IS NULL
-                       AND EXISTS (SELECT 1 FROM crab_billing_payload_baselines b
+                let Some(record) = self
+                    .read::<history::Lookup>((repository.id, history::Find::Prune(placement)))
+                    .await?
+                else {
+                    return Ok(());
+                };
+                let active: bool = query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM crab_billing_payload_baselines b
                            WHERE b.repository=$1 AND b.placement_generation=$2 AND b.organization=$3
                              AND b.ownership_epoch=$4 AND b.retirement_event IS NULL
-                             AND b.completed_at IS NOT NULL AND b.projected_root_digest=$5)
-                     ORDER BY job.created_at,job.before_digest LIMIT 1",
+                             AND b.completed_at IS NOT NULL AND b.projected_root_digest=$5)",
                 )
-                .bind(repository.id).bind(placement).bind(repository.owning_organization())
-                .bind(i64::from(repository.ownership_epoch)).bind(live.record().digest())
-                .fetch_optional(&self.pool).await?;
-                let Some((before,retired_digest,organization,epoch))=job else{return Ok(())};
-                let scope=crate::cells::billing::physical::Target{repository:repository.id,organization,epoch,generation:placement};
-                use crate::cells::billing::roots::{Lookup,Find};
-                let Some(receipt)=self.read::<Lookup>((scope,Find::After(retired_digest.clone()))).await?.filter(|r|r.observation.is_some()) else{return Ok(())};
-                let retired_record=self.root_bytes(repository.id,&retired_digest,receipt.proposal.after_size).await?;
-                let retired = RootRecord::decode(retired_record.into()).map_err(Error::PublicationRecord)?;
+                .bind(repository.id)
+                .bind(placement)
+                .bind(repository.owning_organization())
+                .bind(i64::from(repository.ownership_epoch))
+                .bind(live.record().digest())
+                .fetch_one(&self.pool)
+                .await?;
+                if !active {
+                    return Ok(());
+                }
+                let super::Job {
+                    before,
+                    retired: retired_digest,
+                    organization,
+                    epoch,
+                    ..
+                } = record.job;
+                let scope = crate::cells::billing::physical::Target {
+                    repository: repository.id,
+                    organization,
+                    epoch,
+                    generation: placement,
+                };
+                use crate::cells::billing::roots::{Find, Lookup};
+                let Some(receipt) = self
+                    .read::<Lookup>((scope, Find::After(retired_digest.clone())))
+                    .await?
+                    .filter(|r| r.observation.is_some())
+                else {
+                    return Ok(());
+                };
+                let retired_record = self
+                    .root_bytes(repository.id, &retired_digest, receipt.proposal.after_size)
+                    .await?;
+                let retired =
+                    RootRecord::decode(retired_record.into()).map_err(Error::PublicationRecord)?;
                 if retired.digest() != retired_digest
                     || retired.root().repository_id() != live.record().root().repository_id()
                 {
@@ -94,16 +121,22 @@ impl Billing {
                     return Ok(());
                 }
                 admitted().await?;
-                prune_retained_browse_indexes(layout, floor).await.map_err(Error::PublicationRecord)?;
+                prune_retained_browse_indexes(layout, floor)
+                    .await
+                    .map_err(Error::PublicationRecord)?;
                 admitted().await?;
-                prune_retained_capsule_sources(layout, floor).await.map_err(Error::PublicationRecord)?;
+                prune_retained_capsule_sources(layout, floor)
+                    .await
+                    .map_err(Error::PublicationRecord)?;
                 admitted().await?;
-                query("UPDATE crab_billing_history_retirements SET captures_pruned_at=clock_timestamp()
-                       WHERE repository=$1 AND before_digest=$2 AND captures_pruned_at IS NULL")
-                    .bind(repository.id).bind(before).execute(&self.pool).await?;
+                self.change_history(repository.id, history::Change::Prune(before))
+                    .await?;
                 Ok(())
-            }.await.map_err(application)
-        }).await;
+            }
+            .await
+            .map_err(application)
+        })
+        .await;
         heartbeat.stop().await;
         let released = lease.release().await;
         result.map_err(|error| Error::RootMutation(Box::new(error)))?;

@@ -18,7 +18,7 @@ impl Read for Startup {
     type Output = Option<Merchant>;
 
     fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
-        let rows=ctx.query("SELECT merchant,checkout_ready AND service_ready AND meter_ready AND inventory_ready AND traffic_ready
+        let rows=ctx.query("SELECT merchant,checkout_ready AND service_ready AND meter_ready AND inventory_ready AND history_ready AND traffic_ready
             FROM billing_import WHERE singleton=1",&[])?;
         match rows.rows.first().map(Vec::as_slice) {
             None => Ok(None),

@@ -956,11 +956,12 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 Keep PostgreSQL configured and back up both stores together. The
 [Billing Cell](../src/cells/billing/mod.rs) checks its Stripe merchant on
 startup and skips completed imports. PostgreSQL still coordinates repository
-baselines, ownership changes, the catalog cursor and history retirement jobs.
+baselines, ownership changes and the catalog cursor.
 Activation, provisional estimates and storage reviews still use that metadata.
 
 Cellar now stores [Git publication evidence](../src/cells/billing/publication.rs),
 [checkpoint transitions](../src/cells/billing/roots.rs),
+[history retirement jobs and sweep fences](../src/cells/billing/history.rs),
 [Git, LFS and Xet inventory](../src/cells/billing/payload.rs) and
 [asset references](../src/cells/billing/assets.rs). An inventory step exposes
 its ref changes and object intervals together. Recovery can retry that step

@@ -1,5 +1,6 @@
 use std::{future::Future, pin::Pin};
 
+use crate::cells::billing::history;
 use axum::http::header;
 use crab_metadata::capsule_protocol::{
     GcFence, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, RootRecord, RootSnapshot,
@@ -210,12 +211,11 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     ));
     assert!(lfs.head(pending).await.is_ok());
     assert_eq!(expiry_due().await.unwrap(), None);
-    let jobs: i64 =
-        query_scalar("SELECT count(*) FROM crab_billing_history_retirements WHERE repository=$1")
-            .bind(id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let jobs = billing
+        .read::<history::Lookup>((id, history::Find::Latest))
+        .await
+        .unwrap();
+    assert!(jobs.is_none());
     let baselines: Vec<Uuid> =
         query_scalar("SELECT id FROM crab_billing_payload_baselines WHERE repository=$1")
             .bind(id)
@@ -232,8 +232,7 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
             .filter(|r| r.metadata.family == "lfs")
             .count();
     }
-    let counts = (jobs, lfs_count);
-    assert_eq!(counts, (0, 0));
+    assert_eq!(lfs_count, 0);
     assert_eq!(
         load_root(layout).await.unwrap().record().digest(),
         position.0.unwrap()
@@ -428,22 +427,19 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
         .await
         .unwrap();
     let retirement_finished = clock().await;
-    let (entered, retired, released, retirement_state, captures_pruned): (
-        String,
-        String,
-        String,
-        String,
-        bool,
-    ) = query_as(
-        "SELECT entered_digest,retired_digest,released_digest,state,captures_pruned_at IS NOT NULL
-         FROM crab_billing_history_retirements WHERE repository=$1",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert_eq!(retirement_state, "applied");
-    assert!(captures_pruned);
+    let row = billing
+        .read::<history::Lookup>((id, history::Find::Latest))
+        .await
+        .unwrap()
+        .unwrap();
+    let history::Job {
+        entered,
+        retired,
+        released,
+        ..
+    } = row.job;
+    assert_eq!(row.state, "applied");
+    assert!(row.pruned_ms.is_some());
     layout
         .store()
         .head(&layout.capsule_source_floor_path())
@@ -680,18 +676,28 @@ async fn reclaim_retired_history(
     );
     // Age the fixture's capture acknowledgement without changing any of the
     // provider receipts checked below.
-    query("UPDATE crab_billing_history_retirements SET captures_pruned_at=clock_timestamp()-interval '2 days'
-           WHERE repository=$1 AND captures_pruned_at IS NOT NULL")
-        .bind(repository.id).execute(&billing.pool).await.unwrap();
+    assert!(
+        crate::billing::write::<history::Update>(
+            &billing.cells,
+            (repository.id, history::Change::Age)
+        )
+        .await
+        .unwrap()
+        .output
+    );
     assert!(
         billing
             .queue_history_sweep(&harness.server, repository, cancel)
             .await
             .unwrap()
     );
-    let scheduled: String = query_scalar(
-        "SELECT reclamation::text FROM crab_billing_history_retirements WHERE repository=$1 AND reclamation IS NOT NULL",
-    ).bind(repository.id).fetch_one(&billing.pool).await.unwrap();
+    let scheduled = billing
+        .read::<history::Lookup>((repository.id, history::Find::Busy))
+        .await
+        .unwrap()
+        .unwrap()
+        .reclamation
+        .unwrap();
     let scheduled: Value = serde_json::from_str(&scheduled).unwrap();
     let fence: GcFence = serde_json::from_value(scheduled["fence"].clone()).unwrap();
     let interrupted =
@@ -725,15 +731,12 @@ async fn reclaim_retired_history(
         .resume_aged_history_sweep_fixture(&harness.server, repository, cancel)
         .await
         .unwrap();
-    let complete: bool = query_scalar(
-        "SELECT reclaimed_at IS NOT NULL AND reclamation IS NULL
-         FROM crab_billing_history_retirements WHERE repository=$1",
-    )
-    .bind(repository.id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert!(complete);
+    let row = billing
+        .read::<history::Lookup>((repository.id, history::Find::Latest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.reclaimed_ms.is_some() && row.reclamation.is_none());
     assert!(matches!(
         store.head(retired_path).await,
         Err(crab_storage::StorageError::NotFound { .. })

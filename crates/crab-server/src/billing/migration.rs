@@ -153,7 +153,18 @@ impl Billing {
         if !queue.meter_ready {
             self.import_meter().await?;
         }
-        self.import_inventory().await?;
+        use crate::cells::billing::{history, publication};
+        let inventory = self.read::<publication::Imported>(()).await?;
+        let jobs = self.read::<history::Imported>(()).await?;
+        if !inventory {
+            self.import_inventory().await?;
+        }
+        if !jobs {
+            self.import_history().await?;
+        }
+        if !inventory || !jobs {
+            write::<publication::FinishImport>(&self.cells, ()).await?;
+        }
         if queue.imported {
             return Ok(());
         }
@@ -381,9 +392,6 @@ impl Billing {
     async fn import_inventory(&self) -> Result<(), Error> {
         use crate::cells::billing::publication as git;
         use sqlx_core::row::Row;
-        if self.read::<git::Imported>(()).await? {
-            return Ok(());
-        }
         // Old writers are drained at cutover. Replaying an interrupted copy
         // must compare every part and must not replace a newer observation.
         let mut frontiers=query("SELECT repository,activation,organization,ownership_epoch,placement_generation,
@@ -550,7 +558,33 @@ impl Billing {
             self.prepare_root(receipt, before, after).await?;
         }
         self.import_payloads().await?;
-        write::<git::FinishImport>(&self.cells, ()).await?;
+        Ok(())
+    }
+
+    async fn import_history(&self) -> Result<(), Error> {
+        use crate::cells::billing::history;
+        // Round the old grace and retry boundaries up to a Cellar millisecond.
+        // A resumed sweep must never reclaim bytes earlier than its old deadline.
+        let mut jobs=query_as::<_,(Uuid,String)>("SELECT repository,json_build_object(
+            'job',json_build_object('organization',organization,'epoch',ownership_epoch,'placement',placement_generation,
+                'before',before_digest,'fence',fence_id,'expires_at',expires_at,'keep_last',keep_last,'entered',entered_digest,
+                'retired',retired_digest,'released',released_digest),
+            'created_us',(extract(epoch FROM created_at)*1000000)::bigint,'state',state,
+            'pruned_ms',ceil(extract(epoch FROM captures_pruned_at)*1000)::bigint,'reclamation',reclamation::text,
+            'finished_ms',ceil(extract(epoch FROM sweep_finished_at)*1000)::bigint,
+            'retry_ms',CASE WHEN isfinite(reclaim_retry_at) THEN ceil(extract(epoch FROM reclaim_retry_at)*1000)::bigint
+                WHEN reclaim_retry_at>now() THEN 9223372036854775807 ELSE 0 END,
+            'reclaimed_ms',ceil(extract(epoch FROM reclaimed_at)*1000)::bigint)::text
+            FROM crab_billing_history_retirements ORDER BY repository,before_digest").fetch(&self.pool);
+        while let Some((repo, encoded)) = jobs.try_next().await? {
+            let record = serde_json::from_str(&encoded).map_err(Error::HistorySweepPlan)?;
+            if !write::<history::Update>(&self.cells, (repo, history::Change::Import(record)))
+                .await?
+                .output
+            {
+                return Err(Error::Reconcile);
+            }
+        }
         Ok(())
     }
 

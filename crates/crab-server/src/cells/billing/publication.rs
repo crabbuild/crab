@@ -279,7 +279,10 @@ impl Mutation for FinishImport {
 
     fn execute(ctx: &mut Transaction<'_>, (): ()) -> Result<MutationResult<()>> {
         if ctx
-            .query("UPDATE billing_import SET inventory_ready=1", &[])?
+            .query(
+                "UPDATE billing_import SET inventory_ready=1, history_ready=1",
+                &[],
+            )?
             .rows_affected
             != 1
         {

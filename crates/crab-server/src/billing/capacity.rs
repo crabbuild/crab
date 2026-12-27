@@ -200,7 +200,7 @@ pub(super) fn target(repo: &Repository) -> Result<Target, Error> {
     })
 }
 
-fn accepted(outcome: Outcome) -> Result<(), Error> {
+pub(super) fn accepted(outcome: Outcome) -> Result<(), Error> {
     match outcome {
         Outcome::Applied => Ok(()),
         Outcome::Limit => Err(Error::StorageLimit),

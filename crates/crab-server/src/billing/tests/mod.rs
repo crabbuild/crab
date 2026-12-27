@@ -576,20 +576,20 @@ async fn exercise_retired_payloads(
         StatusCode::NOT_FOUND
     );
 
-    let (fence_id, expires, fenced_digest, retired_digest, released_digest): (
-        String,
-        i64,
-        String,
-        String,
-        String,
-    ) = sqlx_core::query_as::query_as(
-        "SELECT fence_id, expires_at, entered_digest, retired_digest, released_digest
-         FROM crab_billing_history_retirements WHERE repository = $1",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::history::{self, Find, Lookup};
+    let history::Job {
+        fence: fence_id,
+        expires_at: expires,
+        entered: fenced_digest,
+        retired: retired_digest,
+        released: released_digest,
+        ..
+    } = billing
+        .read::<Lookup>((id, Find::Queued))
+        .await
+        .unwrap()
+        .unwrap()
+        .job;
     let observer = super::root_transitions::observer(&h.server, &repository)
         .unwrap()
         .unwrap();
@@ -820,9 +820,12 @@ async fn exercise_retired_payloads(
     })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(negotiated["objects"][0].get("actions").is_none());
     assert!(negotiated["objects"][0].get("error").is_none());
-    query("UPDATE crab_billing_history_retirements SET captures_pruned_at=clock_timestamp()-interval '2 days'
-           WHERE repository=$1 AND state='applied'")
-        .bind(id).execute(&billing.pool).await.unwrap();
+    assert!(
+        super::write::<history::Update>(&billing.cells, (id, history::Change::Age))
+            .await
+            .unwrap()
+            .output
+    );
     assert!(
         billing
             .queue_history_sweep(&h.server, &repository, &cancel)
@@ -888,8 +891,12 @@ async fn exercise_retired_payloads(
             .output,
         1
     );
-    query("UPDATE crab_billing_history_retirements SET reclaim_retry_at='-infinity' WHERE repository=$1")
-        .bind(id).execute(&billing.pool).await.unwrap();
+    assert!(
+        super::write::<history::Update>(&billing.cells, (id, history::Change::Retry))
+            .await
+            .unwrap()
+            .output
+    );
     assert!(
         billing
             .queue_history_sweep(&h.server, &repository, &cancel)
