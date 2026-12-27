@@ -1,4 +1,10 @@
-import { useId, useRef, useState, type MouseEventHandler } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MouseEventHandler,
+} from "react";
 import { ArrowUpRight, ChevronDown, ChevronUp, Link2, X } from "lucide-react";
 import { SubIssues } from "@/features/projects/discussion";
 import { CommandError, useProjectCommands } from "@/features/projects/commands";
@@ -23,6 +29,8 @@ import { useMutation } from "@/components/discussion/mutations";
 import { IssueStateControls } from "./state";
 import { IssueSummary } from "./summary";
 
+import { createPreviewCache } from "./preview-cache";
+
 const defaultWidth = 600;
 
 export function IssuePreview({
@@ -44,11 +52,13 @@ export function IssuePreview({
   onOpen: MouseEventHandler<HTMLAnchorElement>;
   onClose: (changed: boolean) => void;
 }) {
+  const [cache] = useState(createPreviewCache);
   const [index, setIndex] = useState(initial);
   const [width, setWidth] = useState(defaultWidth);
   const [changed, setChanged] = useState(false);
   const commands = useProjectCommands();
   const mutation = useMutation(csrf, repo);
+  useEffect(() => cache.clear, [cache, commands.generation]);
   const busy = commands.pending || mutation.pending;
   const initialGeneration = useRef(commands.generation);
   const hierarchyChanged = commands.generation !== initialGeneration.current;
@@ -173,6 +183,7 @@ export function IssuePreview({
           </div>
           <PreviewBody
             key={item.number}
+            cache={cache}
             repo={repo}
             csrf={csrf}
             item={item}
@@ -192,6 +203,7 @@ export function IssuePreview({
 // Read only the selected issue. Projects, timeline and watch settings stay on
 // the full page, and picker catalogs load only when editing a field.
 function PreviewBody({
+  cache,
   repo,
   csrf,
   item,
@@ -204,6 +216,7 @@ function PreviewBody({
 }: {
   repo: Repository;
   csrf: string;
+  cache: ReturnType<typeof createPreviewCache>;
   item: IssueListItem;
   href: string;
   selecting: boolean;
@@ -216,14 +229,19 @@ function PreviewBody({
   const state = useRequest<Issue | IssueTransfer>(
     endpoint(repo, path),
     repo.id,
+    cache.load,
   );
+  // A new authorized read supersedes both pending and confirmed local state.
+  const [edit, setEdit] = useState<{ base: Issue; value: Issue }>();
+  const displayed =
+    edit && edit.base === state.data ? { ...state, data: edit.value } : state;
   const [feedback, setFeedback] = useState("");
   const editable = !repo.archived && !repo.public_read_only && !selecting;
   const [showHierarchy, setShowHierarchy] = useState(false);
   const hierarchy = hierarchyChanged ? null : item.hierarchy;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere] sm:p-6">
-      <Result state={state} timingLabel="Issue preview">
+      <Result state={displayed} timingLabel="Issue preview">
         {(issue) =>
           "transfer" in issue ? (
             <p role="status">
@@ -280,17 +298,33 @@ function PreviewBody({
                   conflict={mutation.conflict}
                   withComment={false}
                   onChange={async ({ version, state: next, reason }) => {
+                    if (!state.data || "transfer" in state.data) return;
+                    const base = state.data;
+                    cache.clear();
+                    setEdit({
+                      base,
+                      value: {
+                        ...issue,
+                        state: next,
+                        state_reason:
+                          next === "open"
+                            ? "reopened"
+                            : (reason ?? "completed"),
+                      },
+                    });
                     const saved = await mutation.run<Issue>(
                       endpoint(repo, path),
                       "PATCH",
                       { version, state: next, state_reason: reason },
                     );
-                    if (!saved) return;
-                    onSaved();
-                    state.retry();
+                    // PATCH returns the complete issue at the commit receipt.
+                    // Restore the last confirmed view on conflict or transport failure.
+                    setEdit({ base, value: saved ?? issue });
+                    if (saved) onSaved();
                   }}
                   onRefresh={() => {
                     mutation.reset();
+                    cache.clear();
                     state.retry();
                   }}
                 />
@@ -307,6 +341,7 @@ function PreviewBody({
                   canAssign={editable && !mutation.pending && issue.can_assign}
                   canLabel={editable && !mutation.pending && issue.can_label}
                   onSaved={() => {
+                    cache.clear();
                     onSaved();
                     state.retry();
                   }}

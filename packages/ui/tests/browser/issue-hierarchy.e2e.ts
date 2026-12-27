@@ -317,7 +317,7 @@ test("preview follows visible issues and restores the original filtered tree", a
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect(await page.evaluate(() => window.scrollY)).toBe(scroll);
   expect(branches).toEqual([]);
-  expect(reads).toEqual([api + "/2", api + "/5", api + "/2"]);
+  expect(reads).toEqual([api + "/2", api + "/5"]);
 });
 
 test("preview can retry on mobile and open the full issue", async ({
@@ -684,4 +684,68 @@ test("table title undo submits the latest version", async ({ page }) => {
       { version: 1, title: "Verify staging" },
       { version: 2, title: "Verify deployment" },
     ]);
+});
+
+test("preview rolls back a failed close and accepts the next receipt without a GET", async ({
+  page,
+}) => {
+  await setup(page);
+  let reads = 0;
+  let edits = 0;
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    (url) => url.pathname === api + "/2",
+    async (route) => {
+      if (route.request().method() === "PATCH") {
+        edits++;
+        expect(route.request().postDataJSON().version).toBe(1);
+        if (edits === 1) {
+          await pending;
+          return route.fulfill({
+            status: 422,
+            json: { error: { message: "Close failed" } },
+          });
+        }
+      } else reads++;
+      return route.fulfill({
+        json: {
+          number: 2,
+          title: "Ship the server",
+          state: edits === 2 ? "closed" : "open",
+          version: edits === 2 ? 2 : 1,
+          body: "Ready for QA",
+          author: { name: "Alice", profile: null },
+          created_at: 1700000000000,
+          can_close: true,
+          assignees: [],
+          labels: [],
+        },
+      });
+    },
+  );
+  await page.goto(issues);
+  await page
+    .getByRole("button", { name: "Preview issue #2", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Preview issue #2" });
+  const close = dialog.getByRole("button", {
+    name: "Close issue",
+    exact: true,
+  });
+  await close.click();
+  try {
+    await expect(dialog.locator(".issue-state")).toHaveText("Closed");
+  } finally {
+    release();
+  }
+  await expect(dialog).toContainText("Close failed");
+  await expect(dialog.locator(".issue-state")).toHaveText("Open");
+  await close.click();
+  await expect(
+    dialog.getByRole("button", { name: "Reopen issue", exact: true }),
+  ).toBeEnabled();
+  expect(reads).toBe(1);
 });
