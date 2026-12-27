@@ -1040,18 +1040,18 @@ fn current_branches(repository: &git::PullGit, pull: &PullRequest) -> Option<(St
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewPull {
+pub(super) struct NewPull {
     #[serde(default)]
-    metadata: crate::cells::repository::collaboration::creation::Selection,
+    pub(super) metadata: crate::cells::repository::collaboration::creation::Selection,
     #[serde(default)]
-    draft: bool,
-    request_id: String,
-    title: String,
-    body: String,
-    base_ref: String,
-    head_ref: String,
-    head_repository: Option<Uuid>,
-    expected: Option<crate::cells::repository::collaboration::creation::Comparison>,
+    pub(super) draft: bool,
+    pub(super) request_id: String,
+    pub(super) title: String,
+    pub(super) body: String,
+    pub(super) base_ref: String,
+    pub(super) head_ref: String,
+    pub(super) head_repository: Option<Uuid>,
+    pub(super) expected: Option<crate::cells::repository::collaboration::creation::Comparison>,
 }
 
 async fn create(
@@ -1063,6 +1063,24 @@ async fn create(
     let repo = app::repository(&server, &principal, &key)?;
     let Json(input) = input?;
     let actor = app::actor(&principal)?;
+    let (number, current) = match submit(&server, &principal, &repo, input).await {
+        Err(error @ Error::CreationRejected(_)) => return Ok(super::write::rejected(error)),
+        other => other?,
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(pull_view(number, &actor, &server, &repo, &principal, current.as_ref()).await?),
+    )
+        .into_response())
+}
+
+pub(super) async fn submit(
+    server: &Arc<Server>,
+    principal: &Principal,
+    repo: &Arc<Repository>,
+    input: NewPull,
+) -> Result<(u64, Option<(String, String)>)> {
+    let actor = app::actor(principal)?;
     let title = app::title(&input.title)?;
     app::body(&input.body, false)?;
     let request_id = app::submission(&input.request_id)?;
@@ -1070,9 +1088,9 @@ async fn create(
         return Err(Error::Invalid("Base and head branches must differ"));
     }
     if let Some(fork) = input.head_repository {
-        let fork = git::fork_repository(&server, &repo, fork)?;
-        let grant = app::membership(&server, &principal, &repo).await?;
-        git::require_fork_writer(&server, &repo, &grant.principal, &fork).await?;
+        let fork = git::fork_repository(server, repo, fork)?;
+        let grant = app::membership(server, principal, repo).await?;
+        git::require_fork_writer(server, repo, &grant.principal, &fork).await?;
         if input.expected.is_none() {
             return Err(Error::Invalid(
                 "Inspect the fork comparison before opening a pull request",
@@ -1100,18 +1118,18 @@ async fn create(
         ));
     }
     let metadata =
-        super::discussion_creation::resolve(&server, &principal, &repo, input.metadata).await?;
-    let existing = storage::pull_submission(&server, &repo, &request_id).await?;
+        super::discussion_creation::resolve(server, principal, repo, input.metadata).await?;
+    let existing = storage::pull_submission(server, repo, &request_id).await?;
     let replay = existing.is_some();
     let (repository, comparison, stale) = if let Some(previous) = existing {
         // Recovery keeps the original comparison even after branch movement or
         // deletion. Git reads enrich the response; they cannot rebind its intent.
-        let repository = git::PullGit::open(&server, &repo, input.head_repository)
+        let repository = git::PullGit::open(server, repo, input.head_repository)
             .await
             .ok();
         (repository, input.expected.unwrap_or(previous), false)
     } else {
-        let repository = git::PullGit::open(&server, &repo, input.head_repository).await?;
+        let repository = git::PullGit::open(server, repo, input.head_repository).await?;
         let tips = repository.tips(&input.base_ref, &input.head_ref);
         let (comparison, stale) = if let Some(expected) = input.expected {
             let stale = tips.as_ref().is_none_or(|(base, head)| {
@@ -1154,9 +1172,9 @@ async fn create(
         && let Some(git) = &repository
     {
         code_owner_requests = codeowners::requests(
-            &server,
-            &repo,
-            &principal,
+            server,
+            repo,
+            principal,
             git,
             (&comparison.base_oid, &comparison.head_oid),
         )
@@ -1177,9 +1195,9 @@ async fn create(
         head_oid: comparison.head_oid,
     };
     let result = if replay || stale {
-        storage::create_pull(&server, &repo, input, stale, None).await
+        storage::create_pull(server, repo, input, stale, None).await
     } else {
-        create_at_comparison(&server, &principal, &repo, input).await
+        create_at_comparison(server, principal, repo, input).await
     };
     let pull = match result {
         Err(Error::CreationRejected(reason)) => {
@@ -1187,9 +1205,9 @@ async fn create(
                 reason,
                 crate::cells::repository::collaboration::creation::Failure::ExistingPull(_)
             ) {
-                app::membership(&server, &principal, &repo).await?;
+                app::membership(server, principal, repo).await?;
             }
-            return Ok(super::write::rejected(Error::CreationRejected(reason)));
+            return Err(Error::CreationRejected(reason));
         }
         other => other?,
     };
@@ -1209,26 +1227,12 @@ async fn create(
         }
     }
     if repo.organization.is_some() && !qualified(&pull.body).is_empty() {
-        crate::repository::development_references::refresh(&server, &repo, pull.number).await;
+        crate::repository::development_references::refresh(server, repo, pull.number).await;
     }
     let current = repository
         .as_ref()
         .and_then(|repository| repository.tips(&pull.base_ref, &pull.head_ref));
-    Ok((
-        StatusCode::CREATED,
-        Json(
-            pull_view(
-                pull.number,
-                &actor,
-                &server,
-                &repo,
-                &principal,
-                current.as_ref(),
-            )
-            .await?,
-        ),
-    )
-        .into_response())
+    Ok((pull.number, current))
 }
 
 async fn create_at_comparison(

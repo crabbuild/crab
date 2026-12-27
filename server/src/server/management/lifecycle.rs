@@ -3,6 +3,7 @@ use crate::cells::repository::collaboration::lifecycle::{
 };
 use crate::{
     app::{self, Error, Result},
+    cells::repository::agents::{InspectAdmission, SetDrain},
     cells::repository::issues::lifecycle::{GetIssueLifecycleStatus, PrepareIssueLifecycle},
     server::Server,
 };
@@ -15,6 +16,15 @@ use std::sync::Arc;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
+        .route(
+            "/internal/repositories/{owner}/{name}/agent-admission",
+            get(agent_admission).put(set_drain),
+        )
+        .route(
+            "/internal/repositories/{owner}/{name}/agent-state",
+            get(status::<crate::cells::repository::agents::GetState>)
+                .post(prepare::<crate::cells::repository::agents::Prepare>),
+        )
         .route(
             "/internal/repositories/{owner}/{name}/actions-state",
             get(status::<crate::cells::repository::actions::GetState>)
@@ -59,6 +69,43 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             get(submissions_status).post(prepare_submissions),
         )
         .layer(axum::extract::DefaultBodyLimit::max(1024))
+}
+
+async fn agent_admission(
+    State(server): State<Arc<Server>>,
+    Path(key): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>> {
+    let repo = server.repositories.get(&key).ok_or(Error::NotFound)?;
+    let cell = app::repository_cell(&server, &repo)?;
+    let admission = app::query_output(
+        cell.client
+            .query::<InspectAdmission>(&cell.target, None, ())
+            .await,
+    )?;
+    Ok(Json(
+        serde_json::json!({"repository": repo.id, "owner_epoch": repo.ownership_epoch, "admission": admission}),
+    ))
+}
+
+async fn set_drain(
+    State(server): State<Arc<Server>>,
+    Path(key): Path<(String, String)>,
+    Json(input): Json<SetDrain>,
+) -> Result<axum::http::StatusCode> {
+    let _permit = super::admit(&server)?;
+    let repo = server.repositories.get(&key).ok_or(Error::NotFound)?;
+    if input.repository != repo.id || input.owner_epoch != repo.ownership_epoch {
+        return Err(Error::Conflict);
+    }
+    let cell = app::repository_cell(&server, &repo)?;
+    if !app::command_output(
+        cell.client
+            .command::<SetDrain>(&cell.target, app::mutation_identity()?, input)
+            .await,
+    )? {
+        return Err(Error::Conflict);
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 async fn status<R: crate::cells::application::Read<Input = (), Output = LifecycleStatus>>(

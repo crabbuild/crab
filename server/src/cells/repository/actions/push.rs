@@ -288,6 +288,7 @@ pub(crate) enum Work {
     DeleteOutput(crate::cells::action_output::Delete),
     DeleteCache(cache::Collect),
     RemoveRoot(Box<lines::Unused>),
+    RetireAgent(crate::cells::repository::agents::Pin),
     Capture(Box<captures::Unconfirmed>),
     Schedule(Box<schedules::Due>),
     Plan(Box<Pending>),
@@ -301,6 +302,7 @@ impl Work {
     pub(crate) fn publishes_to(&self) -> Option<Uuid> {
         match self {
             Self::DeleteOutput(_) | Self::DeleteCache(_) => None,
+            Self::RetireAgent(pin) => Some(pin.key.repository),
             Self::RemoveRoot(unused) => Some(unused.root.repository),
             Self::Capture(pending) => Some(pending.binding.repository),
             Self::Schedule(due) => Some(due.binding.repository),

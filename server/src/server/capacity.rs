@@ -188,27 +188,49 @@ impl CellCapacityReport {
     pub(crate) fn measure(cells: &crate::CellsConfig) -> Result<Self> {
         let resources =
             crate::resources::local_resources(&cells.data_dir, cells.local_disk_limit_bytes)?;
-        Self::from_resources(resources, cells.local_action_slots())
+        Self::for_cells(resources, cells)
+    }
+
+    pub(crate) fn for_cells(
+        resources: crate::resources::LocalResources,
+        cells: &crate::CellsConfig,
+    ) -> Result<Self> {
+        if cells.agent_executor.is_none() {
+            return Self::from_resources(resources, cells.local_action_slots());
+        }
+        let capacity = crate::cells::ActionCapacity::agent()
+            .ok_or(crate::Error::Config("Invalid AgentSandbox capacity"))?;
+        Self::with_capacity(resources, Some(capacity))
     }
 
     pub(crate) fn from_resources(
         resources: crate::resources::LocalResources,
         actions_slots: u8,
     ) -> Result<Self> {
-        let mut server = resources;
         let actions = if actions_slots == 0 {
             None
         } else {
             let capacity = crate::cells::ActionCapacity::new(actions_slots)
                 .ok_or(crate::Error::Config("Invalid Actions capacity"))?;
+            Some(capacity)
+        };
+        Self::with_capacity(resources, actions)
+    }
+
+    fn with_capacity(
+        resources: crate::resources::LocalResources,
+        actions: Option<crate::cells::ActionCapacity>,
+    ) -> Result<Self> {
+        let mut server = resources;
+        let actions_slots = actions.map_or(0, |capacity| capacity.slots);
+        if let Some(capacity) = actions {
             if !capacity.fits_memory(resources.memory_bytes) {
                 return Err(crate::Error::Config(
-                    "Actions requires 20 GiB per memory-4 slot plus 1 GiB below the Cellule memory watermark",
+                    "Sandbox reservations must leave 1 GiB below the Cellule memory watermark",
                 ));
             }
             server.memory_bytes -= capacity.memory_bytes;
-            Some(capacity)
-        };
+        }
         let mut admission = CellRuntimeBudget::from_resources(server)?;
         admission.actions_slots = actions_slots;
         admission.actions = actions;
@@ -220,7 +242,7 @@ impl CellCapacityReport {
             && admission.max_active_cells < rows + 6 + 2 * usize::from(actions_slots)
         {
             return Err(crate::Error::Config(
-                "Actions requires more resident Cells for catalog reads and execution. Check memory and open file limits",
+                "Sandbox execution requires more resident Cells for catalog reads and execution. Check memory and open file limits",
             ));
         }
         // Cellar adds reservations to measured usage itself. Applying its

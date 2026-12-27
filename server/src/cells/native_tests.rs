@@ -36,6 +36,7 @@ async fn owner_lookups_can_overlap_64_outstanding_repository_calls() {
     let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
         sql_work: tokio::sync::mpsc::channel(1).0,
+        agent_host: None,
         publications: Default::default(),
         executor: None,
         local: application::LocalOwner::new(owner.clone()),
@@ -1412,6 +1413,7 @@ fn watch_opens(
     let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
         sql_work: tokio::sync::mpsc::channel(1).0,
+        agent_host: None,
         publications: Default::default(),
         executor: Some(executor),
         local: application::LocalOwner::new(application::OwnerNode {
@@ -2080,3 +2082,6 @@ jobs:
     assert_eq!(step["run"], "echo 1-2");
     stop(node.node).await;
 }
+
+#[path = "agent_session_tests.rs"]
+mod agent_session_tests;

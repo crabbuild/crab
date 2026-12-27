@@ -474,7 +474,7 @@ mod operations;
 mod release_notes;
 pub(crate) mod reopen;
 pub(crate) use operations::{
-    CreatePull, CreatePullWithLinks, GetPull, GetPullSubmission, ListPulls,
+    CreatePull, CreatePullWithLinks, GetPull, GetPullCreation, GetPullSubmission, ListPulls,
     RejectStalePullComparison, UpdatePull,
 };
 #[cfg(test)]

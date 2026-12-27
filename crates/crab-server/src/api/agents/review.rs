@@ -1,0 +1,396 @@
+//! Only the live browser principal may request publication. Each external owner
+//! recovers its original identity before evaluating mutable branch predicates.
+use super::workspace::{Proposal, Workspace};
+use super::*;
+use crate::{
+    api::{contents, pulls},
+    cells::{
+        agents::Change,
+        repository::{CreatePullInput, GetPullCreation, collaboration::creation::Comparison},
+    },
+};
+use crab_remote_git::OperationKind;
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct AgentFile {
+    path: String,
+    expected_blob: Option<String>,
+    mode: u32,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct AgentChanges {
+    revision: usize,
+    workspace_revision: u32,
+    browser_preview: bool,
+    digest: String,
+    branch: String,
+    current_head: Option<String>,
+    files: Vec<AgentFile>,
+    proposal: Option<Proposal>,
+    request_id: Option<Uuid>,
+    commit: Option<String>,
+    pull: Option<u64>,
+}
+
+impl Writer<'_> {
+    async fn review(&self, id: Uuid, source: &Source) -> Result<AgentChanges> {
+        let mut log = self.conversation(id, source).await?;
+        let key = self.key(id);
+        if source.capture != Some(key) {
+            return Err(Error::NotFound);
+        }
+        self.restore(id, source, &mut log).await?;
+        let mut workspace = Workspace::load(&log)?;
+        if let Some((number, _)) = source.issue
+            && let Some(proposal) = &mut workspace.proposal
+        {
+            // Include the issue reference in the preview before hashing the text.
+            proposal.body = format!("Refs #{number}\n\n{}", proposal.body);
+        }
+        let branch = format!("agents/{id}");
+        let revision = log.revision();
+        let digest = blake3::hash(&serde_json::to_vec(&(
+            "agent-review/v1",
+            key,
+            &self.actor,
+            self.repo.ownership_epoch,
+            &source.branch,
+            &source.head,
+            source.issue,
+            &source.selection,
+            &branch,
+            revision,
+            &workspace,
+        ))?)
+        .to_string();
+        let mut files = Vec::new();
+        if !workspace.files.is_empty() {
+            let server = self.server;
+            let repo = &self.repo;
+            let _permit = crate::api::read_admission::acquire_bulk(server)
+                .map_err(|_| Error::CellUnavailable)?;
+            let cancel = server.cancellation.child_token();
+            let _guard = cancel.clone().drop_guard();
+            if repo.ref_oid(&crate::git::agent_root(id)).await?.as_ref() != Some(&source.head) {
+                return Err(Error::Conflict);
+            }
+            let git = repo
+                .open_current(server, Default::default(), &cancel)
+                .await?;
+            let oid = gix_hash::ObjectId::from_hex(source.head.as_bytes())
+                .map_err(|_| Error::Conflict)?;
+            let op = git
+                .operation(OperationKind::Content, &cancel)
+                .await
+                .map_err(crate::Error::from)?;
+            let result = async {
+                let snapshot = git.snapshot_retained(oid, &op).await?;
+                for (path, file) in workspace.files {
+                    let Some(original) = workspace::base_file(&snapshot, &op, &path).await? else {
+                        return Ok(false);
+                    };
+                    if original.base.oid != file.base.oid || original.base.mode != file.base.mode {
+                        return Ok(false);
+                    }
+                    files.push(AgentFile {
+                        path,
+                        expected_blob: file.base.oid,
+                        mode: file.base.mode,
+                        before: original.text,
+                        after: file.text,
+                    });
+                }
+                Ok(true)
+            }
+            .await;
+            if !op.finish(result).await.map_err(crate::Error::from)? {
+                return Err(Error::Conflict);
+            }
+        }
+        let current_head = self.repo.ref_oid(&source.branch).await?;
+        let completed = log.status() == "completed";
+        let approved = log.approval;
+        if approved.as_ref().is_some_and(|a| a.digest != digest) {
+            return Err(Error::Conflict);
+        }
+        let profile = self.permit(id, source).await?;
+        let browser_preview = completed
+            && approved.is_none()
+            && profile
+                .execution
+                .as_ref()
+                .is_some_and(|e| e.browser_preview);
+        Ok(AgentChanges {
+            revision,
+            browser_preview,
+            workspace_revision: workspace.revision,
+            digest,
+            branch,
+            current_head,
+            files,
+            proposal: workspace.proposal.filter(|_| completed),
+            request_id: approved.as_ref().map(|a| a.request_id),
+            commit: approved.as_ref().and_then(|a| a.commit.clone()),
+            pull: approved.and_then(|a| a.pull),
+        })
+    }
+}
+
+pub(super) async fn changes(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<Json<AgentChanges>> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    writer.active(id).await?;
+    let source = writer.source(id).await?;
+    Ok(Json(writer.review(id, &source).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Approve {
+    request_id: Uuid,
+    revision: usize,
+    digest: String,
+}
+
+enum Action {
+    Check,
+    Publish,
+}
+
+pub(super) async fn check(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+    Json(input): Json<Approve>,
+) -> Result<Response> {
+    publication(server, principal, (owner, name, id), input, Action::Check).await
+}
+
+pub(super) async fn publish(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+    Json(input): Json<Approve>,
+) -> Result<Response> {
+    publication(server, principal, (owner, name, id), input, Action::Publish).await
+}
+
+async fn publication(
+    server: Arc<Server>,
+    principal: Principal,
+    (owner, name, id): (String, String, Uuid),
+    input: Approve,
+    action: Action,
+) -> Result<Response> {
+    let writer = Writer::open(&server, &principal, owner.clone(), name.clone()).await?;
+    writer.active(id).await?;
+    let source = writer.source(id).await?;
+    let review = writer.review(id, &source).await?;
+    let Approve {
+        request_id,
+        revision,
+        digest,
+    } = input;
+    if revision != review.revision
+        || review.digest != digest
+        || request_id.is_nil()
+        || review.request_id.is_some_and(|saved| saved != request_id)
+        || review.files.is_empty()
+        || (review.request_id.is_none() && review.current_head.as_ref() != Some(&source.head))
+    {
+        return Err(Error::Conflict);
+    }
+    if matches!(action, Action::Check) && review.request_id.is_none() {
+        return Ok(Json(json!({"commit":null, "pull":null})).into_response());
+    }
+    // Once approved, retries must be able to recover a committed branch or
+    // draft even if the issue subsequently changed.
+    if review.request_id.is_none()
+        && let Some((number, version)) = source.issue
+        && writer.issue(number).await?.version != version
+    {
+        return Err(Error::Conflict);
+    }
+    if review.request_id.is_none()
+        && let Some(selection @ Selection::Review { .. }) = &source.selection
+    {
+        writer
+            .feedback(&source, selection, writer.history(id).await?.deadline)
+            .await?;
+    }
+    if review.request_id.is_none()
+        && let Some((pull, base)) = source.selection.as_ref().and_then(Selection::comparison)
+    {
+        writer.verify_pull(&source, pull, base).await?;
+    }
+    let proposal = review.proposal.ok_or(Error::Conflict)?;
+    // Checking may checkpoint an existing receipt, but cannot approve a new
+    // proposal, acquire publication authority or start either external effect.
+    if matches!(action, Action::Publish) {
+        writer
+            .update(
+                id,
+                Uuid::nil(),
+                revision,
+                Change::Approve { request_id, digest },
+            )
+            .await?;
+    }
+    let approval = writer.history(id).await?.approval.ok_or(Error::Conflict)?;
+    if approval.request_id != request_id
+        || (matches!(action, Action::Publish)
+            && !writer
+                .control(id, queue::Control::Publish(request_id))
+                .await?)
+    {
+        return Err(Error::Conflict);
+    }
+    let commit = if let Some(commit) = approval.commit {
+        commit
+    } else {
+        let files = review
+            .files
+            .into_iter()
+            .map(|file| contents::UploadFileInput {
+                path_hex: crate::api::encode_hex(file.path.as_bytes()),
+                content: file.after,
+                expected_blob: file.expected_blob,
+                content_base64: None,
+                lfs: None,
+            })
+            .collect();
+        let command = contents::UploadInput {
+            request_id: approval.branch_id,
+            branch: source.branch.clone(),
+            expected_head: source.head.clone(),
+            new_branch: Some(review.branch.clone()),
+            files,
+            message: proposal.message,
+        };
+        writer.permit(id, &source).await?;
+        let result = match action {
+            Action::Check => {
+                contents::reviewed_commit(&server, &principal, &writer.repo, command).await
+            }
+            Action::Publish => Box::pin(contents::publish_reviewed(
+                server.clone(),
+                principal.clone(),
+                (owner, name),
+                command,
+            ))
+            .await
+            .map(Some),
+        };
+        let commit = match result {
+            Ok(Some(commit)) => commit,
+            Ok(None) => {
+                writer.permit(id, &source).await?;
+                return Ok(Json(json!({"commit":null, "pull":null})).into_response());
+            }
+            Err(error) => return Ok(error.into_response()),
+        };
+        writer
+            .update(
+                id,
+                Uuid::nil(),
+                revision,
+                Change::Committed {
+                    request_id,
+                    commit: commit.clone(),
+                },
+            )
+            .await?;
+        commit
+    };
+    let pull = if let Some(pull) = approval.pull {
+        pull
+    } else {
+        writer.permit(id, &source).await?;
+        let head_ref = format!("refs/heads/{}", review.branch);
+        let result = match action {
+            Action::Check => {
+                let input = CreatePullInput {
+                    draft: true,
+                    submission_id: *approval.pull_id.as_bytes(),
+                    author: (&app::actor(&principal)?).into(),
+                    metadata: Default::default(),
+                    code_owner_requests: Default::default(),
+                    title: app::title(&proposal.title)?,
+                    body: proposal.body,
+                    base_ref: source.branch.clone(),
+                    head_ref,
+                    head_repository: None,
+                    base_oid: source.head.clone(),
+                    head_oid: commit.clone(),
+                };
+                app::query_output(
+                    writer
+                        .cell
+                        .client
+                        .query::<GetPullCreation>(writer.repo.id, None, input)
+                        .await,
+                )?
+                .map_err(Error::CreationRejected)
+            }
+            Action::Publish => {
+                let draft = pulls::NewPull {
+                    draft: true,
+                    request_id: approval.pull_id.to_string(),
+                    metadata: Default::default(),
+                    title: proposal.title,
+                    body: proposal.body,
+                    base_ref: source.branch.clone(),
+                    head_ref,
+                    head_repository: None,
+                    expected: Some(Comparison {
+                        base_oid: source.head.clone(),
+                        head_oid: commit.clone(),
+                    }),
+                };
+                Box::pin(pulls::submit(&server, &principal, &writer.repo, draft))
+                    .await
+                    .map(|(number, _)| Some(number))
+            }
+        };
+        let pull = match result {
+            Ok(Some(number)) => number,
+            Ok(None) => {
+                writer.permit(id, &source).await?;
+                return Ok(Json(json!({"commit":commit, "pull":null})).into_response());
+            }
+            // A stored rejection is terminal for this submission even if the
+            // base moves back. Keep the branch and allow session retirement.
+            Err(error @ Error::CreationRejected(_)) => {
+                writer
+                    .control(id, queue::Control::Published(request_id))
+                    .await?;
+                writer.permit(id, &source).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        writer
+            .update(
+                id,
+                Uuid::nil(),
+                revision,
+                Change::Opened { request_id, pull },
+            )
+            .await?;
+        pull
+    };
+    writer
+        .control(id, queue::Control::Published(request_id))
+        .await?;
+    writer.permit(id, &source).await?;
+    Ok(Json(json!({"commit":commit,"pull":pull})).into_response())
+}

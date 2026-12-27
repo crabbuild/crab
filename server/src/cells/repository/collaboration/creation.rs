@@ -128,6 +128,22 @@ pub(in crate::cells::repository) fn rejected_comparison(
         .and_then(|saved| saved.comparison))
 }
 
+pub(in crate::cells::repository) fn prior_rejection(
+    context: &Transaction<'_>,
+    kind: SubjectKind,
+    id: [u8; 16],
+    digest: &str,
+) -> Result<Resolution> {
+    let Some(saved) = context.document::<Rejected>(&rejection_key(kind, id))? else {
+        return Ok(Resolution::Ready);
+    };
+    Ok(if saved.digest == digest {
+        Resolution::Rejected(saved.reason)
+    } else {
+        Resolution::Conflict
+    })
+}
+
 impl Input {
     pub(in crate::cells::repository) fn resolve(
         &self,
@@ -138,14 +154,10 @@ impl Input {
         comparison: Option<Comparison>,
         rejection: Option<Failure>,
     ) -> Result<Resolution> {
-        let key = rejection_key(kind, id);
         let digest = digest.to_hex().to_string();
-        if let Some(saved) = context.document::<Rejected>(&key)? {
-            return Ok(if saved.digest == digest {
-                Resolution::Rejected(saved.reason)
-            } else {
-                Resolution::Conflict
-            });
+        let prior = prior_rejection(context, kind, id, &digest)?;
+        if !matches!(prior, Resolution::Ready) {
+            return Ok(prior);
         }
         let reason = match rejection {
             Some(reason) => Some(reason),
@@ -153,7 +165,7 @@ impl Input {
         };
         if let Some(reason) = reason {
             context.put_document(
-                &key,
+                &rejection_key(kind, id),
                 &Rejected {
                     digest,
                     reason,

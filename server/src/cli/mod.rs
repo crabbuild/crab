@@ -396,6 +396,13 @@ enum CellsCommand {
         #[arg(long)]
         name: String,
     },
+    /// Prepare the private AgentSession delivery queue for an existing repository.
+    PrepareAgentState {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Prepare canonical issue closure metadata in restartable bounded frames.
     PrepareIssueState {
         #[arg(long)]
@@ -985,6 +992,9 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
         }
         CellsCommand::PrepareFileCommands { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::File).await?
+        }
+        CellsCommand::PrepareAgentState { owner, name } => {
+            lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Agent).await?
         }
         CellsCommand::PrepareIssueState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Issue).await?

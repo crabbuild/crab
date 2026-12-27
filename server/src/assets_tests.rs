@@ -16,6 +16,16 @@ async fn repository_deep_links_allow_dots_but_unknown_assets_are_not_html() {
             StatusCode::OK,
         ),
         ("/team/repo.name/issues/1", StatusCode::OK),
+        ("/team/repo.name/agents", StatusCode::OK),
+        (
+            "/team/repo.name/agents/01941d40-a8b2-74ee-b639-8d0671d97033",
+            StatusCode::OK,
+        ),
+        ("/team/repo.name/agents/invalid", StatusCode::NOT_FOUND),
+        (
+            "/team/repo.name/agents/01941d40-a8b2-74ee-b639-8d0671d97033/changes",
+            StatusCode::NOT_FOUND,
+        ),
         ("/team/repo.name/actions", StatusCode::OK),
         (
             "/team/repo.name/actions/runs/01941d40-a8b2-74ee-b639-8d0671d97033",

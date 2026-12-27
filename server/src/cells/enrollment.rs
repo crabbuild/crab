@@ -39,6 +39,22 @@ impl ActionCapacity {
         })
     }
 
+    // The dedicated AgentSandbox pool has a separate signed release and one slot.
+    pub(crate) fn agent() -> Option<Self> {
+        let instance = "compute-2";
+        let (cpus, memory_bytes) = cellule::container::instance_resources(instance)?;
+        if cpus != 2.0 || memory_bytes != 4 << 30 {
+            return None;
+        }
+        Some(Self {
+            instance,
+            slots: 1,
+            cpus: cpus as u64,
+            memory_bytes,
+            overlay_bytes_per_slot: 128 << 20,
+        })
+    }
+
     pub(crate) fn fits_memory(self, memory: u64) -> bool {
         // Cellule adds the full reservation before applying the high watermark.
         cellule::sdk::PressureConfig::from_limits(Some(memory), None)
@@ -267,10 +283,11 @@ impl Enrollment {
         local: bool,
     ) -> Result<Arc<dyn Application>> {
         if !local {
-            super::sandbox::declare(graph);
+            super::sandbox::declare(graph, super::sandbox::ACTIONS);
             return Ok(super::sandbox::application(
                 application,
                 Arc::new(Remote(super::sandbox::configuration())),
+                super::sandbox::ACTIONS,
             ));
         }
         if !cfg!(target_os = "linux") {
@@ -290,11 +307,12 @@ impl Enrollment {
                     slots: u64::from(capacity.slots),
                     memory_bytes: capacity.memory_bytes,
                 },
+                super::sandbox::ACTIONS,
             )
             .map_err(Error::sdk)?,
         );
         let executor = super::watchdog::Watchdog::install(
-            self.approvals.clone(),
+            super::watchdog::Authority::Actions(self.approvals.clone()),
             self.key.verifying_key(),
             &self.image,
             &self.fence_image,
@@ -304,7 +322,11 @@ impl Enrollment {
             self.closing.clone(),
         )
         .await?;
-        Ok(super::sandbox::application(application, executor))
+        Ok(super::sandbox::application(
+            application,
+            executor,
+            super::sandbox::ACTIONS,
+        ))
     }
 }
 
@@ -334,5 +356,125 @@ impl cellule::sdk::containers::SandboxExecutor for Remote {
             }
             .into())
         })
+    }
+}
+
+// AgentSandbox uses its own release domain. Actions approvals never grant
+// model-selected commands or network access to an AgentSession.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentCatalog {
+    #[serde(default)]
+    browser_preview: bool,
+    schema: String,
+    source: String,
+    platform: String,
+    expires: i64,
+    image: String,
+    fence_image: String,
+}
+
+pub(crate) struct AgentHost {
+    pub server: Arc<std::sync::OnceLock<std::sync::Weak<crate::server::Server>>>,
+    pub closing: tokio_util::sync::CancellationToken,
+    pub(super) key: SigningKey,
+    pub(super) digest: String,
+    pub(super) expires_ms: i64,
+    release: AgentCatalog,
+}
+
+impl AgentHost {
+    pub(super) async fn load(
+        config: &crate::AgentExecutorConfig,
+        profiles: &[crate::AgentProfile],
+    ) -> Result<Self> {
+        let signer = public(&config.release_key)?;
+        let bytes = signed(&config.catalog, &config.catalog_signature, &signer).await?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let release: AgentCatalog = serde_json::from_slice(&bytes)?;
+        let expires_ms = release.expires.checked_mul(1000).ok_or(Error::Expired)?;
+        let secret = tokio::fs::read(&config.signing_key)
+            .await
+            .map_err(Error::sdk)?;
+        let key = SigningKey::from_pkcs8_der(&secret).map_err(Error::sdk)?;
+        let mut approvals = profiles
+            .iter()
+            .filter_map(|p| p.execution.as_ref()?.sandbox_catalog.as_ref());
+        if key.verifying_key() == signer
+            || release.schema != "crab.agent.v1"
+            || !hex(&release.source, 40)
+            || release.source != config.server_source
+            || release.platform != format!("linux/{}", architecture()?)
+            || expires_ms <= super::unix_now_ms()?
+            || !image(&release.image)
+            || !image(&release.fence_image)
+            || release.image == release.fence_image
+            || (!release.browser_preview
+                && profiles
+                    .iter()
+                    .any(|p| p.execution.as_ref().is_some_and(|e| e.browser_preview)))
+            || approvals.any(|id| id != &digest)
+        {
+            return Err(Error::Invalid(
+                "Invalid AgentSandbox release or profile pin",
+            ));
+        }
+        Ok(Self {
+            server: Default::default(),
+            closing: Default::default(),
+            key,
+            digest,
+            expires_ms,
+            release,
+        })
+    }
+
+    pub(super) async fn install(
+        &self,
+        services: &mut ExternalNodeServices,
+        graph: &mut DeploymentGraph,
+        application: Arc<dyn Application>,
+    ) -> Result<Arc<dyn Application>> {
+        use super::{
+            agents::POOL,
+            sandbox,
+            watchdog::{Authority, Watchdog},
+        };
+        if services.containers.is_some() || !cfg!(target_os = "linux") {
+            return Err(Error::Invalid(
+                "AgentSandbox requires a dedicated Linux runsc host",
+            ));
+        }
+        let capacity =
+            ActionCapacity::agent().ok_or(Error::Invalid("Invalid AgentSandbox capacity"))?;
+        services.containers = Some(
+            sandbox::engine(
+                graph,
+                self.release.image.clone(),
+                self.release.fence_image.clone(),
+                sandbox::Resources {
+                    instance: capacity.instance,
+                    slots: u64::from(capacity.slots),
+                    memory_bytes: capacity.memory_bytes,
+                },
+                POOL,
+            )
+            .map_err(Error::sdk)?,
+        );
+        let executor = Watchdog::install(
+            Authority::Agent {
+                digest: self.digest.clone(),
+                expires_ms: self.expires_ms,
+            },
+            self.key.verifying_key(),
+            &self.release.image,
+            &self.release.fence_image,
+            architecture()?,
+            capacity,
+            self.server.clone(),
+            self.closing.clone(),
+        )
+        .await?;
+        Ok(sandbox::application(application, executor, POOL))
     }
 }

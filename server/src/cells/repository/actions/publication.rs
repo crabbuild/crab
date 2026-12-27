@@ -200,6 +200,7 @@ impl Mutation for Owned {
     type Output = ();
 
     fn execute(ctx: &mut Transaction<'_>, epoch: u32) -> Result<MutationResult<()>> {
+        super::super::agents::ownership(ctx, epoch, true)?;
         if let Some(mut ledger) = state(ctx)?
             && let Some(registry) = ledger.registry.as_mut().filter(|r| r.epoch < epoch)
         {
@@ -225,6 +226,7 @@ impl Mutation for Deleted {
     type Output = ();
 
     fn execute(ctx: &mut Transaction<'_>, epoch: u32) -> Result<MutationResult<()>> {
+        super::super::agents::ownership(ctx, epoch, false)?;
         // A restore keeps this epoch, so a late report cannot pause it again.
         if let Some(mut ledger) = state(ctx)?.filter(|ledger| ledger.epoch() < epoch) {
             ledger.deleted = epoch;

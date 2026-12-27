@@ -364,3 +364,50 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     assert_eq!(names, format!("{named}\nsource.json\nsource.pack"));
     assert_eq!(copied, format!("{sent:x}  -\n{files}"));
 }
+
+#[test]
+fn agent_ticket_is_bound_to_attempt_generation_command_and_expiry() {
+    let key = SigningKey::from_bytes(&rand::random());
+    let scope = "AgentSandbox:1";
+    let grant = AgentGrant {
+        key: crate::cells::agents::Key {
+            repository: Uuid::now_v7(),
+            session: Uuid::now_v7(),
+        },
+        epoch: 7,
+        attempt: Uuid::now_v7(),
+        commit: "a".repeat(40),
+        manifest: "b".repeat(64),
+        click: None,
+        until: 16000,
+    };
+    let ticket = grant.sign(scope, &key).unwrap();
+    let verify = |bytes: &[u8], scope: &str, now| {
+        AgentGrant::verify(bytes, scope, &key.verifying_key(), now)
+    };
+    assert_eq!(verify(&ticket, scope, 1000).unwrap().key, grant.key);
+    assert!(verify(&ticket, scope, 999).is_err());
+    assert!(verify(&ticket, scope, 16000).is_err());
+    assert!(verify(&ticket, "AgentSandbox:2", 1000).is_err());
+    assert!(Source::verify(&ticket, scope, &key.verifying_key()).is_err());
+    let actions = Source::ticket(&[], scope, &key).unwrap();
+    assert!(verify(&actions, scope, 1000).is_err());
+    for field in [
+        "attempt", "key", "epoch", "manifest", "commit", "until", "click",
+    ] {
+        let mut altered: Value = serde_json::from_slice(&ticket).unwrap();
+        altered[0][field] = match field {
+            "attempt" => json!(Uuid::now_v7()),
+            "key" => json!({"repository":grant.key.repository,"session":Uuid::now_v7()}),
+            "epoch" => json!(8),
+            "until" => json!(15500),
+            "click" => json!([1, 100, 100]),
+            "commit" => json!("b".repeat(40)),
+            _ => json!("c".repeat(64)),
+        };
+        assert!(
+            verify(&serde_json::to_vec(&altered).unwrap(), scope, 1000).is_err(),
+            "{field}"
+        );
+    }
+}

@@ -15,7 +15,7 @@ use serde_json::json;
 
 type Check = Arc<dyn Fn(Storage) -> HandlerFuture<()> + Send + Sync>;
 
-async fn with_storage(check: Check) {
+pub(in crate::cells) async fn with_storage(check: Check) {
     // Run against real Cellar storage, advancing only the transaction clock.
     struct Probe(Arc<dyn Cell>, Check);
     impl Cell for Probe {

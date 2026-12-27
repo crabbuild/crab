@@ -74,19 +74,20 @@ fn write_pull(
     validate_create_pull(&input)?;
     input.metadata.selection.validate()?;
     let digest = create_pull_digest(&input);
-    let existing = context.sql(&SqlBatch { statements: vec![statement(
-            "SELECT payload_digest, pull_number FROM repository_pull_submissions WHERE request_id = ?",
-            vec![SqlValue::Blob(input.submission_id.to_vec())],
-        )] })?;
-    if let Some(row) = existing[0].rows.first() {
-        if result_blob(row, 0)? != digest.as_bytes() {
+    match submitted_pull(context, input.submission_id, digest) {
+        Ok(Some(number)) => {
+            let pull = load_pull(context, number)?.ok_or(crate::cells::Error::Invalid(
+                "repository pull submission has no pull",
+            ))?;
+            return Ok(MutationResult::Success(CreatePullOutcome::Created(
+                Box::new(pull),
+            )));
+        }
+        Ok(None) => {}
+        Err(crate::cells::Error::RequestConflict) => {
             return Ok(MutationResult::Rejected(CreatePullOutcome::RequestConflict));
         }
-        return Ok(MutationResult::Success(CreatePullOutcome::Created(
-            Box::new(load_pull(context, result_u64_from_row(row, 1)?)?.ok_or(
-                crate::cells::Error::Invalid("repository pull submission has no pull"),
-            )?),
-        )));
+        Err(error) => return Err(error),
     }
     let comparison = Some(creation::Comparison {
         base_oid: input.base_oid.clone(),
@@ -428,6 +429,58 @@ impl Read for GetPull {
     ) -> crate::cells::Result<Self::Output> {
         validate_number(number)?;
         load_pull_query(context, number)
+    }
+}
+
+fn submitted_pull(
+    context: &Transaction<'_>,
+    id: [u8; 16],
+    digest: blake3::Hash,
+) -> crate::cells::Result<Option<u64>> {
+    let result = context.query(
+        "SELECT payload_digest, pull_number FROM repository_pull_submissions WHERE request_id = ?",
+        &[SqlValue::Blob(id.to_vec())],
+    )?;
+    let Some(row) = result.rows.first() else {
+        return Ok(None);
+    };
+    if result_blob(row, 0)? != digest.as_bytes() {
+        return Err(crate::cells::Error::RequestConflict);
+    }
+    Ok(Some(result_u64_from_row(row, 1)?))
+}
+
+// A status check cannot call CreatePull or RejectStalePullComparison. Both
+// can decide a missing submission while the original request is in flight.
+pub(crate) struct GetPullCreation;
+
+impl Read for GetPullCreation {
+    const CLASS: &'static str = crate::cells::repository::CLASS;
+    const ID: u32 = 6206;
+    type Input = CreatePullInput;
+    type Output = Result<Option<u64>, creation::Failure>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: Self::Input,
+    ) -> crate::cells::Result<Self::Output> {
+        lifecycle::ensure_ready(context)?;
+        validate_create_pull(&input)?;
+        input.metadata.selection.validate()?;
+        let digest = create_pull_digest(&input);
+        if let Some(number) = submitted_pull(context, input.submission_id, digest)? {
+            return Ok(Ok(Some(number)));
+        }
+        match creation::prior_rejection(
+            context,
+            SubjectKind::Pull,
+            input.submission_id,
+            digest.to_hex().as_str(),
+        )? {
+            creation::Resolution::Ready => Ok(Ok(None)),
+            creation::Resolution::Rejected(reason) => Ok(Err(reason)),
+            creation::Resolution::Conflict => Err(crate::cells::Error::RequestConflict),
+        }
     }
 }
 

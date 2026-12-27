@@ -61,6 +61,8 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 #[derive(Default)]
 struct TestAuthFiles {
     billing_client: Option<Arc<crate::cells::CellClient>>,
+    agent_executor: Option<crate::AgentExecutorConfig>,
+    agent: Option<crate::AgentProfile>,
     executor: Option<Box<dyn FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send>>,
     query: Option<(
         Arc<crate::cells::CellClient>,
@@ -415,6 +417,54 @@ impl Harness {
         Self::new_with_store(confidential, github, store).await
     }
 
+    pub(crate) async fn with_agent(profile: crate::AgentProfile, store: Store) -> Self {
+        Self::keyed(
+            "agents",
+            store,
+            TestAuthFiles {
+                agent: Some(profile),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn with_agent_executor(
+        profile: crate::AgentProfile,
+        config: crate::AgentExecutorConfig,
+        store: Store,
+    ) -> Self {
+        Self::keyed(
+            "agents",
+            store,
+            TestAuthFiles {
+                agent: Some(profile),
+                agent_executor: Some(config),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn with_agent_and_actions(
+        profile: crate::AgentProfile,
+        store: Store,
+        configure: impl FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send + 'static,
+    ) -> Self {
+        Self::keyed(
+            "agents",
+            store,
+            TestAuthFiles {
+                agent: Some(profile),
+                executor: Some(Box::new(configure)),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn with_executor(
         store: Store,
         configure: impl FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send + 'static,
@@ -542,6 +592,7 @@ impl Harness {
         client: Arc<crate::cells::CellClient>,
         fleet: crate::iceberg::scheduler::Fleet,
         store: Store,
+        agent: Option<crate::AgentProfile>,
     ) -> Self {
         // All hosts share the same resolved fixture transport.
         let store = store.with_target_identity(*blake3::hash(Uuid::now_v7().as_bytes()).as_bytes());
@@ -550,6 +601,7 @@ impl Harness {
             store,
             TestAuthFiles {
                 query: Some((client, fleet)),
+                agent,
                 ..Default::default()
             },
         )
@@ -693,10 +745,12 @@ impl Harness {
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let mut auth_files = auth_files;
+        let agent = auth_files.as_mut().and_then(|files| files.agent.take());
         let configure = auth_files.as_mut().and_then(|files| files.executor.take());
         let billing_client = auth_files
             .as_mut()
             .and_then(|files| files.billing_client.take());
+        let agent_executor = auth_files.as_mut().and_then(|f| f.agent_executor.take());
         let query = auth_files.as_mut().and_then(|files| files.query.take());
         let root = auth_files
             .as_mut()
@@ -820,10 +874,17 @@ impl Harness {
             .await
             .unwrap();
         repository.id = record.id;
+        let agent = agent.map(|mut profile| {
+            profile.repository = repository.id;
+            profile.owner_epoch = repository.ownership_epoch;
+            crate::api::agents::validate(std::slice::from_ref(&profile)).unwrap();
+            profile
+        });
         let mut runtime = None;
         let mut sql_work = None;
         let mut source_work = None;
         let mut executor = None;
+        let mut agent_host = None;
         let external = query
             .as_ref()
             .map(|(client, _)| client.clone())
@@ -835,9 +896,11 @@ impl Harness {
                     crate::cells::runtime::TestRuntime::start_with_source_work(
                         address,
                         configure.map(|f| f(repository.id, repository.ownership_epoch)),
+                        agent_executor.zip(agent.clone()),
                     )
                     .await;
                 executor = cells.executor.clone();
+                agent_host = cells.agent_host.clone();
                 source_work = Some(work);
                 sql_work = Some(sql);
                 let client = cells.client.clone();
@@ -908,6 +971,7 @@ impl Harness {
             server.cursor_key = [7; 32];
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
+            server.agent_profiles = crate::api::agents::checked_profiles(agent.as_slice()).await;
             server.s3 = s3;
             server.billing = billing;
             if let Some(approvals) = approvals {
@@ -947,6 +1011,10 @@ impl Harness {
         if let Some(executor) = &executor {
             assert!(executor.server.set(Arc::downgrade(&server)).is_ok());
         }
+        if let Some(host) = agent_host {
+            assert!(host.server.set(Arc::downgrade(&server)).is_ok());
+        }
+        crate::api::agents::listen(&server);
         let drop_next_git_push_reply = Arc::new(AtomicBool::new(false));
         let drop_next_import_reply = Arc::new(AtomicBool::new(false));
         let drop_next_fork_sync_reply = Arc::new(AtomicBool::new(false));

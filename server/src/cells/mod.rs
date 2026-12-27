@@ -8,6 +8,7 @@ pub(crate) mod action_logs;
 pub(crate) mod action_output;
 pub(crate) mod actions;
 mod address;
+pub(crate) mod agents;
 pub(crate) use address::Address;
 pub(crate) mod application;
 pub(crate) mod approvals;

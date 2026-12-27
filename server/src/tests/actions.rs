@@ -1,7 +1,80 @@
-//! Independent, disposable release and deployment signers for enrolled tests.
+//! Shared workflow checkout and disposable approval fixtures.
+use super::{git, http::Harness};
 use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+pub(crate) const CI: &str = ".github/workflows/ci.yml";
+
+pub(crate) async fn enable_pushes(h: &Harness, alice: &str) -> String {
+    enable_pushes_to(h, alice, "private").await
+}
+
+pub(crate) async fn enable_pushes_to(h: &Harness, alice: &str, name: &str) -> String {
+    h.write(
+        Method::PUT,
+        &format!("/api/repos/team/{name}/settings/branch-protections"),
+        alice,
+        json!({"expected_version":0,"rules":[]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let token: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            alice,
+            json!({"owner":"team","repository":name,"access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    token["token"].as_str().unwrap().to_owned()
+}
+
+pub(crate) struct Checkout {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) remote: String,
+    pub(crate) token: String,
+}
+
+impl Checkout {
+    pub(crate) async fn new(h: &Harness, token: String) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let init = ["init", "--initial-branch=main", "--object-format=sha1", "."];
+        git::success(dir.path(), &init).await;
+        std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        let remote = format!("{}/git/team/private.git", h.origin);
+        Self { dir, remote, token }
+    }
+
+    pub(crate) async fn git(&self, args: &[&str]) -> String {
+        git::success(self.dir.path(), args).await
+    }
+
+    pub(crate) async fn commit(&self, name: &str, text: &str) -> String {
+        std::fs::write(self.dir.path().join(name), text).unwrap();
+        self.git(&["add", "."]).await;
+        self.git(&["commit", "-m", name]).await;
+        self.git(&["rev-parse", "HEAD"]).await
+    }
+
+    pub(crate) async fn push(&self, branch: &str) {
+        let push = self.try_push(branch).await;
+        let answer = String::from_utf8_lossy(&push.stderr);
+        assert!(push.status.success(), "{branch}: {answer}");
+    }
+
+    pub(crate) async fn try_push(&self, branch: &str) -> std::process::Output {
+        let args = ["push", &self.remote, branch];
+        git::output_with_http_token(self.dir.path(), &self.token, &args).await
+    }
+}
 
 pub(crate) fn public(key: &SigningKey) -> String {
     blake3::Hash::from_bytes(key.verifying_key().to_bytes()).to_string()

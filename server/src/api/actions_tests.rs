@@ -3,42 +3,16 @@ use crate::cells::repository::actions::{
     refresh::Approved,
     tests::{Rely, SetQueue, Settle},
 };
-use crate::tests::{git, http::Harness};
+use crate::tests::{
+    actions::{CI, Checkout, enable_pushes, enable_pushes_to},
+    git,
+    http::Harness,
+};
 use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 
 const RUNS: &str = "/api/repos/team/private/actions/runs";
 const ROUTE: &str = "/api/repos/team/private/actions/workflows";
-
-async fn enable_pushes(h: &Harness, alice: &str) -> String {
-    enable_pushes_to(h, alice, "private").await
-}
-
-async fn enable_pushes_to(h: &Harness, alice: &str, name: &str) -> String {
-    h.write(
-        Method::PUT,
-        &format!("/api/repos/team/{name}/settings/branch-protections"),
-        alice,
-        json!({"expected_version":0,"rules":[]}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
-    let token: Value = h
-        .write(
-            Method::POST,
-            "/api/git-token",
-            alice,
-            json!({"owner":"team","repository":name,"access":"write"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    token["token"].as_str().unwrap().to_owned()
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn push_comparisons_expand_replacements_and_reject_partial_path_lists() {
@@ -3329,8 +3303,6 @@ async fn manual_rerun_keeps_original_plan_and_fences_stale_attempts() {
     h.close().await;
 }
 
-const CI: &str = ".github/workflows/ci.yml";
-
 // Signs the approvals of `approving_host`.
 const ISSUER: [u8; 32] = [11; 32];
 
@@ -3382,22 +3354,7 @@ async fn approving_host(
     .await
 }
 
-struct Checkout {
-    dir: tempfile::TempDir,
-    remote: String,
-    token: String,
-}
-
 impl Checkout {
-    async fn new(h: &Harness, token: String) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let init = ["init", "--initial-branch=main", "--object-format=sha1", "."];
-        git::success(dir.path(), &init).await;
-        std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
-        let remote = format!("{}/git/team/private.git", h.origin);
-        Self { dir, remote, token }
-    }
-
     // A private repository `team/tools` whose tag `v1` has the action `lint`.
     async fn tools(h: &Harness, alice: &str) -> (Self, String) {
         h.add_repository("tools").await;
@@ -3409,28 +3366,6 @@ impl Checkout {
         tools.push("main").await;
         tools.push("v1").await;
         (tools, commit)
-    }
-
-    async fn git(&self, args: &[&str]) -> String {
-        git::success(self.dir.path(), args).await
-    }
-
-    async fn commit(&self, name: &str, text: &str) -> String {
-        std::fs::write(self.dir.path().join(name), text).unwrap();
-        self.git(&["add", "."]).await;
-        self.git(&["commit", "-m", name]).await;
-        self.git(&["rev-parse", "HEAD"]).await
-    }
-
-    async fn push(&self, branch: &str) {
-        let push = self.try_push(branch).await;
-        let answer = String::from_utf8_lossy(&push.stderr);
-        assert!(push.status.success(), "{branch}: {answer}");
-    }
-
-    async fn try_push(&self, branch: &str) -> std::process::Output {
-        let args = ["push", &self.remote, branch];
-        git::output_with_http_token(self.dir.path(), &self.token, &args).await
     }
 
     // Commits a large file and starts to push it. A push proves such content

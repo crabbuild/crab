@@ -126,6 +126,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `actions/imports.rs` | Finds the actions that a plan takes from other repositories of this server, and decides whether its jobs or its reader can use them. |
 | `actions/plan/cache.rs`, `cells/repository/actions/cache.rs`, `cells/application/artifact_transfer.rs` | Native cache inputs, job home isolation, attempt-local selection, repository quota, signed publication, restore holds and retirement-gated eviction. `cells/repository/actions/caches.rs` lists and removes published entries for writers. |
 | `actions/plan/artifact.rs`, `cells/action_artifacts.rs`, `cells/application/artifact_transfer.rs`, `cells/application/artifact.cjs` | Artifact selection and workspace or temporary directory boundaries, attempt-scoped reservations and expiry, verified ZIP transfers. |
+| `cells/repository/agents.rs`, `cells/agents/mod.rs`, `cells/application/agent_recovery.rs` | Private Agent submissions, first-turn delivery, replay and expiry. Keep offline execution in the [AgentSession alarm](src/cells/agents/command.rs) and [guest](src/cells/agents/guest.py). Preserve Actions and transfer deadlines when scheduling. |
 | `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `cells/enrollment.rs`, `cells/watchdog.rs`, `cells/action_logs.rs`, `cells/action_output.rs`, `server/management/action_sources.rs`, `server/management/action_pulls.rs` | Manual source reservations, signed push and PR opening, reopen and ref update reservations, policy-triggered refresh, signed queue candidate reservations and retirement, native required workflow selection in the final merge snapshot, catalog pin checks, workflow identities at Git publication, receipt-confirmed admission, the Repository start and job update queue, paginated run history and terminal receipts, signed release and executor approvals, executor reports, host lease enforcement, worker-loss guards, loaded Cells for running sandboxes, reasons for jobs that lose theirs, verified object-backed log pages and shared output cleanup, catalog-backed retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. `cells/repository/actions/captures.rs` settles manual and scheduled requests whose Git publication was never confirmed. `cells/repository/actions/schedules.rs` arms the shared alarm from signed UTC cron lines and hands due events to the same Git capture as dispatch. `cells/repository/actions/skips.rs` keeps the reason for each event that starts no run. `cells/repository/actions/groups.rs` decides who holds each concurrency group and who waits for it. `cells/repository/actions/lines.rs` counts the events and runs that rely on each branch or private root and retires a root after the last of them. One event starts a run for each approved workflow, and all of them share its commit. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
 | `cells/repository/git_log/` | Durable push log. `mod.rs` owns sessions, appends and the time limit on a push's authority. `record.rs` owns the row of each push, and what stays of it once it is filed. `shipped.rs` reads and deletes what released versions left. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
@@ -399,6 +400,7 @@ submissions before HTTP effects.
 | `api/pulls/head_branch/` | Manual and automatic head branch deletion, through the shared publication boundary. |
 | `head_branch/stacked/` | Reuses the base change transaction for stacked pulls. |
 | `api/catalog_browse/` | Filters, sorts, and pages catalog matches. |
+| `api/agents/` | [Ask source preview](docs/repository-apis.md#preview-crab-agent-sources). Check the original login, actor, grant, ownership, profile and queue before and after each bounded source read. |
 | `api/code_search/` | Searches authorized Git snapshots under bulk read admission. |
 | `api/code_search/qualifiers.rs` | The bounded Boolean grammar, term predicates, and regex compilation. |
 | `code_search/evaluate.rs` | Evaluates the same query at repository, path, index, and verified Git boundaries. |
@@ -721,7 +723,7 @@ These are the cross-path rules. Read them before changing any owner above.
 
 ### Preparation and migrations
 
-- Private preparation commands: `cells prepare-issue-state`, `cells prepare-pull-state`, `cells prepare-review-state`, `cells prepare-projects`, `cells prepare-organization-projects`, `cells prepare-projection-state`.
+- Private preparation commands: `cells prepare-agent-state`, `cells prepare-issue-state`, `cells prepare-pull-state`, `cells prepare-review-state`, `cells prepare-projects`, `cells prepare-organization-projects`, `cells prepare-projection-state`.
 - `cells prepare-review-state` installs the empty feature relation on existing repositories. It does not rewrite reviews or receipts.
 - `cells prepare-projects` reuses `server/management/lifecycle.rs` and `cli/lifecycle.rs`.
 - Existing issue/pull state preparation commands also prepare the submission ledgers. Ordinary mutations require their prepared format.
@@ -898,6 +900,7 @@ are in `scripts/check-crate-interface-builds.py` and
 Dedicated and explicitly ignored qualifications:
 
 - Replay [Crab's Linux CI baseline](../docs/architecture/crab-actions-implementation.md#1a-replay-the-linux-ci-baseline) with `cargo test -p crab-server --locked --lib linux_ci_tests -- --nocapture`. The planner tests use recorded GitHub evidence offline.
+- Crab Agent uses the loopback-only `examples/qualify_agent/` and [Pi worker qualification](../../packages/agent-worker/README.md). Default tests use the deterministic fixture. Live qualification requires an approved model and local credential.
 - Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.

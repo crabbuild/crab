@@ -28,6 +28,7 @@ pub(crate) use checks::{
     ListCheckRuns, ListCheckRunsInput, UpdateCheckRun, UpdateCheckRunInput, UpdateCheckRunOutcome,
 };
 pub(crate) mod actions;
+pub(crate) mod agents;
 pub(crate) mod dataset_exports;
 pub(crate) mod dataset_jobs;
 pub(crate) mod dataset_sql;
@@ -82,16 +83,17 @@ pub(crate) use pulls::{
     CaptureMergeEffects, CaptureMergeEffectsInput, CreatePull, CreatePullComment,
     CreatePullCommentInput, CreatePullCommentOutcome, CreatePullInput, CreatePullOutcome,
     CreatePullReview, CreatePullReviewInput, CreatePullReviewOutcome, CreatePullWithLinks, GetPull,
-    GetPullComment, GetPullMergeSubmission, GetPullReview, GetPullReviewSubmission,
-    GetPullSubmission, ListMergedPullsForRelease, ListPullComments, ListPullReviews, ListPulls,
-    MergeMethod, MergeReviewers, MergedPullForRelease, PullChildKey, PullChildListInput,
-    PullCommentRecord, PullMerge, PullMergeTransition, PullReadiness, PullRecord, PullReviewRecord,
-    PullState, PullSubmissionKey, PullSummary, RejectStalePullComparison, ReservePullMerge,
-    ReservePullMergeInput, ReservePullMergeOutcome, ReviewComparison, ReviewState,
-    SetPullReadiness, SetPullReadinessInput, SetPullReadinessOutcome, TransitionPullMerge,
-    TransitionPullMergeInput, TransitionPullMergeOutcome, UpdatePull, UpdatePullComment,
-    UpdatePullCommentInput, UpdatePullCommentOutcome, UpdatePullInput, UpdatePullOutcome,
-    UpdatePullReview, UpdatePullReviewInput, UpdatePullReviewOutcome,
+    GetPullComment, GetPullCreation, GetPullMergeSubmission, GetPullReview,
+    GetPullReviewSubmission, GetPullSubmission, ListMergedPullsForRelease, ListPullComments,
+    ListPullReviews, ListPulls, MergeMethod, MergeReviewers, MergedPullForRelease, PullChildKey,
+    PullChildListInput, PullCommentRecord, PullMerge, PullMergeTransition, PullReadiness,
+    PullRecord, PullReviewRecord, PullState, PullSubmissionKey, PullSummary,
+    RejectStalePullComparison, ReservePullMerge, ReservePullMergeInput, ReservePullMergeOutcome,
+    ReviewComparison, ReviewState, SetPullReadiness, SetPullReadinessInput,
+    SetPullReadinessOutcome, TransitionPullMerge, TransitionPullMergeInput,
+    TransitionPullMergeOutcome, UpdatePull, UpdatePullComment, UpdatePullCommentInput,
+    UpdatePullCommentOutcome, UpdatePullInput, UpdatePullOutcome, UpdatePullReview,
+    UpdatePullReviewInput, UpdatePullReviewOutcome,
 };
 pub(crate) use pulls::{
     GetPullDetail, GetPullLifecycleStatus, PreparePullLifecycle, PullLifecycle, review_requests,
@@ -249,13 +251,21 @@ fn integer(value: u64) -> crate::cells::Result<SqlValue> {
     })?))
 }
 
-// The SDK has one alarm per Repository. Each domain must preserve
-// earlier deadlines in the others, including when its own queue empties.
+// Cellar has one alarm per Repository. Clearing one queue must preserve
+// the earliest pending deadline of every other domain.
 fn schedule(context: &Transaction<'_>) -> crate::cells::Result<()> {
     let transfers = issues::transfer::recovery::deadline(context)?;
     let runs = actions::deadline(context)?;
+    let starts = agents::deadline(context)?;
     let sql = iceberg_wakes::deadline(context)?;
-    context.set_alarm(transfers.into_iter().chain(runs).chain(sql).min())
+    context.set_alarm(
+        transfers
+            .into_iter()
+            .chain(runs)
+            .chain(starts)
+            .chain(sql)
+            .min(),
+    )
 }
 
 fn advance_revision(context: &Transaction<'_>) -> crate::cells::Result<()> {

@@ -1,0 +1,665 @@
+//! Browser admission and execution authority for private Ask conversations.
+use crate::{
+    AgentProfile,
+    app::{self, Error, Result},
+    auth::Principal,
+    cells::{
+        self, Address,
+        agents::{Ask, FileRange, Key, ReadSource, Selection, Source},
+        directory::IdentityKey,
+        repository::{GetIssue, IssueRecord, agents as queue},
+    },
+    repository::{Repository, settings},
+    server::Server,
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use uuid::Uuid;
+
+mod attachment;
+mod capture;
+mod conversation;
+mod disclosure;
+mod gateway;
+mod payload;
+mod preview;
+mod profile;
+pub(crate) mod review;
+pub(crate) mod views;
+mod worker;
+pub(crate) mod workspace;
+pub(crate) use profile::validate;
+pub(crate) use worker::{checked_profiles, listen};
+mod tools;
+
+pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
+    Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/agents/capabilities",
+            get(capabilities),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/issues/{number}",
+            get(issue_preview),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions",
+            post(create).get(conversation::list),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/submissions/{id}",
+            get(submission),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}",
+            get(detail).delete(conversation::delete),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/context",
+            post(context),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/cancel",
+            post(cancel),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/admin/sessions/{id}/cancel",
+            post(admin_cancel),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/resume",
+            post(conversation::resume),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/turns",
+            post(conversation::turn),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/events",
+            get(conversation::events),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/changes",
+            get(review::changes),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/previews/{view}",
+            post(preview::control).get(preview::frame),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/publish",
+            post(review::publish),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/sessions/{id}/publish/check",
+            post(review::check),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(104 * 1024))
+        .route_layer(middleware::from_fn_with_state(server, app::admit))
+}
+
+struct Writer<'a> {
+    server: &'a Server,
+    repo: Arc<Repository>,
+    actor: IdentityKey,
+    login: [u8; 32],
+    cell: cells::RepositoryCell,
+}
+
+impl<'a> Writer<'a> {
+    async fn open(
+        server: &'a Server,
+        principal: &Principal,
+        owner: String,
+        name: String,
+    ) -> Result<Self> {
+        let repo = app::repository(server, principal, &(owner, name))?;
+        let login = principal.download_session().ok_or(Error::SessionRequired)?;
+        let actor = app::account(principal)?;
+        let cell = app::repository_cell(server, &repo)?;
+        let writer = Self {
+            server,
+            repo,
+            actor,
+            login,
+            cell,
+        };
+        writer.authorize(login).await?;
+        Ok(writer)
+    }
+
+    async fn authorize(&self, login: [u8; 32]) -> Result<()> {
+        let repo = &self.repo;
+        let auth = self.server.auth.as_ref().ok_or(Error::SessionRequired)?;
+        let mut principal = auth
+            .download_principal(login)
+            .await
+            .ok_or(Error::SessionRequired)?;
+        if app::account(&principal)? != self.actor || repo.forked_from.is_some() || repo.public_fork
+        {
+            return Err(Error::NotFound);
+        }
+        // Resolve public visibility even for a writer. A write grant alone
+        // cannot distinguish a private repository from a newly public one.
+        principal.allow_public_reads();
+        let current = app::catalog_membership(self.server, &principal, repo).await?;
+        if !current.principal.can_write(repo.id) || current.principal.reads_public(repo.id) {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    fn access(&self, session: Uuid) -> queue::Access {
+        queue::Access {
+            session,
+            actor: self.actor.clone(),
+            epoch: self.repo.ownership_epoch,
+        }
+    }
+
+    async fn find(&self, id: Uuid) -> Result<Option<queue::Submission>> {
+        let input = (self.actor.clone(), id, self.repo.ownership_epoch);
+        app::query_output(
+            self.cell
+                .client
+                .query::<queue::Find>(self.repo.id, None, input)
+                .await,
+        )
+    }
+
+    async fn active(&self, session: Uuid) -> Result<queue::Progress> {
+        let access = self.access(session);
+        app::query_output(
+            self.cell
+                .client
+                .query::<queue::Check>(self.repo.id, None, access)
+                .await,
+        )?
+        .ok_or(Error::NotFound)
+    }
+
+    async fn control(&self, session: Uuid, change: queue::Control) -> Result<bool> {
+        let input = (self.access(session), change);
+        app::command_output(
+            self.cell
+                .client
+                .command::<queue::Control>(self.repo.id, app::mutation_identity()?, input)
+                .await,
+        )
+    }
+
+    async fn issue(&self, number: u64) -> Result<IssueRecord> {
+        let number = app::number(number)?;
+        app::query_output(
+            self.cell
+                .client
+                .query::<GetIssue>(self.repo.id, None, number)
+                .await,
+        )?
+        .ok_or(Error::NotFound)
+    }
+
+    async fn source(&self, session: Uuid) -> Result<Source> {
+        let key = Key {
+            repository: self.repo.id,
+            session,
+        };
+        let input = (key, self.actor.clone(), self.repo.ownership_epoch);
+        app::query_output(
+            self.cell
+                .client
+                .query::<ReadSource>(Address::AgentSession(key), None, input)
+                .await,
+        )
+    }
+
+    async fn permit(&self, session: Uuid, source: &Source) -> Result<&AgentProfile> {
+        // A new login by the same author must not extend the original delegation.
+        self.authorize(source.login).await?;
+        if self.login != source.login {
+            self.authorize(self.login).await?;
+        }
+        for profile in profile::available(self.server, &self.repo) {
+            if profile.digest()? == source.profile_digest
+                && profile.ready().await
+                && self.active(session).await? == queue::Progress::Queued
+            {
+                return Ok(profile);
+            }
+        }
+        Err(Error::NotFound)
+    }
+}
+
+fn valid_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && command.len() <= 2048
+        && !command.chars().any(char::is_control)
+        && disclosure::text(command)
+}
+
+pub(crate) fn command_output(text: &str) -> Option<&str> {
+    (text.len() <= 4096
+        && disclosure::text(text)
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
+    .then_some(text)
+}
+
+// Reconstruct from the acknowledged journal at the Cell owner. A Pi frame
+// cannot supply its own base, manifest, authorization or guest environment.
+pub(crate) async fn command_input(
+    server: &Server,
+    key: Key,
+    ask: &Ask,
+    log: &mut cells::agents::Journal,
+    cached: Option<&Value>,
+    catalog: &str,
+    preview: Option<(u32, &str, Uuid)>,
+) -> Result<Value> {
+    use cells::agents::{Part, Record};
+    let (revision, mut spec) = if let Some((revision, path, view)) = preview {
+        (
+            revision,
+            json!({"preview":{"path":path,"view":view},"renderer":include_str!("../../cells/agents/preview.cjs")}),
+        )
+    } else {
+        let Some(Record::Decision {
+            part: Part::ToolCall {
+                name, arguments, ..
+            },
+            ..
+        }) = log.records.last()
+        else {
+            return Err(Error::Conflict);
+        };
+        let Some(tools::Tool::RunCommand {
+            revision,
+            command,
+            outputs,
+        }) = gateway::tool(name, arguments)
+        else {
+            return Err(Error::Conflict);
+        };
+        if !valid_command(&command) || !workspace::valid_outputs(&outputs) {
+            return Err(Error::NotFound);
+        }
+        (
+            revision,
+            json!({"command":command,"seconds":30,"outputs":outputs}),
+        )
+    };
+    let repo = server
+        .repositories
+        .by_id(key.repository)
+        .ok_or(Error::NotFound)?;
+    if !ask.develop || ask.repository != repo.id || repo.ownership_epoch != ask.owner_epoch {
+        return Err(Error::NotFound);
+    }
+    let cell = app::repository_cell(server, &repo)?;
+    let writer = Writer {
+        server,
+        actor: ask.actor.clone(),
+        login: ask.login,
+        repo,
+        cell,
+    };
+    let source = Source::from_ask(key, ask.clone());
+    let profile = writer.permit(key.session, &source).await?;
+    if !profile.execution.as_ref().is_some_and(|e| {
+        e.sandbox_catalog.as_deref() == Some(catalog) && (preview.is_none() || e.browser_preview)
+    }) {
+        return Err(Error::NotFound);
+    }
+    // A persisted command digest fences this projection. Recheck grants on
+    // every poll without fetching all historical pages on every alarm.
+    let files = if let Some(files) = cached {
+        files.clone()
+    } else {
+        writer.restore(key.session, &source, log).await?;
+        let workspace = workspace::Workspace::load(log)?;
+        if workspace.revision != revision {
+            return Err(Error::Conflict);
+        }
+        json!(workspace.files)
+    };
+    if let Some((_, path, _)) = preview
+        && !files[path]["text"].is_string()
+    {
+        return Err(Error::Conflict);
+    }
+    spec["commit"] = json!(source.head);
+    spec["files"] = files;
+    Ok(spec)
+}
+
+pub(super) fn execution<'a>(
+    server: &'a Server,
+    repo: &Repository,
+) -> Option<&'a crate::AgentExecution> {
+    profile::available(server, repo).find_map(|p| p.execution.as_ref())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueVersion {
+    version: u64,
+}
+
+async fn issue_preview(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, number)): Path<(String, String, u64)>,
+    Query(input): Query<IssueVersion>,
+) -> Result<Json<Option<views::AgentIssue>>> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    if profile::available(&server, &writer.repo).next().is_none()
+        || settings::load_lifecycle(&server, &writer.repo)
+            .await?
+            .archived
+    {
+        return Err(Error::NotFound);
+    }
+    let issue = writer.issue_excerpt(number, input.version).await?;
+    writer.authorize(writer.login).await?;
+    Ok(Json(issue))
+}
+
+async fn capabilities(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Json<views::AgentCapabilities>> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    let mut profiles = Vec::new();
+    let mut reason = "disabled";
+    for profile in profile::available(&server, &writer.repo) {
+        reason = "credential_unavailable";
+        if profile.ready().await {
+            profiles.push(profile.capabilities());
+        }
+    }
+    if !profiles.is_empty() {
+        if settings::load_lifecycle(&server, &writer.repo)
+            .await?
+            .archived
+        {
+            reason = "archived";
+            profiles.clear();
+        } else {
+            let ready = app::query_output(
+                writer
+                    .cell
+                    .client
+                    .query::<queue::InspectAdmission>(writer.repo.id, None, ())
+                    .await,
+            )?;
+            match ready {
+                None => {
+                    reason = "preparation_required";
+                    profiles.clear();
+                }
+                // Keep the profile and disclosure visible for existing sessions.
+                Some(status) if status.draining => reason = "draining",
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(Json(views::AgentCapabilities {
+        source_preview: profiles.iter().any(|p| !p.model_execution),
+        model_execution: profiles.iter().any(|p| p.model_execution),
+        disabled_reason: (profiles.is_empty() || reason == "draining").then(|| reason.into()),
+        profiles,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    request_id: Uuid,
+    mode: String,
+    profile: String,
+    branch: String,
+    expected_head: String,
+    issue: Option<u64>,
+    issue_version: Option<u64>,
+    selection: Option<Selection>,
+    prompt: String,
+}
+
+fn accepted(profile: &AgentProfile, session: Uuid) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"session_id":session,"model_execution":profile.execution.is_some()})),
+    )
+        .into_response()
+}
+
+async fn create(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name)): Path<(String, String)>,
+    Json(input): Json<Create>,
+) -> Result<Response> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    let repo = &writer.repo;
+    let profile = profile::available(&server, repo)
+        .find(|p| p.id == input.profile)
+        .ok_or(Error::NotFound)?;
+    let develop = match input.mode.as_str() {
+        "ask" => false,
+        "develop" if profile.execution.as_ref().is_some_and(|e| e.review_edits) => true,
+        _ => return Err(Error::Invalid("Unsupported agent mode")),
+    };
+    if !disclosure::text(&input.prompt) {
+        return Ok(crate::api::write::rejected(Error::Invalid(
+            "Remove credentials before sending a prompt",
+        )));
+    }
+    if input.prompt.len() > 16384 || serde_json::to_vec(&input.prompt)?.len() > 30 * 1024 {
+        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    }
+    if !profile.ready().await {
+        return Err(Error::CellUnavailable);
+    }
+    if settings::load_lifecycle(&server, repo).await?.archived {
+        return Err(Error::Archived);
+    }
+    if input.issue.is_some() != input.issue_version.is_some() {
+        return Err(Error::Invalid("Select an issue and its version together"));
+    }
+    if matches!(
+        input.selection,
+        Some(Selection::Review { .. } | Selection::Comparison { .. } | Selection::Failure { .. })
+    ) && !profile.execution.as_ref().is_some_and(|e| e.review_context)
+    {
+        return Err(Error::NotFound);
+    }
+    let ask = Ask {
+        repository: repo.id,
+        owner_epoch: repo.ownership_epoch,
+        actor: writer.actor.clone(),
+        request_id: input.request_id,
+        login: writer.login,
+        branch: input.branch,
+        expected_head: input.expected_head,
+        profile_digest: profile.digest()?,
+        develop,
+        execute: profile.execution.is_some(),
+        prompt: input.prompt,
+        issue: input
+            .issue
+            .map(app::number)
+            .transpose()?
+            .zip(input.issue_version),
+        selection: input.selection,
+    };
+    ask.validate()
+        .map_err(|_| Error::Invalid("Invalid Ask submission"))?;
+    // Resolve a committed submission before consulting the mutable branch and issue.
+    if let Some(saved) = writer.find(ask.request_id).await? {
+        if saved.digest != queue::digest(&ask).map_err(Error::Cell)? {
+            return Err(Error::Conflict);
+        }
+        return Ok(accepted(profile, saved.session));
+    }
+    let Ok(_admission) = super::read_admission::acquire_bulk(&server) else {
+        return Ok(super::read_admission::busy());
+    };
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let git = repo
+        .open_current(&server, Default::default(), &cancel)
+        .await?;
+    if develop {
+        writer.preflight().await?;
+    }
+    // An exact retry above still resolves if its original Ask was deleted.
+    // The worker rechecks before saving the copy, closing the delivery gap.
+    if let Some(Selection::Answer { session, seq }) = &ask.selection {
+        writer
+            .selected_answer(
+                *session,
+                *seq,
+                &ask.branch,
+                &ask.expected_head,
+                &ask.profile_digest,
+            )
+            .await?;
+    }
+    let head = git.refs().find(&ask.branch).ok_or(Error::NotFound)?;
+    if head.target.to_string() != ask.expected_head {
+        return Err(Error::Conflict);
+    }
+    writer.authorize(writer.login).await?;
+    let outcome = app::command_output(
+        writer
+            .cell
+            .client
+            .command::<queue::Admit>(repo.id, app::mutation_identity()?, ask)
+            .await,
+    )?;
+    Ok(match outcome {
+        queue::Admission::Accepted(key) => accepted(profile, key.session),
+        queue::Admission::IssueChanged => super::write::rejected(Error::Conflict),
+        queue::Admission::Draining => super::write::rejected(Error::CellUnavailable),
+        queue::Admission::Full => super::read_admission::busy(),
+    })
+}
+
+async fn submission(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<Json<Value>> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    let saved = writer.find(id).await?.ok_or(Error::NotFound)?;
+    Ok(Json(json!({"session_id":saved.session,"request_id":id})))
+}
+
+async fn detail(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<Json<Value>> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    let status = writer.active(id).await?;
+    let mut detail = json!({"session_id":id,"status":status,"model_execution":false});
+    if status == queue::Progress::Queued {
+        let source = writer.source(id).await?;
+        if source.execute {
+            let log = writer.history(id).await?;
+            let profile = writer.permit(id, &source).await?;
+            let view = views::AgentSessionView::new(id, &profile.id, source, &log);
+            return Ok(Json(serde_json::to_value(view)?));
+        }
+        detail["source"] = json!({"branch":source.branch,"commit":source.head,"issue":source.issue.map(|i|i.0),"issue_version":source.issue.map(|i|i.1)});
+        writer.authorize(writer.login).await?;
+        writer.active(id).await?;
+    }
+    Ok(Json(detail))
+}
+
+async fn cancel(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<StatusCode> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    writer.control(id, queue::Control::Revoke).await?;
+    // Revocation fences new work immediately. The worker may still be draining.
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn admin_cancel(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+) -> Result<StatusCode> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    let repo = &writer.repo;
+    if !principal.can_admin(repo.id)
+        || !app::catalog_membership(&server, &principal, repo)
+            .await?
+            .principal
+            .can_admin(repo.id)
+    {
+        return Err(Error::Forbidden);
+    }
+    // Do not look up the conversation or reveal whether the ID was active.
+    writer.control(id, queue::Control::AdminRevoke).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn context(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+    Json(tool): Json<tools::Tool>,
+) -> Result<Response> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    if writer.active(id).await? != queue::Progress::Queued {
+        return Err(Error::Conflict);
+    }
+    let source = writer.source(id).await?;
+    let profile = writer.permit(id, &source).await?;
+    if profile.execution.is_some()
+        || !matches!(
+            tool,
+            tools::Tool::ReadFile(_)
+                | tools::Tool::SearchCode { .. }
+                | tools::Tool::ReadIssue { .. }
+        )
+    {
+        return Err(Error::NotFound);
+    }
+    let Ok(admission) = super::read_admission::acquire_bulk(&server) else {
+        return Ok(super::read_admission::busy());
+    };
+    let charge = queue::Control::Charge {
+        limit: profile.max_tool_calls,
+    };
+    if !writer.control(id, charge).await? {
+        return Ok(super::read_admission::busy());
+    }
+    let page = tools::read(&writer, &source, tool, None).await?;
+    // No tool data can leave the process until both authorities still agree.
+    writer.permit(id, &source).await?;
+    Ok(super::read_admission::retain(
+        Json(page).into_response(),
+        admission,
+    ))
+}
+
+#[cfg(test)]
+mod tests;

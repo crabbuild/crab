@@ -1,0 +1,152 @@
+use super::*;
+use crate::cells::{
+    directory::IdentityKey, repository::issues::transfer::recovery::schedule_test_transfer,
+};
+
+pub(in crate::cells::repository) fn exercise(
+    ctx: &mut Transaction<'_>,
+    repository: Uuid,
+    action: &str,
+) -> Result<()> {
+    let ask = Ask {
+        repository,
+        actor: IdentityKey {
+            issuer: "urn:crab:test".into(),
+            subject: "alice".into(),
+        },
+        owner_epoch: 1,
+        request_id: Uuid::now_v7(),
+        login: [7; 32],
+        issue: None,
+        selection: None,
+        branch: "refs/heads/main".into(),
+        expected_head: "a".repeat(40),
+        develop: false,
+        execute: false,
+        profile_digest: "b".repeat(64),
+        prompt: "Show the default branch".into(),
+    };
+    ctx.delete_document(LEDGER)?;
+    assert_eq!(GetState::execute(ctx, ())?, LifecycleStatus::Outdated);
+    assert!(matches!(
+        Admit::execute(ctx, ask.clone()),
+        Err(Error::SchemaUnavailable)
+    ));
+    Prepare::execute(ctx, PrepareLifecycleInput { version: 0 })?;
+    assert_eq!(GetState::execute(ctx, ())?, LifecycleStatus::Ready);
+    let now = ctx.now_ms();
+    schedule_test_transfer(ctx, Some(10_000))?;
+    let MutationResult::Success(Admission::Accepted(key)) = Admit::execute(ctx, ask.clone())?
+    else {
+        panic!("expected admission");
+    };
+    assert_eq!(ctx.alarm_deadline()?, Some(now));
+    let (turn, first) = due(ctx)?.unwrap();
+    assert_eq!(ctx.alarm_deadline()?, Some(now + 10_000));
+    schedule_test_transfer(ctx, None)?;
+    assert_eq!(ctx.alarm_deadline()?, Some(now + 15_000));
+    ctx.delete_document(action)?;
+    schedule(ctx)?;
+    assert_eq!(ctx.alarm_deadline()?, Some(now + RETRY_MS));
+
+    ctx.wait(RETRY_MS);
+    let (_, second) = due(ctx)?.unwrap();
+    acknowledge(ctx, key, first)?;
+    let input = outbox(key.session);
+    assert!(ctx.document::<FirstTurn>(&input)?.is_some());
+    acknowledge(ctx, key, second)?;
+    assert!(ctx.document::<FirstTurn>(&input)?.is_none());
+    let access = Access {
+        session: key.session,
+        actor: ask.actor.clone(),
+        epoch: ask.owner_epoch,
+    };
+    let reserve = |decision, maximum| Control::Reserve {
+        decision,
+        maximum,
+        actor_limit: 50,
+        repository_limit: 100,
+    };
+    let mut charge = |change| Control::execute(ctx, (access.clone(), change));
+    assert!(matches!(
+        charge(reserve(2, 50))?,
+        MutationResult::Success(true)
+    ));
+    assert!(matches!(
+        charge(reserve(2, 50))?,
+        MutationResult::Rejected(false)
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            charge(Control::Settle {
+                decision: 2,
+                actual: 10
+            })?,
+            MutationResult::Success(true)
+        ));
+    }
+    assert!(matches!(
+        charge(reserve(5, 41))?,
+        MutationResult::Rejected(false)
+    ));
+    assert!(matches!(
+        charge(reserve(5, 40))?,
+        MutationResult::Success(true)
+    ));
+    let spend = |ctx: &mut Transaction<'_>| -> Result<_> {
+        let status = InspectAdmission::execute(ctx, ())?.unwrap();
+        Ok((
+            status.spend_epoch,
+            status.debited_microusd,
+            status.open_reservations_microusd,
+        ))
+    };
+    assert_eq!(spend(ctx)?, (1, 50, 40));
+    assert_eq!(ctx.alarm_deadline()?, Some(turn.deadline()));
+    ctx.wait(turn.deadline() - ctx.now_ms());
+    assert!(due(ctx)?.is_none());
+    assert_eq!(spend(ctx)?, (1, 50, 0));
+    assert_eq!(ctx.alarm_deadline()?, None);
+    assert!(
+        matches!(Admit::execute(ctx, ask.clone())?, MutationResult::Success(Admission::Accepted(saved)) if saved == key)
+    );
+    assert_eq!(deadline(ctx)?, None);
+
+    use crate::cells::repository::actions::publication::{Deleted, Owned};
+    let mut next = ask;
+    next.request_id = Uuid::now_v7();
+    next.develop = true;
+    next.execute = true;
+    Admit::execute(ctx, next.clone())?;
+    assert!(retire(ctx)?.is_none());
+    let (old, retry) = due(ctx)?.unwrap();
+    Owned::execute(ctx, 2)?;
+    Owned::execute(ctx, 1)?;
+    assert_eq!(spend(ctx)?, (2, 0, 0));
+    acknowledge(ctx, old.key, retry)?;
+    let pin = retire(ctx)?.unwrap();
+    assert_eq!(pin.key, old.key);
+    assert_eq!(deadline(ctx)?, Some(ctx.now_ms() + RETRY_MS));
+    Retired::execute(ctx, pin)?;
+    assert_eq!(deadline(ctx)?, None);
+    assert!(
+        ctx.document::<FirstTurn>(&outbox(old.key.session))?
+            .is_none()
+    );
+    assert!(matches!(
+        Admit::execute(ctx, next.clone()),
+        Err(Error::AccessDenied)
+    ));
+    Deleted::execute(ctx, 3)?;
+    next.owner_epoch = 3;
+    next.request_id = Uuid::now_v7();
+    assert!(matches!(
+        Admit::execute(ctx, next.clone()),
+        Err(Error::AccessDenied)
+    ));
+    Owned::execute(ctx, 3)?;
+    Admit::execute(ctx, next)?;
+    Deleted::execute(ctx, 3)?;
+    assert!(due(ctx)?.is_some());
+    Ok(())
+}

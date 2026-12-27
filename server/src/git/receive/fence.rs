@@ -881,7 +881,7 @@ async fn workflow_snapshot(
             return Ok(None);
         }
     }
-    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let options = RepositoryOptions::default().without_ref_namespaces(crate::git::PRIVATE_ROOTS);
     let (_, git) = repo
         .open_capsule_repository(server, options, &server.cancellation)
         .await?;

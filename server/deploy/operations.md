@@ -133,6 +133,40 @@ ID with the same payload to recover its decision. A new ID represents a new
 mutation. Preserve request IDs and diagnostic logs when investigating uncertain
 writes; keep credentials and raw identity tokens out of logs.
 
+### Monitor Crab Agent
+
+Scrape `/metrics` on each server. The following process-local series use
+the `crab_agent_` prefix. No repository, actor, prompt or command labels
+are exported. Counters reset on restart.
+
+| Suffix | What to watch |
+| --- | --- |
+| `active_attempts`, `attempt_seconds` | Local claimed work and its duration, including cancelled attempts |
+| `missed_wakes_total{reason}` | Local notifications lost to listener lag, full worker capacity, unavailable repository routing or failed admission |
+| `retry_attempts_total` | Claims after an abandoned or failed attempt in the same turn, including explicit retries |
+| `claim_delay_seconds` | Age of the last journal update at claim time, including waits for a lost lease |
+| `first_decision_seconds` | Time after claim to the first new saved decision. Replay alone adds no sample |
+| `model_seconds`, `checkpoint_seconds` | Gateway through checkpoint or interruption, and successful worker writes including history sealing |
+| `tool_seconds`, `tool_output_bytes_total` | New tool observations through checkpoint and JSON bytes excluding captured files |
+| `reserved_microusd_total`, `decision_microusd_total` | Maximum charge entering the gateway and cost of newly acknowledged decisions before settlement |
+| `unconfirmed_calls_total` | Gateway calls that ended locally without an acknowledged decision, including cancellation |
+
+If claim delays rise, compare missed wakes on each peer. Check listener
+backlog for `lagged`, active slots for `capacity`, catalog readiness for
+`repository` and access, profile or claim conflicts for `admission`. A
+queued session schedules another wake before local delivery. A retry can
+replay saved decisions without another provider request. Correlate it
+with `model_seconds_count` before estimating new calls.
+
+Alert on increases in `crab_agent_unconfirmed_calls_total`. Abrupt process
+death can prevent the local counter from advancing. After a crash check
+the [repository debit](../CELLAR.md#drain-the-agent-pilot), provider and
+saved session status before authorizing further spend. The
+maximum reservation normally exceeds the final charge. Subtracting these
+counters cannot establish outstanding debt. Only the durable ledgers govern
+admission. Check [drain status](../CELLAR.md#drain-the-agent-pilot) separately
+for waiting sessions, publication and cleanup.
+
 ## Manage membership and sessions
 
 Use **Settings → Members** or `repository set-members` to update

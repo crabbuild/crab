@@ -16,6 +16,7 @@ pub(in crate::cells) const NAMESPACE: &str = "ORGANIZATIONS";
 const SCHEMA_FORMAT: u64 = 3;
 pub(crate) const MAX_VERSION: u64 = 9_007_199_254_740_991;
 
+pub(crate) mod agent_budget;
 pub(crate) mod automation;
 mod commands;
 pub(crate) mod dataset_admission;
@@ -493,6 +494,11 @@ pub(in crate::cells) fn authorize(
     if mutation && operation == dataset_admission::Expire::ID {
         return Ok(());
     }
+    if mutation && operation == agent_budget::Bill::ID {
+        // Private gateway command. The repository grants the writer access,
+        // including direct collaborators who are not organization members.
+        return Ok(());
+    }
     if mutation
         && matches!(
             operation,
@@ -847,6 +853,7 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match operation {
+        agent_budget::Bill::ID => invoke_mutation::<agent_budget::Bill>(context, input),
         tenant::Bind::ID => invoke_mutation::<tenant::Bind>(context, input),
         #[cfg(test)]
         dataset_admission::Expire::ID => {

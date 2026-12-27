@@ -1,5 +1,6 @@
 mod actions;
 mod activity;
+pub(crate) mod agents;
 mod archive;
 pub(crate) mod artifact_content;
 pub(crate) mod asset_transfer;
@@ -613,6 +614,7 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
         .merge(organizations::properties::repository_routes())
         .merge(checks::routes(Arc::clone(&server)))
         .merge(contents::routes())
+        .merge(agents::routes(Arc::clone(&server)))
         .merge(issues::routes(Arc::clone(&server)))
         .merge(discussion_search::routes(Arc::clone(&server)))
         .merge(labels::routes(Arc::clone(&server)))

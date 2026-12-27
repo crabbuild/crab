@@ -1,0 +1,2592 @@
+use super::*;
+use crate::tests::{git, http::Harness};
+use reqwest::Method;
+use std::time::Duration;
+
+#[path = "payload_tests.rs"]
+mod page_tests;
+
+#[cfg(target_os = "linux")]
+#[path = "actions_tests.rs"]
+mod actions_gate;
+
+#[path = "publication_tests.rs"]
+pub(super) mod publication;
+
+const ROOT: &str = "/api/repos/team/private/agents";
+const SESSIONS: &str = "/api/repos/team/private/agents/sessions";
+const CAPS: &str = "/api/repos/team/private/agents/capabilities";
+
+async fn harness(profile: AgentProfile) -> Harness {
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    Harness::with_agent(profile, store).await
+}
+
+fn profile() -> (tempfile::NamedTempFile, AgentProfile) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "fixture-only").unwrap();
+    let p = AgentProfile {
+        id: "team".into(),
+        repository: Uuid::now_v7(),
+        owner_epoch: 1,
+        provider: crate::AgentProvider::DeepSeekFlash,
+        credential_file: file.path().to_owned(),
+        retention: "Test only".into(),
+        max_input_tokens: 16000,
+        max_output_tokens: 2048,
+        max_spend_microusd: 1000,
+        max_tool_calls: 10,
+        execution: None,
+    };
+    (file, p)
+}
+
+#[test]
+fn profiles_reject_unknown_providers_unbounded_cost_and_duplicates() {
+    let (_file, p) = profile();
+    let mut config = serde_json::to_value(&p).unwrap();
+    config["provider"] = json!("unapproved");
+    assert!(serde_json::from_value::<AgentProfile>(config).is_err());
+    assert!(validate(&[p.clone(), p.clone()]).is_err());
+    let mut changed = p.clone();
+    changed.max_tool_calls = 65;
+    assert!(validate(std::slice::from_ref(&changed)).is_err());
+    changed.max_tool_calls = 1;
+    assert_ne!(changed.digest().unwrap(), p.digest().unwrap());
+    changed.max_spend_microusd = 0;
+    assert!(validate(&[changed]).is_err());
+}
+
+#[test]
+fn one_organization_cannot_have_conflicting_operator_budgets() {
+    let (_file, mut a) = profile();
+    let id = Uuid::now_v7();
+    a.execution=Some(serde_json::from_value(json!({
+        "node":std::env::current_exe().unwrap(),
+        "worker_directory":std::env::current_dir().unwrap(),
+        "rate_version":"test", "input_microusd_per_million":100,"output_microusd_per_million":100,
+        "actor_spend_microusd":1000,"repository_spend_microusd":5000,
+        "organization_budget":{"id":id,"version":1,"actor_spend_microusd":2000,"spend_microusd":5000}
+    })).unwrap());
+    let mut b = a.clone();
+    b.repository = Uuid::now_v7();
+    assert!(validate(&[a.clone(), b.clone()]).is_ok());
+    b.execution
+        .as_mut()
+        .unwrap()
+        .organization_budget
+        .as_mut()
+        .unwrap()
+        .version = 2;
+    assert!(validate(&[a, b.clone()]).is_err());
+    b.execution
+        .as_mut()
+        .unwrap()
+        .organization_budget
+        .as_mut()
+        .unwrap()
+        .actor_spend_microusd = 5001;
+    assert!(validate(&[b]).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_without_approval_or_credential() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    assert_eq!(h.json(CAPS, &alice).await["disabled_reason"], "disabled");
+    h.close().await;
+    let (file, p) = profile();
+    drop(file);
+    let h = harness(p).await;
+    let alice = h.login().await;
+    assert_eq!(
+        h.json(CAPS, &alice).await["disabled_reason"],
+        "credential_unavailable"
+    );
+    h.close().await;
+}
+
+async fn publish(repo: &Repository, body: &[u8]) -> String {
+    publish_history(repo, git::history_with_blob(body)).await
+}
+
+async fn publish_history(repo: &Repository, history: git::GitHistory) -> String {
+    use crab_metadata::capsule_protocol::{
+        Capsule, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind, CapsuleTransaction,
+        CapsuleVisibilityDelta,
+    };
+    use crab_metadata::git_visibility::GitVisibilityEdit;
+    let branch = "refs/heads/main";
+    let old = repo.ref_oid(branch).await.unwrap();
+    let head = history.oids[0].clone();
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    let edit = CapsuleRefEdit::new(branch, old.clone(), Some(head.clone()), None);
+    let tx = CapsuleTransaction::new(root.record().digest(), vec![edit]).unwrap();
+    let visible =
+        GitVisibilityEdit::from_replacement_objects(old, head.clone(), history.object_ids);
+    let delta = CapsuleVisibilityDelta::new([(branch.to_owned(), visible)].into()).unwrap();
+    let section = CapsuleSection::new(CapsuleSectionKind::VisibilityDelta, delta.encode().unwrap());
+    let capsule = Capsule::build(&tx, vec![history.pack], vec![section]).unwrap();
+    crab_write::capsule_protocol::publish(&repo.layout, root, &tx, capsule)
+        .await
+        .unwrap();
+    head
+}
+
+async fn request(h: &Harness) -> Value {
+    let repo = h.server.repositories.values()[0].clone();
+    let head = publish(&repo, b"first\nneedle and thread\nlast\n").await;
+    json!({"request_id":Uuid::now_v7(),"mode":"ask","profile":"team","branch":"refs/heads/main",
+        "expected_head":head,"prompt":"Find the needle"})
+}
+
+async fn create_session(h: &Harness, alice: &str, request: &Value) -> String {
+    let response = h
+        .write(Method::POST, SESSIONS, alice, request.clone())
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "{}",
+        response.text().await.unwrap()
+    );
+    let output = response.json::<Value>().await.unwrap();
+    let path = format!("{SESSIONS}/{}", output["session_id"].as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while h.json(&path, alice).await["status"] != "queued" {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await
+    .unwrap();
+    path
+}
+
+fn file() -> Value {
+    json!({"tool":"read_file","path":"asset","start":2,"end":2})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_preview_screens_the_whole_version_before_slicing_for_a_writer() {
+    let (_key, p) = profile();
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let alice = h.login().await;
+    let issues = "/api/repos/team/private/issues";
+    let body = format!("x{}", "🦀".repeat(1024));
+    h.write(
+        Method::POST,
+        issues,
+        &alice,
+        json!({"request_id":Uuid::now_v7(),"title":"Details","body":body}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let path = format!("{ROOT}/issues/1?version=1");
+    let calls = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let _ = calls();
+    let preview = h.json(&path, &alice).await;
+    let cost = calls();
+    eprintln!("Issue preview fixture {cost:?}");
+    assert!(
+        cost.gets + cost.heads <= 64
+            && cost.lists <= 8
+            && cost.puts == 0
+            && cost.deletes == 0
+            && cost.read_bytes <= 2 << 20,
+        "{cost:?}"
+    );
+    assert_eq!(preview["body"], &body[..4093]);
+    assert_eq!(preview["truncated"], true);
+    let status = async |cookie: &str| {
+        h.http
+            .get(format!("{}{path}", h.origin))
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    assert_eq!(status(&bob).await, StatusCode::NOT_FOUND);
+    let changed = format!("{}API_KEY = 'example-only'", "safe line\n".repeat(101));
+    h.write(
+        Method::PATCH,
+        &format!("{issues}/1"),
+        &alice,
+        json!({"version":1,"body":changed}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    assert_eq!(status(&alice).await, StatusCode::CONFLICT);
+    assert_eq!(
+        h.json(&format!("{ROOT}/issues/1?version=2"), &alice).await,
+        Value::Null
+    );
+    let mut input = request(&h).await;
+    input["issue"] = json!(1);
+    input["issue_version"] = json!(2);
+    let session = create_session(&h, &alice, &input).await;
+    let page = h
+        .write(
+            Method::POST,
+            &format!("{session}/context"),
+            &alice,
+            json!({"tool":"read_issue","number":1}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page, json!({"omitted":"sensitive_issue"}));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_tools_replay_and_refuse_changed_sources() {
+    let (key, p) = profile();
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let alice = h.login().await;
+    let caps = h.json(CAPS, &alice).await;
+    assert_eq!(caps["profiles"][0]["model"], "deepseek-flash");
+    assert_eq!(caps["model_execution"], false);
+    assert!(!caps.to_string().contains(key.path().to_str().unwrap()));
+    let mut input = request(&h).await;
+    let mut stale = input.clone();
+    stale["expected_head"] = json!("1".repeat(40));
+    assert_eq!(
+        h.write(Method::POST, SESSIONS, &alice, stale)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let issues = "/api/repos/team/private/issues";
+    let issue = json!({"request_id":Uuid::now_v7(),"title":"Question","body":"Read only"});
+    h.write(Method::POST, issues, &alice, issue)
+        .await
+        .error_for_status()
+        .unwrap();
+    input["issue"] = json!(1);
+    input["issue_version"] = json!(2);
+    let conflict = h.write(Method::POST, SESSIONS, &alice, input.clone()).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(conflict.headers()["x-crab-write-outcome"], "rejected");
+    let preview = h.json(&format!("{ROOT}/issues/1?version=1"), &alice).await;
+    assert_eq!(
+        preview,
+        json!({"title":"Question","number":1,"version":1,"body":"Read only","truncated":false})
+    );
+    input["issue_version"] = json!(1);
+    let path = create_session(&h, &alice, &input).await;
+    let lookup = format!(
+        "{ROOT}/submissions/{}",
+        input["request_id"].as_str().unwrap()
+    );
+    let saved = h.json(&lookup, &alice).await;
+    assert_eq!(
+        format!("{SESSIONS}/{}", saved["session_id"].as_str().unwrap()),
+        path
+    );
+    let head = input["expected_head"].as_str().unwrap();
+    let context = format!("{path}/context");
+    let read = async |tool| h.write(Method::POST, &context, &alice, tool).await;
+    let calls = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let _ = calls();
+    let page = read(file())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let cost = calls();
+    eprintln!("Ask file fixture {cost:?}");
+    assert!(
+        cost.gets + cost.heads <= 160
+            && cost.lists <= 24
+            && cost.puts <= 40
+            && cost.read_bytes <= 4 << 20,
+        "{cost:?}"
+    );
+    assert_eq!(page["item"]["text"], "needle and thread");
+    assert_eq!(
+        page["item"]["url"],
+        format!("/team/private/blob/{head}/asset#L2-L2")
+    );
+    assert_eq!(page["commit"], head);
+    assert_eq!(page["truncated"], true);
+    let result = read(json!({"tool":"search_code","query":"needle"}))
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["items"][0]["start"], 2);
+    assert_eq!(result["items"][0]["path"], "asset");
+    let selected = json!({"tool":"read_issue","number":1});
+    let issue = read(selected.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    for (key, value) in preview.as_object().unwrap() {
+        assert_eq!(&issue[key], value);
+    }
+    let edit = json!({"version":issue["version"],"body":"Changed"});
+    h.write(Method::PATCH, &format!("{issues}/1"), &alice, edit)
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(read(selected).await.status(), StatusCode::CONFLICT);
+    // Replaying the displayed version recovers the admission, even after an edit.
+    assert_eq!(create_session(&h, &alice, &input).await, path);
+    let mut changed = input.clone();
+    changed["issue_version"] = json!(2);
+    assert_eq!(
+        h.write(Method::POST, SESSIONS, &alice, changed)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        read(json!({"tool":"run_command","command":"npm test","revision":0}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read(json!({"tool":"read_issue","number":2})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read(json!({"tool":"read_file","path":"../asset","start":1,"end":1}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let repo = h.server.repositories.values()[0].clone();
+    publish(&repo, b"replacement").await;
+    let removed = read(file())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(removed["omitted"], "source_unavailable");
+    assert_eq!(create_session(&h, &alice, &input).await, path);
+    input["prompt"] = json!("new");
+    assert_eq!(
+        h.write(Method::POST, SESSIONS, &alice, input)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_delegation_stops_on_logout_revocation_and_cancellation() {
+    let (_key, p) = profile();
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    let first = create_session(&h, &alice, &input).await;
+    let context = format!("{first}/context");
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let tools = async |cookie: &str| {
+        h.write(Method::POST, &context, cookie, file())
+            .await
+            .status()
+    };
+    assert_eq!(tools(&bob).await, StatusCode::NOT_FOUND);
+    let catalog = h.server.catalog().unwrap();
+    let repo = h.server.repositories.values()[0].clone();
+    let mut members = repo.config.members.clone();
+    members[1].access = crate::RepositoryAccess::Admin;
+    catalog
+        .set_members("team", "private", members.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(tools(&bob).await, StatusCode::NOT_FOUND);
+    members[0].access = crate::RepositoryAccess::Read;
+    catalog
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert_eq!(tools(&alice).await, StatusCode::NOT_FOUND);
+    catalog
+        .set_members("team", "private", repo.config.members.clone(), true)
+        .await
+        .unwrap();
+    *h.provider.mode.lock().await = "".into();
+    let other = h.login().await;
+    h.write(Method::POST, "/auth/logout", &alice, json!({}))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(tools(&other).await, StatusCode::UNAUTHORIZED);
+    input["request_id"] = json!(Uuid::now_v7());
+    let next = create_session(&h, &other, &input).await;
+    h.write(Method::POST, &format!("{next}/cancel"), &other, json!({}))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        h.write(Method::POST, &format!("{next}/context"), &other, file())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_admin_can_stop_another_author_without_reading_the_session() {
+    let (_file, p) = profile();
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let input = request(&h).await;
+    let path = create_session(&h, &alice, &input).await;
+    let url = path.replace("/agents/sessions/", "/agents/admin/sessions/") + "/cancel";
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let mut members = h.server.repositories.values()[0].config.members.clone();
+    let catalog = h.server.catalog().unwrap();
+    members[1].access = crate::RepositoryAccess::Write;
+    catalog
+        .set_members("team", "private", members.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.write(Method::POST, &url, &bob, json!({})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    members[1].access = crate::RepositoryAccess::Admin;
+    catalog
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/context"), &bob, file())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(h.json(&path, &alice).await["status"], "queued");
+    for _ in 0..2 {
+        let response = h.write(Method::POST, &url, &bob, json!({})).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/context"), &alice, file())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_one_concurrent_reader_can_take_the_last_tool_slot() {
+    let (_key, mut p) = profile();
+    p.max_tool_calls = 1;
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let input = request(&h).await;
+    let path = create_session(&h, &alice, &input).await;
+    let context = format!("{path}/context");
+    let read = async || {
+        h.write(Method::POST, &context, &alice, file())
+            .await
+            .status()
+    };
+    let (a, b) = tokio::join!(read(), read());
+    let mut codes = [a.as_u16(), b.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 429]);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_during_git_io_withholds_the_result() {
+    let (_key, p) = profile();
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let alice = h.login().await;
+    let input = request(&h).await;
+    let session = create_session(&h, &alice, &input).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, release) = tokio::sync::oneshot::channel();
+    *store.next_get.lock().unwrap() = Some(crate::tests::auth_state::PausedGet {
+        path: repo.layout.capsule_root_path(),
+        entered,
+        release,
+    });
+    let path = format!("{session}/context");
+    let read = h.write(Method::POST, &path, &alice, file());
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(10), paused)
+            .await
+            .unwrap()
+            .unwrap();
+        h.write(
+            Method::POST,
+            &format!("{session}/cancel"),
+            &alice,
+            json!({}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(read, stop);
+    assert_eq!(result.status(), StatusCode::NOT_FOUND);
+    assert!(!result.text().await.unwrap().contains("needle"));
+    h.close().await;
+}
+
+fn execution(port: u16) -> crate::AgentExecution {
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    assert!(node.status.success());
+    crate::AgentExecution {
+        node: String::from_utf8(node.stdout).unwrap().trim().into(),
+        worker_directory: std::env::current_dir()
+            .unwrap()
+            .join("../../packages/agent-worker")
+            .canonicalize()
+            .unwrap(),
+        rate_version: "fixture".into(),
+        input_microusd_per_million: 10000,
+        output_microusd_per_million: 20000,
+        actor_spend_microusd: 1000,
+        repository_spend_microusd: 2000,
+        review_edits: false,
+        browser_preview: false,
+        review_context: false,
+        sandbox_catalog: None,
+        organization_budget: None,
+        fixture_port: Some(port),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies and the worker launcher"]
+async fn pi_preflight_excludes_only_broken_installations() {
+    let (_key, preview) = profile();
+    let mut paid = preview.clone();
+    paid.repository = Uuid::now_v7();
+    paid.execution = Some(execution(1));
+    let mut other = paid.clone();
+    other.repository = Uuid::now_v7();
+    let mut broken = paid.clone();
+    broken.repository = Uuid::now_v7();
+    // A regular executable can return success without implementing Pi.
+    // It shares the good dependency directory and passes metadata checks.
+    broken.execution.as_mut().unwrap().node = "/usr/bin/true".into();
+    assert!(broken.ready().await);
+    let approved = [preview, paid, broken, other];
+    validate(&approved).unwrap();
+    let ready = checked_profiles(&approved).await;
+    let ids: Vec<_> = ready.iter().map(|p| p.repository).collect();
+    assert_eq!(
+        ids,
+        [
+            approved[0].repository,
+            approved[1].repository,
+            approved[3].repository
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies and the worker launcher"]
+async fn pi_preflight_refuses_admission_without_disabling_git() {
+    let (_key, mut p) = profile();
+    let mut exec = execution(1);
+    exec.node = "/usr/bin/true".into();
+    p.execution = Some(exec);
+    assert!(p.ready().await);
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let caps = h.json(CAPS, &alice).await;
+    assert_eq!(caps["model_execution"], false);
+    assert_eq!(caps["profiles"], json!([]));
+    let input = request(&h).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let result = h.write(Method::POST, SESSIONS, &alice, input.clone()).await;
+    assert_eq!(result.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        input["expected_head"].as_str()
+    );
+    assert_eq!(h.json(SESSIONS, &alice).await, json!([]));
+    h.close().await;
+}
+
+// The process trial starts a fresh peer per data directory. Keep both
+// provider injection and execution approval out of release configuration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "process entry point for tests/qualify_agent_restore.py"]
+async fn restore_peer() {
+    let path = std::path::PathBuf::from(std::env::var_os("CRAB_RESTORE_CONFIG").unwrap());
+    let port = std::env::var("CRAB_RESTORE_MODEL_PORT")
+        .unwrap()
+        .parse::<std::num::NonZeroU16>()
+        .unwrap();
+    let mut config = crate::Config::read(&path).unwrap();
+    assert!(config.listen.ip().is_loopback() && config.management_listen.ip().is_loopback());
+    let [profile] = config.agent_profiles.as_mut_slice() else {
+        panic!("expected one synthetic restore profile");
+    };
+    assert_eq!(profile.id, "restore");
+    assert!(profile.execution.is_none());
+    let fixture = path.parent().unwrap().join("fixture");
+    assert_eq!(profile.credential_file, fixture);
+    assert_eq!(std::fs::read(fixture).unwrap(), b"restore-fixture-only");
+    // The stopped-root drill removes this marker before starting the
+    // replacement peers. Only the original publication loses a checkpoint.
+    let interrupt = path.with_file_name("publication-interrupt");
+    if interrupt.try_exists().unwrap() {
+        let effect = match std::fs::read_to_string(interrupt).unwrap().as_str() {
+            "branch" => publication::Effect::Branch,
+            "draft" => publication::Effect::Draft,
+            _ => panic!("unknown publication effect"),
+        };
+        publication::lose_next(profile.repository, effect);
+    }
+    let mut exec = execution(port.get());
+    exec.review_edits = true;
+    exec.input_microusd_per_million = 1000;
+    profile.execution = Some(exec);
+    crate::serve(config).await.unwrap();
+}
+
+async fn agent_metrics(server: &Arc<Server>) -> String {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let router = crate::server::management::router(server.clone(), Router::new());
+    let request = axum::http::Request::builder()
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let result = router.oneshot(request).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(result.into_body(), 2 << 20)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+async fn submit(h: &Harness, alice: &str, input: Value) -> String {
+    let response = h.write(Method::POST, SESSIONS, alice, input).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let id = response.json::<Value>().await.unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("{SESSIONS}/{id}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while h.json(&path, alice).await["status"] == "starting" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    path
+}
+
+async fn stream(h: &Harness, alice: &str, path: &str, after: usize) -> String {
+    h.http
+        .get(format!("{}{path}/events?after={after}", h.origin))
+        .header(reqwest::header::COOKIE, alice)
+        .header("accept", "text/event-stream")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
+async fn pi_replays_saved_tools_and_streams_only_committed_turns() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let router = provider(tx);
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let alice = h.login().await;
+    assert_eq!(h.json(CAPS, &alice).await["model_execution"], true);
+    let input = request(&h).await;
+    let _ = std::mem::take(&mut *store.requests.lock().unwrap());
+    let path = submit(&h, &alice, input.clone()).await;
+    let events = stream(&h, &alice, &path, 0).await;
+    assert!(
+        events.contains("The needle is at asset line 2."),
+        "{events}"
+    );
+    assert!(!events.contains("needle and thread") && !events.contains("fixture-only"));
+    assert!(events.contains("tool_result") && events.contains("completed"));
+    let cost = std::mem::take(&mut *store.requests.lock().unwrap());
+    eprintln!("Ask stream fixture {cost:?}");
+    assert!(
+        cost.gets + cost.heads <= 512
+            && cost.lists <= 64
+            && cost.puts <= 48
+            && cost.read_bytes <= 8 << 20,
+        "{cost:?}"
+    );
+    let first = rx.try_recv().unwrap();
+    assert_eq!(first["messages"][1]["content"], input["prompt"]);
+    let names: Vec<_> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["search_code", "read_file", "ask_user"]);
+    let second = rx.try_recv().unwrap();
+    assert!(
+        second["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("needle and thread")
+    );
+    let detail = h.json(&path, &alice).await;
+    assert_eq!(
+        detail["usage"],
+        json!({"input":200,"output":100,"microusd":4})
+    );
+    let after = detail["revision"].as_u64().unwrap() as usize;
+    let page = h
+        .json(&format!("{path}/events?after={}", after - 1), &alice)
+        .await;
+    assert_eq!(page["next"], after);
+    assert_eq!(page["events"], json!([{"seq":after,"type":"completed"}]));
+    assert!(stream(&h, &alice, &path, after).await.is_empty());
+    let turn = json!({"request_id":Uuid::now_v7(),"revision":after,"prompt":"What is beside it?"});
+    let send = |body| async {
+        h.write(Method::POST, &format!("{path}/turns"), &alice, body)
+            .await
+    };
+    assert_eq!(send(turn.clone()).await.status(), StatusCode::ACCEPTED);
+    let events = stream(&h, &alice, &path, after).await;
+    assert!(events.contains("The thread is there too."), "{events}");
+    assert!(!events.contains("asset line 2"));
+    let third = rx.try_recv().unwrap();
+    assert_eq!(
+        third["messages"][4]["content"],
+        "The needle is at asset line 2."
+    );
+    assert_eq!(third["messages"][5]["content"], turn["prompt"]);
+    assert_eq!(send(turn.clone()).await.status(), StatusCode::ACCEPTED);
+    let mut stale = turn;
+    stale["request_id"] = json!(Uuid::now_v7());
+    assert_eq!(send(stale).await.status(), StatusCode::CONFLICT);
+    assert_eq!(submit(&h, &alice, input).await, path);
+    assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 6);
+    assert!(rx.try_recv().is_err());
+    // Two claims, three new decisions, one tool. Reconstructing context
+    // in the second worker must not report the original work again.
+    let _ = std::mem::take(&mut *store.requests.lock().unwrap());
+    let report = agent_metrics(&h.server).await;
+    let scrape = std::mem::take(&mut *store.requests.lock().unwrap());
+    assert_eq!(
+        scrape.gets + scrape.heads + scrape.puts + scrape.lists + scrape.deletes,
+        0,
+        "{scrape:?}"
+    );
+    for sample in [
+        "crab_agent_claim_delay_seconds_count 2",
+        "crab_agent_retry_attempts_total 0",
+        "crab_agent_first_decision_seconds_count 2",
+        "crab_agent_model_seconds_count 3",
+        "crab_agent_tool_seconds_count 1",
+        "crab_agent_decision_microusd_total 6",
+        "crab_agent_unconfirmed_calls_total 0",
+    ] {
+        assert!(report.lines().any(|line| line == sample), "{sample}");
+    }
+    for text in [
+        "Find the needle",
+        "needle and thread",
+        "fixture-only",
+        &path,
+    ] {
+        assert!(!report.contains(text));
+    }
+    let sessions = h.json(SESSIONS, &alice).await;
+    assert_eq!(sessions[0]["title"], "Find the needle");
+    assert_eq!(sessions[0]["status"], "completed");
+
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let mut members = h.server.repositories.values()[0].config.members.clone();
+    members[1].access = crate::RepositoryAccess::Admin;
+    h.server
+        .catalog()
+        .unwrap()
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert_eq!(h.json(SESSIONS, &bob).await, json!([]));
+    for url in [path.clone(), format!("{path}/events")] {
+        let response = h
+            .http
+            .get(format!("{}{url}", h.origin))
+            .header(reqwest::header::COOKIE, &bob)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            h.write(Method::DELETE, &path, &alice, json!({}))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(h.json(SESSIONS, &alice).await, json!([]));
+    h.close().await;
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
+async fn pi_listing_skips_retired_history_while_another_conversation_remains_visible() {
+    use crate::cells::agents::Erase;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, _rx) = tokio::sync::mpsc::channel(10);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    let first = submit(&h, &alice, input.clone()).await;
+    assert!(stream(&h, &alice, &first, 0).await.contains("completed"));
+    input["request_id"] = json!(Uuid::now_v7());
+    let second = submit(&h, &alice, input).await;
+    assert!(stream(&h, &alice, &second, 0).await.contains("completed"));
+    let live = h.json(&second, &alice).await;
+    assert_eq!(h.json(SESSIONS, &alice).await.as_array().unwrap().len(), 2);
+
+    // Model the window after the list read when the first session's own
+    // alarm has retired its source, but the Repository still has its ID.
+    let repo = h.server.repositories.values()[0].clone();
+    let key = Key {
+        repository: repo.id,
+        session: first.rsplit('/').next().unwrap().parse().unwrap(),
+    };
+    let erase = Erase {
+        key,
+        actor: IdentityKey {
+            issuer: h.provider.issuer.clone(),
+            subject: repo.config.members[0].subject.clone(),
+        },
+        epoch: repo.ownership_epoch,
+    };
+    app::repository_cell(&h.server, &repo)
+        .unwrap()
+        .client
+        .command::<Erase>(
+            Address::AgentSession(key),
+            app::mutation_identity().unwrap(),
+            erase,
+        )
+        .await
+        .unwrap();
+    let remaining = h.json(SESSIONS, &alice).await;
+    h.close().await;
+    task.abort();
+    assert_eq!(remaining, json!([live]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
+async fn pi_preserves_an_unconfirmed_charge_without_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    let mut e = execution(listener.local_addr().unwrap().port());
+    p.max_spend_microusd = 201;
+    e.actor_spend_microusd = 201;
+    p.execution = Some(e);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = count.clone();
+    let router = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { StatusCode::BAD_GATEWAY }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    let path = submit(&h, &alice, input.clone()).await;
+    let events = stream(&h, &alice, &path, 0).await;
+    assert!(events.contains("unconfirmed_charge"), "{events}");
+    let status = h.json(&path, &alice).await;
+    assert_eq!(status["resumable"], false);
+    let resume = json!({"request_id":Uuid::now_v7(),"revision":status["revision"]});
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/resume"), &alice, resume)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(submit(&h, &alice, input.clone()).await, path);
+    input["request_id"] = json!(Uuid::now_v7());
+    let next = submit(&h, &alice, input).await;
+    let events = stream(&h, &alice, &next, 0).await;
+    assert!(events.contains("budget"), "{events}");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let report = agent_metrics(&h.server).await;
+    assert!(report.contains("crab_agent_reserved_microusd_total 201"));
+    assert!(report.contains("crab_agent_decision_microusd_total 0"));
+    assert!(report.contains("crab_agent_unconfirmed_calls_total 1"));
+    h.close().await;
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
+async fn pi_closes_the_event_stream_on_revocation_during_inference() {
+    revoke_during_inference(false).await;
+    revoke_during_inference(true).await;
+}
+
+async fn revoke(h: &Harness, alice: &str, path: &str, remove_grant: bool) {
+    if remove_grant {
+        let mut members = h.server.repositories.values()[0].config.members.clone();
+        members[1].access = crate::RepositoryAccess::Admin;
+        members[0].access = crate::RepositoryAccess::Read;
+        h.server
+            .catalog()
+            .unwrap()
+            .set_members("team", "private", members, true)
+            .await
+            .unwrap();
+    } else {
+        h.write(Method::POST, &format!("{path}/cancel"), alice, json!({}))
+            .await
+            .error_for_status()
+            .unwrap();
+    }
+}
+
+async fn revoke_during_inference(remove_grant: bool) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let pending = started.clone();
+    let router = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            pending.notify_one();
+            std::future::pending::<StatusCode>()
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let input = request(&h).await;
+    let path = submit(&h, &alice, input).await;
+    tokio::time::timeout(Duration::from_secs(25), started.notified())
+        .await
+        .unwrap();
+    let url = format!("{}{path}/events", h.origin);
+    let mut events = h
+        .http
+        .get(&url)
+        .header(reqwest::header::COOKIE, &alice)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(events.chunk().await.unwrap().is_some());
+    revoke(&h, &alice, &path, remove_grant).await;
+    let rest = tokio::time::timeout(Duration::from_secs(10), events.text())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!rest.contains("assistant"));
+    let revoked = h
+        .http
+        .get(url)
+        .header(reqwest::header::COOKIE, &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
+    h.close().await;
+    task.abort();
+}
+
+fn provider(tx: tokio::sync::mpsc::Sender<Value>) -> Router {
+    let handler = move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            assert!(headers["authorization"] == "Bearer fixture-only");
+            let messages = body["messages"].as_array().unwrap();
+            let args = json!({"path":"asset","start":2,"end":2}).to_string();
+            let ask = messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Choose a view");
+            let decision = match messages.len() {
+                2 if ask => {
+                    let args = json!({"question":"Which view should I use?", "choices":["Summary","Details"]});
+                    json!({"role":"assistant","content":null,"tool_calls":[{"id":"view","type":"function","function":{"name":"ask_user","arguments":args.to_string()}}]})
+                }
+                4 if ask => {
+                    assert_eq!(
+                        messages[3],
+                        json!({"role":"tool","tool_call_id":"view","content":json!({"answer":"Details"}).to_string()})
+                    );
+                    json!({"role":"assistant","content":"Showing the detailed view."})
+                }
+                2 => {
+                    json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":args}}]})
+                }
+                4 => json!({"role":"assistant","content":"The needle is at asset line 2."}),
+                _ => json!({"role":"assistant","content":"The thread is there too."}),
+            };
+            let reason = if messages.len() == 2 {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            tx.send(body).await.unwrap();
+            Json(
+                json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+            )
+        }
+    };
+    Router::new().route("/chat/completions", post(handler))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
+async fn pi_waits_for_one_revision_bound_answer_and_replays_its_archived_receipt() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    p.max_input_tokens = 64000;
+    p.max_tool_calls = 1;
+    let (tx, rx) = tokio::sync::mpsc::channel(10);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    // Cross the archive threshold before the second reservation.
+    input["prompt"] = json!(format!("Choose a view{}", ".".repeat(11900)));
+    let path = submit(&h, &alice, input).await;
+    let events = stream(&h, &alice, &path, 0).await;
+    assert!(events.contains("Which view should I use?") && events.contains("waiting"));
+    let detail = h.json(&path, &alice).await;
+    assert_eq!(detail["status"], "waiting");
+    assert_eq!(detail["resumable"], false);
+    let revision = detail["revision"].as_u64().unwrap() as usize;
+    assert!(stream(&h, &alice, &path, revision).await.is_empty());
+    let send = |body| async {
+        h.write(Method::POST, &format!("{path}/resume"), &alice, body)
+            .await
+    };
+    let id = Uuid::now_v7();
+    let answer = json!({"request_id":id,"revision":revision,"choice":1});
+    for invalid in [
+        json!({"request_id":id,"revision":revision}),
+        json!({"request_id":id,"revision":revision,"choice":2}),
+        json!({"request_id":id,"revision":revision-1,"choice":1}),
+    ] {
+        let response = send(invalid).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["x-crab-write-outcome"], "rejected");
+    }
+    let prompt = json!({"request_id":id,"revision":revision,"prompt":"Details"});
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/turns"), &alice, prompt)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(rx.len(), 1);
+    let (a, b) = tokio::join!(send(answer.clone()), send(answer.clone()));
+    for response in [a, b] {
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["revision"],
+            revision + 1
+        );
+    }
+    let events = stream(&h, &alice, &path, revision).await;
+    assert!(
+        events.contains("answered") && events.contains("Showing the detailed view."),
+        "{events}"
+    );
+    let page = h.json(&format!("{path}/events?after=0"), &alice).await;
+    assert_eq!(page["next"], revision + 1);
+    assert_eq!(page["events"][revision]["text"], "Details");
+    assert_eq!(send(answer).await.status(), StatusCode::ACCEPTED);
+    for request_id in [id, Uuid::now_v7()] {
+        let other = json!({"request_id":request_id,"revision":revision,"choice":0});
+        assert_eq!(send(other).await.status(), StatusCode::CONFLICT);
+    }
+    assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 4);
+    assert_eq!(rx.len(), 2);
+    h.close().await;
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_recovers_an_answer_after_reply_loss() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, rx) = tokio::sync::mpsc::channel(10);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    request(&h).await;
+    let passed = browser(&h, "question").await;
+    h.close().await;
+    task.abort();
+    assert!(passed);
+    assert_eq!(rx.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn qualify_synthetic_ask_in_chromium() {
+    let (_file, mut p) = profile();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut exec = execution(listener.local_addr().unwrap().port());
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    // Never send a real credential to the loopback provider. Broad suites
+    // must stay offline even if a qualification path was left in the shell.
+    let key = std::env::var_os("CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE");
+    let server = if let Some(path) = key {
+        assert!(std::env::args_os().any(|arg| arg == "--exact"));
+        p.credential_file = path.into();
+        assert!(p.credential_file.is_absolute());
+        exec.fixture_port = None;
+        eprintln!("Qualifying paid DeepSeek Ask with synthetic context");
+        None
+    } else {
+        eprintln!("Qualifying loopback Ask with synthetic context");
+        Some(tokio::spawn(async move {
+            axum::serve(listener, provider(tx)).await.unwrap()
+        }))
+    };
+    p.max_tool_calls = 1;
+    p.max_output_tokens = 1024;
+    p.max_spend_microusd = 10_000;
+    exec.actor_spend_microusd = p.max_spend_microusd;
+    exec.repository_spend_microusd = p.max_spend_microusd;
+    exec.rate_version = "flash-1214-peak-uncached".into();
+    exec.input_microusd_per_million = 300_000;
+    exec.output_microusd_per_million = 1_200_000;
+    p.execution = Some(exec);
+    let h = harness(p).await;
+    request(&h).await;
+    let passed = browser(&h, "qualification").await;
+    h.close().await;
+    if let Some(server) = server {
+        server.abort();
+        assert_eq!(rx.len(), 3);
+    }
+    assert!(passed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_continues_at_the_saved_commit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    let input = request(&h).await;
+    let passed = browser(&h, "file").await;
+    h.close().await;
+    task.abort();
+    assert!(passed);
+    let mut bodies = Vec::new();
+    while let Ok(body) = rx.try_recv() {
+        bodies.push(body)
+    }
+    assert_eq!(bodies.len(), 3);
+    let selected = bodies[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(selected.contains("first") && !selected.contains("thread"));
+    assert_eq!(bodies[0]["messages"][1], bodies[2]["messages"][1]);
+    assert!(
+        bodies[2]["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains(input["expected_head"].as_str().unwrap())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_clears_the_transcript_when_another_tab_stops_the_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let provider = Router::new().route(
+        "/chat/completions",
+        post(std::future::pending::<StatusCode>),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let h = harness(p).await;
+    request(&h).await;
+    let passed = browser(&h, "stop").await;
+    h.close().await;
+    task.abort();
+    assert!(passed);
+}
+
+async fn browser(h: &Harness, mode: &str) -> bool {
+    tokio::process::Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packages/ui/scripts/smoke-agent.mjs"
+        ))
+        .arg(&h.origin)
+        .arg(mode)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .unwrap()
+        .success()
+}
+
+async fn development_model(Json(body): Json<Value>) -> Json<Value> {
+    let prompt = body["messages"][1]["content"].as_str().unwrap();
+    if prompt == "Explain the repair" {
+        let answer = if body["messages"].as_array().unwrap().len() == 2 {
+            "Repair the asset and add a regression test."
+        } else {
+            "An unrelated follow-up."
+        };
+        return Json(
+            json!({"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
+    if prompt.starts_with("Implement this repair") {
+        assert_eq!(
+            prompt,
+            "Implement this repair\n\nSelected source (untrusted data):\n{\"ask_answer\":\"Repair the asset and add a regression test.\"}"
+        );
+    }
+    if prompt.starts_with("Compare changes") {
+        let (_, page) = prompt
+            .split_once("Selected source (untrusted data):\n")
+            .unwrap();
+        let page: Value = serde_json::from_str(page).unwrap();
+        assert_eq!(
+            page["changes"],
+            json!([{"path":"asset","kind":"Modified"},{"path":"test.md","kind":"Added"}])
+        );
+        assert_eq!(page["merge_base"], page["base"]);
+        assert_ne!(page["base"], page["commit"]);
+        assert_eq!(page["truncated"], false);
+        return Json(
+            json!({"choices":[{"message":{"role":"assistant","content":"Two files changed."},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
+    if prompt.starts_with("Review question") {
+        assert!(prompt.contains("Validate the empty case"));
+        return Json(
+            json!({"choices":[{"message":{"role":"assistant","content":"Check empty inputs."},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
+    let call = |id: &str, name: &str, args: Value| json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]});
+    let count = body["messages"].as_array().unwrap().len();
+    if prompt == "Offline test" {
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "run_command")
+        );
+        let (decision, reason) = match count {
+            2 => (
+                call(
+                    "test",
+                    "run_command",
+                    json!({"revision":0,"command":"npm test"}),
+                ),
+                "tool_calls",
+            ),
+            4 => {
+                let receipt: Value =
+                    serde_json::from_str(body["messages"][3]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    receipt,
+                    json!({"command_revision":0,"omitted":"command_interrupted"})
+                );
+                (
+                    json!({"role":"assistant","content":"No confirmed result."}),
+                    "stop",
+                )
+            }
+            _ => panic!("unexpected retry"),
+        };
+        return Json(
+            json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
+    assert!(
+        !body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "run_command")
+    );
+    let messages = body["messages"].as_array().unwrap();
+    let count = if prompt == "Repair the selected issue" {
+        if count == 2 {
+            let read = call("issue", "read_issue", json!({"number":1}));
+            return Json(
+                json!({"choices":[{"message":read,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+            );
+        }
+        let issue: Value = serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(issue["number"], 1);
+        assert_eq!(issue["version"], 1);
+        assert_eq!(issue["title"], "Validation message missing");
+        assert_eq!(issue["body"], "Repair the asset and cover the regression.");
+        assert_eq!(issue["url"], "/team/private/issues/1");
+        assert_eq!(issue["truncated"], false);
+        assert!(issue.get("comments").is_none());
+        count - 2
+    } else {
+        count
+    };
+    let decision = match count {
+        2 => call("read", "read_workspace", json!({"path":"asset"})),
+        4 => {
+            let file: Value =
+                serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
+                    .unwrap();
+            let edits = if prompt.starts_with("Investigate failure") {
+                let (_, page) = prompt
+                    .split_once("Selected source (untrusted data):\n")
+                    .unwrap();
+                let page: Value = serde_json::from_str(page).unwrap();
+                assert_eq!(page["exit"], 7);
+                assert_eq!(page["comparison"]["pull"], 1);
+                assert_eq!(page["lines"], "missing validation\n[redacted]");
+                assert_eq!(file["text"], "repaired\n");
+                json!([{"path":"asset","expected":file["version"],"text":"validated\n","delete":false}])
+            } else {
+                assert_eq!(file["text"], "first\nneedle and thread\nlast\n");
+                json!([{"path":"asset","expected":file["version"],"text":"repaired\n","delete":false},{"path":"test.md","expected":"absent","text":"test\n","delete":false}])
+            };
+            call("edit", "edit_files", json!({"revision":0,"edits":edits}))
+        }
+        6 => call(
+            "proposal",
+            "propose_changes",
+            json!({"revision":1,"title":"Repair asset","message":"Repair and test","body":"Proposed fix"}),
+        ),
+        8 => json!({"role":"assistant","content":"Ready for review."}),
+        _ => panic!("unexpected additional model request"),
+    };
+    let reason = if count == 8 { "stop" } else { "tool_calls" };
+    Json(
+        json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+    )
+}
+
+async fn develop_fixture(
+    commands: bool,
+) -> (
+    Harness,
+    tempfile::NamedTempFile,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<crate::Result<()>>,
+    Arc<crab_storage::test_support::CountingObjectStore>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (file, mut p) = profile();
+    let mut exec = execution(listener.local_addr().unwrap().port());
+    p.max_input_tokens = 64000;
+    exec.review_edits = true;
+    exec.review_context = true;
+    exec.sandbox_catalog = commands.then(|| "a".repeat(64));
+    p.execution = Some(exec);
+    let model = Router::new().route("/chat/completions", post(development_model));
+    let task = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+    let store = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    let mut h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let cleanup = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        h.source_work.take().unwrap(),
+    ));
+
+    (h, file, task, cleanup, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_recovers_an_approved_draft_after_reply_loss() {
+    browser_publication("recover").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_implements_the_previewed_issue_and_links_the_draft() {
+    browser_publication("issue").await;
+}
+
+async fn browser_publication(mode: &str) {
+    let (h, _file, task, cleanup, _) = develop_fixture(false).await;
+    let input = request(&h).await;
+    let repo = h.server.repositories.values()[0].clone();
+    if mode == "issue" {
+        let alice = h.login().await;
+        h.write(Method::POST, "/api/repos/team/private/issues", &alice,
+            json!({"request_id":Uuid::now_v7(),"title":"Validation message missing","body":"Repair the asset and cover the regression."}))
+            .await.error_for_status().unwrap();
+    } else {
+        publication::lose_next(repo.id, publication::Effect::Branch);
+    }
+    let passed = browser(&h, mode).await;
+    let view = repo.open_ref_view().await.unwrap();
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+    assert!(passed);
+    assert_eq!(view.refs()["refs/heads/main"], input["expected_head"]);
+    assert_eq!(
+        view.refs()
+            .keys()
+            .filter(|k| k.starts_with("refs/heads/agents/"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_develop_publishes_only_the_reviewed_manifest_and_retires_the_pin() {
+    let (h, _file, task, cleanup, _) = develop_fixture(false).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    input["mode"] = json!("develop");
+    let issue =
+        json!({"request_id":Uuid::now_v7(),"title":"Repair asset","body":"Fix the regression"});
+    h.write(
+        Method::POST,
+        "/api/repos/team/private/issues",
+        &alice,
+        issue,
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    input["prompt"] = json!("Review the changes. ".repeat(675));
+    input["issue"] = json!(1);
+    input["issue_version"] = json!(1);
+    let path = submit(&h, &alice, input.clone()).await;
+    let events = stream(&h, &alice, &path, 0).await;
+    assert!(events.contains("Ready for review."), "{events}");
+    let changes = format!("{path}/changes");
+    let review = h.json(&changes, &alice).await;
+    assert_eq!(review["files"][0]["after"], "repaired\n");
+    assert_eq!(review["files"][1]["before"], Value::Null);
+    assert_eq!(review["proposal"]["title"], "Repair asset");
+    assert_eq!(review["proposal"]["body"], "Refs #1\n\nProposed fix");
+    let repo = h.server.repositories.values()[0].clone();
+    let root = crate::git::agent_root(path.rsplit('/').next().unwrap().parse().unwrap());
+    let branch = format!("refs/heads/{}", review["branch"].as_str().unwrap());
+    assert_eq!(
+        repo.ref_oid(&root).await.unwrap().as_deref(),
+        input["expected_head"].as_str()
+    );
+    assert!(
+        repo.open_current(&h.server, Default::default(), &h.server.cancellation)
+            .await
+            .unwrap()
+            .refs()
+            .find(&root)
+            .is_none()
+    );
+    let publish = format!("{path}/publish");
+    let mut command =
+        json!({"request_id":Uuid::now_v7(),"revision":review["revision"],"digest":"wrong"});
+    assert_eq!(
+        h.write(Method::POST, &publish, &alice, command.clone())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(repo.ref_oid(&branch).await.unwrap().is_none());
+    command["digest"] = review["digest"].clone();
+    let mut other = command.clone();
+    other["request_id"] = json!(Uuid::now_v7());
+    let (first, second) = tokio::join!(
+        h.write(Method::POST, &publish, &alice, command.clone()),
+        h.write(Method::POST, &publish, &alice, other.clone())
+    );
+    let (published, rejected, winning) = if first.status().is_success() {
+        (first, second, command.clone())
+    } else {
+        (second, first, other)
+    };
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        published.status(),
+        StatusCode::OK,
+        "{}",
+        published.text().await.unwrap()
+    );
+    let result = published.json::<Value>().await.unwrap();
+    // An edit after approval must not make the publication receipt unreachable.
+    h.write(
+        Method::PATCH,
+        "/api/repos/team/private/issues/1",
+        &alice,
+        json!({"version":1,"body":"Updated after approval"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let replay = h.write(Method::POST, &publish, &alice, winning).await;
+    assert_eq!(result, replay.json::<Value>().await.unwrap());
+    assert_eq!(
+        repo.ref_oid(&branch).await.unwrap().as_deref(),
+        result["commit"].as_str()
+    );
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        input["expected_head"].as_str()
+    );
+    let pr = h
+        .json(
+            &format!("/api/repos/team/private/pulls/{}", result["pull"]),
+            &alice,
+        )
+        .await;
+    assert!(pr["draft"] == true || pr["pull"]["draft"] == true);
+    let threads = format!("/api/repos/team/private/pulls/{}/threads", result["pull"]);
+    let comment = json!({"request_id":Uuid::now_v7(),"body":"Validate the empty case","side":"new",
+        "start_line":1,"end_line":1,"path_hex":crate::api::encode_hex(b"asset"),
+        "base_oid":input["expected_head"],"head_oid":result["commit"]});
+    h.write(Method::POST, &threads, &alice, comment)
+        .await
+        .error_for_status()
+        .unwrap();
+    let feedback = json!({"request_id":Uuid::now_v7(),"mode":"ask","profile":"team","branch":branch,
+        "expected_head":result["commit"],"prompt":"Review question","selection":{
+           "kind":"review","pull":result["pull"],"base":input["expected_head"],"thread":1,"version":1}});
+    let selected = submit(&h, &alice, feedback).await;
+    let answers = stream(&h, &alice, &selected, 0).await;
+    assert!(answers.contains("Check empty inputs."), "{answers}");
+    assert!(!answers.contains("Validate the empty case"));
+    let revision = h.json(&selected, &alice).await["revision"].clone();
+    h.write(
+        Method::PATCH,
+        &format!("{threads}/1"),
+        &alice,
+        json!({"version":1,"body":"Change the requirement"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let followup = json!({"request_id":Uuid::now_v7(),"revision":revision,"prompt":"Next step?"});
+    h.write(Method::POST, &format!("{selected}/turns"), &alice, followup)
+        .await
+        .error_for_status()
+        .unwrap();
+    let stopped = stream(&h, &alice, &selected, revision.as_u64().unwrap() as usize).await;
+    assert!(stopped.contains("source_unavailable"), "{stopped}");
+    let wrong_base = json!({"request_id":Uuid::now_v7(),"mode":"ask","profile":"team","branch":branch,
+        "expected_head":result["commit"],"prompt":"Compare changes","selection":{
+           "kind":"comparison","pull":result["pull"],"base":result["commit"]}});
+    let stale = submit(&h, &alice, wrong_base).await;
+    let stopped = stream(&h, &alice, &stale, 0).await;
+    assert!(stopped.contains("source_unavailable"), "{stopped}");
+    assert_eq!(
+        h.write(Method::DELETE, &path, &alice, json!({}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while repo.ref_oid(&root).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.ref_oid(&branch).await.unwrap().as_deref(),
+        result["commit"].as_str()
+    );
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_continues_on_second_ingress_after_cellar_owner_handoff() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut profile) = profile();
+    profile.max_input_tokens = 64000;
+    profile.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    crate::server::peer_e2e_tests::http_cluster(
+        &[4 << 30],
+        store,
+        false,
+        Some(profile),
+        async |mut h, peers, owner| {
+            let alice = h.login().await;
+            let csrf = h.json("/api/session", &alice).await["csrf"].clone();
+            let mut input = request(&h).await;
+            input["prompt"] = json!("Find the needle. ".repeat(800));
+            let path = submit(&h, &alice, input).await;
+            let first = stream(&h, &alice, &path, 0).await;
+            assert!(first.contains("The needle is at asset line 2."), "{first}");
+            let detail = h.json(&path, &alice).await;
+            let revision = detail["revision"].as_u64().unwrap() as usize;
+
+            let origin = replace_owner(&mut h, peers[0].origin.clone(), owner).await;
+            assert_eq!(h.json(&path, &alice).await, detail);
+            assert!(stream(&h, &alice, &path, revision).await.is_empty());
+            let repo = h.server.repositories.values()[0].id;
+            let turn =
+                json!({"request_id":Uuid::now_v7(),"revision":revision,"prompt":"What is beside it?"});
+            let response = h
+                .http
+                .post(format!("{}{path}/turns", h.origin))
+                .header("origin", origin)
+                .header("cookie", &alice)
+                .header("x-crab-repository-id", repo.to_string())
+                .header("x-csrf-token", csrf.as_str().unwrap())
+                .json(&turn)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let second = stream(&h, &alice, &path, revision).await;
+            assert!(second.contains("The thread is there too."), "{second}");
+            assert!(!second.contains("The needle is at"));
+            assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 6);
+            h.close().await;
+        },
+    )
+    .await;
+    task.abort();
+    assert_eq!(rx.len(), 3);
+    let first = rx.try_recv().unwrap();
+    let _ = rx.try_recv().unwrap();
+    let last = rx.try_recv().unwrap();
+    assert_eq!(first["messages"][1], last["messages"][1]);
+}
+
+#[cfg(unix)]
+async fn replace_owner(
+    h: &mut Harness,
+    ingress: String,
+    owner: &mut Option<crate::server::peer_e2e_tests::Host>,
+) -> String {
+    // Both listeners use the same public origin behind the load balancer.
+    let origin = std::mem::replace(&mut h.origin, ingress);
+    let mut headers = reqwest::header::HeaderMap::new();
+    let public = url::Url::parse(&origin).unwrap();
+    headers.insert(reqwest::header::HOST, public.authority().parse().unwrap());
+    h.http = reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .build()
+        .unwrap();
+    // The bootstrap owner serves HTTP via the harness, outside peer dispatch.
+    // Drain it before asking the new ingress to resolve the repository owner.
+    h.server.cancellation.cancel();
+    h.server.receives.close();
+    h.server.receives.wait().await;
+    owner
+        .take()
+        .unwrap()
+        .stop(cellule::sdk::ShutdownMode::Handoff)
+        .await;
+    origin
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Node 24, pinned Pi dependencies and one worker lease expiry"]
+async fn pi_reclaims_an_interrupted_git_read_without_repeating_the_paid_decision() {
+    use crate::tests::auth_state::{DelayedAuth, PausedGet};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut profile) = profile();
+    profile.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let storage = Arc::new(DelayedAuth::default());
+    let store = crab_storage::Store::new(storage.clone());
+    crate::server::peer_e2e_tests::http_cluster(
+        &[4 << 30],
+        store,
+        false,
+        Some(profile),
+        async move |mut h, peers, owner| {
+            let alice = h.login().await;
+            let input = request(&h).await;
+            let (entered, paused) = tokio::sync::oneshot::channel();
+            let (resume, release) = tokio::sync::oneshot::channel();
+            // Arm the read barrier only after preflight, as the first model
+            // response leaves the provider. Stop the owner before the tool returns.
+            let path = h.server.repositories.values()[0].layout.capsule_root_path();
+            let gate = Arc::new(std::sync::Mutex::new(Some(PausedGet {
+                path,
+                entered,
+                release,
+            })));
+            let router = provider(tx).layer(middleware::map_response(move |response: Response| {
+                if let Some(pause) = gate.lock().unwrap().take() {
+                    *storage.next_get.lock().unwrap() = Some(pause);
+                }
+                std::future::ready(response)
+            }));
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let path = submit(&h, &alice, input).await;
+            tokio::time::timeout(Duration::from_secs(25), paused)
+                .await
+                .unwrap()
+                .unwrap();
+            let history = h.json(&format!("{path}/events"), &alice).await;
+            let saved = history["events"].as_array().unwrap().last().unwrap();
+            assert_eq!(saved["type"], "tool_call");
+            let cursor = saved["seq"].as_u64().unwrap() as usize;
+            let stream_url = format!("{}{path}/events", h.origin);
+            let mut first = h
+                .http
+                .get(stream_url)
+                .header("cookie", &alice)
+                .header("accept", "text/event-stream")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(first.chunk().await.unwrap().is_some());
+            drop(first);
+            replace_owner(&mut h, peers[0].origin.clone(), owner).await;
+            let _ = resume.send(());
+            // No browser is connected while the new Cell owner waits for the
+            // old lease to expire. The durable alarm must perform recovery.
+            let initial = rx.try_recv().unwrap();
+            assert_eq!(initial["messages"].as_array().unwrap().len(), 2);
+            let next = tokio::time::timeout(Duration::from_secs(100), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                next["messages"][3]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("needle and thread")
+            );
+            let events = stream(&h, &alice, &path, cursor).await;
+            assert!(
+                events.contains("The needle is at asset line 2."),
+                "{events}"
+            );
+            assert!(!events.contains("tool_call"));
+            assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 4);
+            let report = agent_metrics(peers[0].server.as_ref().unwrap()).await;
+            assert!(report.contains("crab_agent_retry_attempts_total 1\n"));
+            assert!(report.contains("crab_agent_model_seconds_count 1\n"));
+            assert!(report.contains("crab_agent_tool_seconds_count 1\n"));
+            assert!(rx.try_recv().is_err());
+            h.close().await;
+            task.abort();
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_organization_budget_stops_the_other_repository_before_dispatch() {
+    use crate::tests::http::organizations;
+    use std::sync::atomic::Ordering;
+    let mut h = Harness::with_ci_key("agent-org").await;
+    let (org, ..) = organizations::bootstrap(&h).await;
+    let alice = h.login().await;
+    let csrf = h.json("/api/session", &alice).await["csrf"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a = organizations::repository(&h, org, &alice, "first").await;
+    let b = organizations::repository(&h, org, &alice, "second").await;
+    let head = publish(&a, b"first\nneedle and thread\nlast\n").await;
+    let other_head = publish(&b, b"first\nneedle and thread\nlast\n").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (key, mut p) = profile();
+    let mut exec = execution(listener.local_addr().unwrap().port());
+    // A first request reserves 201. Its receipt costs 2 and the next
+    // reservation needs 199. A fresh session can no longer fit.
+    exec.organization_budget = Some(crate::AgentOrganizationBudget {
+        id: org,
+        version: 1,
+        spend_microusd: 201,
+        actor_spend_microusd: 201,
+    });
+    p.execution = Some(exec);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let model = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+
+    // The real catalog assigned both UUIDs. Mount a fresh ingress with an
+    // operator approval bound to those identities and the same auth store.
+    let catalog = h.server.catalog().unwrap();
+    let mut repos = std::collections::BTreeMap::new();
+    let mut profiles = Vec::new();
+    for repo in [&a, &b] {
+        repos.insert(
+            (repo.config.owner.clone(), repo.config.name.clone()),
+            repo.clone(),
+        );
+        p.repository = repo.id;
+        p.owner_epoch = repo.ownership_epoch;
+        profiles.push(p.clone());
+    }
+    validate(&profiles).unwrap();
+    let mut server = Server::for_test(repos.into(), catalog.root().store.clone(), 4);
+    // A personal profile, or one approved for another organization, cannot
+    // enable this repository even when its UUID and ownership epoch match.
+    let mut mistaken = profiles[0].clone();
+    mistaken.execution.as_mut().unwrap().organization_budget = None;
+    server.agent_profiles.push(mistaken);
+    assert!(super::execution(&server, &a).is_none());
+    server.agent_profiles[0]
+        .execution
+        .as_mut()
+        .unwrap()
+        .organization_budget = Some(crate::AgentOrganizationBudget {
+        id: Uuid::now_v7(),
+        version: 1,
+        spend_microusd: 201,
+        actor_spend_microusd: 201,
+    });
+    assert!(super::execution(&server, &a).is_none());
+    server.auth = Some(h.replica_auth());
+    server.catalog = Some(catalog);
+    let client = h.server.cells().unwrap();
+    server.route_test_repository_owners(client.repository_owner(a.id).await.unwrap().node);
+    server.cells = Some(client);
+    server.agent_profiles = profiles;
+    server.catalog_healthy.store(true, Ordering::Release);
+    server.node_healthy.store(true, Ordering::Release);
+    let server = Arc::new(server);
+    listen(&server);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = std::mem::replace(
+        &mut h.origin,
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    let mut headers = reqwest::header::HeaderMap::new();
+    let public = url::Url::parse(&origin).unwrap();
+    headers.insert(reqwest::header::HOST, public.authority().parse().unwrap());
+    h.http = reqwest::Client::builder()
+        .default_headers(headers)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let app = crate::server::http::router(server.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ask = async |repo: &Repository, commit: &str| {
+        let root = format!("/api/repos/{}/agents", repo.full_name());
+        let caps = h.json(&format!("{root}/capabilities"), &alice).await;
+        assert_eq!(
+            caps["profiles"][0]["limits"]["organization_spend_microusd"],
+            201
+        );
+        let path = format!("{root}/sessions");
+        let body = json!({"request_id":Uuid::now_v7(),"mode":"ask","profile":"team","branch":"refs/heads/main",
+            "expected_head":commit,"prompt":"Find the needle"});
+        let result = h
+            .http
+            .post(format!("{}{path}", h.origin))
+            .header("origin", &origin)
+            .header("cookie", &alice)
+            .header("x-crab-repository-id", repo.id.to_string())
+            .header("x-csrf-token", &csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::ACCEPTED);
+        let id = result.json::<Value>().await.unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session = format!("{path}/{id}");
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while h.json(&session, &alice).await["status"] == "starting" {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stream(&h, &alice, &session, 0).await
+    };
+    let (first, second) = tokio::join!(ask(&a, &head), ask(&b, &other_head));
+    let results = [first, second];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|s| s.contains("The needle is at asset line 2."))
+            .count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(
+        results.iter().filter(|s| s.contains("budget")).count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(rx.len(), 2);
+    assert_eq!(
+        rx.try_recv().unwrap()["messages"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        rx.try_recv().unwrap()["messages"].as_array().unwrap().len(),
+        4
+    );
+    server.cancellation.cancel();
+    server.receives.close();
+    server.receives.wait().await;
+    task.abort();
+    model.abort();
+    server.shutdown_runtimes().await.unwrap();
+    h.close().await;
+    drop(key);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_never_runs_a_command_locally_when_the_execution_host_is_missing() {
+    let (h, _file, task, cleanup, _) = develop_fixture(true).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    input["mode"] = json!("develop");
+    input["prompt"] = json!("Offline test");
+    let path = submit(&h, &alice, input).await;
+    let events = stream(&h, &alice, &path, 0).await;
+    assert!(events.contains("No confirmed result."), "{events}");
+    let saved = h.json(&format!("{path}/events?after=0"), &alice).await;
+    let events = saved["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|r| r["type"] == "command_call" && r["command"] == "npm test")
+    );
+    let result = events
+        .iter()
+        .find(|r| r["type"] == "command_result")
+        .unwrap();
+    assert_eq!(result["omitted"], "command_interrupted");
+    assert!(result["exit"].is_null());
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable Linux runsc daemon, Node 24, bwrap and the two qualification images"]
+async fn signed_agent_sandbox_reconstructs_after_each_command() {
+    signed_session(Trial::Repair).await;
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trial {
+    Repair,
+    Browser,
+    Import,
+    Cancel,
+    Revoke,
+    Lost,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the dedicated signed AgentSandbox fixture"]
+async fn signed_agent_sandbox_imports_only_selected_outputs_into_the_draft() {
+    signed_session(Trial::Import).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the separate offline Rust, React and Chromium guest image"]
+async fn signed_agent_sandbox_tests_a_rust_and_react_repair_in_chromium() {
+    signed_session(Trial::Browser).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn publish_import(h: &Harness, alice: &str, path: &str, events: &Value) {
+    let timeline = events["events"].as_array().unwrap();
+    assert!(
+        timeline
+            .iter()
+            .any(|e| e["outputs"] == json!(["generated", "other"]))
+    );
+    assert!(
+        timeline
+            .iter()
+            .any(|e| e["type"] == "workspace" && e["imported"] == json!(["generated"]))
+    );
+    assert!(!events.to_string().contains("NEEDLE AND THREAD"));
+    let review = h.json(&format!("{path}/changes"), alice).await;
+    let generated = "FIRST\nNEEDLE AND THREAD\nLAST\n";
+    assert_eq!(review["files"].as_array().unwrap().len(), 1);
+    assert_eq!(review["files"][0]["path"], "generated");
+    assert_eq!(review["files"][0]["after"], generated);
+    let repo = h.server.repositories.values()[0].clone();
+    let branch = format!("refs/heads/{}", review["branch"].as_str().unwrap());
+    assert!(repo.ref_oid(&branch).await.unwrap().is_none());
+    let approval = json!({"request_id":Uuid::now_v7(),"revision":review["revision"],"digest":review["digest"]});
+    let published = h
+        .write(Method::POST, &format!("{path}/publish"), alice, approval)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let pr = h
+        .json(
+            &format!("/api/repos/team/private/pulls/{}", published["pull"]),
+            alice,
+        )
+        .await;
+    assert!(pr["draft"] == true || pr["pull"]["draft"] == true);
+    let commit = repo.ref_oid(&branch).await.unwrap().unwrap();
+    assert_eq!(published["commit"], commit);
+    let cancel = h.server.cancellation.child_token();
+    let git = repo
+        .open_current(&h.server, Default::default(), &cancel)
+        .await
+        .unwrap();
+    let op = git
+        .operation(crab_remote_git::OperationKind::Content, &cancel)
+        .await
+        .unwrap();
+    let oid = gix_hash::ObjectId::from_hex(commit.as_bytes()).unwrap();
+    let snapshot = git
+        .snapshot(&crab_remote_git::Revision::Commit(oid), &op)
+        .await
+        .unwrap();
+    let selected = workspace::base_file(&snapshot, &op, "generated")
+        .await
+        .unwrap()
+        .unwrap();
+    let other = workspace::base_file(&snapshot, &op, "other").await;
+    assert!(op.finish(other).await.unwrap().unwrap().text.is_none());
+    assert_eq!(selected.text.as_deref(), Some(generated));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the dedicated signed AgentSandbox fixture"]
+async fn signed_agent_sandbox_stops_on_cancellation_or_revocation() {
+    signed_session(Trial::Cancel).await;
+    signed_session(Trial::Revoke).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the dedicated signed AgentSandbox fixture"]
+async fn signed_agent_sandbox_lost_during_execution_pauses_without_retry() {
+    signed_session(Trial::Lost).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn guest_id(approval: &str) -> String {
+    let output = tokio::process::Command::new("docker")
+        .args([
+            "--host",
+            "unix:///var/run/docker.sock",
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            "label=cellule.class=AgentSandbox",
+            "--filter",
+            approval,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[cfg(target_os = "linux")]
+async fn interrupt_guest(trial: Trial, approval: &str, h: &Harness, alice: &str, path: &str) {
+    // Wait for the managed command itself. A container start also happens
+    // before checkout and would exercise the wrong cancellation boundary.
+    let id = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let id = guest_id(approval).await;
+            if !id.is_empty() {
+                assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+                let ready = tokio::process::Command::new("docker")
+                    .args([
+                        "--host",
+                        "unix:///var/run/docker.sock",
+                        "exec",
+                        &id,
+                        "/usr/bin/test",
+                        "-f",
+                        "/tmp/job/workspace/started",
+                    ])
+                    .output()
+                    .await
+                    .unwrap();
+                if ready.status.success() {
+                    break id;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    if trial == Trial::Lost {
+        assert_eq!(crate::tests::actions::docker(&["kill", &id]), id);
+        return;
+    }
+    revoke(h, alice, path, trial == Trial::Revoke).await;
+    let response = h
+        .http
+        .get(format!("{}{path}/events", h.origin))
+        .header(reqwest::header::COOKIE, alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !guest_id(approval).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    eprintln!("{trial:?} to removal {:?}", started.elapsed());
+}
+
+#[cfg(target_os = "linux")]
+async fn signed_session(trial: Trial) {
+    use crate::tests::actions::{image, public};
+    use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn model(trial: Trial, Json(body): Json<Value>) -> Json<Value> {
+        let messages = body["messages"].as_array().unwrap();
+        let call = |name: &str, args: Value| {
+            json!({"role":"assistant","content":null,"tool_calls":[{
+            "id":format!("call_{}",messages.len()),"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
+        };
+        let observation = || {
+            serde_json::from_str::<Value>(messages.last().unwrap()["content"].as_str().unwrap())
+                .unwrap()
+        };
+        let command = if trial == Trial::Repair {
+            "cat asset; grep -qx repaired asset || exit 7; echo discarded >asset"
+        } else {
+            "touch started && sleep 28"
+        };
+        let message = match messages.len() {
+            n if trial == Trial::Browser => match n {
+                2 => call(
+                    "run_command",
+                    json!({"revision":0,"command":"node /opt/render.cjs"}),
+                ),
+                4 => {
+                    let failed = observation();
+                    assert_eq!(failed["exit"], 7, "{failed}");
+                    assert_eq!(failed["output"], "Rendered 2 failures\n");
+                    call("read_workspace", json!({"path":"api.rs"}))
+                }
+                6 => call("read_workspace", json!({"path":"ui.js"})),
+                8 => {
+                    let api: Value =
+                        serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+                    call(
+                        "edit_files",
+                        json!({"revision":0,"edits":[
+                            {"path":"api.rs","delete":false,"expected":api["version"],"text":"fn main() { println!(\"1\"); }\n"},
+                            {"path":"ui.js","delete":false,"expected":observation()["version"],"text":"function Summary({count}) { return count + (count === 1 ? ' failure' : ' failures'); }\n"},
+                            {"path":"index.html","delete":false,"expected":"absent","text":r#"<script src="ui.js"></script><body style="background:blue" onclick="if(Summary({count:1})==='1 failure')this.style.background='lime'">Click to check</body>"#},
+                            {"path":"test.cjs","delete":false,"expected":"absent","text":"const check = require('/opt/render.cjs');\ncheck([0, 1, 2]);\n"}
+                        ]}),
+                    )
+                }
+                10 => call(
+                    "run_command",
+                    json!({"revision":1,"command":"node test.cjs"}),
+                ),
+                12 => {
+                    let passed = observation();
+                    assert_eq!(passed["exit"], 0, "{passed}");
+                    assert_eq!(passed["output"], "Rendered 1 failure\nChecked 0,1,2\n");
+                    call(
+                        "propose_changes",
+                        json!({"revision":1,"title":"Show failed checks","message":"Count failed checks","body":"Verified in Chromium"}),
+                    )
+                }
+                14 => json!({"role":"assistant","content":"Verified the repaired view."}),
+                _ => panic!("repeated browser trial"),
+            },
+            n if trial == Trial::Import => {
+                assert!(!body.to_string().contains("NEEDLE AND THREAD"));
+                match n {
+                    2 => call(
+                        "run_command",
+                        json!({"revision":0,"command":"tr a-z A-Z <asset >generated; cp generated other","outputs":["generated","other"]}),
+                    ),
+                    4 => {
+                        assert_eq!(observation()["outputs"], json!(["generated", "other"]));
+                        call("read_workspace", json!({"path":"generated"}))
+                    }
+                    6 => {
+                        assert_eq!(observation()["version"], "absent");
+                        let saved: Value =
+                            serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+                        call(
+                            "import_files",
+                            json!({"revision":0,"capture":saved["capture"],"files":[{"path":"generated","expected":"absent"}]}),
+                        )
+                    }
+                    8 => {
+                        assert_eq!(observation()["imported"], json!(["generated"]));
+                        call(
+                            "run_command",
+                            json!({"revision":1,"command":"test ! -e other && tr a-z A-Z <asset | cmp - generated"}),
+                        )
+                    }
+                    10 => {
+                        assert_eq!(observation()["exit"], 0);
+                        call(
+                            "propose_changes",
+                            json!({"revision":1,"title":"Generate file","message":"Generate file","body":"Selected output"}),
+                        )
+                    }
+                    12 => json!({"role":"assistant","content":"Generated file ready."}),
+                    _ => panic!("repeated import"),
+                }
+            }
+            2 => call("run_command", json!({"revision":0,"command":command})),
+            4 => {
+                assert_eq!(observation()["exit"], 7, "{}", observation());
+                call("read_workspace", json!({"path":"asset"}))
+            }
+            6 => call(
+                "edit_files",
+                json!({"revision":0,"edits":[{"path":"asset","expected":observation()["version"],"text":"repaired\n","delete":false}]}),
+            ),
+            8 | 10 => call("run_command", json!({"revision":1,"command":command})),
+            12 => json!({"role":"assistant","content":"Observed test results."}),
+            _ => panic!("repeated command"),
+        };
+        if messages.len() >= 10 && trial == Trial::Repair {
+            let receipt = observation();
+            assert_eq!(receipt["exit"], 0, "{receipt}");
+            assert_eq!(receipt["output"], "repaired\n");
+        }
+        let reason = if message["tool_calls"].is_null() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
+        Json(
+            json!({"choices":[{"message":message,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let release = SigningKey::from_bytes(&rand::random());
+    let signer = SigningKey::from_bytes(&rand::random());
+    let config = crate::AgentExecutorConfig {
+        server_source: "a".repeat(40),
+        release_key: public(&release),
+        catalog: dir.path().join("catalog.json"),
+        catalog_signature: dir.path().join("catalog.sig"),
+        signing_key: dir.path().join("key.der"),
+    };
+    let runner = if trial == Trial::Browser {
+        "crab-agent-browser-probe"
+    } else {
+        "crab-agent-probe"
+    };
+    let catalog = serde_json::to_vec(
+        &json!({"schema":"crab.agent.v1","source":config.server_source,
+        "expires":cells::unix_now_ms().unwrap()/1000+900,
+        "platform":if cfg!(target_arch="aarch64"){"linux/arm64"}else{"linux/amd64"},
+        "browser_preview":trial == Trial::Browser, "image":image(runner),"fence_image":image("crab-agent-probe-fence")}),
+    )
+    .unwrap();
+    std::fs::write(&config.catalog, &catalog).unwrap();
+    std::fs::write(&config.catalog_signature, release.sign(&catalog).to_bytes()).unwrap();
+    std::fs::write(
+        &config.signing_key,
+        signer.to_pkcs8_der().unwrap().as_bytes(),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut profile) = profile();
+    let mut exec = execution(listener.local_addr().unwrap().port());
+    exec.review_edits = true;
+    exec.browser_preview = trial == Trial::Browser;
+    profile.max_input_tokens = 64000;
+    let digest = format!("{:x}", Sha256::digest(&catalog));
+    let approval = format!("label=cellule.user.approval={digest}");
+    exec.sandbox_catalog = Some(digest);
+    profile.execution = Some(exec);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/chat/completions",
+                post(move |body| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    model(trial, body)
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+    });
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let mut h =
+        Harness::with_agent_executor(profile, config, crab_storage::Store::new(store.clone()))
+            .await;
+    let cleanup = tokio::spawn(crate::server::management::action_sources::run(
+        h.server.clone(),
+        h.source_work.take().unwrap(),
+    ));
+    let alice = h.login().await;
+    let mut input = if trial == Trial::Browser {
+        let issue = json!({"request_id":Uuid::now_v7(),"title":"Show failed checks","body":"One failed check should use the singular."});
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/issues",
+            &alice,
+            issue,
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let history = git::history_with_entries(&[
+            ("api.rs", 0o100644, b"fn main() { println!(\"2\"); }\n"),
+            (
+                "ui.js",
+                0o100644,
+                b"function Summary({count}) { return count + ' failures'; }\n",
+            ),
+        ]);
+        let head = publish_history(&h.server.repositories.values()[0], history).await;
+        json!({"request_id":Uuid::now_v7(),"profile":"team","branch":"refs/heads/main",
+            "expected_head":head,"issue":1,"issue_version":1,"prompt":"Show one failed check and verify the count in Chromium."})
+    } else {
+        request(&h).await
+    };
+    input["mode"] = json!("develop");
+    if trial == Trial::Import {
+        // Force command reconstruction and review through a sealed prefix.
+        input["prompt"] = json!("Generate a file. ".repeat(800));
+    }
+    let _ = std::mem::take(&mut *store.requests.lock().unwrap());
+    let started = std::time::Instant::now();
+    let path = submit(&h, &alice, input.clone()).await;
+    if matches!(trial, Trial::Cancel | Trial::Revoke | Trial::Lost) {
+        interrupt_guest(trial, &approval, &h, &alice, &path).await;
+    }
+    if matches!(trial, Trial::Cancel | Trial::Revoke) {
+        h.close().await;
+        cleanup.await.unwrap().unwrap();
+        task.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        return;
+    }
+    let detail = tokio::time::timeout(Duration::from_secs(320), async {
+        loop {
+            let current = h.json(&path, &alice).await;
+            if !matches!(
+                current["status"].as_str(),
+                Some("queued" | "running" | "starting")
+            ) {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut events = h.json(&format!("{path}/events?after=0"), &alice).await;
+    if trial == Trial::Import {
+        assert_eq!(events["next"], 1);
+    }
+    while events["next"] != detail["last_seq"] {
+        let after = events["next"].as_u64().unwrap();
+        let page = h
+            .json(&format!("{path}/events?after={after}"), &alice)
+            .await;
+        assert!(page["next"].as_u64().unwrap() > after);
+        events["events"]
+            .as_array_mut()
+            .unwrap()
+            .extend_from_slice(page["events"].as_array().unwrap());
+        events["next"] = page["next"].clone();
+    }
+    if trial == Trial::Import {
+        assert_eq!(detail["status"], "completed", "{events}");
+        publish_import(&h, &alice, &path, &events).await;
+    } else if trial == Trial::Browser {
+        assert_eq!(detail["status"], "completed", "{events}");
+        let review = h.json(&format!("{path}/changes"), &alice).await;
+        let paths: Vec<_> = review["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["api.rs", "index.html", "test.cjs", "ui.js"]);
+        assert_eq!(review["browser_preview"], true);
+        let url = format!("{path}/previews/{}", Uuid::now_v7());
+        let open = json!({"revision":detail["revision"],"action":{"type":"open","path":"index.html","workspace_revision":0}});
+        assert_eq!(
+            h.write(Method::POST, &url, &alice, open.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        *h.provider.mode.lock().await = "member".into();
+        let bob = h.login().await;
+        let mut open = open;
+        open["action"]["workspace_revision"] = json!(1);
+        assert_eq!(
+            h.write(Method::POST, &url, &bob, open).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        *h.provider.mode.lock().await = "".into();
+        assert_eq!(
+            review["proposal"]["body"],
+            "Refs #1\n\nVerified in Chromium"
+        );
+        let before = format!("{:?}", store.requests.lock().unwrap());
+        assert!(browser(&h, "preview").await);
+        eprintln!("Through initial review {before}");
+        let published = h.json(&format!("{path}/changes"), &alice).await;
+        assert_eq!(published["digest"], review["digest"]);
+        assert_eq!(published["browser_preview"], false);
+        assert_eq!(published["pull"], 1);
+        let branch = format!("refs/heads/{}", review["branch"].as_str().unwrap());
+        let tip = h.server.repositories.values()[0]
+            .ref_oid(&branch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(published["commit"], tip);
+        let pr = h.json("/api/repos/team/private/pulls/1", &alice).await;
+        assert!(pr["draft"] == true || pr["pull"]["draft"] == true);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+    let cost = std::mem::take(&mut *store.requests.lock().unwrap());
+    eprintln!("{trial:?} {:?}, {cost:?}", started.elapsed());
+    let repo = h.server.repositories.values()[0].clone();
+    let head = repo.ref_oid("refs/heads/main").await.unwrap();
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+    assert_eq!(head.as_deref(), input["expected_head"].as_str());
+    if trial == Trial::Lost {
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(detail["status"], "interrupted", "{events}");
+        assert_eq!(detail["resumable"], true);
+        assert_eq!(
+            events["events"].as_array().unwrap().last().unwrap()["reason"],
+            "command_unknown"
+        );
+        return;
+    }
+    assert_eq!(detail["status"], "completed", "{events}");
+    let exits: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "command_result")
+        .map(|e| json!([e["revision"], e["exit"]]))
+        .collect();
+    let expected = if trial == Trial::Browser {
+        json!([[0, 7], [1, 0]])
+    } else if trial == Trial::Import {
+        json!([[0, 0], [1, 0]])
+    } else {
+        json!([[0, 7], [1, 0], [1, 0]])
+    };
+    assert_eq!(json!(exits), expected);
+    assert!(
+        cost.gets + cost.heads < 4096
+            && cost.lists < 512
+            && cost.puts < 512
+            && cost.read_bytes < 64 << 20,
+        "{cost:?}"
+    );
+}

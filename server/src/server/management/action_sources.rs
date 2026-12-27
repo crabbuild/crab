@@ -64,6 +64,17 @@ pub(crate) async fn run(
                     tracing::warn!(run=%receipt.source.run,?error,"Actions cache collection pending");
                 }
             }
+            Work::RetireAgent(pin) => {
+                let session = pin.key.session;
+                let host = server.clone();
+                let result = server
+                    .receives
+                    .spawn(async move { retire_agent(&host, pin).await })
+                    .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    tracing::warn!(%session, "Agent root retirement pending");
+                }
+            }
             Work::RemoveRoot(unused) => {
                 let line = unused.line;
                 if let Err(error) = remove_root(&server, *unused).await {
@@ -267,6 +278,46 @@ async fn remove(
             },
         )
         .await
+}
+
+async fn retire_agent(server: &Server, pin: crate::cells::repository::agents::Pin) -> Result<()> {
+    use crate::cells::repository::{actions::lines::Root, agents::Retired};
+    let repo = server
+        .repositories
+        .by_id(pin.key.repository)
+        .ok_or(Error::NotFound)?;
+    let failed = |error| Error::ActionSource(Box::new(error));
+    let _permit = server
+        .maintenance_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::CellUnavailable)?;
+    let capture = ActionSource::agent(pin.key, &pin.commit).map_err(failed)?;
+    Fence::start(server, None, &repo, &server.cancellation)
+        .await
+        .map_err(failed)?;
+    if let Some(transaction) = capture.receipt(&repo).await.map_err(failed)? {
+        let root = Root {
+            repository: repo.id,
+            name: crate::git::agent_root(pin.key.session),
+            commit: pin.commit.clone(),
+        };
+        let removal = ActionSource::removal(&root, &transaction).map_err(failed)?;
+        remove(server, &repo, removal).await.map_err(failed)?;
+    } else {
+        // A missing receipt alone cannot rule out a publisher in flight.
+        // The plan lease fences it. A later attempt must recheck the revoked permit.
+        capture
+            .with_leases(server, &repo, Default::default(), |_, _| async { Ok(()) })
+            .await
+            .map_err(failed)?;
+    }
+    let cell = app::repository_cell(server, &repo)?;
+    app::command_output(
+        cell.client
+            .command::<Retired>(repo.id, app::mutation_identity()?, pin)
+            .await,
+    )
 }
 
 // Every event and run that needed the commit has ended. An unacknowledged

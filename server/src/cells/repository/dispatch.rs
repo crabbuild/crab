@@ -41,6 +41,12 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == lance_releases::Activate::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == iceberg_history::Cancel::ID
+        || id == agents::Prepare::ID
+        || id == agents::Admit::ID
+        || id == agents::Control::ID
+        || id == agents::Retired::ID
+        || id == agents::SetDrain::ID
+        || id == agents::ArchiveDeleted::ID
         || id == actions::Prepare::ID
         || id == actions::CancelRun::ID
         || id == actions::permits::ExecutorPermit::ID
@@ -454,6 +460,12 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::pull::Resolve::ID => invoke_mutation::<actions::pull::Resolve>(context, input),
         actions::push::Resolve::ID => invoke_mutation::<actions::push::Resolve>(context, input),
         actions::lines::Removed::ID => invoke_mutation::<actions::lines::Removed>(context, input),
+        agents::ArchiveDeleted::ID => invoke_mutation::<agents::ArchiveDeleted>(context, input),
+        agents::SetDrain::ID => invoke_mutation::<agents::SetDrain>(context, input),
+        agents::Prepare::ID => invoke_mutation::<agents::Prepare>(context, input),
+        agents::Admit::ID => invoke_mutation::<agents::Admit>(context, input),
+        agents::Retired::ID => invoke_mutation::<agents::Retired>(context, input),
+        agents::Control::ID => invoke_mutation::<agents::Control>(context, input),
         actions::Prepare::ID => invoke_mutation::<actions::Prepare>(context, input),
         actions::Reserve::ID => invoke_mutation::<actions::Reserve>(context, input),
         #[cfg(test)]
@@ -901,6 +913,12 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<actions::publication::Tracking>(context, input)
         }
         actions::gate::Available::ID => invoke_read::<actions::gate::Available>(context, input),
+        agents::InspectAdmission::ID => invoke_read::<agents::InspectAdmission>(context, input),
+        agents::GetState::ID => invoke_read::<agents::GetState>(context, input),
+        agents::Find::ID => invoke_read::<agents::Find>(context, input),
+        agents::Pins::ID => invoke_read::<agents::Pins>(context, input),
+        agents::List::ID => invoke_read::<agents::List>(context, input),
+        agents::Check::ID => invoke_read::<agents::Check>(context, input),
         actions::GetState::ID => invoke_read::<actions::GetState>(context, input),
         actions::Receipt::ID => invoke_read::<actions::Receipt>(context, input),
         actions::Submission::ID => invoke_read::<actions::Submission>(context, input),
@@ -949,6 +967,7 @@ pub(in crate::cells) fn dispatch_read(
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
         integrations::RunHistory::ID => invoke_read::<integrations::RunHistory>(context, input),
         required_checks::Get::ID => invoke_read::<required_checks::Get>(context, input),
+        GetPullCreation::ID => invoke_read::<GetPullCreation>(context, input),
         <GetPullSubmission as Read>::ID => invoke_read::<GetPullSubmission>(context, input),
         <review_requests::GetReviewRequest as Read>::ID => {
             invoke_read::<review_requests::GetReviewRequest>(context, input)

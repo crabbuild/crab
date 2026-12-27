@@ -2936,6 +2936,15 @@ impl ActionSource {
         Self::new(&format!("{}:{prefix}:{commit}", repo.id), name, commit)
     }
 
+    pub(crate) fn agent(key: crate::cells::agents::Key, commit: &str) -> Result<Self> {
+        let name = crate::git::agent_root(key.session);
+        Self::new(
+            &format!("agent:{}:{name}:{commit}", key.repository),
+            name,
+            commit,
+        )
+    }
+
     /// Removes the root that `transaction` created.
     pub(crate) fn removal(root: &Root, transaction: &str) -> Result<Self> {
         let Root {
