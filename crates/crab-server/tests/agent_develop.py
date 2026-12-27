@@ -81,7 +81,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def develop_peer(root, test_binary, *, crash=False):
+def develop_peer(root, test_binary, *, previous=None, crash=False):
     with HTTPServer(("127.0.0.1", 0), Model) as server:
         server.calls = 0
         server.crash = crash
@@ -89,19 +89,26 @@ def develop_peer(root, test_binary, *, crash=False):
         server.disconnected = Event()
         # The hosted fixture invokes --config PATH serve. Keep the CLI for all
         # setup commands and only substitute the test peer while enabled.
-        launcher = root / "serve-test"
-        launcher.write_text(f'''#!/bin/sh
+        def launcher(name, executable):
+            path = root / name
+            path.write_text(f'''#!/bin/sh
 set -eu
 [ "$1" = --config ] && [ "$3" = serve ] || exit 2
 export CRAB_RESTORE_CONFIG="$2" CRAB_RESTORE_MODEL_PORT={server.server_port} RUST_MIN_STACK=8388608
 cd {shlex.quote(str(Path(__file__).resolve().parents[1]))}
-exec {shlex.quote(str(test_binary))} --exact {CASE} --ignored --nocapture --test-threads=1
+exec {shlex.quote(str(executable))} --exact {CASE} --ignored --nocapture --test-threads=1
 ''')
-        launcher.chmod(0o700)
+            path.chmod(0o700)
+            return path
+
+        # Both builds must use the same loopback endpoint and call counter.
+        # Changing either could mask a duplicate decision during recovery.
+        current = launcher("serve-test", test_binary)
+        initial = launcher("serve-previous", previous) if previous else current
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            yield launcher, server
+            yield initial, current, server
         finally:
             server.shutdown()
             thread.join()

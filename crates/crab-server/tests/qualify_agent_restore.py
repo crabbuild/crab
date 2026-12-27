@@ -9,10 +9,12 @@ Git, Node and the UI's Playwright Chromium. No provider or model key is used.
 import argparse
 from contextlib import nullcontext
 from functools import partial
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import sys
@@ -35,12 +37,12 @@ REPO = "alice/restore"
 API = "/api/repos/" + REPO + "/agents"
 
 
-def admission(root, management, change=None, *, discover=False):
+def repository_state(resource, root, management, change=None, *, discover=False):
     context = ssl.create_default_context(cafile=str(root / "peer-ca.crt"))
     context.load_cert_chain(root / "peer.crt", root / "peer.key")
     connection = http.client.HTTPSConnection(management, context=context, timeout=30)
     try:
-        path = "/internal/repositories/" + REPO + "/agent-admission"
+        path = f"/internal/repositories/{REPO}/{resource}"
         if change is None:
             # Repository creation can hit a different ingress. Only the first
             # lookup may wait for catalog refresh. Restored peers must agree immediately.
@@ -53,16 +55,48 @@ def admission(root, management, change=None, *, discover=False):
                 response.read()
                 time.sleep(0.5)
         else:
-            connection.request("PUT", path, json.dumps(change), {"Content-Type": "application/json"})
+            method = "PUT" if resource == "agent-admission" else "POST"
+            connection.request(method, path, json.dumps(change), {"Content-Type": "application/json"})
             response = connection.getresponse()
-        assert response.status == (200 if change is None else 204), response.status
-        if change is None:
-            return json.load(response)
+        if change is not None and resource == "agent-admission":
+            assert response.status == 204, response.status
+            return
+        assert response.status == 200, response.status
+        return json.load(response)
     finally:
         connection.close()
 
 
-def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes, peer, model, interrupt):
+admission = partial(repository_state, "agent-admission")
+
+
+def prepare_discussions(root, listeners):
+    index = partial(repository_state, "discussion-index", root)
+    management = listeners[0]
+    status = index(management)
+    if status["state"] == "outdated":
+        # Use the new server's private rebuild protocol. The old CLI
+        # cannot deserialize preparation phases added by the new build.
+        generation = str(uuid.uuid4())
+        rebuilt = index(management, dict(action="begin", expected=status["generation"],
+                                         generation=generation))
+        deadline = time.monotonic() + 60
+        version = 0
+        while rebuilt["state"] == "building":
+            assert rebuilt["generation"] == generation and time.monotonic() < deadline
+            assert rebuilt["progress"]["version"] > version
+            version = rebuilt["progress"]["version"]
+            rebuilt = index(management, dict(action="step", generation=generation, version=version))
+        assert rebuilt["state"] == "ready" and rebuilt["generation"] == generation
+        print(json.dumps(dict(phase="discussion_index", previous_format=status["format"])), flush=True)
+    else:
+        assert status["state"] == "ready"
+        rebuilt = status
+    assert all(index(address) == rebuilt for address in listeners)
+
+
+def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes,
+            initial, peer, model, interrupt):
     home, client = isolated_client(root, env)
 
     def costs(phase, before):
@@ -83,8 +117,20 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
         assert requests["LIST"] <= 128 and requests["PUT"] <= 128 and requests["out_bytes"] <= 8 << 20
 
     def run(*args, data=None, raw=False):
-        output = subprocess.run(args, cwd=home, env=client, input=data, capture_output=True,
-                                check=True, timeout=120).stdout
+        try:
+            output = subprocess.run(args, cwd=home, env=client, input=data, capture_output=True,
+                                    check=True, timeout=120).stdout
+        except subprocess.CalledProcessError as error:
+            # Browser diagnostics can contain private text or signed URLs.
+            # Only expose the failing assertion location from our driver.
+            if args[0] == "node":
+                frame = re.search(rb"agent_(?:develop|restore)\.mjs:\d+:\d+", error.stderr)
+                status = re.search(rb"Publish failed \d{3} [a-z_]{1,64}", error.stderr)
+                if frame:
+                    error.add_note("Browser assertion at " + frame[0].decode())
+                if status:
+                    error.add_note(status[0].decode())
+            raise
         return output if raw else output.decode().strip()
 
     run("crab", "auth", "login", "--hostname", browser.host, "--with-token",
@@ -190,7 +236,7 @@ repository_spend_microusd = 2000
         for config, original in baseline.items():
             config.write_text(original + profile)
 
-    restart(peer, offline=enable)
+    restart(initial, offline=enable)
     caps = browser.request(API + "/capabilities")
     assert caps["model_execution"] == bool(model) and caps["source_preview"] != bool(model), caps["disabled_reason"]
     sessions = API + "/sessions"
@@ -215,7 +261,7 @@ repository_spend_microusd = 2000
         assert model.in_flight.wait(45) and not model.disconnected.is_set()
         stopped = time.monotonic()
         before = traffic.counts.copy()
-        restart(peer, crash=True)
+        restart(initial, crash=True)
         assert model.disconnected.wait(5)
         # Leave the session alone for a full lease. No reconnect or write
         # may supply the wake that should be recovered from storage.
@@ -333,8 +379,16 @@ repository_spend_microusd = 2000
         return destination
 
     stopped = time.monotonic()
+    # Only switch builds when all writers have stopped. The replacement
+    # reads the copied root on empty disks, including subsequent restarts.
     startup_ms = restart(peer, offline=restore)
     listeners = [tomllib.loads(config.read_text())["management_listen"] for config in configs]
+    if initial != peer:
+        # Reading a saved proposal still works with an old discussion index,
+        # but opening its draft requires the new build's native projections.
+        before = traffic.counts.copy()
+        prepare_discussions(root, listeners)
+        costs("upgrade_preparation", before)
     for address in listeners:
         assert admission(root, address) == saved
     assert browser.request(API + "/capabilities")["disabled_reason"] == "draining"
@@ -509,6 +563,7 @@ repository_spend_microusd = 2000
     print(json.dumps(dict(nodes=nodes, durability=durability, folders=folders, head=head, moved=moved,
                           cold_start_ms=startup_ms, stop_to_verified_read_seconds=recovery,
                           mode=body["mode"], interrupted_after=interrupt, process_loss=crash,
+                          changed_peer=initial != peer,
                           privacy="passed", metering="passed", admission="passed")), flush=True)
 
 
@@ -518,6 +573,8 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--fleet", action="store_true", help="Use three local processes with fleet durability")
     parser.add_argument("--develop-peer", type=Path, help="crab-server lib test executable for offline Pi")
+    parser.add_argument("--upgrade-from-peer", type=Path,
+                        help="Use an earlier Develop test build through the stopped backup")
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--interrupt-after", choices=("branch", "draft"),
                        help="Copy the stopped root after this owner commits but before the Agent saves its receipt")
@@ -526,26 +583,41 @@ def main():
     args = parser.parse_args()
     if (args.interrupt_after or args.crash_during_model) and not args.develop_peer:
         parser.error("Fault injection requires --develop-peer")
+    if args.upgrade_from_peer and not args.develop_peer:
+        parser.error("--upgrade-from-peer requires --develop-peer")
     if not __debug__ or not os.getenv("PLAYWRIGHT_BROWSERS_PATH"):
         parser.error("Enable assertions and set PLAYWRIGHT_BROWSERS_PATH")
     binary = args.binary.resolve(strict=True)
     nodes = 3 if args.fleet else 1
-    test = args.develop_peer.resolve(strict=True) if args.develop_peer else None
-    if test:
-        listing = subprocess.check_output([test, "--list", "--ignored", "--exact", CASE],
+
+    def peer_build(path):
+        executable = path.resolve(strict=True)
+        listing = subprocess.check_output([executable, "--list", "--ignored", "--exact", CASE],
                                           text=True, timeout=30)
         if f"{CASE}: test" not in listing.splitlines():
             parser.error("Build the crab-server library tests with the restore peer")
+        return executable
+
+    test = peer_build(args.develop_peer) if args.develop_peer else None
+    previous = peer_build(args.upgrade_from_peer) if args.upgrade_from_peer else None
+    if previous:
+        with previous.open("rb") as old, test.open("rb") as new:
+            before = hashlib.file_digest(old, "sha256").hexdigest()
+            after = hashlib.file_digest(new, "sha256").hexdigest()
+        if before == after:
+            parser.error("Upgrade qualification requires distinct Develop test builds")
+        print(json.dumps(dict(phase="peer_builds", original_sha256=before, restored_sha256=after)), flush=True)
 
     def hosted(root, env, server, *, folders, **options):
         subprocess.run(["aws", "--endpoint-url", env["AWS_ENDPOINT_URL"], "s3api",
                         "put-bucket-versioning", "--bucket", "crab-test",
                         "--versioning-configuration", "Status=Enabled"],
                        env=env, cwd=root, check=True, timeout=30)
-        fixture = develop_peer(root, test, crash=args.crash_during_model) if test else nullcontext((binary, None))
-        with counted_storage(root, env) as traffic, fixture as (peer, model):
+        fixture = (develop_peer(root, test, previous=previous, crash=args.crash_during_model)
+                   if test else nullcontext((binary, binary, None)))
+        with counted_storage(root, env) as traffic, fixture as (initial, peer, model):
             trial = partial(qualify, binary=binary, traffic=traffic, folders=folders, nodes=nodes,
-                            peer=peer, model=model, interrupt=args.interrupt_after)
+                            initial=initial, peer=peer, model=model, interrupt=args.interrupt_after)
             hosted_round_trip(root, env, server, nodes=nodes, observe=traffic.observe, benchmark=trial, **options)
 
     for folders in (0, 1200):

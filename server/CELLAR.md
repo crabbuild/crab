@@ -927,7 +927,7 @@ disable new use. Keep the signed sandbox executor separate from CI.
 | [Run commands](#agent-command-qualification) | Linux ARM64, signed offline image, one slot, synthetic repository | Non-root installation, concurrent CI, runner host failure |
 | [Worker installation](#install-the-agent-worker-offline) | Signed fixtures, offline install, non-root Pi check and side-by-side restore on Debian 13 ARM64 | Approved release and coordinated server upgrade |
 | [Source preview restore](#restore-a-private-source-preview) | Versioned RustFS root, cold caches, two writers, one process with object durability and three with fleet durability on macOS ARM64 | Independent failure domains |
-| [Develop restore](#restore-a-waiting-develop-conversation) | Same topologies, encrypted history, saved edit, browser approval, [unconfirmed branch and draft at backup](#restore-an-unconfirmed-publication), cold replay and cleanup | Active guest, cross-version recovery and independent hosts |
+| [Develop restore](#restore-a-waiting-develop-conversation) | Same topologies, encrypted history, saved edit, browser approval, [unconfirmed branch and draft at backup](#restore-an-unconfirmed-publication), cold replay, cleanup and a [stopped build change](#restore-develop-on-a-different-build) on one process | Active guest, release upgrades and independent hosts |
 | [Process death during inference](#lose-a-model-response-during-develop) | One and three local processes killed after a saved edit, loopback provider, Chromium and a cold restore | Live provider, independent hosts and active sandbox |
 | [Conversation recovery](../../crab/docs/architecture/crab-agent.md#phase-1--repository-questions-and-durable-conversations) | Local peer handoff, interrupted tool read, damaged history, clarification across restart and a lost reply | Independent hosts and partitions |
 | [Browser tests](#offline-agent-browser-trial) | Signed Linux ARM64 fixture, Rust, React, Chromium and a guest-local screenshot | Representative Crab build, approved production image |
@@ -1337,8 +1337,8 @@ upgrade that changes execution profiles, follow the drain procedure below.
 Use the [source preview setup](#restore-a-private-source-preview) with
 Node 24 and the [worker launcher](src/api/agents/worker.rs). The launcher
 uses `sandbox-exec` on macOS or Bubblewrap on Linux.
-Keep the CLI and both server builds on the same revision. From the repository
-root, prepare the worker and build the test peer.
+For a single-build restore, use the same revision for the CLI, server and
+test peer. From the repository root, prepare the worker and build the test peer.
 
 ```sh
 npm ci --prefix packages/agent-worker --ignore-scripts
@@ -1373,6 +1373,33 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    the restored root. The original backup still contains private data.
    After disablement, expect an unchanged main branch, the reviewed file
    on one new branch and the original draft PR.
+
+### Restore Develop on a different build
+
+1. Before rebuilding, save the earlier test executable outside the build
+   directory. Set `PREVIOUS_PEER` to its absolute path. Keep both test
+   executables unchanged throughout the trial. Each must support
+   `api::agents::tests::restore_peer` and the same worker and execution profile.
+2. Repeat the [waiting conversation](#restore-a-waiting-develop-conversation)
+   with `--upgrade-from-peer "$PREVIOUS_PEER"` and the new
+   `--develop-peer "$TEST_PEER"`. The earlier build runs until every
+   writer stops for backup. The new build opens the copied root and
+   handles publication recovery. Both share one local model call counter.
+3. Check `upgrade_preparation` for storage traffic. If the restored
+   discussion index is outdated, the drill runs the private
+   [search rebuild](#preparation-commands) on the copy and checks
+   the ready generation through every listener. A saved proposal can
+   be readable while draft creation still returns
+   `503 discussion_index_unavailable`.
+4. Record both revisions and the two SHA-256 values in `peer_builds`.
+   Identical executables fail before setup. Expect `changed_peer` to be
+   true for both repository sizes. Repeat with `--fleet` for three peers
+   and with [interrupted publication](#restore-an-unconfirmed-publication)
+   for each outstanding receipt.
+
+This checks the Agent state across a coordinated stop. The setup and
+disablement binary, CLI and worker stay fixed. A successful trial does
+not qualify a rolling deployment, a profile change or signed release media.
 
 ### Lose a model response during Develop
 

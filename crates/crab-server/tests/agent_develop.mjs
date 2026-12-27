@@ -78,7 +78,19 @@ try {
       matches,
       async (route) => {
         const response = await route.fetch();
-        expect(response.status()).toBe(interrupt ? 503 : 200);
+        const expected = interrupt ? 503 : 200;
+        if (response.status() !== expected) {
+          const body = await response.json().catch(() => null);
+          const code = body?.error?.code;
+          console.error(
+            "Publish failed",
+            response.status(),
+            typeof code === "string" && /^[a-z_]{1,64}$/.test(code)
+              ? code
+              : "unknown",
+          );
+        }
+        expect(response.status()).toBe(expected);
         // Prevent the client from learning the outcome until the servers
         // have all restarted and a fresh browser has signed in.
         await page.route(

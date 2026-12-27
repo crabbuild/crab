@@ -1820,6 +1820,33 @@ by operation. Peaks were 525 reads including HEAD and ranges, 52 LISTs,
 Independent host loss, real provider and guest failure, cross-version
 recovery and production costs remain unqualified.
 
+**2026-12-27, stopped upgrade between development builds.** The
+[Develop drill](../../../crates/crab-server/CELLAR.md#restore-develop-on-a-different-build)
+used the preceding server, test peer and worker with one local RustFS
+instance and object durability. After the stopped backup, a replacement
+peer built on `03d2b0e5923d` with SHA-256
+`3e89fb757d22db88f96415b194091d25f71f28bfcd73bc2fdbff2a90d17839c5`
+opened the copied root with empty caches. The saved question and files
+were readable, but draft creation returned `503 discussion_index_unavailable`.
+The drill now prepares the outdated discussion index on the replacement
+before allowing approval. Both fixtures advanced from format 18 to 21.
+
+| At backup | Folders | Main commit | Stop to read | Preparation GET / LIST / PUT / DELETE | Bytes sent / received |
+| --- | ---: | --- | ---: | --- | ---: |
+| Waiting | 0 | `ef5fc2bc4246` | 11.848 s | 2 / 0 / 2 / 0 | 20,601 / 270 |
+| Waiting | 1,200 | `958a0d13935e` | 13.519 s | 2 / 0 / 2 / 1 | 25,802 / 270 |
+| Branch receipt lost | 0 | `a64ca12a4149` | 9.456 s | 2 / 1 / 2 / 0 | 20,744 / 603 |
+| Branch receipt lost | 1,200 | `708eaf23aa79` | 11.302 s | 5 / 1 / 2 / 1 | 23,401 / 44,042 |
+
+Preparation includes maintenance. The last row includes three range
+reads in GET. No interval recorded HEAD or POST. Chromium resumed the
+waiting question or recovered the original published commit and required
+an explicit draft retry. Each trial used five loopback decisions and
+recovered one draft after another cold restart. Deletion retired the
+private history, pin and slot while keeping the ten-microdollar debit. The
+original tip and draft survived profile removal. The trial changed only
+the test peer. Signed releases and independent hosts remain unqualified.
+
 1. Separate API and runner hosts on independent Linux machines. Exercise
    controller, runner, peer, network and object-store failure under concurrent
    Git traffic. Verify capacity after cold replay and repeated host loss.

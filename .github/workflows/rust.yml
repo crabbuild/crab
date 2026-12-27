@@ -212,7 +212,7 @@ jobs:
           npm run typecheck --prefix packages/agent-worker
           npm test --prefix packages/agent-worker
           python3 -B -m unittest crab.scripts.tests.test_agent_worker crab.scripts.tests.test_agent_drain
-          (cd crates/crab-server/tests && python3 -B -m unittest test_qualify_agent_session)
+          (cd crates/crab-server/tests && python3 -B -m unittest test_qualify_agent_session test_qualify_agent_restore)
 
       - name: Set up repository frontend toolchain
         uses: actions/setup-node@v4
