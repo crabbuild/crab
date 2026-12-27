@@ -96,6 +96,8 @@ function buildPlot(
   const yHeatmapCount =
     kind === "heatmap" ? new Set(points.map((point) => point.y)).size : 0;
   const base = {
+    // Vega-Lite defaults to white even when the axis labels follow the dark theme.
+    background: "transparent",
     data: { values: points.map((point) => ({ ...point })) },
     width: "container" as const,
     height:
@@ -616,7 +618,7 @@ function ColumnPicker({
 export default function DatasetCharts({
   rows,
   columns,
-  page,
+  pageLabel,
   selection,
   onChange,
   settings,
@@ -624,7 +626,7 @@ export default function DatasetCharts({
 }: {
   rows: DatasetRow[];
   columns: string[];
-  page?: number;
+  pageLabel?: string;
   selection: ChartSelection;
   onChange: (selection: ChartSelection) => void;
   settings?: ReturnType<typeof chartSettings>;
@@ -695,8 +697,9 @@ export default function DatasetCharts({
 
   const Icon = icons[mode];
   const label = chartLabels[mode];
-  const scopeLabel =
-    page !== undefined ? `dataset page ${page}` : "query result";
+  const scopeLabel = pageLabel
+    ? `dataset ${pageLabel.toLowerCase()}`
+    : "query result";
   return (
     <section className="min-w-0" aria-label={ariaLabel}>
       <div className="border-b bg-muted/30 px-3 py-3">
@@ -937,9 +940,9 @@ export default function DatasetCharts({
             </>
           )}
           <span className="ml-auto self-center text-xs text-muted-foreground">
-            {page !== undefined ? `Page ${page} · ` : ""}
+            {pageLabel ? `${pageLabel} · ` : ""}
             {included.toLocaleString()} of {rows.length.toLocaleString()}{" "}
-            {page !== undefined ? "displayed" : "result"}{" "}
+            {pageLabel ? "displayed" : "result"}{" "}
             {rows.length === 1 ? "row" : "rows"} charted
             {included < rows.length &&
               ` · ${(rows.length - included).toLocaleString()} omitted`}

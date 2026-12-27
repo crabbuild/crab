@@ -151,7 +151,10 @@ charts and downloads. **Columns to read** changes the request to the server.
 In **Rows → Charts**, choose **Copy view** or **Views** to pin the chart,
 current page, read columns, filters and sort order. Review search and filter
 values before sharing. Charts describe the displayed page. Sharded charts
-use a source row offset because continuation tokens expire.
+use a source row offset because continuation tokens expire. On a shared
+page, **Previous page** steps back when the page boundary is known.
+For filtered or sharded links without that history, **Back to start**
+returns to the first page with the same filters.
 
 ### Manage saved views
 
@@ -197,7 +200,9 @@ Charts and downloads still use the visible result until a new query succeeds.
 **Search loaded rows** filters the completed result across all pages without
 rerunning SQL. Table and Chart share the search and sort order. Switching
 views keeps your table page and chart settings. A new result resets them.
-The chart reports how many matching rows it could plot and how many it omitted.
+**Next** and **Previous** show the first row of the selected page and keep
+the horizontal scroll position. The chart reports how many matching rows it
+could plot and how many it omitted.
 Integers outside ±9,007,199,254,740,991 stay exact as text in Browser SQL
 tables and downloads. Use those columns as labels. Charts exclude them from
 numeric axes and warn when an aggregation exceeds the safe integer range.
@@ -209,7 +214,10 @@ rows directly. The result header flags queries capped at 1,000 rows.
 For **Server SQL**, run a query explicitly. Press Ctrl+Enter or ⌘+Enter
 to submit from the editor. Table and Chart use the returned rows. Searching,
 sorting and downloading them do not start another scan. Review the full-split
-scan option before running a shared query.
+scan option before running a shared query. The result header shows the
+mode used for the completed run. Changing **Scan entire split** affects
+the next foreground run. **Restore scan** matches the checkbox to the
+displayed result without running SQL. Background jobs use the full split.
 
 ### Share a SQL chart
 

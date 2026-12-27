@@ -12345,8 +12345,19 @@ body:has(dialog.data-results:modal) {
   z-index: 5;
   background: var(--background);
 }
-.data-results:modal .data-grid-scroll {
-  max-height: calc(100dvh - 11rem);
+/* Let wrapped controls and pagination take their actual height. Only
+   the rows should scroll when a full-screen table changes pages. */
+.data-results:modal:has(> .data-explorer > .data-grid-scroll) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.data-results:modal > .data-explorer:has(> .data-grid-scroll) {
+  display: grid;
+  grid-template-rows: auto minmax(6rem, auto) auto;
+  align-content: start;
+}
+.data-results:modal > .data-explorer > .data-grid-scroll {
+  max-height: none;
 }
 .data-explorer-toolbar {
   flex-wrap: wrap;
@@ -12547,9 +12558,6 @@ body:has(dialog.data-results:modal) {
   .data-explorer-toolbar .data-search {
     width: 100%;
     min-width: 0;
-  }
-  .data-results:modal .data-grid-scroll {
-    max-height: calc(100dvh - 10rem);
   }
 }
 @media (width < 640px) {

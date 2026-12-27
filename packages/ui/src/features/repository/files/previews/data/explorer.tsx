@@ -1,6 +1,13 @@
 import { GridCell, useGrid } from "./grid-controls";
 import { formatCount } from "@/lib/format";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   SearchIcon,
   SortAscIcon,
@@ -186,9 +193,15 @@ function TableGrid({
   state: TableRows;
   server?: boolean;
 }) {
-  const { grid, sort, setSort, page, setPage, filtered, searching } = state;
+  const { grid, sort, setSort, page, setPage, filtered, searching, query } =
+    state;
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const current = Math.min(page, pages - 1);
+  const scroll = useRef<HTMLDivElement>(null);
+  // The grid stays mounted across pages. Reset only its vertical position.
+  useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [current, data, query, sort]);
   const start = current * PAGE_SIZE;
   const rows = filtered.slice(start, start + PAGE_SIZE);
   const summary =
@@ -199,7 +212,7 @@ function TableGrid({
         : "All loaded rows are shown.";
   return (
     <>
-      <div className="data-grid-scroll" tabIndex={0}>
+      <div ref={scroll} className="data-grid-scroll" tabIndex={0}>
         <table {...grid.table}>
           <caption className="sr-only">{name}</caption>
           <thead>
