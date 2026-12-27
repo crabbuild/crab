@@ -12,6 +12,10 @@ pub(crate) struct Progress {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Overview {
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<usize>,
     pub parent: Option<u64>,
     pub progress: Progress,
 }
@@ -20,8 +24,19 @@ pub(in crate::cells::repository) fn overview(
     context: &Transaction<'_>,
     number: u64,
 ) -> Result<Overview> {
+    let (parent, version) = parent(context, number)?;
+    // Only materialize an explicit priority. Unordered branches retain the
+    // search sort outside the editor, without fetching full sibling records.
+    let priority = match parent {
+        Some(id) => context
+            .document::<Vec<u64>>(&order_key(id))?
+            .and_then(|order| order.iter().position(|child| *child == number)),
+        None => None,
+    };
     Ok(Overview {
-        parent: parent(context, number)?.0,
+        parent,
+        version,
+        priority,
         progress: progress(context, number)?,
     })
 }
@@ -176,6 +191,7 @@ pub(super) fn change(
     child: u64,
     new_parent: Option<u64>,
     version: u64,
+    restore_priority: Option<usize>,
     actor: &RepositoryAuthor,
 ) -> Result<MutationResult<Outcome>> {
     if validate_number(child).is_err()
@@ -224,6 +240,11 @@ pub(super) fn change(
             return Ok(rejected("An issue supports at most 100 direct sub-issues"));
         }
     }
+    if restore_priority
+        .is_some_and(|index| new_parent.is_none() || index >= usize::from(MAX_CHILDREN))
+    {
+        return Ok(rejected("Invalid sub-issue priority"));
+    }
     if old == new_parent {
         return Ok(MutationResult::Success(Outcome::Applied {
             project: None,
@@ -236,10 +257,12 @@ pub(super) fn change(
         let Some(parent) = parent else { continue };
         let key = order_key(parent);
         if let Some(mut order) = context.document::<Vec<u64>>(&key)? {
-            // A child reattached later should enter at the end of the list.
+            // Reattach at the end unless undo supplies the previous slot.
+            // Keep concurrent siblings in their current relative order.
             order.retain(|number| *number != child);
             if added {
-                order.push(child);
+                let index = restore_priority.unwrap_or(order.len()).min(order.len());
+                order.insert(index, child);
             }
             if order.is_empty() {
                 context.delete_document(&key)?;

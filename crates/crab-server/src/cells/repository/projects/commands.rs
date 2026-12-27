@@ -60,6 +60,8 @@ pub(crate) enum Command {
         item: Uuid,
     },
     Parent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_priority: Option<usize>,
         child: u64,
         parent: Option<u64>,
         version: u64,
@@ -293,13 +295,23 @@ fn apply(
             else {
                 return Err(Error::Invalid("sub-issue creation failed"));
             };
-            return hierarchy::change(context, issue.number, Some(*parent), 0, &input.actor);
+            return hierarchy::change(context, issue.number, Some(*parent), 0, None, &input.actor);
         }
         Command::Parent {
+            restore_priority,
             child,
             parent,
             version,
-        } => return hierarchy::change(context, *child, *parent, *version, &input.actor),
+        } => {
+            return hierarchy::change(
+                context,
+                *child,
+                *parent,
+                *version,
+                *restore_priority,
+                &input.actor,
+            );
+        }
         Command::ReorderSubIssue {
             parent,
             child,
@@ -511,8 +523,14 @@ fn apply(
                     return Err(Error::Invalid("project issue creation failed"));
                 };
                 if let Some(parent) = parent
-                    && let MutationResult::Rejected(outcome) =
-                        hierarchy::change(context, issue.number, Some(*parent), 0, &input.actor)?
+                    && let MutationResult::Rejected(outcome) = hierarchy::change(
+                        context,
+                        issue.number,
+                        Some(*parent),
+                        0,
+                        None,
+                        &input.actor,
+                    )?
                 {
                     return Ok(MutationResult::Rejected(outcome));
                 }

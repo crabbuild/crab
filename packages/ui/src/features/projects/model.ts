@@ -175,7 +175,13 @@ export type Command =
       type_id?: string;
     }
   | { kind: "remove"; project: string; version: number; item: string }
-  | { kind: "parent"; child: number; parent: number | null; version: number };
+  | {
+      kind: "parent";
+      restore_priority?: number;
+      child: number;
+      parent: number | null;
+      version: number;
+    };
 export type Outcome =
   | { outcome: "applied"; project: string | null; version: number }
   | { outcome: "issue_already_linked"; project: string; version: number }

@@ -202,6 +202,7 @@ async fn list(
             DiscussionSummary::Issue(issue) => Ok(view::summary(
                 &authors,
                 issue,
+                repo.id,
                 &page.labels,
                 &assignees,
                 issue_types::visible(&repo, issue.issue_type, types),

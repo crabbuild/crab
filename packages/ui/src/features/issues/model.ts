@@ -33,7 +33,13 @@ export type IssueTransfer = {
 export type SubIssueProgress = { total: number; closed: number };
 export type IssueListItem = DiscussionTotals & {
   kind: "issue";
-  hierarchy?: { parent: number | null; progress: SubIssueProgress } | null;
+  can_edit?: boolean;
+  hierarchy?: {
+    version: number;
+    priority?: number;
+    parent: number | null;
+    progress: SubIssueProgress;
+  } | null;
   labels: ListLabel[];
   author: DiscussionAuthor;
 } & Pick<

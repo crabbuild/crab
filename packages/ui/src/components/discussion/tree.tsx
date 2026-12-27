@@ -21,7 +21,7 @@ interface IssueNode {
   children: IssueNode[];
 }
 
-function issueTrees(items: DiscussionItem[]) {
+function issueTrees(items: DiscussionItem[], organizing: boolean) {
   const nodes = new Map<number, IssueNode>();
   for (const issue of items) {
     if (issue.kind === "issue")
@@ -35,6 +35,19 @@ function issueTrees(items: DiscussionItem[]) {
     const parent = number && nodes.get(number);
     if (parent) parent.children.push(node);
     else roots.push(node);
+  }
+  for (const { children } of nodes.values()) {
+    if (
+      organizing ||
+      children.some(({ issue }) => issue.hierarchy?.priority !== undefined)
+    ) {
+      children.sort(
+        (a, b) =>
+          (a.issue.hierarchy?.priority ?? Infinity) -
+            (b.issue.hierarchy?.priority ?? Infinity) ||
+          a.issue.number - b.issue.number,
+      );
+    }
   }
   return roots.filter((node) => node.children.length);
 }
@@ -152,9 +165,11 @@ export function useDiscussionTree(
     return () => document.removeEventListener("keydown", move);
   }, []);
 
+  const [editing, setEditing] = useState(false);
+  const organizing = editing && view === "tree" && !pulls;
   const roots = pulls
     ? stacks(items.filter((item) => item.kind === "pull"))
-    : issueTrees(items);
+    : issueTrees(items, organizing);
   const positions = new Map<DiscussionItem, TreePosition>();
   const groups = new Map<DiscussionItem, DiscussionItem[]>();
   for (const root of roots) {
@@ -293,7 +308,18 @@ export function useDiscussionTree(
       </span>
     </div>
   );
-  return { visible, positions, tree, list, toolbar, table, remember };
+  return {
+    organizing,
+    setEditing,
+    treeView: view === "tree" && showTree && !pulls,
+    visible,
+    positions,
+    tree,
+    list,
+    toolbar,
+    table,
+    remember,
+  };
 }
 
 export function StackToggle({

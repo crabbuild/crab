@@ -300,6 +300,7 @@ async fn hierarchy_reparents_atomically_rejects_cycles_and_counts_live_child_sta
             command(
                 &cell,
                 Command::Parent {
+                    restore_priority: None,
                     child,
                     parent: Some(parent),
                     version: 0
@@ -313,6 +314,7 @@ async fn hierarchy_reparents_atomically_rejects_cycles_and_counts_live_child_sta
         command(
             &cell,
             Command::Parent {
+                restore_priority: None,
                 child: 1,
                 parent: Some(3),
                 version: 0
@@ -325,6 +327,7 @@ async fn hierarchy_reparents_atomically_rejects_cycles_and_counts_live_child_sta
         command(
             &cell,
             Command::Parent {
+                restore_priority: None,
                 child: 3,
                 parent: Some(1),
                 version: 1
@@ -359,6 +362,7 @@ async fn hierarchy_reparents_atomically_rejects_cycles_and_counts_live_child_sta
         command(
             &cell,
             Command::Parent {
+                restore_priority: None,
                 child: 3,
                 parent: None,
                 version: 1

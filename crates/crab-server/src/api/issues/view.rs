@@ -53,12 +53,14 @@ pub(super) fn issue(
 pub(super) fn summary(
     authors: &Authors,
     issue: &IssueSummary,
+    repository: uuid::Uuid,
     labels: &[crate::cells::repository::search::index::LabelSummary],
     assignees: &Selection,
     issue_type: Option<&Definition>,
 ) -> Value {
     json!({
         "kind": "issue",
+        "can_edit": assignees.principal.can_moderate(repository) || same_author(&issue.author, assignees.principal.member_identity(repository).as_ref()),
         "number": issue.number,
         "title": issue.title,
         "state": state_name(issue.state),
