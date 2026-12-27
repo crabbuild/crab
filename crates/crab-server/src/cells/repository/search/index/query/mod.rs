@@ -139,6 +139,8 @@ pub(crate) struct StateCounts {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page<T> {
+    #[cfg(test)]
+    pub summary_reads: usize,
     pub items: Vec<T>,
     pub next: Option<String>,
     pub counts: StateCounts,
@@ -503,6 +505,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
     let kind_clause = kind_filter(subject_kind, &mut bindings);
     // Each counter describes its navigation query, even when the current query
     // selects only closed work. Rows and both targets share this native snapshot.
+    let started = std::time::Instant::now();
     let (base, navigation) = query.state_navigation();
     let predicate = expression(&base, &mut bindings)?;
     let count_filter = format!("{kind_clause} AND ({predicate})");
@@ -538,6 +541,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
             "discussion count exceeds its range",
         ))?;
     let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
+    let counted = std::time::Instant::now();
     let kind_clause = kind_filter(subject_kind, &mut bindings);
     let predicate = expression(&query.expression, &mut bindings)?;
     let filter = format!("{kind_clause} AND ({predicate})");
@@ -603,6 +607,9 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
             },
         });
     }
+    let selected_at = std::time::Instant::now();
+    #[cfg(test)]
+    let before = crate::cells::application::READ_CALLS.get();
     let mut items = Vec::with_capacity(usize::from(input.limit));
     let mut bytes = 0usize;
     for candidate in candidates.iter().take(usize::from(input.limit)) {
@@ -619,6 +626,17 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
         bytes += size;
         items.push(item);
     }
+    #[cfg(test)]
+    let summary_reads = crate::cells::application::READ_CALLS.get() - before;
+    tracing::debug!(
+        count_us = counted.duration_since(started).as_micros() as u64,
+        select_us = selected_at.duration_since(counted).as_micros() as u64,
+        summary_us = selected_at.elapsed().as_micros() as u64,
+        rows = items.len(),
+        bytes,
+        continuation = input.before.is_some(),
+        "discussion page"
+    );
     let next = if items.len() < candidates.len() {
         let last = candidates
             .get(
@@ -680,6 +698,8 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
         }
     }
     Ok(Page {
+        #[cfg(test)]
+        summary_reads,
         items,
         next,
         counts,
