@@ -484,7 +484,8 @@ impl Read for ListPulls {
             context,
             input,
             Some(collaboration::SubjectKind::Pull),
-            |context, subject, metrics| PullSummary::load(context, subject.number, metrics),
+            |_, _| Ok(()),
+            |context, (), subject, metrics| PullSummary::load(context, subject.number, metrics),
         )
     }
 }

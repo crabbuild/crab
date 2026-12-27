@@ -236,10 +236,10 @@ pub(in crate::cells::repository) struct Metrics {
     pub reactions: u64,
 }
 
-struct Candidate {
-    subject: Subject,
+pub(in crate::cells::repository) struct Candidate {
+    pub subject: Subject,
     key: Key,
-    metrics: Metrics,
+    pub metrics: Metrics,
 }
 
 struct Bindings<'a> {
@@ -437,11 +437,12 @@ fn criteria(
     })
 }
 
-pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
+pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     context: &mut Transaction<'_>,
     input: SearchInput,
     subject_kind: Option<SubjectKind>,
-    mut summary: impl FnMut(&Transaction<'_>, Subject, Metrics) -> crate::cells::Result<T>,
+    prepare: impl FnOnce(&Transaction<'_>, &[Candidate]) -> crate::cells::Result<S>,
+    mut summary: impl FnMut(&Transaction<'_>, &mut S, Subject, Metrics) -> crate::cells::Result<T>,
 ) -> crate::cells::Result<Page<T>> {
     input.validate().map_err(crate::cells::Error::Invalid)?;
     let generation = ensure_ready(context)?;
@@ -612,8 +613,10 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled>(
     let before = crate::cells::application::READ_CALLS.get();
     let mut items = Vec::with_capacity(usize::from(input.limit));
     let mut bytes = 0usize;
-    for candidate in candidates.iter().take(usize::from(input.limit)) {
-        let item = summary(context, candidate.subject, candidate.metrics)?;
+    let page = &candidates[..candidates.len().min(usize::from(input.limit))];
+    let mut prepared = prepare(context, page)?;
+    for candidate in page {
+        let item = summary(context, &mut prepared, candidate.subject, candidate.metrics)?;
         let size = serde_json::to_vec(&item)?.len();
         if size > super::super::super::MAX_LIST_OUTPUT_BYTES {
             return Err(crate::cells::Error::Invalid(
