@@ -156,6 +156,56 @@ async fn one_retained_view_survives_a_drop_between_table_lookups() {
     h.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
+async fn rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows() {
+    use datafusion::arrow::{array::Float64Array, ipc::reader::StreamReader};
+
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-sql-diagnostic", store).await).await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 3], [2, 6, 9]]).await;
+    let submit = async |sql: &str| {
+        let body = json!({
+            "request_id": Uuid::now_v7(), "rev": "dev",
+            "inputs": [{"alias":"t","namespace":["analytics"],"table":"first"}],
+            "sql": sql
+        });
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/tables/query",
+            &alice,
+            body,
+        )
+        .await
+    };
+    provider.take_requests();
+    let response = submit("SELECT avg(DISTINCT id) AS private_label FROM t").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["reason"], "UNSUPPORTED_SQL");
+    assert!(!body.to_string().contains("private_label"));
+    assert_eq!(provider.take_requests(), (0, 0));
+
+    let response = submit("SELECT avg(id) FROM t WHERE id > 2").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.bytes().await.unwrap();
+    let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+    let row = rows.next().unwrap().unwrap();
+    let average = row
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(average.value(0), 6.0);
+    assert!(rows.next().is_none());
+    h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug crab-server binary first"]
 async fn native_join_replays_the_pinned_revision_after_a_drop() {

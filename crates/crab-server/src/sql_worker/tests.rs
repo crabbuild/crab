@@ -740,7 +740,17 @@ async fn diagnostics_distinguish_rejected_plans_and_result_limits() {
         .await
         .unwrap_err();
     assert_eq!(classify(error.as_ref()), WorkerFailure::ResultLimit);
-    let mut output = vec![0; MAX_RESULT];
-    let error = ResultBuffer(&mut output).write_all(b"x").unwrap_err();
-    assert_eq!(classify(&error), WorkerFailure::ResultLimit);
+}
+
+#[tokio::test]
+async fn arrow_encoding_preserves_the_byte_limit_reason_below_the_row_limit() {
+    let columns = (0..72)
+        .map(|i| format!("renamed AS c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {columns} FROM t");
+    let error = fixture(input(&sql, &vec![Some(1); 8192], &[]), false)
+        .await
+        .unwrap_err();
+    assert_eq!(classify(error.as_ref()), WorkerFailure::ResultLimit);
 }
