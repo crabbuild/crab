@@ -806,6 +806,9 @@ pub(in crate::cells) fn dispatch_read(
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         iceberg_compute::Get::ID => invoke_read::<iceberg_compute::Get>(context, input),
         iceberg_history::History::ID => invoke_read::<iceberg_history::History>(context, input),
+        iceberg_history::ResultBlocks::ID => {
+            invoke_read::<iceberg_history::ResultBlocks>(context, input)
+        }
         iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
         iceberg_maintenance::Status::ID => {
             invoke_read::<iceberg_maintenance::Status>(context, input)
