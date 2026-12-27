@@ -590,6 +590,7 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
               title: input.prompt,
               profile: "pilot",
               model_execution: true,
+              tool_calls: interrupted ? 2 : develop ? 4 : 1,
               revision,
               last_seq: revision,
               resumable: interrupted,
@@ -1178,6 +1179,7 @@ async function previewSession(
     profile: "pilot",
     status: "completed",
     model_execution: true,
+    tool_calls: 3,
     source: {
       develop: true,
       branch: "refs/heads/main",
@@ -1407,6 +1409,7 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
     profile: "pilot",
     status: "running",
     model_execution: true,
+    tool_calls: 0,
     source: {
       develop: false,
       branch: "refs/heads/main",
@@ -1515,6 +1518,10 @@ test("review and conversation scroll independently and keep a mobile draft", asy
   const limits = page.locator("summary").filter({ hasText: "Limits" });
   await limits.click();
   await expect(page.getByText(/410 .*input tokens/)).toBeVisible();
+  // The ledger includes attempts without a command receipt in this transcript.
+  await expect(page.getByText(/Tool attempts/)).toContainText(
+    "3 of 10 used · 7 left",
+  );
   await expect(
     page.locator("time").filter({ hasText: "Expires" }),
   ).toHaveAttribute("datetime", new Date(expires).toISOString());
@@ -1603,6 +1610,7 @@ test("a running command keeps its progress and stop action while activity is col
     profile: "pilot",
     status: "running",
     model_execution: true,
+    tool_calls: 1,
     source: {
       develop: true,
       branch: "refs/heads/main",
@@ -1642,6 +1650,9 @@ test("a running command keeps its progress and stop action while activity is col
   await page.getByText(/Tool activity/).click();
   await expect(page.getByText("npm test", { exact: true })).toBeHidden();
   await expect(page.getByText("Running an offline command…")).toBeVisible();
+  await expect(page.getByText(/Tool attempts/)).toContainText(
+    "1 of 10 used at last refresh",
+  );
   await expect(page.getByText(/Remaining in this conversation/)).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Stop", exact: true }),
@@ -1667,6 +1678,7 @@ test("only uncertain provider usage shows a separate maximum after reload", asyn
     profile: "pilot",
     status: "interrupted",
     model_execution: true,
+    tool_calls: 0,
     source: {
       develop: false,
       branch: "refs/heads/main",
@@ -1753,6 +1765,7 @@ test("clarifications wait offline and retry only the exact choice shown", async 
     profile: "pilot",
     status: "waiting",
     model_execution: true,
+    tool_calls: 1,
     source: {
       develop: false,
       branch: "refs/heads/main",
@@ -1797,6 +1810,9 @@ test("clarifications wait offline and retry only the exact choice shown", async 
   );
   await page.goto("/team/project/agents/" + session);
   await expect(page.getByText("Which <a>view</a>?")).toBeInViewport();
+  await expect(page.getByText(/Tool attempts/)).toContainText(
+    "1 of 10 used · 9 left",
+  );
   const submit = page.getByRole("button", { name: "Send answer" });
   await expect(submit).toBeDisabled();
   await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
@@ -1888,6 +1904,7 @@ test("Develop copies only a confirmed Ask answer on its original branch", async 
     session_id: session,
     profile: "pilot",
     model_execution: true,
+    tool_calls: 1,
     status: "completed",
     title: "Private question",
     revision: 6,

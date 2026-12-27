@@ -70,13 +70,14 @@ pub(crate) struct AgentSessionView {
     last_seq: usize,
     resumable: bool,
     usage: Usage,
+    tool_calls: u8,
     source: AgentSource,
     pub updated_ms: i64,
     expires_ms: i64,
 }
 
 impl AgentSessionView {
-    pub(super) fn new(id: Uuid, profile: &str, source: Source, log: &Journal) -> Self {
+    pub(super) fn new(id: Uuid, permit: super::Permit<'_>, source: Source, log: &Journal) -> Self {
         let title = log
             .archive
             .title
@@ -87,7 +88,7 @@ impl AgentSessionView {
             });
         Self {
             session_id: id,
-            profile: profile.into(),
+            profile: permit.profile.id.clone(),
             model_execution: true,
             title,
             status: log.status().into(),
@@ -95,6 +96,7 @@ impl AgentSessionView {
             last_seq: log.revision(),
             resumable: log.resumable(),
             usage: log.usage(),
+            tool_calls: permit.tool_calls,
             source: AgentSource {
                 develop: source.capture.is_some(),
                 branch: source.branch,

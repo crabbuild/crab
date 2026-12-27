@@ -57,7 +57,7 @@ impl Writer<'_> {
     async fn submit(&self, id: Uuid, revision: usize, change: Change) -> Result<Response> {
         self.active(id).await?;
         let source = self.source(id).await?;
-        if self.permit(id, &source).await?.execution.is_none() {
+        if self.permit(id, &source).await?.profile.execution.is_none() {
             return Err(Error::NotFound);
         }
         // Only a committed negative receipt lets the browser discard its
@@ -100,20 +100,19 @@ impl Writer<'_> {
 
     pub(super) async fn conversation(&self, id: Uuid, source: &Source) -> Result<Journal> {
         let log = self.history(id).await?;
-        if self.permit(id, source).await?.execution.is_none() {
+        if self.permit(id, source).await?.profile.execution.is_none() {
             return Err(Error::NotFound);
         }
         Ok(log)
     }
 
-    async fn listed_session(&self, id: Uuid) -> Result<AgentSessionView> {
-        let source = self.source(id).await?;
+    pub(super) async fn session_view(&self, id: Uuid, source: Source) -> Result<AgentSessionView> {
         if !source.execute {
             return Err(Error::NotFound);
         }
         let log = self.history(id).await?;
-        let profile = self.permit(id, &source).await?;
-        Ok(AgentSessionView::new(id, &profile.id, source, &log))
+        let permit = self.permit(id, &source).await?;
+        Ok(AgentSessionView::new(id, permit, source, &log))
     }
 }
 
@@ -191,7 +190,11 @@ pub(super) async fn list(
     for id in sessions {
         // Repository and AgentSession reads are separate snapshots. Expiry
         // or erasure in between must not hide the author's other sessions.
-        match writer.listed_session(id).await {
+        let read = async {
+            let source = writer.source(id).await?;
+            writer.session_view(id, source).await
+        };
+        match read.await {
             Ok(view) => views.push(view),
             Err(Error::NotFound | Error::SessionRequired | Error::Cell(cells::Error::Expired)) => {
                 continue;

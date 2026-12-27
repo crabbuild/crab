@@ -244,6 +244,8 @@ try {
     await expect(submit).toBeDisabled({ timeout: 30000 });
     await page.reload();
     await expect(page.getByText("Which view should I use?")).toBeVisible();
+    const usage = page.getByText(/Tool attempts/);
+    await expect(usage).toContainText("1 of 1 used · 0 left");
     await expect(submit).toBeDisabled();
     await page.getByRole("radio", { name: "Details" }).check();
     await loseReply("resume", submit);
@@ -255,6 +257,7 @@ try {
     await page.reload();
     await expect(result).toBeVisible();
     await expect(page.getByText("You chose Details")).toHaveCount(1);
+    await expect(usage).toContainText("1 of 1 used · 0 left");
     await expect(submit).toHaveCount(0);
   } else if (
     process.argv[3] === "develop" ||
@@ -484,6 +487,9 @@ try {
     expect(cursors.every((after) => after >= last_seq)).toBeTruthy();
     if (process.argv[3] === "file") {
       await page.locator("summary").filter({ hasText: "Limits" }).click();
+      await expect(page.getByText(/Tool attempts/)).toContainText(
+        "2 of 10 used · 8 left",
+      );
       await expect(
         page.locator("time").filter({ hasText: "Expires" }),
       ).toHaveAttribute("datetime", new Date(expires_ms).toISOString());

@@ -508,6 +508,7 @@ async fn only_one_concurrent_reader_can_take_the_last_tool_slot() {
     let alice = h.login().await;
     let input = request(&h).await;
     let path = create_session(&h, &alice, &input).await;
+    assert_eq!(h.json(&path, &alice).await["tool_calls"], 0);
     let context = format!("{path}/context");
     let read = async || {
         h.write(Method::POST, &context, &alice, file())
@@ -518,6 +519,7 @@ async fn only_one_concurrent_reader_can_take_the_last_tool_slot() {
     let mut codes = [a.as_u16(), b.as_u16()];
     codes.sort();
     assert_eq!(codes, [200, 429]);
+    assert_eq!(h.json(&path, &alice).await["tool_calls"], 1);
     h.close().await;
 }
 
@@ -922,7 +924,9 @@ async fn pi_replays_saved_tools_and_streams_only_committed_turns() {
     stale["request_id"] = json!(Uuid::now_v7());
     assert_eq!(send(stale).await.status(), StatusCode::CONFLICT);
     assert_eq!(submit(&h, &alice, input).await, path);
-    assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 6);
+    let replayed = h.json(&path, &alice).await;
+    assert_eq!(replayed["usage"]["microusd"], 6);
+    assert_eq!(replayed["tool_calls"], 1);
     assert!(rx.try_recv().is_err());
     // Two claims, three new decisions, one tool. Reconstructing context
     // in the second worker must not report the original work again.
@@ -956,6 +960,7 @@ async fn pi_replays_saved_tools_and_streams_only_committed_turns() {
     let sessions = h.json(SESSIONS, &alice).await;
     assert_eq!(sessions[0]["title"], "Find the needle");
     assert_eq!(sessions[0]["status"], "completed");
+    assert_eq!(sessions[0]["tool_calls"], replayed["tool_calls"]);
 
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -1231,6 +1236,7 @@ async fn pi_waits_for_one_revision_bound_answer_and_replays_its_archived_receipt
     assert!(events.contains("Which view should I use?") && events.contains("waiting"));
     let detail = h.json(&path, &alice).await;
     assert_eq!(detail["status"], "waiting");
+    assert_eq!(detail["tool_calls"], 1);
     assert_eq!(detail["resumable"], false);
     let revision = detail["revision"].as_u64().unwrap() as usize;
     assert!(stream(&h, &alice, &path, revision).await.is_empty());
@@ -1278,7 +1284,9 @@ async fn pi_waits_for_one_revision_bound_answer_and_replays_its_archived_receipt
         let other = json!({"request_id":request_id,"revision":revision,"choice":0});
         assert_eq!(send(other).await.status(), StatusCode::CONFLICT);
     }
-    assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 4);
+    let answered = h.json(&path, &alice).await;
+    assert_eq!(answered["usage"]["microusd"], 4);
+    assert_eq!(answered["tool_calls"], 1);
     assert_eq!(rx.len(), 2);
     h.close().await;
     task.abort();
@@ -1289,6 +1297,7 @@ async fn pi_waits_for_one_revision_bound_answer_and_replays_its_archived_receipt
 async fn pi_embedded_browser_recovers_an_answer_after_reply_loss() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_file, mut p) = profile();
+    p.max_tool_calls = 1;
     p.execution = Some(execution(listener.local_addr().unwrap().port()));
     let (tx, rx) = tokio::sync::mpsc::channel(10);
     let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
@@ -1983,7 +1992,10 @@ async fn pi_reclaims_an_interrupted_git_read_without_repeating_the_paid_decision
                 "{events}"
             );
             assert!(!events.contains("tool_call"));
-            assert_eq!(h.json(&path, &alice).await["usage"]["microusd"], 4);
+            let recovered = h.json(&path, &alice).await;
+            assert_eq!(recovered["usage"]["microusd"], 4);
+            // Both Git attempts took a slot, even though just one produced a receipt.
+            assert_eq!(recovered["tool_calls"], 2);
             let report = agent_metrics(peers[0].server.as_ref().unwrap()).await;
             assert!(report.contains("crab_agent_retry_attempts_total 1\n"));
             assert!(report.contains("crab_agent_model_seconds_count 1\n"));

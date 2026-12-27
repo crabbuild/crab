@@ -1035,8 +1035,20 @@ export default function Agents({
                   ) : (
                     <>{limits.queued_seconds / 60} minutes from creation</>
                   )}
-                  {" · "}
-                  {limits.tool_calls} tool calls maximum
+                </p>
+                <p>
+                  Tool attempts ·{" "}
+                  {detail ? (
+                    <>
+                      {detail.tool_calls} of {limits.tool_calls} used
+                      {settled
+                        ? ` · ${limits.tool_calls - detail.tool_calls} left`
+                        : active && " at last refresh"}
+                    </>
+                  ) : (
+                    <>{limits.tool_calls} maximum</>
+                  )}
+                  . Retrying a tool can use another attempt.
                 </p>
                 <p>
                   {(usage?.input ?? 0).toLocaleString()} /{" "}

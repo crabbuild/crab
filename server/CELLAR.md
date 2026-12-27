@@ -1323,7 +1323,9 @@ check. Set `TMPDIR` to that directory.
    restarts each peer with an empty cache. Their storage endpoint permits
    only the copied bucket. The trial reuses the same signing and state keys.
 3. Expect the original submission, expiry, drain version and tool limit to
-   survive. Every peer must report the same admission state. A second
+   survive. The first read uses one of two attempts. After restore the next
+   read uses the second. A third returns 429 and leaves `tool_calls` at two.
+   Every peer must report the same admission state. A second
    writer cannot read the submission or the session.
    Chromium opens the pinned citation and the newer branch tip.
    The trial cancels the old session, resumes admission, then drains and
@@ -1362,13 +1364,15 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    any model request. Pi edits a private file and asks the author to
    choose. The trial drains
    admission and restores a stopped root. Expect the original history,
-   usage, deadline, source pin and edit to survive. Another writer must
-   receive 404 for the transcript and changes.
+   usage, deadline, source pin and edit to survive. The read, edit and
+   clarification cost three tool attempts. Another writer must receive
+   404 for the transcript and changes.
 2. [Chromium](tests/agent_develop.mjs) answers the question and approves
    publication. The browser loses the successful reply. All peers restart
    with empty caches before a fresh browser reads the commit and draft.
-   Repeating the approval must return the same results. Only five requests
-   should reach the [scripted model](tests/agent_develop.py) in total.
+   Expect four attempts in **Limits**, including the proposal. Repeating
+   the approval must return the same results. Only five requests should
+   reach the [scripted model](tests/agent_develop.py) in total.
 3. Deleting the conversation must retire the pin and private history on
    the restored root. The original backup still contains private data.
    After disablement, expect an unchanged main branch, the reviewed file
@@ -1380,6 +1384,9 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    directory. Set `PREVIOUS_PEER` to its absolute path. Keep both test
    executables unchanged throughout the trial. Each must support
    `api::agents::tests::restore_peer` and the same worker and execution profile.
+   Check the [profile digest](src/api/agents/profile.rs) inputs first.
+   Even a formatting change to a file included in the digest changes
+   the profile. Replaying the original submission then returns 409.
 2. Repeat the [waiting conversation](#restore-a-waiting-develop-conversation)
    with `--upgrade-from-peer "$PREVIOUS_PEER"` and the new
    `--develop-peer "$TEST_PEER"`. The earlier build runs until every
@@ -1412,8 +1419,9 @@ not test an active sandbox.
 
 After restart, expect an interrupted turn with the saved edit and no
 automatic retry. The fixture also restores the stopped root into empty
-caches. In Chromium, verify that **Limits** shows four microdollars
-recorded and up to 239 unconfirmed. A resume attempt must return 409.
+caches. In Chromium, verify that **Limits** shows two tool attempts,
+four microdollars recorded and up to 239 unconfirmed. A resume attempt
+must return 409.
 The repository debit stays at 243 microdollars after deletion and
 profile removal. No Agent branch or pull request should exist.
 

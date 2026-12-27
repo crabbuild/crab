@@ -314,9 +314,11 @@ repository_spend_microusd = 2000
         original = checkpoint(browser, session, 2 if crash else 3, note)
         moved = head
     else:
+        assert detail["tool_calls"] == 0
         page = read("initial_read")
         assert page["item"]["text"] == "Blue before maintenance"
         assert page["item"]["url"] == f"/{REPO}/blob/{head}/{note}#L2-L2"
+        detail = dict(detail, tool_calls=1)
 
         # Make a read of the current tip observably wrong after restoration.
         moved = publish("Green after maintenance")
@@ -343,6 +345,12 @@ repository_spend_microusd = 2000
     assert saved["admission"]["starting"] == 0
 
     if model:
+        # A stopped source build can predate the public attempt count. The
+        # replacement must report every attempt in this no-retry fixture.
+        attempts = 4 if interrupt else 2 if crash else 3
+        if initial != peer:
+            detail.setdefault("tool_calls", attempts)
+        assert detail["tool_calls"] == attempts
         assert saved["admission"]["private_histories"] == saved["admission"]["source_pins"] == 1
         assert saved["admission"]["spend_epoch"] == identity["owner_epoch"]
         assert saved["admission"]["open_reservations_microusd"] == (239 if crash else 0)
@@ -444,6 +452,7 @@ repository_spend_microusd = 2000
 
     if not model:
         rejected(session + "/context", tool, 429)
+        assert browser.request(session) == dict(detail, tool_calls=2)
     rejected(sessions, dict(body, prompt="Changed input"), 409)
     fresh = dict(body, request_id=str(uuid.uuid4()), expected_head=moved)
     rejected(sessions, fresh, 503)

@@ -51,6 +51,7 @@ try {
     await expect(message).toBeVisible({ timeout: 30000 });
     await expect(summary).toContainText("$0.000004 recorded of $0.001000");
     await expect(summary).toContainText("Up to $0.000239 unconfirmed");
+    await expect(page.getByText(/Tool attempts/)).toContainText("2 of 16 used");
     await expect(summary).toBeInViewport();
     await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
   } else if (step === "publish") {
@@ -154,6 +155,7 @@ try {
     await page.reload();
     await expect(pull).toHaveAttribute("href", "/alice/restore/pull/1");
     await expect(commit).toBeVisible();
+    await expect(page.getByText(/Tool attempts/)).toContainText("4 of 16 used");
   }
 } finally {
   await browser.close();

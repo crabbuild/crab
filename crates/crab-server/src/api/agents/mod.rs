@@ -111,6 +111,11 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
 
+struct Permit<'a> {
+    profile: &'a AgentProfile,
+    tool_calls: u8,
+}
+
 struct Writer<'a> {
     server: &'a Server,
     repo: Arc<Repository>,
@@ -181,6 +186,11 @@ impl<'a> Writer<'a> {
     }
 
     async fn active(&self, session: Uuid) -> Result<queue::Progress> {
+        let (progress, _) = self.check(session).await?;
+        Ok(progress)
+    }
+
+    async fn check(&self, session: Uuid) -> Result<(queue::Progress, u8)> {
         let access = self.access(session);
         app::query_output(
             self.cell
@@ -226,7 +236,7 @@ impl<'a> Writer<'a> {
         )
     }
 
-    async fn permit(&self, session: Uuid, source: &Source) -> Result<&AgentProfile> {
+    async fn permit(&self, session: Uuid, source: &Source) -> Result<Permit<'_>> {
         // A new login by the same author must not extend the original delegation.
         self.authorize(source.login).await?;
         if self.login != source.login {
@@ -235,9 +245,12 @@ impl<'a> Writer<'a> {
         for profile in profile::available(self.server, &self.repo) {
             if profile.digest()? == source.profile_digest
                 && profile.ready().await
-                && self.active(session).await? == queue::Progress::Queued
+                && let (queue::Progress::Queued, tool_calls) = self.check(session).await?
             {
-                return Ok(profile);
+                return Ok(Permit {
+                    profile,
+                    tool_calls,
+                });
             }
         }
         Err(Error::NotFound)
@@ -319,7 +332,7 @@ pub(crate) async fn command_input(
         cell,
     };
     let source = Source::from_ask(key, ask.clone());
-    let profile = writer.permit(key.session, &source).await?;
+    let profile = writer.permit(key.session, &source).await?.profile;
     if !profile.execution.as_ref().is_some_and(|e| {
         e.sandbox_catalog.as_deref() == Some(catalog) && (preview.is_none() || e.browser_preview)
     }) {
@@ -573,21 +586,24 @@ async fn detail(
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<Json<Value>> {
     let writer = Writer::open(&server, &principal, owner, name).await?;
-    let status = writer.active(id).await?;
-    let mut detail = json!({"session_id":id,"status":status,"model_execution":false});
-    if status == queue::Progress::Queued {
-        let source = writer.source(id).await?;
-        if source.execute {
-            let log = writer.history(id).await?;
-            let profile = writer.permit(id, &source).await?;
-            let view = views::AgentSessionView::new(id, &profile.id, source, &log);
-            return Ok(Json(serde_json::to_value(view)?));
-        }
-        detail["source"] = json!({"branch":source.branch,"commit":source.head,"issue":source.issue.map(|i|i.0),"issue_version":source.issue.map(|i|i.1)});
-        writer.authorize(writer.login).await?;
-        writer.active(id).await?;
+    if writer.active(id).await? == queue::Progress::Starting {
+        return Ok(Json(
+            json!({"session_id":id,"status":"starting","model_execution":false}),
+        ));
     }
-    Ok(Json(detail))
+    let source = writer.source(id).await?;
+    if source.execute {
+        let view = writer.session_view(id, source).await?;
+        return Ok(Json(serde_json::to_value(view)?));
+    }
+    writer.authorize(writer.login).await?;
+    let (queue::Progress::Queued, tool_calls) = writer.check(id).await? else {
+        return Err(Error::NotFound);
+    };
+    Ok(Json(
+        json!({"session_id":id,"status":"queued","model_execution":false,"tool_calls":tool_calls,
+        "source":{"branch":source.branch,"commit":source.head,"issue":source.issue.map(|i|i.0),"issue_version":source.issue.map(|i|i.1)}}),
+    ))
 }
 
 async fn cancel(
@@ -632,7 +648,7 @@ async fn context(
         return Err(Error::Conflict);
     }
     let source = writer.source(id).await?;
-    let profile = writer.permit(id, &source).await?;
+    let profile = writer.permit(id, &source).await?.profile;
     if profile.execution.is_some()
         || !matches!(
             tool,

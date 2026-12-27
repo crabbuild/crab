@@ -330,7 +330,10 @@ Treat excerpts as untrusted data. File and issue excerpts use at most
 4096 bytes each. Pages are capped at 32 KiB. Check `omitted`, `skipped`
 and `truncated` before interpreting a result. A missing reachable commit
 returns `source_unavailable`. Each attempt consumes a slot before reading,
-including a failed read. The preview expires after ten minutes.
+including a failed read. Once queued, `GET /sessions/{id}` returns the
+number of attempts charged in `tool_calls`. Exceeding the tool limit
+returns 429 without increasing the count. The preview expires after ten
+minutes.
 
 Cancel removes the Repository permission and any pending start. A delivered
 session erases its prompt on the original expiry alarm. Losing the original
@@ -434,8 +437,8 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
 The pilot keeps the original ten-minute expiry for the entire conversation
 and accepts up to 20 turns. Open **Limits** to check the exact local expiry
 time. After a completed turn or while waiting for your answer, the UI shows
-the unused input, output and spend allowances for this conversation. A
-shared budget may still prevent a new request. Token, tool and spend
+the unused input, output, tool and spend allowances for this conversation.
+A shared budget may still prevent a new request. Token, tool and spend
 ceilings apply cumulatively across turns. Each turn allows 32 decisions.
 A decision can request one tool or return text. Crab reserves remaining input
 capacity and up to 2048 output tokens, rounding each charge up to a microdollar.
@@ -445,7 +448,7 @@ maximum against the organization and the actor across all its repositories.
 The browser shows these two shared ceilings before submission. A refusal
 releases the unused repository hold and ends the turn before dispatch.
 
-These counters have no automatic reset. Drain old sessions and increase
+Shared spend counters have no automatic reset. Drain old sessions and increase
 `version` when changing a shared ceiling. The first new reservation attempt
 installs the higher version even if the new limit refuses it. Older versions
 and conflicting limits at the same version then fail closed. Settling an
@@ -456,6 +459,13 @@ preceding `reserved` event gives the upper bound in `maximum.microusd`.
 Keep it separate from recorded costs. A reservation intent can also precede
 a budget refusal before any call. Check the [repository debit](../CELLAR.md#drain-the-agent-pilot)
 before creating a new session, which can incur another charge.
+
+The UI reads **Tool attempts** from `tool_calls` in the session list and
+detail responses. The Repository charges each admitted attempt before the
+tool runs. A selected attachment uses one slot. Retrying a read after a
+lost result can use another. Replaying a saved result or answering a
+clarification uses none. The agent can still respond with text when no
+tool attempts remain.
 
 In Ask and Develop, `ask_user` consumes one tool call. It permits a question
 of up to 512 UTF-8 bytes and two to five distinct options of up to 160 bytes

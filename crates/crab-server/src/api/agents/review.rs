@@ -119,7 +119,7 @@ impl Writer<'_> {
         if approved.as_ref().is_some_and(|a| a.digest != digest) {
             return Err(Error::Conflict);
         }
-        let profile = self.permit(id, source).await?;
+        let profile = self.permit(id, source).await?.profile;
         let browser_preview = completed
             && approved.is_none()
             && profile

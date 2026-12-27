@@ -248,7 +248,7 @@ async fn start(writer: &Writer<'_>, id: Uuid) -> Result<()> {
         delay = (delay * 2).min(Duration::from_secs(5));
     }
     let source = writer.source(id).await?;
-    let profile = writer.permit(id, &source).await?;
+    let profile = writer.permit(id, &source).await?.profile;
     let exec = profile.execution.as_ref().ok_or(Error::NotFound)?;
     let log = writer.history(id).await?;
     if log.status() != "queued" {

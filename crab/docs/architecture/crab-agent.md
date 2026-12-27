@@ -631,7 +631,7 @@ the wire.
 | `POST /sessions` | Capture input and return the durable reservation, session ID and state |
 | `GET /submissions/{request_id}` | Recover an author-scoped admission after a lost response |
 | `GET /sessions` | Author's repository sessions by descending activity with an opaque cursor |
-| `GET /sessions/{id}` | Current revision, state, source, usage, proposal, permitted actions and last durable event sequence |
+| `GET /sessions/{id}` | Current revision, state, source, usage, charged tool attempts, proposal, permitted actions and last durable event sequence |
 | `POST /sessions/{id}/turns` | Start a new turn on an idle session or revise a proposal |
 | `POST /sessions/{id}/resume` | Answer a pending question or explicitly retry an interrupted operation at the observed checkpoint |
 | `POST /sessions/{id}/cancel` | Revoke the author's execution permit |
@@ -1020,6 +1020,16 @@ Write grant or cancel during inference and verify that reconnect is denied.
 These checks use shared storage on one machine. The [fleet restore
 trial](#phase-5--fleet-and-release-qualification) covers stopped peers.
 Independent Linux host failure during a live turn remains unqualified.
+
+**Tool accounting.** The [Repository](../../../crates/crab-server/src/cells/repository/agents.rs)
+returns the charged attempt count with its existing access check.
+The [session view](../../../crates/crab-server/src/api/agents/views.rs)
+uses that count for both detail and list responses. No extra query or
+event scan is needed. A failed Git read can consume a slot without saving
+a result. The new owner charges a second attempt to retry that read.
+Replaying an existing receipt uses no additional slot. The browser
+shows attempts left only at a completed turn or a clarification prompt
+after it catches up to the saved revision.
 
 For one session-bound `POST /sessions/{id}/context` file read, the HTTP
 fixture observed 21 GETs including four ranges, four HEADs, two LISTs
@@ -1866,6 +1876,29 @@ recovered one draft after another cold restart. Deletion retired the
 private history, pin and slot while keeping the ten-microdollar debit. The
 original tip and draft survived profile removal. The trial changed only
 the test peer. Signed releases and independent hosts remain unqualified.
+
+**2026-12-27, tool attempts across a stopped upgrade.** An initial
+change to the attachment reader changed the [profile digest](../../../crates/crab-server/src/api/agents/profile.rs).
+The copied root rejected the original submission with 409. Keeping the
+reader unchanged and projecting the counter from the Repository access
+check preserved the original delegation.
+
+The same single-process drill upgraded the test peer from `c1c64200e`
+to the tool accounting build based on it. The respective SHA-256 values
+were `f2199293a448f3e27140777a4a26e3998cd57d7c78f2c0f8f2d05da613d09831`
+and `e33dbbd3dc1f373b30afcc65fcdc02dc892b386c42d26c1c6ebe77640a5ae709`.
+The CLI and Pi worker stayed fixed. Both the one-file and 1,200-folder
+fixtures recovered three attempts while waiting and four after publication.
+Separate process-loss trials recovered two attempts and the unconfirmed
+third model call. Neither retried it.
+
+With the rebuilt setup server, stopping after either the branch or draft
+write left four attempts across recovery. Chromium confirmed one branch
+and one draft. Across all eight Develop trials the restored checkpoint
+read cost 56 or 57 full GETs, zero to four ranges, two LISTs and 50,976
+to 160,585 response bytes. No HEAD, PUT, POST or DELETE occurred in that
+interval. Two source-only trials with the regular server recovered one
+of two slots used. After the second read, a 429 left the count at two.
 
 1. Separate API and runner hosts on independent Linux machines. Exercise
    controller, runner, peer, network and object-store failure under concurrent

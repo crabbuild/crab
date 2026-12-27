@@ -7,7 +7,7 @@ impl Writer<'_> {
     async fn preview_source(&self, id: Uuid) -> Result<Source> {
         self.active(id).await?;
         let source = self.source(id).await?;
-        let profile = self.permit(id, &source).await?;
+        let profile = self.permit(id, &source).await?.profile;
         if source.capture != Some(self.key(id))
             || !profile
                 .execution

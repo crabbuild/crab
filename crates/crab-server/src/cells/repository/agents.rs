@@ -496,7 +496,7 @@ impl Read for Check {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 6202;
     type Input = Access;
-    type Output = Option<Progress>;
+    type Output = Option<(Progress, u8)>;
 
     fn execute(ctx: &mut Transaction<'_>, access: Access) -> Result<Self::Output> {
         let queue = ledger(ctx)?.ok_or(Error::SchemaUnavailable)?;
@@ -507,11 +507,14 @@ impl Read for Check {
         if entry.deadline <= ctx.now_ms() || settings::archived(ctx)? {
             return Ok(None);
         }
-        Ok(Some(if entry.delivery.is_some() {
+        let progress = if entry.delivery.is_some() {
             Progress::Starting
         } else {
             Progress::Queued
-        }))
+        };
+        // A failed or abandoned attempt may have no journal observation.
+        // Return the charged count from the same authorized queue snapshot.
+        Ok(Some((progress, entry.calls)))
     }
 }
 
