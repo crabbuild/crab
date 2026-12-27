@@ -1451,6 +1451,27 @@ Cell. The decision applies across ingress hosts and survives restarts.
    The report counts sessions and outstanding work without revealing
    authors or conversation contents.
 
+   Run the [drain check](deploy/check_agent_drain.py) from the repository
+   root for each affected repository. Use Python 3.11 or newer and an
+   authorized management client certificate. Replace the example UUID,
+   ownership epoch and **post-drain** version with the values confirmed
+   in step 2. Supply every private API listener directly using a name
+   covered by its TLS certificate. A load balancer can hide a stale peer.
+
+   ```sh
+   python3 crates/crab-server/deploy/check_agent_drain.py team/project \
+     --repository 01941d40-a8b2-74ee-b639-8d0671d97033 --owner-epoch 1 --version 1 \
+     --peer api-a.internal:8789 --peer api-b.internal:8789 \
+     --ca peer-ca.crt --cert operator.crt --key operator.key
+   ```
+
+   The check sends one GET per listener without retries or background
+   polling. Expect exit 0 and `queue_drained: true` only when the supplied
+   listeners agree on the closed version, identity, spend epoch and debit,
+   with no queue, publication, retention or reservation work outstanding.
+   Inspect the per-peer report on failure. A retained debit can be nonzero
+   even after the queue empties. Reconcile charges separately.
+
    A missing session alone does not prove retirement. Keep the cleanup
    service running and preserve its source plans and receipts. Keep the
    same sandbox deployment and executor available through retirement.
@@ -1461,9 +1482,10 @@ Cell. The decision applies across ingress hosts and survives restarts.
    To resume admission after maintenance, repeat the read and update with
    the current version and `draining` set to false.
 
-The private readiness query confirms the queue format only. It does not
-prove that charges, publications or captures have been reconciled. The
-pilot has no fleet-wide drain report or supported rolling upgrade.
+The private readiness query confirms the queue format only. The drain
+check observes the supplied listeners sequentially. It cannot discover
+missing peers, prevent a subsequent reopen or prove that provider charges
+and sandbox allocations are settled. The pilot has no supported rolling upgrade.
 
 `cells/schema.sql` owns the canonical repository domain tables.
 `cells/repository/search/index/schema.sql` owns the derived discussion index.

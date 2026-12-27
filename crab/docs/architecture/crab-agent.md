@@ -1457,12 +1457,19 @@ closes new admission in the Repository transaction that also checks submission
 identity. A private management read reports queue, publication, source and
 history counts. The browser keeps existing sessions available during a drain.
 These counts do not establish sandbox retirement or settlement of charges.
+Before removing a profile, the [drain check](../../../crates/crab-server/deploy/check_agent_drain.py)
+verifies the closed version and the repository identity on a supplied list
+of private listeners. It rejects disagreement on the current epoch debit
+and any pending queue work. Each listener costs one targeted status read.
 
 The private [worker metrics](../../../crates/crab-server/deploy/operations.md#monitor-crab-agent)
 observe local claims, gateway calls, tools and checkpoints. Only new
 decisions enter the gateway counters. A dropped call increments the
 unconfirmed count if the local worker lacks a checkpoint acknowledgement.
 Use the durable reservation and settlement records for reconciliation.
+The [optional alert rules](../../../crates/crab-server/deploy/operations.md#monitor-crab-agent)
+report increases in unconfirmed calls and sustained worker pressure within
+one namespace and release. They use the existing private scrape.
 
 **2026-12-27, management metrics.** The [Pi HTTP tests](../../../crates/crab-server/src/api/agents/tests.rs)
 on macOS ARM64 used the private management router and a loopback provider.

@@ -206,12 +206,12 @@ jobs:
           cache: npm
           cache-dependency-path: packages/agent-worker/package-lock.json
 
-      - name: Verify the offline Agent worker and installer
+      - name: Verify the offline Agent worker, installer and drain check
         run: |
           npm ci --prefix packages/agent-worker --ignore-scripts
           npm run typecheck --prefix packages/agent-worker
           npm test --prefix packages/agent-worker
-          python3 -B -m unittest crab.scripts.tests.test_agent_worker
+          python3 -B -m unittest crab.scripts.tests.test_agent_worker crab.scripts.tests.test_agent_drain
           (cd crates/crab-server/tests && python3 -B -m unittest test_qualify_agent_session)
 
       - name: Set up repository frontend toolchain

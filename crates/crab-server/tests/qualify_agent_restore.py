@@ -334,8 +334,8 @@ repository_spend_microusd = 2000
 
     stopped = time.monotonic()
     startup_ms = restart(peer, offline=restore)
-    for config in configs:
-        address = tomllib.loads(config.read_text())["management_listen"]
+    listeners = [tomllib.loads(config.read_text())["management_listen"] for config in configs]
+    for address in listeners:
         assert admission(root, address) == saved
     assert browser.request(API + "/capabilities")["disabled_reason"] == "draining"
     lookup = API + "/submissions/" + body["request_id"]
@@ -473,8 +473,21 @@ repository_spend_microusd = 2000
     # Leave admission closed while taking the profile out of service.
     current = admission(root, management)
     assert current["admission"]["occupied_slots"] == 0
+    version = current["admission"]["version"]
     if not current["admission"]["draining"]:
-        admission(root, management, dict(drain, version=current["admission"]["version"]))
+        admission(root, management, dict(drain, version=version))
+        version += 1
+
+    # Require the same closed generation on every restored ingress before removing the profile.
+    check = Path(__file__).resolve().parents[1] / "deploy/check_agent_drain.py"
+    report = json.loads(run(
+        sys.executable, check, REPO, "--repository", repo, "--owner-epoch", str(identity["owner_epoch"]),
+        "--version", str(version), "--ca", root / "peer-ca.crt", "--cert", root / "peer.crt",
+        "--key", root / "peer.key", *(arg for peer in listeners for arg in ("--peer", peer)),
+    ))
+    assert report["queue_drained"] and set(report["peers"]) == set(listeners)
+    assert all(row["debited_microusd"] == current["admission"]["debited_microusd"]
+               for row in report["peers"].values())
 
     def disable():
         for config in configs:
