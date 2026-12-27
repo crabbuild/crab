@@ -1,7 +1,7 @@
 //! Copy one consistent ledger while PostgreSQL remains the billing authority.
 
 use crate::cells::billing::{
-    ImportEgress, Ticket,
+    ImportEgress, Ticket, checkout,
     custody::{ImportUploads, Imported},
     webhooks,
 };
@@ -89,13 +89,58 @@ impl Billing {
     // Drain older writers before the one-time copy. The last page and the
     // readiness marker commit together. An interrupted copy can start over.
     pub(super) async fn import_traffic(&self, receipt: crate::cells::Receipt) -> Result<(), Error> {
-        if self
+        let queue = self
             .cells
             .query::<webhooks::InspectQueue>(Address::Billing, Some(receipt), ())
             .await?
-            .output
-            .imported
-        {
+            .output;
+        if !queue.checkout_ready {
+            let mut cursor: Option<Uuid> = None;
+            loop {
+                let rows=query_as::<_,(Uuid,Uuid,Uuid,i64,Option<String>,Option<String>,bool,Option<i64>)>(
+                    "SELECT organization,authorizing_actor,setup_attempt,created_at,stripe_customer,checkout_session,payment_ready,
+                     CASE WHEN NOT payment_ready AND checkout_session IS NOT NULL AND isfinite(setup_refresh_after)
+                          THEN ceil(extract(epoch FROM setup_refresh_after)*1000)::bigint END
+                     FROM crab_billing_accounts WHERE $1::uuid IS NULL OR organization>$1
+                     ORDER BY organization LIMIT $2"
+                ).bind(cursor).bind(webhooks::PAGE as i64).fetch_all(&self.pool).await?;
+                cursor = rows.last().map(|r| r.0);
+                let last = rows.len() < webhooks::PAGE;
+                let page = rows
+                    .into_iter()
+                    .map(
+                        |(
+                            organization,
+                            actor,
+                            attempt,
+                            created,
+                            customer,
+                            session,
+                            ready,
+                            refresh,
+                        )| {
+                            (
+                                checkout::Setup {
+                                    organization,
+                                    actor,
+                                    attempt,
+                                    created,
+                                    customer,
+                                    session,
+                                    ready,
+                                },
+                                refresh,
+                            )
+                        },
+                    )
+                    .collect();
+                write::<checkout::Import>(&self.cells, page).await?;
+                if last {
+                    break;
+                }
+            }
+        }
+        if queue.imported {
             return Ok(());
         }
         self.import_uploads().await?;

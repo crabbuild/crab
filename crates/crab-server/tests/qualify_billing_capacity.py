@@ -40,7 +40,25 @@ def build():
     return binaries[0]
 
 
-def qualify(binary, profile):
+def run_profile(binary, profile, scratch, url=None):
+    env = dict(os.environ, TMPDIR=scratch)
+    env.pop("CRAB_BILLING_BENCH_DATABASE_FILE", None)
+    if url is not None:
+        env["CRAB_BILLING_BENCH_DATABASE_FILE"] = str(url)
+    run = subprocess.run(
+        [binary, "--exact", SUITE + profile, "--ignored", "--nocapture", "--test-threads=1"],
+        stdout=subprocess.PIPE, text=True, cwd=ROOT, env=env,
+    )
+    print(run.stdout, flush=True)
+    run.check_returncode()
+    return run.stdout
+
+
+def qualify(binary, profile, cellar_only=False):
+    if cellar_only:
+        with tempfile.TemporaryDirectory(dir=ROOT / "target") as scratch:
+            return run_profile(binary, profile, scratch)
+
     password = secrets.token_hex(32)
     container = docker(
         "run", "-d", "--rm", "--publish", "127.0.0.1::5432",
@@ -67,21 +85,12 @@ def qualify(binary, profile):
         with tempfile.TemporaryDirectory(dir=ROOT / "target") as scratch:
             url = Path(scratch) / "database-url"
             url.write_text(f"postgres://postgres:{password}@{address}/{DATABASE}?sslmode=disable")
-            run = subprocess.run(
-                [binary, "--exact", SUITE + profile, "--ignored",
-                 "--nocapture", "--test-threads=1"],
-                stdout=subprocess.PIPE, text=True,
-                cwd=ROOT,
-                env=dict(os.environ, TMPDIR=scratch, CRAB_BILLING_BENCH_DATABASE_FILE=str(url)),
-            )
-            print(run.stdout, flush=True)
-            run.check_returncode()
-            return run.stdout
+            return run_profile(binary, profile, scratch, url)
     finally:
         docker("stop", container)
 
 
-def measurements(output):
+def measurements(output, cellar_only=False):
     rows = {}
     # The test harness prefixes the first measurement with the test name.
     for backend, case, rate, p50, p95, p99 in re.findall(
@@ -93,7 +102,7 @@ def measurements(output):
         rows[backend, case] = (float(rate), int(p50), int(p95), int(p99))
     expected = {
         (backend, f"{work} payers={payers} clients={clients}")
-        for backend in ("postgres", "cellar")
+        for backend in (("cellar",) if cellar_only else ("postgres", "cellar"))
         for work in ("Egress", "Upload")
         for payers, clients in ((1, 1), (1, 8), (8, 8))
     }
@@ -141,7 +150,7 @@ def compare_baseline(current, original):
     return passed
 
 
-def benchmark(binary, baseline=None):
+def benchmark(binary, baseline=None, cellar_only=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as scratch:
         subprocess.run(
             [binary, SUITE, "--test-threads=1"], cwd=ROOT, check=True,
@@ -158,22 +167,28 @@ def benchmark(binary, baseline=None):
             for name, executable, samples in builds:
                 load = f"{os.getloadavg()[0]:.2f}" if hasattr(os, "getloadavg") else "unavailable"
                 print(f"Round {i + 1} {profile} load_1m={load} cpus={os.cpu_count()} build={name}", flush=True)
-                output = qualify(executable, profile)
+                output = qualify(executable, profile, cellar_only)
                 peaks = [int(n) for n in re.findall(r"peak_in_flight=(\d+)", output)]
                 expected = 1 if profile == "serial_capacity" else 2
                 if len(peaks) != 6 or max(peaks) != expected:
                     raise RuntimeError(f"Commit concurrency was not exercised for {profile}: {peaks}")
-                samples[profile].append(measurements(output))
+                samples[profile].append(measurements(output, cellar_only))
             builds.reverse()
     passed = []
     for profile, runs in results.items():
         print(f"Median results for {profile}")
-        parity = compare(runs)
+        if cellar_only:
+            for key in runs[0]:
+                rate, p50, p95, p99 = map(median, zip(*(run[key] for run in runs)))
+                print(f"  {key[1]} ops/s={rate} p50_us={p50} p95_us={p95} p99_us={p99}")
+        parity = cellar_only or compare(runs)
         if baseline is not None and not compare_baseline(runs, previous[profile]):
             print("  Throughput or p99 regressed against the prior Cellar build")
             continue
         if parity:
             passed.append(profile)
+    if cellar_only and baseline is None:
+        return
     if not any(profile in passed for profile in PROFILES[1:]):
         raise SystemExit("Capacity benchmark failed. Keep PostgreSQL authoritative.")
     print("Passed all workloads:", ", ".join(passed))
@@ -182,6 +197,8 @@ def benchmark(binary, baseline=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, help="Saved release test binary from the prior checkout")
+    parser.add_argument("--cellar-only", action="store_true",
+                        help="Measure Cellar without starting or connecting to PostgreSQL")
     args = parser.parse_args()
     original = args.baseline.resolve(strict=True) if args.baseline is not None else None
-    benchmark(build(), original)
+    benchmark(build(), original, args.cellar_only)

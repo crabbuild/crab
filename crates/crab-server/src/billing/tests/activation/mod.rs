@@ -127,10 +127,20 @@ async fn stripe_checkout_activates_after_native_qualification() {
         .await;
     let email = format!("crab-billing-{organization}@example.com");
     enter_test_payment_method(&browser, Some(&email)).await;
-    let account = billing.account(organization).await.unwrap().unwrap();
-    let checkout = account.checkout_session.as_deref().unwrap();
-    submit_test_checkout(&browser, billing, checkout).await;
-    assert_eq!(account.authorizing_actor, actor);
+    let account = billing
+        .cells
+        .query::<crate::cells::billing::checkout::ByPayer>(
+            crate::cells::Address::Billing,
+            None,
+            organization,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let checkout = account.session.as_deref().unwrap();
+    submit_test_checkout(&browser, &billing.stripe, checkout).await;
+    assert_eq!(account.actor, actor);
     forwarded(
         &harness,
         &mut listener,
@@ -357,11 +367,15 @@ async fn hosted_control(browser: &Browser, labels: &[&str]) -> String {
     .unwrap_or_else(|_| panic!("Stripe did not render {labels:?}"))
 }
 
-async fn submit_test_checkout(browser: &Browser, billing: &super::super::Billing, checkout: &str) {
+async fn submit_test_checkout(
+    browser: &Browser,
+    stripe: &super::super::stripe::Stripe,
+    checkout: &str,
+) {
     let path = format!("checkout/sessions/{checkout}");
     tokio::time::timeout(std::time::Duration::from_secs(45), async {
         loop {
-            let state: super::super::stripe::Session = billing.stripe.get(&path).await.unwrap();
+            let state: super::super::stripe::Session = stripe.get(&path).await.unwrap();
             assert!(!state.livemode);
             match state.status.as_str() {
                 "complete" => break,
@@ -502,3 +516,68 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
 }
 
 mod payment;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires authorized Stripe test credentials and agent-browser"]
+async fn cellar_checkout_confirms_consent_without_postgres() {
+    use crate::{
+        billing::{checkout::Checkout, secret, stripe::Stripe, write},
+        cells::{
+            Address,
+            billing::{checkout::ByPayer, payments::BindMerchant},
+        },
+    };
+    let harness = Harness::new(false).await;
+    assert!(harness.server.billing.is_none());
+    let (organization, actor, _) = organizations::bootstrap(&harness).await;
+    let config = restoration::billing_config();
+    let stripe = Stripe::new(
+        secret(&config.stripe_key_file).await.unwrap(),
+        secret(&config.stripe_webhook_secret_file).await.unwrap(),
+        config.stripe_account.clone(),
+    )
+    .unwrap();
+    stripe.verify_account().await.unwrap();
+    let cells = harness.server.cells().unwrap();
+    cells.initialize(Address::Billing).await.unwrap();
+    write::<BindMerchant>(&cells, config.stripe_account)
+        .await
+        .unwrap();
+    let checkout = Checkout {
+        cells: &cells,
+        stripe: &stripe,
+    };
+    let account = checkout.begin(organization, actor).await.unwrap();
+    let (session, url) = checkout
+        .session(account, config.public_url.as_str())
+        .await
+        .unwrap();
+    let browser = Browser::new("cellar-consent");
+    browser.run(&["open", &url]).await;
+    let email = format!("crab-billing-{organization}@example.com");
+    enter_test_payment_method(&browser, Some(&email)).await;
+    submit_test_checkout(&browser, &stripe, &session).await;
+    for _ in 0..2 {
+        assert_eq!(
+            checkout.complete(&harness.server, &session).await.unwrap(),
+            Some(organization)
+        );
+    }
+    let saved = cells
+        .query::<ByPayer>(Address::Billing, None, organization)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(saved.ready);
+    assert_eq!(saved.session.as_deref(), Some(session.as_str()));
+    let customer: Value = stripe
+        .get(&format!("customers/{}", saved.customer.unwrap()))
+        .await
+        .unwrap();
+    assert!(
+        customer["invoice_settings"]["default_payment_method"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("pm_"))
+    );
+}

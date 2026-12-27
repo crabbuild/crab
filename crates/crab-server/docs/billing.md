@@ -944,16 +944,23 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 
 ## Stage the billing ledger in Cellar
 
-Keep PostgreSQL configured and backed up. It still owns billing accounts,
+Keep PostgreSQL configured and backed up. It still owns account activation,
 usage capture, settlement and owner queries.
 The [Billing Cell](../src/cells/billing/mod.rs) binds to the same test merchant.
 
 Drain all older servers before the first start. Startup imports egress limits,
 spent windows, upload policies, multipart sessions, reservations, recovery
-receipts and Stripe deliveries in pages of 128. Keep the old writers offline. An interrupted copy restarts on the next launch. After the last
+receipts, checkout attempts and Stripe deliveries in pages of 128. Keep the
+old writers offline. An interrupted copy restarts on the next launch. After the last
 page, the Cell owns egress, upload admission, multipart cleanup, signed
 webhook receipts, retries and queue age. A worker claims one event for five minutes. Failed reconciliation
 retries after one minute. Duplicate deliveries preserve the original deadline.
+
+The [checkout worker](../src/billing/checkout.rs) uses Cellar for the owner,
+customer, consent attempt, session and retry deadline. A completed setup
+updates the SQL account for activation. If the worker stops after saving
+confirmation, the next reconciliation retries that update without changing
+the Stripe payment method again. An expired session requires fresh consent.
 
 PostgreSQL backups alone cannot restore this state. Restore the Cellar root
 with the database. Never roll back to a worker that reads the SQL queue.
@@ -1003,6 +1010,10 @@ Run from the repository root.
 ```sh
 python3 crates/crab-server/tests/qualify_billing_capacity.py
 ```
+
+To measure the same six workloads without Docker or a database URL, run
+`python3 crates/crab-server/tests/qualify_billing_capacity.py --cellar-only`.
+This reports Cellar medians without making a PostgreSQL parity claim.
 
 To compare a change with an earlier Cellar build, save the earlier
 `crab-server` release library test executable outside the build cache before

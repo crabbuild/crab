@@ -277,3 +277,83 @@ async fn cutover_preserves_history_deadlines_and_spent_egress() {
     restarted.pool.close().await;
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires disposable PostgreSQL with a test merchant"]
+async fn checkout_cutover_preserves_pending_and_expired_sessions_across_restart() {
+    use crate::billing::{Billing, write};
+    use crate::cells::billing::checkout::{BySession, Change, Claim};
+
+    let old = restoration::billing_harness().await;
+    let pool = &old.server.billing.as_ref().unwrap().pool;
+    query("INSERT INTO crab_billing_accounts(organization,authorizing_actor,setup_attempt,
+              created_at,plan_revision,stripe_customer,checkout_session,setup_refresh_after)
+           SELECT gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),42,1,'cus_'||i,'cs_test_'||i,
+              CASE WHEN i=129 THEN NOW() ELSE 'infinity'::timestamptz END FROM generate_series(1,129) i")
+        .execute(pool).await.unwrap();
+    old.close().await;
+    let h = restoration::billing_harness().await;
+    let billing = h.server.billing.as_ref().unwrap();
+    let cells = &billing.cells;
+    let session = "cs_test_129";
+    let pending = cells
+        .query::<BySession>(Address::Billing, None, session.to_owned())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(pending.created, 42);
+    assert_eq!(pending.customer.as_deref(), Some("cus_129"));
+    assert_eq!(
+        write::<Claim>(cells, ()).await.unwrap().output.as_deref(),
+        Some(session)
+    );
+    assert_eq!(write::<Claim>(cells, ()).await.unwrap().output, None);
+    // Simulate losing the worker after the durable Stripe confirmation and before projection.
+    billing
+        .checkout()
+        .change(
+            pending.organization,
+            pending.attempt,
+            Change::Confirm {
+                customer: "cus_129".into(),
+                session: session.into(),
+            },
+        )
+        .await
+        .unwrap();
+    let reopened = Billing::open(&restoration::billing_config(), cells.clone())
+        .await
+        .unwrap();
+    let payer = pending.organization;
+    assert!(
+        !reopened
+            .account(payer)
+            .await
+            .unwrap()
+            .unwrap()
+            .payment_ready
+    );
+    let confirmed = reopened
+        .checkout()
+        .complete(&h.server, session)
+        .await
+        .unwrap();
+    assert_eq!(confirmed, Some(payer));
+    reopened.project_checkout(payer, session).await.unwrap();
+    assert!(
+        reopened
+            .account(payer)
+            .await
+            .unwrap()
+            .unwrap()
+            .payment_ready
+    );
+    assert!(
+        reopened
+            .checkout()
+            .begin(payer, pending.actor)
+            .await
+            .is_err()
+    );
+}

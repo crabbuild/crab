@@ -1,3 +1,4 @@
+use crate::cells::billing::checkout::{ByPayer, Change};
 use crate::cells::{Address, CellClient, MutationIdentity, application::Mutation};
 use std::{path::PathBuf, time::Duration};
 
@@ -19,6 +20,7 @@ mod adjustments;
 mod asset_projection;
 mod assets;
 pub(crate) mod capacity;
+mod checkout;
 mod close;
 mod collection;
 mod credit_notes;
@@ -54,7 +56,7 @@ pub(crate) mod uploads;
 
 pub(crate) use current_usage::BillingCurrentUsage;
 use rating::{Charges, GIB, Period};
-use stripe::{Id, Session, Stripe, valid_id};
+use stripe::Stripe;
 
 pub(crate) const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
 
@@ -161,12 +163,8 @@ pub(crate) struct Billing {
 }
 
 struct Account {
-    authorizing_actor: Uuid,
-    setup_attempt: Uuid,
-    created_at: i64,
     plan_revision: i32,
     stripe_customer: Option<String>,
-    checkout_session: Option<String>,
     payment_ready: bool,
     activated_at: Option<i64>,
     cancellation_at: Option<i64>,
@@ -371,7 +369,7 @@ impl Billing {
 
     async fn account(&self, organization: Uuid) -> Result<Option<Account>, Error> {
         sqlx::query_as::query_as(
-            "SELECT authorizing_actor, setup_attempt, created_at, plan_revision, stripe_customer, checkout_session,
+            "SELECT plan_revision, stripe_customer,
                 payment_ready, activated_at, cancellation_at, export_ends_at FROM crab_billing_accounts
                 WHERE organization = $1",
         )
@@ -534,119 +532,72 @@ impl Billing {
         url.into()
     }
 
+    fn checkout(&self) -> checkout::Checkout<'_> {
+        checkout::Checkout {
+            cells: &self.cells,
+            stripe: &self.stripe,
+        }
+    }
+
+    // Usage and activation still reference the account row. Serialize projections
+    // and re-read Cellar under the lock so an expired attempt cannot overwrite its successor.
+    async fn project_checkout(&self, organization: Uuid, session: &str) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query::query(
+            "SELECT organization FROM crab_billing_accounts WHERE organization=$1 FOR UPDATE",
+        )
+        .bind(organization)
+        .fetch_one(&mut *tx)
+        .await?;
+        let setup = self
+            .cells
+            .query::<ByPayer>(Address::Billing, None, organization)
+            .await?
+            .output
+            .filter(|s| s.session.as_deref() == Some(session))
+            .ok_or(Error::Conflict)?;
+        let changed=sqlx::query::query(
+            "UPDATE crab_billing_accounts SET setup_attempt=$2,created_at=$3,stripe_customer=$4,
+                checkout_session=$5,payment_ready=$6,
+                payment_ready_at=CASE WHEN $6 THEN COALESCE(payment_ready_at,clock_timestamp()) ELSE payment_ready_at END
+             WHERE organization=$1 AND authorizing_actor=$7 AND (stripe_customer IS NULL OR stripe_customer=$4)
+                AND (NOT payment_ready OR ($6 AND setup_attempt=$2 AND checkout_session=$5))",
+        ).bind(organization).bind(setup.attempt).bind(setup.created).bind(setup.customer)
+            .bind(session).bind(setup.ready).bind(setup.actor).execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        tx.commit().await?;
+        if setup.ready {
+            self.checkout()
+                .change(
+                    organization,
+                    setup.attempt,
+                    Change::Projected(session.to_owned()),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn setup(&self, organization: Uuid, actor: Uuid) -> Result<String, Error> {
+        let account = self.checkout().begin(organization, actor).await?;
         sqlx::query::query(
             "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt, created_at, plan_revision)
                 VALUES ($1, $2, $3, $4, 1) ON CONFLICT (organization) DO NOTHING",
         )
         .bind(organization)
         .bind(actor)
-        .bind(Uuid::now_v7())
-        .bind(now())
+        .bind(account.attempt)
+        .bind(account.created)
         .execute(&self.pool)
         .await?;
-        let mut account = self.account(organization).await?.ok_or(Error::Conflict)?;
-        if account.payment_ready || account.authorizing_actor != actor {
-            return Err(Error::Conflict);
-        }
-        if let Some(existing) = &account.checkout_session {
-            let session: Session = self
-                .stripe
-                .get(&format!("checkout/sessions/{existing}"))
-                .await?;
-            if session.id != *existing
-                || session.livemode
-                || session.mode != "setup"
-                || account.stripe_customer.as_deref() != Some(session.customer.as_str())
-            {
-                return Err(Error::StripeMismatch);
-            }
-            match session.status.as_str() {
-                "open" => return session.url.ok_or(Error::StripeMismatch),
-                "expired" => {}
-                _ => return Err(Error::Conflict),
-            }
-            // Stripe confirmed that the old session can no longer accept consent.
-            // Compare the previous session so parallel retries share one new attempt.
-            let attempt = Uuid::now_v7();
-            let created = now();
-            let changed = sqlx::query::query(
-                "UPDATE crab_billing_accounts
-                    SET setup_attempt = $3, created_at = $4, checkout_session = NULL
-                  WHERE organization = $1 AND checkout_session = $2 AND NOT payment_ready",
-            )
-            .bind(organization)
-            .bind(existing)
-            .bind(attempt)
-            .bind(created)
-            .execute(&self.pool)
+        let (session, url) = self
+            .checkout()
+            .session(account, &self.return_url(organization))
             .await?;
-            if changed.rows_affected() != 1 {
-                return Err(Error::Conflict);
-            }
-            account.setup_attempt = attempt;
-            account.created_at = created;
-        }
-        if now().saturating_sub(account.created_at) >= RECOVERY_SECONDS {
-            return Err(Error::Reconcile);
-        }
-        let customer = if let Some(customer) = account.stripe_customer {
-            customer
-        } else {
-            let customer: Id = self
-                .stripe
-                .post(
-                    "customers",
-                    Some(&format!("crab-customer-{organization}")),
-                    &[("metadata[crab_organization]", &organization.to_string())],
-                )
-                .await?;
-            if !valid_id(&customer.id, "cus_") {
-                return Err(Error::StripeMismatch);
-            }
-            sqlx::query::query("UPDATE crab_billing_accounts SET stripe_customer = $2 WHERE organization = $1 AND stripe_customer IS NULL")
-                .bind(organization).bind(&customer.id).execute(&self.pool).await?;
-            customer.id
-        };
-        let return_url = self.return_url(organization);
-        let session: Session = self
-            .stripe
-            .post(
-                "checkout/sessions",
-                Some(&format!("crab-checkout-{}", account.setup_attempt)),
-                &[
-                    ("mode", "setup"),
-                    ("currency", "usd"),
-                    ("allowed_payment_method_types[]", "card"),
-                    ("customer", &customer),
-                    ("success_url", &return_url),
-                    ("cancel_url", &return_url),
-                    ("metadata[crab_attempt]", &account.setup_attempt.to_string()),
-                ],
-            )
-            .await?;
-        if session.livemode
-            || session.customer != customer
-            || session.mode != "setup"
-            || session.status != "open"
-            || !valid_id(&session.id, "cs_test_")
-        {
-            return Err(Error::StripeMismatch);
-        }
-        let changed = sqlx::query::query(
-            "UPDATE crab_billing_accounts SET checkout_session = $2, setup_refresh_after = NOW()
-                WHERE organization = $1 AND setup_attempt = $3
-                AND (checkout_session IS NULL OR checkout_session = $2)",
-        )
-        .bind(organization)
-        .bind(&session.id)
-        .bind(account.setup_attempt)
-        .execute(&self.pool)
-        .await?;
-        if changed.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
-        session.url.ok_or(Error::StripeMismatch)
+        self.project_checkout(organization, &session).await?;
+        Ok(url)
     }
 
     async fn portal(&self, organization: Uuid) -> Result<String, Error> {
@@ -726,12 +677,8 @@ fn now() -> i64 {
 impl FromRow<'_, PgRow> for Account {
     fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
         Ok(Self {
-            authorizing_actor: row.try_get("authorizing_actor")?,
-            setup_attempt: row.try_get("setup_attempt")?,
-            created_at: row.try_get("created_at")?,
             plan_revision: row.try_get("plan_revision")?,
             stripe_customer: row.try_get("stripe_customer")?,
-            checkout_session: row.try_get("checkout_session")?,
             payment_ready: row.try_get("payment_ready")?,
             activated_at: row.try_get("activated_at")?,
             cancellation_at: row.try_get("cancellation_at")?,

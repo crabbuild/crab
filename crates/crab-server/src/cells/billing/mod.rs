@@ -13,6 +13,7 @@ use super::{
 
 #[cfg(test)]
 pub(super) mod batch;
+pub(crate) mod checkout;
 pub(crate) mod custody;
 mod egress;
 pub(crate) mod ledger;
@@ -64,6 +65,17 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
              ALTER TABLE billing_events ADD COLUMN claim BLOB;
              CREATE INDEX billing_due ON billing_events(retry_ms) WHERE processed=0;",
         )?;
+    }
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_checkout'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("checkout.sql"))?;
     }
     Ok(())
 }
@@ -137,6 +149,8 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        checkout::ByPayer::ID => invoke_read::<checkout::ByPayer>(context, input),
+        checkout::BySession::ID => invoke_read::<checkout::BySession>(context, input),
         webhooks::InspectQueue::ID => invoke_read::<webhooks::InspectQueue>(context, input),
         #[cfg(test)]
         webhooks::Receipts::ID => invoke_read::<webhooks::Receipts>(context, input),
@@ -156,6 +170,9 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     let result = match operation {
+        checkout::Apply::ID => invoke_mutation::<checkout::Apply>(context, input),
+        checkout::Import::ID => invoke_mutation::<checkout::Import>(context, input),
+        checkout::Claim::ID => invoke_mutation::<checkout::Claim>(context, input),
         ledger::Begin::ID => invoke_mutation::<ledger::Begin>(context, input),
         ledger::Append::ID => invoke_mutation::<ledger::Append>(context, input),
         ledger::Publish::ID => invoke_mutation::<ledger::Publish>(context, input),

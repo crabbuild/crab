@@ -1165,9 +1165,19 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         Some("checkout.stripe.com")
     );
     assert_eq!(billing.setup(organization, actor).await.unwrap(), checkout);
-    let account = billing.account(organization).await.unwrap().unwrap();
-    let customer = account.stripe_customer.unwrap();
-    let session = account.checkout_session.unwrap();
+    let account = billing
+        .cells
+        .query::<crate::cells::billing::checkout::ByPayer>(
+            crate::cells::Address::Billing,
+            None,
+            organization,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let customer = account.customer.unwrap();
+    let session = account.session.unwrap();
     let second_organization = Uuid::now_v7();
     let second_checkout = billing.setup(second_organization, actor).await.unwrap();
     assert_ne!(checkout, second_checkout);

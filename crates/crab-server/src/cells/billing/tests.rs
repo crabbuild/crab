@@ -456,19 +456,19 @@ const SHORT_WAL: u32 = 128;
 const LONG_WAL: u32 = 2_048;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable local PostgreSQL database with the billing schema"]
+#[ignore = "capacity benchmark, run with qualify_billing_capacity.py"]
 async fn serial_capacity() {
     compare_capacity_ledgers(1, SHORT_WAL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable local PostgreSQL database with the billing schema"]
+#[ignore = "capacity benchmark, run with qualify_billing_capacity.py"]
 async fn concurrent_capacity() {
     compare_capacity_ledgers(2, SHORT_WAL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable local PostgreSQL database with the billing schema"]
+#[ignore = "capacity benchmark, run with qualify_billing_capacity.py"]
 async fn concurrent_capacity_longer_wal() {
     compare_capacity_ledgers(2, LONG_WAL).await;
 }
@@ -477,16 +477,21 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
     use crate::cells::runtime;
     use cellar::sdk::ShutdownMode;
 
-    let file = std::env::var_os("CRAB_BILLING_BENCH_DATABASE_FILE").unwrap();
-    let url = std::fs::read_to_string(file).unwrap();
-    let parsed = url::Url::parse(url.trim()).unwrap();
-    assert_eq!(parsed.host_str(), Some("127.0.0.1"));
-    assert_eq!(parsed.path(), "/crab_capacity_benchmark");
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(url.trim())
-        .await
-        .unwrap();
+    let pool = if let Some(file) = std::env::var_os("CRAB_BILLING_BENCH_DATABASE_FILE") {
+        let url = std::fs::read_to_string(file).unwrap();
+        let parsed = url::Url::parse(url.trim()).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.path(), "/crab_capacity_benchmark");
+        Some(
+            PgPoolOptions::new()
+                .max_connections(8)
+                .connect(url.trim())
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let dir = tempfile::TempDir::new().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let runtime = runtime::start_test_node(
@@ -503,32 +508,34 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
     let target = Address::Billing;
     client.initialize(target).await.unwrap();
     for &payer in &payers {
-        query(
-            "INSERT INTO crab_billing_accounts
+        if let Some(pool) = &pool {
+            query(
+                "INSERT INTO crab_billing_accounts
                 (organization,authorizing_actor,setup_attempt,created_at,plan_revision)
              VALUES($1,$2,$3,0,1)",
-        )
-        .bind(payer)
-        .bind(Uuid::now_v7())
-        .bind(Uuid::now_v7())
-        .execute(&pool)
-        .await
-        .unwrap();
-        query("INSERT INTO crab_billing_egress(organization,bytes_per_second) VALUES($1,$2)")
+            )
             .bind(payer)
-            .bind(i64::MAX)
-            .execute(&pool)
+            .bind(Uuid::now_v7())
+            .bind(Uuid::now_v7())
+            .execute(pool)
             .await
             .unwrap();
-        query(
-            "INSERT INTO crab_billing_upload_limits(organization,max_concurrent,staging_bytes)
+            query("INSERT INTO crab_billing_egress(organization,bytes_per_second) VALUES($1,$2)")
+                .bind(payer)
+                .bind(i64::MAX)
+                .execute(pool)
+                .await
+                .unwrap();
+            query(
+                "INSERT INTO crab_billing_upload_limits(organization,max_concurrent,staging_bytes)
              VALUES($1,8,$2)",
-        )
-        .bind(payer)
-        .bind(16_i64 << 30)
-        .execute(&pool)
-        .await
-        .unwrap();
+            )
+            .bind(payer)
+            .bind(16_i64 << 30)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
         client
             .command::<SetEgress>(target, identity(), (payer, i64::MAX))
             .await
@@ -540,9 +547,11 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
     }
     for work in [Work::Egress, Work::Upload] {
         for (limit, clients) in [(1, 1), (1, 8), (8, 8)] {
-            Ledger::Postgres(&pool)
-                .measure(work, &payers[..limit], clients)
-                .await;
+            if let Some(pool) = &pool {
+                Ledger::Postgres(pool)
+                    .measure(work, &payers[..limit], clients)
+                    .await;
+            }
             let queue = batch::Reservations::with_depth(client.clone(), depth);
             Ledger::Cellar(&queue)
                 .measure(work, &payers[..limit], clients)
@@ -572,16 +581,20 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
             .unwrap()
             .output;
         assert_eq!((status.active, status.reserved), (0, 0));
-        let pending: i64 =
-            query_scalar("SELECT count(*) FROM crab_billing_uploads WHERE organization=$1")
-                .bind(payer)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(pending, 0);
+        if let Some(pool) = &pool {
+            let pending: i64 =
+                query_scalar("SELECT count(*) FROM crab_billing_uploads WHERE organization=$1")
+                    .bind(payer)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(pending, 0);
+        }
     }
     runtime::finish_shutdown(runtime.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
-    pool.close().await;
+    if let Some(pool) = pool {
+        pool.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -983,5 +996,127 @@ async fn signed_event_identity_and_paid_invoices_survive_replay() {
     ] {
         assert_eq!(pay(status, total).await.unwrap().output, accepted);
     }
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_rejects_superseded_consent_and_retries_confirmed_projection() {
+    use checkout::{Apply, BySession, Change, Claim};
+    let runtime = start().await;
+    let client = &runtime.client;
+    let target = Address::Billing;
+    client.initialize(target).await.unwrap();
+    let payer = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    let first = Uuid::now_v7();
+    let next = Uuid::now_v7();
+    let change = |id, op| client.command::<Apply>(target, identity(), (payer, id, op));
+    let (left, right) = tokio::join!(
+        change(first, Change::Begin { actor }),
+        change(next, Change::Begin { actor })
+    );
+    let initial = left.unwrap().output.unwrap();
+    assert_eq!(right.unwrap().output.unwrap(), initial);
+    let first = initial.attempt;
+    let next = Uuid::now_v7();
+    assert!(
+        change(
+            first,
+            Change::Begin {
+                actor: Uuid::now_v7()
+            }
+        )
+        .await
+        .unwrap()
+        .output
+        .is_none()
+    );
+    let customer = "cus_test".to_owned();
+    let session = |name: &str| Change::Session {
+        customer: customer.clone(),
+        session: name.to_owned(),
+    };
+    let confirm = |name: &str| Change::Confirm {
+        customer: customer.clone(),
+        session: name.to_owned(),
+    };
+    change(first, Change::Customer(customer.clone()))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(
+        change(first, Change::Customer("cus_other".into()))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    change(first, session("cs_test_old"))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    change(
+        first,
+        Change::Replace {
+            expired: "cs_test_old".into(),
+            next,
+        },
+    )
+    .await
+    .unwrap()
+    .output
+    .unwrap();
+    assert!(
+        change(first, confirm("cs_test_old"))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    assert!(
+        client
+            .query::<BySession>(target, None, "cs_test_old".into())
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    let current = "cs_test_new";
+    change(next, session(current))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let confirmed = change(next, confirm(current))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(confirmed.ready);
+    let claim = || client.command::<Claim>(target, identity(), ());
+    assert_eq!(claim().await.unwrap().output.as_deref(), Some(current));
+    assert_eq!(claim().await.unwrap().output, None);
+    assert_eq!(
+        client
+            .query::<BySession>(target, None, current.into())
+            .await
+            .unwrap()
+            .output,
+        Some(confirmed)
+    );
+    change(next, Change::Projected(current.into()))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(
+        change(next, Change::Begin { actor })
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
     runtime.shutdown().await.unwrap();
 }
