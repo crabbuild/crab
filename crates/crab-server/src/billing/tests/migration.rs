@@ -737,12 +737,35 @@ async fn collection_drains_before_recovery_and_rejects_a_late_payment_snapshot()
     let recovery = Uuid::now_v7();
     assert!(!claim(Job::Recover(key), recovery).await.unwrap().output);
     assert!(
-        write::<Update>(&cells, (token, Action::Release))
+        write::<Update>(&cells, (token, Action::Retry(key)))
             .await
             .unwrap()
             .output
     );
     assert_eq!(hold().await.unwrap().output, (true, true));
+    assert!(claim(Job::Recover(key), recovery).await.unwrap().output);
+    let due = || cells.query::<Due>(Address::Billing, None, ());
+    assert!(
+        write::<Update>(&cells, (recovery, Action::Release))
+            .await
+            .unwrap()
+            .output
+    );
+    write::<SetHold>(&cells, false).await.unwrap();
+    assert_eq!(due().await.unwrap().output, None);
+    write::<SetHold>(&cells, true).await.unwrap();
+    let recovered = Uuid::now_v7();
+    assert!(claim(Job::Recover(key), recovered).await.unwrap().output);
+    assert!(
+        write::<Update>(&cells, (recovered, Action::Recovered(key)))
+            .await
+            .unwrap()
+            .output
+    );
+    write::<SetHold>(&cells, false).await.unwrap();
+    assert_eq!(due().await.unwrap().output, Some(key));
+    write::<SetHold>(&cells, true).await.unwrap();
+    let recovery = Uuid::now_v7();
     assert!(claim(Job::Recover(key), recovery).await.unwrap().output);
     let save = |status: &str| {
         write::<Reconcile>(
@@ -762,7 +785,7 @@ async fn collection_drains_before_recovery_and_rejects_a_late_payment_snapshot()
     assert!(save("paid").await.unwrap().output);
     assert!(!save("open").await.unwrap().output);
     assert!(
-        write::<Update>(&cells, (recovery, Action::Release))
+        write::<Update>(&cells, (recovery, Action::Recovered(key)))
             .await
             .unwrap()
             .output

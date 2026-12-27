@@ -241,6 +241,7 @@ impl Billing {
         };
         let action = match job {
             Job::Collect(key) if result.is_err() => Action::Retry(key),
+            Job::Recover(key) if result.is_ok() => Action::Recovered(key),
             _ => Action::Release,
         };
         if !super::write::<collection::Update>(&self.cells, (id, action))

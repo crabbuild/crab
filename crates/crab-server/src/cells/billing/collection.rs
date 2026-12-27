@@ -154,6 +154,7 @@ pub(crate) enum Action {
     Renew,
     Release,
     Retry(PeriodKey),
+    Recovered(PeriodKey),
 }
 
 pub(crate) struct Update;
@@ -183,10 +184,15 @@ impl Mutation for Update {
         if released.rows_affected != 1 {
             return Ok(MutationResult::Success(false));
         }
-        if let Action::Retry((payer, start)) = action {
-            ctx.query("UPDATE billing_seals SET collect_ms=? WHERE organization=? AND period=? AND collect_ms IS NOT NULL",
-                &[Integer(now+60000),key(payer)?,Integer(start)])?;
-        }
+        // A verified draft needs immediate revalidation on resume, even
+        // when a lost reply left a retry delay. Issued periods stay closed.
+        let ((payer, start), deadline) = match action {
+            Action::Retry(period) => (period, now + 60_000),
+            Action::Recovered(period) => (period, 0),
+            Action::Release | Action::Renew => return Ok(MutationResult::Success(true)),
+        };
+        ctx.query("UPDATE billing_seals SET collect_ms=? WHERE organization=? AND period=? AND collect_ms IS NOT NULL",
+            &[Integer(deadline),key(payer)?,Integer(start)])?;
         Ok(MutationResult::Success(true))
     }
 }

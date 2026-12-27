@@ -18,6 +18,8 @@ pub(crate) struct Page {
     pub observed_ms: i64,
 }
 
+pub(crate) type Legacy = (Uuid, Uuid, i64, String, Uuid, i64, i64, i64);
+
 pub(super) fn record(
     ctx: &Transaction<'_>,
     organization: Uuid,

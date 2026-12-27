@@ -242,7 +242,7 @@ pub(crate) enum Page {
     Limits(Vec<(Uuid, Option<i64>, i64)>),
     Transfers(Vec<(Uuid, Uuid, i64, Uuid, Uuid, i64, String)>),
     Cursors(Vec<(Uuid, String)>),
-    Lifecycle(Vec<(Uuid, Uuid, i64, String, Uuid, i64, i64, i64)>),
+    Lifecycle(Vec<lifecycle::Legacy>),
     Finish,
     #[cfg(test)]
     Fixture(Vec<Attempt>),
