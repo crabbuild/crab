@@ -15,6 +15,8 @@ import {
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
+  closeCompletion,
+  completionStatus,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
@@ -37,6 +39,7 @@ import { InputGroup } from "@/components/ui/input-group";
 import type { QueryFormat, QueryRelation } from "./query";
 
 export type SqlEditorHandle = {
+  focus: () => void;
   insertIdentifier: (name: string) => void;
 };
 
@@ -191,9 +194,16 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
           spellcheck: "false",
         }),
         EditorView.domEventHandlers({
-          keydown(event) {
+          blur(_, view) {
+            // CodeMirror only dismisses visible suggestions on blur. A pending
+            // lookup can otherwise open over the run controls after submission.
+            if (completionStatus(view.state) === "pending")
+              closeCompletion(view);
+          },
+          keydown(event, view) {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
+              closeCompletion(view);
               onRunRef.current(event.shiftKey);
               return true;
             }
@@ -235,6 +245,9 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
   useImperativeHandle(
     forwardedRef,
     () => ({
+      focus() {
+        view.current?.focus();
+      },
       insertIdentifier(name) {
         const editor = view.current;
         if (!editor) return;

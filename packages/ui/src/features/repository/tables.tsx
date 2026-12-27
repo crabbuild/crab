@@ -3,6 +3,7 @@ import {
   DatabaseIcon,
   FolderIcon,
   GitCommitHorizontalIcon,
+  KeyRoundIcon,
   PlugIcon,
   SearchIcon,
   Table2Icon,
@@ -80,7 +81,7 @@ export default function RepositoryTables({
   );
   const commit = state.data?.commit;
   return (
-    <section className="mx-auto w-full max-w-7xl min-w-0 space-y-4 px-3 py-2 md:px-2">
+    <section className="mx-auto w-full max-w-7xl min-w-0 space-y-4 px-[max(0px,1rem_-_var(--page-gutter))]">
       <header className="flex flex-wrap items-center gap-2 border-b pb-3">
         <nav
           aria-label="Table namespace"
@@ -110,7 +111,7 @@ export default function RepositoryTables({
             );
           })}
         </nav>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2 max-sm:w-full [&_.revision-picker-anchor]:shrink">
           {revision && (
             <RevisionPicker
               refs={refs}
@@ -127,7 +128,7 @@ export default function RepositoryTables({
           )}
           {commit && (
             <Link
-              className="flex items-center gap-1 font-mono text-xs text-muted-foreground hover:underline"
+              className="flex shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground hover:underline max-sm:mr-auto"
               title={commit}
               href={repoHref(repo, { view: "commit", rev: commit })}
             >
@@ -188,6 +189,7 @@ export default function RepositoryTables({
             <>
               {detail && commit && namespace && table ? (
                 <TableDetails
+                  refs={refs}
                   key={JSON.stringify([
                     repo.id,
                     commit,
@@ -220,7 +222,7 @@ export default function RepositoryTables({
                     namespace={namespace}
                     cursor={cursor}
                   />
-                  <div className="grid items-start gap-3">
+                  <div className="grid min-w-0 grid-cols-1 items-start gap-3 wrap-anywhere">
                     <TableMaintenance repo={repo} csrf={csrf} refs={refs} />
                     {account && repo.can_admin && (
                       <ComputeAccess repo={repo} csrf={csrf} />
@@ -295,7 +297,7 @@ function Catalog({
     <section aria-label="Catalog entries" className="space-y-3 text-sm">
       <div className="rounded-lg border">
         <div className="flex flex-wrap items-center gap-2 rounded-t-lg border-b bg-muted p-3">
-          <InputGroup className="max-w-sm flex-[1_1_12rem]">
+          <InputGroup className="sm:max-w-sm sm:flex-[1_1_15rem]">
             <InputGroupAddon>
               <SearchIcon />
             </InputGroupAddon>
@@ -310,7 +312,7 @@ function Catalog({
           {namespace && (
             <select
               aria-label="Object type"
-              className="h-8 rounded-md border bg-background px-2 text-sm"
+              className="h-8 rounded-md border border-input bg-background px-2 text-sm"
               value={kind}
               onChange={(e) => setKind(e.currentTarget.value)}
             >
@@ -319,7 +321,10 @@ function Catalog({
               <option value="Table">Tables</option>
             </select>
           )}
-          <span role="status" className="ml-auto text-xs text-muted-foreground">
+          <span
+            role="status"
+            className="ml-auto text-xs tabular-nums text-muted-foreground"
+          >
             {matches.length} of {entries.length} on this page
           </span>
           {actions}
@@ -329,7 +334,7 @@ function Catalog({
             {matches.map(({ href, label, kind, Icon }) => (
               <li key={href}>
                 <Link
-                  className="flex min-w-0 items-center gap-3 px-4 py-3 hover:bg-muted focus-visible:bg-muted"
+                  className="group flex min-w-0 items-center gap-3 px-4 py-3 text-foreground hover:bg-muted focus-visible:bg-muted"
                   href={href}
                 >
                   <Icon
@@ -339,7 +344,7 @@ function Catalog({
                         : "size-4 shrink-0 text-muted-foreground"
                     }
                   />
-                  <span className="min-w-0 grow break-all font-medium">
+                  <span className="min-w-0 grow wrap-anywhere font-medium group-hover:text-info">
                     {label}
                   </span>
                   <span className="text-xs text-muted-foreground">{kind}</span>
@@ -415,19 +420,22 @@ function Connection({
   return (
     <Dialog>
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline" className="shrink-0">
-          <PlugIcon />
+        <Button variant="outline">
+          <PlugIcon data-icon="inline-start" />
           Connect
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[85dvh] overflow-auto sm:max-w-xl">
+      <DialogContent className="max-h-[90dvh] grid-cols-1 gap-5 overflow-auto sm:max-w-xl sm:p-6">
         <DialogHeader>
-          <DialogTitle>Connection settings</DialogTitle>
-          <DialogDescription>
+          <DialogTitle className="flex items-center gap-2 pr-6 text-lg font-semibold">
+            <PlugIcon className="size-5 text-muted-foreground" />
+            Connection settings
+          </DialogTitle>
+          <DialogDescription className="m-0">
             Use the Iceberg REST catalog with path-style S3 addressing.
           </DialogDescription>
         </DialogHeader>
-        <dl className="space-y-3">
+        <dl className="divide-y rounded-lg border">
           {[
             ["REST catalog URI", origin + "/api/iceberg"],
             ["Warehouse", connection.warehouse],
@@ -435,14 +443,16 @@ function Connection({
             ["Signing region", connection.region],
             ["Signing service", "execute-api"],
           ].map(([label, value]) => (
-            <div key={label} className="min-w-0">
-              <dt className="text-xs text-muted-foreground">{label}</dt>
-              <dd className="flex items-center justify-between gap-2 break-all">
+            <div key={label} className="min-w-0 px-3 py-2">
+              <dt className="text-xs font-medium text-muted-foreground">
+                {label}
+              </dt>
+              <dd className="flex items-center justify-between gap-2 wrap-anywhere">
                 {value ? (
                   <>
                     <code>{value}</code>
                     <CopyButton
-                      size="icon-xs"
+                      size="icon-sm"
                       variant="ghost"
                       label={"Copy " + label}
                       value={value}
@@ -456,7 +466,11 @@ function Connection({
           ))}
         </dl>
         {account && (
-          <Link className="underline" href="/-/settings/s3-keys">
+          <Link
+            className="inline-flex w-fit items-center gap-2 font-medium"
+            href="/-/settings/s3-keys"
+          >
+            <KeyRoundIcon className="size-4" />
             Manage S3 access keys
           </Link>
         )}

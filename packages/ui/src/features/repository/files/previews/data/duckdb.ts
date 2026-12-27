@@ -50,7 +50,7 @@ async function loadArrowSource(
 }
 
 export async function createDuckDbQuerySession(
-  source: QuerySource,
+  source: QuerySource & { comparisonBase?: Uint8Array },
   onProgress: (loaded: number, total: number) => void,
   signal: AbortSignal,
 ): Promise<QuerySession> {
@@ -98,11 +98,18 @@ export async function createDuckDbQuerySession(
     });
     const connection = await database.connect();
     if (source.format === "iceberg") {
+      if (source.comparisonBase) {
+        await loadIcebergSource(database, connection, source.comparisonBase);
+        await connection.query("ALTER TABLE data RENAME TO crab_base");
+      }
       await loadIcebergSource(
         database,
         connection,
         await sourceBytes(source, lifetime.signal),
       );
+      // Lock the worker before exposing a session. Both comparison inputs
+      // need local Parquet access during materialization, never during SQL.
+      await connection.query("SET enable_external_access = false");
     } else if (source.format === "arrow") {
       await loadArrowSource(connection, source, lifetime.signal);
     } else if (source.format === "parquet") {
@@ -169,9 +176,13 @@ export async function createDuckDbQuerySession(
       const value = valueAt(count, 0, 0);
       sourceRows = typeof value === "bigint" ? value : Number(value);
     }
+    const comparison = source.comparisonBase !== undefined;
     const execute = async (sql: string) => {
-      const reader = await connection.send(sql);
-      const batches = (await reader.readAll()) as ArrowResult[];
+      // A fast filter change can replace a pending stream on this connection.
+      // Comparison pages are bounded, so fetch each in one worker command.
+      const batches: ArrowResult[] = comparison
+        ? [await connection.query(sql)]
+        : await (await connection.send(sql)).readAll();
       return {
         batches,
         columns: batches[0]?.schema.fields.map((field) => field.name) ?? [],

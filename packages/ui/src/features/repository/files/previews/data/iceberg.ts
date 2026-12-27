@@ -19,6 +19,10 @@ const sqlTypes = new Map([
   ["string", "VARCHAR"],
 ]);
 
+export function supportsIcebergType(type: string) {
+  return sqlTypes.has(type);
+}
+
 type IcebergColumn = {
   id: number;
   name: string;
@@ -231,8 +235,6 @@ export async function loadIcebergSource(
     if (deletedCount) await database.dropFile(deletes);
     await database.dropFile(file);
   }
-  // User SQL only sees the materialized snapshot, including after retries.
-  await connection.query("SET enable_external_access = false");
 }
 
 function compatibleType(type: string, physical: unknown, converted: unknown) {

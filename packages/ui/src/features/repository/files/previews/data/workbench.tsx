@@ -112,11 +112,13 @@ function readHistory(key: string) {
 }
 
 export function Schema({
+  embedded,
   relations,
   onInsert,
   onSelect,
   selected,
 }: {
+  embedded?: boolean;
   relations: QueryRelation[];
   onInsert: (name: string) => void;
   onSelect: (name: string) => void;
@@ -243,15 +245,24 @@ export function Schema({
   );
   return (
     <aside className="data-schema" aria-label="Dataset schema">
-      <Disclosure
-        className="contents"
-        expanded={visibility === "expanded"}
-        onOpenChange={(open) => setVisibility(open ? "expanded" : "collapsed")}
-        summary={heading}
-        summaryClassName="data-schema-heading rounded-none hover:bg-accent focus-visible:ring-inset"
-      >
-        {body}
-      </Disclosure>
+      {embedded ? (
+        <>
+          <header className="data-schema-heading">{heading}</header>
+          {body}
+        </>
+      ) : (
+        <Disclosure
+          className="contents"
+          expanded={visibility === "expanded"}
+          onOpenChange={(open) =>
+            setVisibility(open ? "expanded" : "collapsed")
+          }
+          summary={heading}
+          summaryClassName="data-schema-heading rounded-none hover:bg-accent focus-visible:ring-inset"
+        >
+          {body}
+        </Disclosure>
+      )}
     </aside>
   );
 }
@@ -761,6 +772,7 @@ export function DataWorkbench({
           onSelect={setRelationName}
         />
         <ResultPanel
+          tableTools={format === "iceberg"}
           controls={controls}
           stale={!!result && result.sql.trim() !== query.trim()}
           data={result?.data}
@@ -812,9 +824,11 @@ export function DataWorkbench({
         {MAX_QUERY_ROWS.toLocaleString()} rows.{" "}
         {format === "parquet"
           ? "Large Parquet files can skip untouched columns and row groups."
-          : format === "sqlite" || format === "arrow"
-            ? `${format === "sqlite" ? "SQLite" : "Arrow"} files load into isolated browser memory and are limited to the interactive preview budget.`
-            : "CSV and JSON scan source bytes; project only needed columns and use Parquet for repeated large-data analysis."}
+          : format === "iceberg"
+            ? "Queries use the downloaded snapshot and exclude rows marked as deleted."
+            : format === "sqlite" || format === "arrow"
+              ? `${format === "sqlite" ? "SQLite" : "Arrow"} files load into isolated browser memory and are limited to the interactive preview budget.`
+              : "CSV and JSON scan source bytes; project only needed columns and use Parquet for repeated large-data analysis."}
       </footer>
     </section>
   );

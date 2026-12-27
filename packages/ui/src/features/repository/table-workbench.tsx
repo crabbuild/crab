@@ -1,4 +1,5 @@
 import { useContext, useId, useMemo, useRef, useState, useEffect } from "react";
+import { Columns3Icon, SaveIcon, SquareTerminalIcon } from "lucide-react";
 import {
   PlayIcon,
   PlusIcon,
@@ -10,12 +11,13 @@ import {
 import { CopyButton } from "@/features/packages/copy-button";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useMediaQuery } from "@/lib/media-query";
 import { Link } from "@/components/navigation/link";
-import { endpoint, useRequest, encodePath, type Repository } from "@/lib/api";
+import { endpoint, useRequest } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
 import type { IcebergBrowserView } from "@/lib/contracts";
-import { useFileCommands } from "./files/commands";
+
 import { SqlEditor, type SqlEditorHandle } from "./files/previews/data/editor";
 import {
   defaultDataQuery,
@@ -24,12 +26,24 @@ import {
 import { QueryResults, useSqlResultView } from "./files/previews/data/results";
 import { Schema } from "./files/previews/data/workbench";
 import { dataInput, topLevelColumns, type TableSource } from "./table-rows";
+import { Checkbox } from "@/components/ui/checkbox";
+import { ColumnLineage } from "./table-lineage";
+import { CommitFile, TeamLibrary } from "./table-library";
 import { QueryHistory } from "./table-history";
-import { runQuery, type Execution, type Input as Source } from "./table-query";
+import { QueryPlan } from "./table-plan";
+import {
+  explainQuery,
+  runQuery,
+  type Execution,
+  type Input as Source,
+} from "./table-query";
 
 type Props = TableSource & {
   reference: string;
   other?: string;
+  recovery?: string;
+  shared?: string;
+  projection?: string[];
   schema: ReturnType<typeof topLevelColumns>;
 };
 type Draft = { name: string; sql: string };
@@ -39,10 +53,10 @@ type Tab = Draft & {
   error?: string;
   notice?: string;
 };
-const fresh = (id: number): Tab => ({
+const fresh = (id: number, projection?: string[]): Tab => ({
   id,
   name: `Query ${id}`,
-  sql: defaultDataQuery(),
+  sql: defaultDataQuery("data", projection),
 });
 
 function savedQueries(key: string): Draft[] {
@@ -119,70 +133,6 @@ function Profile({ sql, bound }: Pick<Execution, "sql" | "bound">) {
   );
 }
 
-function CommitSql({
-  repo,
-  branch,
-  commit,
-  tab,
-}: {
-  repo: Repository;
-  branch: string;
-  commit: string;
-  tab: Draft;
-}) {
-  const commands = useFileCommands();
-  const capture = useRequestLifetime({ route: true });
-  const [saved, setSaved] = useState<{
-    commit: string;
-    sql: string;
-    file: string;
-  }>();
-  const file = `queries/${tab.name.trim().replace(/\.sql$/i, "")}.sql`;
-  if (saved && saved.sql === tab.sql && saved.file === file)
-    return (
-      <Link
-        className="underline"
-        href={repoHref(repo, { view: "commit", rev: saved.commit })}
-      >
-        Committed {saved.commit.slice(0, 8)}
-      </Link>
-    );
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Button
-        size="xs"
-        variant="outline"
-        disabled={
-          commands.locked ||
-          !tab.sql.trim() ||
-          !/^[\w .-]{1,100}$/.test(tab.name.trim())
-        }
-        onClick={async () => {
-          const lifetime = capture();
-          const result = await commands.text(
-            repo,
-            "POST",
-            {
-              branch,
-              expected_head: commit,
-              path_hex: encodePath(file),
-              content: tab.sql,
-              message: `Add ${file}`,
-            },
-            lifetime.current,
-          );
-          if (result && lifetime.current())
-            setSaved({ commit: result.commit, sql: tab.sql, file });
-        }}
-      >
-        Commit new SQL file
-      </Button>
-      <code className="break-all">{file}</code>
-      {commands.error && <span role="alert">{commands.error}</span>}
-    </div>
-  );
-}
-
 export default function ServerSQL(props: Props) {
   const {
     repo,
@@ -232,6 +182,10 @@ export default function ServerSQL(props: Props) {
     [schema, joined],
   );
   const [selected, setSelected] = useState("data");
+  const wide = useMediaQuery("(min-width: 1024px)");
+  const [showSchema, setShowSchema] = useState<boolean>();
+  const expanded = showSchema ?? wide;
+  const schemaId = useId();
   const account = useContext(RequestIdentity);
   const key = JSON.stringify([
     "crab:table-sql",
@@ -247,11 +201,25 @@ export default function ServerSQL(props: Props) {
       return null;
     }
   });
-  const [tabs, setTabs] = useState<Tab[]>(() => [fresh(1)]);
+  const [opened, setOpened] = useState(props.projection);
+  const [tabs, setTabs] = useState<Tab[]>(() => [fresh(1, opened)]);
   const [active, setActive] = useState(1);
-  const next = useRef(2);
+  const [next, setNext] = useState(2);
   const tab = tabs.find((t) => t.id === active)!;
   const [view, setView] = useSqlResultView();
+  const recoveryKey = JSON.stringify([
+    "crab:statement-recovery",
+    account,
+    repo.id,
+  ]);
+  const [recover, setRecover] = useState(() => {
+    try {
+      return localStorage.getItem(recoveryKey) !== "off";
+    } catch {
+      return false;
+    }
+  });
+  const [revision, setRevision] = useState(0);
   const [submitted, setSubmitted] = useState<string>();
   const [submitting, setSubmitting] = useState(false);
   const [running, setRunning] = useState<number>();
@@ -265,10 +233,22 @@ export default function ServerSQL(props: Props) {
       items.map((t) => (t.id === active ? { ...t, ...values } : t)),
     );
   }
-  function add(draft?: Draft) {
-    const added = { ...fresh(next.current++), ...draft };
+  function add(draft?: Draft, projection?: string[]) {
+    const added = { ...fresh(next, projection), ...draft };
+    setNext(next + 1);
     setTabs((items) => [...items, added]);
     setActive(added.id);
+  }
+  // Overview can send another selection while an edited or running tab is
+  // mounted. Consume each selection once and never replace an existing draft.
+  if (props.projection !== opened) {
+    setOpened(props.projection);
+    if (tabs.length === 8)
+      change({
+        error:
+          "Close a query tab, then open the selected columns from Overview again.",
+      });
+    else add(undefined, props.projection);
   }
   function bind(name: string) {
     setOther(name);
@@ -296,22 +276,27 @@ export default function ServerSQL(props: Props) {
     controller.current?.abort();
     controller.current = null;
     setRunning(undefined);
+    setRevision((n) => n + 1);
     change({ notice: "Query cancelled." });
+  }
+  const inputs: Source[] = [dataInput(props)];
+  if (joined && secondName)
+    inputs.push({
+      alias: "other",
+      namespace: parts,
+      table: secondName,
+      snapshot: null,
+      current: joined.current_snapshot,
+    });
+  function reopen(draft: Draft) {
+    add(draft);
+    requestAnimationFrame(() => editor.current?.focus());
   }
   async function execute(background = false) {
     if (!ready || controller.current || !tab.sql.trim()) return;
     const request = new AbortController();
     controller.current = request;
     const lifetime = capture(() => !request.signal.aborted);
-    const inputs: Source[] = [dataInput(props)];
-    if (joined && secondName)
-      inputs.push({
-        alias: "other",
-        namespace: parts,
-        table: secondName,
-        snapshot: null,
-        current: joined.current_snapshot,
-      });
     setSubmitting(background);
     setRunning(active);
     change({ result: undefined, error: undefined, notice: undefined });
@@ -325,6 +310,7 @@ export default function ServerSQL(props: Props) {
         request.signal,
         lifetime,
         background,
+        recover,
       );
       if (!lifetime.current()) return;
       if (result.id) {
@@ -342,6 +328,7 @@ export default function ServerSQL(props: Props) {
               : "Could not reach the SQL server. Retry the query.",
         });
     } finally {
+      if (lifetime.current()) setRevision((n) => n + 1);
       if (controller.current === request) {
         controller.current = null;
         setRunning(undefined);
@@ -353,12 +340,17 @@ export default function ServerSQL(props: Props) {
   return (
     <section
       aria-label="SQL workbench"
-      className="data-workbench overflow-hidden rounded-md border"
+      className="data-workbench overflow-hidden rounded-lg border"
     >
-      <header className="space-y-2 border-b p-3 text-xs">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2 className="mr-auto text-sm font-semibold">SQL workbench</h2>
-          <span>Crab SQL · DataFusion</span>
+      <header className="flex flex-col gap-2 border-b px-4 py-3 text-xs max-sm:gap-1 max-sm:p-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <h3 className="m-0 flex items-center gap-2 text-sm font-semibold">
+            <SquareTerminalIcon className="size-4" />
+            SQL workbench
+          </h3>
+          <span className="mr-auto text-muted-foreground max-sm:hidden">
+            DataFusion · Read-only
+          </span>
           <Link
             className="inline-flex items-center gap-1 font-mono hover:underline"
             href={repoHref(repo, { view: "commit", rev: commit })}
@@ -368,10 +360,10 @@ export default function ServerSQL(props: Props) {
             {commit.slice(0, 10)}
           </Link>
           {ready && (
-            <>
+            <div className="flex items-center gap-1">
               <a
                 href={pin}
-                className="inline-flex items-center gap-1 underline"
+                className="inline-flex items-center gap-1"
                 title="Open or copy this pinned revision"
               >
                 <LinkIcon />
@@ -382,121 +374,166 @@ export default function ServerSQL(props: Props) {
                 label="Copy pinned revision"
                 value={new URL(pin, window.location.href).href}
               />
-            </>
+            </div>
           )}
         </div>
-        <p className="break-all">
-          <code>data</code> = {namespace}.{table} ·{" "}
-          {snapshot ? "Historical snapshot" : "Current snapshot"}{" "}
-          <code>{snapshot ?? current ?? "none"}</code>
-        </p>
-        {other ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="break-all">
-              <code>other</code> = {other}{" "}
-              {joined && <>· Snapshot {joined.current_snapshot ?? "none"}</>}
-            </span>
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={!!running}
-              onClick={() => bind("")}
-            >
-              Remove input
-            </Button>
-            {!joined &&
-              (second.loading ? (
-                <span role="status">Checking table…</span>
-              ) : (
-                <span role="alert">
-                  {second.error ?? "Table unavailable at this commit."}
-                </span>
-              ))}
-          </div>
-        ) : (
-          <details>
-            <summary className="cursor-pointer text-muted-foreground">
-              Add a second table at this commit
-            </summary>
-            <form
-              className="mt-2 flex flex-wrap items-center gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                bind(
-                  String(new FormData(event.currentTarget).get("input")).trim(),
-                );
-              }}
-            >
-              <Input
-                className="max-w-xs"
-                aria-label="Second table"
-                required
-                name="input"
-                pattern="[a-z0-9_]+(\.[a-z0-9_]+)+"
-                placeholder="namespace.table"
-              />
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 wrap-anywhere">
+          <span>
+            <code className="rounded bg-secondary px-1.5 py-0.5">data</code> ={" "}
+            {namespace}.{table}
+          </span>
+          <span className="text-muted-foreground">
+            {snapshot ? "Historical snapshot" : "Current snapshot"}{" "}
+            <code>{snapshot ?? current ?? "none"}</code>
+          </span>
+          {other ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="break-all">
+                <code>other</code> = {other}{" "}
+                {joined && <>· Snapshot {joined.current_snapshot ?? "none"}</>}
+              </span>
               <Button
-                type="submit"
-                size="sm"
+                size="xs"
                 variant="outline"
                 disabled={!!running}
+                onClick={() => bind("")}
               >
-                Add as other
+                Remove input
               </Button>
-            </form>
-          </details>
-        )}
-      </header>
-      <div className="data-workbench-editor">
-        <div
-          className="mb-2 flex flex-wrap items-center gap-1"
-          role="group"
-          aria-label="Query tabs"
-        >
-          {tabs.map((item) => (
-            <div className="flex max-w-full items-center" key={item.id}>
-              <Button
-                size="sm"
-                variant={active === item.id ? "outline" : "ghost"}
-                aria-pressed={active === item.id}
-                onClick={() => setActive(item.id)}
-              >
-                <span className="max-w-36 truncate">
-                  {item.name || "Untitled"}
-                  {running === item.id ? " …" : ""}
-                </span>
-              </Button>
-              {tabs.length > 1 && (
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label={`Close ${item.name}`}
-                  disabled={running === item.id}
-                  onClick={() => {
-                    const rest = tabs.filter((t) => t !== item);
-                    setTabs(rest);
-                    if (active === item.id) setActive(rest[0].id);
-                  }}
-                >
-                  <XIcon />
-                </Button>
-              )}
+              {!joined &&
+                (second.loading ? (
+                  <span role="status">Checking table…</span>
+                ) : (
+                  <span role="alert">
+                    {second.error ?? "Table unavailable at this commit."}
+                  </span>
+                ))}
             </div>
-          ))}
+          ) : (
+            <details className="ml-auto max-sm:w-full open:w-full">
+              <summary className="w-fit cursor-pointer py-1 font-medium hover:underline">
+                Add a second table at this commit
+              </summary>
+              <form
+                className="mt-2 flex flex-wrap items-center gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  bind(
+                    String(
+                      new FormData(event.currentTarget).get("input"),
+                    ).trim(),
+                  );
+                }}
+              >
+                <Input
+                  className="max-w-xs"
+                  aria-label="Second table"
+                  required
+                  name="input"
+                  pattern="[a-z0-9_]+(\.[a-z0-9_]+)+"
+                  placeholder="namespace.table"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="outline"
+                  disabled={!!running}
+                >
+                  Add as other
+                </Button>
+              </form>
+            </details>
+          )}
+        </div>
+      </header>
+      <div className="grid grid-cols-2 has-[details[open]]:grid-cols-1">
+        <QueryHistory
+          repo={repo}
+          commit={commit}
+          inputs={inputs}
+          submitted={submitted}
+          revision={revision}
+          recovery={props.recovery}
+          full={tabs.length >= 8 || !ready}
+          onOpen={(sql) => reopen({ name: "Recovered " + next, sql })}
+        />
+        <TeamLibrary
+          key={pin}
+          repo={repo}
+          commit={commit}
+          csrf={csrf}
+          branch={reference}
+          shared={props.shared}
+          inputs={inputs}
+          tabs={tabs}
+          ready={ready && !running}
+          onOpen={reopen}
+        />
+      </div>
+      <div className="grid grid-cols-1 border-b bg-muted lg:grid-cols-[auto_minmax(0,1fr)]">
+        <div className="flex flex-wrap items-center gap-2 p-3 lg:col-start-2 lg:pb-0">
           <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="New query"
-            disabled={tabs.length >= 8}
-            onClick={() => add()}
+            size="sm"
+            variant="outline"
+            aria-expanded={expanded}
+            aria-controls={schemaId}
+            onClick={() => setShowSchema(!expanded)}
           >
-            <PlusIcon />
+            <Columns3Icon data-icon="inline-start" />
+            Schema
           </Button>
+          <div
+            className="flex min-w-0 flex-wrap items-center gap-1"
+            role="group"
+            aria-label="Query tabs"
+          >
+            {tabs.map((item) => (
+              <div className="flex max-w-full items-center" key={item.id}>
+                <Button
+                  size="sm"
+                  variant={active === item.id ? "outline" : "ghost"}
+                  aria-pressed={active === item.id}
+                  title={item.name || "Untitled"}
+                  onClick={() => setActive(item.id)}
+                >
+                  <span className="max-w-36 truncate">
+                    {item.name || "Untitled"}
+                    {running === item.id ? " …" : ""}
+                  </span>
+                </Button>
+                {tabs.length > 1 && (
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`Close ${item.name}`}
+                    disabled={running === item.id}
+                    onClick={() => {
+                      const rest = tabs.filter((t) => t !== item);
+                      setTabs(rest);
+                      if (active === item.id) setActive(rest[0].id);
+                    }}
+                  >
+                    <XIcon />
+                  </Button>
+                )}
+              </div>
+            ))}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="New query"
+              disabled={tabs.length >= 8}
+              onClick={() => add()}
+            >
+              <PlusIcon />
+            </Button>
+          </div>
           <select
-            className="ml-auto h-7 max-w-full rounded-md border bg-background px-2 text-xs"
+            hidden={!saved?.length}
+            className="ml-auto h-7 max-w-full rounded-md border border-input bg-background px-2 text-xs disabled:text-muted-foreground"
             aria-label="Saved SQL"
             value=""
-            disabled={!saved?.length || tabs.length >= 8}
+            disabled={tabs.length >= 8}
             onChange={(e) => add(saved?.[Number(e.target.value)])}
           >
             <option value="" disabled>
@@ -509,102 +546,178 @@ export default function ServerSQL(props: Props) {
             ))}
           </select>
         </div>
-        <SqlEditor
-          key={active}
-          ref={editor}
-          format="iceberg"
-          describedBy={help}
-          relations={relations}
-          defaultRelation={selected}
-          value={tab.sql}
-          onChange={(sql) => change({ sql, notice: undefined })}
-          onRun={() => void execute()}
-        />
-        <div className="data-query-actions flex-wrap">
-          <div className="data-query-presets">
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => change({ sql: defaultDataQuery(selected) })}
-            >
-              Sample rows
-            </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() =>
-                change({ sql: `SELECT count(*) AS rows FROM ${selected}` })
-              }
-            >
-              Count rows
-            </Button>
+        <div
+          id={schemaId}
+          hidden={!expanded}
+          className="relative lg:col-start-1 lg:row-span-2 lg:row-start-1 lg:w-64"
+        >
+          <div className="max-h-52 overflow-auto lg:absolute lg:inset-0 lg:max-h-none">
+            <Schema
+              embedded
+              relations={relations}
+              selected={selected}
+              onSelect={setSelected}
+              onInsert={(field) => editor.current?.insertIdentifier(field)}
+            />
           </div>
-          {!busy && (
-            <Button
-              variant="outline"
-              title="Run after leaving this page. Results up to 64 KiB are retained."
-              disabled={!ready || !!running || !tab.sql.trim()}
-              onClick={() => void execute(true)}
-            >
-              Run in background
-            </Button>
-          )}
-          {busy ? (
-            <Button variant="destructive" disabled={submitting} onClick={stop}>
-              <StopIcon />
-              {submitting ? "Submitting…" : "Stop query"}
-            </Button>
-          ) : (
-            <Button
-              disabled={!ready || !!running || !tab.sql.trim()}
-              onClick={() => void execute()}
-            >
-              <PlayIcon />
-              Run on server
-            </Button>
-          )}
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-          <Input
-            aria-label="Query name"
-            className="h-7 w-40 bg-background"
-            value={tab.name}
-            maxLength={100}
-            onChange={(e) =>
-              change({ name: e.target.value, notice: undefined })
-            }
+        <div className="min-w-0 px-3 pb-3 lg:col-start-2 lg:pt-3">
+          <SqlEditor
+            key={active}
+            ref={editor}
+            format="iceberg"
+            describedBy={help}
+            relations={relations}
+            defaultRelation={selected}
+            value={tab.sql}
+            onChange={(sql) => change({ sql, notice: undefined })}
+            onRun={() => void execute()}
           />
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={!tab.name.trim() || !tab.sql.trim()}
-            onClick={() => save()}
-          >
-            {existing ? "Update saved SQL" : "Save SQL"}
-          </Button>
-          {existing && (
-            <Button variant="ghost" size="xs" onClick={() => save(true)}>
-              Forget saved SQL
-            </Button>
-          )}
-          {reference.startsWith("refs/heads/") &&
-            repo.access === "write" &&
-            !repo.archived && (
-              <CommitSql
-                key={active}
-                repo={repo}
-                branch={reference}
-                commit={commit}
-                tab={{ name: tab.name, sql: tab.sql }}
+          <div className="data-query-actions flex-wrap">
+            <div className="data-query-presets">
+              <QueryPlan
+                disabled={!ready || !!running || !tab.sql.trim()}
+                sql={tab.sql}
+                inputs={inputs}
+                load={(signal) =>
+                  explainQuery(
+                    repo,
+                    csrf,
+                    commit,
+                    inputs,
+                    tab.sql,
+                    signal,
+                    capture(() => !signal.aborted),
+                  )
+                }
+                run={() => void execute()}
+                actual={
+                  tab.result?.sql === tab.sql
+                    ? tab.result.bound.reduce(
+                        (n, b) => n + b.scan.read_bytes,
+                        0,
+                      )
+                    : undefined
+                }
               />
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => change({ sql: defaultDataQuery(selected) })}
+              >
+                Sample rows
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() =>
+                  change({ sql: `SELECT count(*) AS rows FROM ${selected}` })
+                }
+              >
+                Count rows
+              </Button>
+            </div>
+            <div className="data-query-primary-actions flex-wrap max-sm:order-first max-sm:[&>button]:px-1.5 max-sm:[&>button]:text-xs">
+              {!busy && (
+                <Button
+                  variant="outline"
+                  title="Run after leaving this page. Results up to 64 KiB are retained."
+                  disabled={!ready || !!running || !tab.sql.trim()}
+                  onClick={() => void execute(true)}
+                >
+                  Run in background
+                </Button>
+              )}
+              {busy ? (
+                <Button
+                  variant="destructive"
+                  disabled={submitting}
+                  onClick={stop}
+                >
+                  <StopIcon />
+                  {submitting ? "Submitting…" : "Stop query"}
+                </Button>
+              ) : (
+                <Button
+                  disabled={!ready || !!running || !tab.sql.trim()}
+                  onClick={() => void execute()}
+                >
+                  <PlayIcon />
+                  Run on server
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2 border-t pt-3 text-xs">
+            <Input
+              aria-label="Query name"
+              placeholder="Query name"
+              className="h-8 w-40 bg-background max-sm:flex-[1_1_8rem]"
+              value={tab.name}
+              maxLength={100}
+              onChange={(e) =>
+                change({ name: e.target.value, notice: undefined })
+              }
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!tab.name.trim() || !tab.sql.trim()}
+              onClick={() => save()}
+            >
+              <SaveIcon data-icon="inline-start" />
+              {existing ? "Update saved SQL" : "Save SQL"}
+            </Button>
+            {existing && (
+              <Button variant="ghost" size="xs" onClick={() => save(true)}>
+                Forget saved SQL
+              </Button>
             )}
+            {reference.startsWith("refs/heads/") &&
+              repo.access === "write" &&
+              !repo.archived && (
+                <CommitFile
+                  inputs={inputs}
+                  key={active}
+                  repo={repo}
+                  branch={reference}
+                  commit={commit}
+                  tab={{ name: tab.name, sql: tab.sql }}
+                />
+              )}
+          </div>
+          <p id={help} className="mt-2 mb-0 text-xs text-muted-foreground">
+            <span className="hidden sm:inline">
+              Ctrl+Space to complete · ⌘/Ctrl+Enter to run ·{" "}
+            </span>
+            Saved queries stay in this browser.
+          </p>
+          <label className="mt-2 flex w-fit cursor-pointer items-center gap-2 text-xs">
+            <Checkbox
+              checked={recover}
+              disabled={!!running}
+              onCheckedChange={(v) => {
+                setRecover(v === true);
+                try {
+                  localStorage.setItem(recoveryKey, v === true ? "on" : "off");
+                } catch {
+                  change({
+                    error:
+                      "Recovery preference applies to this page only. Browser storage is unavailable.",
+                  });
+                }
+              }}
+            />{" "}
+            Keep SQL in my private server history
+          </label>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {recover
+              ? "Includes literal values until this run leaves history."
+              : "New runs keep receipts without recoverable SQL."}
+          </p>
         </div>
-        <p id={help} className="mt-2 text-xs text-muted-foreground">
-          Read-only SELECT · Ctrl+Space completes · ⌘/Ctrl+Enter runs · Saved
-          SQL stays in this browser.
-        </p>
       </div>
-      <QueryHistory repo={repo} submitted={submitted} />
+
       {tab.error && (
         <div className="data-query-error" role="alert">
           {tab.error}
@@ -616,29 +729,41 @@ export default function ServerSQL(props: Props) {
         </div>
       )}
       {tab.result && <Profile sql={tab.result.sql} bound={tab.result.bound} />}
-      <div className="data-workbench-body">
-        <Schema
-          relations={relations}
-          selected={selected}
-          onSelect={setSelected}
-          onInsert={(field) => editor.current?.insertIdentifier(field)}
+      {tab.result?.lineage && (
+        <ColumnLineage
+          key={tab.result.elapsed}
+          columns={tab.result.data.columns}
+          lineage={tab.result.lineage}
+          sources={inputs}
+          bound={tab.result.bound}
         />
+      )}
+      {tab.result ? (
         <QueryResults
-          data={tab.result?.data}
+          tableTools
+          stale={tab.result.sql !== tab.sql}
+          data={tab.result.data}
           shortName={tab.name}
           view={view}
           setView={setView}
           stats={
             <span className="data-query-stats" role="status">
-              {busy
-                ? "Running on server…"
-                : tab.result
-                  ? `${tab.result.data.rows.length.toLocaleString()} ${tab.result.data.rows.length === 1 ? "row" : "rows"} · ${tab.result.elapsed.toFixed(0)} ms${tab.result.sql !== tab.sql ? " · SQL edited" : ""}`
-                  : "Ready"}
+              {`${tab.result.data.rows.length.toLocaleString()} ${tab.result.data.rows.length === 1 ? "row" : "rows"} · ${tab.result.elapsed.toFixed(0)} ms${tab.result.sql !== tab.sql ? " · SQL edited" : ""}`}
             </span>
           }
         />
-      </div>
+      ) : (
+        <div
+          className="grid min-h-24 place-items-center p-4 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          {busy
+            ? submitting
+              ? "Submitting query…"
+              : "Running on server…"
+            : "Run a query on the server to see results here."}
+        </div>
+      )}
     </section>
   );
 }

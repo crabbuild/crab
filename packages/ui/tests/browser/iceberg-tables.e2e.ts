@@ -128,6 +128,10 @@ test("table creation pins the displayed branch and retries the same request", as
   });
   await page.getByRole("button", { name: "Create table", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Create table" });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await dialog.getByRole("button", { name: "Add column" }).click();
+  await expect(dialog.getByLabel("Column 2 type")).toBeInViewport({ ratio: 1 });
+  await dialog.getByRole("button", { name: "Remove column 2" }).click();
   await dialog.getByLabel("Table name").fill("events");
   await dialog.getByLabel("Column 1 name").fill("id");
   await dialog.getByLabel("Column 1 type").selectOption("long");
@@ -150,6 +154,9 @@ test("table creation pins the displayed branch and retries the same request", as
   ).toBeVisible();
   await page.getByRole("menuitem", { name: "Restore snapshot" }).click();
   const restore = page.getByRole("dialog", { name: "Restore snapshot" });
+  await expect(restore.getByLabel("Snapshot to restore")).toBeInViewport({
+    ratio: 1,
+  });
   const confirm = restore.getByRole("button", { name: "Restore snapshot" });
   await expect(confirm).toBeDisabled();
   await restore
@@ -390,12 +397,16 @@ async function mockSnapshots(
   page: Page,
   schema: typeof previewSchema,
   canCompute = false,
+  version?: (
+    params: URLSearchParams,
+  ) => { commit: string; schema: typeof previewSchema } | undefined,
 ) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/tables",
-    (route) =>
-      route.fulfill({
+    (route) => {
+      const pinned = version?.(new URL(route.request().url()).searchParams);
+      return route.fulfill({
         json: {
           can_compute: canCompute,
           connection: {
@@ -404,13 +415,13 @@ async function mockSnapshots(
             s3_endpoint: null,
             region: "us-east-1",
           },
-          commit: lifecycle.head,
+          commit: pinned?.commit ?? lifecycle.head,
           namespaces: [],
           tables: ["events"],
           table: {
             name: "analytics.events",
             location: "s3://fixture--tables/events",
-            schema,
+            schema: pinned?.schema ?? schema,
             format_version: 2,
             schema_id: 0,
             snapshot_context: [],
@@ -440,10 +451,279 @@ async function mockSnapshots(
             ],
           },
         },
-      }),
+      });
+    },
   );
   return lifecycle;
 }
+
+test("compares retained snapshots with position deletes and exact 64-bit keys", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const older = "9007199254740995";
+  const before = structuredClone(previewSchema);
+  before.fields[0].name = 'order "number"';
+  before.fields[2]["initial-default"] = "123";
+  const lifecycle = await mockSnapshots(page, previewSchema, false, (params) =>
+    params.get("snapshot") === older
+      ? { commit: params.get("rev")!, schema: before }
+      : undefined,
+  );
+  const requests: (string | null)[] = [];
+  await page.route("**/tables/rows*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("rev")).toBe(lifecycle.head);
+    expect(route.request().headers()["x-crab-repository-id"]).toBe(
+      lifecycle.repositoryId,
+    );
+    requests.push(params.get("snapshot"));
+    return route.fulfill({
+      contentType: "application/octet-stream",
+      body: params.has("snapshot") ? frame(before, previewFiles, []) : frame(),
+    });
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=history",
+  );
+  await page
+    .getByRole("link", { name: /Compare snapshot 9007199254740995/ })
+    .click();
+  const region = page.getByRole("region", { name: "Compare versions" });
+  const button = (name: string | RegExp) =>
+    region.getByRole("button", { name, exact: typeof name === "string" });
+  await expect(region.getByText('order "number"')).toBeVisible();
+  await button("Rows").click();
+  await expect(button("Compare rows")).toBeVisible();
+  expect(requests).toEqual([]);
+  await button("Compare rows").click();
+  await expect(region.getByText("deleted-row")).toBeVisible({ timeout: 35000 });
+  await expect(button("Removed 1")).toBeVisible();
+  await expect(button("Modified 2")).toBeVisible();
+  await expect(region.getByText("9007199254740993")).toBeVisible();
+  await button("Modified 2").click();
+  await expect(region.getByText("123", { exact: true }).first()).toBeVisible();
+  await expect(region.getByText("deleted-row")).toHaveCount(0);
+  await button("event_id").click();
+  await page.getByRole("checkbox", { name: "quota" }).click();
+  await page.keyboard.press("Escape");
+  await button("Compare rows").click();
+  await expect(region.getByRole("alert")).toContainText("null keys");
+  expect(requests).toEqual([older, null]);
+  await button("Swap versions").click();
+  await expect(page).toHaveURL(new RegExp("to_snapshot=" + older));
+  await expect(region.getByRole("alert")).toHaveCount(0);
+  await button("Compare rows").click();
+  await expect(button("Added 1")).toBeVisible({ timeout: 35000 });
+  expect(requests).toEqual([older, null, null, older]);
+});
+
+test("pins Git comparisons on phones and stops at ambiguous keys", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 320, height: 812 });
+  const commit = "c".repeat(40);
+  const before = structuredClone(previewSchema);
+  before.fields[1].name = "message";
+  const lifecycle = await mockSnapshots(page, previewSchema, false, (params) =>
+    params.get("rev") === commit ? { commit, schema: before } : undefined,
+  );
+  const reads: string[] = [];
+  await page.route("**/commits?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    expect(params.get("rev")).toBe(lifecycle.head);
+    expect(params.get("limit")).toBe("20");
+    return route.fulfill({
+      json: {
+        items: [{ oid: commit, message: "Rename the payload field" }],
+        next: null,
+      },
+    });
+  });
+  await page.route("**/tables/rows*", (route) => {
+    const rev = new URL(route.request().url()).searchParams.get("rev")!;
+    reads.push(rev);
+    return route.fulfill({
+      contentType: "application/octet-stream",
+      body:
+        rev === commit
+          ? frame(before, [previewFiles[0], previewFiles[0]])
+          : frame(),
+    });
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=compare",
+  );
+  const region = page.getByRole("region", { name: "Compare versions" });
+  await region.getByRole("button", { name: /Choose From version/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Commits" }).click();
+  await dialog.getByLabel("Find version").fill("payload");
+  await dialog
+    .getByRole("button", { name: /Rename the payload field/ })
+    .click();
+  await expect(region.getByText("message")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp("from_commit=" + commit));
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await region.getByRole("button", { name: "Copy link" }).click();
+  await expect(region.getByRole("button", { name: "Copied" })).toBeVisible();
+  const link = new URL(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(link.pathname).toBe("/team/project/tables/" + lifecycle.head);
+  expect(link.searchParams.get("from_commit")).toBe(commit);
+  expect(link.searchParams.get("to_commit")).toBe(lifecycle.head);
+  await page.goto(link.href);
+  await page.reload();
+  await expect(region.getByText("message")).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await region.getByRole("button", { name: "Rows", exact: true }).click();
+  await region.getByRole("button", { name: "Compare rows" }).click();
+  await expect(region.getByRole("alert")).toContainText("duplicate keys", {
+    timeout: 35000,
+  });
+  expect(reads).toEqual([commit, lifecycle.head]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+});
+
+test("server comparisons cancel the pinned request and page without rescanning", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 320, height: 812 });
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "compare-csrf",
+        sign_in_id: "fixture",
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    }),
+  );
+  const ids: string[] = [];
+  const cancelled: string[] = [];
+  let downloads = 0,
+    polls = 0;
+  const pages: string[] = [];
+  let finish: () => void;
+  const held = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  await page.route("**/tables/rows*", (route) => {
+    downloads++;
+    return route.abort();
+  });
+  await page.route("**/tables/compare*", async (route) => {
+    const req = route.request(),
+      params = new URL(req.url()).searchParams;
+    const id = params.get("id");
+    expect(req.headers()["x-crab-repository-id"]).toBe(lifecycle.repositoryId);
+    if (req.method() !== "GET")
+      expect(req.headers()["x-csrf-token"]).toBe("compare-csrf");
+    if (req.method() === "DELETE") {
+      cancelled.push(id!);
+      finish();
+      return route.fulfill({ status: 204 });
+    }
+    if (req.method() === "POST") {
+      const input = req.postDataJSON();
+      expect(input).toEqual({
+        namespace: ["analytics"],
+        table: "events",
+        from: { commit: lifecycle.head, snapshot: "9007199254740995" },
+        to: { commit: lifecycle.head },
+        keys: [1],
+        request_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      });
+      ids.push(input.request_id);
+      if (ids.length === 1) {
+        await held;
+        return route.abort().catch(() => {});
+      }
+      return route.fulfill({
+        json: {
+          id: input.request_id,
+          bytes: 402653184,
+          counts: { Added: 1, Removed: 0, Modified: 25, Unchanged: 936490 },
+        },
+      });
+    }
+    if (!params.has("page")) {
+      polls++;
+      return route.fulfill({
+        json: { id, stage: "reading", bytes: 125829120, groups: 76 },
+      });
+    }
+    expect(id).toBe(ids[1]);
+    const index = Number(params.get("page"));
+    const filter = params.get("filter");
+    pages.push((filter ?? "All") + index);
+    if (filter === "Modified")
+      return route.fulfill({
+        status: 404,
+        json: { error: { message: "This comparison expired. Run it again." } },
+      });
+    const rows =
+      index || filter === "Added"
+        ? [[0, ["9007199254740993"], [[2, null, "New record"]]]]
+        : Array.from({ length: 25 }, (_, i) => [
+            2,
+            [String(i)],
+            [[2, "before " + i, "after " + i]],
+          ]);
+    return route.fulfill({ json: { id, page: index, rows } });
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=compare",
+  );
+  const area = page.getByRole("region", { name: "Compare versions" });
+  const button = (name: string) =>
+    area.getByRole("button", { name, exact: true }).first();
+  await button("Rows").click();
+  await expect(button("Server")).toHaveAttribute("aria-pressed", "true");
+  expect(ids).toEqual([]);
+  await button("Compare rows").click();
+  await expect(area.getByRole("progressbar")).toHaveAttribute(
+    "aria-valuetext",
+    "Reading row groups",
+  );
+  await expect(area.getByText(/76 groups/)).toBeVisible();
+  await button("Cancel").click();
+  await expect.poll(() => cancelled).toEqual([ids[0]]);
+  await expect(area.getByText(/Comparison cancelled/)).toBeVisible();
+  await expect(area.getByRole("progressbar")).toHaveCount(0);
+  const stopped = polls;
+  await button("Compare rows").click();
+  await expect(area.getByText("after 0", { exact: true })).toBeVisible();
+  await button("Next page").click();
+  await expect(area.getByText("New record")).toBeVisible();
+  await expect(area.getByText("9007199254740993")).toBeVisible();
+  const jump = area.getByLabel("Go to page").first();
+  await jump.fill("1");
+  await jump.press("Enter");
+  await expect(area.getByText("after 0", { exact: true })).toBeVisible();
+  await button("Added 1").click();
+  await expect(area.getByText("New record")).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await button("Modified 25").click();
+  await expect(area.getByRole("alert")).toContainText("expired");
+  await expect(area.getByText("New record")).toHaveCount(0);
+  await button("New comparison").click();
+  await expect.poll(() => cancelled).toEqual(ids);
+  expect(ids).toHaveLength(2);
+  expect(pages).toEqual(["All0", "All1", "All0", "Added0", "Modified0"]);
+  expect(polls).toBe(stopped);
+  expect(downloads).toBe(0);
+});
 
 test("queries the complete pinned Iceberg snapshot in the browser", async ({
   page,
@@ -508,6 +788,25 @@ test("queries the complete pinned Iceberg snapshot in the browser", async ({
   await expect(
     workbench.getByRole("cell", { name: "9007199254740993", exact: true }),
   ).toBeVisible();
+  await expect(
+    workbench.getByRole("cell", { name: "branch-row" }),
+  ).toBeVisible();
+  const search = workbench.getByLabel("Search rows");
+  await search.fill("tag-row");
+  await workbench.getByRole("button", { name: "Chart", exact: true }).click();
+  await expect(workbench.getByText(/1 of 1 result row charted/)).toBeVisible();
+  const download = page.waitForEvent("download");
+  await workbench
+    .getByRole("button", { name: "Download query result as JSON" })
+    .click();
+  await page.getByRole("menuitem", { name: "Filtered rows · 1" }).click();
+  const { readFile } = await import("node:fs/promises");
+  expect(
+    JSON.parse(await readFile(await (await download).path(), "utf8")),
+  ).toEqual([expect.objectContaining({ payload: "tag-row" })]);
+  await workbench.getByRole("button", { name: "Table", exact: true }).click();
+  await expect(search).toHaveValue("tag-row");
+  await workbench.getByRole("button", { name: "Reset", exact: true }).click();
   await expect(
     workbench.getByRole("cell", { name: "branch-row" }),
   ).toBeVisible();
@@ -796,13 +1095,24 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
     bench.getByRole("button", { name: "Download query result as JSON" }),
   ).toBeVisible();
   await bench.getByRole("button", { name: "Chart", exact: true }).click();
-  await expect(
-    bench.getByRole("region", { name: "Query result chart" }),
-  ).toBeVisible();
+  const chart = bench.getByRole("region", { name: "Query result chart" });
+  await expect(chart).toBeVisible();
+  const viewport = page.viewportSize()!;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await bench.getByRole("button", { name: "Chart", exact: true }).click();
+  await expect(chart).toBeVisible();
+  const jsonButton = bench.getByRole("button", {
+    name: "Download query result as JSON",
+  });
+  const bottom = await jsonButton.evaluate(
+    (button) => button.getBoundingClientRect().bottom,
+  );
+  expect(
+    await chart.evaluate((region) => region.getBoundingClientRect().top),
+  ).toBeGreaterThanOrEqual(bottom);
+  await page.setViewportSize(viewport);
   const download = page.waitForEvent("download");
-  await bench
-    .getByRole("button", { name: "Download query result as JSON" })
-    .click();
+  await jsonButton.click();
   const { readFile } = await import("node:fs/promises");
   expect(
     JSON.parse(await readFile(await (await download).path(), "utf8")),
@@ -1037,6 +1347,15 @@ test("background history separates pinned results and never polls while closed",
           lists === 1
             ? { ...run, state: "running", finished_ms: null, inputs: null }
             : run,
+          {
+            ...run,
+            id: "other-revision",
+            commit: "a".repeat(40),
+            state: "failed",
+            background: false,
+            inputs: null,
+            result_bytes: 0,
+          },
         ],
       });
     },
@@ -1051,6 +1370,19 @@ test("background history separates pinned results and never polls while closed",
   await expect(bench.getByText("running", { exact: true })).toBeVisible();
   await bench.getByRole("button", { name: "Refresh history" }).click();
   await expect(bench.getByText(/schema 2 · snapshot 712/)).toBeVisible();
+  const search = bench.getByRole("searchbox", { name: "Search query history" });
+  await search.fill("missing");
+  await expect(bench.getByText(/No matching runs/)).toBeVisible();
+  await search.fill("712");
+  await expect(bench.getByText("1 run", { exact: true })).toBeVisible();
+  await search.clear();
+  await expect(bench.getByText("2 runs")).toBeVisible();
+  await bench.getByRole("button", { name: "This commit" }).click();
+  await expect(bench.getByText("1 run", { exact: true })).toBeVisible();
+  await expect(
+    bench.getByRole("button", { name: "View result" }),
+  ).toBeVisible();
+  expect(lists).toBe(2);
   expect(downloads).toBe(0);
   await bench.getByRole("button", { name: "View result" }).click();
   await expect(
@@ -1088,6 +1420,10 @@ test("overview searches wide schemas without starting compute or file reads", as
   await search.fill("LONG");
   await expect(page.getByRole("row", { name: /event_field_0/ })).toBeVisible();
   await search.fill("order reference");
+  await page.getByRole("tab", { name: "Preview" }).click();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await expect(search).toHaveValue("order reference");
+  await expect(page.getByText("1 of 85 columns")).toBeVisible();
   await expect(page.getByRole("row", { name: /event_field_84/ })).toBeVisible();
   await search.fill("absent");
   await expect(page.getByText("No matching columns.")).toBeVisible();
@@ -1113,6 +1449,92 @@ test("overview searches wide schemas without starting compute or file reads", as
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(375);
   expect(unexpected).toEqual([]);
+});
+
+test("schema selections open a pinned SQL draft without running or replacing edits", async ({
+  page,
+}) => {
+  await mockSnapshots(
+    page,
+    {
+      fields: [
+        ...previewSchema.fields,
+        { id: 4, name: 'order "name"', type: "string", required: false },
+      ],
+    },
+    true,
+  );
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (/\/tables\/(query|rows)$/.test(path)) requests.push(path);
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&snapshot=9007199254740995",
+  );
+  await page.getByRole("button", { name: "Query columns" }).click();
+  const open = page.getByRole("button", { name: "Open in SQL" });
+  await expect(open).toBeDisabled();
+  await page.getByRole("checkbox", { name: "Select event_id" }).check();
+  await page.getByLabel("Search columns").fill("order");
+  await page.getByRole("checkbox", { name: 'Select order "name"' }).check();
+  await open.click();
+  const editor = page.getByRole("textbox", { name: "SQL query" });
+  await expect(editor).toContainText('SELECT "event_id", "order ""name"""');
+  await expect(
+    page.getByRole("link", { name: "Pinned revision" }),
+  ).toHaveAttribute("href", /snapshot=9007199254740995/);
+  await editor.fill("SELECT 42");
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await page.getByRole("checkbox", { name: 'Select order "name"' }).uncheck();
+  await open.click();
+  await expect(editor).toContainText('SELECT "event_id"');
+  await page.getByRole("button", { name: "Query 1", exact: true }).click();
+  await expect(editor).toHaveText("SELECT 42");
+  expect(requests).toEqual([]);
+});
+
+test("phone layouts keep schema and snapshot values in view", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 812 });
+  await mockSnapshots(page, previewSchema, true);
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  const schema = page.getByRole("table", { name: "Table schema" });
+  await expect(
+    schema.getByRole("columnheader", { name: "Required" }),
+  ).toBeInViewport({ ratio: 1 });
+  await page.getByRole("tab", { name: /History/ }).click();
+  const history = page.getByRole("table", { name: "Snapshots" });
+  await expect(history.getByText("9,007,199,254,740,993")).toBeInViewport({
+    ratio: 1,
+  });
+  await expect(history.getByText("2 GB")).toBeInViewport({ ratio: 1 });
+  await page.getByRole("tab", { name: "Preview" }).click();
+  await expect(
+    page.getByRole("button", { name: "Open rows and SQL" }),
+  ).toBeInViewport({ ratio: 1 });
+  await page.getByRole("tab", { name: "SQL", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Run on server" }),
+  ).toBeInViewport({ ratio: 1 });
+  await expectNoAccessibilityViolations(page);
+  const columns = page.getByRole("button", { name: "Schema", exact: true });
+  await expect(columns).toHaveAttribute("aria-expanded", "false");
+  await columns.click();
+  const editor = page.getByRole("textbox", { name: "SQL query" });
+  await editor.fill("SELECT ");
+  await editor.press("End");
+  await page.getByRole("button", { name: /event_id/ }).click();
+  await expect(editor).toHaveText('SELECT "event_id"');
+
+  await page.getByRole("tab", { name: /History/ }).click();
+  await history
+    .getByRole("link", { name: "View snapshot 9007199254740995" })
+    .click();
+  const records = page.getByRole("row", { name: /Physical records/ });
+  await records.getByRole("cell", { name: "+1" }).scrollIntoViewIfNeeded();
+  await expect(records.getByRole("rowheader")).toBeInViewport({ ratio: 1 });
 });
 
 test("history pins older pages and compares snapshots outside the first page", async ({
@@ -1180,6 +1602,73 @@ test("history pins older pages and compares snapshots outside the first page", a
     page.getByRole("row", { name: /Physical records/ }),
   ).toContainText("+2");
   expect(requests).toBe(2);
+});
+
+test("filters, inspects and copies the sorted sample without rerunning SQL", async ({
+  page,
+  context,
+}) => {
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  let runs = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      runs++;
+      return route.fulfill({
+        contentType: "application/vnd.apache.arrow.stream",
+        headers: {
+          "X-Crab-Commit": lifecycle.head,
+          "X-Crab-Table-Inputs": JSON.stringify([
+            { alias: "data", uuid: "table", schema: 1, snapshot: "712", scan },
+          ]),
+        },
+        body: Buffer.from(
+          tableToIPC(
+            tableFromArrays({
+              event_id: BigInt64Array.from([9007199254740993n, 2n, 3n, 4n]),
+              payload: ["a,b", "a,b", null, "a,bc"],
+            }),
+          ),
+        ),
+      });
+    },
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=preview",
+  );
+  await page.getByRole("button", { name: "Preview on server" }).click();
+  const sample = page.getByRole("region", { name: "Server preview" });
+  await sample.getByRole("combobox", { name: "Filter column" }).click();
+  await page.getByRole("option", { name: "payload" }).click();
+  const mode = sample.getByRole("combobox", { name: "Match values" });
+  await mode.click();
+  await page.getByRole("option", { name: "Is null", exact: true }).click();
+  await expect(sample.getByRole("cell", { name: "NULL" })).toBeVisible();
+  await expect(sample.getByText(/1 of 4 loaded/)).toBeVisible();
+  await mode.click();
+  await page.getByRole("option", { name: "Equals" }).click();
+  await sample.getByLabel("Search rows").fill("a,b");
+  await sample.getByRole("button", { name: "event_id" }).click();
+  await expect(sample.getByText(/2 of 4 loaded/)).toBeVisible();
+  const inspect = sample.getByRole("button", { name: "Inspect row 2" });
+  await inspect.click();
+  const dialog = page.getByRole("dialog", { name: "Row 2" });
+  await expect(dialog).toContainText("9007199254740993");
+  await expectNoAccessibilityViolations(page);
+  await page.keyboard.press("Escape");
+  await expect(inspect).toBeFocused();
+  await sample.getByRole("button", { name: "Copy CSV" }).click();
+  await expect(sample.getByRole("button", { name: "Copied" })).toBeVisible();
+  expect(
+    (await page.evaluate(() => navigator.clipboard.readText())).replaceAll(
+      "\r",
+      "",
+    ),
+  ).toBe('event_id,payload\n2,"a,b"\n9007199254740993,"a,b"');
+  expect(runs).toBe(1);
 });
 
 test("server preview is explicit, pinned, searchable and rejects stale results", async ({
@@ -1260,4 +1749,330 @@ test("server preview is explicit, pinned, searchable and rejects stale results",
   await expect(cell).toHaveCount(0);
   expect(previews).toBe(2);
   expect(files).toBe(0);
+});
+
+test("recovers private SQL after reload, traces results and reruns edits with a fresh request", async ({
+  page,
+}) => {
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const table = tableFromArrays({ id: [42] });
+  table.schema.metadata.set(
+    "crab.lineage",
+    JSON.stringify({
+      outputs: [[["data", "event_id"]]],
+      controls: [["data", "payload"]],
+    }),
+  );
+  const inputs = JSON.stringify([
+    { alias: "data", uuid: "events", schema: 1, snapshot: "712", scan },
+  ]);
+  const statements: import("../../src/lib/contracts").IcebergQuery[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      const request = route.request();
+      expect(new URL(request.url()).searchParams.has("recover")).toBe(
+        !statements.length,
+      );
+      statements.push(request.postDataJSON());
+      return route.fulfill({
+        headers: {
+          "X-Crab-Commit": lifecycle.head,
+          "X-Crab-Table-Inputs": inputs,
+        },
+        body: Buffer.from(tableToIPC(table)),
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/queries"),
+    (route) => {
+      expect(
+        new URL(route.request().url()).searchParams.get("statements"),
+      ).toBe("true");
+      return route.fulfill({
+        json: [
+          {
+            id: "recovered",
+            commit: lifecycle.head,
+            started_ms: 1,
+            finished_ms: 5,
+            background: false,
+            state: "completed",
+            statement: statements[0],
+            inputs,
+            result_bytes: 30,
+          },
+          {
+            id: "previous",
+            commit: "a".repeat(40),
+            started_ms: 1,
+            finished_ms: 5,
+            state: "failed",
+            statement: statements[0],
+          },
+        ],
+      });
+    },
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=sql",
+  );
+  const editor = page.getByRole("textbox", { name: "SQL query" });
+  const sql = "SELECT event_id AS id FROM data WHERE payload IS NOT NULL";
+  await editor.fill(sql);
+  const run = page.getByRole("button", { name: "Run on server" });
+  await run.click();
+  await page.getByText(/Column lineage/).click();
+  await expect(
+    page.getByRole("code").filter({ hasText: "analytics.events.event_id" }),
+  ).toBeVisible();
+  await page.reload();
+  await page.getByText(/Query history/).click();
+  await page
+    .getByRole("searchbox", { name: "Search query history" })
+    .fill("payload");
+  const href = await page
+    .getByRole("link", { name: "Open original revision" })
+    .getAttribute("href");
+  expect(href).toContain("recover=previous");
+  expect(href).not.toContain("SELECT");
+  await page.getByRole("button", { name: "Reopen", exact: true }).click();
+  await expect(editor).toContainText(sql);
+  expect(statements).toHaveLength(1);
+  await editor.fill(sql + " LIMIT 1");
+  await page
+    .getByRole("checkbox", { name: "Keep SQL in my private server history" })
+    .uncheck();
+  await run.click();
+  await expect(page.getByRole("cell", { name: "42" })).toBeVisible();
+  expect(statements[1]).toMatchObject({
+    rev: lifecycle.head,
+    sql: sql + " LIMIT 1",
+    inputs: statements[0].inputs,
+  });
+  expect(statements[1].request_id).not.toBe(statements[0].request_id);
+  await page.getByRole("button", { name: "Query 1", exact: true }).click();
+  await expect(editor).toContainText("LIMIT 100");
+});
+
+test("profiles a pinned column only on request and resets when changing fields", async ({
+  page,
+}) => {
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const queries: string[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      const { sql, inputs, rev } = route.request().postDataJSON();
+      expect(rev).toBe(lifecycle.head);
+      expect(inputs[0].snapshot).toBe("9007199254740995");
+      queries.push(sql);
+      const dataset =
+        queries.length === 1
+          ? tableFromArrays({
+              total_rows: [5],
+              present_rows: [4],
+              distinct_values: [2],
+              low_value: ["A"],
+              high_value: ["B"],
+            })
+          : tableFromArrays({ field_value: ["A", "B"], frequency: [3, 1] });
+      return route.fulfill({
+        headers: {
+          "X-Crab-Commit": lifecycle.head,
+          "X-Crab-Table-Inputs": JSON.stringify([
+            {
+              alias: "data",
+              uuid: "events",
+              schema: 1,
+              snapshot: "9007199254740995",
+              scan,
+            },
+          ]),
+        },
+        body: Buffer.from(tableToIPC(dataset)),
+      });
+    },
+  );
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=profile&snapshot=9007199254740995",
+  );
+  const column = page.getByLabel("Column to profile");
+  await column.selectOption("payload");
+  expect(queries).toHaveLength(0);
+  await page.getByRole("button", { name: "Profile column" }).click();
+  await expect(page.getByText("80% populated")).toBeVisible();
+  expect(queries[0]).toContain('count(DISTINCT "payload")');
+  expect(queries[1]).toContain('GROUP BY "payload"');
+  await expectNoAccessibilityViolations(page);
+  await column.selectOption("quota");
+  await expect(page.getByText("80% populated")).toHaveCount(0);
+  expect(queries).toHaveLength(2);
+});
+
+test("team dashboard requires review, checks bindings and runs selected Git queries", async ({
+  page,
+}) => {
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const panels = [
+    { name: "Events", sql: "SELECT event_id FROM data LIMIT 1", view: "table" },
+    { name: "Totals", sql: "SELECT count(*) AS n FROM data", view: "table" },
+  ];
+  const dashboard = "queries/Report.dashboard.json";
+  const path = "queries/Events.sql";
+  const different = "queries/Other.dashboard.json";
+  const hex = (name: string) => Buffer.from(name).toString("hex");
+  const runs: string[] = [];
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/tree") &&
+      url.searchParams.get("path_hex") === hex("queries"),
+    (route) =>
+      route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          items: [dashboard, path, different].map((path) => ({
+            path,
+            path_hex: hex(path),
+            kind: "Blob",
+          })),
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/file-preview"),
+    (route) => {
+      const id = new URL(route.request().url()).searchParams.get("path_hex");
+      const text =
+        id === hex(path)
+          ? panels[0].sql
+          : JSON.stringify({
+              version: 1,
+              inputs: [
+                {
+                  alias: "data",
+                  table:
+                    id === hex(different)
+                      ? "analytics.other"
+                      : "analytics.events",
+                  snapshot: null,
+                },
+              ],
+              panels,
+            });
+      return route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          classification: "OrdinaryGit",
+          preview: { state: "inline", text },
+        },
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      runs.push(route.request().postDataJSON().sql);
+      return route.fulfill({
+        headers: {
+          "X-Crab-Commit": lifecycle.head,
+          "X-Crab-Table-Inputs": JSON.stringify([
+            { alias: "data", uuid: "events", schema: 1, snapshot: "712", scan },
+          ]),
+        },
+        body: Buffer.from(tableToIPC(tableFromArrays({ n: [42] }))),
+      });
+    },
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=sql&shared=" +
+      encodeURIComponent(dashboard),
+  );
+  const refresh = page.getByRole("button", { name: "Refresh dashboard" });
+  await expect(refresh).toBeVisible();
+  expect(runs).toHaveLength(0);
+  await refresh.click();
+  await expect(page.getByRole("cell", { name: "42" })).toHaveCount(2);
+  expect(runs).toEqual(panels.map((p) => p.sql));
+  await page.getByRole("button", { name: "Other", exact: true }).click();
+  await expect(page.getByText(/different tables or snapshots/)).toBeVisible();
+  await expect(refresh).toHaveCount(0);
+  await page.getByRole("button", { name: "Events.sql" }).click();
+  await page.getByRole("button", { name: "Open in new tab" }).click();
+  await expect(page.getByRole("textbox", { name: "SQL query" })).toContainText(
+    panels[0].sql,
+  );
+  expect(runs).toHaveLength(2);
+});
+
+test("Explain pins the current SQL, rejects stale plans and estimates cost without running", async ({
+  page,
+}) => {
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  let attempts = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    (route) => {
+      const req = route.request();
+      expect(new URL(req.url()).search).toBe("?explain=true");
+      expect(req.postDataJSON()).toMatchObject({
+        sql: "SELECT count(*) FROM data",
+        rev: lifecycle.head,
+      });
+      attempts++;
+      return route.fulfill({
+        json: {
+          commit: attempts === 1 ? "stale" : lifecycle.head,
+          steps: [
+            [0, "AggregateExec"],
+            [1, "StreamingTableExec"],
+          ],
+          inputs: [
+            {
+              alias: "data",
+              snapshot: "712",
+              columns: [],
+              filters: 0,
+              estimate: {
+                rows: "9007199254740993",
+                files: 30,
+                bytes: "500000000000",
+                manifests: 5,
+                selected_manifests: 3,
+              },
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.setViewportSize({ width: 320, height: 812 });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=sql",
+  );
+  const editor = page.getByRole("textbox", { name: "SQL query" });
+  await editor.fill("SELECT count(*) FROM data");
+  await page.getByRole("button", { name: "Explain", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Query plan" });
+  await expect(dialog.getByRole("alert")).toContainText("Plan inputs changed");
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect(dialog.getByText("AggregateExec")).toBeVisible();
+  await expect(dialog.getByText("9,007,199,254,740,993")).toBeVisible();
+  await dialog.getByRole("tab", { name: "Scan cost" }).click();
+  const rate = dialog.getByLabel("USD per TB");
+  await rate.fill("-1");
+  await expect(dialog.getByText("Invalid rate")).toBeVisible();
+  await rate.fill("5");
+  await expect(dialog.getByText("$2.50")).toBeVisible();
+  expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(
+    0,
+  );
+  await dialog.getByRole("button", { name: "Edit SQL" }).click();
+  await expect(editor).toContainText("SELECT count(*) FROM data");
+  expect(attempts).toBe(2);
 });

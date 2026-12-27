@@ -1,0 +1,64 @@
+import { expect, it } from "vitest";
+import { compareSchema } from "./table-diff";
+
+const id = { id: 1, name: "id", type: "long", required: true };
+const label = { id: 2, name: "label", type: "string", required: false };
+const base = { fields: [id, label] };
+
+it("matches renamed fields by ID and splits reused names into a drop and addition", () => {
+  expect(
+    compareSchema(base, {
+      fields: [
+        { ...id, name: "key" },
+        { ...label, id: 3 },
+      ],
+    })?.fields,
+  ).toMatchObject([
+    { id: 1, change: "Modified" },
+    { id: 2, change: "Removed" },
+    { id: 3, change: "Added" },
+  ]);
+});
+
+it.each([
+  { fields: [id, { ...label, doc: "New description" }] },
+  { fields: [id, { ...label, "initial-default": "Other" }] },
+  { fields: [id, { ...label, required: true }] },
+  { fields: [id, label], "identifier-field-ids": [1] },
+  { fields: [{ ...id, type: "int" }, label] },
+])("detects changes to field metadata %#", (schema) => {
+  expect(compareSchema(base, schema)?.counts).toEqual({
+    Added: 0,
+    Removed: 0,
+    Modified: 1,
+    Unchanged: 1,
+  });
+});
+
+it("detects a changed nested field within its parent", () => {
+  const nested = (fields: unknown[]) => ({
+    fields: [{ ...label, type: { type: "struct", fields } }],
+  });
+  expect(
+    compareSchema(nested([id]), nested([{ ...id, name: "new_id" }]))?.counts
+      .Modified,
+  ).toBe(1);
+});
+
+it("ignores shifts from insertion and detects reordering of retained fields", () => {
+  const inserted = { id: 3, name: "code", type: "string", required: false };
+  expect(
+    [
+      compareSchema(base, { fields: [inserted, id, label] }),
+      compareSchema(base, { fields: [inserted, label, id] }),
+    ].map((result) => result?.counts.Modified),
+  ).toEqual([0, 2]);
+});
+
+it.each([
+  null,
+  { fields: [id, id] },
+  { fields: [{ name: "id", type: "int" }] },
+])("rejects unavailable or ambiguous schemas %#", (schema) => {
+  expect(compareSchema(base, schema)).toBeUndefined();
+});

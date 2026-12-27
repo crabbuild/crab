@@ -1,3 +1,14 @@
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { FieldSelect } from "@/components/ui/field-select";
+import { CopyButton } from "@/features/packages/copy-button";
+import { serializeQueryResult } from "./query";
 import { GridCell, useGrid } from "./grid-controls";
 import { formatCount } from "@/lib/format";
 import {
@@ -62,9 +73,14 @@ export function useTableRows(
 ) {
   const grid = useGrid(data?.columns ?? []);
   const [query, setQuery] = useState(initial?.search ?? "");
+  const [column, setColumn] = useState("all");
+  const [match, setMatch] = useState("contains");
+  const checkNull = match === "null" || match === "present";
   const [page, setPage] = useState(0);
   const [sort, setSort] = useState<Sort | undefined>(initial?.sort);
   useEffect(() => {
+    setColumn("all");
+    setMatch("contains");
     setQuery(initial?.search ?? "");
     setPage(0);
     setSort(initial?.sort);
@@ -77,12 +93,34 @@ export function useTableRows(
     );
   }, [data, sort]);
   // Only the grid paginates. Charts and downloads consume every matching row.
-  const filtered = useMemo(
-    () => matchingRows(ordered, query),
-    [ordered, query],
-  );
+  const term = (match === "equals" ? query : query.trim()).toLocaleLowerCase();
+  const filtered = useMemo(() => {
+    if (column === "all") return matchingRows(ordered, query);
+    function matches(value: unknown) {
+      if (match === "null") return value == null;
+      if (match === "present") return value != null;
+      if (value == null) return false;
+      const text = displayCell(value).toLocaleLowerCase();
+      return match === "equals" ? text === term : text.includes(term);
+    }
+    return term || checkNull
+      ? ordered.filter((row) => matches(row[Number(column)]))
+      : ordered;
+  }, [ordered, query, term, checkNull, column, match]);
   return {
     grid,
+    column,
+    setColumn,
+    match,
+    setMatch,
+    checkNull,
+    reset() {
+      setQuery("");
+      setColumn("all");
+      setMatch("contains");
+      setPage(0);
+      setSort(undefined);
+    },
     query,
     setQuery(value: string) {
       setQuery(value);
@@ -94,15 +132,30 @@ export function useTableRows(
     setPage,
     ordered,
     filtered,
-    searching: !!query.trim(),
+    searching: !!term || checkNull,
   };
 }
 
 export type TableRows = ReturnType<typeof useTableRows>;
 
-export function DataTable({ data, name }: { data: TableData; name: string }) {
+export function DataTable({
+  data,
+  name,
+  tableTools,
+}: {
+  tableTools?: boolean;
+  data: TableData;
+  name: string;
+}) {
   const state = useTableRows(data);
-  return <DataExplorer data={data} name={name} state={state} />;
+  return (
+    <DataExplorer
+      tableTools={tableTools}
+      data={data}
+      name={name}
+      state={state}
+    />
+  );
 }
 
 export function DataExplorer({
@@ -111,14 +164,29 @@ export function DataExplorer({
   state,
   children,
   server,
+  tableTools,
 }: {
+  tableTools?: boolean;
   server?: boolean;
   data: TableData;
   name: string;
   state: TableRows;
   children?: ReactNode;
 }) {
-  const { query, setQuery, filtered, searching } = state;
+  const {
+    query,
+    setQuery,
+    filtered,
+    searching,
+    column,
+    setColumn,
+    match,
+    setMatch,
+    checkNull,
+    setPage,
+    sort,
+    reset,
+  } = state;
   const search = useRef<HTMLInputElement>(null);
   if (!data.columns.length)
     return (
@@ -128,37 +196,86 @@ export function DataExplorer({
     );
   return (
     <section className="data-explorer" aria-label={`${name} data explorer`}>
-      <header className="data-explorer-toolbar" data-searching={searching}>
-        <InputGroup className="data-search">
-          <InputGroupInput
-            ref={search}
-            aria-label="Search rows"
-            type="search"
-            value={query}
-            placeholder="Search loaded rows"
-            onChange={(event) => setQuery(event.target.value)}
-          />
-          <InputGroupAddon>
-            <SearchIcon aria-hidden="true" />
-          </InputGroupAddon>
-          {query && (
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton
-                size="icon-xs"
-                aria-label="Clear search"
-                onClick={() => {
-                  setQuery("");
-                  search.current?.focus();
+      <header
+        className="data-explorer-toolbar"
+        data-table-tools={tableTools}
+        data-searching={searching}
+      >
+        {tableTools && (
+          <>
+            <FieldSelect
+              label="Filter column"
+              className="max-w-48"
+              options={[
+                { value: "all", label: "All columns" },
+                ...data.columns.map((label, index) => ({
+                  value: String(index),
+                  label,
+                })),
+              ]}
+              value={column}
+              onValueChange={(value) => {
+                setColumn(value);
+                if (value === "all") setMatch("contains");
+                setPage(0);
+              }}
+            />
+            {column !== "all" && (
+              <FieldSelect
+                label="Match values"
+                options={{
+                  contains: "Contains",
+                  equals: "Equals",
+                  null: "Is null",
+                  present: "Is not null",
                 }}
-              >
-                <XIcon />
-              </InputGroupButton>
+                value={match}
+                onValueChange={(value) => {
+                  setMatch(value);
+                  setPage(0);
+                }}
+              />
+            )}
+          </>
+        )}
+        {!checkNull && (
+          <InputGroup className="data-search">
+            <InputGroupInput
+              ref={search}
+              aria-label="Search rows"
+              type="search"
+              value={query}
+              placeholder="Search loaded rows"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <InputGroupAddon>
+              <SearchIcon aria-hidden="true" />
             </InputGroupAddon>
-          )}
-        </InputGroup>
+            {query && (
+              <InputGroupAddon align="inline-end">
+                <InputGroupButton
+                  size="icon-xs"
+                  aria-label="Clear search"
+                  onClick={() => {
+                    setQuery("");
+                    search.current?.focus();
+                  }}
+                >
+                  <XIcon />
+                </InputGroupButton>
+              </InputGroupAddon>
+            )}
+          </InputGroup>
+        )}
+        {tableTools && (sort || query || column !== "all") && (
+          <Button size="sm" variant="ghost" onClick={reset}>
+            Reset
+          </Button>
+        )}
         <div className="grid-summary flex flex-wrap items-center justify-between gap-2">
           <span className="muted text-sm tabular-nums" role="status">
-            {searching && `${filtered.length.toLocaleString()} matching · `}
+            {searching &&
+              `${filtered.length.toLocaleString()} ${tableTools ? "of" : "matching ·"} `}
             {data.rows.length.toLocaleString()} loaded
             {data.totalRows !== data.rows.length
               ? ` · ${data.totalRows.toLocaleString()} total`
@@ -166,6 +283,15 @@ export function DataExplorer({
             {" · "}
             {formatCount(data.columns.length, "column")}
           </span>
+          {tableTools && filtered.length > 0 && (
+            <CopyButton
+              size="sm"
+              label="Copy CSV"
+              value={() =>
+                serializeQueryResult({ ...data, rows: filtered }, "csv")
+              }
+            />
+          )}
           {!children && state.grid.tools}
         </div>
       </header>
@@ -175,7 +301,13 @@ export function DataExplorer({
         </p>
       ) : (
         (children ?? (
-          <TableGrid data={data} name={name} state={state} server={server} />
+          <TableGrid
+            tableTools={tableTools}
+            data={data}
+            name={name}
+            state={state}
+            server={server}
+          />
         ))
       )}
     </section>
@@ -183,6 +315,7 @@ export function DataExplorer({
 }
 
 function TableGrid({
+  tableTools,
   server,
   data,
   name,
@@ -191,6 +324,7 @@ function TableGrid({
   data: TableData;
   name: string;
   state: TableRows;
+  tableTools?: boolean;
   server?: boolean;
 }) {
   const { grid, sort, setSort, page, setPage, filtered, searching, query } =
@@ -201,7 +335,7 @@ function TableGrid({
   // The grid stays mounted across pages. Reset only its vertical position.
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0;
-  }, [current, data, query, sort]);
+  }, [current, data, query, sort, state.column, state.match]);
   const start = current * PAGE_SIZE;
   const rows = filtered.slice(start, start + PAGE_SIZE);
   const summary =
@@ -270,7 +404,15 @@ function TableGrid({
             {rows.map((row, rowIndex) => (
               <tr key={start + rowIndex}>
                 <th className="data-row-number" scope="row">
-                  {start + rowIndex + 1}
+                  {tableTools ? (
+                    <RowDetails
+                      columns={data.columns}
+                      row={row}
+                      number={start + rowIndex + 1}
+                    />
+                  ) : (
+                    start + rowIndex + 1
+                  )}
                 </th>
                 {grid.indices.map((i, pos) => (
                   <GridCell
@@ -279,11 +421,13 @@ function TableGrid({
                     style={grid.style(i)}
                     value={row[i]}
                     text={
-                      server &&
-                      typeof row[i] === "number" &&
-                      Number.isInteger(row[i])
-                        ? row[i].toLocaleString()
-                        : undefined
+                      tableTools && row[i] == null
+                        ? "NULL"
+                        : server &&
+                            typeof row[i] === "number" &&
+                            Number.isInteger(row[i])
+                          ? row[i].toLocaleString()
+                          : undefined
                     }
                   />
                 ))}
@@ -317,5 +461,70 @@ function TableGrid({
         )}
       </footer>
     </>
+  );
+}
+
+function RowDetails({
+  columns,
+  row,
+  number,
+}: {
+  columns: string[];
+  row: unknown[];
+  number: number;
+}) {
+  return (
+    <Dialog>
+      <DialogTrigger asChild>
+        <Button
+          variant="ghost"
+          size="xs"
+          className="font-mono text-info"
+          aria-label={`Inspect row ${number}`}
+        >
+          {number}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="max-h-[90dvh] grid-cols-1 grid-rows-[auto_minmax(0,1fr)] sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle className="text-lg font-semibold">
+            Row {number}
+          </DialogTitle>
+          <DialogDescription className="m-0">
+            {columns.length} {columns.length === 1 ? "column" : "columns"} in
+            the current view
+          </DialogDescription>
+        </DialogHeader>
+        <RowFields columns={columns} row={row} />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RowFields({ columns, row }: { columns: string[]; row: unknown[] }) {
+  return (
+    <dl className="divide-y overflow-auto rounded-md border">
+      {columns.map((name, i) => (
+        <div key={i} className="px-3 py-2 wrap-anywhere">
+          <dt className="text-xs font-medium text-muted-foreground">{name}</dt>
+          <dd className="flex items-start justify-between gap-2 font-mono text-sm whitespace-pre-wrap">
+            {row[i] == null ? (
+              <i className="text-muted-foreground">NULL</i>
+            ) : (
+              <span>{displayCell(row[i])}</span>
+            )}
+            {row[i] != null && (
+              <CopyButton
+                className="-mt-3"
+                variant="ghost"
+                size="icon-sm"
+                label={`Copy ${name}`}
+                value={displayCell(row[i])}
+              />
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }

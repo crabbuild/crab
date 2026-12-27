@@ -13,7 +13,7 @@ export type Input = IcebergSource & { current: string | null };
 
 // The server bounds retry pin retention by UUIDv7 issuance time. Keep the
 // random suffix and RFC variant from Web Crypto, replacing time and version.
-function queryId() {
+export function queryId() {
   const ms = Date.now().toString(16).padStart(12, "0");
   return (
     ms.slice(0, 8) + "-" + ms.slice(8) + "-7" + crypto.randomUUID().slice(15)
@@ -82,7 +82,7 @@ function readInputs(response: Response, commit: string, inputs: Input[]) {
   return actual;
 }
 
-export async function runQuery(
+async function submitQuery(
   repo: Repository,
   csrf: string,
   commit: string,
@@ -90,7 +90,7 @@ export async function runQuery(
   sql: string,
   signal: AbortSignal,
   lifetime: RequestLifetime,
-  background: boolean,
+  options: { background: boolean; recover: boolean } | "explain",
 ) {
   if (new TextEncoder().encode(sql).length > 8192)
     throw new Error("Shorten the query to 8 KiB or less.");
@@ -105,10 +105,13 @@ export async function runQuery(
       snapshot,
     })),
   };
-  const start = performance.now();
+  const { background, recover } =
+    options === "explain" ? { background: false, recover: false } : options;
   const response = await lifetime.fetch(
     endpoint(repo, "tables/query", {
+      explain: options === "explain" ? "true" : undefined,
       background: background ? "true" : undefined,
+      recover: recover ? "true" : undefined,
     }),
     {
       method: "POST",
@@ -122,6 +125,107 @@ export async function runQuery(
     },
   );
   if (!response.ok) throw await failure(response);
+  return response;
+}
+
+export type Plan = {
+  commit: string;
+  steps: [depth: number, operator: string][];
+  inputs: {
+    alias: string;
+    snapshot: string | null;
+    columns: string[];
+    filters: number;
+    estimate: {
+      bytes: string;
+      rows: string;
+      files: number;
+      manifests: number;
+      selected_manifests: number;
+    };
+  }[];
+};
+
+export async function explainQuery(
+  repo: Repository,
+  csrf: string,
+  commit: string,
+  inputs: Input[],
+  sql: string,
+  signal: AbortSignal,
+  lifetime: RequestLifetime,
+) {
+  const response = await submitQuery(
+    repo,
+    csrf,
+    commit,
+    inputs,
+    sql,
+    signal,
+    lifetime,
+    "explain",
+  );
+  const plan: Plan = await lifetime.read(() => response.json());
+  if (
+    plan?.commit !== commit ||
+    !Array.isArray(plan.steps) ||
+    !plan.steps.length ||
+    !plan.steps.every(
+      (step) =>
+        Array.isArray(step) &&
+        Number.isSafeInteger(step[0]) &&
+        step[0] >= 0 &&
+        typeof step[1] === "string",
+    ) ||
+    !Array.isArray(plan.inputs) ||
+    plan.inputs.length !== inputs.length ||
+    !inputs.every(({ alias, snapshot, current }, i) => {
+      const source = plan.inputs[i];
+      const stats = source?.estimate;
+      return (
+        source?.alias === alias &&
+        source.snapshot === (snapshot ?? current) &&
+        Array.isArray(source.columns) &&
+        source.columns.every((c) => typeof c === "string") &&
+        stats &&
+        [stats.bytes, stats.rows].every(
+          (n) => typeof n === "string" && /^\d{1,39}$/.test(n),
+        ) &&
+        [
+          source.filters,
+          stats.files,
+          stats.manifests,
+          stats.selected_manifests,
+        ].every((n) => Number.isSafeInteger(n) && n >= 0)
+      );
+    })
+  )
+    throw new Error("Plan inputs changed or are incomplete. Reload the table.");
+  return plan;
+}
+
+export async function runQuery(
+  repo: Repository,
+  csrf: string,
+  commit: string,
+  inputs: Input[],
+  sql: string,
+  signal: AbortSignal,
+  lifetime: RequestLifetime,
+  background: boolean,
+  recover = false,
+) {
+  const start = performance.now();
+  const response = await submitQuery(
+    repo,
+    csrf,
+    commit,
+    inputs,
+    sql,
+    signal,
+    lifetime,
+    { background, recover },
+  );
   if (background) {
     const receipt = await lifetime.read(() => response.json());
     if (response.status !== 202 || typeof receipt?.id !== "string")
@@ -133,18 +237,30 @@ export async function runQuery(
   const bound = readInputs(response, commit, inputs);
   const bytes = await lifetime.read(() => response.arrayBuffer());
   signal.throwIfAborted();
+  const { data, lineage } = decode(bytes);
   return {
     sql,
-    data: decode(bytes),
+    data,
+    lineage,
     bound,
     elapsed: performance.now() - start,
   };
 }
 
+export type Origin = [alias: string, column: string];
+export type Lineage = { outputs: Origin[][]; controls: Origin[] };
+
 function decode(bytes: ArrayBuffer) {
   const table = tableFromIPC(new Uint8Array(bytes));
   const columns = table.schema.fields.map((field) => field.name);
-  return batchesToTableData(table.batches, columns, table.numRows);
+  const metadata = table.schema.metadata.get("crab.lineage");
+  const lineage: Lineage | undefined = metadata
+    ? JSON.parse(metadata)
+    : undefined;
+  return {
+    data: batchesToTableData(table.batches, columns, table.numRows),
+    lineage,
+  };
 }
 
 export async function resultData(

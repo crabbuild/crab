@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  CheckIcon,
+  GitCommitHorizontalIcon,
+  HistoryIcon,
+  FilePenLineIcon,
+  RotateCwIcon,
+  ExternalLinkIcon,
+} from "lucide-react";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -8,8 +17,9 @@ import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { QueryResults } from "./files/previews/data/results";
-import type { TableData } from "./files/previews/model";
-import { resultData } from "./table-query";
+import { CopyButton } from "@/features/packages/copy-button";
+import { ColumnLineage } from "./table-lineage";
+import { resultData, type Input as Source } from "./table-query";
 
 function sources(run: IcebergRun): IcebergQueryInput[] {
   if (!run.inputs) return [];
@@ -28,15 +38,29 @@ function sources(run: IcebergRun): IcebergQueryInput[] {
 
 export function QueryHistory({
   repo,
+  commit,
   submitted,
+  revision,
+  inputs: current,
+  onOpen,
+  full,
+  recovery,
 }: {
+  revision: number;
+  recovery?: string;
+  inputs: Source[];
+  onOpen: (sql: string) => void;
+  full: boolean;
   repo: Repository;
+  commit: string;
   submitted?: string;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!recovery);
+  const [search, setSearch] = useState(recovery ?? "");
+  const [pinned, setPinned] = useState(false);
   const [selected, setSelected] = useState<string>();
   const [view, setView] = useState<"table" | "chart">("table");
-  const [data, setData] = useState<TableData>();
+  const [data, setData] = useState<Awaited<ReturnType<typeof resultData>>>();
   const [error, setError] = useState<string>();
   const pending = useRef<AbortController | null>(null);
   function clearResult() {
@@ -71,18 +95,20 @@ export function QueryHistory({
   useEffect(() => {
     if (submitted) {
       setOpen(true);
+      setSearch("");
+      setPinned(false);
       clearResult();
     }
   }, [submitted]);
   const history = useRequest<IcebergRun[]>(
-    open ? endpoint(repo, "tables/queries") : null,
+    open ? endpoint(repo, "tables/queries", { statements: "true" }) : null,
     repo.id,
     undefined,
-    { revision: submitted },
+    { revision },
   );
   return (
     <details
-      className="border-b p-3 text-xs"
+      className="min-w-0 border-b px-4 py-3 text-xs max-sm:px-2"
       open={open}
       onToggle={(e) => {
         setOpen(e.currentTarget.open);
@@ -90,17 +116,39 @@ export function QueryHistory({
       }}
     >
       <summary className="cursor-pointer font-medium">
-        Query history · This repository
+        <HistoryIcon className="mx-1 inline size-4 text-info" /> Query history
+        <span className="max-sm:hidden"> · This repository</span>
       </summary>
       {open && (
         <>
-          <div className="my-2 flex flex-wrap items-center gap-2">
-            <p className="mr-auto text-muted-foreground">
-              Your runs from the last 24 repository submissions. Background
-              results up to 64 KiB stay available until the run leaves history.
-            </p>
+          <p className="my-2 text-muted-foreground">
+            Private to you · Last 24 repository submissions · Background results
+            up to 64 KiB. Reopen creates a new tab without running SQL.
+          </p>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <Input
+              type="search"
+              className="mr-auto max-w-md flex-[1_1_16rem]"
+              aria-label="Search query history"
+              placeholder="Search SQL, table or snapshot"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
             <Button
-              size="xs"
+              size="sm"
+              variant={pinned ? "default" : "outline"}
+              aria-pressed={pinned}
+              onClick={() => setPinned(!pinned)}
+            >
+              {pinned ? (
+                <CheckIcon data-icon="inline-start" />
+              ) : (
+                <GitCommitHorizontalIcon data-icon="inline-start" />
+              )}
+              This commit
+            </Button>
+            <Button
+              size="sm"
               variant="outline"
               disabled={history.loading}
               onClick={() => {
@@ -108,17 +156,43 @@ export function QueryHistory({
                 history.retry();
               }}
             >
-              Refresh history
+              <RotateCwIcon data-icon="inline-start" /> Refresh history
             </Button>
           </div>
           <Result state={history}>
-            {(runs) => {
-              if (!runs.length)
+            {(history) => {
+              if (!history.length)
                 return <p>No runs retained for this account.</p>;
-              const entries = runs.map((run) => ({
-                run,
-                inputs: sources(run),
-              }));
+              const term = search.trim().toLowerCase();
+              const entries = history
+                .filter((run) => !pinned || run.commit === commit)
+                .map((run) => ({
+                  run,
+                  inputs: sources(run),
+                }))
+                .filter(
+                  ({ run, inputs }) =>
+                    !term ||
+                    [
+                      run.id,
+                      run.commit,
+                      run.statement?.sql,
+                      ...(run.statement?.inputs.flatMap((source) => [
+                        [...source.namespace, source.table].join("."),
+                        source.snapshot,
+                      ]) ?? []),
+                      run.state.replaceAll("_", " "),
+                      ...inputs.map((input) => input.snapshot),
+                    ].some((value) => value?.toLowerCase().includes(term)),
+                );
+              if (!entries.length)
+                return (
+                  <p role="status">
+                    No matching runs. Clear the search or change the commit
+                    filter.
+                  </p>
+                );
+              const runs = entries.map(({ run }) => run);
               const scans = entries.flatMap((item) => item.inputs);
               const bytes = scans.reduce(
                 (sum, input) => sum + input.scan.read_bytes,
@@ -132,10 +206,12 @@ export function QueryHistory({
               ).length;
               return (
                 <>
-                  <div className="flex flex-wrap gap-4 rounded-md bg-muted p-3 font-medium">
-                    <span>{runs.length} runs</span>
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md bg-muted p-3 font-medium tabular-nums sm:flex sm:flex-wrap">
+                    <span>
+                      {runs.length} {runs.length === 1 ? "run" : "runs"}
+                    </span>
                     <span>{failures} unsuccessful</span>
-                    <span>{formatBytes(bytes)} reported scans</span>
+                    <span>{formatBytes(bytes)} scanned</span>
                     <span>
                       {formatBytes(
                         runs.reduce(
@@ -147,12 +223,17 @@ export function QueryHistory({
                           0,
                         ),
                       )}{" "}
-                      retained results
+                      retained
                     </span>
                   </div>
-                  <ol className="mt-2 max-h-96 divide-y overflow-auto">
+                  {full && (
+                    <p role="status" className="mt-2">
+                      Close a query tab to reopen a statement.
+                    </p>
+                  )}
+                  <ol className="mt-2 max-h-[60dvh] divide-y overflow-auto">
                     {entries.map(({ run, inputs }) => (
-                      <li key={run.id} className="space-y-2 py-2">
+                      <li key={run.id} className="space-y-2 py-3">
                         <div className="flex flex-wrap items-center gap-3">
                           <time>
                             {new Date(run.started_ms).toLocaleString()}
@@ -170,7 +251,12 @@ export function QueryHistory({
                               {run.commit.slice(0, 10)}
                             </Link>
                           )}
-                          <strong>{run.state.replaceAll("_", " ")}</strong>
+                          <strong
+                            className="rounded bg-muted px-2 py-0.5 capitalize data-[state=completed]:text-success-foreground data-[state=failed]:text-destructive"
+                            data-state={run.state}
+                          >
+                            {run.state.replaceAll("_", " ")}
+                          </strong>
                           {run.background && <span>Background</span>}
                           {run.finished_ms !== null && (
                             <span>{run.finished_ms - run.started_ms} ms</span>
@@ -188,6 +274,25 @@ export function QueryHistory({
                             </Button>
                           )}
                         </div>
+                        {run.statement ? (
+                          <Statement
+                            run={run}
+                            statement={run.statement}
+                            repo={repo}
+                            current={current}
+                            commit={commit}
+                            full={full}
+                            onOpen={(sql) => {
+                              setOpen(false);
+                              clearResult();
+                              onOpen(sql);
+                            }}
+                          />
+                        ) : (
+                          <p className="text-muted-foreground">
+                            Statement not retained
+                          </p>
+                        )}
                         {run.state === "result_too_large" && (
                           <p>
                             Reduce the output or run interactively for up to 4
@@ -197,11 +302,11 @@ export function QueryHistory({
                         {inputs.map(
                           ({ uuid, alias, schema, snapshot, scan }) => (
                             <div
-                              className="break-all font-mono text-muted-foreground"
+                              className="font-mono wrap-anywhere text-muted-foreground"
                               key={alias}
                             >
-                              {alias} · {uuid} · schema {schema} · snapshot{" "}
-                              {snapshot ?? "none"} ·{" "}
+                              <span title={uuid}>{alias}</span> · schema{" "}
+                              {schema} · snapshot {snapshot ?? "none"} ·{" "}
                               {formatBytes(scan.read_bytes)} read
                             </div>
                           ),
@@ -210,19 +315,30 @@ export function QueryHistory({
                           (error ? (
                             <p role="alert">{error}</p>
                           ) : (
-                            <QueryResults
-                              data={data}
-                              shortName={run.id}
-                              view={view}
-                              setView={setView}
-                              stats={
-                                <span role="status">
-                                  {data
-                                    ? `${data.rows.length} rows`
-                                    : "Loading result…"}
-                                </span>
-                              }
-                            />
+                            <>
+                              {data?.lineage && (
+                                <ColumnLineage
+                                  columns={data.data.columns}
+                                  lineage={data.lineage}
+                                  sources={run.statement?.inputs}
+                                  bound={inputs}
+                                />
+                              )}
+                              <QueryResults
+                                tableTools
+                                data={data?.data}
+                                shortName={run.id}
+                                view={view}
+                                setView={setView}
+                                stats={
+                                  <span role="status">
+                                    {data
+                                      ? `${data.data.rows.length} ${data.data.rows.length === 1 ? "row" : "rows"}`
+                                      : "Loading result…"}
+                                  </span>
+                                }
+                              />
+                            </>
                           ))}
                       </li>
                     ))}
@@ -234,5 +350,103 @@ export function QueryHistory({
         </>
       )}
     </details>
+  );
+}
+
+function Statement({
+  repo,
+  run,
+  statement,
+  commit,
+  current,
+  full,
+  onOpen,
+}: {
+  repo: Repository;
+  run: IcebergRun;
+  statement: NonNullable<IcebergRun["statement"]>;
+  commit: string;
+  current: Source[];
+  full: boolean;
+  onOpen: (sql: string) => void;
+}) {
+  const [first, second] = statement.inputs;
+  const same =
+    commit === run.commit &&
+    current.length === statement.inputs.length &&
+    current.every((source, i) => {
+      const original = statement.inputs[i];
+      return (
+        source.alias === original.alias &&
+        source.namespace.join(".") === original.namespace.join(".") &&
+        source.table === original.table &&
+        source.snapshot === original.snapshot
+      );
+    });
+  const pinned =
+    !same &&
+    run.commit &&
+    first?.alias === "data" &&
+    (!second || (second.alias === "other" && second.snapshot === null))
+      ? repoHref(repo, {
+          view: "tables",
+          rev: run.commit,
+          namespace: first.namespace.join("."),
+          table: first.table,
+          snapshot: first.snapshot ?? undefined,
+          other: second
+            ? [...second.namespace, second.table].join(".")
+            : undefined,
+          panel: "sql",
+          recover: run.id,
+        })
+      : undefined;
+  return (
+    <div className="space-y-2">
+      <pre className="max-h-32 overflow-auto rounded-md border bg-muted/40 p-2.5 whitespace-pre-wrap wrap-anywhere">
+        {statement.sql}
+      </pre>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="mr-auto font-mono wrap-anywhere">
+          {statement.inputs
+            .map(
+              (i) =>
+                [...i.namespace, i.table].join(".") +
+                (i.snapshot ? " @ " + i.snapshot : ""),
+            )
+            .join(" + ")}
+        </span>
+        <CopyButton
+          label="Copy statement"
+          size="icon-sm"
+          value={statement.sql}
+        />
+        {pinned ? (
+          <a
+            href={pinned}
+            target="_blank"
+            rel="noopener"
+            className="inline-flex items-center gap-1 font-medium text-info hover:underline"
+          >
+            <ExternalLinkIcon className="size-3.5" />
+            Open original revision
+          </a>
+        ) : same ? (
+          <Button
+            disabled={full}
+            size="sm"
+            variant="outline"
+            onClick={() => onOpen(statement.sql)}
+          >
+            <FilePenLineIcon data-icon="inline-start" />
+            Reopen
+          </Button>
+        ) : (
+          <span className="text-muted-foreground">
+            Copy SQL to adapt these bindings.
+          </span>
+        )}
+      </div>
+    </div>
   );
 }

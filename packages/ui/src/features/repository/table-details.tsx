@@ -1,5 +1,9 @@
 import {
+  ChartNoAxesColumnIcon,
+  CheckIcon,
   Columns3Icon,
+  FileJsonIcon,
+  GitCompareArrowsIcon,
   HistoryIcon,
   Rows3Icon,
   SearchIcon,
@@ -11,6 +15,7 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   InputGroup,
   InputGroupInput,
@@ -18,7 +23,7 @@ import {
 } from "@/components/ui/input-group";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CopyButton } from "@/features/packages/copy-button";
-import { endpoint, navigate, useRequest } from "@/lib/api";
+import { endpoint, navigate, useRequest, type Refs } from "@/lib/api";
 import type {
   IcebergBrowserView,
   IcebergTableView,
@@ -29,14 +34,19 @@ import { repoHref } from "@/lib/repository-route";
 import { TableRows, topLevelColumns, type TableSource } from "./table-rows";
 
 const ServerSQL = lazy(() => import("./table-workbench"));
+const ColumnProfile = lazy(() => import("./table-profile"));
+const Compare = lazy(() => import("./table-compare"));
 const panels = [
   ["overview", "Overview", Columns3Icon],
   ["preview", "Preview", Rows3Icon],
   ["sql", "SQL", SquareTerminalIcon],
+  ["profile", "Profile", ChartNoAxesColumnIcon],
+  ["compare", "Compare", GitCompareArrowsIcon],
   ["history", "History", HistoryIcon],
 ] as const;
 
 type Props = TableSource & {
+  refs: Refs;
   url: URL;
   detail: IcebergTableView;
   actions: ReactNode;
@@ -58,11 +68,13 @@ export function TableDetails(props: Props) {
     snapshot,
   } = props;
   const other = url.searchParams.get("other") ?? undefined;
+  const available = panels.filter(([key]) => canCompute || key !== "profile");
   const requested = url.searchParams.get("panel");
   const panel =
-    panels.find(([key]) => key === requested)?.[0] ??
+    available.find(([key]) => key === requested)?.[0] ??
     (other ? "sql" : "overview");
   const schema = useMemo(() => topLevelColumns(detail.schema), [detail.schema]);
+  const [projection, setProjection] = useState<string[]>();
   const snapshotLink = (id?: string) =>
     repoHref(repo, {
       view: "tables",
@@ -84,18 +96,21 @@ export function TableDetails(props: Props) {
   }
   return (
     <article className="min-w-0 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="flex min-w-0 items-center gap-2 break-all text-xl font-semibold tracking-tight">
-            <Table2Icon className="size-5 shrink-0 text-info" />
-            {detail.name}
-          </h2>
-          <CopyButton
-            value={detail.name}
-            label="Copy table name"
-            variant="ghost"
-            size="icon-xs"
-          />
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <div className="flex min-w-0 items-start gap-1.5">
+            <h2 className="flex min-w-0 items-start gap-2 text-lg leading-8 font-semibold tracking-tight wrap-anywhere sm:text-xl/8">
+              <Table2Icon className="mt-1.5 hidden size-5 shrink-0 text-info sm:block" />
+              <span>{detail.name}</span>
+            </h2>
+            <CopyButton
+              className="mt-1"
+              value={detail.name}
+              label="Copy table name"
+              variant="ghost"
+              size="icon-xs"
+            />
+          </div>
           <Badge variant="info">Iceberg v{detail.format_version}</Badge>
         </div>
         {actions}
@@ -114,20 +129,28 @@ export function TableDetails(props: Props) {
         value={panel}
         onValueChange={selectPanel}
         activationMode="manual"
-        className="min-w-0 gap-3"
+        className="min-w-0 gap-4"
       >
         <div className="overflow-x-auto border-b pb-0.5">
-          <TabsList variant="line" aria-label="Table views">
-            {panels.map(([key, label, Icon]) => (
+          <TabsList
+            variant="line"
+            aria-label="Table views"
+            className={
+              canCompute
+                ? "flex max-sm:grid max-sm:w-full max-sm:grid-cols-3 max-sm:group-data-[orientation=horizontal]/tabs:h-auto sm:group-data-[orientation=horizontal]/tabs:h-10"
+                : "flex group-data-[orientation=horizontal]/tabs:h-10 max-sm:w-full"
+            }
+          >
+            {available.map(([key, label, Icon]) => (
               <TabsTrigger
                 key={key}
                 value={key}
-                className="sm:px-3 after:bg-info"
+                className="px-1 after:bg-info max-sm:min-h-9 max-sm:flex-auto max-sm:text-xs sm:px-3"
               >
                 <Icon className="hidden sm:block" />
                 {label}
                 {key === "history" && (
-                  <span className="text-xs tabular-nums text-muted-foreground">
+                  <span className="rounded-full bg-secondary px-1.5 text-xs tabular-nums text-muted-foreground max-sm:sr-only">
                     {detail.snapshot_count}
                   </span>
                 )}
@@ -135,19 +158,27 @@ export function TableDetails(props: Props) {
             ))}
           </TabsList>
         </div>
-        <TabsContent value="overview" className="min-w-0">
-          <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
+        <Workspace value="overview" active={panel === "overview"}>
+          <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_21rem]">
             <Columns
               detail={detail}
               schema={schema}
               historical={snapshot !== undefined}
+              onQuery={
+                canCompute
+                  ? (fields) => {
+                      setProjection([...fields]);
+                      selectPanel("sql");
+                    }
+                  : undefined
+              }
             />
             <aside
               aria-label="Table details"
-              className="min-w-0 space-y-4 rounded-lg border bg-muted/50 p-4"
+              className="flex min-w-0 flex-col gap-4 rounded-lg border bg-card p-4"
             >
-              <h3 className="font-semibold">Table details</h3>
-              <dl className="space-y-3 text-sm">
+              <h3 className="m-0 font-semibold">Table details</h3>
+              <dl className="space-y-4 text-sm">
                 <div className="flex justify-between gap-2">
                   <dt className="text-muted-foreground">Schema ID</dt>
                   <dd className="font-mono">{detail.schema_id}</dd>
@@ -158,7 +189,7 @@ export function TableDetails(props: Props) {
                       ? "Current snapshot"
                       : "Selected snapshot"}
                   </dt>
-                  <dd className="mt-1 flex items-center justify-between gap-2 break-all font-mono">
+                  <dd className="flex items-center justify-between gap-2 break-all font-mono text-[length:var(--text-caption)]">
                     {selected ? (
                       <>
                         {selected.id}
@@ -174,24 +205,22 @@ export function TableDetails(props: Props) {
                     )}
                   </dd>
                   {selected && (
-                    <dd className="mt-1 break-words text-xs text-muted-foreground">
+                    <dd className="wrap-anywhere text-xs text-muted-foreground">
                       {selected.operation} ·{" "}
                       {new Date(selected.timestamp_ms).toLocaleString()}
                     </dd>
                   )}
                 </div>
                 <div>
-                  <dt className="flex items-center justify-between gap-2 text-muted-foreground">
-                    Storage location
+                  <dt className="text-muted-foreground">Storage location</dt>
+                  <dd className="mt-1 flex items-start justify-between gap-2">
+                    <code className="break-all">{detail.location}</code>
                     <CopyButton
                       value={detail.location}
                       label="Copy storage location"
                       size="icon-xs"
                       variant="ghost"
                     />
-                  </dt>
-                  <dd className="break-all font-mono text-xs">
-                    {detail.location}
                   </dd>
                 </div>
               </dl>
@@ -205,7 +234,7 @@ export function TableDetails(props: Props) {
               <SnapshotStats snapshot={selected} current={current} />
             </div>
           )}
-        </TabsContent>
+        </Workspace>
         <Workspace value="preview" active={panel === "preview"}>
           <TableRows {...props} />
         </Workspace>
@@ -217,6 +246,9 @@ export function TableDetails(props: Props) {
                 schema={schema}
                 reference={reference}
                 other={other}
+                recovery={url.searchParams.get("recover") ?? undefined}
+                shared={url.searchParams.get("shared") ?? undefined}
+                projection={projection}
               />
             </Suspense>
           ) : (
@@ -227,6 +259,18 @@ export function TableDetails(props: Props) {
             </p>
           )}
         </Workspace>
+        {canCompute && (
+          <Workspace value="profile" active={panel === "profile"}>
+            <Suspense fallback={<p role="status">Loading profiler…</p>}>
+              <ColumnProfile {...props} schema={schema} />
+            </Suspense>
+          </Workspace>
+        )}
+        <TabsContent value="compare" className="min-w-0">
+          <Suspense fallback={<p role="status">Loading comparison…</p>}>
+            <Compare {...props} />
+          </Suspense>
+        </TabsContent>
         <TabsContent value="history" className="min-w-0">
           <History {...props} snapshotLink={snapshotLink} />
         </TabsContent>
@@ -235,8 +279,8 @@ export function TableDetails(props: Props) {
   );
 }
 
-// Keep editors and loaded rows alive across panel changes, without starting
-// a SQL bundle or a secondary input lookup until the panel is first opened.
+// Preserve schema filters, editors and rows across panel changes. Mounting SQL
+// early would load its bundle and look up secondary inputs before first use.
 function Workspace({
   value,
   active,
@@ -264,11 +308,14 @@ function Columns({
   detail,
   schema,
   historical,
+  onQuery,
 }: {
   detail: IcebergTableView;
   schema: ReturnType<typeof topLevelColumns>;
   historical: boolean;
+  onQuery?: (fields: string[]) => void;
 }) {
+  const [fields, setFields] = useState<string[]>();
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const term = query.trim().toLowerCase();
@@ -286,23 +333,33 @@ function Columns({
   return (
     <section className="min-w-0 space-y-3">
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-semibold">
+        <h3 className="m-0 font-semibold">
           {historical ? "Snapshot schema" : "Current schema"}{" "}
           {detail.schema != null && (
-            <span className="ml-1 text-xs font-normal text-muted-foreground">
+            <span
+              role="status"
+              className="ml-1 rounded-full bg-secondary px-2 py-0.5 text-xs font-medium tabular-nums text-muted-foreground"
+            >
+              {term && `${matches.length} of `}
               {schema.length} {schema.length === 1 ? "column" : "columns"}
             </span>
           )}
         </h3>
+        {onQuery && schema.length > 0 && !fields && (
+          <Button size="sm" variant="outline" onClick={() => setFields([])}>
+            <SquareTerminalIcon data-icon="inline-start" />
+            Query columns
+          </Button>
+        )}
         {schema.length > 0 && (
-          <InputGroup className="sm:max-w-64">
+          <InputGroup className="sm:ml-auto sm:max-w-64">
             <InputGroupAddon>
               <SearchIcon />
             </InputGroupAddon>
             <InputGroupInput
               aria-label="Search columns"
               type="search"
-              placeholder="Search columns and types"
+              placeholder="Name, type or description"
               value={query}
               onChange={(e) => {
                 setQuery(e.currentTarget.value);
@@ -312,6 +369,30 @@ function Columns({
           </InputGroup>
         )}
       </header>
+      {onQuery && fields && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2 text-xs">
+          <span role="status" className="mr-auto font-medium">
+            {fields.length
+              ? `${fields.length} selected`
+              : "Select columns below"}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setFields(undefined)}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            disabled={!fields.length}
+            onClick={() => onQuery(fields)}
+          >
+            <SquareTerminalIcon data-icon="inline-start" />
+            Open in SQL
+          </Button>
+        </div>
+      )}
       {detail.schema == null ? (
         <p className="text-muted-foreground">
           Schema exceeds the preview limit. Use Connect to inspect it in an
@@ -321,39 +402,64 @@ function Columns({
         <>
           {matches.length ? (
             <div
-              key={page}
+              key={`${page}:${term}`}
               data-tab-scroll="schema"
-              className="max-h-[60vh] overflow-auto rounded-lg border max-sm:[&_tr>*]:px-1.5"
+              className="max-h-[60vh] scroll-pt-9 overflow-auto rounded-lg border max-sm:[&_tr>*]:px-1.5"
             >
-              <table className="w-full text-left text-sm">
+              <table
+                aria-label="Table schema"
+                className="w-full text-left text-sm"
+              >
                 <thead className="sticky top-0 z-10 bg-muted text-xs text-muted-foreground">
-                  <tr>
-                    {["Field ID", "Column", "Type", "Required"].map((label) => (
-                      <th
-                        key={label}
-                        scope="col"
-                        className="whitespace-nowrap px-3 py-2 font-medium"
-                      >
-                        {label}
-                      </th>
-                    ))}
+                  <tr className="whitespace-nowrap [&_th]:px-3 [&_th]:py-2.5 [&_th]:font-medium">
+                    <th scope="col">
+                      <span className="max-sm:sr-only">Field </span>ID
+                    </th>
+                    <th scope="col">Column</th>
+                    <th scope="col">Type</th>
+                    <th scope="col" className="text-center">
+                      <span className="max-sm:sr-only">Required</span>
+                      <span aria-hidden="true" className="sm:hidden">
+                        Req.
+                      </span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y">
                   {matches.slice(start, start + size).map((column) => (
-                    <tr key={column.name} className="hover:bg-muted">
-                      <td className="px-3 py-2 sm:w-16 text-xs tabular-nums text-muted-foreground">
+                    <tr
+                      key={column.name}
+                      className="group align-top hover:bg-muted focus-within:bg-muted"
+                    >
+                      <td className="w-px px-3 py-2 text-xs leading-6 tabular-nums text-muted-foreground">
                         {column.id ?? "—"}
                       </td>
                       <th
                         scope="row"
-                        className="min-w-28 px-3 py-2 font-normal sm:min-w-36"
+                        className="min-w-24 px-3 py-2 font-normal wrap-anywhere sm:min-w-36"
                       >
-                        <div className="flex items-center gap-2">
-                          <code className="font-medium max-sm:break-all sm:whitespace-nowrap">
+                        <div className="flex items-center gap-1">
+                          {fields && (
+                            <Checkbox
+                              className="mr-2"
+                              aria-label={`Select ${column.name}`}
+                              checked={fields.includes(column.name)}
+                              onCheckedChange={(checked) =>
+                                setFields(
+                                  checked
+                                    ? [...fields, column.name]
+                                    : fields.filter(
+                                        (name) => name !== column.name,
+                                      ),
+                                )
+                              }
+                            />
+                          )}
+                          <code className="font-medium sm:text-[length:var(--text-caption)] sm:whitespace-nowrap">
                             {column.name}
                           </code>
                           <CopyButton
+                            className="text-muted-foreground pointer-fine:opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                             size="icon-xs"
                             variant="ghost"
                             label={"Copy column " + column.name}
@@ -361,16 +467,33 @@ function Columns({
                           />
                         </div>
                         {column.doc && (
-                          <p className="break-words text-xs text-muted-foreground">
+                          <p className="m-0 text-xs text-muted-foreground group-has-[[role=checkbox]]:pl-7">
                             {column.doc}
                           </p>
                         )}
                       </th>
-                      <td className="px-3 py-2 font-mono text-xs">
-                        {column.type}
+                      <td className="px-3 py-2 font-mono text-xs leading-6">
+                        <span className="sm:rounded sm:bg-secondary sm:px-1.5 sm:py-0.5">
+                          {column.type}
+                        </span>
                       </td>
-                      <td className="sm:w-24 px-3 py-2">
-                        {column.required ? "Yes" : "No"}
+                      <td className="w-px px-3 py-2 text-center leading-6">
+                        <span className="sr-only">
+                          {column.required ? "Yes" : "No"}
+                        </span>
+                        {column.required ? (
+                          <CheckIcon
+                            aria-hidden="true"
+                            className="inline size-4"
+                          />
+                        ) : (
+                          <span
+                            aria-hidden="true"
+                            className="text-muted-foreground"
+                          >
+                            —
+                          </span>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -410,19 +533,14 @@ function Columns({
             </div>
           )}
           <details>
-            <summary className="cursor-pointer text-sm text-muted-foreground">
-              Schema JSON
+            <summary className="w-fit cursor-pointer text-sm text-muted-foreground hover:text-foreground">
+              <FileJsonIcon className="mr-1 inline size-4" /> Schema JSON
             </summary>
-            <div className="relative mt-2">
-              <CopyButton
-                className="absolute top-2 right-2"
-                label="Copy schema JSON"
-                size="icon-sm"
-                value={json}
-              />
-              <pre className="max-h-80 overflow-auto rounded-md border p-3 text-xs">
-                {json}
-              </pre>
+            <div className="mt-2 overflow-hidden rounded-md border">
+              <div className="flex justify-end border-b bg-muted p-1">
+                <CopyButton label="Copy schema JSON" size="xs" value={json} />
+              </div>
+              <pre className="max-h-80 overflow-auto p-3 text-xs">{json}</pre>
             </div>
           </details>
         </>
@@ -430,6 +548,12 @@ function Columns({
     </section>
   );
 }
+
+const historyMetrics = [
+  ["total-records", "Physical records"],
+  ["total-data-files", "Data files"],
+  ["total-files-size", "File size"],
+] as const;
 
 function History({
   repo,
@@ -462,34 +586,44 @@ function History({
   function rows(items: IcebergSnapshot[]) {
     return (
       <div className="max-h-[65vh] overflow-auto rounded-lg border">
-        <table className="w-full whitespace-nowrap text-left text-sm">
-          <thead className="sticky top-0 bg-muted text-xs text-muted-foreground">
+        <table
+          aria-label="Snapshots"
+          className="w-full text-left text-sm max-lg:block lg:whitespace-nowrap"
+        >
+          <thead className="sticky top-0 z-10 bg-muted text-xs text-muted-foreground max-lg:sr-only">
             <tr>
               {[
                 "Snapshot ID",
                 "Operation",
                 "Committed",
-                "Physical records",
-                "Data files",
-                "File size",
+                ...historyMetrics.map(([, label]) => label),
               ].map((label) => (
-                <th key={label} scope="col" className="px-4 py-2 font-medium">
+                <th
+                  key={label}
+                  scope="col"
+                  className="px-3 py-2 font-medium nth-[n+4]:text-right"
+                >
                   {label}
                 </th>
               ))}
             </tr>
           </thead>
-          <tbody className="divide-y">
-            {items.map((item) => {
-              const bytes = item.totals["total-files-size"];
-              return (
-                <tr className="tabular-nums hover:bg-muted" key={item.id}>
-                  <th scope="row" className="px-4 py-3 text-left font-normal">
+          <tbody className="divide-y max-lg:block">
+            {items.map((item) => (
+              <tr
+                className="tabular-nums hover:bg-muted focus-within:bg-muted max-lg:grid max-lg:grid-cols-3 max-lg:items-start max-lg:gap-2 max-lg:p-3 max-sm:gap-y-1"
+                key={item.id}
+              >
+                <th
+                  scope="row"
+                  className="col-span-full text-left font-normal lg:px-3 lg:py-3"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
                     <Link
                       href={snapshotLink(item.id)}
                       aria-label={"View snapshot " + item.id}
                       aria-current={snapshot === item.id ? "page" : undefined}
-                      className="mr-2 font-mono text-info underline-offset-4 hover:underline"
+                      className="font-mono text-info underline-offset-4 hover:underline"
                     >
                       {item.id}
                     </Link>
@@ -499,24 +633,56 @@ function History({
                     {snapshot === item.id && (
                       <Badge variant="info">Selected</Badge>
                     )}
-                  </th>
-                  <td className="px-4">{item.operation}</td>
-                  <td className="px-4">
-                    {new Date(item.timestamp_ms).toLocaleString()}
-                  </td>
-                  {["total-records", "total-data-files"].map((key) => (
-                    <td className="px-4" key={key}>
-                      {item.totals[key]
-                        ? BigInt(item.totals[key]).toLocaleString()
-                        : "—"}
+                    {item.id !== detail.current_snapshot && (
+                      <Link
+                        className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground hover:underline"
+                        aria-label={`Compare snapshot ${item.id} with current`}
+                        href={repoHref(repo, {
+                          view: "tables",
+                          rev: commit,
+                          namespace,
+                          table,
+                          panel: "compare",
+                          from_commit: commit,
+                          from_snapshot: item.id,
+                          to_commit: commit,
+                        })}
+                      >
+                        <GitCompareArrowsIcon className="size-3.5" /> Compare
+                      </Link>
+                    )}
+                  </div>
+                </th>
+                <td className="wrap-anywhere max-lg:text-xs lg:px-3">
+                  {item.operation}
+                </td>
+                <td className="col-span-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground lg:px-3">
+                  {new Date(item.timestamp_ms).toLocaleString()}
+                </td>
+                {historyMetrics.map(([key, label]) => {
+                  const value = item.totals[key];
+                  return (
+                    <td
+                      className="wrap-anywhere max-lg:text-xs max-sm:col-span-full max-sm:flex max-sm:justify-between lg:px-3 lg:text-right"
+                      key={key}
+                      title={value}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="block text-muted-foreground lg:hidden"
+                      >
+                        {label}
+                      </span>
+                      {!value
+                        ? "—"
+                        : key === "total-files-size"
+                          ? formatBytes(Number(value))
+                          : BigInt(value).toLocaleString()}
                     </td>
-                  ))}
-                  <td className="px-4" title={bytes}>
-                    {bytes ? formatBytes(Number(bytes)) : "—"}
-                  </td>
-                </tr>
-              );
-            })}
+                  );
+                })}
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
@@ -525,7 +691,7 @@ function History({
   return (
     <section className="min-w-0 space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="mr-auto font-semibold">Snapshots</h3>
+        <h3 className="my-0 mr-auto font-semibold">Snapshots</h3>
         {detail.snapshot_count > size && (
           <>
             <span className="text-xs text-muted-foreground">
@@ -569,8 +735,8 @@ function History({
         </Result>
       )}
       <p className="text-xs text-muted-foreground">
-        Open a snapshot to inspect its recorded schema and compare
-        writer-reported totals with the current snapshot.
+        Open a snapshot to inspect its schema and compare reported totals with
+        the current snapshot.
       </p>
     </section>
   );
@@ -611,23 +777,33 @@ function SnapshotStats({
       ? (Number(bytes) / 1024 ** 3) * price
       : undefined;
   return (
-    <section aria-label="Snapshot statistics" className="space-y-2">
-      <h3 className="text-sm font-semibold">
+    <section
+      aria-label="Snapshot statistics"
+      className="flex min-w-0 flex-col gap-2"
+    >
+      <h3 className="m-0 border-t pt-4 font-semibold">
         {compare ? "Compare with current snapshot" : "Snapshot statistics"}
       </h3>
       <div
         data-tab-scroll="stats"
         className="overflow-x-auto rounded-md border"
       >
-        <table className="w-full text-right text-sm tabular-nums">
-          <thead className="bg-muted/40">
+        <table
+          aria-label="Snapshot statistics"
+          className="w-full bg-background text-right text-sm tabular-nums max-sm:text-xs max-sm:[&_tr>*]:px-1.5"
+        >
+          <thead className="bg-muted text-xs text-muted-foreground [&_th]:font-medium">
             <tr>
-              <th className="p-2 text-left">Metric</th>
+              <th scope="col" className="sticky left-0 bg-muted p-2 text-left">
+                Metric
+              </th>
               <th className="p-2">{compare ? "Selected" : "Reported total"}</th>
               {compare && (
                 <>
                   <th className="p-2">Current</th>
-                  <th className="p-2">Change to current</th>
+                  <th className="p-2">
+                    Change<span className="max-sm:sr-only"> to current</span>
+                  </th>
                 </>
               )}
             </tr>
@@ -639,7 +815,10 @@ function SnapshotStats({
               const delta = a && b ? BigInt(b) - BigInt(a) : undefined;
               return (
                 <tr className="border-t" key={key}>
-                  <th scope="row" className="p-2 text-left font-normal">
+                  <th
+                    scope="row"
+                    className="sticky left-0 bg-background p-2 text-left font-normal"
+                  >
                     {label}
                   </th>
                   <td className="p-2">
@@ -664,15 +843,15 @@ function SnapshotStats({
       </div>
       {bytes && (
         <details>
-          <summary className="cursor-pointer text-xs text-muted-foreground">
+          <summary className="cursor-pointer py-1 text-sm text-muted-foreground hover:text-foreground">
             Estimate storage cost
           </summary>
 
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <label>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-sm wrap-anywhere">
+            <label className="flex flex-wrap items-center gap-2">
               Storage rate (USD per GiB per month){" "}
               <input
-                className="w-24 rounded-md border bg-background px-2 py-1"
+                className="w-24 rounded-md border border-input bg-background px-2 py-1"
                 type="number"
                 min="0"
                 step="any"
@@ -691,12 +870,12 @@ function SnapshotStats({
               </output>
             )}
           </div>
+          <p className="mt-2 mb-0 text-xs text-muted-foreground">
+            Estimates use the file size reported by this snapshot. Shared files,
+            retained history and request charges affect the bill.
+          </p>
         </details>
       )}
-      <p className="text-xs text-muted-foreground">
-        Writer-reported totals. Estimates cover files in this snapshot only.
-        Shared files, retained history and request charges affect the bill.
-      </p>
     </section>
   );
 }

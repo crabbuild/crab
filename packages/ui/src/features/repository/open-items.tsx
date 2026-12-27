@@ -126,6 +126,10 @@ const tabParams = new Set([
   "namespace",
   "table",
   "snapshot",
+  "from_snapshot",
+  "to_snapshot",
+  "from_commit",
+  "to_commit",
   "other",
 ]);
 
