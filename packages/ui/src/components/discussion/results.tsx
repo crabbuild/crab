@@ -1,7 +1,7 @@
 import { useIssueEditor } from "@/features/issues/editor";
 import { Button } from "@/components/ui/button";
 import { useState, type MouseEvent } from "react";
-import { IssueTable } from "@/features/issues/table";
+import { IssueTable, type Workspace } from "@/features/issues/table";
 import { IssuePreview } from "@/features/issues/preview";
 import type { IssueListItem } from "@/features/issues/model";
 import { useBrowserPreference } from "@/lib/browser-preference";
@@ -33,12 +33,14 @@ export function DiscussionResults({
   url,
   view,
   csrf,
+  workspace,
   href = (filters) => repoHref(repo, { view, ...filters }),
 }: {
   repo: Repository;
   url: URL;
   view: "issues" | "pulls";
   csrf: string;
+  workspace?: Workspace;
   href?: (filters: Record<string, string | undefined>) => string;
 }) {
   const [density, setDensity] = useBrowserPreference(
@@ -66,6 +68,7 @@ export function DiscussionResults({
     page.data?.items ?? [],
     view === "pulls",
     scope,
+    workspace,
   );
   const bulk = useBulkEdit(
     repo,
@@ -79,6 +82,10 @@ export function DiscussionResults({
     },
   );
   const selectable = Boolean(page.data?.can_bulk_edit && !repo.archived);
+  const editor = useIssueEditor(repo, csrf, scope, () => {
+    if (before) navigate(href(filters));
+    else setRevision((value) => value + 1);
+  });
   const selection =
     selectable || bulk.selected.length ? (
       <BulkCheckbox
@@ -89,7 +96,7 @@ export function DiscussionResults({
           layout.visible.length !== page.data?.items.length &&
           view
         }
-        disabled={!selectable || page.loading}
+        disabled={editor.editing || !selectable || page.loading}
         loading={page.loading}
       />
     ) : undefined;
@@ -117,10 +124,6 @@ export function DiscussionResults({
     navigate(destination);
     history.replaceState({ ...history.state, issueOrigin: repo.id }, "");
   }
-  const editor = useIssueEditor(repo, csrf, scope, () => {
-    if (before) navigate(href(filters));
-    else setRevision((value) => value + 1);
-  });
   const editable =
     view === "issues" &&
     selectable &&
@@ -134,8 +137,10 @@ export function DiscussionResults({
       item={item}
       table={layout.table}
       editor={
-        editable && layout.organizing && item.kind === "issue" && item.hierarchy
-          ? editor.row(item, issues, true)
+        editable &&
+        item.kind === "issue" &&
+        (layout.table || (layout.organizing && item.hierarchy))
+          ? editor.row(item, issues, layout.organizing)
           : undefined
       }
       onOpen={
@@ -157,14 +162,18 @@ export function DiscussionResults({
           : undefined
       }
       position={layout.tree ? layout.positions.get(item) : undefined}
-      selecting={!!bulk.selected.length}
+      selecting={editor.editing || !!bulk.selected.length}
       pullList={view === "pulls"}
       repo={repo}
       selection={
         selectable || bulk.selected.length
           ? {
               checked: bulk.checked(item),
-              disabled: !selectable || bulk.locked || bulk.identityChanged,
+              disabled:
+                editor.editing ||
+                !selectable ||
+                bulk.locked ||
+                bulk.identityChanged,
               toggle: (range) => bulk.toggle(item, range),
             }
           : undefined
@@ -224,9 +233,15 @@ export function DiscussionResults({
           <Result state={{ ...page, timing: undefined }}>
             {(data) => (
               <>
-                {layout.toolbar && (
-                  <div inert={!!bulk.selected.length}>{layout.toolbar}</div>
-                )}
+                <div
+                  inert={
+                    editor.editing ||
+                    (bulk.selected.length > 0 &&
+                      (view === "pulls" || layout.hasFolds))
+                  }
+                >
+                  {layout.toolbar(!!bulk.selected.length)}
+                </div>
                 {editable && layout.treeView && (
                   <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs text-muted-foreground">
                     <Button

@@ -143,10 +143,16 @@ export function DiscussionRow({
   );
   if (table && item.kind === "issue")
     return (
-      <IssueTableRow item={item} repo={repo} layout={table}>
+      <IssueTableRow
+        item={item}
+        repo={repo}
+        layout={table}
+        stateAction={editor?.state}
+      >
         {checkbox}
         <span className="text-xs text-muted-foreground">#{item.number}</span>
-        <span className="min-w-0 flex-1">{link}</span>
+        <span className="min-w-0 flex-1">{editor?.field || link}</span>
+        {editor?.rename}
         {preview}
       </IssueTableRow>
     );

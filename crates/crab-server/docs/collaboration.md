@@ -1140,8 +1140,10 @@ repository’s issue mention notifications, since mention search predicates rema
 unfinished.
 
 Recent activity sorts open issues by latest update. Save view copies
-the current query, sort and direction; opening a saved view applies those values
-to the normal issue list. Personal views stay private to the account across devices.
+the current query, sort, direction and workspace layout. The optional
+`layout` object stores `mode` (list, tree, table, board or timeline),
+`group` and unique `hidden` column names. Views without a layout use the
+browser defaults. Opening a saved view applies these values to the issue list. Personal views stay private to the account across devices.
 
 ### Populate the author menu
 

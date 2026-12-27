@@ -6,6 +6,8 @@ import {
   List,
   ListTree,
   Table2,
+  Columns3,
+  CalendarRange,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -13,7 +15,7 @@ import type { DiscussionItem } from "@/components/discussion/row";
 import { useBrowserPreference } from "@/lib/browser-preference";
 import { stacks, type StackNode } from "@/features/pull-requests/stack";
 import type { PullListItem } from "@/features/pull-requests/model";
-import { useIssueTable } from "@/features/issues/table";
+import { issueTable, type Workspace } from "@/features/issues/table";
 import type { IssueListItem } from "@/features/issues/model";
 
 interface IssueNode {
@@ -82,11 +84,13 @@ export function useDiscussionTree(
   items: DiscussionItem[],
   pulls: boolean,
   scope: string,
+  workspace?: Workspace,
 ) {
-  const [view, setView] = useBrowserPreference(
-    pulls ? "crab-pull-layout" : "crab-issue-layout",
-    pulls ? ["tree", "list"] : ["tree", "list", "table"],
-  );
+  const [pullView, setPullView] = useBrowserPreference("crab-pull-layout", [
+    "tree",
+    "list",
+  ]);
+  const view = workspace?.value.mode ?? pullView;
   const [restore] = useState(() => {
     if (pulls || typeof history === "undefined") return;
     const entry:
@@ -217,8 +221,10 @@ export function useDiscussionTree(
   const seen = new Set<DiscussionItem[]>();
   const issues =
     !pulls && items.every((item) => item.kind === "issue") ? items : [];
-  const tableLayout = useIssueTable(view === "table" ? issues : []);
-  const table = tableLayout.visible.length ? tableLayout : undefined;
+  const table =
+    workspace && issues.length && view !== "list" && view !== "tree"
+      ? issueTable(issues, workspace)
+      : undefined;
   const tree = roots.length > 0 && view === "tree";
   const visible = tree
     ? items.flatMap((item) => {
@@ -232,83 +238,103 @@ export function useDiscussionTree(
   const showTree =
     roots.length > 0 ||
     (!pulls && items.some((item) => item.kind === "issue" && item.hierarchy));
-  const toolbar = (showTree || issues.length > 0) && (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-xs text-muted-foreground">
-      <ToggleGroup
-        className="discussion-segments text-foreground"
-        type="single"
-        size="sm"
-        spacing={0}
-        aria-label={pulls ? "Pull request layout" : "Issue layout"}
-        value={table ? "table" : view === "tree" && showTree ? "tree" : "list"}
-        onValueChange={(value) => {
-          if (
-            value === "list" ||
-            value === "tree" ||
-            (value === "table" && !pulls)
-          )
-            setView(value);
-        }}
-      >
-        <ToggleGroupItem value="list">
-          <List />
-          List
-        </ToggleGroupItem>
-        {showTree && (
-          <ToggleGroupItem value="tree">
-            <ListTree />
-            Tree
-          </ToggleGroupItem>
-        )}
-        {issues.length > 0 && (
-          <ToggleGroupItem value="table">
-            <Table2 />
-            Table
-          </ToggleGroupItem>
-        )}
-      </ToggleGroup>
-      {table
-        ? table.controls
-        : showTree && (
-            <span>
-              {pulls
-                ? `${positions.size} PRs in ${roots.length} ${roots.length === 1 ? "stack" : "stacks"} on this page`
-                : roots.length
-                  ? `${positions.size} related issues on this page`
-                  : "No related issues on this page"}
-            </span>
-          )}
-      {!pulls && tree && (
-        <Button
-          size="xs"
-          variant="ghost"
-          onClick={() => {
-            setFolds({
-              scope,
-              ids: folded.length
-                ? []
-                : roots.map(
-                    (root) => ("issue" in root ? root.issue : root.pull).number,
-                  ),
-            });
+  const toolbar = (selecting: boolean) =>
+    (showTree || issues.length > 0) && (
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-2 text-xs text-muted-foreground">
+        <ToggleGroup
+          className="discussion-segments max-w-full flex-wrap text-foreground"
+          type="single"
+          size="sm"
+          spacing={0}
+          aria-label={pulls ? "Pull request layout" : "Issue layout"}
+          value={table ? view : view === "tree" && showTree ? "tree" : "list"}
+          onValueChange={(value) => {
+            if (pulls) {
+              if (value === "tree" || value === "list") setPullView(value);
+            } else if (
+              value === "list" ||
+              value === "tree" ||
+              value === "table" ||
+              value === "board" ||
+              value === "timeline"
+            ) {
+              setEditing(false);
+              workspace?.change({ mode: value });
+            }
           }}
         >
-          {folded.length ? "Expand all" : "Collapse all"}
-        </Button>
-      )}
-      <span className="ml-auto hidden items-center gap-1.5 lg:flex [&_kbd]:rounded-sm [&_kbd]:border [&_kbd]:bg-muted [&_kbd]:px-1">
-        <kbd>J</kbd>
-        <kbd>K</kbd> Navigate{" "}
-        {!pulls && (
-          <>
-            <kbd className="ml-2">Space</kbd> Preview
-          </>
-        )}{" "}
-        <kbd className="ml-2">Enter</kbd> Open
-      </span>
-    </div>
-  );
+          <ToggleGroupItem value="list">
+            <List />
+            List
+          </ToggleGroupItem>
+          {showTree && (
+            <ToggleGroupItem value="tree">
+              <ListTree />
+              Tree
+            </ToggleGroupItem>
+          )}
+          {issues.length > 0 && (
+            <>
+              <ToggleGroupItem value="table">
+                <Table2 />
+                Table
+              </ToggleGroupItem>
+              <ToggleGroupItem value="board">
+                <Columns3 />
+                Board
+              </ToggleGroupItem>
+              <ToggleGroupItem value="timeline">
+                <CalendarRange />
+                Timeline
+              </ToggleGroupItem>
+            </>
+          )}
+        </ToggleGroup>
+        {table
+          ? table.controls
+          : showTree && (
+              <span>
+                {pulls
+                  ? `${positions.size} PRs in ${roots.length} ${roots.length === 1 ? "stack" : "stacks"} on this page`
+                  : roots.length
+                    ? `${positions.size} related issues on this page`
+                    : "No related issues on this page"}
+              </span>
+            )}
+        {!pulls && tree && (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={selecting}
+            onClick={() => {
+              setFolds({
+                scope,
+                ids: folded.length
+                  ? []
+                  : roots.map(
+                      (root) =>
+                        ("issue" in root ? root.issue : root.pull).number,
+                    ),
+              });
+            }}
+          >
+            {folded.length ? "Expand all" : "Collapse all"}
+          </Button>
+        )}
+        <span className="ml-auto hidden items-center gap-1.5 lg:flex [&_kbd]:rounded-sm [&_kbd]:border [&_kbd]:bg-muted [&_kbd]:px-1">
+          <kbd>J</kbd>
+          <kbd>K</kbd> Navigate{" "}
+          {!pulls && (
+            <>
+              <kbd className="ml-2">Space</kbd> Preview
+            </>
+          )}{" "}
+          <kbd className="ml-2">Enter</kbd> Open
+        </span>
+      </div>
+    );
   return {
+    hasFolds: folded.length > 0,
     organizing,
     setEditing,
     treeView: view === "tree" && showTree && !pulls,

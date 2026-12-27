@@ -1,3 +1,4 @@
+import { useIssueWorkspace } from "./table";
 import { discussionFilters } from "@/components/discussion/list";
 import { DiscussionResults } from "@/components/discussion/results";
 import { repoHref } from "@/lib/repository-route";
@@ -21,6 +22,7 @@ export function IssueList({
   csrf: string;
   account: string | null;
 }) {
+  const workspace = useIssueWorkspace();
   const filters = discussionFilters(url);
   const query = url.searchParams.get("q") ?? "";
   return (
@@ -73,7 +75,13 @@ export function IssueList({
           )
         }
       />
-      <DiscussionResults repo={repo} url={url} view="issues" csrf={csrf} />
+      <DiscussionResults
+        workspace={workspace}
+        repo={repo}
+        url={url}
+        view="issues"
+        csrf={csrf}
+      />
     </section>
   );
 }

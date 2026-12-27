@@ -20,7 +20,14 @@ type Reorder = {
   expected: number[];
 };
 type Rename = { kind: "rename"; child: number; title: string; version: number };
-type Undo = Parent | Reorder | Rename;
+type StateChange = {
+  kind: "state";
+  child: number;
+  version: number;
+  state: Issue["state"];
+  reason?: "completed" | "not_planned";
+};
+type Undo = Parent | Reorder | Rename | StateChange;
 type Target = { number: number; mode: "inside" | "before" | "after" };
 
 export function useIssueEditor(
@@ -68,11 +75,17 @@ export function useIssueEditor(
     try {
       const { child } = change;
       let version: number;
-      if (change.kind === "rename") {
+      if (change.kind === "rename" || change.kind === "state") {
         const result = await mutation.run<Issue>(
           endpoint(repo, "issues/" + child),
           "PATCH",
-          { version: change.version, title: change.title },
+          change.kind === "rename"
+            ? { version: change.version, title: change.title }
+            : {
+                version: change.version,
+                state: change.state,
+                state_reason: change.reason,
+              },
         );
         if (!result || !lifetime.current()) return;
         version = result.version;
@@ -239,6 +252,39 @@ export function useIssueEditor(
         <Pencil />
       </Button>
     );
+    const closed = item.state === "closed";
+    const state = (
+      <Button
+        variant="outline"
+        size="xs"
+        disabled={locked || !!editor}
+        aria-label={(closed ? "Reopen" : "Close") + " issue #" + id}
+        onClick={() => {
+          const prior: StateChange = {
+            kind: "state",
+            child: id,
+            version: item.version,
+            state: item.state,
+            reason:
+              closed && item.state_reason === "not_planned"
+                ? "not_planned"
+                : closed
+                  ? "completed"
+                  : undefined,
+          };
+          void apply(
+            {
+              ...prior,
+              state: closed ? "open" : "closed",
+              reason: closed ? undefined : "completed",
+            },
+            prior,
+          );
+        }}
+      >
+        {closed ? "Reopen" : "Close"}
+      </Button>
+    );
     const field = editing && (
       <form
         className="inline-flex max-w-full flex-wrap items-center gap-1 align-middle"
@@ -333,6 +379,7 @@ export function useIssueEditor(
     return {
       handle,
       rename,
+      state,
       field,
       dropProps: organizing
         ? {
@@ -410,5 +457,5 @@ export function useIssueEditor(
       )}
     </div>
   );
-  return { row, status, cancel, locked };
+  return { row, status, cancel, locked, editing: !!editor || busy };
 }

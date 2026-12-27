@@ -1,3 +1,4 @@
+import { useIssueWorkspace, type Layout } from "./table";
 import { useEffect, useId, useRef, useState } from "react";
 import {
   BookmarkIcon,
@@ -141,6 +142,7 @@ type View = {
   query: string;
   sort: string;
   direction: string;
+  layout?: Layout;
 };
 type Collection = { version: number; items: View[] };
 type Editor = { base: Collection; value: View };
@@ -177,11 +179,14 @@ export function IssueViews({
   const selected = collection?.items.find(
     (item) => item.id === url.searchParams.get("saved"),
   );
+  const workspace = useIssueWorkspace(selected);
   const changed =
     selected &&
     (selected.query !== query ||
       selected.sort !== filters.sort ||
-      selected.direction !== filters.direction);
+      selected.direction !== filters.direction ||
+      (selected.layout &&
+        JSON.stringify(selected.layout) !== JSON.stringify(workspace.value)));
   const unapplied = draft.trim() !== query;
   const atLimit = !selected && (collection?.items.length ?? 0) >= 24;
   function href(values: Record<string, string | undefined>) {
@@ -216,6 +221,7 @@ export function IssueViews({
         query,
         sort: filters.sort,
         direction: filters.direction,
+        layout: workspace.value,
       },
     });
   }
@@ -466,6 +472,7 @@ export function IssueViews({
           csrf={csrf}
           url={url}
           view="issues"
+          workspace={workspace}
           href={href}
         />
         {editor && (
@@ -544,6 +551,16 @@ export function IssueViews({
                     ? "Ascending"
                     : "Descending"}
                 </p>
+                {editor.value.layout && (
+                  <p className="mt-1 capitalize">
+                    {editor.value.layout.mode} layout ·{" "}
+                    {editor.value.layout.group === "None"
+                      ? editor.value.layout.mode === "board"
+                        ? "Group by state"
+                        : "Default order"
+                      : "Group by " + editor.value.layout.group}
+                  </p>
+                )}
               </div>
               {failure}
               <DialogFooter>
