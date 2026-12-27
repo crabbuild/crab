@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""Recover private Agent state after process death or a stopped, versioned local RustFS backup.
+
+Use the hosted HTTPS fixture with an installed Crab CLI and a built server.
+Requires Python 3.11+, process-requirements.txt, RustFS, Caddy, OpenSSL 3,
+Git, Node and the UI's Playwright Chromium. No provider or model key is used.
+"""
+
+import argparse
+from contextlib import nullcontext
+from functools import partial
+import http.client
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from urllib.parse import urlsplit
+import uuid
+
+from agent_develop import CASE, HISTORY, checkpoint, develop_peer
+from project_root_backup import copy_root
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crab/scripts/e2e"))
+from benchmark_hosted_git import counted_storage
+from hosted_git import Browser, hosted_round_trip, isolated_client
+from run_serverless_git_rustfs import main as rustfs
+
+
+REPO = "alice/restore"
+API = "/api/repos/" + REPO + "/agents"
+
+
+def admission(root, management, change=None, *, discover=False):
+    context = ssl.create_default_context(cafile=str(root / "peer-ca.crt"))
+    context.load_cert_chain(root / "peer.crt", root / "peer.key")
+    connection = http.client.HTTPSConnection(management, context=context, timeout=30)
+    try:
+        path = "/internal/repositories/" + REPO + "/agent-admission"
+        if change is None:
+            # Repository creation can hit a different ingress. Only the first
+            # lookup may wait for catalog refresh. Restored peers must agree immediately.
+            deadline = time.monotonic() + 15
+            while True:
+                connection.request("GET", path)
+                response = connection.getresponse()
+                if not discover or response.status != 404 or time.monotonic() >= deadline:
+                    break
+                response.read()
+                time.sleep(0.5)
+        else:
+            connection.request("PUT", path, json.dumps(change), {"Content-Type": "application/json"})
+            response = connection.getresponse()
+        assert response.status == (200 if change is None else 204), response.status
+        if change is None:
+            return json.load(response)
+    finally:
+        connection.close()
+
+
+def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes, peer, model, interrupt):
+    home, client = isolated_client(root, env)
+
+    def costs(phase, before):
+        # Include retries and concurrent maintenance. Report counts only,
+        # never request headers, object names or signed URLs.
+        delta = traffic.counts - before
+        keys = ("GET", "RANGE", "HEAD", "LIST", "PUT", "POST", "DELETE", "in_bytes", "out_bytes")
+        print(json.dumps(dict(phase=phase, storage={k: delta[k] for k in keys})), flush=True)
+        return delta
+
+    def recovery_costs(phase, before, *, idle=None):
+        requests = costs(phase, before)
+        if idle is not None:
+            # Only process loss includes an entire lease of background
+            # maintenance. Keep both raw intervals and bound the excess.
+            requests = requests - idle
+        assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 1024
+        assert requests["LIST"] <= 128 and requests["PUT"] <= 128 and requests["out_bytes"] <= 8 << 20
+
+    def run(*args, data=None, raw=False):
+        output = subprocess.run(args, cwd=home, env=client, input=data, capture_output=True,
+                                check=True, timeout=120).stdout
+        return output if raw else output.decode().strip()
+
+    run("crab", "auth", "login", "--hostname", browser.host, "--with-token",
+        data=credential["token"].encode())
+    run("crab", "auth", "setup-git")
+    run("crab", "repo", "create", "restore", "--private", "--clone")
+    git = partial(run, "git", "-C", "restore")
+    git("branch", "-M", "main")
+    writer = home / "restore"
+    note = "note.txt"
+    if folders:
+        # Exercise the same shape as cells/checkout_tests.rs, reading a
+        # nested path without enumerating the rest of the repository.
+        for index in range(folders):
+            package = writer / "packages" / str(index)
+            package.mkdir(parents=True)
+            (package / "index").write_text(f"package {index}")
+            (package / "version").write_text("1")
+        git("add", "packages")
+        note = f"packages/{folders - 1}/note.txt"
+
+    def publish(line):
+        (writer / note).write_text("Release notes\n" + line + "\n")
+        git("add", note)
+        git("commit", "-m", "Change the release note")
+        git("push", "origin", "main")
+        return git("rev-parse", "HEAD")
+
+    head = publish("Blue before maintenance")
+    configs = [root / "server.toml", *sorted(root.glob("node-*.toml"))]
+    assert len(configs) == nodes
+    durability = "fleet" if nodes > 1 else "object"
+    assert all(tomllib.loads(path.read_text())["cells"]["durability"] == durability for path in configs)
+    settings = tomllib.loads(configs[0].read_text())
+    management = settings["management_listen"]
+    identity = admission(root, management, discover=nodes > 1)
+    repo = identity["repository"]
+    assert identity["admission"]["occupied_slots"] == 0
+    assert browser.request(API + "/capabilities")["disabled_reason"] == "disabled"
+    # Give the second author a real write grant. A denial here must come
+    # from the private author boundary, not a missing repository grant.
+    bob = Browser(root, browser.host)
+    bob.sign_in(settings["auth"]["issuer"], settings["auth"]["public_url"], "bob")
+    members = "/api/repos/" + REPO + "/members"
+    current = browser.request(members)
+    writers = current["members"] + [dict(subject="bob-id", name="Bob", access="write")]
+    browser.request(members, dict(expected_revision=current["revision"], groups=current["groups"],
+                                  members=writers), "PUT", repository=repo)
+    (root / "fixture").write_text("restore-fixture-only")
+    profile = f"""
+[[agent_profiles]]
+id = "restore"
+repository = "{repo}"
+owner_epoch = {identity["owner_epoch"]}
+provider = "deepseek-flash"
+credential_file = "{root}/fixture"
+retention = "Synthetic offline fixture"
+max_input_tokens = {200000 if model else 16000}
+max_output_tokens = 2048
+max_spend_microusd = 1000
+max_tool_calls = {16 if model else 2}
+"""
+
+    marker = root / "publication-interrupt"
+    client["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+    open_browser = partial(run, "node", Path(__file__).with_name("agent_develop.mjs"),
+                           "https://" + browser.host)
+    baseline = {config: config.read_text() for config in configs}
+    crash = bool(model and model.crash)
+
+    # Exercise the ordinary binary before introducing the fixture peer.
+    # Capability and UI reads never submit work to the configured provider.
+    if model and not interrupt and not crash:
+        worker = Path(__file__).resolve().parents[3] / "packages/agent-worker"
+
+        def configure_worker(node):
+            execution = f"""
+[agent_profiles.execution]
+node = {json.dumps(node)}
+worker_directory = {json.dumps(str(worker))}
+rate_version = "offline"
+input_microusd_per_million = 1000
+output_microusd_per_million = 1000
+actor_spend_microusd = 1000
+repository_spend_microusd = 2000
+"""
+            for config, original in baseline.items():
+                config.write_text(original + profile + execution)
+
+        for node, enabled in [("/usr/bin/true", False), (run("node", "-p", "process.execPath"), True)]:
+            startup = restart(binary, offline=partial(configure_worker, node))
+            caps = browser.request(API + "/capabilities")
+            assert caps["model_execution"] == enabled and not caps["source_preview"]
+            assert bool(caps["profiles"]) == enabled
+            assert git("ls-remote", "origin", "refs/heads/main").split()[0] == head
+            open_browser("repository", "enabled" if enabled else "disabled")
+            assert admission(root, management) == identity and model.calls == 0
+            print(json.dumps(dict(phase="worker_preflight", enabled=enabled, startup_ms=startup)), flush=True)
+
+    def enable():
+        if interrupt:
+            marker.write_text(interrupt)
+        for config, original in baseline.items():
+            config.write_text(original + profile)
+
+    restart(peer, offline=enable)
+    caps = browser.request(API + "/capabilities")
+    assert caps["model_execution"] == bool(model) and caps["source_preview"] != bool(model), caps["disabled_reason"]
+    sessions = API + "/sessions"
+    post = partial(browser.request, method="POST", repository=repo)
+    body = dict(request_id=str(uuid.uuid4()), profile="restore", mode="ask",
+                branch="refs/heads/main", expected_head=head, prompt="Read my release note")
+    if model:
+        model.note = note
+        body.update(mode="develop", prompt=f"Update {note}. " + HISTORY)
+    if crash:
+        # Same pinned repository, profile, topology and observation period,
+        # with no active turn. Exclude startup from the idle allowance.
+        before = traffic.counts.copy()
+        time.sleep(60)
+        idle = costs("idle_lease", before)
+        assert model.calls == 0
+    accepted = post(sessions, body)
+    session = sessions + "/" + accepted["session_id"]
+    if crash:
+        # Kill only this fixture's serving processes, with the third request
+        # at the provider and both the read and edit already acknowledged.
+        assert model.in_flight.wait(45) and not model.disconnected.is_set()
+        stopped = time.monotonic()
+        before = traffic.counts.copy()
+        restart(peer, crash=True)
+        assert model.disconnected.wait(5)
+        # Leave the session alone for a full lease. No reconnect or write
+        # may supply the wake that should be recovered from storage.
+        time.sleep(max(0, stopped + 60 - time.monotonic()))
+    deadline = time.monotonic() + 45
+    target = "interrupted" if crash else "waiting" if model else "queued"
+    while (detail := browser.request(session))["status"] != target:
+        assert detail["status"] in ("starting", "queued", "running"), detail["status"]
+        assert time.monotonic() < deadline, "Session did not reach its owner"
+        time.sleep(2 if crash else 0.2)
+    assert detail["source"]["commit"] == head
+    if crash:
+        recovery_costs("process_loss", before, idle=idle)
+        print(json.dumps(dict(phase="recovered", seconds=round(time.monotonic() - stopped, 3),
+                              calls=model.calls, status=detail["status"])), flush=True)
+    tool = dict(tool="read_file", path=note, start=2, end=2)
+
+    def read(phase):
+        before = traffic.counts.copy()
+        response = post(session + "/context", tool)
+        requests = costs(phase, before)
+        assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 64
+        assert requests["LIST"] <= 24 and requests["PUT"] <= 40
+        assert requests["out_bytes"] <= 4 << 20
+        return response
+
+    chromium = partial(open_browser, accepted["session_id"])
+
+    def approve():
+        before = traffic.counts.copy()
+        approval = json.loads(chromium("publish", interrupt or ""))
+        # Include sign-in, reload and concurrent maintenance for both tree sizes.
+        requests = costs("resume_and_publish", before)
+        assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 1600
+        assert requests["LIST"] <= 160 and requests["PUT"] <= 256 and requests["out_bytes"] <= 8 << 20
+        return approval
+
+    def published_tip(branch, draft):
+        tip, name = git("ls-remote", "origin", "refs/heads/agents/*").split()
+        assert name == "refs/heads/" + branch and tip != head
+        pulls = "/api/repos/" + REPO + "/pulls"
+        assert len(browser.request(pulls)["items"]) == int(draft)
+        if draft:
+            pull = browser.request(pulls + "/1")
+            assert pull["draft"] and pull["head_oid"] == tip
+        return tip
+
+    if model:
+        assert model.calls == 3
+        original = checkpoint(browser, session, 2 if crash else 3, note)
+        moved = head
+    else:
+        page = read("initial_read")
+        assert page["item"]["text"] == "Blue before maintenance"
+        assert page["item"]["url"] == f"/{REPO}/blob/{head}/{note}#L2-L2"
+
+        # Make a read of the current tip observably wrong after restoration.
+        moved = publish("Green after maintenance")
+        assert moved != head
+    drain = dict(repository=repo, owner_epoch=identity["owner_epoch"],
+                 version=identity["admission"]["version"], draining=True)
+    admission(root, management, drain)
+    if interrupt:
+        approval = approve()
+        assert model.calls == 5
+        detail = browser.request(session)
+        events, pending = checkpoint(browser, session, 5, note)
+        assert events[:len(original[0])] == original[0] and pending["files"] == original[1]["files"]
+        assert {key: pending[key] for key in ("request_id", "revision", "digest")} == approval
+        tip = published_tip(pending["branch"], interrupt == "draft")
+        # The public owner committed the effect. The private journal must
+        # be exactly one receipt behind before taking the stopped backup.
+        assert pending["commit"] == (tip if interrupt == "draft" else None)
+        assert pending["pull"] is None
+        original = events, pending
+    saved = admission(root, management)
+    assert saved["admission"]["publishing"] == int(bool(interrupt))
+    assert saved["admission"]["draining"] and saved["admission"]["sessions"] == 1
+    assert saved["admission"]["starting"] == 0
+
+    if model:
+        assert saved["admission"]["private_histories"] == saved["admission"]["source_pins"] == 1
+        assert saved["admission"]["spend_epoch"] == identity["owner_epoch"]
+        assert saved["admission"]["open_reservations_microusd"] == (239 if crash else 0)
+        assert saved["admission"]["debited_microusd"] == (243 if crash else 2 * model.calls)
+
+    def cold_config(config, prefix, approved):
+        empty = root / (prefix + config.stem)
+        assert not empty.exists()
+        data = tomllib.loads(approved)["cells"]["data_dir"]
+        restored = approved.replace(data, str(empty))
+        assert tomllib.loads(restored)["cells"]["data_dir"] == str(empty)
+        config.write_text(restored)
+
+    def restore():
+        if interrupt:
+            marker.unlink()
+        source = settings["storage"]["url"]
+        before = traffic.counts.copy()
+        destination, proof, _ = copy_root(source, root, env, select_versions=True)
+        backup = costs("backup", before)
+        # Two bodies and two tag reads per object plus versioning status.
+        # Allow bounded retries and pagination, but never a per-key HEAD scan.
+        count = proof["objects"]
+        assert 4 * count <= backup["GET"] <= 4 * count + 10
+        assert count <= backup["PUT"] <= count + 10
+        assert 5 <= backup["LIST"] <= 10 and not backup["HEAD"] and not backup["DELETE"]
+        # The whole RustFS instance is disposable. Never delete individual
+        # objects while the replacement is still running.
+        for config in configs:
+            approved = config.read_text().replace(source, destination)
+            assert tomllib.loads(approved)["storage"]["url"] == destination != source
+            cold_config(config, "cold-", approved)
+        print(json.dumps(proof), flush=True)
+        return destination
+
+    stopped = time.monotonic()
+    startup_ms = restart(peer, offline=restore)
+    for config in configs:
+        address = tomllib.loads(config.read_text())["management_listen"]
+        assert admission(root, address) == saved
+    assert browser.request(API + "/capabilities")["disabled_reason"] == "draining"
+    lookup = API + "/submissions/" + body["request_id"]
+    assert browser.request(lookup)["session_id"] == accepted["session_id"]
+    assert post(sessions, body) == accepted
+    assert browser.request(session) == detail
+    assert bob.request(API + "/capabilities")["profiles"]
+    private = [lookup, session]
+    if model:
+        private.extend([session + "/events", session + "/changes"])
+    for path in private:
+        try:
+            bob.request(path)
+        except ValueError as error:
+            assert error.args == ("GET", path, 404), error.args
+        else:
+            raise AssertionError("Private session disclosed to another writer")
+    assert git("ls-remote", "origin", "refs/heads/main").split()[0] == moved
+    if model:
+        before = traffic.counts.copy()
+        calls = 5 if interrupt else 3
+        assert checkpoint(browser, session, 2 if crash else calls, note) == original and model.calls == calls
+        requests = costs("restored_checkpoint", before)
+        assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 128
+        assert requests["LIST"] <= 24 and requests["PUT"] <= 40 and requests["out_bytes"] <= 4 << 20
+        bucket = urlsplit(tomllib.loads(configs[0].read_text())["storage"]["url"]).netloc
+        suffix = f"/agents/private/v1/{repo}/{accepted['session_id']}/0"
+        with (root / "verified-objects.jsonl").open() as objects:
+            page_key, = [key for line in objects if (key := json.loads(line)["key"]).endswith(suffix)]
+
+        def inspect(*args):
+            return subprocess.run(["aws", "--endpoint-url", env["AWS_ENDPOINT_URL"], "s3api",
+                                   *args, "--bucket", bucket], cwd=root, env=env, capture_output=True,
+                                  check=True, timeout=30).stdout
+
+        # Read through the destination-only endpoint. Transcript replay above
+        # already verified the authenticated page and its original contents.
+        inspect("get-object", "--key", page_key, "page.bin")
+        sealed = (root / "page.bin").read_bytes()
+        assert len(sealed) > len(HISTORY) and b"Private restore history" not in sealed
+    else:
+        assert read("restored_read") == page
+    recovery = time.monotonic() - stopped
+
+    def rejected(path, request, status):
+        try:
+            post(path, request)
+        except ValueError as error:
+            assert error.args == ("POST", path, status), error.args
+        else:
+            raise AssertionError(f"Expected HTTP {status} at {path}")
+
+    if not model:
+        rejected(session + "/context", tool, 429)
+    rejected(sessions, dict(body, prompt="Changed input"), 409)
+    fresh = dict(body, request_id=str(uuid.uuid4()), expected_head=moved)
+    rejected(sessions, fresh, 503)
+    assert admission(root, management) == saved
+    if crash:
+        before = traffic.counts.copy()
+        chromium("interrupted")
+        rejected(session + "/resume", dict(request_id=str(uuid.uuid4()), revision=detail["revision"]), 409)
+        assert post(sessions, body) == accepted and browser.request(session) == detail
+        assert not git("ls-remote", "origin", "refs/heads/agents/*")
+        assert not browser.request("/api/repos/" + REPO + "/pulls")["items"]
+        assert admission(root, management) == saved and model.calls == 3
+        recovery_costs("recover_unconfirmed_charge", before)
+    elif model:
+        if interrupt:
+            # Neither a conflicting approval nor cancellation may consume
+            # the restored hold. Checking can only repair existing receipts.
+            before = traffic.counts.copy()
+            rejected(session + "/cancel", {}, 409)
+            rejected(session + "/publish/check", dict(approval, request_id=str(uuid.uuid4())), 409)
+            assert admission(root, management) == saved
+            assert published_tip(pending["branch"], interrupt == "draft") == tip
+            expected = dict(approval=approval, receipt=dict(commit=tip, pull=1 if interrupt == "draft" else None))
+            assert json.loads(chromium("check")) == expected
+            assert published_tip(pending["branch"], interrupt == "draft") == tip
+            assert admission(root, management)["admission"]["publishing"] == int(interrupt == "branch")
+            recovery_costs("check_restored_approval", before)
+            if interrupt == "branch":
+                before = traffic.counts.copy()
+                assert json.loads(chromium("retry")) == expected
+                assert published_tip(pending["branch"], True) == tip
+                recovery_costs("retry_draft", before)
+        else:
+            approval = approve()
+        assert admission(root, management)["admission"]["publishing"] == 0
+
+        def forget_cache():
+            for config in configs:
+                cold_config(config, "published-", config.read_text())
+
+        restart(peer, offline=forget_cache)
+        before = traffic.counts.copy()
+        chromium("recover")
+        events, published = checkpoint(browser, session, 5, note)
+        assert model.calls == 5 and events[:len(original[0])] == original[0]
+        assert published["files"] == original[1]["files"]
+        assert published["pull"] == 1 and published["request_id"] == approval["request_id"]
+        assert post(session + "/publish", approval) == dict(commit=published["commit"], pull=1)
+        assert published_tip(published["branch"], True) == published["commit"]
+        if interrupt:
+            assert published["commit"] == tip
+        branch = "refs/heads/" + published["branch"]
+        git("fetch", "origin", branch)
+        assert git("rev-parse", "FETCH_HEAD^") == head
+        assert git("diff", "--name-only", head, "FETCH_HEAD") == note
+        assert git("show", "FETCH_HEAD:" + note, raw=True) == published["files"][0]["after"].encode()
+        recovery_costs("recover_publication", before)
+    if model:
+        browser.request(session, {}, "DELETE", repository=repo)
+        deadline = time.monotonic() + 60
+        while True:
+            state = admission(root, management)["admission"]
+            if state["occupied_slots"] == state["source_pins"] == state["private_histories"] == 0:
+                break
+            assert time.monotonic() < deadline, state
+            time.sleep(0.5)
+        pages = json.loads(inspect("list-objects-v2", "--prefix", page_key[:-1]))
+        assert not pages.get("Contents")
+        assert state["open_reservations_microusd"] == 0
+        assert state["debited_microusd"] == (243 if crash else 10)
+    else:
+        run("node", Path(__file__).with_name("agent_restore.mjs"), "https://" + browser.host,
+            session, page["item"]["url"], note)
+        post(session + "/cancel", {})
+        rejected(session + "/context", tool, 404)
+        assert admission(root, management)["admission"]["occupied_slots"] == 0
+        admission(root, management, dict(drain, draining=False, version=saved["admission"]["version"]))
+        second = post(sessions, fresh)
+        assert second["session_id"] != accepted["session_id"]
+        post(sessions + "/" + second["session_id"] + "/cancel", {})
+    # Leave admission closed while taking the profile out of service.
+    current = admission(root, management)
+    assert current["admission"]["occupied_slots"] == 0
+    if not current["admission"]["draining"]:
+        admission(root, management, dict(drain, version=current["admission"]["version"]))
+
+    def disable():
+        for config in configs:
+            config.write_text(config.read_text().removesuffix(profile))
+
+    restart(binary, offline=disable)
+    assert browser.request(API + "/capabilities")["disabled_reason"] == "disabled"
+    rejected(sessions, dict(fresh, request_id=str(uuid.uuid4())), 404)
+    assert git("ls-remote", "origin", "refs/heads/main").split()[0] == moved
+    if crash:
+        assert admission(root, management)["admission"]["debited_microusd"] == 243
+        assert model.calls == 3
+    elif model:
+        open_browser("repository", "disabled")
+        pull = browser.request("/api/repos/" + REPO + "/pulls/1")
+        assert pull.get("pull", pull)["draft"]
+        assert git("ls-remote", "origin", branch).split() == [published["commit"], branch]
+        assert model.calls == 5
+    print(json.dumps(dict(nodes=nodes, durability=durability, folders=folders, head=head, moved=moved,
+                          cold_start_ms=startup_ms, stop_to_verified_read_seconds=recovery,
+                          mode=body["mode"], interrupted_after=interrupt, process_loss=crash,
+                          privacy="passed", metering="passed", admission="passed")), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--crab", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--fleet", action="store_true", help="Use three local processes with fleet durability")
+    parser.add_argument("--develop-peer", type=Path, help="crab-server lib test executable for offline Pi")
+    fault = parser.add_mutually_exclusive_group()
+    fault.add_argument("--interrupt-after", choices=("branch", "draft"),
+                       help="Copy the stopped root after this owner commits but before the Agent saves its receipt")
+    fault.add_argument("--crash-during-model", action="store_true",
+                       help="Kill the disposable server processes during inference after a private edit")
+    args = parser.parse_args()
+    if (args.interrupt_after or args.crash_during_model) and not args.develop_peer:
+        parser.error("Fault injection requires --develop-peer")
+    if not __debug__ or not os.getenv("PLAYWRIGHT_BROWSERS_PATH"):
+        parser.error("Enable assertions and set PLAYWRIGHT_BROWSERS_PATH")
+    binary = args.binary.resolve(strict=True)
+    nodes = 3 if args.fleet else 1
+    test = args.develop_peer.resolve(strict=True) if args.develop_peer else None
+    if test:
+        listing = subprocess.check_output([test, "--list", "--ignored", "--exact", CASE],
+                                          text=True, timeout=30)
+        if f"{CASE}: test" not in listing.splitlines():
+            parser.error("Build the crab-server library tests with the restore peer")
+
+    def hosted(root, env, server, *, folders, **options):
+        subprocess.run(["aws", "--endpoint-url", env["AWS_ENDPOINT_URL"], "s3api",
+                        "put-bucket-versioning", "--bucket", "crab-test",
+                        "--versioning-configuration", "Status=Enabled"],
+                       env=env, cwd=root, check=True, timeout=30)
+        fixture = develop_peer(root, test, crash=args.crash_during_model) if test else nullcontext((binary, None))
+        with counted_storage(root, env) as traffic, fixture as (peer, model):
+            trial = partial(qualify, binary=binary, traffic=traffic, folders=folders, nodes=nodes,
+                            peer=peer, model=model, interrupt=args.interrupt_after)
+            hosted_round_trip(root, env, server, nodes=nodes, observe=traffic.observe, benchmark=trial, **options)
+
+    for folders in (0, 1200):
+        with tempfile.TemporaryDirectory() as directory:
+            print(json.dumps(dict(phase="setup", folders=folders)), flush=True)
+            rustfs(Path(directory), args.crab.resolve(strict=True), binary,
+                   hosted=partial(hosted, folders=folders))
+
+
+if __name__ == "__main__":
+    main()

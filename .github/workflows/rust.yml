@@ -72,9 +72,9 @@ jobs:
             local repo_docs=false
             while IFS= read -r file; do
               case "${file}" in
-                .cargo/config.toml|Cargo.toml|Cargo.lock|crates/*|server/*|cli/*|packages/desktop/agent/*|packages/ui/*|.github/workflows/*) rust=true ;;
-                docs/*) repo_docs=true ;;
-                scripts/*|deploy/*|Makefile) rust=true ;;
+                .cargo/config.toml|Cargo.toml|Cargo.lock|crates/*|server/*|cli/*|packages/desktop/agent/*|packages/agent-worker/*|packages/ui/*|.github/workflows/*) rust=true ;;
+                crab/docs/*|docs/*) repo_docs=true ;;
+                crab/*|scripts/*|deploy/*|Makefile) rust=true ;;
                 packages/web/content/*) docs=true ;;
                 packages/web/*) web=true ;;
               esac
@@ -106,7 +106,8 @@ jobs:
           assert_classification 'packages/web/content/docs/index.mdx' 'false false true false'
           assert_classification 'packages/web/app/page.tsx' 'false true false false'
           assert_classification 'packages/ui/src/App.tsx' 'true false false false'
-          assert_classification $'docs/design/layout.md\ncli/src/main.rs' 'true false false true'
+          assert_classification $'packages/agent-worker/worker.ts\ncrab/docs/architecture/crab-agent.md' 'true false false true'
+          assert_classification $'crab/docs/design/layout.md\ncrates/crab-cli/src/main.rs' 'true false false true'
           assert_classification $'packages/web/content/docs/index.mdx\npackages/web/app/page.tsx' 'false true true false'
           assert_classification 'README.md' 'true false false false'
 
@@ -197,6 +198,21 @@ jobs:
         run: |
           cargo check-layout
           cargo format --check
+
+      - name: Set up the pinned Agent worker toolchain
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+          cache: npm
+          cache-dependency-path: packages/agent-worker/package-lock.json
+
+      - name: Verify the offline Agent worker and installer
+        run: |
+          npm ci --prefix packages/agent-worker --ignore-scripts
+          npm run typecheck --prefix packages/agent-worker
+          npm test --prefix packages/agent-worker
+          python3 -B -m unittest crab.scripts.tests.test_agent_worker
+          (cd crates/crab-server/tests && python3 -B -m unittest test_qualify_agent_session)
 
       - name: Set up repository frontend toolchain
         uses: actions/setup-node@v4

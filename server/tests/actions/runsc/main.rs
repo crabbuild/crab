@@ -301,7 +301,7 @@ impl Cell for Parent {
                 let manifest = digest(&serde_json::to_vec(&template)?);
                 let result = match action {
                     "lose" => {
-                        let error = executor::open(&ctx, name, &digest(b"approval"), None)
+                        let error = executor::open(&ctx, name, &digest(b"approval"), sandbox::BINDING, None)
                             .await
                             .unwrap_err();
                         assert_eq!(
@@ -321,16 +321,16 @@ impl Cell for Parent {
                         storage
                             .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
                         storage.sync().await?;
-                        let child = executor::open(&ctx, name, &digest(b"approval"), None).await?;
+                        let child = executor::open(&ctx, name, &digest(b"approval"), sandbox::BINDING, None).await?;
                         let child = if action == "recover" {
                             let mut stale = child.clone();
                             stale.execution_scope.push('0');
-                            assert!(executor::reconcile_open(&ctx, stale).await?.is_none());
-                            let ready = executor::reconcile_open(&ctx, child.clone())
+                            assert!(executor::reconcile_open(&ctx, stale, sandbox::BINDING).await?.is_none());
+                            let ready = executor::reconcile_open(&ctx, child.clone(), sandbox::BINDING)
                                 .await?
                                 .unwrap();
                             assert_eq!(
-                                executor::reconcile_open(&ctx, child).await?,
+                                executor::reconcile_open(&ctx, child, sandbox::BINDING).await?,
                                 Some(ready.clone())
                             );
                             ready
@@ -339,7 +339,7 @@ impl Cell for Parent {
                         };
                         assert_eq!(child.state, SandboxAllocationState::Ready);
                         assert_eq!(
-                            executor::open(&ctx, name, &digest(b"approval"), None).await?,
+                            executor::open(&ctx, name, &digest(b"approval"), sandbox::BINDING, None).await?,
                             child
                         );
                         if action == "recover" {
@@ -479,7 +479,7 @@ impl Cell for Parent {
                         .transaction_sync(|tx| executor::take_capacity_retry(tx, name))?
                         .is_none());
                 }
-                let result = executor::open(&ctx, name, &digest(b"approval"), retry.clone()).await;
+                let result = executor::open(&ctx, name, &digest(b"approval"), sandbox::BINDING, retry.clone()).await;
                 if action == "open"
                     && result.as_ref().is_err_and(|error| {
                         error
@@ -666,7 +666,7 @@ impl Cell for Parent {
                 if child.state == SandboxAllocationState::Reserved
                     && observed["provider"]["state"] == "stopped"
                 {
-                    assert!(executor::reconcile_open(&ctx, child.clone())
+                    assert!(executor::reconcile_open(&ctx, child.clone(), sandbox::BINDING)
                         .await?
                         .is_none());
                     assert_eq!(catalog.get(&ctx, name)?.unwrap(), child);

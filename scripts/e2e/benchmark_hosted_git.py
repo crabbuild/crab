@@ -100,7 +100,8 @@ http://{address} {{
             request = event["request"]
             uri = urlsplit(request["uri"])
             method = request["method"]
-            if method == "GET" and "list-type=" in uri.query:
+            if method == "GET" and ("list-type=" in uri.query or
+                                    "versions" in parse_qs(uri.query, keep_blank_values=True)):
                 method = "LIST"
             elif method == "GET" and "Range" in request["headers"]:
                 method = "RANGE"
