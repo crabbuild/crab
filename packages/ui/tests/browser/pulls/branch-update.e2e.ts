@@ -1,5 +1,12 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import { mockPullRequest } from "./fixture";
+
+async function replaceFile(editor: Locator, line: string) {
+  // Use the editor's selection command across non-editable conflict controls.
+  await editor.press("ControlOrMeta+a");
+  await editor.pressSequentially(line);
+  await editor.press("Enter");
+}
 
 test("a force-push block removes the rebase action and permits an ordinary update", async ({
   page,
@@ -114,7 +121,10 @@ test("a published resolution remains visible when the pull request moves before 
   await page.getByRole("button", { name: "Update branch" }).click();
   await page.getByRole("button", { name: "Resolve conflicts" }).click();
   const dialog = page.getByRole("dialog", { name: "Resolve conflicts" });
-  await dialog.getByRole("textbox", { name: "README.md" }).fill("resolved\n");
+  await replaceFile(
+    dialog.getByRole("textbox", { name: "README.md" }),
+    "resolved",
+  );
   await dialog.getByRole("button", { name: "Mark as resolved" }).click();
   await dialog.getByRole("button", { name: "Commit merge" }).click();
   await expect(dialog.getByRole("alert")).toHaveText(
@@ -379,18 +389,21 @@ test("the branch update commits only after every conflicting file is resolved", 
   const readme = editor.getByRole("textbox", { name: "README.md" });
   const resolve = editor.getByRole("button", { name: "Mark as resolved" });
   const publish = editor.getByRole("button", { name: "Commit merge" });
-  await expect(readme).toHaveValue(marked);
+  await expect(readme.locator(".cm-line")).toHaveText(marked.split("\n"));
   await expect(resolve).toBeDisabled();
-  await readme.fill("combined README\n");
+  await replaceFile(readme, "combined README");
   await resolve.click();
   await expect(publish).toBeDisabled();
-  await editor.getByRole("button", { name: "docs/notes" }).click();
-  await editor
-    .getByRole("textbox", { name: "docs/notes" })
-    .fill("combined notes\n");
+  await expect(
+    editor.getByRole("button", { name: "docs/notes" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await replaceFile(
+    editor.getByRole("textbox", { name: "docs/notes" }),
+    "combined notes",
+  );
   await resolve.click();
   await editor.getByRole("button", { name: /README.md Resolved/ }).click();
-  await expect(readme).toHaveValue("combined README\n");
+  await expect(readme.locator(".cm-line")).toHaveText(["combined README", ""]);
   await publish.click();
   await expect(editor).toBeHidden();
   expect(writes).toEqual([
@@ -404,3 +417,122 @@ test("the branch update commits only after every conflicting file is resolved", 
     },
   ]);
 });
+
+for (const writer of ["fork", "upstream"]) {
+  test(`${writer} writers see only actions for their side of a cross-fork pull`, async ({
+    page,
+  }) => {
+    const fixture = await mockPullRequest(page);
+    const pull = fixture.pull();
+    const fork = {
+      id: "00000000-0000-4000-8000-000000000120",
+      owner: "survey",
+      name: "coast",
+    };
+    const root = "/api/repos/team/project";
+    const checks: string[] = [];
+    const update = {
+      request_id: "019b21da-55c0-7000-8000-000000000128",
+      version: pull.version,
+      base_oid: pull.base_oid,
+      head_oid: pull.head_oid,
+    };
+    let saved: unknown;
+    await page.route(
+      (url) => url.pathname === root + "/pulls/1",
+      (route) =>
+        route.fulfill({
+          json: {
+            ...pull,
+            head_repository: fork,
+            can_merge: writer === "upstream",
+            can_update_branch: writer === "fork",
+            merge_requirements: {
+              ...pull.merge_requirements,
+              required_approvals: 0,
+              checks: [],
+              bypass_options: [],
+              satisfied: true,
+            },
+          },
+        }),
+    );
+    await page.route(
+      (url) => url.pathname === root + "/branches/deletion",
+      (route) => {
+        checks.push("upstream");
+        return route.fulfill({ json: { retarget: null } });
+      },
+    );
+    await page.route(
+      (url) =>
+        url.pathname ===
+        "/api/repos/survey/coast/upstream-pulls/1/update-branch",
+      (route) => {
+        const request = route.request();
+        if (request.method() === "POST") {
+          expect(request.headers()["x-crab-repository-id"]).toBe(fork.id);
+          saved = request.postDataJSON();
+          return route.fulfill({
+            json: {
+              commit: "c".repeat(40),
+              branch: "refs/heads/resolve-pr-1",
+              pull_updated: true,
+            },
+          });
+        }
+        checks.push("fork");
+        expect(new URL(request.url()).searchParams.get("conflicts")).toBe(
+          "true",
+        );
+        return route.fulfill({
+          json: saved
+            ? { update: null }
+            : {
+                update,
+                merge_blocked: true,
+                head_is_default: false,
+                conflicts: [
+                  {
+                    path: "README.md",
+                    path_hex: "524541444d452e6d64",
+                    text: "<<<<<<< PR head\nfork\n=======\nbase\n>>>>>>> Base branch\n",
+                  },
+                ],
+              },
+        });
+      },
+    );
+    await page.goto("/team/project/pull/1");
+    const resolve = page.getByRole("button", { name: "Resolve conflicts" });
+    const merge = page.getByRole("button", {
+      name: "Merge pull request",
+      exact: true,
+    });
+    if (writer === "upstream") {
+      await expect(
+        page.getByText("Merge requirements met").first(),
+      ).toBeVisible();
+      await expect(merge).toBeEnabled();
+      await expect(resolve).toHaveCount(0);
+      expect(new Set(checks)).toEqual(new Set(["upstream"]));
+      return;
+    }
+    await resolve.click();
+    await expect(merge).toHaveCount(0);
+    expect(new Set(checks)).toEqual(new Set(["fork"]));
+    const dialog = page.getByRole("dialog", { name: "Resolve conflicts" });
+    await dialog.getByRole("button", { name: "Keep both" }).click();
+    await dialog.getByRole("button", { name: "Mark as resolved" }).click();
+    await expect(dialog.getByRole("checkbox")).toBeDisabled();
+    await dialog
+      .getByRole("button", { name: "Create branch and update PR" })
+      .click();
+    await expect(dialog).toBeHidden();
+    expect(saved).toEqual({
+      ...update,
+      new_branch: "resolve-pr-1",
+      resolutions: [{ path_hex: "524541444d452e6d64", text: "fork\nbase\n" }],
+    });
+  });
+}

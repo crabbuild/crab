@@ -331,6 +331,28 @@ The first page shows merge positions. Stage counts describe the current page.
   new candidates and fresh checks. If the response is lost, choose **Retry
   move to front** in the same dialog to recover the original result.
 
+### Resolve merge conflicts
+
+For a pull request from a fork, you need read access upstream and write access
+on the fork to resolve conflicts. Merging upstream requires separate permission.
+
+1. In **Conversation**, choose **Resolve conflicts**. Check the branch names
+   and commit IDs. This merges the entire base into the pull request head.
+2. Use **Previous conflict** and **Next conflict** to move through a file.
+   **Keep head** takes the pull request lines, **Keep base** takes the target
+   branch lines and **Keep both** puts head lines first. You can also edit the
+   text directly. Remove the marker lines before continuing.
+3. Choose **Mark as resolved** to move to the next file. You can revisit a
+   file and undo a choice. Editing a resolved file requires marking it again.
+   Closing the dialog keeps edits in memory while you stay on this comparison.
+4. Choose **Commit merge** or create a branch and update the pull request.
+   A protected head may require a new branch. Check the new head and review
+   the diff and checks on the still-open pull request.
+
+If the reply is lost, choose **Retry commit** to recover the same submission.
+If a branch moved, copy any edits you want to keep before refreshing.
+Use Git for conflicts outside the [browser limits](../../../crates/crab-server/docs/collaboration.md#update-the-head-branch-from-the-base).
+
 ### Follow a stack
 
 1. Open a PR from `docs` into `main`. Push a branch called `guide` that

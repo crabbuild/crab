@@ -2727,18 +2727,15 @@ same-repository and private organization fork pull requests. Crab verifies both
 tips and applies the head branch's protections, rulesets and file locks before
 publication. If the tips changed, refresh the comparison.
 
-If the changes
-conflict, choose **Resolve conflicts**, edit each file, and **Mark as resolved**.
-Choose **Commit merge** to publish the merge commit on the head branch. The
-browser editor supports overlapping changes in existing UTF-8 text files.
-Resolve binary and structural conflicts with Git. Head branch policy still
-applies when Crab publishes a browser resolution.
+For overlapping edits to existing UTF-8 files, use the
+[conflict editor](../../../packages/ui/docs/collaboration.md#resolve-merge-conflicts).
+Resolve binary, structural and oversized conflicts with Git.
 
-To publish a resolution when the head branch is protected, select **Create a
-branch and update this pull request** in the conflict editor. Enter an unused
-branch name in the head repository. Crab applies branch creation rules,
-publishes the resolved commit, and then switches the existing pull request to
-the new head.
+If head branch rules block a merge commit, Crab requires a new branch in
+the editor. If the head is the default branch, Crab suggests a new branch.
+Enter an unused name in the head repository. Crab checks branch creation
+rules, publishes the resolved commit and switches the existing pull request
+to the new head.
 
 The switch records an activity event, expires prior approvals,
 and starts a new review comparison. If the PR or a captured tip changes before
@@ -2845,6 +2842,10 @@ the commits. `resolutions` are valid for `merge_commit`. For a fork, use
 and bind the write to the fork repository ID. Retrying the same submission can
 recover the recorded commit after an interrupted response.
 
+For cross-fork pull requests, `can_update_branch` and `can_apply_suggestions`
+require upstream read access and fork write access. `can_merge` depends on
+upstream write access and merge requirements. Check these independently.
+
 Add `new_branch` with a short branch name to create a replacement head. The
 reply includes the fully qualified `branch` and `pull_updated`. A false
 `pull_updated` acknowledges Git publication and reports an incomplete PR switch.
@@ -2852,8 +2853,14 @@ Retrying the identical request can recover both results from their receipts.
 
 Pass `?conflicts=true` to preview the marked text of conflicting files. The
 response includes `conflicts` with each file's `path`, `path_hex` and `text`.
+When an update is available, `merge_blocked` reports whether head protection
+or rules prevent a direct merge commit for this writer. `head_is_default`
+identifies the default branch of the head repository. Publication rechecks
+the destination policy.
+
 Submit the preview's `update` with a `resolutions` array of `path_hex` and
-replacement `text` for every conflict.
+replacement `text` for every conflict. Remove all marker lines, including
+indented markers and markers with their labels removed.
 
 The preview and resolution support at
 most eight conflicting files, 128 KiB per file and 512 KiB total. Crab rechecks

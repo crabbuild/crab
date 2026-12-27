@@ -130,6 +130,13 @@ export function mergeStatusSummary(
       hint: `Changes to ${base} must go through the queue.`,
       action: "Queue options",
     };
+  if (pull.head_repository && !pull.can_update_branch && pull.can_merge)
+    return {
+      label: "Merge requirements met",
+      tone: "muted",
+      hint: "A writer on the fork can check and resolve conflicts.",
+      action: "Review merge",
+    };
   if (
     req.satisfied &&
     (!req.linear_history_required || pull.merge_methods.length > 0)
