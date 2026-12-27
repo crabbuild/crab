@@ -19,11 +19,23 @@ fn existing_account_views_default_to_the_bookmark_icon() {
     assert_eq!(stored.items[0].icon, Icon::Bookmark);
 }
 
+#[test]
+fn view_layouts_reject_unknown_modes_and_duplicate_columns() {
+    use crate::cells::directory::issue_views::Update;
+    let mut item = view(Uuid::now_v7());
+    item["layout"] = json!({"mode":"table","group":"Parent","hidden":["State","State"]});
+    let update: Update = serde_json::from_value(json!({"version":0,"items":[item]})).unwrap();
+    assert!(update.validate().is_err());
+    item["layout"] = json!({"mode":"invalid","group":"None","hidden":[]});
+    assert!(serde_json::from_value::<Update>(json!({"version":0,"items":[item]})).is_err());
+}
+
 #[tokio::test]
 async fn personal_issue_views_preserve_privacy_versions_and_deletion() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
-    let item = view(Uuid::now_v7());
+    let mut item = view(Uuid::now_v7());
+    item["layout"] = json!({"mode":"board","group":"Parent","hidden":["Author","Opened"]});
     let create = json!({"version":0,"items":[item]});
     assert_eq!(
         h.http

@@ -66,6 +66,16 @@ Try `is:ready`, `is:blocked` or `is:blocking` to triage open work.
 Use `parent-issue:42` for direct children or `descendant-of:42` for all
 levels. Combine these with `is:open` to hide closed issues.
 
+Use **Board** to group matching issues into lanes, initially by state.
+**Timeline** groups this page by opening month and shows elapsed time to
+closure or today. It does not infer due dates. Switch layouts to keep
+filters and selection. Expand folded branches before selecting across
+layouts. Triage users can close and reopen issues inline. The pencil
+edits titles where permitted. **Undo** reverses the last edit on this page.
+
+Save a personal or repository view to capture layout, grouping and hidden
+columns. Changes to an open saved view stay local until explicitly saved.
+
 Choose **Table** on an issues-only page to compare progress, ownership and
 parents. **Columns** and **Group issues by** persist in this browser. Group
 counts cover the current page. Issues with multiple labels or assignees

@@ -43,6 +43,50 @@ pub(crate) struct View {
     pub query: String,
     pub sort: Sort,
     pub direction: Direction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<Layout>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Layout {
+    mode: Mode,
+    group: Group,
+    hidden: Vec<Column>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    List,
+    Tree,
+    Table,
+    Board,
+    Timeline,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum Group {
+    None,
+    State,
+    Type,
+    Parent,
+    Author,
+    Assignees,
+    Labels,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+enum Column {
+    State,
+    Assignees,
+    Labels,
+    Type,
+    Parent,
+    Progress,
+    Author,
+    Opened,
+    Comments,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -100,6 +144,12 @@ impl Update {
                 return Err(
                     "View names require 1–80 characters without surrounding whitespace or controls",
                 );
+            }
+            if let Some(layout) = &view.layout {
+                let mut hidden = HashSet::new();
+                if !layout.hidden.iter().all(|column| hidden.insert(column)) {
+                    return Err("Hidden issue columns must be unique");
+                }
             }
             Query::parse(Some(&view.query))?;
         }

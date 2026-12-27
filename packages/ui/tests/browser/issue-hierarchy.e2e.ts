@@ -633,3 +633,55 @@ test("tree drag and undo use the acknowledged edge version", async ({
     { kind: "parent", child: 4, parent: 2, version: 2 },
   ]);
 });
+
+test("board and timeline preserve the issue selection and keyboard order", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.route("**/discussions/selection?**", (route) =>
+    route.fulfill({ json: { items: [] } }),
+  );
+  await page.goto(issues);
+  await page.getByRole("radio", { name: "Board", exact: true }).click();
+  const board = page.getByRole("region", { name: "Issue board" });
+  await expect(board.locator(".issue-link")).toHaveCount(6);
+  await board.getByRole("checkbox", { name: /Select issue #4:/ }).click();
+  await page.getByRole("radio", { name: "Timeline", exact: true }).click();
+  const timeline = page.getByRole("region", { name: "Issue timeline" });
+  await expect(
+    timeline.getByRole("checkbox", { name: /Select issue #4:/ }),
+  ).toBeChecked();
+  await timeline.locator(".issue-link").first().focus();
+  await page.keyboard.press("j");
+  await expect(timeline.locator(".issue-link").nth(1)).toBeFocused();
+  await page.reload();
+  await expect(timeline).toBeVisible();
+});
+
+test("table title undo submits the latest version", async ({ page }) => {
+  await setup(page);
+  const edits: unknown[] = [];
+  await page.route(
+    (url) => url.pathname === api + "/4",
+    (route) => {
+      const edit = route.request().postDataJSON();
+      edits.push(edit);
+      return route.fulfill({
+        json: { number: 4, title: edit.title, version: edit.version + 1 },
+      });
+    },
+  );
+  await page.goto(issues);
+  await page.getByRole("radio", { name: "Table", exact: true }).click();
+  await page.getByRole("button", { name: "Edit title of #4" }).click();
+  const input = page.getByRole("textbox", { name: "Title of #4" });
+  await input.fill("Verify staging");
+  await input.press("Enter");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect
+    .poll(() => edits)
+    .toEqual([
+      { version: 1, title: "Verify staging" },
+      { version: 2, title: "Verify deployment" },
+    ]);
+});
