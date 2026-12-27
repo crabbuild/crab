@@ -204,6 +204,45 @@ async fn dependencies_share_versions_activity_and_live_issue_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn concurrent_triagers_observe_one_close_and_the_same_unblocked_issue() {
+    let (h, alice, bob) = issues(&["Ship", "Blocker"]).await;
+    triage(&h, &alice).await;
+    update(&h, &alice, &format!("{BLOCKED}/2"), true, 0)
+        .await
+        .error_for_status()
+        .unwrap();
+    let path = format!("{REPO}/issues/2");
+    let blocker = h.json(&path, &bob).await;
+    let version = blocker["version"].as_u64().unwrap();
+    let change = |reason: &str| json!({"version":version,"state":"closed","state_reason":reason});
+    let (a, b) = tokio::join!(
+        h.write(Method::PATCH, &path, &alice, change("completed")),
+        h.write(Method::PATCH, &path, &bob, change("not_planned")),
+    );
+    let mut statuses = [a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let expected = if a.status() == StatusCode::OK {
+        "completed"
+    } else {
+        "not_planned"
+    };
+    for viewer in [&alice, &bob] {
+        let confirmed = h.json(&path, viewer).await;
+        assert_eq!(confirmed["version"], version + 1);
+        assert_eq!(confirmed["state_reason"], expected);
+        let page = h.json(&format!("{REPO}/issues"), viewer).await;
+        assert_eq!(page["counts"]["open"], 1);
+        assert_eq!(page["counts"]["closed"], 1);
+        assert_eq!(page["items"][0]["number"], 1);
+        assert_eq!(page["items"][0]["blocked"], false);
+        let blocked = h.json(&format!("{REPO}/issues?q=is:blocked"), viewer).await;
+        assert_eq!(blocked["matching"], 0);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dependency_cycle_checks_serialize_competing_edges() {
     let (h, alice, _) = issues(&["First", "Second", "Third", "Fourth", "Fifth"]).await;
     let first = format!("{BLOCKED}/2");
