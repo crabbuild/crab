@@ -300,7 +300,7 @@ async fn maintenance_finishes_another_repository_while_one_branch_is_busy() {
     let turn = h
         .server
         .iceberg
-        .turn(repo.id, "refs/heads/dev")
+        .turn(repo.id, "refs/heads/dev", false)
         .await
         .unwrap();
     let worker = tokio::spawn(maintenance::run(h.server.clone()));

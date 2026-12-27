@@ -641,6 +641,14 @@ unreferenced files. Measure cleanup after the grace period and reduce
 conflicts before increasing writer concurrency. These single trials do
 not establish a production throughput target.
 
+After adding the [branch queue conflict check](iceberg-tables.md#commit-protocol),
+two runs on the in-memory demo server passed all six waves. In the second run
+a PyIceberg HTTP response hook counted 115 successful table updates including
+seeds, 66 early conflicts and 153 other conflicts. The early replies avoided
+writer lease acquisition and table metadata reads for 30% of the 219 retries.
+Clients still wrote manifests and retried. Repeat on RustFS and the target
+provider before estimating latency or billing changes.
+
 ## Evidence required before promotion
 
 - Run release builds on the target object store. Record versions, hardware,

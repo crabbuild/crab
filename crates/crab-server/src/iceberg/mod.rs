@@ -87,7 +87,7 @@ const MAX_LISTED: usize = 10_000;
 const LIST_PAGE: usize = 1_000;
 
 /// Each branch's commit turn, by repository and branch.
-type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>;
+type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<Option<commit::Published>>>>;
 
 /// Catalog state shared by every request.
 pub(crate) struct State {
@@ -141,7 +141,8 @@ impl State {
         &self,
         repository: Uuid,
         branch: &str,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, CatalogError> {
+        keyed: bool,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Option<commit::Published>>, CatalogError> {
         let turn = {
             let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
             // An entry only this map holds has no commit running or waiting.
@@ -151,6 +152,13 @@ impl State {
         tokio::time::timeout(TURN_WAIT, turn.lock_owned())
             .await
             .map_err(|_| {
+                // A timeout says nothing about a previous attempt with this key.
+                // A 409 would invite a new write before checking its receipt.
+                if keyed {
+                    return CatalogError::Unavailable(
+                        "Branch busy. Retry without changing the request or its ID".into(),
+                    );
+                }
                 CatalogError::CommitFailed(
                     "Other commits kept this branch busy; reload the table and retry".to_owned(),
                 )
