@@ -321,6 +321,19 @@ async fn submit(
         // A 202 is safe only after the Cell has atomically pinned the
         // revision and recorded this actor's run. Lost replies reuse its ID.
         let _ = ack.send(lease.lease);
+        #[cfg(test)]
+        if background
+            && catalog
+                .server
+                .iceberg
+                .stop_after_sql_acceptance
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            // Simulate coordinator loss before plan registration. Release
+            // the local reader but leave the accepted Cell lease untouched.
+            candidate?.finish(Ok(())).await?;
+            return Err(busy());
+        }
         let result = async {
             let reader = match bound {
                 Some(commit) if !candidate.as_ref().is_ok_and(|view| view.commit() == commit) => {
@@ -604,6 +617,50 @@ async fn restore_catalog(
         principal,
         reference: commit.to_owned(),
     })
+}
+
+pub(crate) async fn dispatch(
+    server: Arc<Server>,
+    mut wakes: tokio::sync::mpsc::Receiver<crate::cells::repository::iceberg_wakes::Wake>,
+) -> crate::Result<()> {
+    use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+    use std::collections::HashSet;
+
+    let mut active = HashSet::new();
+    let mut pending = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = server.cancellation.cancelled() => break,
+            Some((repo, requests)) = pending.next(), if !pending.is_empty() => {
+                for request in requests {
+                    active.remove(&(repo, request));
+                }
+            }
+            message = wakes.recv(), if pending.len() < 4 => {
+                let Some(wake) = message else { break };
+                let Some(repo) = server.repositories.by_id(wake.repository) else { continue };
+                // Coalesce duplicate jobs without blocking a later expired
+                // lease in the same repository behind a long recovery.
+                let requests: Vec<_> = wake.requests.into_iter().filter(|&id| active.insert((repo.id, id))).collect();
+                if requests.is_empty() {
+                    continue;
+                }
+                let server = &server;
+                pending.push(async move {
+                    // Delivery can outlive the owner. A successful lookup
+                    // still needs a fenced Resume for each expired lease.
+                    if matches!(server.local_repository_owner(&repo).await, Ok(true)) {
+                        join_all(requests.iter().map(|&id| recover(server, &repo, id))).await;
+                    }
+                    (repo.id, requests)
+                });
+            }
+        }
+    }
+    // Let cancelled attempts release their pins and settle the ledger.
+    while pending.next().await.is_some() {}
+    Ok(())
 }
 
 pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, request: Uuid) {

@@ -99,6 +99,8 @@ pub(crate) struct State {
     coordinators: Arc<query::admission::Queue>,
     comparisons: query::compare::Registry,
     jobs: query::jobs::Registry,
+    #[cfg(test)]
+    stop_after_sql_acceptance: std::sync::atomic::AtomicBool,
     pressure: Arc<pressure::Pressure>,
     retained: snapshot::Claims,
     requests: Arc<Semaphore>,
@@ -122,6 +124,8 @@ impl State {
             coordinators: Default::default(),
             comparisons: Default::default(),
             jobs: Default::default(),
+            #[cfg(test)]
+            stop_after_sql_acceptance: Default::default(),
             pressure: Default::default(),
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),

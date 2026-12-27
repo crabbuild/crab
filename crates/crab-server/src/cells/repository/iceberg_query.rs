@@ -2,7 +2,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history};
+use super::{
+    CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history, iceberg_wakes,
+};
 use crate::{
     auth::Identity,
     cells::{Error, Result},
@@ -186,14 +188,19 @@ impl Ledger {
             .any(|b| b.request == request && b.expires > now)
     }
 
-    fn due(&self, now: i64) -> Option<Uuid> {
+    fn wake(&self) -> Option<(Uuid, i64)> {
         if self.work.is_none() && self.local.is_none() {
             return None;
         }
         if let Some((attempt, until)) = self.active {
-            return (until <= now).then_some(attempt.request);
+            return Some((attempt.request, until));
         }
-        self.sealed.filter(|id| !self.retained(*id, now))
+        self.sealed
+            .map(|id| (id, self.binding.as_ref().map_or(0, |b| b.expires)))
+    }
+
+    fn due(&self, now: i64) -> Option<Uuid> {
+        self.wake().filter(|(_, at)| *at <= now).map(|(id, _)| id)
     }
 
     fn apply(&mut self, now: i64, attempt: Attempt, action: Action) -> Outcome {
@@ -491,6 +498,7 @@ pub(super) fn cancel(cx: &Transaction<'_>, run: &history::IcebergRun) -> Result<
     let (attempt, _) = ledger.active.ok_or(Error::Unavailable)?;
     ledger.clear_chunks(cx)?;
     cx.delete_document(&id)?;
+    iceberg_wakes::update(cx, run.request_id, None)?;
     Ok((attempt.lease, ledger.spills()))
 }
 
@@ -663,6 +671,9 @@ fn claim(
         };
         let (old, stale) = active.remove(index);
         stale.clear_chunks(cx)?;
+        if let Some((id, _)) = stale.wake() {
+            iceberg_wakes::update(cx, id, None)?;
+        }
         cx.delete_document(&old)?;
     }
     let binding = ledger.binding.as_mut().ok_or(Error::Unavailable)?;
@@ -704,6 +715,9 @@ fn claim(
             batch.prune = 0;
         }
         cx.put_document(&pin, binding)?;
+    }
+    if let Some((request, at)) = ledger.wake() {
+        iceberg_wakes::update(cx, request, Some(at))?;
     }
     cx.put_document(&id, &ledger)?;
     let index = active.partition_point(|(key, _)| key < &id);
@@ -806,6 +820,7 @@ fn change(
         let reclaim = if cleanup { ledger.spills() } else { Vec::new() };
         let registering = matches!(action, Action::Start(_))
             || matches!(action, Action::Renew) && ledger.work.is_none() && ledger.local.is_none();
+        let previous = ledger.wake();
         let outcome = ledger.apply(now, attempt, action);
         if !matches!(
             outcome,
@@ -852,6 +867,10 @@ fn change(
                 ..attempt
             };
             history.finish(cx, original, done)?;
+        }
+        let next = if cleanup { None } else { ledger.wake() };
+        if previous != next {
+            iceberg_wakes::update(cx, attempt.request, next.map(|(_, at)| at))?;
         }
         if cleanup {
             cx.delete_document(&id)?;

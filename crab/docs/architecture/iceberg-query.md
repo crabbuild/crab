@@ -153,7 +153,7 @@ result has already rotated out. Start a new request for a fresh execution.
   background results remain addressable by ID for up to 24 hours from
   completion. The deadline limits reads of displaced results only. Cleanup
   happens on replacement, so idle repositories can retain bytes indefinitely.
-- With both `background=true` and `recover=true`, the maintenance pass can
+- With both `background=true` and `recover=true`, a replacement owner can
   reclaim a lost local attempt after lease expiry. It checks the original
   actor’s grant and repository generations and reopens the bound commit
   within the remaining execution and retry windows. A missing pin can still
@@ -734,29 +734,41 @@ lost response. Recovery reuses a complete stage from the first read.
 It recomputes only missing partitions. A displaced worker
 cannot replace a result or release the successor's claim.
 
-The S3-enabled table maintenance loop checks eight repositories per
-ten-second poll. It checks for expired jobs in the existing status read.
-A transient capacity or storage failure can yield the job immediately.
-The Cell expires the lease atomically, retaining completed slots and fencing
-late writes.
+The [Repository alarm](../../../crates/crab-server/src/cells/repository/iceberg_wakes.rs)
+tracks up to four SQL deadlines in one Cell document. Opted-in local
+attempts arm it on acceptance. Distributed attempts arm it on registration.
+Renewal moves the deadline. Cancellation and release remove it. A sealed
+foreground plan wakes at binding expiry for cleanup. The next alarm is
+the earliest deadline across SQL, Actions and issue transfers.
 
-If the Cell itself cannot commit the yield, crash expiry still
-applies. A disconnected foreground request releases its work. Maintenance
-prefers the oldest due lease and assigns peers to missing slots first.
-It checks readiness and memory before takeover, stage dispatch, local
-replay and final merge.
+On expiry the Cell commits a ten-second retry before sending one wake for
+the due jobs in that repository. A full channel, busy host or lost message
+leaves the retry armed. The S3-enabled server's
+[dispatcher](../../../crates/crab-server/src/iceberg/query/mod.rs)
+buffers up to 128 wakes, processes four batches concurrently and checks
+local ownership before claiming work. Duplicate wakes for in-flight jobs
+are ignored. Worker, background and read admission still apply.
 
-After a yield or a 90-second lease expiry, an
-eligible server can claim the job, reauthorize the actor, reopen the original commit,
-verify the fingerprint, finish missing slots and seal the work. This
-requires an available commit and a scan of the repository before the
-15-minute request window expires.
+A transient capacity or storage failure can yield the lease immediately,
+retaining completed slots and fencing late writes. If the yield fails to
+commit, the 90-second crash lease still applies. After takeover the server
+reauthorizes the actor, reopens the original commit, verifies the plan
+fingerprint and finishes missing slots. This requires an available commit
+and sufficient worker capacity inside the 15-minute retry window.
 
-A large catalog or an unavailable
-worker can delay recovery beyond this window. A client whose connection
-died resubmits the same request ID and body to collect the result. A new
-request can reclaim sealed scratch space. Normal release deletes the
-chunks. The maintenance loop reclaims abandoned work after expiry.
+The existing table maintenance poll also checks eight repositories every
+ten seconds on eligible deployments. Keep this repair path during alarm
+qualification. Both paths must win the same atomic lease before reading
+data. A disconnected foreground request releases its work. After owner
+loss a client can resubmit the same ID and body to collect a sealed result.
+
+Idle SQL schedules no alarms. Each shared alarm calculation reads one
+bounded SQL deadline document. A lease transition can rewrite or delete
+that document within its existing Cell transaction. A due alarm can
+rewrite it once per ten seconds while delivery is unavailable, up to
+six retries per minute per persistently due repository. Scheduling alone
+makes no table object requests. Execution can reread data for missing
+tasks, and release can delete external shuffle objects.
 
 Each mapper shares a 32 MiB local staging reservation across all buckets.
 One bucket may use all space left by the other streams. The worker writes

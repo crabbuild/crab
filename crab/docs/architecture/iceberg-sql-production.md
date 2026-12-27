@@ -43,8 +43,10 @@ result caching outside this release. A compute grant conveys no write access.
 
 The [native worker preview](iceberg-query.md#native-worker-preview) tracks
 the implemented subset. SQL-G adds bounded exit reasons and phase timings.
-SQL-A covers opt-in local restart through maintenance, owner-scoped
-receipt lookup and cancellation. The Cell fences late publication and
+SQL-A covers opt-in local restart, owner-scoped receipt lookup and
+cancellation. The [SQL wake index](../../../crates/crab-server/src/cells/repository/iceberg_wakes.rs)
+shares the Repository alarm with issue transfers and Actions. A bounded
+dispatcher handles due work independently of table maintenance. The Cell fences late publication and
 the workbench refreshes the winning state. Per-attempt progress, immediate
 peer interruption and durable cleanup tracking remain open. SQL-B separates
 displaced results from recent history within a second bounded window.
@@ -183,7 +185,7 @@ job lease can leave less than ten seconds for claim takeover.
 ### A3. Drive recovery independently
 
 [Maintenance](../../../crates/crab-server/src/iceberg/maintenance/mod.rs)
-currently waits ten seconds between batches and requests eight repositories
+at the baseline waited ten seconds between batches and requests eight repositories
 at a time. With 1,000 repositories all owned locally, 125 waits alone take
 1,250 seconds. This exceeds the 900-second retry window before any query
 or compaction work.

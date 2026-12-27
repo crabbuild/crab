@@ -1486,6 +1486,85 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native worker and the real 90-second lease"]
+async fn sql_alarm_reopens_the_accepted_commit_after_coordinator_loss() {
+    use datafusion::arrow::{array::Float64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+
+    let (mut h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 9]]).await;
+    let recovery = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    h.server
+        .iceberg
+        .stop_after_sql_acceptance
+        .store(true, std::sync::atomic::Ordering::Release);
+    let root = "/api/repos/team/private/tables";
+    let url = format!("{root}/query?background=true&recover=true");
+    let body = json!({"request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT avg(id) FROM t"});
+    let submit = async || {
+        let response = h.write(Method::POST, &url, &alice, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()
+    };
+    let ack = submit().await;
+    let id = ack["id"].as_str().unwrap();
+    let status = format!("{root}/queries/{id}");
+    let accepted = h.json(&status, &alice).await;
+    assert_eq!(accepted["state"], "running");
+    let (removed, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    assert_eq!(submit().await, ack);
+    tokio::time::sleep(Duration::from_secs(89)).await;
+    let done = tokio::time::timeout(Duration::from_secs(31), async {
+        loop {
+            let run = h.json(&status, &alice).await;
+            if run["state"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["commit"], accepted["commit"]);
+    let response = h
+        .http
+        .get(format!("{}{root}/queries?result={id}", h.origin))
+        .header("cookie", &alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-crab-commit"],
+        accepted["commit"].as_str().unwrap()
+    );
+    let bytes = response.bytes().await.unwrap();
+    let row = StreamReader::try_new(bytes.as_ref(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        4.0
+    );
+    h.server.cancellation.cancel();
+    recovery.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the native SQL worker"]
 async fn background_retries_keep_one_private_result_and_recheck_access() {
     use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};

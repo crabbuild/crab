@@ -39,6 +39,7 @@ pub(crate) mod iceberg_compute;
 pub(crate) mod iceberg_history;
 pub(crate) mod iceberg_maintenance;
 pub(crate) mod iceberg_query;
+pub(crate) mod iceberg_wakes;
 pub(crate) mod integrations;
 pub(crate) mod webhooks;
 pub(crate) use issues::{ListComments, UpdateComment, UpdateIssue};
@@ -239,12 +240,13 @@ fn integer(value: u64) -> crate::cells::Result<SqlValue> {
     })?))
 }
 
-// The SDK has one alarm per Repository. A retry in either domain must
-// preserve the other domain's earlier deadline, including on an empty queue.
+// The SDK has one alarm per Repository. Each domain must preserve
+// earlier deadlines in the others, including when its own queue empties.
 fn schedule(context: &Transaction<'_>) -> crate::cells::Result<()> {
     let transfers = issues::transfer::recovery::deadline(context)?;
     let runs = actions::deadline(context)?;
-    context.set_alarm(transfers.into_iter().chain(runs).min())
+    let sql = iceberg_wakes::deadline(context)?;
+    context.set_alarm(transfers.into_iter().chain(runs).chain(sql).min())
 }
 
 fn advance_revision(context: &Transaction<'_>) -> crate::cells::Result<()> {
