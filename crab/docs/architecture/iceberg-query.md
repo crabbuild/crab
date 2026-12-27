@@ -995,6 +995,9 @@ cargo test --locked -p crab-server --lib \
 
 The original loopback RustFS run passed both failures in 292.5 seconds.
 The batched admission build repeated both in 355.32 seconds in isolation.
+The [RustFS workflow](../../../.github/workflows/architecture.yml) now runs
+the test alongside the release checks. A local rerun with two Crab Server
+processes passed in 269.15 seconds including both fixed waits.
 An earlier attempt alongside a storage benchmark timed out creating the
 namespace, before fault injection. Failure recovery under simultaneous
 storage saturation remains unqualified.

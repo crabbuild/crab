@@ -1,0 +1,63 @@
+"""Share one PyIceberg appender per table and Git branch within an ingestion process."""
+
+from threading import Lock
+from uuid import uuid4
+
+import pyarrow as pa
+from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
+from pyiceberg.table import Table
+from pyiceberg.table.snapshots import Snapshot
+from requests.exceptions import ChunkedEncodingError, ConnectionError, Timeout
+
+
+class TableAppender:
+    """Serialize prepared Arrow batches on one exclusively owned table handle."""
+
+    def __init__(self, table: Table):
+        self._table = table
+        self._lock = Lock()
+        self._pending: str | None = None
+
+    @property
+    def pending_id(self) -> str | None:
+        """Snapshot property to investigate after an unconfirmed write."""
+        return self._pending
+
+    def append(self, batch: pa.Table) -> int:
+        """Commit one nonempty batch and return its confirmed snapshot ID."""
+        if not batch.num_rows:
+            raise ValueError("Prepare a nonempty batch before appending")
+        with self._lock:
+            if self._pending:
+                raise RuntimeError(f"Check snapshot history for crab.append-id={self._pending} before resuming")
+
+            # PyIceberg updates this handle with the committed metadata. Hold the
+            # lock through manifest creation so queued writers see the new parent.
+            self._pending = str(uuid4())
+            try:
+                self._table.append(batch, snapshot_properties={"crab.append-id": self._pending})
+            except (CommitFailedException, ValidationException):
+                # PyIceberg guarantees that these rejections did not publish.
+                # Refresh the stale parent before accepting another batch.
+                self._table.refresh()
+                self._pending = None
+                raise
+            except (CommitStateUnknownException, ConnectionError, Timeout, ChunkedEncodingError):
+                # A lost reply may hide a successful commit. Only acknowledge our
+                # own snapshot on this branch. Never retransmit uncertain rows.
+                self._table.refresh()
+                snapshot = self._confirmed()
+                if snapshot is None:
+                    raise
+            else:
+                snapshot = self._confirmed()
+                if snapshot is None:
+                    raise RuntimeError(f"Could not confirm crab.append-id={self._pending} in snapshot history")
+            self._pending = None
+            return snapshot.snapshot_id
+
+    def _confirmed(self) -> Snapshot | None:
+        snapshot = self._table.current_snapshot()
+        if snapshot and snapshot.summary and snapshot.summary.get("crab.append-id") == self._pending:
+            return snapshot
+        return None

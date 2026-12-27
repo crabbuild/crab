@@ -70,7 +70,7 @@ include an opt-in ten-host scan and the extended three-host fixture.
 | Three hosts, 1,025 identity partitions and 100,001 global equality keys | 512 surviving odd values with sum 262,144. Across the fleet 4,109 reads fetched 4,456,589 bytes. All three hosts repeated delete planning. |
 | Versioned v2 fixture, three successive snapshots with one new manifest each | The third append used two metadata GETs and seven HEADs including inventory. A cold verification used six GETs and three HEADs. The incremental walk passed after evicting individual projections. Same-size manifest corruption and a missing retained file were rejected. |
 | Two scheduled compactions | 130 files became three, then one. All 130 row values matched after both passes. The test reconfigured the schedule between passes. |
-| Repository GC with a tagged file and an active upload | The writer fence blocked the first attempt. Three subsequent sweeps removed one, one and zero objects after aging the next orphan. The tagged row and the active table's upload survived. |
+| [Repository GC](../../../crates/crab-cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs) during a range read and upload, in memory and on RustFS | The writer lease blocked the first attempt. A renewed reader capture deferred deletion until the read finished byte-for-byte. After release, three sweeps removed one, one and zero objects. The fixture advances object ages between sweeps. The tagged row and the active table's upload survived. |
 
 The ten-host fixture uses distinct object keys sharing one immutable Parquet
 buffer in memory. Each task fetches and decodes its assigned columns. The
@@ -646,8 +646,52 @@ two runs on the in-memory demo server passed all six waves. In the second run
 a PyIceberg HTTP response hook counted 115 successful table updates including
 seeds, 66 early conflicts and 153 other conflicts. The early replies avoided
 writer lease acquisition and table metadata reads for 30% of the 219 retries.
-Clients still wrote manifests and retried. Repeat on RustFS and the target
-provider before estimating latency or billing changes.
+Clients still wrote manifests and retried.
+
+#### Compare coordinated producers
+
+Repeat the command on a fresh demo server with `coordinated-writers` in
+place of `writers`. It shares one [PyIceberg appender](iceberg-tables.md#concurrent-pyiceberg-appends)
+per table and sets commit retries to zero. Each returned snapshot ID must
+appear in the correct table's history. A separate 34th table checks a
+lost acknowledgement after publication, a rejected stale parent and an
+unresolved request that must block the next batch.
+
+Each run completed 82 appends on one shared Mac using PyIceberg 0.12.
+The RustFS pair used the same debug Crab Server binary with fresh storage
+per run. The in-memory pair used the HTTP demo fixture. Times below cover
+only the shared table. Each cell measures one wave, with other builds on
+the host. Repeat on the target provider before estimating cloud costs.
+
+| Storage | Producers | 1 | 8 | 32 | Conflict retries | Stored Avro files |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| RustFS | Independent handles | 2.61 s | 48.90 s | 496.04 s | 507 | 1,098 |
+| RustFS | One appender | 2.20 s | 18.99 s | 75.83 s | 0 | 84 |
+| Memory | Independent handles | 0.06 s | 8.11 s | 22.54 s | 226 | 536 |
+| Memory | One appender | 0.07 s | 0.63 s | 3.35 s | 0 | 84 |
+
+On RustFS the 32 independent tables took 63.14 seconds with independent
+handles and 64.98 seconds with one appender per table. Both had zero
+conflicts. The benefit was specific to contention on the same table.
+
+The check paginates LIST under the shared table's metadata prefix once
+per trial, including abandoned files. The 42 snapshots needed one
+manifest and one manifest list each. On RustFS, coordinating producers
+avoided 1,014 extra Avro uploads and 1,014 rejected cleanup DELETE attempts.
+The appender adds one refresh on a lost reply or confirmed rejection
+and no extra catalog read on ordinary success. These counts
+exclude provider-internal requests and replication. Separate clients and
+other engines can still conflict.
+
+For a provider trial, point a disposable Crab Server at an isolated storage
+prefix. Reserve two fresh branches in its test repository. Give the Python
+client only the server's catalog and S3 gateway endpoints and a scoped Crab
+write key. Provider credentials stay with the server. For each branch,
+create the `qualification` namespace and call `writer_gate(catalog,
+coordinated=...)` with its PyIceberg catalog, using `False` on the first
+branch and `True` on the second. Record provider request counts and bytes
+by prefix alongside wave times. Retire the isolated test deployment after
+collecting the evidence.
 
 ## Evidence required before promotion
 

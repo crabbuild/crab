@@ -608,6 +608,37 @@ defaults. Iceberg Java, PyIceberg, and Trino default the signing name to
 `execute-api`. DuckDB's documentation does not say whether its SigV4 mode
 works against a self-hosted catalog address. Milestone 2 qualifies it.
 
+### Concurrent PyIceberg appends
+
+For multiple producers in one ingestion process, share a
+[TableAppender](../../../crates/crab-server/deploy/iceberg_append.py) per
+identity, Git branch and table. Add `crates/crab-server/deploy` to
+`PYTHONPATH`. With PyIceberg 0.12 and the catalog above, prepare nonempty
+Arrow batches before calling the writer.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from iceberg_append import TableAppender
+
+writer = TableAppender(catalog.load_table("analytics.events"))
+with ThreadPoolExecutor(max_workers=8) as pool:
+    snapshot_ids = list(pool.map(writer.append, batches))
+```
+
+Give the writer exclusive use of its table handle. It serializes file writes
+and commits for that table, using each commit's metadata for the next batch.
+Other tables can proceed in parallel. Separate processes and other engines
+still compete through Iceberg's optimistic concurrency checks.
+
+After a confirmed conflict or validation rejection, the writer refreshes
+and returns the error without resubmitting the batch. After a lost commit
+reply the writer refreshes once. It accepts the current
+snapshot only when its `crab.append-id` matches the batch. An unresolved
+failure blocks further appends. Record `writer.pending_id`, check that branch's
+snapshot history and resolve the original request before starting a new
+writer. Blindly retrying can duplicate rows. The writer keeps no durable
+record across process restarts.
+
 ### Endpoints
 
 | Route | Milestone |
