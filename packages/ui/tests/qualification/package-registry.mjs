@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { promisify } from "node:util";
+import { qualifyClient } from "./package-clients.mjs";
 import { chromium, expect } from "@playwright/test";
 
 const [, , baseURL, owner] = process.argv;
@@ -65,6 +66,10 @@ async function publishAndInstall(slug, token) {
     assert.equal(
       await readFile(join(consumer, "node_modules", name, "index.js"), "utf8"),
       source,
+    );
+    console.log(
+      "npm index.js",
+      createHash("sha256").update(source).digest("hex"),
     );
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -154,6 +159,11 @@ try {
     const download = await pending;
     assert.equal(download.suggestedFilename(), filename);
     assert.deepEqual(await buffer(await download.createReadStream()), bytes);
+    console.log(
+      "browser",
+      filename,
+      createHash("sha256").update(bytes).digest("hex"),
+    );
 
     return path;
   }
@@ -161,6 +171,7 @@ try {
   await page.goto(`/auth/login?return_to=${encodeURIComponent(home)}`);
   await expect(button("New registry")).toBeVisible();
 
+  const failures = [];
   for (const label of [
     "OCI",
     "PyPI",
@@ -187,11 +198,15 @@ try {
     await button("CLI & CI Setup").click();
     await expect(dialog).toContainText(`/${owner}/${slug}`);
     await button("Close", dialog).click();
-    if (label === "npm" || label === "OCI") {
+    if (label !== "Generic") {
       const registry = page.url();
       await button("Access Tokens").click();
       await page.getByLabel("Token name").fill(`${label} publisher`);
-      await page.getByRole("button", { name: /^Write write/ }).click();
+      await page
+        .getByRole("button", {
+          name: label === "OCI" ? /^Admin admin/ : /^Write write/,
+        })
+        .click();
       await button("Create Package Token").click();
       const token = await page.getByLabel("New token secret").inputValue();
       if (label === "npm") {
@@ -201,6 +216,14 @@ try {
           page.getByText(`@${owner}/widget`, { exact: true }).first(),
         ).toBeVisible();
       } else {
+        try {
+          await qualifyClient(label, origin, owner, slug, token);
+        } catch (error) {
+          failures.push(error);
+        }
+        await page.goto(registry);
+      }
+      if (label === "OCI") {
         await pushImage(slug, token);
         await page.goto(registry);
         await button("team/app").click();
@@ -257,6 +280,13 @@ try {
       headers: { Authorization: `Bearer ${token}` },
       redirect: "error",
     });
+  const denied = await fetch(file, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${token}` },
+    body: "replacement",
+    redirect: "error",
+  });
+  assert.equal(denied.status, 403);
   const response = await read();
   assert.equal(response.status, 200);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
@@ -265,6 +295,8 @@ try {
   await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
   await expect(secret).toHaveCount(0);
   assert.equal((await read()).status, 401);
+  if (failures.length)
+    throw new AggregateError(failures, "Registry clients failed");
 } finally {
   await browser.close();
 }

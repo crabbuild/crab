@@ -42,6 +42,9 @@ on:
       - "crates/**"
       - "packages/ui/src/lib/contracts.ts"
       - "packages/ui/scripts/contracts.mjs"
+      - "packages/ui/tests/qualification/package-*.mjs"
+      - "crab/scripts/e2e/qualify_registry_storage.py"
+      - "crab/scripts/e2e/run_concurrent_push_smoke.py"
       - "packages/ui/package.json"
   pull_request:
     paths:
@@ -83,6 +86,9 @@ on:
       - "crates/**"
       - "packages/ui/src/lib/contracts.ts"
       - "packages/ui/scripts/contracts.mjs"
+      - "packages/ui/tests/qualification/package-*.mjs"
+      - "crab/scripts/e2e/qualify_registry_storage.py"
+      - "crab/scripts/e2e/run_concurrent_push_smoke.py"
       - "packages/ui/package.json"
   workflow_dispatch:
     inputs:
@@ -295,6 +301,59 @@ jobs:
           done
           docker logs cell-runtime-rustfs >&2 || true
           exit 1
+
+      - name: Qualify package clients and registry recovery
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/package-clients"
+          python3 -m venv "$tools"
+          "$tools/bin/pip" install --no-cache-dir twine==6.2.0
+          curl -fsSL --retry 3 https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz -o "$tools/oras.tar.gz"
+          echo "6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64  $tools/oras.tar.gz" | sha256sum --check
+          tar -xzf "$tools/oras.tar.gz" -C "$tools/bin" oras
+          spec=a139cc423184af6078077b9b7ee336eddbd03f8f # distribution-spec v1.1.1
+          git clone --quiet --depth 1 --branch v1.1.1 https://github.com/opencontainers/distribution-spec "$tools/oci"
+          test "$(git -C "$tools/oci" rev-parse HEAD)" = "$spec"
+          (cd "$tools/oci/conformance" && go test -mod=readonly -c -o "$tools/bin/conformance.test")
+          export PATH="$tools/bin:$PATH"
+          if ! command -v bundle >/dev/null; then
+            gem install --no-document --install-dir "$tools/gems" --bindir "$tools/bin" bundler -v 2.5.23
+            export GEM_PATH="$tools/gems:$(gem env gempath)"
+          fi
+          evidence="$RUNNER_TEMP/crab-registry.log"
+          {
+            git rev-parse HEAD
+            node --version
+            npm --version
+            docker --version
+            docker buildx version
+            helm version --short
+            oras version
+            echo "OCI distribution-spec $spec"
+            twine --version
+            python3 -m pip --version
+            cargo --version
+            mvn --version
+            gradle --version
+            dotnet --version
+            gem --version
+            bundle --version
+          } | tee "$evidence"
+          for test in \
+            packages::protocols::tests::embedded_registry_browser_round_trip \
+            packages::oci::tests::live_docker_login_push_pull_end_to_end \
+            server::peer_e2e_tests::package_registry::rustfs_registry_handoff_preserves_bytes_and_authorization \
+            packages::protocols::tests::registry_concurrent_publishes_and_reads_preserve_bytes_and_request_budgets
+          do
+            result="$RUNNER_TEMP/registry-result.log"
+            cargo test -p crab-server --locked --lib "$test" -- --exact --ignored --nocapture 2>&1 | tee "$result" | tee -a "$evidence"
+            grep -q 'test result: ok. 1 passed; 0 failed;' "$result"
+          done
+
+          binary=$(cargo test -p crab-server --locked --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "crab_server" and .executable != null) | .executable')
+          test -x "$binary"
+          python3 -B crab/scripts/e2e/qualify_registry_storage.py "$binary" 2>&1 | tee -a "$evidence"
 
       - name: Verify native recovery, credential revocation, and protected merges
         run: |
@@ -539,6 +598,7 @@ jobs:
             ${{ runner.temp }}/crab-huggingface-*.log
             ${{ runner.temp }}/crab-rustfs-storage-timing.jsonl
             ${{ runner.temp }}/crab-iceberg.log
+            ${{ runner.temp }}/crab-registry.log
           if-no-files-found: warn
 
   binary-contracts:
