@@ -22,7 +22,7 @@ interface Preview {
   method?: MergeMethod;
 }
 
-interface Candidate {
+export interface Candidate {
   commit: string;
   base_oid: string;
   head_oid: string;

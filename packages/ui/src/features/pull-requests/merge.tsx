@@ -438,7 +438,7 @@ export function MergePanel({
             {unavailable ? (
               "The base or head branch is unavailable."
             ) : queued ? (
-              "The queue tests this pull request against the latest base before merging."
+              "Crab checks the combined changes and publishes them in queue order."
             ) : pending ? (
               "Retry to confirm the outcome of the original merge."
             ) : conflict === "conflict" ? (
@@ -661,6 +661,7 @@ export function MergePanel({
           pull={pull.number}
           oid={pull.head_oid}
           checks={requirements.checks}
+          queue={queued || queueRequired}
           source={pull.head_repository}
           refresh={refresh}
         />
@@ -685,7 +686,7 @@ export function MergePanel({
           />
         )}
       {!unavailable && (
-        <div className="merge-footer">
+        <div className="merge-footer empty:hidden">
           {pull.can_merge ||
           (!pending && (confirmation || bypassIds.length)) ? (
             <div className="merge-controls">

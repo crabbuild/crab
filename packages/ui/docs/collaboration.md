@@ -214,6 +214,21 @@ keeping the selected log open. **Jump to failed step** reveals its log.
 5. After the merge, use **View commit**, **Copy commit SHA** or
    **Review merged files** to verify what landed.
 
+### Follow the merge queue
+
+Open **Pull requests → Merge queue** and choose a target branch. **View queue**
+on a queued PR selects that branch and highlights the PR on its page.
+The first page shows merge positions. Stage counts describe the current page.
+
+- Open **Inspect checks** on one candidate to see its base, head and required
+  results. A passing candidate waits for the entries ahead of it. **Candidate
+  checks** opens the full report.
+- The first page refreshes every 15 seconds while visible and nonempty.
+  **Pause updates** stops polling. Use **Refresh queue** on any page.
+- Open a row’s actions to remove an entry or, as an admin, move it to the
+  front. Confirm the PR and target branch. Changing the order can require
+  new candidates and fresh checks.
+
 ### Follow a stack
 
 To stack two pull requests, open the first from `docs` into `main`. Open the

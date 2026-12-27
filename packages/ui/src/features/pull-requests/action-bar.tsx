@@ -48,7 +48,12 @@ export function PullActionBar({
       pull_tab: "files",
       threads: "unresolved",
     }),
-    queue: repoHref(repo, { view: "pulls", action: "queue" }),
+    queue: repoHref(repo, {
+      view: "pulls",
+      action: "queue",
+      branch: pull.base_ref,
+      focus: String(pull.number),
+    }),
     pulls: repoHref(repo, { view: "pulls" }),
   };
   const target = status.target === tab ? undefined : status.target;
