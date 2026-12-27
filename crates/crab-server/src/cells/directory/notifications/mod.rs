@@ -155,6 +155,7 @@ fn subject_id(repository: Uuid, subject: &str) -> Uuid {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason {
     Subscribed,
+    IssueUnblocked,
     Release,
     Assigned,
     ReviewRequested,
@@ -241,8 +242,22 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    fn display_reason(&self, other: &Self) -> Reason {
+        // Unblocked describes one transition. A later routine update should
+        // not suggest that the issue is still ready. Direct reasons persist.
+        let strongest = self.reason.max(other.reason);
+        if strongest != Reason::IssueUnblocked {
+            return strongest;
+        }
+        match self.notice.position().cmp(&other.notice.position()) {
+            std::cmp::Ordering::Less => other.reason,
+            std::cmp::Ordering::Greater => self.reason,
+            std::cmp::Ordering::Equal => strongest,
+        }
+    }
+
     fn merge(&mut self, incoming: Self) {
-        let reason = self.reason.max(incoming.reason);
+        let reason = self.display_reason(&incoming);
         // The strongest display reason can be older than the current
         // contribution. Only the actual addressable activity can reopen.
         let resumed = self.resumed.max(incoming.resumed);
@@ -392,7 +407,7 @@ impl Mutation for Deliver {
             };
             let now = context.now_ms();
             if let Some(filed) = previous.as_ref().filter(|filed| filed.retained(now)) {
-                incoming.reason = incoming.reason.max(filed.entry.reason);
+                incoming.reason = incoming.display_reason(&filed.entry);
                 incoming.read |=
                     filed.entry.read && filed.entry.notice.position() == incoming.notice.position();
                 incoming.resumed = incoming.resumed.max(

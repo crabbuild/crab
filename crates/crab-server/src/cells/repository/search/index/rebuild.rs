@@ -1,5 +1,6 @@
 use super::*;
 use crate::cells::repository::checks::summary;
+use crate::cells::repository::collaboration::dependencies;
 use crate::cells::repository::issues::issue_type::search as issue_types;
 use crate::cells::repository::pull_auto_merge;
 
@@ -59,6 +60,17 @@ impl Mutation for RebuildIndex {
                     return Err(crate::cells::Error::Invalid(
                         "discussion index generation is invalid",
                     ));
+                }
+                dependencies::install_index(context)?;
+                if current
+                    .as_ref()
+                    .is_some_and(|state| state.format == 18 && state.progress.is_none())
+                {
+                    context.put_document(
+                        STATE_KEY,
+                        &building(generation, SearchIndexPhase::IssueDependencies),
+                    )?;
+                    return progress(context);
                 }
                 pull_auto_merge::install_queue_index(context)?;
                 if current
@@ -183,6 +195,7 @@ impl Mutation for RebuildIndex {
                     SearchIndexPhase::MergeQueue => {
                         pull_auto_merge::backfill_queue_index(context, &mut build.after, BATCH)?
                     }
+                    SearchIndexPhase::IssueDependencies => dependencies::backfill(context, BATCH)?,
                     SearchIndexPhase::Reviews => super::super::reviews::reviews(context)?,
                     SearchIndexPhase::ReviewRequests => super::super::reviews::requests(context)?,
                     SearchIndexPhase::Milestones => {
@@ -219,6 +232,8 @@ impl Mutation for RebuildIndex {
                             }
                         }
                         rows.rows.len() < BATCH
+                            && (build.phase != SearchIndexPhase::Clear
+                                || dependencies::clear_index(context, BATCH)?)
                     }
                     SearchIndexPhase::Issues | SearchIndexPhase::Pulls => {
                         let (sql, kind) = if build.phase == SearchIndexPhase::Issues {
@@ -336,7 +351,12 @@ impl Mutation for RebuildIndex {
                                 current.progress = None;
                             }
                         }
-                        SearchIndexPhase::MergeQueue => current.progress = None,
+                        SearchIndexPhase::MergeQueue => {
+                            if begin_dependencies(context, build)? {
+                                current.progress = None;
+                            }
+                        }
+                        SearchIndexPhase::IssueDependencies => current.progress = None,
                     }
                 }
                 current
@@ -362,7 +382,19 @@ fn begin_queue(
 ) -> crate::cells::Result<bool> {
     build.phase = SearchIndexPhase::MergeQueue;
     build.after = 0;
-    pull_auto_merge::backfill_queue_index(context, &mut build.after, BATCH)
+    Ok(
+        pull_auto_merge::backfill_queue_index(context, &mut build.after, BATCH)?
+            && begin_dependencies(context, build)?,
+    )
+}
+
+fn begin_dependencies(
+    context: &Transaction<'_>,
+    build: &mut SearchIndexProgress,
+) -> crate::cells::Result<bool> {
+    build.phase = SearchIndexPhase::IssueDependencies;
+    build.after = 0;
+    dependencies::backfill(context, BATCH)
 }
 
 fn building(generation: Uuid, phase: SearchIndexPhase) -> State {

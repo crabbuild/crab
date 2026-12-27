@@ -201,6 +201,7 @@ pub(in crate::cells) fn dispatch_mutation(
         collaboration::submissions::preparation::Prepare::ID => {
             invoke_mutation::<collaboration::submissions::preparation::Prepare>(context, input)
         }
+        issues::views::Replace::ID => invoke_mutation::<issues::views::Replace>(context, input),
         issues::pins::SetPins::ID => invoke_mutation::<issues::pins::SetPins>(context, input),
         issues::issue_type::Set::ID => invoke_mutation::<issues::issue_type::Set>(context, input),
         collaboration::bulk::Edit::ID => {
@@ -625,6 +626,7 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<collaboration::submissions::preparation::GetPreparation>(context, input)
         }
         pulls::rollups::GetRollups::ID => invoke_read::<pulls::rollups::GetRollups>(context, input),
+        issues::views::List::ID => invoke_read::<issues::views::List>(context, input),
         issues::pins::GetPins::ID => invoke_read::<issues::pins::GetPins>(context, input),
         collaboration::bulk::Select::ID => {
             invoke_read::<collaboration::bulk::Select>(context, input)

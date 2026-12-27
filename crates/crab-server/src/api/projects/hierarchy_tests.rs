@@ -74,6 +74,21 @@ async fn issue_search_and_hierarchy_include_relationships_across_filters() {
         open["items"][0]["hierarchy"],
         json!({"parent":1,"progress":{"total":1,"closed":1}})
     );
+    for (filter, expected) in [
+        ("parent-issue:1", vec![2]),
+        ("descendant-of:1", vec![3, 2]),
+        ("no:parent-issue", vec![1]),
+        ("is:open%20descendant-of:1", vec![2]),
+    ] {
+        let results = h.json(&format!("{ROOT}/issues?q={filter}"), &alice).await;
+        let numbers: Vec<_> = results["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, expected, "{filter}");
+    }
     let root = h.json(TREE, &alice).await;
     assert_eq!(root["hierarchy"]["expandable"], json!([2]));
     let leaf = h.json(&format!("{ROOT}/issues/3/hierarchy"), &alice).await;
@@ -201,6 +216,40 @@ async fn browser_prioritizes_a_sub_issue_and_reloads_the_saved_order() {
         ])
         .await;
     browser.run(&["wait", root]).await;
+    browser
+        .run(&["click", r#"button[aria-label="Preview issue #1"]"#])
+        .await;
+    browser
+        .run(&[
+            "wait",
+            r#"[role="dialog"] a[aria-label="Open full issue"][href$="/issues/1"]"#,
+        ])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Browse hierarchy",
+            "--exact",
+        ])
+        .await;
+    browser
+        .run(&["wait", r#"[role="dialog"] [data-sub-issue="2"]"#])
+        .await;
+    browser.run(&["press", "j"]).await;
+    browser
+        .run(&[
+            "wait",
+            r#"[role="dialog"] a[aria-label="Open full issue"][href$="/issues/3"]"#,
+        ])
+        .await;
+    browser.run(&["press", "Escape"]).await;
+    browser
+        .run(&["wait", r#"button[aria-label="Preview issue #1"]:focus"#])
+        .await;
     browser.run(&["click", root]).await;
     browser
         .run(&[

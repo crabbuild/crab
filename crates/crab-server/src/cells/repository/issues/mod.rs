@@ -4,6 +4,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod pins;
 mod reads;
 pub(crate) mod transfer;
+pub(crate) mod views;
 use crate::cells::repository::collaboration::{
     Target,
     activity::{self, Action},

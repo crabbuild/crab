@@ -173,9 +173,20 @@ async fn complete(
     // repository may still contain a member whose access has been revoked.
     let access = app::membership(&server, &principal, &repo).await?;
     if access.principal.is_public_reader(repo.id) {
-        result
-            .items
-            .retain(|item| item.value.trim_start_matches('-') != "is:queued");
+        result.items.retain(|item| {
+            !matches!(
+                item.value.trim_start_matches('-'),
+                "is:queued"
+                    | "parent-issue:"
+                    | "descendant-of:"
+                    | "has:sub-issue"
+                    | "has:parent-issue"
+                    | "no:parent-issue"
+                    | "is:blocked"
+                    | "is:blocking"
+                    | "is:ready"
+            )
+        });
     }
     Ok(Json(result))
 }

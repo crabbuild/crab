@@ -43,6 +43,10 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(views::list).put(views::replace),
         )
         .route(
+            "/api/repos/{owner}/{name}/issue-views/shared",
+            get(views::shared).put(views::replace_shared),
+        )
+        .route(
             "/api/repos/{owner}/{name}/issues/templates",
             get(templates::list),
         )

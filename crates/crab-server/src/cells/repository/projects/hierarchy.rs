@@ -266,6 +266,7 @@ pub(super) fn change(
             activity::append(context, Target::Issue { number: child }, actor, action)?;
         }
     }
+    super::super::search::index::invalidate_cursors(context)?;
     advance_revision(context)?;
     Ok(MutationResult::Success(Outcome::Applied {
         project: None,

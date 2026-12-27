@@ -7,8 +7,8 @@ use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
     repository::{
-        CLASS, MAX_NUMBER, RepositoryAuthor, advance_revision, integer, settings, validate_author,
-        validate_number,
+        CLASS, MAX_NUMBER, RepositoryAuthor, advance_revision, integer, result_u64_from_row,
+        search, settings, validate_author, validate_number,
     },
 };
 
@@ -36,12 +36,16 @@ impl Direction {
         }
     }
 
-    fn prefix(self, issue: u64) -> String {
+    fn root(self) -> String {
         let name = match self {
             Self::BlockedBy => "blocked-by",
             Self::Blocking => "blocking",
         };
-        format!("{PREFIX}/issue-dependencies/{name}/{issue:016x}/")
+        format!("{PREFIX}/issue-dependencies/{name}/")
+    }
+
+    fn prefix(self, issue: u64) -> String {
+        format!("{}{issue:016x}/", self.root())
     }
 }
 
@@ -53,6 +57,16 @@ pub(crate) struct Pair {
 }
 
 impl Pair {
+    fn project(self, context: &Transaction<'_>, active: bool) -> Result<()> {
+        let sql = if active {
+            "INSERT INTO discussion_index_dependencies(blocked,blocker) VALUES (?,?) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM discussion_index_dependencies WHERE blocked=? AND blocker=?"
+        };
+        context.query(sql, &[integer(self.blocked)?, integer(self.blocker)?])?;
+        Ok(())
+    }
+
     fn key(self) -> String {
         format!(
             "{PREFIX}/issue-dependencies/pairs/{:016x}/{:016x}",
@@ -69,6 +83,68 @@ impl Pair {
         };
         Ok(Some([blocked, blocker]))
     }
+}
+
+pub(in crate::cells::repository) fn install_index(context: &Transaction<'_>) -> Result<()> {
+    context.delete_document(CURSOR)?;
+    context.install_schema(
+        "CREATE TABLE IF NOT EXISTS discussion_index_dependencies (
+            blocked INTEGER NOT NULL,
+            blocker INTEGER NOT NULL,
+            PRIMARY KEY(blocked,blocker)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS discussion_index_blocking
+            ON discussion_index_dependencies(blocker,blocked);",
+    )
+}
+
+const CURSOR: &str = "discussion-search/v1/dependency-cursor";
+
+pub(in crate::cells::repository) fn clear_index(
+    context: &Transaction<'_>,
+    batch: usize,
+) -> Result<bool> {
+    let rows = context.query(
+        "SELECT blocked,blocker FROM discussion_index_dependencies ORDER BY blocked,blocker LIMIT ?",
+        &[integer(batch as u64)?],
+    )?;
+    for row in &rows.rows {
+        context.query(
+            "DELETE FROM discussion_index_dependencies WHERE blocked=? AND blocker=?",
+            row,
+        )?;
+    }
+    Ok(rows.rows.len() < batch)
+}
+
+pub(in crate::cells::repository) fn backfill(
+    context: &Transaction<'_>,
+    batch: usize,
+) -> Result<bool> {
+    // An issue may span multiple batches. Resume from the full edge key and
+    // copy only active forward edges, skipping reverse entries and tombstones.
+    let after = context.document::<String>(CURSOR)?;
+    let prefix = Direction::BlockedBy.root();
+    let page = context.documents_after::<Edge>(&prefix, after.as_deref(), batch)?;
+    for (key, edge) in &page {
+        let blocked = key
+            .strip_prefix(&prefix)
+            .and_then(|suffix| suffix.split_once('/'))
+            .and_then(|(number, _)| u64::from_str_radix(number, 16).ok())
+            .ok_or(Error::Invalid("invalid dependency key"))?;
+        let pair = Direction::BlockedBy.pair(blocked, edge.number);
+        pair.project(context, true)?;
+    }
+    if page.len() == batch
+        && let Some((key, _)) = page.last()
+    {
+        context.put_document(CURSOR, key)?;
+        return Ok(false);
+    }
+    if after.is_some() {
+        context.delete_document(CURSOR)?;
+    }
+    Ok(true)
 }
 
 fn issue(number: u64) -> Subject {
@@ -91,6 +167,47 @@ pub(in crate::cells::repository) fn has_edges(
         }
     }
     Ok(false)
+}
+
+// Capture transitions in the same snapshot that closed or unlinked the
+// blocker. Waiting for notification delivery could miss an intervening reopen.
+pub(super) fn newly_unblocked(
+    context: &Transaction<'_>,
+    source: &activity::Event,
+) -> Result<Vec<u64>> {
+    let Target::Issue { number } = source.target else {
+        return Ok(Vec::new());
+    };
+    match &source.action {
+        activity::Action::IssueClosed { .. } => {
+            search::index::ensure_ready(context)?;
+            let rows = context.query(
+                "SELECT e.blocked FROM discussion_index_dependencies e
+                 JOIN repository_issues i ON i.number=e.blocked
+                 WHERE e.blocker=? AND i.state=0 AND NOT EXISTS (
+                   SELECT 1 FROM discussion_index_dependencies other
+                   JOIN repository_issues b ON b.number=other.blocker
+                   WHERE other.blocked=e.blocked AND b.state=0
+                 ) ORDER BY e.blocked",
+                &[integer(number)?],
+            )?;
+            rows.rows
+                .iter()
+                .map(|row| result_u64_from_row(row, 0))
+                .collect()
+        }
+        activity::Action::DependencyChanged {
+            number: blocker,
+            active: false,
+            ..
+        } if issue(*blocker).closed(context)? == Some(false)
+            && issue(number).closed(context)? == Some(false)
+            && !blocked(context, number, true)? =>
+        {
+            Ok(vec![number])
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 pub(in crate::cells::repository) fn blocked(
@@ -315,6 +432,7 @@ impl Mutation for Set {
                 return Ok(MutationResult::Rejected(reason));
             }
         }
+        search::index::ensure_ready(context)?;
         let state = State {
             active: input.active,
             version: next_version(prior.version)?,
@@ -336,6 +454,8 @@ impl Mutation for Set {
                 context.delete_document(&index)?;
             }
         }
+        pair.project(context, state.active)?;
+        search::index::invalidate_cursors(context)?;
         activity::append(
             context,
             Target::Issue {

@@ -345,3 +345,47 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
     drop((first, second, other));
     h.close().await;
 }
+
+#[tokio::test]
+async fn shared_views_are_member_readable_maintainer_managed_and_separate_from_private_views() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let shared = format!("{ROUTE}/shared");
+    let mut item = view(Uuid::now_v7());
+    item["query"] = json!("is:blocked OR has:sub-issue");
+    let create = json!({"version":0,"items":[item]});
+    let saved = json!({"version":1,"items":[item]});
+    for _ in 0..2 {
+        assert_eq!(
+            h.write(Method::PUT, &shared, &alice, create.clone())
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            saved
+        );
+    }
+    assert_eq!(
+        h.write(
+            Method::PUT,
+            &shared,
+            &alice,
+            json!({"version":0,"items":[]})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.json(ROUTE, &alice).await, json!({"version":0,"items":[]}));
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    assert_eq!(h.json(&shared, &bob).await, saved);
+    assert_eq!(
+        h.write(Method::PUT, &shared, &bob, json!({"version":1,"items":[]}))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(h.json(&shared, &alice).await, saved);
+    h.close().await;
+}
