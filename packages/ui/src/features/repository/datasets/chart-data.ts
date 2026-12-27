@@ -53,29 +53,43 @@ export type PlotOptions = {
   xTemporal?: boolean;
 };
 
-const SAFE_INT_STRING = /^-?(?:0|[1-9]\d{0,15})$/;
+const INTEGER_STRING = /^-?(?:0|[1-9]\d*)$/;
 const ISO_TEMPORAL =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
-const numeric = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value);
+function unsafeInteger(value: unknown) {
+  if (
+    typeof value === "string" &&
+    value.length >= 16 &&
+    INTEGER_STRING.test(value)
+  )
+    return !Number.isSafeInteger(Number(value));
+  if (typeof value === "bigint") return !Number.isSafeInteger(Number(value));
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    !Number.isSafeInteger(value)
+  );
+}
+
+function unsafeColumn(rows: DatasetRow[], name: string) {
+  return rows.some(({ row }) => unsafeInteger(row[name]));
+}
 
 export function toNumeric(
   value: unknown,
   allowNumericString = false,
 ): number | undefined {
-  if (numeric(value)) return value;
-  if (typeof value === "bigint") {
-    const converted = Number(value);
-    return Number.isFinite(converted) ? converted : undefined;
-  }
+  if (typeof value === "number")
+    return Number.isFinite(value) && !unsafeInteger(value) ? value : undefined;
   if (
-    allowNumericString &&
-    typeof value === "string" &&
-    SAFE_INT_STRING.test(value)
+    typeof value === "bigint" ||
+    (allowNumericString &&
+      typeof value === "string" &&
+      INTEGER_STRING.test(value))
   ) {
     const converted = Number(value);
-    return Number.isFinite(converted) ? converted : undefined;
+    return Number.isSafeInteger(converted) ? converted : undefined;
   }
   return undefined;
 }
@@ -120,7 +134,7 @@ function isNumericStringColumn(rows: DatasetRow[], name: string) {
     const value = row[name];
     if (value === null || value === undefined) continue;
     if (typeof value === "number" || typeof value === "bigint") continue;
-    if (typeof value === "string" && SAFE_INT_STRING.test(value)) {
+    if (typeof value === "string" && INTEGER_STRING.test(value)) {
       sawString = true;
       continue;
     }
@@ -141,14 +155,16 @@ function isTemporalColumn(rows: DatasetRow[], name: string) {
 }
 
 export function chartColumns(rows: DatasetRow[], names: string[]) {
-  const numericStrings = new Set(
-    names.filter((name) => isNumericStringColumn(rows, name)),
-  );
+  // Exclude the entire measure. Dropping only the large rows would make
+  // otherwise plausible sums and averages disagree with the table.
+  const unsafe = new Set(names.filter((name) => unsafeColumn(rows, name)));
   return {
+    unsafe: [...unsafe],
     numeric: names.filter(
       (name) =>
-        numericStrings.has(name) ||
-        rows.some(({ row }) => toNumeric(row[name]) !== undefined),
+        !unsafe.has(name) &&
+        (isNumericStringColumn(rows, name) ||
+          rows.some(({ row }) => toNumeric(row[name]) !== undefined)),
     ),
     categories: names.filter((name) =>
       rows.some(({ row }) => category(row[name]) !== undefined),
@@ -235,9 +251,15 @@ function quantile(sorted: number[], p: number): number {
   return sorted[lo] * (1 - fraction) + sorted[hi] * fraction;
 }
 
-function aggregateValues(values: number[], kind: AggregateKind): number {
-  if (kind === "sum") return values.reduce((a, b) => a + b, 0);
-  if (kind === "mean") return values.reduce((a, b) => a + b, 0) / values.length;
+function aggregateValues(values: number[], kind: AggregateKind) {
+  if (kind === "sum" || kind === "mean") {
+    let total = 0;
+    for (const value of values) {
+      total += value;
+      if (unsafeInteger(total)) return;
+    }
+    return kind === "mean" ? total / values.length : total;
+  }
   if (kind === "min") return Math.min(...values);
   if (kind === "max") return Math.max(...values);
   const sorted = [...values].sort((a, b) => a - b);
@@ -252,6 +274,8 @@ function groupedPlot(points: (PlotPoint & { count: number })[]) {
   };
 }
 
+const overflow = { points: [], included: 0, overflow: true };
+
 export function plotRows(
   rows: DatasetRow[],
   columns: string[],
@@ -259,7 +283,7 @@ export function plotRows(
   x?: string,
   y?: string,
   options: PlotOptions = {},
-): { points: PlotPoint[]; included: number } {
+): { points: PlotPoint[]; included: number; overflow?: boolean } {
   if (kind === "missing") {
     const points = columns
       .map((label) => ({
@@ -273,6 +297,23 @@ export function plotRows(
       .sort((a, b) => b.count - a.count);
     return { points, included: rows.length };
   }
+
+  // An existing selection may become unsafe after a search is cleared.
+  const numericX =
+    kind === "distribution" ||
+    kind === "scatter" ||
+    ((kind === "line" || kind === "area") && !options.xTemporal);
+  const measure =
+    kind === "heatmap"
+      ? options.group
+      : kind === "categories" || kind === "distribution"
+        ? undefined
+        : y;
+  if (
+    (numericX && x && unsafeColumn(rows, x)) ||
+    (measure && unsafeColumn(rows, measure))
+  )
+    return { points: [], included: 0 };
 
   const xNumericStr = x ? isNumericStringColumn(rows, x) : false;
   const yNumericStr = y ? isNumericStringColumn(rows, y) : false;
@@ -306,18 +347,14 @@ export function plotRows(
       }
       list.push(value);
     }
-    const points = [...buckets.entries()]
-      .map(([label, values]) => ({
-        label,
-        value: aggregateValues(values, mode),
-        count: values.length,
-      }))
-      .sort(
-        (a, b) =>
-          (b.value ?? 0) - (a.value ?? 0) || a.label.localeCompare(b.label),
-      )
-      .slice(0, 30);
-    return groupedPlot(points);
+    const points = [];
+    for (const [label, values] of buckets) {
+      const value = aggregateValues(values, mode);
+      if (value === undefined) return overflow;
+      points.push({ label, value, count: values.length });
+    }
+    points.sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
+    return groupedPlot(points.slice(0, 30));
   }
 
   if (kind === "categories") {
@@ -360,6 +397,7 @@ export function plotRows(
       (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
     );
     const grandTotal = sorted.reduce((sum, [, val]) => sum + val, 0);
+    if (unsafeInteger(grandTotal)) return overflow;
     if (!grandTotal) return { points: [], included: 0 };
     const top = sorted.slice(0, 8).map(([label, value]) => ({
       label,
@@ -449,10 +487,12 @@ export function plotRows(
     const points = [];
     for (const cell of cells.values()) {
       if (!keepX.has(cell.x) || !keepY.has(cell.y)) continue;
+      const value = aggregateValues(cell.values, mode);
+      if (value === undefined) return overflow;
       points.push({
         x: cell.x,
         y: cell.y,
-        value: aggregateValues(cell.values, mode),
+        value,
         count: cell.values.length,
       });
     }

@@ -43,9 +43,24 @@ function run(sql: string, mode: "explain" | "query") {
     mode === "explain"
       ? `EXPLAIN QUERY PLAN ${readQuery(sql)}`
       : boundedReadQuery(sql);
-  const result = database.exec(statement)[0];
+  // sql.js forwards the third argument to Statement.get, but @types/sql.js
+  // omits it. Reading as numbers first irreversibly rounds SQLite integers.
+  const db = database as typeof database & {
+    exec(
+      sql: string,
+      params: null,
+      config: { useBigInt: true },
+    ): { columns: string[]; values: unknown[][] }[];
+  };
+  const result = db.exec(statement, null, { useBigInt: true })[0];
   const values = result?.values ?? [];
-  const rows = values.slice(0, MAX_QUERY_ROWS);
+  const rows = values.slice(0, MAX_QUERY_ROWS).map((row) =>
+    row.map((value) => {
+      if (typeof value !== "bigint") return value;
+      const number = Number(value);
+      return Number.isSafeInteger(number) ? number : value.toString();
+    }),
+  );
   return {
     data: {
       columns: result?.columns ?? [],

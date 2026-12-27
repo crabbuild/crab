@@ -6,6 +6,53 @@ const rows = (...data: Record<string, unknown>[]): DatasetRow[] =>
 
 describe("dataset chart values", () => {
   it.each([
+    "9007199254740992",
+    "-9007199254740993",
+    "18446744073709551615",
+    9007199254740993n,
+    2 ** 53,
+  ])("rejects the whole measure when a filter reveals %s", (n) => {
+    const data = rows({ label: "a", n: 3 }, { label: "a", n });
+    const columns = ["label", "n"];
+    expect(chartColumns(data, columns)).toMatchObject({
+      numeric: [],
+      unsafe: ["n"],
+    });
+    expect(
+      plotRows(data, columns, "bar", "label", "n", { aggregate: "sum" }).points,
+    ).toEqual([]);
+    expect(plotRows(data, columns, "distribution", "n").points).toEqual([]);
+  });
+
+  it("preserves distinct int64 labels and both safe numeric boundaries", () => {
+    const data = rows(
+      { id: "9007199254740992", n: "9007199254740991" },
+      { id: "9007199254740993", n: -9007199254740991n },
+    );
+    expect(plotRows(data, ["id", "n"], "bar", "id", "n").points).toEqual([
+      { row: 1, label: "9007199254740992", value: Number.MAX_SAFE_INTEGER },
+      { row: 2, label: "9007199254740993", value: Number.MIN_SAFE_INTEGER },
+    ]);
+  });
+
+  it.each(["bar", "pie", "heatmap"] as const)(
+    "blocks unsafe %s totals from individually safe inputs",
+    (kind) => {
+      const data = rows(
+        { label: "a", n: Number.MAX_SAFE_INTEGER },
+        { label: "a", n: 2 },
+      );
+      const y = kind === "heatmap" ? "label" : "n";
+      expect(
+        plotRows(data, ["label", "n"], kind, "label", y, {
+          group: "n",
+          aggregate: "sum",
+        }),
+      ).toMatchObject({ overflow: true, points: [] });
+    },
+  );
+
+  it.each([
     ["bar", 30],
     ["box", 20],
     ["heatmap", 20],

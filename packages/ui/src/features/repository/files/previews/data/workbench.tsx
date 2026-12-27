@@ -39,6 +39,7 @@ import {
 } from "@primer/octicons-react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { DataExplorer, type TableRows, useTableRows } from "./explorer";
+import { SqlStatus, useSqlDraft } from "./sql-draft";
 import { QueryPlan } from "./plan";
 import {
   InputGroup,
@@ -422,8 +423,12 @@ export function DataWorkbench({
   const historyKey = `crab:data-workbench:${historyId ?? url}`;
   const [generation, setGeneration] = useState(0);
   const [session, setSession] = useState<QuerySession>();
-  const [queryDraft, setQueryDraft] = useState<string | undefined>(initialSql);
-  const query = queryDraft ?? session?.defaultQuery ?? defaultDataQuery();
+  const draft = useSqlDraft(
+    historyId && `crab:sql-draft:browser:${historyId}`,
+    initialSql,
+    session?.defaultQuery ?? defaultDataQuery(),
+  );
+  const { sql: query, edit: setQueryDraft } = draft;
   const [result, setResult] = useState<
     QueryResult & { mode: RunMode; sql: string; shared?: SqlChart }
   >();
@@ -501,7 +506,7 @@ export function DataWorkbench({
         opened = value;
         if (!active) return value.close();
         const initial =
-          initialSql !== undefined
+          initialSql !== undefined || draft.restored !== undefined
             ? undefined
             : await value.query(value.defaultQuery);
         if (active && id === request.current) {
@@ -872,6 +877,13 @@ export function DataWorkbench({
           {notice}
         </div>
       )}
+      <SqlStatus
+        draft={draft}
+        executed={result?.sql}
+        idle={!result && !error && phase === "ready"}
+        onRestore={() => setError(undefined)}
+        plan={result?.mode === "explain"}
+      />
       <div className="data-workbench-body">
         <Schema
           relations={session?.relations ?? []}

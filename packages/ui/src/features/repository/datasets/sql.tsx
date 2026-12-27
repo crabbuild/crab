@@ -16,6 +16,7 @@ import type { FilePreview } from "@/lib/contracts";
 import { formatBytes, formatCount } from "@/lib/format";
 import { storedContent } from "../files/content";
 import { MAX_PREVIEW_BYTES } from "../files/previews/model";
+import { SqlStatus, useSqlDraft } from "../files/previews/data/sql-draft";
 import { queryFormat } from "../files/previews/data/query";
 import type { Index } from "./indexed-rows";
 import { ViewTools, type StudioView } from "./views";
@@ -276,25 +277,35 @@ export function ServerSql({
   expanded?: boolean;
   initialFull?: boolean;
 }) {
-  const [sql, setSql] = useState(
-    initialSql ?? "SELECT count(*) AS rows FROM data",
+  const scope = JSON.stringify([repo.id, rev, config, split, account]);
+  const draft = useSqlDraft(
+    `crab:sql-draft:server:${scope}`,
+    initialSql,
+    "SELECT count(*) AS rows FROM data",
   );
+  const { sql } = draft;
   const [full, setFull] = useState(initialFull ?? false);
   const mutation = useMutation(csrf, repo);
   const background = sharded && repo.can_admin && !repo.archived;
-  const key = JSON.stringify(["dataset-sql", repo.id, rev, config, split]);
-  const [job, setJob] = useState<string | null>(() => {
+  const key = `crab:sql-job:${scope}`;
+  type Job = { id: string; query: string };
+  const [job, setJob] = useState<Job | null>(() => {
     if (!background || initialSql !== undefined) return null;
     try {
-      return sessionStorage.getItem(key);
+      const saved = JSON.parse(
+        sessionStorage.getItem(key) ?? "null",
+      ) as Job | null;
+      return typeof saved?.id === "string" && typeof saved.query === "string"
+        ? saved
+        : null;
     } catch {
       return null;
     }
   });
-  const remember = (id: string | null) => {
-    setJob(id);
+  const remember = (next: Job | null) => {
+    setJob(next);
     try {
-      if (id) sessionStorage.setItem(key, id);
+      if (next) sessionStorage.setItem(key, JSON.stringify(next));
       else sessionStorage.removeItem(key);
     } catch {
       /* Status remains available while this view is open. */
@@ -310,7 +321,7 @@ export function ServerSql({
     rows: Record<string, string | boolean | number | null>[] | null;
   }>(
     job
-      ? endpoint(repo, `datasets/queries/${encodeURIComponent(job)}`)
+      ? endpoint(repo, `datasets/queries/${encodeURIComponent(job.id)}`)
       : request
         ? endpoint(repo, "datasets/sql", { rev, config, split, ...request })
         : null,
@@ -358,7 +369,7 @@ export function ServerSql({
             );
             if (result) {
               setRequest(undefined);
-              remember(result.id);
+              remember({ id: result.id, query });
             }
             return;
           }
@@ -376,7 +387,7 @@ export function ServerSql({
           maxLength={2048}
           className="font-mono!"
           value={sql}
-          onChange={(event) => setSql(event.target.value)}
+          onChange={(event) => draft.edit(event.target.value)}
         />
         {sharded && (
           <label className="flex items-center gap-2 text-xs">
@@ -422,6 +433,11 @@ export function ServerSql({
         </p>
       )}
       {mutation.error && <p role="alert">{mutation.error}</p>}
+      <SqlStatus
+        draft={draft}
+        executed={data?.rows ? (job?.query ?? request?.query) : undefined}
+        idle={!job && !request && !mutation.pending}
+      />
       {(request || job) && (
         <Result state={state} timingLabel="Server SQL">
           {() =>
@@ -439,7 +455,7 @@ export function ServerSql({
                     await mutation.run(
                       endpoint(
                         repo,
-                        `datasets/queries/${encodeURIComponent(job)}`,
+                        `datasets/queries/${encodeURIComponent(job.id)}`,
                       ),
                       "DELETE",
                       {},

@@ -1,3 +1,4 @@
+import { AlertIcon } from "@primer/octicons-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { parse, View } from "vega";
 import { expressionInterpreter } from "vega-interpreter";
@@ -645,7 +646,7 @@ export default function DatasetCharts({
     eligible.temporal.includes(effectiveX),
   );
 
-  const { points, included } = useMemo(
+  const { points, included, overflow } = useMemo(
     () =>
       plotRows(rows, columns, mode, effectiveX, effectiveY, {
         group: effectiveGroup,
@@ -945,7 +946,25 @@ export default function DatasetCharts({
           </span>
         </div>
       </div>
-      {plot ? (
+      {eligible.unsafe.length > 0 && (
+        <div
+          role="status"
+          className="flex items-start gap-2 border-b border-warning/30 bg-warning/10 px-3 py-2 text-xs wrap-anywhere"
+        >
+          <AlertIcon className="shrink-0" />
+          <span>
+            <strong>Large integers in {eligible.unsafe.join(", ")}.</strong> Use
+            labels to preserve every digit. Numeric axes would round these
+            values.
+          </span>
+        </div>
+      )}
+      {overflow ? (
+        <p className="px-3 py-6 text-sm" role="status">
+          The total exceeds the exact integer range for charts. Choose another
+          aggregation or use the table.
+        </p>
+      ) : plot ? (
         <ChartDisplay
           plot={plot}
           points={points}
