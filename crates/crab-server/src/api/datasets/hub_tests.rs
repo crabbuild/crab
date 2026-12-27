@@ -169,11 +169,15 @@ const SPLITS: &[u8] = br#"{"version":1,"configurations":[{"name":"default","spli
 ]}]}"#;
 
 fn parquet(ids: &[i64]) -> Vec<u8> {
+    parquet_with_text_column(ids, "text")
+}
+
+fn parquet_with_text_column(ids: &[i64], column: &str) -> Vec<u8> {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     let text: Vec<_> = ids.iter().map(|id| format!("row {id}")).collect();
     let batch = RecordBatch::try_from_iter([
         ("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef),
-        ("text", Arc::new(StringArray::from(text)) as ArrayRef),
+        (column, Arc::new(StringArray::from(text)) as ArrayRef),
     ])
     .unwrap();
     let mut writer =
@@ -210,10 +214,13 @@ impl Fixture {
     /// Publishes one split of every state: converted, Parquet-native with a
     /// Git and an LFS file, failing, never queued, and unsupported.
     async fn new() -> Self {
+        // An integer outside the f64-exact range proves values stay exact.
+        Self::with_last_shard(parquet(&[3, i64::MAX])).await
+    }
+
+    async fn with_last_shard(stored: Vec<u8>) -> Self {
         let (h, counter, repo) = counted().await;
         let ordinary = parquet(&[1, 2]);
-        // An integer outside the f64-exact range proves values stay exact.
-        let stored = parquet(&[3, i64::MAX]);
         let oid: [u8; 32] = Sha256::digest(&stored).into();
         let size = stored.len() as u64;
         let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix);
@@ -386,6 +393,46 @@ async fn conversion_maps_parquet_native_splits_to_their_data_files_in_order() {
         f.reads(f.lfs.as_ref()),
         [ObjectReadKind::Head, ObjectReadKind::Range]
     );
+    f.h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_rejects_incompatible_shards_without_reading_rows_or_omitting_downloads() {
+    let f = Fixture::with_last_shard(parquet_with_text_column(&[3], "later")).await;
+    let snapshot = f.prepare().await;
+    f.counter.reset();
+    let server = &f.h.server;
+    for result in [
+        snapshot
+            .page(server, "default", "native", window(2, 1))
+            .await,
+        snapshot.preview(server, ("default", "native")).await,
+        snapshot
+            .search(server, "default", "native", "row", window(0, 1))
+            .await,
+    ] {
+        assert!(matches!(result, Err(Problem::Conversion(_))));
+    }
+    assert_eq!(
+        snapshot
+            .files(server, "default", "native")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(f.reads("lfs/").is_empty());
+    assert!(f.reads("dataset-index-v2/").is_empty());
+    let states = snapshot.state(server).await.unwrap();
+    assert!(matches!(
+        states[1],
+        SplitState::Ready(Capabilities {
+            page: false,
+            search: false,
+            filter: false,
+            statistics: true
+        })
+    ));
     f.h.close().await;
 }
 

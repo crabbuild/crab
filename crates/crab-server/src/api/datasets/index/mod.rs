@@ -371,7 +371,14 @@ fn native_file(path: &FsPath, cancel: &CancellationToken) -> Result<NativeFile, 
         }
         hash.update(&buffer[..read]);
     }
+    // Compare the logical Viewer columns at preparation time. Row requests
+    // must not fetch every shard footer or lose a column on later pages.
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let viewer_schema = Features::from_arrow(reader.schema())
+        .ok()
+        .map(|features| *blake3::hash(features.to_json().as_bytes()).as_bytes());
     Ok(NativeFile {
+        viewer_schema,
         bytes,
         sha256: hash.finalize().into(),
     })

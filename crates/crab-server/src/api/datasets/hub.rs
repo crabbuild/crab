@@ -258,6 +258,7 @@ impl Snapshot {
         let key = self.key(&view)?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
+            check_schema(&receipt)?;
             let files = self.listed(&key, &receipt, view.files)?;
             let (rows, footer) = match receipt {
                 Receipt::Ready {
@@ -430,9 +431,7 @@ impl Snapshot {
         admission.acquire(server).await?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
-            if matches!(receipt, Receipt::Sharded { .. }) {
-                return Err(Problem::Capability);
-            }
+            check_schema(&receipt)?;
             let cancel = server.cancellation.child_token();
             let _guard = cancel.clone().drop_guard();
             let data = super::open(
@@ -502,7 +501,7 @@ impl Snapshot {
 
     /// The Arrow schema of a Split's conversion, from one footer: the derived
     /// file's, or the first Data_File's for Parquet-native Splits.
-    /// `conversion` rejects native Splits whose files differ.
+    /// `check_schema` has verified the native shards agree on Viewer features.
     async fn schema(
         &self,
         key: &index::Key,
@@ -586,14 +585,6 @@ impl Snapshot {
                     schema,
                     uncompressed: bytes,
                 } = footer(size, &mut (&mut source, &reader)).await?;
-                if first
-                    .as_ref()
-                    .is_some_and(|first| first.fields() != schema.fields())
-                {
-                    return Err(Problem::Conversion(
-                        "Parquet files in this split have different schemas".into(),
-                    ));
-                }
                 first.get_or_insert(schema);
                 total = total.checked_add(count).ok_or(index::Error::Invalid)?;
                 uncompressed = uncompressed
@@ -613,33 +604,41 @@ impl Snapshot {
     }
 }
 
-fn observed(status: Option<Status>) -> SplitState {
-    let all = Capabilities {
-        page: true,
-        search: true,
-        filter: true,
-        statistics: true,
+// Viewer encodes all rows against a single schema. Data Studio can still
+// query heterogeneous shards by name, and the Hub can serve the raw files.
+fn check_schema(receipt: &Receipt) -> Result<(), Problem> {
+    let native = match receipt {
+        Receipt::Ready {
+            parquet: Some(_), ..
+        } => return Ok(()),
+        Receipt::Ready { native, .. } | Receipt::Columnar { native, .. } => native,
+        Receipt::Sharded { .. } | Receipt::Failed { .. } => return Err(Problem::Capability),
     };
+    let first = native.first().ok_or(index::Error::Invalid)?;
+    let schema = first.viewer_schema.ok_or(Problem::Unsupported)?;
+    if native.iter().any(|file| file.viewer_schema != Some(schema)) {
+        return Err(Problem::Conversion(
+            "Parquet files in this split have different schemas".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn observed(status: Option<Status>) -> SplitState {
     match status {
-        Some(Status::Complete(Receipt::Ready { .. })) => SplitState::Ready(all),
-        Some(Status::Complete(Receipt::Columnar { native, .. })) => {
-            // The counting scan rejects these splits before evaluating a predicate.
-            let countable = native.len() <= index::SCAN_FILES;
+        Some(Status::Complete(Receipt::Failed { message })) => SplitState::Failed(message),
+        Some(Status::Complete(receipt)) => {
+            let page = check_schema(&receipt).is_ok();
+            // Columnar counting scans reject larger splits before evaluating a predicate.
+            let countable = page
+                && !matches!(&receipt, Receipt::Columnar { native, .. } if native.len() > index::SCAN_FILES);
             SplitState::Ready(Capabilities {
+                page,
                 search: countable,
                 filter: countable,
-                ..all
+                statistics: true,
             })
         }
-        // Sharded inventories page by continuation and count no matches, so
-        // the facade serves only their statistics.
-        Some(Status::Complete(Receipt::Sharded { .. })) => SplitState::Ready(Capabilities {
-            page: false,
-            search: false,
-            filter: false,
-            statistics: true,
-        }),
-        Some(Status::Complete(Receipt::Failed { message })) => SplitState::Failed(message),
         Some(Status::Job(job)) => failure(job).map_or(SplitState::Pending, SplitState::Failed),
         None => SplitState::Pending,
     }

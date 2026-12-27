@@ -137,6 +137,8 @@ pub(crate) struct Converted {
 /// Identity of one native Parquet file, in manifest order.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct NativeFile {
+    /// Ordered Viewer features, including logical labels. None for unsupported types.
+    pub viewer_schema: Option<[u8; 32]>,
     pub bytes: u64,
     pub sha256: [u8; 32],
 }
