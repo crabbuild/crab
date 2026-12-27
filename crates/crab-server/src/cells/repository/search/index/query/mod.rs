@@ -508,19 +508,26 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     // selects only closed work. Rows and both targets share this native snapshot.
     let started = std::time::Instant::now();
     let (base, navigation) = query.state_navigation();
-    let predicate = expression(&base, &mut bindings)?;
-    let count_filter = format!("{kind_clause} AND ({predicate})");
-    let totals = context.sql(&SqlBatch {
-        statements: vec![statement(
-            &format!(
-                "{} SELECT d.state, COUNT(*) FROM discussion_index d {} WHERE {count_filter} GROUP BY d.state",
-                bindings.head_cte(), bindings.head_joins()
-            ),
-            bindings.values.clone(),
-        )],
-    })?;
+    let issue_only = subject_kind.is_none()
+        && matches!(
+            base,
+            Expression::Term {
+                value: Term::Kind(SubjectKind::Issue),
+                ..
+            }
+        );
+    let totals = if issue_only {
+        context.query("SELECT state,total FROM discussion_issue_totals", &[])?
+    } else {
+        let predicate = expression(&base, &mut bindings)?;
+        let count_filter = format!("{kind_clause} AND ({predicate})");
+        context.query(&format!(
+            "{} SELECT d.state, COUNT(*) FROM discussion_index d {} WHERE {count_filter} GROUP BY d.state",
+            bindings.head_cte(), bindings.head_joins()
+        ), &bindings.values)?
+    };
     let mut counts = StateCounts::default();
-    for row in &totals[0].rows {
+    for row in &totals.rows {
         let state = crate::cells::repository::result_u64_from_row(row, 0)?;
         let count = crate::cells::repository::result_u64_from_row(row, 1)?;
         match state {
@@ -575,11 +582,30 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
         "1".into()
     };
     let limit = bindings.bind(SqlValue::Integer(i64::from(input.limit) + 1));
-    let sql = format!(
-        "{} SELECT number, sort_key, comments, reactions, kind FROM (SELECT d.kind, d.number, {order} AS sort_key, d.comments, d.reactions FROM discussion_index d {} WHERE {filter}) WHERE {seek} ORDER BY sort_key {direction}, number {direction}, kind {direction} LIMIT {limit}",
-        bindings.head_cte(),
-        bindings.head_joins()
-    );
+    let sql = if issue_only
+        && matches!(input.sort, Sort::Created | Sort::Updated)
+        && let super::super::navigation::StateNavigation::State { selected, .. } = &navigation
+    {
+        let state = match selected {
+            super::super::navigation::StateSelection::Open => 0,
+            super::super::navigation::StateSelection::Closed => 1,
+        };
+        let column = if input.sort == Sort::Created {
+            "created_at_ms"
+        } else {
+            "updated_at_ms"
+        };
+        format!("SELECT number, sort_key, comments, reactions, kind FROM (
+            SELECT 0 AS kind, o.number, o.{column} AS sort_key, d.comments, d.reactions
+            FROM discussion_issue_order o CROSS JOIN discussion_index d ON d.kind=0 AND d.number=o.number
+            WHERE o.state={state}) WHERE {seek} ORDER BY sort_key {direction}, number {direction} LIMIT {limit}")
+    } else {
+        format!(
+            "{} SELECT number, sort_key, comments, reactions, kind FROM (SELECT d.kind, d.number, {order} AS sort_key, d.comments, d.reactions FROM discussion_index d {} WHERE {filter}) WHERE {seek} ORDER BY sort_key {direction}, number {direction}, kind {direction} LIMIT {limit}",
+            bindings.head_cte(),
+            bindings.head_joins()
+        )
+    };
     let rows = context.sql(&SqlBatch {
         statements: vec![statement(&sql, bindings.values)],
     })?;
