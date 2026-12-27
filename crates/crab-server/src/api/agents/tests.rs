@@ -589,6 +589,117 @@ fn execution(port: u16) -> crate::AgentExecution {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and the pinned Pi worker"]
+async fn pi_selection_preview_checks_the_tip_and_writer_without_admitting_a_turn() {
+    let (_key, mut p) = profile();
+    p.execution = Some(execution(1));
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let alice = h.login().await;
+    let url = format!("{ROOT}/selection");
+    let request = request(&h).await;
+    let input = json!({"profile":"team","branch":"refs/heads/main","expected_head":request["expected_head"],
+        "selection":{"kind":"file","path":"asset","start":2,"end":2}});
+    let calls = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let preview = async |body: &Value| {
+        let _ = calls();
+        let response = h
+            .write(Method::POST, &url, &alice, body.clone())
+            .await
+            .error_for_status()
+            .unwrap();
+        let cost = calls();
+        eprintln!(
+            "Selection preview fixture {} {cost:?}",
+            body["selection"]["path"]
+        );
+        assert!(
+            cost.gets + cost.heads <= 128
+                && cost.lists <= 16
+                && cost.puts == 0
+                && cost.deletes == 0
+                && cost.read_bytes <= 2 << 20,
+            "{cost:?}"
+        );
+        assert_eq!(
+            response.headers()[reqwest::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let page: Value = response.json().await.unwrap();
+        assert_eq!(page["item"]["text"], "needle and thread");
+        assert_eq!(page["commit"], body["expected_head"]);
+    };
+    preview(&input).await;
+    assert_eq!(h.json(SESSIONS, &alice).await, json!([]));
+    let rejected = async |selection: Value, status: StatusCode| {
+        let mut body = input.clone();
+        body["selection"] = selection;
+        let response = h.write(Method::POST, &url, &alice, body).await;
+        assert_eq!(response.status(), status);
+        assert!(!response.text().await.unwrap().contains("needle"));
+    };
+    rejected(
+        json!({"kind":"file","path":"asset","start":1,"end":101}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    rejected(
+        json!({"kind":"comparison","pull":1,"base":input["expected_head"]}),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    assert_eq!(
+        h.write(Method::POST, &url, &bob, input.clone())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let head = publish(
+        &h.server.repositories.values()[0],
+        b"public line\nAPI_KEY = 'example-only'",
+    )
+    .await;
+    rejected(input["selection"].clone(), StatusCode::CONFLICT).await;
+    let mut sensitive = input.clone();
+    sensitive["expected_head"] = json!(head);
+    sensitive["selection"]["start"] = json!(1);
+    sensitive["selection"]["end"] = json!(1);
+    let page: Value = h
+        .write(Method::POST, &url, &alice, sensitive)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["omitted"], "sensitive_file");
+    assert!(page.get("item").is_none());
+
+    // Use one shared blob so the wide fixture exercises path traversal
+    // without launching a Git process for each unrelated entry.
+    let mut history = git::HistoryBuilder::new();
+    let names: Vec<_> = (0..2400).map(|i| format!("other-{i}")).collect();
+    let mut files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_bytes(), git::Item::File(0o100644, b"other")))
+        .collect();
+    files.push((
+        b"target",
+        git::Item::File(0o100644, b"wide\nneedle and thread\nlast\n"),
+    ));
+    let tree = history.tree(&[(b"src", git::Item::Tree(&files))]);
+    history.commit(&tree, &[], "Wide directory");
+    let head = publish_history(&h.server.repositories.values()[0], history.finish()).await;
+    let mut nested = input.clone();
+    nested["expected_head"] = json!(head);
+    nested["selection"]["path"] = json!("src/target");
+    preview(&nested).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, pinned Pi dependencies and the worker launcher"]
 async fn pi_preflight_excludes_only_broken_installations() {
     let (_key, preview) = profile();
@@ -1631,6 +1742,19 @@ async fn pi_develop_publishes_only_the_reviewed_manifest_and_retires_the_pin() {
     let feedback = json!({"request_id":Uuid::now_v7(),"mode":"ask","profile":"team","branch":branch,
         "expected_head":result["commit"],"prompt":"Review question","selection":{
            "kind":"review","pull":result["pull"],"base":input["expected_head"],"thread":1,"version":1}});
+    let preview = format!("{ROOT}/selection");
+    let source = json!({"profile":"team","branch":branch,"expected_head":result["commit"],
+        "selection":feedback["selection"]});
+    let page = h
+        .write(Method::POST, &preview, &alice, source.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(page["body"], "Validate the empty case");
+    assert_eq!(page["commit"], result["commit"]);
     let selected = submit(&h, &alice, feedback).await;
     let answers = stream(&h, &alice, &selected, 0).await;
     assert!(answers.contains("Check empty inputs."), "{answers}");
@@ -1645,6 +1769,15 @@ async fn pi_develop_publishes_only_the_reviewed_manifest_and_retires_the_pin() {
     .await
     .error_for_status()
     .unwrap();
+    let stale = h.write(Method::POST, &preview, &alice, source).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(
+        !stale
+            .text()
+            .await
+            .unwrap()
+            .contains("Change the requirement")
+    );
     let followup = json!({"request_id":Uuid::now_v7(),"revision":revision,"prompt":"Next step?"});
     h.write(Method::POST, &format!("{selected}/turns"), &alice, followup)
         .await

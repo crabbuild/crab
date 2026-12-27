@@ -32,6 +32,7 @@ import { repoHref } from "@/lib/repository-route";
 import { useConversation } from "./conversation";
 import { Review } from "./review";
 import { useSelectedIssue } from "./issue";
+import { useSelectedSource } from "./selection";
 import { Transcript } from "./messages";
 import { useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
@@ -295,6 +296,28 @@ export default function Agents({
     ? detail?.source.issue_version
     : Number(selection.get("issue_version")) || null;
   const issue = useSelectedIssue(repo, issueNumber, issueVersion, !id);
+  const source = useSelectedSource(
+    repo,
+    csrf,
+    attachment &&
+      !fromAnswer &&
+      profile &&
+      !pending &&
+      !invalidRange &&
+      branch &&
+      head &&
+      head === selection.get("at") &&
+      caps.data?.disabled_reason !== "draining" &&
+      (attachment.kind === "file" || repo.agent_review_context)
+      ? JSON.stringify({
+          profile: profile.id,
+          branch,
+          expected_head: head,
+          selection: attachment,
+        })
+      : null,
+    head,
+  );
   const tooLong =
     new TextEncoder().encode(prompt).byteLength >
     (profile?.limits.prompt_bytes ?? 16384);
@@ -337,6 +360,7 @@ export default function Agents({
   ) {
     if (
       busy ||
+      (action === "ask" && !pending && source.blocked) ||
       (issue.blocked && !pending && (action === "ask" || action === "resume"))
     )
       return;
@@ -906,6 +930,7 @@ export default function Agents({
             </p>
           </fieldset>
         )}
+        {source.preview}
         <div
           className={cn(
             "flex min-w-0 flex-col gap-2",
@@ -1178,6 +1203,7 @@ export default function Agents({
                     tooLong ||
                     invalidAnswer ||
                     issue.blocked ||
+                    source.blocked ||
                     invalidRange
                   }
                 >

@@ -29,7 +29,7 @@ pub(crate) use journal::*;
 pub(super) const CLASS: &str = "AgentSession";
 pub(super) const NAMESPACE: &str = "AGENT_SESSIONS";
 const STATE: &str = "agents/v1/session";
-pub(super) const QUEUE_MS: i64 = 10 * 60 * 1000;
+pub(crate) const QUEUE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -116,7 +116,43 @@ pub(crate) struct TestedPull {
     pub tested: String,
 }
 
+fn hex(s: &str, length: usize) -> bool {
+    s.len() == length
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 impl Selection {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::File(file) => file.valid(),
+            Self::Answer { session, seq } => !session.is_nil() && *seq > 0,
+            Self::Comparison { pull, base } => *pull > 0 && hex(base, 40),
+            Self::Review {
+                pull,
+                thread,
+                version,
+                base,
+            } => *pull > 0 && *thread > 0 && *version > 0 && hex(base, 40),
+            Self::Failure {
+                run,
+                attempt,
+                job,
+                comparison,
+                ..
+            } => {
+                !run.is_nil()
+                    && *attempt > 0
+                    && !job.is_empty()
+                    && job.len() <= 128
+                    && !job.chars().any(char::is_control)
+                    && comparison
+                        .as_ref()
+                        .is_none_or(|c| c.pull > 0 && hex(&c.base, 40) && hex(&c.tested, 40))
+            }
+        }
+    }
+
     // Comparisons and rendered job pages are immutable. A review also needs
     // the comment version and moderation check in the feedback reader.
     pub(crate) fn comparison(&self) -> Option<(u64, &str)> {
@@ -153,27 +189,14 @@ pub(crate) struct Ask {
 impl Ask {
     pub(crate) fn validate(&self) -> Result<()> {
         self.actor.validate()?;
-        let hex = |s: &str, length| {
-            s.len() == length
-                && s.bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        };
         if (self.develop && !self.execute) || self.repository.is_nil()
             || self.request_id.is_nil()
-            || self.selection.as_ref().is_some_and(|selection| !self.execute || match selection {
-                Selection::File(file) => !file.valid(),
-                Selection::Answer { session, seq } => !self.develop || self.issue.is_some() || session.is_nil() || *seq == 0,
-                Selection::Comparison{pull,base} => *pull==0 || !hex(base,40),
-                Selection::Review{pull,thread,version,base} => *pull==0 || *thread==0 || *version==0 || !hex(base,40),
-                Selection::Failure{run,attempt,job,comparison,..} => run.is_nil() || *attempt==0 || job.is_empty() || job.len()>128 || job.chars().any(char::is_control)
-                    || comparison.as_ref().is_some_and(|c| c.pull == 0 || !hex(&c.base,40) || !hex(&c.tested,40)),
+            || self.selection.as_ref().is_some_and(|selection| {
+                !self.execute || !selection.valid()
+                    || (matches!(selection, Selection::Answer { .. }) && (!self.develop || self.issue.is_some()))
             })
             || self.issue.is_some_and(|(number, version)| number == 0 || version == 0)
-            || !self.branch.starts_with("refs/heads/")
-            || self.branch.len() > 1024
-            || crab_git::validate_push_refname(&self.branch).is_err()
-            || !hex(&self.expected_head, 40)
-            || self.expected_head.bytes().all(|b| b == b'0')
+            || !Source::valid_tip(&self.branch, &self.expected_head)
             || !hex(&self.profile_digest, 64)
             || self.prompt.trim().is_empty()
             || self.prompt.len() > 16 * 1024
@@ -437,6 +460,14 @@ impl Read for ReadSource {
 }
 
 impl Source {
+    pub(crate) fn valid_tip(branch: &str, head: &str) -> bool {
+        branch.starts_with("refs/heads/")
+            && branch.len() <= 1024
+            && crab_git::validate_push_refname(branch).is_ok()
+            && hex(head, 40)
+            && head.bytes().any(|b| b != b'0')
+    }
+
     pub(crate) fn from_ask(key: Key, ask: Ask) -> Self {
         Self {
             capture: ask.develop.then_some(key),

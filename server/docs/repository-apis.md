@@ -548,9 +548,10 @@ Open an ordinary UTF-8 file up to 256 KiB on a branch.
    the range. A permalink such as `#L7-L9` also selects those lines.
 2. Choose **Ask about lines 7–9** for that selection. With no selection,
    **Ask about file** starts with the first 100 lines or fewer.
-3. Review or edit **From line** and **Through line**. Select 1–100 lines
-   and check the commit and provider before sending. Reopen the source if
-   the branch moved.
+3. Review or edit **From line** and **Through line**. Select 1–100 lines.
+4. Read **Attachment the model can read** and check the commit and provider.
+   Expand **Exact attachment data** to inspect the full page, including
+   metadata. Reopen the source if the branch moved.
 
 The browser sends the path, range and revision without copying the source
 text into the request. Crab attaches up to 4 KiB and reports truncation.
@@ -567,8 +568,22 @@ The default is false. Paths, comments and output can contain sensitive data.
 | **Ask about review** | Published, unresolved, visible comment on an open same-repository PR. Both branch tips and the comment version must match. Excludes suggestions, replies and pending reviews. |
 | **Investigate failure** | One completed nonzero-exit log page from a failed branch or PR attempt. Only rendered lines and up to four matching annotations. The log must outlive the entire agent session. |
 
-Supply one optional `selection` in the execution request. These examples
-show the shapes. Replace IDs and versions with the values from the source.
+To preview any of these four sources, send `POST /selection` with
+`profile`, `branch`, `expected_head` and `selection`. Use the same writer
+session, CSRF token and repository ID as for `POST /sessions`. Preview
+reads the source without starting a session, spending a tool call or
+contacting the provider. The composer waits for edits to settle, refreshes
+on return to the tab and blocks sending if Crab withholds the source or
+cannot verify it. It does no background polling for the attachment.
+
+Check the returned `commit`, `truncated` and `omitted` fields. The excerpt
+is in `item.text`, `changes`, `body` or `lines` with `annotations`. A 409
+requires a fresh selection. Submit the same selection coordinates with
+`POST /sessions`. Crab checks access and reads the source again when the
+agent needs it. Preview grants no continuing access.
+
+Supply one optional `selection` in the execution request. Replace IDs and
+versions in these examples with the values from the source.
 
 ```json
 [

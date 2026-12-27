@@ -627,6 +627,7 @@ the wire.
 | --- | --- |
 | `GET /capabilities` | Available modes, approved profile labels, data destinations, effective limits and disabled reasons |
 | `GET /issues/{number}?version=…` | Writer-only preview of the selected issue title and bounded body available to `read_issue` |
+| `POST /selection` | Writer-only preview of a file range, PR comparison, published review or rendered failed job page at the displayed branch tip |
 | `POST /sessions` | Capture input and return the durable reservation, session ID and state |
 | `GET /submissions/{request_id}` | Recover an author-scoped admission after a lost response |
 | `GET /sessions` | Author's repository sessions by descending activity with an opaque cursor |
@@ -1020,8 +1021,9 @@ These checks use shared storage on one machine. The [fleet restore
 trial](#phase-5--fleet-and-release-qualification) covers stopped peers.
 Independent Linux host failure during a live turn remains unqualified.
 
-For one small-file preview, the HTTP fixture observed 21 GETs including four
-ranges, four HEADs, two LISTs and about 12 KiB read. There were no PUTs or
+For one session-bound `POST /sessions/{id}/context` file read, the HTTP
+fixture observed 21 GETs including four ranges, four HEADs, two LISTs
+and about 12 KiB read. There were no PUTs or
 DELETEs in the fixture store. This includes the browser session lookup,
 authorization and Git reads. The local test Cells do not measure fleet
 durability traffic. Larger trees still need qualification.
@@ -1309,7 +1311,12 @@ can turn an unknown publication into a second branch.
 
 The [attachment pilot](../../../crates/crab-server/docs/repository-apis.md#attach-a-source)
 accepts a file range, a PR comparison, a published review thread or a
-failed job page. The
+failed job page. The [composer](../../../packages/ui/src/features/agents/selection.tsx)
+shows a bounded preview before submission. It discards the excerpt when
+the selection changes or the tab goes into the background. Preview checks
+the visible branch before and after reading, creates no session and calls
+no model. Each submitted selection goes through the same disclosure checks
+again before the worker saves the attachment. The
 [reader](../../../crates/crab-server/src/api/agents/attachment.rs) uses the
 Repository thread and moderation queries and the Actions rendered page.
 PR and log selection require explicit operator approval. **Ask about changes**
@@ -1321,6 +1328,19 @@ the saved path list avoids a second tree comparison. The log reader
 fetches at most one stored chunk on initial attachment. The saved text
 must expire before the underlying log. The [HTML preview](../../../packages/ui/docs/previews.md#preview-agent-changes)
 shows a saved document with scripts disabled by default.
+
+**2026-12-27, attachment preview.** The [HTTP fixture](../../../crates/crab-server/src/api/agents/tests.rs)
+requested one line through `POST /selection` before creating a session.
+Each preview used three HEADs and two LISTs with zero PUTs or DELETEs.
+Both tests cap combined GETs and HEADs at 128, LISTs at 16 and bytes
+read at 2 MiB. Counts include login and access checks on a local store.
+The wider directory reuses one blob for the unrelated entries. These
+measurements exclude fleet durability traffic.
+
+| Source | GETs | Range subset | Bytes read |
+| --- | --- | --- | --- |
+| Root file | 25 | 4 | 15,499 |
+| Nested file with 2,400 siblings | 29 | 9 | 40,641 |
 
 An optional [offline Chromium view](../../../crates/crab-server/docs/repository-apis.md#inspect-a-running-html-change)
 runs a saved HTML entry and local assets. The operator approves the browser

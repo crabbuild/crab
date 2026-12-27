@@ -48,6 +48,10 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(capabilities),
         )
         .route(
+            "/api/repos/{owner}/{name}/agents/selection",
+            post(attachment::preview),
+        )
+        .route(
             "/api/repos/{owner}/{name}/agents/issues/{number}",
             get(issue_preview),
         )
@@ -478,12 +482,8 @@ async fn create(
     if input.issue.is_some() != input.issue_version.is_some() {
         return Err(Error::Invalid("Select an issue and its version together"));
     }
-    if matches!(
-        input.selection,
-        Some(Selection::Review { .. } | Selection::Comparison { .. } | Selection::Failure { .. })
-    ) && !profile.execution.as_ref().is_some_and(|e| e.review_context)
-    {
-        return Err(Error::NotFound);
+    if let Some(selection) = &input.selection {
+        profile.check_selection(selection)?;
     }
     let ask = Ask {
         repository: repo.id,

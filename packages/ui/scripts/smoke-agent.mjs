@@ -68,6 +68,9 @@ try {
     ).toHaveCount(0);
     await page.getByRole("link", { name: "Investigate failure" }).click();
     await expect(page.getByText(/PR #1 tested merge/)).toBeVisible();
+    const preview = page.getByRole("region", { name: "Selected source" });
+    await expect(preview.locator("code")).toContainText("[redacted]");
+    await expect(preview).not.toContainText("withheld output");
   } else if (process.argv[3] === "file") {
     await page.goto("/team/private/blob/main/asset");
     await expect(
@@ -83,6 +86,8 @@ try {
       page.getByRole("button", { name: "Send question" }),
     ).toBeDisabled();
     await page.getByLabel("Through line").fill("3");
+    const preview = page.getByRole("region", { name: "Selected source" });
+    await expect(preview.locator("code")).toHaveText("last");
   } else {
     await page.getByRole("link", { name: "Agents", exact: true }).click();
   }
@@ -419,6 +424,10 @@ try {
       await expect(
         page.getByText(/Share up to 64 changed paths/),
       ).toBeVisible();
+      const preview = page.getByRole("region", { name: "Selected source" });
+      await expect(preview.locator("code")).toHaveText(
+        "Modified  asset\nAdded  test.md",
+      );
       await page
         .getByLabel("Question", { exact: true })
         .fill("Compare changes");

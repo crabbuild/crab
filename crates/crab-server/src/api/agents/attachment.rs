@@ -2,11 +2,101 @@
 //! The provider cannot choose a review thread or log page.
 use super::*;
 use crate::{
-    api::{actions, reactions},
+    api::{actions, reactions, read_admission},
     cells::repository::{
         GetPull, GetPullReviewThread, PullReviewThreadKey, PullState, collaboration::Target,
     },
 };
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Preview {
+    profile: String,
+    branch: String,
+    expected_head: String,
+    selection: Selection,
+}
+
+impl AgentProfile {
+    pub(super) fn check_selection(&self, selection: &Selection) -> Result<()> {
+        if matches!(
+            selection,
+            Selection::Review { .. } | Selection::Comparison { .. } | Selection::Failure { .. }
+        ) && !self.execution.as_ref().is_some_and(|e| e.review_context)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn preview(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name)): Path<(String, String)>,
+    Json(input): Json<Preview>,
+) -> Result<Response> {
+    let writer = Writer::open(&server, &principal, owner, name).await?;
+    let repo = &writer.repo;
+    let profile = profile::available(&server, repo)
+        .find(|p| p.id == input.profile && p.execution.is_some())
+        .ok_or(Error::NotFound)?;
+    profile.check_selection(&input.selection)?;
+    if !Source::valid_tip(&input.branch, &input.expected_head)
+        || !input.selection.valid()
+        || matches!(input.selection, Selection::Answer { .. })
+    {
+        return Err(Error::Invalid("Invalid source selection"));
+    }
+    if settings::load_lifecycle(&server, repo).await?.archived {
+        return Err(Error::Archived);
+    }
+    let Ok(admission) = read_admission::acquire_bulk(&server) else {
+        return Ok(read_admission::busy());
+    };
+    if repo.ref_oid(&input.branch).await?.as_ref() != Some(&input.expected_head) {
+        return Err(Error::Conflict);
+    }
+    // Before admission even Develop has no retained root. Resolve only a
+    // visible branch and never pass browser-provided text to the worker.
+    let source = Source {
+        capture: None,
+        execute: true,
+        login: writer.login,
+        profile_digest: profile.digest()?,
+        branch: input.branch,
+        head: input.expected_head,
+        issue: None,
+        selection: None,
+    };
+    let page = match input.selection {
+        Selection::File(file) => {
+            tools::read(&writer, &source, tools::Tool::ReadFile(file), None).await?
+        }
+        selection => {
+            let now = cells::unix_now_ms().map_err(Error::Cell)?;
+            writer
+                .feedback(
+                    &source,
+                    &selection,
+                    now.saturating_add(cells::agents::QUEUE_MS),
+                )
+                .await?
+        }
+    };
+    if repo.ref_oid(&source.branch).await?.as_ref() != Some(&source.head) {
+        return Err(Error::Conflict);
+    }
+    writer.authorize(writer.login).await?;
+    Ok(read_admission::retain(
+        (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(page),
+        )
+            .into_response(),
+        admission,
+    ))
+}
 
 impl Writer<'_> {
     // Resolve a single immutable event under the original delegation. The

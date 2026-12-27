@@ -108,6 +108,33 @@ test("Ask carries the highlighted source lines at the displayed commit", async (
     }),
   );
   await rejectSubmission(page, root);
+  const previews: unknown[] = [];
+  await page.route(
+    (url) => url.pathname === root + "/selection",
+    (route) => {
+      const req = route.request();
+      expect(req.method()).toBe("POST");
+      expect(req.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const data = req.postDataJSON();
+      previews.push(data);
+      const { start, end, path } = data.selection;
+      return route.fulfill({
+        json: {
+          commit,
+          item: {
+            start,
+            end,
+            path,
+            text: text
+              .split("\n")
+              .slice(start - 1, end)
+              .join("\n"),
+          },
+          truncated: true,
+        },
+      });
+    },
+  );
   await page.goto("/team/project/blob/main/README.md#L7-L9");
   const ask = page.getByRole("link", { name: /Ask about/ });
   await expect(ask).toHaveText("Ask about lines 7–9");
@@ -121,9 +148,22 @@ test("Ask carries the highlighted source lines at the displayed commit", async (
   await ask.click();
   await expect(page.getByLabel("From line")).toHaveValue("110");
   await expect(page.getByLabel("Through line")).toHaveValue("112");
+  const preview = page.getByRole("region", { name: "Selected source" });
+  await expect(preview.locator("code")).toHaveText(
+    "// private 110\n// private 111\n// private 112",
+  );
+  expect(previews).toEqual([
+    {
+      profile: "pilot",
+      branch: "refs/heads/main",
+      expected_head: commit,
+      selection: { kind: "file", path: "README.md", start: 110, end: 112 },
+    },
+  ]);
   await page.getByLabel("Question", { exact: true }).fill("Explain this");
   const send = page.getByRole("button", { name: "Send question" });
   await page.getByLabel("From line").fill("12");
+  await expect(preview).toHaveCount(0);
   await expect(send).toBeDisabled();
   await page.getByLabel("From line").fill("110");
   const request = page.waitForRequest(
@@ -138,6 +178,94 @@ test("Ask carries the highlighted source lines at the displayed commit", async (
     selection: { kind: "file", path: "README.md", start: 110, end: 112 },
   });
   expect(submitted.postData()).not.toContain("// private");
+});
+
+test("changing the range retires private text and blocks sending withheld or stale excerpts", async ({
+  page,
+}) => {
+  const { root } = await setup(page);
+  await rejectSubmission(page, root);
+  const commit = "a".repeat(40);
+  let submissions = 0;
+  page.on("request", (req) => {
+    if (
+      req.method() === "POST" &&
+      new URL(req.url()).pathname === root + "/sessions"
+    )
+      submissions++;
+  });
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname === root + "/selection",
+    (route) => {
+      reads++;
+      if (reads === 2)
+        return route.fulfill({ json: { omitted: "sensitive_file" } });
+      if (reads === 5) return route.fulfill({ status: 409 });
+      return route.fulfill({
+        json: {
+          commit: reads === 3 ? "b".repeat(40) : commit,
+          item: {
+            path: "README.md",
+            start: 1,
+            end: 1,
+            text: "<img src='https://image.invalid/source'>",
+          },
+        },
+      });
+    },
+  );
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.goto(
+    "/team/project/agents?from_file=README.md&from_branch=refs%2Fheads%2Fmain&at=" +
+      commit,
+  );
+  const preview = page.getByRole("region", { name: "Selected source" });
+  await expect(preview.locator("code")).toContainText("<img src=");
+  await expect(preview.locator("img")).toHaveCount(0);
+  const question = page.getByLabel("Question", { exact: true });
+  await question.fill("Read this");
+  const send = page.getByRole("button", { name: "Send question" });
+  await expect(send).toBeEnabled();
+  await page.getByLabel("Through line").fill("2");
+  await expect(preview).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  await expect(page.getByRole("alert")).toContainText(
+    "may contain credentials",
+  );
+  await question.press("Control+Enter");
+  await page.getByRole("button", { name: "Retry source" }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "selection is unavailable",
+  );
+  await expect(preview).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  expect(submissions).toBe(0);
+  expect(reads).toBe(3);
+  await page.getByRole("button", { name: "Retry source" }).click();
+  await expect(preview).toBeVisible();
+  await expect(send).toBeEnabled();
+  const visibility = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        value: hidden,
+        configurable: true,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await visibility(true);
+  await expect(preview).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  await visibility(false);
+  await expect(page.getByRole("alert")).toContainText("The source changed");
+  await expect(preview).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  await expect(question).toHaveValue("Read this");
+  expect(reads).toBe(5);
+  expect(submissions).toBe(0);
+  expect(
+    await page.evaluate(() => JSON.stringify([localStorage, sessionStorage])),
+  ).not.toContain("image.invalid/source");
 });
 
 test("investigating a PR failure binds the rendered attempt to its visible head", async ({
@@ -197,6 +325,17 @@ test("investigating a PR failure binds the rendered attempt to its visible head"
     }),
   );
   await rejectSubmission(page, root);
+  await page.route(
+    (url) => url.pathname === root + "/selection",
+    (route) =>
+      route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          lines: "missing validation\n[redacted]",
+          annotations: ["src/code.ts:7"],
+        },
+      }),
+  );
   const link = page.getByRole("link", { name: "Investigate failure" });
   await page.goto(
     "/team/project/actions/runs/" + session + "?attempt=2&job=verify&cursor=1",
@@ -209,6 +348,9 @@ test("investigating a PR failure binds the rendered attempt to its visible head"
   await page.reload();
   await link.click();
   await expect(page.getByText(/PR #1 tested merge/)).toContainText(tested);
+  const preview = page.getByRole("region", { name: "Selected source" });
+  await expect(preview.locator("code")).toContainText("[redacted]");
+  await expect(preview.locator("code")).toContainText("src/code.ts:7");
   expect(page.url()).not.toContain("validation");
   await page
     .getByLabel("Question", { exact: true })
@@ -369,6 +511,19 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
           if (req.method() !== "GET") {
             expect(req.headers()["x-csrf-token"]).toEqual("fixture-csrf");
             expect(req.headers()["x-crab-repository-id"]).toEqual(repo.id);
+          }
+          if (path === "/selection") {
+            expect(req.method()).toBe("POST");
+            const input = req.postDataJSON();
+            expect(input.prompt).toBeUndefined();
+            return json({
+              commit: input.expected_head,
+              ...(interrupted
+                ? { changes: [{ kind: "Modified", path: "src/code.ts" }] }
+                : develop
+                  ? { body: "Please review the validation" }
+                  : { lines: "Failed validation" }),
+            });
           }
           if (path === "/issues/3") {
             expect(url.searchParams.get("version")).toBe("7");
@@ -748,6 +903,15 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
       } else {
         await expect(shared).toHaveCount(0);
       }
+      await expect(
+        page.getByRole("region", { name: "Selected source" }).locator("code"),
+      ).toHaveText(
+        interrupted
+          ? "Modified  src/code.ts"
+          : develop
+            ? "Please review the validation"
+            : "Failed validation",
+      );
       const selection = page.getByRole("region", { name: "Selected issue" });
       await expect(selection).toContainText("Fix the message");
       await expect(selection).toContainText("Validation <img");
