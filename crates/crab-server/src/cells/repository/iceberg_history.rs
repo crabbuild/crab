@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CLASS, Read, Transaction, iceberg_query::Attempt};
+use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_query::Attempt};
 use crate::cells::{Error, Result};
 use crate::iceberg::query::Request;
 
@@ -250,13 +250,9 @@ impl Read for History {
             .collect::<Result<Vec<_>>>()?;
         if let Some(id) = result
             && runs.is_empty()
-            && let Some(entry) = cx
-                .document::<Vec<Receipt>>(DELIVERIES)?
-                .unwrap_or_default()
-                .into_iter()
-                .find(|e| e.run.id == id && e.owner == owner && e.until > cx.now_ms())
+            && let Some(run) = displaced(cx, &owner, id)?
         {
-            runs.push(entry.run);
+            runs.push(run);
         }
         let bytes = if let Some(id) = result
             && runs
@@ -268,5 +264,72 @@ impl Read for History {
             None
         };
         Ok((runs, bytes))
+    }
+}
+
+fn displaced(cx: &Transaction<'_>, owner: &str, id: Uuid) -> Result<Option<IcebergRun>> {
+    Ok(cx
+        .document::<Vec<Receipt>>(DELIVERIES)?
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| e.run.id == id && e.owner == owner && e.until > cx.now_ms())
+        .map(|entry| entry.run))
+}
+
+pub(crate) struct Status;
+
+pub(crate) struct Cancel;
+
+impl Read for Status {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 529;
+    type Input = (String, Uuid);
+    type Output = Option<IcebergRun>;
+
+    fn execute(cx: &mut Transaction<'_>, (owner, id): Self::Input) -> Result<Self::Output> {
+        if let Some(entry) = receipts(cx)?
+            .into_iter()
+            .find(|e| e.run.id == id && e.owner == owner && e.run.background)
+        {
+            return Ok(Some(entry.run));
+        }
+        displaced(cx, &owner, id)
+    }
+}
+
+impl Mutation for Cancel {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 529;
+    type Input = (String, Uuid);
+    type Output = (Option<IcebergRun>, Option<(Uuid, Vec<Uuid>)>);
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (owner, id): Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        let mut page = receipts(cx)?;
+        let Some(index) = page
+            .iter()
+            .position(|e| e.run.id == id && e.owner == owner && e.run.background)
+        else {
+            return Ok(MutationResult::Rejected((displaced(cx, &owner, id)?, None)));
+        };
+        let run = &mut page[index].run;
+        if run.state != State::Running {
+            return Ok(MutationResult::Rejected((
+                Some(page.swap_remove(index).run),
+                None,
+            )));
+        }
+        // The terminal receipt and lease revocation must commit together.
+        // Keep the retry pin so a lost DELETE or POST cannot start a new run.
+        let cleanup = super::iceberg_query::cancel(cx, run)?;
+        run.state = State::Cancelled;
+        run.finished_ms = Some(cx.now_ms());
+        cx.put_document(KEY, &page)?;
+        Ok(MutationResult::Success((
+            Some(page.swap_remove(index).run),
+            Some(cleanup),
+        )))
     }
 }

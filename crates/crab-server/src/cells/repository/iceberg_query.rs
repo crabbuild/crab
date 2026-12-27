@@ -420,6 +420,17 @@ impl Ledger {
         Ok(MutationResult::Success(Outcome::Accepted))
     }
 
+    fn spills(&self) -> Vec<Uuid> {
+        self.work
+            .iter()
+            .flat_map(|work| work.slots.iter().flatten())
+            .filter_map(|slot| match &slot.payload {
+                Payload::External(spill) => Some(spill.id),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn clear_chunks(&self, cx: &Transaction<'_>) -> Result<()> {
         let Some(work) = &self.work else {
             return Ok(());
@@ -467,6 +478,20 @@ fn pin_sweep_end(now: i64) -> String {
 
 fn live(request: Uuid) -> String {
     format!("{LIVE}{request}")
+}
+
+// The caller has authorized the stable run ID in the same transaction.
+// Fence even a deferred lease, which cannot issue a normal owner release.
+pub(super) fn cancel(cx: &Transaction<'_>, run: &history::IcebergRun) -> Result<(Uuid, Vec<Uuid>)> {
+    let id = live(run.request_id);
+    let ledger = cx.document::<Ledger>(&id)?.ok_or(Error::Unavailable)?;
+    if ledger.binding.as_ref().and_then(|b| b.background) != Some(run.id) {
+        return Err(Error::Unavailable);
+    }
+    let (attempt, _) = ledger.active.ok_or(Error::Unavailable)?;
+    ledger.clear_chunks(cx)?;
+    cx.delete_document(&id)?;
+    Ok((attempt.lease, ledger.spills()))
 }
 
 pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
@@ -778,14 +803,7 @@ fn change(
         }
         // Return private keys only after a fenced release. A deferred or
         // sealed attempt still needs its immutable blocks for recovery.
-        let mut reclaim = Vec::new();
-        if cleanup && let Some(work) = &ledger.work {
-            for slot in work.slots.iter().flatten() {
-                if let Payload::External(spill) = &slot.payload {
-                    reclaim.push(spill.id);
-                }
-            }
-        }
+        let reclaim = if cleanup { ledger.spills() } else { Vec::new() };
         let registering = matches!(action, Action::Start(_))
             || matches!(action, Action::Renew) && ledger.work.is_none() && ledger.local.is_none();
         let outcome = ledger.apply(now, attempt, action);

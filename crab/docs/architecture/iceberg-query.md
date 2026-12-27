@@ -125,6 +125,16 @@ result has already rotated out. Start a new request for a fresh execution.
   survive rollover. The response includes statement digests, timestamps,
   execution status and successful input profiles. SQL text stays out of
   the default response. Distributed checkpoints can contain the original request.
+- GET `/api/repos/{owner}/{name}/tables/queries/{id}` returns one background
+  receipt without SQL or Arrow bytes. While the state is `running`, wait
+  at least two seconds between checks, as indicated by `Retry-After`.
+- DELETE the same job URL to cancel. Supply the browser session, origin,
+  CSRF token and repository UUID as for submission. The Cell records
+  cancellation and revokes the active lease together. A late completion
+  cannot overwrite that decision. If completion won, DELETE returns the
+  completed receipt and preserves its result. Repeat DELETE after a lost
+  response. Requests for another actor's job return 404 to authorized
+  users. Both routes require current repository and compute access.
 - POST with `recover=true` to retain the original SQL, including literals,
   and input bindings alongside the receipt. This option participates in
   retry identity. The SQL editor enables it by default. Previews, profiles,
@@ -150,6 +160,16 @@ result has already rotated out. Start a new request for a fresh execution.
   prevent recovery. Without saved SQL a lost local attempt is interrupted.
   Once registered, a distributed plan replaces this restart path. The new
   owner publishes to the original run ID. Shutdown can cancel running work.
+
+Cancellation signals the local coordinator after the Cell commits. Peers
+check authority at checkpoints and on the 30-second lease check. A
+`cancelled` receipt fences publication while worker cleanup can still be
+in progress. A status check reads one metadata page, plus one on a miss.
+Neither job route reads table files or result bytes. Cancellation removes
+inline shuffle chunks in the transaction and attempts one DELETE per
+recorded external spill, at most 16 for the map stage. The staging sweeper
+handles abandoned spills. The workbench refreshes history after cancellation
+without starting a polling loop.
 
 For a single local query, admission and completion still use two Cell mutations.
 Each touches the recent metadata page. Displacing a saved result can also

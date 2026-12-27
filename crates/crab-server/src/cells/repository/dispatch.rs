@@ -36,6 +36,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
+        || id == iceberg_history::Cancel::ID
         || id == actions::Prepare::ID
         || id == actions::CancelRun::ID
         || id == actions::permits::ExecutorPermit::ID
@@ -355,6 +356,7 @@ pub(in crate::cells) fn dispatch_mutation(
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
         iceberg_compute::Set::ID => invoke_mutation::<iceberg_compute::Set>(context, input),
+        iceberg_history::Cancel::ID => invoke_mutation::<iceberg_history::Cancel>(context, input),
         iceberg_query::Change::ID => invoke_mutation::<iceberg_query::Change>(context, input),
         iceberg_maintenance::Configure::ID => {
             invoke_mutation::<iceberg_maintenance::Configure>(context, input)
@@ -803,6 +805,7 @@ pub(in crate::cells) fn dispatch_read(
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         iceberg_compute::Get::ID => invoke_read::<iceberg_compute::Get>(context, input),
+        iceberg_history::Status::ID => invoke_read::<iceberg_history::Status>(context, input),
         iceberg_history::History::ID => invoke_read::<iceberg_history::History>(context, input),
         iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
         iceberg_maintenance::Status::ID => {

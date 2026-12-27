@@ -43,7 +43,10 @@ result caching outside this release. A compute grant conveys no write access.
 
 The [native worker preview](iceberg-query.md#native-worker-preview) tracks
 the implemented subset. SQL-G adds bounded exit reasons and phase timings.
-SQL-A covers opt-in local restart through maintenance. SQL-B separates
+SQL-A covers opt-in local restart through maintenance, owner-scoped
+receipt lookup and cancellation. The Cell fences late publication and
+the workbench refreshes the winning state. Per-attempt progress, immediate
+peer interruption and durable cleanup tracking remain open. SQL-B separates
 displaced results from recent history within a second bounded window.
 SQL-C reserves interactive capacity. SQL-D versions child startup. SQL-E
 reuses surviving peers across waves of pending slots. SQL-F adds integer

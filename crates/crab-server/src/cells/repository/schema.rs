@@ -88,6 +88,8 @@ pub(in crate::cells) fn initialize(
             | (iceberg_compute::Set::ID, true)
             | (iceberg_compute::Get::ID, false)
             | (iceberg_history::History::ID, false)
+            | (iceberg_history::Status::ID, false)
+            | (iceberg_history::Cancel::ID, true)
             | (iceberg_query::Change::ID, true)
             | (dataset_sql::Inspect::ID, false)
             | (iceberg_query::Inspect::ID, false)

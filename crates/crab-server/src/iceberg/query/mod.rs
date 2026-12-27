@@ -5,6 +5,7 @@ pub(super) mod batch;
 pub(super) mod compare;
 mod explain;
 pub(super) mod history;
+pub(super) mod jobs;
 pub(super) mod timing;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -294,6 +295,8 @@ async fn submit(
                 submission,
             },
         };
+        // Register before the Cell makes this run visible to DELETE.
+        let _active = background.then(|| catalog.server.iceberg.jobs.track(lease.lease, &cancel));
         let shared = candidate.as_ref().is_ok_and(Pinned::shared);
         let claimed = batch::submit(&catalog.server, &catalog.repository, input, || {
             Ok(batch::Window::claim(
@@ -630,6 +633,8 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         lease: Uuid::now_v7(),
     };
     let started = std::time::Instant::now();
+    let cancel = server.cancellation.child_token();
+    let _active = server.iceberg.jobs.track(lease.lease, &cancel);
     let Ok(outcome) = change(server, repo, lease, Action::Resume).await else {
         return;
     };
@@ -669,16 +674,7 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
             _ => return Ok(None),
         };
         let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
-        let output = run(
-            &catalog,
-            reader,
-            &request,
-            &server.cancellation,
-            deadline,
-            lease,
-            resume,
-        )
-        .await?;
+        let output = run(&catalog, reader, &request, &cancel, deadline, lease, resume).await?;
         authorize(&catalog).await?;
         Ok(Some(output))
     }
