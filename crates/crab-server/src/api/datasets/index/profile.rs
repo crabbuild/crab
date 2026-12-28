@@ -40,6 +40,8 @@ struct TypeCounts {
 
 #[derive(Deserialize, Serialize)]
 struct Profile {
+    #[serde(default, skip_serializing_if = "ClassNames::is_empty")]
+    class_names: ClassNames,
     rows: u64,
     truncated: bool,
     columns: Vec<Column>,
@@ -115,6 +117,7 @@ impl Profiles {
         db: &Connection,
         root: &FsPath,
         rows: u64,
+        class_names: ClassNames,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
         let mut categories = db.prepare(
@@ -171,6 +174,7 @@ impl Profiles {
             });
         }
         let profile = Profile {
+            class_names,
             rows,
             truncated: self.truncated,
             columns,
@@ -317,6 +321,7 @@ pub(in crate::api::datasets) async fn read(
                 return Ok(no_store(Json(json!({
                     "state":"ready","commit":key.commit.to_string(),"config":key.config,"split":key.split,
                     "rows":rows,"truncated":false,"columnar":true,"columns":summary.profile(),
+                    "class_names":summary.class_names,
                 }))));
             }
             Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
@@ -336,6 +341,7 @@ pub(in crate::api::datasets) async fn read(
         Ok::<_, Problem>(no_store(Json(json!({
             "state": "ready", "commit": key.commit.to_string(), "config": key.config, "split": key.split,
             "rows": rows, "truncated": profile.truncated, "columns": profile.columns,
+            "class_names": profile.class_names,
         }))))
     };
     let response = tokio::time::timeout(DEADLINE, read)

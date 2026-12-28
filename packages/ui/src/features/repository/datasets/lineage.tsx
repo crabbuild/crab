@@ -1,6 +1,8 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { FieldSelect } from "@/components/ui/field-select";
 import { useContext, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { navigate, type Refs, type Repository } from "@/lib/api";
+import { navigate, type Ref, type Refs, type Repository } from "@/lib/api";
 import { RequestIdentity } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 import {
@@ -24,7 +26,7 @@ export function Lineage({
   branch?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [comparison, setComparison] = useState("");
+  const [comparison, setComparison] = useState<Ref>();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const account = useContext(RequestIdentity);
@@ -82,13 +84,12 @@ export function Lineage({
     }
   }
   return (
-    <details
+    <Disclosure
       className="min-w-0 rounded-md border px-3 py-2 text-sm"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="Lineage, quality and releases"
     >
-      <summary className="cursor-pointer font-medium">
-        Lineage, quality and releases
-      </summary>
       {open && (
         <div className="mt-3 grid min-w-0 gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -116,38 +117,45 @@ export function Lineage({
                 Draft dataset release tag
               </Button>
             )}
-            <select
-              className="max-w-full rounded-md border p-1.5"
-              aria-label="Compare with revision"
-              value={comparison}
-              onChange={(e) => setComparison(e.target.value)}
-            >
-              <option value="">Quality checks · current split</option>
-              {refs.refs
-                .filter((ref) => (ref.peeled ?? ref.oid) !== rev)
-                .map((ref) => (
-                  <option key={ref.name} value={ref.peeled ?? ref.oid}>
-                    Compare with {ref.name.replace(/^refs\/(heads|tags)\//, "")}
-                  </option>
-                ))}
-            </select>
+            <FieldSelect
+              label="Compare with revision"
+              value={comparison?.name ?? ""}
+              onValueChange={(name) =>
+                setComparison(refs.refs.find((ref) => ref.name === name))
+              }
+              options={[
+                { value: "", label: "Quality checks · current split" },
+                ...refs.refs
+                  .filter((ref) => (ref.peeled ?? ref.oid) !== rev)
+                  .map(({ name }) => ({
+                    value: name,
+                    label:
+                      "Compare with " +
+                      name.replace(/^refs\/(heads|tags)\//, ""),
+                  })),
+              ]}
+            />
           </div>
           {error && <p role="alert">{error}</p>}
-          <details>
-            <summary className="cursor-pointer text-xs">
-              Training reference · {rev.slice(0, 12)}
-            </summary>
+          <Disclosure
+            summaryClassName="text-xs"
+            summary={<>Training reference · {rev.slice(0, 12)}</>}
+          >
             <pre className="max-h-48 overflow-auto bg-muted p-2 text-xs">
               {reference}
             </pre>
-          </details>
+          </Disclosure>
           <ProfileComparison
-            before={comparison ? { repo, rev: comparison } : undefined}
+            before={
+              comparison
+                ? { repo, rev: comparison.peeled ?? comparison.oid }
+                : undefined
+            }
             after={{ repo, rev }}
             split={split}
           />
         </div>
       )}
-    </details>
+    </Disclosure>
   );
 }

@@ -1,3 +1,7 @@
+import { exactJson } from "@/lib/exact-json";
+import { Disclosure } from "@/components/ui/collapsible";
+import { FieldSelect } from "@/components/ui/field-select";
+import { Label } from "@/components/ui/label";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,13 +45,12 @@ export function EditRow({
   if (!fields.length) return null;
   const data = source.data;
   return (
-    <details
+    <Disclosure
       className="text-sm"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="Edit a cell on a new branch"
     >
-      <summary className="cursor-pointer font-medium">
-        Edit a cell on a new branch
-      </summary>
       {open &&
         (source.loading ? (
           "Checking source…"
@@ -121,35 +124,36 @@ export function EditRow({
                 );
             }}
           >
-            <label>
+            <Label className="grid gap-1.5">
               Field
-              <select
-                className="block w-full rounded-md border p-2"
+              <FieldSelect
+                label="Field"
+                className="w-full"
                 value={field}
-                onChange={(e) => setField(e.target.value)}
-              >
-                {fields.map((f) => (
-                  <option key={f}>{f}</option>
-                ))}
-              </select>
-            </label>
-            <label>
+                onValueChange={setField}
+                options={fields.map((value) => ({
+                  value,
+                  label: value || '""',
+                }))}
+              />
+            </Label>
+            <Label className="grid gap-1.5">
               JSON value
               <Input
                 key={field}
                 name="value"
                 required
-                defaultValue={JSON.stringify(current.row[field])}
+                defaultValue={exactJson(current.row[field])}
               />
-            </label>
-            <label>
+            </Label>
+            <Label className="grid gap-1.5">
               New branch
               <Input
                 value={newBranch}
                 onChange={(e) => setBranch(e.target.value)}
                 required
               />
-            </label>
+            </Label>
             {(error || commands.error) && (
               <p role="alert">{error || commands.error}</p>
             )}
@@ -167,6 +171,6 @@ export function EditRow({
             Git.
           </p>
         ))}
-    </details>
+    </Disclosure>
   );
 }

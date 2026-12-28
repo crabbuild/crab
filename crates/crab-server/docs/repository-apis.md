@@ -1373,9 +1373,15 @@ visits up to eight object levels and 1,024 fields per row. Nested paths
 over 256 bytes are skipped. Columnar Parquet projects the containing
 column and evaluates the pointer on decoded rows, including list indexes.
 
-`/profile` reads a separate summary published with the index. Each column has
-observed type counts, separate counts of nulls and absent fields, numeric
-minimum and maximum as exact strings, and up to ten histogram bins. For text
+`/profile` reads a separate summary published with the index. Newly prepared
+SQLite and columnar profiles can include `class_names`, a map from top-level
+`ClassLabel` columns to names in ID order. Only dictionaries that agree
+across files are shown. Each has at most 1,024 names of up to 256 bytes,
+within a shared 32 KiB name budget. Use raw IDs when a mapping is absent.
+
+Each column has observed type counts, separate counts of nulls and absent
+fields, numeric minimum and maximum as exact strings, and up to ten
+histogram bins. For text
 and boolean columns, it also returns the ten most frequent eligible values.
 
 Text values longer than 128 UTF-8 bytes are excluded from the category list.

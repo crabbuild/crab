@@ -1,3 +1,5 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { Label } from "@/components/ui/label";
 import { AlertIcon } from "@primer/octicons-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { parse, View } from "vega";
@@ -472,10 +474,11 @@ function ChartDisplay({
       <div className="px-3 py-3">
         <Plot spec={plot.spec} label={label} />
       </div>
-      <details className="border-t">
-        <summary className="cursor-pointer px-3 py-2 text-sm font-medium">
-          Chart data
-        </summary>
+      <Disclosure
+        className="border-t"
+        summaryClassName="px-3 py-2 text-sm font-medium"
+        summary="Chart data"
+      >
         <div
           className="data-grid-scroll"
           role="region"
@@ -504,7 +507,7 @@ function ChartDisplay({
             </tbody>
           </table>
         </div>
-      </details>
+      </Disclosure>
     </>
   );
 }
@@ -568,9 +571,9 @@ function ColumnPicker({
         : `col:${value}`;
   return (
     <div className="grid min-w-28 flex-1 gap-1.5 sm:max-w-56">
-      <label htmlFor={id} className="text-xs font-medium">
+      <Label htmlFor={id} className="text-xs font-medium">
         {label}
-      </label>
+      </Label>
       <Select
         disabled={!options.length && !extraOption}
         value={selectedValue}
@@ -705,12 +708,12 @@ export default function DatasetCharts({
       <div className="border-b bg-muted/30 px-3 py-3">
         <div className="flex flex-wrap items-end gap-3">
           <div className="grid min-w-36 flex-1 gap-1.5 sm:max-w-52">
-            <label
+            <Label
               htmlFor={chartTypeId}
               className="flex items-center gap-1.5 text-xs font-medium"
             >
               <Icon size={14} aria-hidden="true" /> Chart type
-            </label>
+            </Label>
             <Select
               value={mode}
               onValueChange={(value) => {
@@ -761,9 +764,9 @@ export default function DatasetCharts({
                 }
               />
               <div className="grid min-w-28 flex-1 gap-1.5 sm:max-w-40">
-                <label htmlFor={aggId} className="text-xs font-medium">
+                <Label htmlFor={aggId} className="text-xs font-medium">
                   Aggregate
-                </label>
+                </Label>
                 <Select
                   value={aggregate}
                   onValueChange={(value) => {

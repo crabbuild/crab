@@ -1,3 +1,5 @@
+import { FieldSelect } from "@/components/ui/field-select";
+import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -463,25 +465,22 @@ export function PythonDocuments({ onSelect }: { onSelect: OpenExample }) {
             </DialogTitle>
             <DialogDescription>{document?.description}</DialogDescription>
           </DialogHeader>
-          <label className="flex shrink-0 items-center gap-2 border-b px-4 py-2 text-sm sm:hidden">
+          <Label className="flex shrink-0 items-center gap-2 border-b px-4 py-2 text-sm sm:hidden">
             Topic
-            <select
+            <FieldSelect
+              label="Topic"
               value={document?.id ?? ""}
-              className="min-h-11 min-w-0 flex-1 rounded-md border bg-background px-2"
-              onChange={(event) => {
-                const guide = documents.find(
-                  ({ id }) => id === event.target.value,
-                );
+              className="min-h-11 flex-1"
+              onValueChange={(value) => {
+                const guide = documents.find(({ id }) => id === value);
                 if (guide) select(guide);
               }}
-            >
-              {documents.map(({ id, title }) => (
-                <option key={id} value={id}>
-                  {title}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={documents.map(({ id, title }) => ({
+                value: id,
+                label: title,
+              }))}
+            />
+          </Label>
           <div className="flex min-h-0 flex-1">
             <nav
               aria-label="Python guide topics"

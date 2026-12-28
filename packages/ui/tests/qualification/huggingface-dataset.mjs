@@ -61,11 +61,21 @@ try {
   assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
 
   // Both compressed shards and their declared types must reach DuckDB.
+  await page.goto("/alice/typed/datasets/other-labels");
+  const prepare = studio.getByRole("button", {
+    name: "Prepare split",
+    exact: true,
+  });
+  const alternate = studio.getByRole("cell", { name: "pos · 0" });
+  await expect(prepare.or(alternate)).toBeVisible({ timeout: 45000 });
+  if (await prepare.isVisible()) await prepare.click();
+  await expect(alternate).toBeVisible({ timeout: 45000 });
   await page.goto("/-/datasets");
   const catalog = page.getByRole("region", { name: "Dataset catalog" });
-  await catalog
-    .getByRole("combobox", { name: "Filter datasets" })
-    .selectOption("language:fr");
+  await catalog.getByRole("combobox", { name: "Filter datasets" }).click();
+  await page
+    .getByRole("option", { name: "Language · fr", exact: true })
+    .click();
   await expect(
     catalog.getByRole("link", { name: "alice/reviews" }),
   ).toHaveCount(0);
@@ -76,10 +86,30 @@ try {
   const overview = studio.getByRole("region", { name: "Dataset overview" });
   await expect(overview.getByText("License · mit")).toBeVisible();
   await expect(overview.getByText("Format · CSV")).toBeVisible();
-  await overview.locator("summary").click();
+  await overview.getByRole("button", { name: /configuration/ }).click();
   await expect(
     overview.getByRole("link", { name: /default \/ train/ }),
   ).toHaveAttribute("aria-current", "page");
+  const rows = studio.getByRole("table", { name: "Dataset rows" });
+  await expect(rows.getByRole("cell", { name: "pos · 1" })).toBeVisible({
+    timeout: 45000,
+  });
+  await rows.getByRole("combobox", { name: "Filter label by class" }).click();
+  await page.getByRole("option", { name: "neg", exact: true }).click();
+  await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
+  await expect(rows.getByRole("cell", { name: "neg · 0" })).toBeVisible();
+  await expect(rows.getByRole("cell", { name: "red apple" })).toHaveCount(0);
+  await studio.getByText("Lineage, quality and releases").click();
+  await studio.getByRole("combobox", { name: "Compare with revision" }).click();
+  await page.getByRole("option", { name: "Compare with other-labels" }).click();
+  await studio.getByRole("checkbox", { name: "Changed fields only" }).check();
+  await studio.getByRole("button", { name: "2 class IDs changed" }).click();
+  await expect(
+    studio.getByText('ID 0 · "pos" → "neg"', { exact: true }),
+  ).toBeVisible();
+  await expect(
+    studio.getByText('ID 1 · "neg" → "pos"', { exact: true }),
+  ).toBeVisible();
   await studio.getByRole("link", { name: "SQL workbench" }).click();
   assert.equal(new URL(page.url()).pathname, new URL(pinned, base).pathname);
   const sql = studio.getByRole("region", { name: "SQL workbench" });
@@ -97,17 +127,38 @@ try {
 
   // Use a separate private fixture for Git writes, keeping the streamed source
   // unchanged. Check the original large integer directly in the committed bytes.
-  await page.goto("/alice/edits/datasets/main");
+  const criteria = JSON.stringify([
+    { column: "id", op: "eq", value: "9007199254740993" },
+  ]);
+  await page.goto(
+    "/alice/edits/datasets/main?criteria=" + encodeURIComponent(criteria),
+  );
+  await expect(
+    rows.getByRole("cell", { name: "9007199254740993", exact: true }),
+  ).toBeVisible({ timeout: 45000 });
+  await studio.getByRole("button", { name: "Remove condition 1" }).click();
+  await rows
+    .getByRole("button", { name: "Show image · img.png" })
+    .click({ timeout: 45000 });
+  await expect(rows.getByRole("img", { name: "img.png" })).toBeVisible();
   await studio
     .getByRole("button", { name: "Inspect row 1", exact: true })
     .click({ timeout: 45000 });
+  await expect(
+    rows.getByRole("cell", { name: "9007199254740993", exact: true }),
+  ).toBeVisible();
+  await expect(studio.getByLabel("Row JSON")).toContainText(
+    '"id": 9007199254740993',
+  );
+  await expect(studio.getByLabel("messages timeline")).toContainText(
+    "Describe the image",
+  );
   await studio.getByText("Edit a cell on a new branch").click();
   await expect(studio.getByRole("dialog", { name: "Row 1" })).toContainText(
     "JSON value",
   );
-  await studio
-    .getByRole("combobox", { name: "Field", exact: true })
-    .selectOption("label");
+  await studio.getByRole("combobox", { name: "Field", exact: true }).click();
+  await page.getByRole("option", { name: "label", exact: true }).click();
   await studio.getByLabel("JSON value").fill('"after"');
   await studio.getByLabel("New branch", { exact: true }).fill("data/review");
   const write = page.waitForResponse(
@@ -130,7 +181,10 @@ try {
   const blob = await page.request.get(
     "/api/repos/alice/edits/blob?rev=" + edit.oid + "&path_hex=" + path,
   );
-  assert.equal(await blob.text(), '{"label":"after","id":9007199254740993}\n');
+  assert.equal(
+    await blob.text(),
+    '{"label":"after","id":9007199254740993,"photo":"img.png","messages":[{"role":"user","content":"Describe the image"}]}\n',
+  );
   await expect(page).toHaveURL(/\/compare\//);
   await page
     .getByRole("button", { name: "Create pull request", exact: true })

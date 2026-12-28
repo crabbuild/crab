@@ -6009,13 +6009,20 @@ test("Data Studio loads and runs a tracked Python package at the selected revisi
   ).toContainText('name = "tracked-example"');
   await expect(tree.getByText("dataset.parquet")).toHaveCount(0);
   await expect(
-    workbench.getByRole("button", { name: "Run Python" }),
+    workbench.getByRole("button", { name: "Run Python", exact: true }),
   ).toBeDisabled();
   prepared = true;
-  await workbench.getByText("Prepare the dataset sample to run Python").click();
+  await workbench
+    .getByRole("button", {
+      name: "Prepare the dataset sample to run Python",
+      exact: true,
+    })
+    .click();
   await workbench.getByRole("button", { name: "Check status" }).click();
   await workbench.getByRole("tab", { name: "run.py" }).click();
-  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await workbench
+    .getByRole("button", { name: "Run Python", exact: true })
+    .click();
   await expect(
     workbench
       .getByRole("region", { name: "Output" })
@@ -6060,9 +6067,10 @@ test("Data Studio opens a runnable multi-file project from its guides", async ({
   await workbench.getByRole("button", { name: "Workbench tools" }).click();
   await workbench.getByRole("button", { name: "Documents" }).click();
   await page.getByRole("menuitem", { name: "Workbench basics" }).click();
+  await page.getByRole("combobox", { name: "Topic" }).click();
   await page
-    .getByRole("combobox", { name: "Topic" })
-    .selectOption("troubleshoot");
+    .getByRole("option", { name: "Troubleshooting", exact: true })
+    .click();
   await expect(
     page
       .getByRole("dialog", { name: "Troubleshooting" })
@@ -12536,6 +12544,177 @@ test("Data Studio opens a shared large-split sort as a draft until explicitly ru
   expect(scans).toBe(1);
 });
 
+test("Data Studio preserves adjacent 64-bit IDs through Rows, clipboard, inspection and Python", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(75000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const address = { commit: oid, config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...address, files: ["train.jsonl"], viewer: true }],
+        },
+      });
+    const ready = { ...address, state: "ready", rows: 2 };
+    if (path.endsWith("/index")) return route.fulfill({ json: ready });
+    if (path.endsWith("/profile"))
+      return route.fulfill({ json: { ...ready, columns: [] } });
+    expect(path.endsWith("/rows")).toBe(true);
+    // Send literal tokens. Serializing a JS number here would round the fixture.
+    return route.fulfill({
+      contentType: "application/json",
+      body:
+        '{"commit":"' +
+        oid +
+        '","config":"default","split":"train","next_offset":null,"rows":[{"row_idx":0,"row":{"id":9007199254740992}},{"row_idx":1,"row":{"id":9007199254740993,"meta":{"ref":-9223372036854775808}}}]}',
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const grid = page.getByRole("table", { name: "Dataset rows" });
+  await expect(
+    grid.getByRole("cell", { name: "9007199254740992", exact: true }),
+  ).toHaveCount(1);
+  const second = grid.getByRole("cell", {
+    name: "9007199254740993",
+    exact: true,
+  });
+  await second.press("Enter");
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("9007199254740993");
+  await grid.getByRole("button", { name: "Inspect row 2" }).click();
+  const json = page.getByLabel("Row JSON");
+  await expect(json).toContainText('"id": 9007199254740993');
+  await expect(json).toContainText('"ref": -9223372036854775808');
+  await page.goto("/team/project/datasets/main?panel=python");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  await workbench
+    .getByRole("textbox", { name: "Python code" })
+    .fill('print(rows[1]["id"] - rows[0]["id"], rows[1]["meta"]["ref"])');
+  await workbench
+    .getByRole("button", { name: "Run Python", exact: true })
+    .click();
+  await expect(workbench.getByLabel("Python console")).toHaveText(
+    "1 -9223372036854775808",
+    { timeout: 45000 },
+  );
+});
+
+test("Data Studio decodes class names and sends numeric filters at the selected commit", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const address = { commit: oid, config: "default", split: "train" };
+  const items = [0, 1, -1, 3, null].map((label, row_idx) => ({
+    row_idx,
+    row: { label, details: { score: row_idx } },
+  }));
+  const filters: string[] = [];
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    expect(searchParams.get("rev")).toBe(oid);
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          definition: "readme",
+          tags: [
+            "format:csv",
+            "modality:text",
+            "language:en",
+            "license:mit",
+            "task_categories:text-classification",
+            "size_categories:n<1K",
+          ],
+          splits: [{ ...address, files: ["train.csv"], viewer: true }],
+        },
+      });
+    const ready = { ...address, state: "ready", rows: items.length };
+    if (pathname.endsWith("/index")) return route.fulfill({ json: ready });
+    if (pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...ready,
+          class_names: { label: ["Negative", "Positive"] },
+          columns: [],
+        },
+      });
+    const filtered = pathname.endsWith("/filter");
+    if (filtered) {
+      expect(searchParams.get("column")).toBe("label");
+      expect(searchParams.get("op")).toBe("eq");
+      filters.push(String(searchParams.get("value")));
+    }
+    return route.fulfill({
+      json: {
+        ...address,
+        next_offset: null,
+        rows: filtered
+          ? items.filter(
+              ({ row }) => String(row.label) === searchParams.get("value"),
+            )
+          : items,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const grid = page.getByRole("table", { name: "Dataset rows" });
+  const positive = grid.getByRole("cell", {
+    name: "Positive · 1",
+    exact: true,
+  });
+  await expect(positive).toBeVisible();
+  await expect(
+    grid.getByRole("cell", { name: "Unlabeled · -1" }),
+  ).toBeVisible();
+  await expect(
+    grid.getByRole("cell", { name: "3", exact: true }),
+  ).toBeVisible();
+  await expect(
+    grid.getByRole("cell", { name: "NULL", exact: true }),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(positive).toBeInViewport({ ratio: 1 });
+  const overview = page.getByRole("region", { name: "Dataset overview" });
+  await overview.getByRole("button", { name: /configuration/ }).click();
+  await expect(overview.getByText("License · mit")).toBeVisible();
+  await overview.getByRole("button", { name: /configuration/ }).click();
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expectNoAccessibilityViolations(page);
+  await positive.press("Enter");
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("1");
+  await grid
+    .getByRole("combobox", { name: "Filter label by class" })
+    .press("Enter");
+  await page
+    .getByRole("option", { name: "Negative", exact: true })
+    .press("Enter");
+  await expect(positive).toHaveCount(0);
+  await expect(grid.getByRole("cell", { name: "Negative · 0" })).toBeVisible();
+  expect(filters).toEqual(["0"]);
+  await grid
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click();
+  const row = page.getByRole("dialog", { name: "Row 1" });
+  await expect(row.getByLabel("Row JSON")).toContainText('"label": 0');
+  const details = row.getByRole("button", { name: "1 field", exact: true });
+  await details.click();
+  await expect(details).toHaveAttribute("aria-expanded", "true");
+  await expect(row.getByText('{ "score": 0 }', { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Remove condition 1" }).click();
+  await expect(positive).toBeVisible();
+});
+
 test("Data Studio compares commits, previews pinned media and proposes a JSONL cell change", async ({
   page,
   context,
@@ -12616,7 +12795,9 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
       },
     }),
   );
+  let imageReads = 0;
   await page.route("**/api/repos/team/project/blob?*", (route) => {
+    imageReads++;
     const params = new URL(route.request().url()).searchParams;
     expect(params.get("rev")).toBe(oid);
     expect(params.get("path_hex")).toBe(pathHex("img.png"));
@@ -12640,8 +12821,21 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
     });
   });
   await page.goto("/team/project/datasets/main");
+  const grid = page.getByRole("table", { name: "Dataset rows" });
+  const image = grid.getByRole("button", { name: "Show image · img.png" });
+  await expect(image).toBeVisible();
+  await expect(grid.getByText("1 message · Hello")).toBeVisible();
+  expect(imageReads).toBe(0);
+  await image.press("Enter");
+  await expect(grid.getByRole("img", { name: "img.png" })).toBeVisible();
+  expect(imageReads).toBe(1);
+  await image.press("Enter");
+  await expect(grid.getByRole("img")).toHaveCount(0);
   await page.getByText("Lineage, quality and releases").click();
-  await page.getByLabel("Compare with revision").selectOption(pathParent);
+  await page.getByRole("combobox", { name: "Compare with revision" }).click();
+  await page
+    .getByRole("option", { name: "Compare with previous", exact: true })
+    .click();
   await expect(page.getByText("Type changed")).toBeVisible();
   await page.getByRole("button", { name: "Copy training reference" }).click();
   expect(
@@ -12654,7 +12848,18 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
   await expect(page.getByLabel("trace timeline")).toContainText("lookup");
   await page.getByText("Preview image").click();
   await expect(page.getByRole("img", { name: "img.png" })).toBeVisible();
-  await page.getByText("Edit a cell on a new branch").click();
+  await page
+    .getByRole("button", { name: "Edit a cell on a new branch" })
+    .click();
+  const field = page.getByRole("combobox", { name: "Field", exact: true });
+  await field.press("Enter");
+  await expect(
+    page.getByRole("option", { name: "photo", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Escape");
+  await expect(field).toBeFocused();
+  await expect(field).toHaveText("label");
   await page.getByLabel("JSON value").fill('"better"');
   await page.getByLabel("New branch", { exact: true }).fill("data/fix");
   await page.getByRole("button", { name: "Commit and review" }).click();

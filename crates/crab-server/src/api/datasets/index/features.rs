@@ -5,7 +5,10 @@
 //! Parsing goes through `serde_yaml::Value` for both formats because its
 //! mappings keep declaration order, which is column order. `serde_json::Map`
 //! sorts keys unless `preserve_order` is enabled.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use serde_yaml::{Mapping, Value};
@@ -53,7 +56,45 @@ pub(crate) enum FeatureError {
     Json(#[from] serde_json::Error),
 }
 
+pub(super) type ClassNames = BTreeMap<String, Vec<String>>;
+
 impl Features {
+    // Profiles travel with every page of rows. Keep dictionaries complete
+    // and bounded, so omitted classes always fall back to their raw IDs.
+    pub(super) fn class_names(&self) -> ClassNames {
+        let mut result = BTreeMap::new();
+        let mut remaining = 32 * 1024;
+        for (column, feature) in &self.0 {
+            let Feature::ClassLabel(names) = feature else {
+                continue;
+            };
+            if names.is_empty()
+                || names.len() > 1024
+                || column.len() > 256
+                || names.iter().any(|name| {
+                    name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control)
+                })
+            {
+                continue;
+            }
+            let bytes = column.len() + names.iter().map(|s| s.len() + 3).sum::<usize>();
+            if bytes <= remaining {
+                remaining -= bytes;
+                result.insert(column.clone(), names.clone());
+            }
+        }
+        result
+    }
+
+    pub(super) fn arrow_class_names(schema: &Schema) -> ClassNames {
+        if !schema.metadata().contains_key(METADATA) {
+            return ClassNames::new();
+        }
+        Self::from_arrow(schema)
+            .map(|features| features.class_names())
+            .unwrap_or_default()
+    }
+
     /// Parses a card `features:` list.
     pub(super) fn from_yaml(value: &Value) -> Result<Self, FeatureError> {
         let Value::Sequence(items) = value else {

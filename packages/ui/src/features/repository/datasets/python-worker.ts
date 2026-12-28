@@ -1,3 +1,4 @@
+import { exactJson } from "@/lib/exact-json";
 import { loadPyodide, version, type PyodideAPI } from "pyodide";
 import displaySource from "./python-display.py?raw";
 import typeEnvironmentSource from "./python-type-environment.py?raw";
@@ -301,7 +302,7 @@ self.addEventListener(
         return;
       }
       if (!sampleLoaded) {
-        python.globals.set("_crab_sample", JSON.stringify(data.rows));
+        python.globals.set("_crab_sample", exactJson(data.rows));
         python.runPython(
           "rows = _crab_json.loads(_crab_sample)\ndel _crab_sample",
         );

@@ -1,3 +1,5 @@
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import { useGrid } from "../files/previews/data/grid-controls";
 import { Exports } from "./exports";
 import type { EditTarget } from "./edit";
@@ -29,7 +31,7 @@ import {
 } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { endpoint, useRequest } from "@/lib/api";
+import { endpoint, requestExactIntegers, useRequest } from "@/lib/api";
 import { formatCount } from "@/lib/format";
 import {
   ChevronLeftIcon,
@@ -48,7 +50,7 @@ import {
   type ChartSelection,
   type DatasetRow,
 } from "./chart-data";
-import type { FilterSeed } from "./model";
+import { classNameFor, type FilterSeed } from "./model";
 import {
   IndexPreparing,
   preparationPoll,
@@ -178,7 +180,7 @@ function RowBrowser({
       length: String(PAGE_SIZE),
     }),
     repo.id,
-    undefined,
+    requestExactIntegers<Page>,
     POLL,
   );
   const data = state.data;
@@ -381,26 +383,25 @@ function RowBrowser({
                     Columns to read
                   </legend>
                   {index.columns.map(({ id, name }) => (
-                    <label
+                    <Label
                       key={id}
                       className="flex items-start gap-2 break-all text-sm"
                     >
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 size-4 accent-primary"
+                      <Checkbox
+                        className="mt-0.5"
                         checked={projected.includes(id)}
                         disabled={projected.length === 1 && projected[0] === id}
-                        onChange={() => {
+                        onCheckedChange={(checked) => {
                           setProjected((current) =>
-                            current.includes(id)
-                              ? current.filter((column) => column !== id)
-                              : [...current, id],
+                            checked === true
+                              ? [...current, id]
+                              : current.filter((column) => column !== id),
                           );
                           setOffsets(FIRST_PAGE);
                         }}
                       />
                       {name}
-                    </label>
+                    </Label>
                   ))}
                 </fieldset>
               </PopoverContent>
@@ -521,7 +522,11 @@ function RowBrowser({
                   {OPERATORS.find(
                     ([operator]) => operator === c.op,
                   )?.[1].toLowerCase()}{" "}
-                  {c.value}
+                  {classNameFor(
+                    profile?.class_names,
+                    c.column,
+                    Number(c.value),
+                  ) ?? c.value}
                   <Button
                     size="icon-xs"
                     variant="ghost"
