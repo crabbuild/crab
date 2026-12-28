@@ -146,6 +146,12 @@ try {
         "\\?.*panel=profile",
     ),
   );
+  await rows
+    .getByRole("button", { name: "Class distribution for label on this page" })
+    .click();
+  await expect(
+    rows.getByRole("button", { name: /neg · ID 0 · 1 row on this page/ }),
+  ).toBeVisible();
   await rows.getByRole("combobox", { name: "Filter label by class" }).click();
   await page.getByRole("option", { name: "neg", exact: true }).click();
   await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
@@ -189,6 +195,22 @@ try {
     rows.getByRole("cell", { name: "9007199254740993", exact: true }),
   ).toBeVisible({ timeout: 45000 });
   await studio.getByRole("button", { name: "Remove condition 1" }).click();
+  await studio
+    .getByRole("button", { name: "Gallery", exact: true })
+    .click({ timeout: 45000 });
+  const gallery = studio.getByRole("region", { name: "Media gallery" });
+  await expect(gallery.getByRole("img", { name: "img.png" })).toBeVisible();
+  await gallery
+    .getByRole("button", { name: "Open image img.png from row 1" })
+    .click();
+  const image = page.getByRole("dialog", { name: "img.png" });
+  await expect(
+    image.getByRole("img", { name: "Preview of img.png" }),
+  ).toBeVisible();
+  await image.getByRole("slider", { name: "Image zoom" }).press("ArrowRight");
+  await expect(image.getByText("125%")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await studio.getByRole("button", { name: "Table", exact: true }).click();
   await rows
     .getByRole("button", { name: "Show image · img.png" })
     .click({ timeout: 45000 });

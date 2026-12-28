@@ -600,11 +600,21 @@ including nested IDs. If your browser lacks exact JSON support, update it
 before opening these rows. Cell edits accept only safe numeric literals.
 
 In **Rows**, declared class labels show a name and the stored numeric ID.
-Select a class in its column header to filter by ID. Copying a cell and
+Expand **Page distribution** for counts of recognized classes on the current
+page. Select a class there or in the column menu to filter by ID. Copying a cell and
 exporting JSONL keep the raw value. A missing or inconsistent class dictionary
 leaves IDs visible. Open a repository image, audio clip or video in its cell
 to load it at the selected commit. Inspect a row to expand structured fields,
 read conversations and compare the original row JSON.
+
+In **Grid settings**, **Save layout** keeps column widths, pins, hidden
+columns and compact mode in this browser for the same account, repository,
+commit, configuration, split and ordered fields. **Reset layout** clears it.
+
+Choose **Gallery** for rows with repository media. Each group of six
+previews loads images up to 2 MiB each. Open a card to zoom, play video,
+inspect audio waveforms or copy a pinned row link. Larger images and
+audio and video files load only when opened. Press Escape to return.
 
 Without README mappings, Crab recognizes conventional names such as
 `data/train-00000-of-00002.parquet`, `validation.jsonl`, and `test/data.csv`.

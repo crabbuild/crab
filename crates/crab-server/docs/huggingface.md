@@ -173,8 +173,8 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked stock_dataset_pu
 The loopback test pushes a private dataset, inspects both splits in
 Chromium, downloads and revokes a JSONL export, and streams the exact
 commit back through Python. A second private repository exercises a
-conversation timeline, an on-demand image preview, a branch edit, a pull
-request preview and a release tag. The test checks that editing a label
+conversation timeline, image gallery, zoom, an inline preview, a branch
+edit, a pull request preview and a release tag. The test checks that editing a label
 preserves the image path, conversation and 64-bit identifier.
 A third repository checks all eleven Viewer routes, anonymous download
 denial and named class labels across two compressed CSV files.

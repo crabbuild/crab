@@ -1,5 +1,6 @@
 import { exactJson } from "@/lib/exact-json";
 import { FieldSelect } from "@/components/ui/field-select";
+import { Disclosure } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
 import { EditRow, type EditTarget } from "./edit";
@@ -43,6 +44,63 @@ function ClassBadge({ name, id }: { name: string; id: number }) {
       <span className="truncate">{name}</span>
       <span className="font-mono">{id}</span>
     </Badge>
+  );
+}
+
+function ClassDistribution({
+  column,
+  rows,
+  classes,
+  filter,
+}: {
+  column: string;
+  rows: DatasetRow[];
+  classes: Record<string, string[]>;
+  filter: (conditions: Condition[]) => void;
+}) {
+  const counts = new Map<number, number>();
+  for (const { row } of rows) {
+    const value = row[column];
+    if (
+      typeof value === "number" &&
+      classNameFor(classes, column, value) !== undefined
+    )
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  if (!counts.size) return null;
+  return (
+    <Disclosure
+      summary="Page distribution"
+      summaryLabel={"Class distribution for " + column + " on this page"}
+      summaryClassName="text-xs"
+    >
+      <div className="space-y-1 py-1">
+        {[...counts]
+          .sort(([a], [b]) => a - b)
+          .map(([id, count]) => {
+            const name = classNameFor(classes, column, id);
+            return (
+              <Button
+                key={id}
+                variant="ghost"
+                size="sm"
+                className="relative flex w-full justify-between overflow-hidden px-1 text-xs"
+                aria-label={`Filter ${column} by ${name} · ID ${id} · ${formatCount(count, "row")} on this page`}
+                onClick={() =>
+                  filter([{ column, op: "eq", value: String(id) }])
+                }
+              >
+                <span
+                  className="absolute inset-y-0 left-0 bg-info/10"
+                  style={{ width: (count * 100) / rows.length + "%" }}
+                />
+                <span className="relative truncate">{name}</span>
+                <span className="relative tabular-nums">{count}</span>
+              </Button>
+            );
+          })}
+      </div>
+    </Disclosure>
   );
 }
 
@@ -292,6 +350,14 @@ export function RowsTable({
                             { value: "-1", label: "Unlabeled (−1)" },
                           ]}
                         />
+                        {profile?.class_names && (
+                          <ClassDistribution
+                            column={column}
+                            classes={profile.class_names}
+                            filter={filter}
+                            rows={rows}
+                          />
+                        )}
                       </div>
                     ) : summary && profile ? (
                       <Distribution
