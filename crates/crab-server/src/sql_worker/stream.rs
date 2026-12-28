@@ -30,7 +30,14 @@ fn page(schema: &Schema, batch: &RecordBatch, offset: usize) -> Result<(usize, V
 }
 
 pub(super) async fn send(query: Query) -> Result<Vec<u8>> {
-    let (mut stream, lineage) = rows(query).await?;
+    let (stream, lineage) = rows(query).await?;
+    send_rows(stream, lineage).await
+}
+
+pub(super) async fn send_rows(
+    mut stream: datafusion::physical_plan::SendableRecordBatchStream,
+    lineage: Option<String>,
+) -> Result<Vec<u8>> {
     let mut schema = stream.schema();
     if let Some(lineage) = lineage {
         Arc::make_mut(&mut schema)

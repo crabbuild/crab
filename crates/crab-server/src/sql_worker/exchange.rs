@@ -139,7 +139,11 @@ pub(super) async fn run(
     let parts = match operation {
         Operation::Merge { partitions } if scalar || exchange => partitions,
         Operation::Map { partitions, .. } if exchange => partitions,
-        Operation::Reduce { partitions, bucket } if exchange && bucket < partitions => partitions,
+        Operation::Reduce {
+            partitions,
+            bucket,
+            stream,
+        } if exchange && bucket < partitions && (!stream || !scalar) => partitions,
         _ => return Err("invalid exchange".into()),
     };
     if !(2..=super::scan_plan::MAX_SLOTS).contains(&parts) {
@@ -159,7 +163,7 @@ pub(super) async fn run(
         return concatenate(parts, next);
     }
     let grouped = query.plans.first().and_then(|scan| scan.grouped_key);
-    if let Operation::Reduce { .. } = operation {
+    if let Operation::Reduce { stream: paged, .. } = operation {
         // Never materialize all mapper outputs in a MemTable. Even if every
         // mapper sends almost its whole allowance to us, expand one at a time.
         let remaining = Cell::new(parts * MAP_BYTES);
@@ -237,21 +241,23 @@ pub(super) async fn run(
                         RecordBatch::try_new(result.clone(), columns).map_err(Into::into),
                     )
                 });
-                return super::encode(
-                    Box::pin(
-                        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
-                            schema, reordered,
-                        ),
-                    ),
-                    super::lineage::metadata(&query.plan),
-                )
-                .await;
+                let rows = Box::pin(RecordBatchStreamAdapter::new(schema, reordered));
+                let lineage = super::lineage::metadata(&query.plan);
+                return if paged {
+                    super::stream::send_rows(rows, lineage).await
+                } else {
+                    super::encode(rows, lineage).await
+                };
             }
             query.ctx.register_table(name.as_str(), table)?;
         }
         // Rebind the original query so all filters run against the shuffled rows.
         query.plan = logical(&query.ctx, sql, aliases, query.dataset).await?;
-        return execute(query).await;
+        return if paged {
+            super::stream::send(query).await
+        } else {
+            execute(query).await
+        };
     }
     let Operation::Map { directory, .. } = operation else {
         return Err("invalid shuffle".into());

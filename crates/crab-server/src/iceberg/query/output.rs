@@ -1,4 +1,4 @@
-//! One immutable private object per SQL attempt, with authenticated range reads.
+//! Immutable private objects per SQL attempt, with authenticated range reads.
 use super::*;
 use crate::cells::repository::{
     iceberg_history::{State, Status},

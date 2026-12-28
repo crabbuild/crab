@@ -214,6 +214,7 @@ async fn repository_alarm_recovers_sql_after_restart_without_maintenance() {
         lease: Uuid::now_v7(),
     };
     let job = Job {
+        paged: false,
         actor: crate::auth::Identity {
             issuer: "issuer".into(),
             subject: "alice".into(),

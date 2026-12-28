@@ -43,6 +43,7 @@ const STORAGE_UNAVAILABLE: u8 = 4;
 const COMPACTION_OUTPUT: u8 = 5;
 const COMPACTION_PUBLISH: u8 = 6;
 const REPLAY_MISSING: u8 = 7;
+const DURING_EXPORT: u8 = 8;
 
 struct StorageGate {
     upstream: String,
@@ -67,6 +68,19 @@ async fn proxy(State(gate): State<Arc<StorageGate>>, request: Request) -> Respon
         .uri
         .path_and_query()
         .map_or("/", |target| target.as_str());
+    // The second chunk starts only after the first conditional PUT and its
+    // acknowledgement. All reducer receipts must already be durable.
+    if parts.method == Method::PUT
+        && parts.uri.path().contains("/sql-results/v1/")
+        && parts.uri.path().ends_with("-1")
+        && gate
+            .pause
+            .compare_exchange(DURING_EXPORT, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        gate.hit.notify_one();
+        return pending().await;
+    }
     // Only compaction writes this output. Once that PUT starts, the
     // maintenance commit holds the branch turn through its visibility CAS.
     if parts.method == Method::PUT
@@ -1002,14 +1016,20 @@ async fn iceberg_gate(scenario: Gate) {
         // crash B owns the repository and A rejoins as a worker. Gate each
         // owner separately so killing a forwarding client cannot cancel B.
         let (other_gate, other_endpoint, _other_proxy) = storage_gate().await;
-        fixture.storage_endpoint = other_endpoint;
+        let first_endpoint = std::mem::replace(&mut fixture.storage_endpoint, other_endpoint);
         let mut peer = fixture.start(&fixture.second).await;
-        fixture.storage_endpoint = gate.upstream.clone();
-        for (grouped, coordinator, survivor, gate) in
-            [(false, a, b, &gate), (true, b, a, &other_gate)]
+        fixture.storage_endpoint = first_endpoint;
+        for (round, coordinator, survivor, gate) in
+            [(0, a, b, &gate), (1, b, a, &other_gate), (2, a, b, &gate)]
         {
-            if grouped {
-                owner = fixture.start(&fixture.first).await;
+            let grouped = round == 1;
+            if round > 0 {
+                owner = if grouped {
+                    fixture.start(&fixture.first).await
+                } else {
+                    fixture.storage_endpoint = gate.upstream.clone();
+                    fixture.start(&fixture.second).await
+                };
                 std::mem::swap(&mut owner, &mut peer);
             }
             let sql = if grouped {
@@ -1080,16 +1100,81 @@ async fn iceberg_gate(scenario: Gate) {
                 assert_eq!(reply.headers()["x-crab-commit"], ready);
                 reply.bytes().await.unwrap()
             };
+            let mut large = build(
+                coordinator,
+                Uuid::now_v7(),
+                "export_rows",
+                "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id",
+            );
+            if round == 2 {
+                gate.pause.store(DURING_EXPORT, Ordering::Release);
+                large
+                    .url_mut()
+                    .set_query(Some("background=true&recover=true"));
+                let ack = fixture.client.execute(large).await.unwrap();
+                assert_eq!(ack.status(), StatusCode::ACCEPTED);
+                let job = ack.json::<Value>().await.unwrap();
+                let run = job["id"].as_str().unwrap();
+                tokio::time::timeout(Duration::from_secs(120), gate.hit.notified())
+                    .await
+                    .expect("second SQL result chunk");
+                let path = format!("/{run}");
+                let partial = read(coordinator, &path)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert_eq!(partial["state"], "running", "{partial}");
+                assert!(
+                    !read(coordinator, &format!("?result={run}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                        .is_success()
+                );
+                owner.kill().await.unwrap();
+                // No client retry or polling while the survivor adopts the
+                // reader and rebuilds the encrypted result under its own lease.
+                tokio::time::sleep(Duration::from_secs(115)).await;
+                let completed = read(survivor, &path)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert_eq!(completed["state"], "completed", "{completed}");
+                let inputs: Value =
+                    serde_json::from_str(completed["inputs"].as_str().unwrap()).unwrap();
+                assert_eq!(inputs[0]["scan"]["reused_tasks"], 2, "{inputs}");
+                let bytes = export(survivor, run).await;
+                assert_eq!(
+                    bytes.len() as u64,
+                    completed["result_bytes"].as_u64().unwrap()
+                );
+                let mut ids = Vec::new();
+                for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                    let batch = batch.unwrap();
+                    ids.extend_from_slice(
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values(),
+                    );
+                }
+                ids.sort_unstable();
+                assert!(ids.into_iter().eq(0..300_001));
+                break;
+            }
             let mut results = Vec::new();
-            for mut background in [
-                submit(coordinator, Uuid::now_v7()),
-                build(
-                    coordinator,
-                    Uuid::now_v7(),
-                    "export_rows",
-                    "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY id",
-                ),
-            ] {
+            for mut background in [submit(coordinator, Uuid::now_v7()), large] {
                 background
                     .url_mut()
                     .set_query(Some("background=true&recover=true"));
@@ -1125,6 +1210,18 @@ async fn iceberg_gate(scenario: Gate) {
                 assert!(!sealed.is_empty());
                 if !results.is_empty() {
                     assert!(sealed.len() > 16 << 20);
+                    let response = read(coordinator, &format!("/{run}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json::<Value>()
+                        .await
+                        .unwrap();
+                    let inputs: Value =
+                        serde_json::from_str(response["inputs"].as_str().unwrap()).unwrap();
+                    assert_eq!(inputs[0]["scan"]["remote_reducers"], 1, "{inputs}");
                 }
                 results.push((run.to_owned(), sealed));
             }

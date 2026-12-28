@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // Both ends are built from this module. Reject a different wire version
 // before sending SQL, schemas or data to a child.
-pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x02";
+pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x03";
 
 // Only these fixed codes cross the process boundary. DataFusion errors
 // can contain SQL literals, file names and row values.
@@ -144,6 +144,7 @@ pub(crate) enum Operation {
         directory: std::path::PathBuf,
     },
     Reduce {
+        stream: bool,
         partitions: usize,
         bucket: usize,
     },

@@ -31,6 +31,9 @@ pub(crate) struct Attempt {
 pub(crate) struct Job {
     #[serde(default)]
     pub background: bool,
+    // A retry must read the same reducer encoding as the original assignment.
+    #[serde(default)]
+    pub paged: bool,
     pub actor: Identity,
     pub ownership: u32,
     pub placement: u64,
@@ -59,13 +62,18 @@ pub(crate) struct Block {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Spill {
-    pub id: Uuid,
-    pub blocks: Vec<Block>,
+#[serde(untagged)]
+pub(crate) enum Spill {
+    Map { id: Uuid, blocks: Vec<Block> },
+    Reduced(Vec<(Uuid, Block)>),
 }
+
+pub(crate) const REDUCE_CHUNKS: usize = 8;
+pub(crate) const REDUCE_BYTES: usize = 8 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Part {
+    pub reduced: Vec<(Uuid, Block)>,
     pub external: Option<(Uuid, u64, Block)>,
     pub data: String,
     pub bytes: usize,
@@ -95,7 +103,7 @@ struct Work {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
     Enqueue {
-        share: queue::Share,
+        share: crate::cells::directory::sql_quota::Share,
         digest: String,
         commit: String,
         submission: history::Submission,
@@ -335,6 +343,7 @@ impl Ledger {
             }
             Action::Start(job)
                 if self.work.is_none()
+                    && (!job.paged || job.background && job.exchange.is_some())
                     && (2..=MAX_SLOTS).contains(&job.partitions)
                     && (job.pages.is_empty()
                         || (job.pages.len() == job.partitions
@@ -407,14 +416,21 @@ impl Ledger {
         if slot >= work.slots.len()
             || metrics.len() > if wide { 2048 } else { 4096 }
             || match &spill {
-                Some(s) => {
+                Some(Spill::Reduced(chunks)) => {
+                    !work.job.paged
+                        || slot < n
+                        || !buckets.is_empty()
+                        || !(1..=REDUCE_CHUNKS).contains(&chunks.len())
+                        || chunks
+                            .iter()
+                            .any(|(_, b)| !(9..=REDUCE_BYTES).contains(&b.len))
+                }
+                Some(Spill::Map { blocks, .. }) => {
                     width == 1
                         || !buckets.is_empty()
-                        || s.blocks.len() != width
-                        || s.blocks
-                            .iter()
-                            .any(|b| !(5..=MAP_BYTES + 4).contains(&b.len))
-                        || s.blocks.iter().map(|b| b.len - 4).sum::<usize>() > MAP_BYTES
+                        || blocks.len() != width
+                        || blocks.iter().any(|b| !(5..=MAP_BYTES + 4).contains(&b.len))
+                        || blocks.iter().map(|b| b.len - 4).sum::<usize>() > MAP_BYTES
                 }
                 None => buckets.len() != width,
             }
@@ -444,7 +460,10 @@ impl Ledger {
         // results need no extra chunk documents on completion, read or release.
         let inline = (24 * 1024 / work.slots.len()).min(3 * 1024);
         let payload = if let Some(spill) = spill {
-            bytes = spill.blocks.iter().map(|b| b.len).sum();
+            bytes = match &spill {
+                Spill::Map { blocks, .. } => blocks.iter().map(|b| b.len).sum(),
+                Spill::Reduced(chunks) => chunks.iter().map(|(_, b)| b.len).sum(),
+            };
             Payload::External(spill)
         } else if buckets.iter().map(String::len).sum::<usize>() <= inline {
             Payload::Inline(buckets)
@@ -475,9 +494,12 @@ impl Ledger {
         self.work
             .iter()
             .flat_map(|work| work.slots.iter().flatten())
-            .filter_map(|slot| match &slot.payload {
-                Payload::External(spill) => Some(spill.id),
-                _ => None,
+            .flat_map(|slot| match &slot.payload {
+                Payload::External(Spill::Map { id, .. }) => vec![*id],
+                Payload::External(Spill::Reduced(chunks)) => {
+                    chunks.iter().map(|(id, _)| *id).collect()
+                }
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -684,11 +706,13 @@ impl Read for Inspect {
             };
             let mut data = String::new();
             let mut external = None;
+            let mut reduced = Vec::new();
             match receipt.payload {
-                Payload::External(spill) => {
-                    let mut blocks = spill.blocks.into_iter();
+                Payload::External(Spill::Reduced(chunks)) => reduced = chunks,
+                Payload::External(Spill::Map { id, blocks }) => {
+                    let mut blocks = blocks.into_iter();
                     let offset = blocks.by_ref().take(bucket).map(|b| b.len as u64).sum();
-                    external = Some((spill.id, offset, blocks.next().ok_or(Error::Unavailable)?));
+                    external = Some((id, offset, blocks.next().ok_or(Error::Unavailable)?));
                 }
                 Payload::Inline(values) => {
                     data = values.into_iter().nth(bucket).ok_or(Error::Unavailable)?
@@ -703,6 +727,7 @@ impl Read for Inspect {
                 }
             }
             parts.push(Some(Part {
+                reduced,
                 external,
                 data,
                 bytes: receipt.bytes,
@@ -1170,6 +1195,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            paged: false,
             background: false,
             actor: Identity {
                 issuer: "test".into(),

@@ -6,7 +6,7 @@ pub(super) mod shuffle;
 use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::{Metrics, PAGE_BYTES, Page},
-    query::{self, Logical, Prepared, Worker, busy},
+    query::{self, Logical, Prepared, Worker, busy, streaming::Partition},
     scan_plan::{MAP_BYTES, MAX_SLOTS, Operation, WorkerFailure},
     snapshot::Pinned,
 };
@@ -15,7 +15,9 @@ use crate::{
     app,
     cells::{
         application::OwnerNode,
-        repository::iceberg_query::{Action, Attempt, Inspect, Job, MAX_PART, Part, Select, Stage},
+        repository::iceberg_query::{
+            Action, Attempt, Inspect, Job, MAX_PART, Part, Select, Spill, Stage,
+        },
     },
     peer::tls::PeerTlsIdentity,
     repository::Repository,
@@ -169,45 +171,51 @@ async fn checkpoint(
     catalog: &Catalog,
     task: Task,
     job: &Job,
-    mut bytes: &[u8],
+    output: Partition,
     mut metrics: Vec<Metrics>,
 ) -> Result<(), CatalogError> {
     let mut buckets = Vec::new();
     let mut spill = None;
-    if job.exchange.is_some() && task.slot < job.partitions {
-        let mut raw = 0;
-        let mut blocks = Vec::new();
-        for _ in 0..job.partitions {
-            let length = u32::from_le_bytes(*bytes.first_chunk().ok_or_else(busy)?) as usize;
-            bytes = &bytes[4..];
-            let block = bytes.get(..length).ok_or_else(busy)?;
-            let size = u32::from_le_bytes(*block.first_chunk().ok_or_else(busy)?) as usize;
-            if size == 0 || size > MAP_BYTES - raw || length <= 4 || length - 4 > size {
+    match output {
+        Partition::Reduced(chunks) => spill = Some(Spill::Reduced(chunks)),
+        Partition::Inline(bytes) if job.exchange.is_some() && task.slot < job.partitions => {
+            let mut bytes = bytes.as_slice();
+            let mut raw = 0;
+            let mut blocks = Vec::new();
+            for _ in 0..job.partitions {
+                let length = u32::from_le_bytes(*bytes.first_chunk().ok_or_else(busy)?) as usize;
+                bytes = &bytes[4..];
+                let block = bytes.get(..length).ok_or_else(busy)?;
+                let size = u32::from_le_bytes(*block.first_chunk().ok_or_else(busy)?) as usize;
+                if size == 0 || size > MAP_BYTES - raw || length <= 4 || length - 4 > size {
+                    return Err(busy());
+                }
+                raw += size;
+                blocks.push(block);
+                bytes = &bytes[length..];
+            }
+            if !bytes.is_empty() {
                 return Err(busy());
             }
-            raw += size;
-            blocks.push(block);
-            bytes = &bytes[length..];
+            if blocks.iter().any(|b| b.len() > job.part_limit()) {
+                query::authorize(catalog).await?;
+                spill =
+                    Some(shuffle::store(&catalog.repository, task.lease.request, &blocks).await?);
+            } else {
+                buckets.extend(blocks.into_iter().map(|b| STANDARD.encode(b)));
+            }
+            for metric in &mut metrics {
+                metric.exchange_bytes = raw;
+            }
         }
-        if !bytes.is_empty() {
-            return Err(busy());
+        Partition::Inline(bytes) => {
+            if bytes.len() > job.part_limit() {
+                return Err(CatalogError::BadRequest(
+                    "Query exceeds the distributed partition budget".into(),
+                ));
+            }
+            buckets.push(STANDARD.encode(bytes));
         }
-        if blocks.iter().any(|b| b.len() > job.part_limit()) {
-            query::authorize(catalog).await?;
-            spill = Some(shuffle::store(&catalog.repository, task.lease.request, &blocks).await?);
-        } else {
-            buckets.extend(blocks.into_iter().map(|b| STANDARD.encode(b)));
-        }
-        for metric in &mut metrics {
-            metric.exchange_bytes = raw;
-        }
-    } else {
-        if bytes.len() > job.part_limit() {
-            return Err(CatalogError::BadRequest(
-                "Query exceeds the distributed partition budget".into(),
-            ));
-        }
-        buckets.push(STANDARD.encode(bytes));
     }
     let metrics = serde_json::to_string(&metrics).map_err(|_| busy())?;
     query::authorize(catalog).await?;
@@ -278,7 +286,7 @@ async fn execute_scan(
         .into_iter()
         .map(|i| i.scan.metrics())
         .collect::<Vec<_>>();
-    Ok((metrics, bytes))
+    Ok((metrics, Partition::Inline(bytes)))
 }
 
 async fn run_scan(
@@ -288,7 +296,7 @@ async fn run_scan(
     task: Task,
 ) -> Result<(), CatalogError> {
     let (metrics, bytes) = scan(catalog, prepared, job, task).await?;
-    checkpoint(catalog, task, job, &bytes, metrics).await
+    checkpoint(catalog, task, job, bytes, metrics).await
 }
 
 fn page_digest(
@@ -382,13 +390,10 @@ async fn run_remote(
         if job.exchange.as_ref() != Some(&plan.fingerprint()?) {
             return Err(busy().into());
         }
-        let op = Operation::Reduce {
-            partitions: job.partitions,
-            bucket: task.slot - job.partitions,
-        };
+        let bucket = task.slot - job.partitions;
         let bytes = plan
             .worker
-            .combine(op, None, &maps, Some((&catalog, task.lease.request)))
+            .reduce(&catalog, task.lease.request, &job, bucket, &maps)
             .await?;
         Ok::<_, Failure>((Vec::new(), bytes))
     };
@@ -400,7 +405,7 @@ async fn run_remote(
     // The coordinator may consume an unacknowledged slot. Finish the
     // peer's retained read and check its pin before making the slot visible.
     let (metrics, bytes) = reader.finish(result).await?;
-    checkpoint(&catalog, task, &job, &bytes, metrics).await
+    checkpoint(&catalog, task, &job, bytes, metrics).await
 }
 
 // A persisted plan can outlive the fleet that sized it. Reuse a peer
@@ -502,7 +507,7 @@ async fn receive(
     }
 }
 
-type Output = (Vec<Metrics>, Vec<u8>);
+type Output = (Vec<Metrics>, Partition);
 
 async fn local(
     catalog: &Catalog,
@@ -614,7 +619,10 @@ pub(super) async fn execute(
         } else {
             pages = Vec::new();
         }
+        let paged =
+            request.background && exchange && !prepared.plan.plans.iter().all(|p| p.scalar());
         let job = Job {
+            paged,
             background: request.background,
             pages: digests,
             request: json,
@@ -646,9 +654,9 @@ pub(super) async fn execute(
         fleet,
     };
     match assignment.run(prepared, recovering).await {
-        // Distributed partitions share the row and checkpoint budgets.
-        // A skewed split must not make a valid local query impossible.
-        Err(Failure::Catalog(error)) if retry_locally(&error, recovering) => {
+        // A paged merge may have already reserved private output chunks.
+        // Retrying locally under the same lease would reuse those ordinals.
+        Err(Failure::Catalog(error)) if !job.paged && retry_locally(&error, recovering) => {
             local(
                 catalog,
                 reader,
@@ -657,7 +665,7 @@ pub(super) async fn execute(
             )
             .await
         }
-        result => result.map(|(metrics, bytes)| (metrics, query::Payload::Buffered(bytes))),
+        result => result,
     }
 }
 
@@ -699,7 +707,11 @@ impl Assignment<'_, '_> {
         .parts)
     }
 
-    async fn run(&self, prepared: Prepared, recovering: bool) -> Result<Output, Failure> {
+    async fn run(
+        &self,
+        prepared: Prepared,
+        recovering: bool,
+    ) -> Result<(Vec<Metrics>, query::Payload), Failure> {
         let partitions = self.job.partitions;
         let mut metrics: Vec<_> = prepared.inputs.iter().map(|_| Metrics::default()).collect();
         let statement = prepared.plan.statement.clone();
@@ -749,10 +761,13 @@ impl Assignment<'_, '_> {
                     let bytes = self.reduce(task(0), &statement, &schemas, &results).await?;
                     (Vec::new(), bytes)
                 };
-                // Only the coordinator runs slot zero. Its terminal output has
-                // no downstream reader except its own merge. If it dies before
-                // release, recovery recomputes that slot and seals all outputs.
-                if !recovering && (stage == 1 || self.job.exchange.is_none()) {
+                // A fresh buffered merge can consume slot zero directly.
+                // Paged merges checkpoint it so a takeover can replay all
+                // chunks in order without rescanning that partition.
+                if !recovering && !self.job.paged && (stage == 1 || self.job.exchange.is_none()) {
+                    let Partition::Inline(bytes) = bytes else {
+                        return Err(busy());
+                    };
                     if bytes.len() > self.job.part_limit() {
                         return Err(CatalogError::BadRequest(
                             "Query exceeds the distributed partition budget".into(),
@@ -761,7 +776,7 @@ impl Assignment<'_, '_> {
                     query::authorize(self.catalog).await?;
                     return Ok(Some((values, bytes)));
                 }
-                checkpoint(self.catalog, task(0), self.job, &bytes, values).await?;
+                checkpoint(self.catalog, task(0), self.job, bytes, values).await?;
                 Ok::<_, CatalogError>(None)
             };
             let (owner, replies) = tokio::join!(owner, peers);
@@ -791,7 +806,7 @@ impl Assignment<'_, '_> {
                         let retry = task(i);
                         let maps = complete(self.parts(Select::Task(retry.slot)).await?)?;
                         let bytes = self.reduce(retry, &statement, &schemas, &maps).await?;
-                        checkpoint(self.catalog, retry, self.job, &bytes, Vec::new()).await?;
+                        checkpoint(self.catalog, retry, self.job, bytes, Vec::new()).await?;
                     }
                 }
             }
@@ -835,19 +850,20 @@ impl Assignment<'_, '_> {
         if !has_capacity(&self.catalog.server) {
             return Err(busy().into());
         }
+        if self.job.paged {
+            let output = query::streaming::merge(self.catalog, self.lease, results).await?;
+            return Ok((metrics, output));
+        }
         let mut worker = Worker::iceberg(&self.catalog.server).await?;
         worker.prepare(&statement, &schemas).await?;
-        Ok((
-            metrics,
-            worker
-                .combine(
-                    Operation::Merge { partitions },
-                    terminal.as_deref(),
-                    &results,
-                    None,
-                )
-                .await?,
-        ))
+        let bytes = worker
+            .combine(
+                Operation::Merge { partitions },
+                terminal.as_deref(),
+                &results,
+            )
+            .await?;
+        Ok((metrics, query::Payload::Buffered(bytes)))
     }
 
     async fn reduce(
@@ -856,18 +872,12 @@ impl Assignment<'_, '_> {
         statement: &[u8],
         schemas: &[Vec<u8>],
         maps: &[Part],
-    ) -> Result<Vec<u8>, CatalogError> {
+    ) -> Result<Partition, CatalogError> {
         let bucket = task.slot - self.job.partitions;
         let mut worker = Worker::iceberg(&self.catalog.server).await?;
         worker.prepare(statement, schemas).await?;
-        let partitions = self.job.partitions;
         worker
-            .combine(
-                Operation::Reduce { partitions, bucket },
-                None,
-                maps,
-                Some((self.catalog, task.lease.request)),
-            )
+            .reduce(self.catalog, task.lease.request, self.job, bucket, maps)
             .await
     }
 }

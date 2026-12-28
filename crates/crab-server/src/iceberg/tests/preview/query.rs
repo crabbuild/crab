@@ -987,6 +987,7 @@ async fn map_barrier_routes_and_reclaims_buckets_only_under_the_winning_lease() 
     .await
     .unwrap();
     apply(Action::Start(Job {
+        paged: false,
         background: false,
         actor: Identity {
             issuer: "test".into(),
@@ -2286,6 +2287,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     submit(
         replacement,
         Action::Start(Job {
+            paged: false,
             background: true,
             actor: Identity {
                 issuer: "test".into(),
@@ -3229,4 +3231,157 @@ async fn streamed_sql_pages_match_a_multi_object_export_and_delete_without_resca
     h.server.cancellation.cancel();
     dispatch.await.unwrap().unwrap();
     h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts two native Cell hosts and the SQL worker"]
+async fn distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let store = crab_storage::Store::new(provider.clone());
+    crate::server::peer_e2e_tests::query_cluster_on(&[2<<30],store,false,async |h,_|{
+        let (h,s3,key,alice,path)=tables(h).await;
+        let ids=(0..300_000i64).collect::<Vec<_>>();
+        let files=ids.chunks(150_000).map(parquet_rows).collect();
+        publish_files(&h,&s3,&key,&format!("{path}/first"),files,150_000,1).await;
+        let root="/api/repos/team/private/tables";
+        let sql="SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id";
+        let run=background_exchange(&h,&alice,sql,json!([{"alias":"t","namespace":["analytics"],"table":"first"}])).await;
+        let id=run["id"].as_str().unwrap();
+        let repo=h.server.repositories.get(&("team".into(),"private".into())).unwrap();
+        let prefix=repo.layout.table_upload_prefix().join("shuffle-v1");
+        tokio::time::timeout(Duration::from_secs(10),async{
+            while !repo.store.list_prefix(&prefix).await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        // Four reducer chunks need a verification and one merge read each.
+        // Up to two external maps add one verification and two bucket reads each.
+        let (gets,heads)=provider.take_requests();
+        assert!(matches!(gets,8|11|14),"shuffle GETs {gets}");
+        assert_eq!(heads,0);
+        assert_eq!(provider.take_output_requests().0,2);
+        let bytes=h.http.get(format!("{}{root}/queries?result={id}",h.origin))
+            .header("cookie",&alice).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        assert_eq!(provider.take_output_requests(),(0,2));
+        assert_eq!(provider.take_requests(),(0,0));
+        assert_eq!(bytes.len() as u64,run["result_bytes"].as_u64().unwrap());
+        assert!(bytes.len()>16<<20);
+        let mut values=Vec::new();
+        for batch in StreamReader::try_new(bytes.as_ref(),None).unwrap(){
+            let batch=batch.unwrap();
+            let column=|i|batch.column(i).as_any().downcast_ref::<Int64Array>().unwrap().values();
+            assert!(column(7).iter().all(|n|*n==1));
+            values.extend_from_slice(column(0));
+        }
+        values.sort_unstable();
+        assert_eq!(values,ids);
+        h.close().await;
+    }).await;
+}
+
+#[cfg(unix)]
+async fn background_exchange(h: &Harness, alice: &str, sql: &str, inputs: Value) -> Value {
+    use std::time::Duration;
+    let root = "/api/repos/team/private/tables";
+    let ack = h
+        .write(
+            Method::POST,
+            &format!("{root}/query?background=true&recover=true"),
+            alice,
+            json!({
+                "request_id":Uuid::now_v7(),"rev":"dev","sql":sql,"inputs":inputs
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = ack["id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            let run = h.json(&format!("{root}/queries/{id}"), alice).await;
+            if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["state"], "completed", "{run}");
+    let inputs: Value = serde_json::from_str(run["inputs"].as_str().unwrap()).unwrap();
+    assert_eq!(inputs[0]["scan"]["remote_tasks"], 1, "{inputs}");
+    assert_eq!(inputs[0]["scan"]["remote_reducers"], 1, "{inputs}");
+
+    run
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts two native Cell hosts and the SQL worker"]
+async fn distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30], async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        for name in ["first", "second"] {
+            populate(&h, &s3, &key, &path, name, &[[7, 7, 7], [7, 7, 7]]).await;
+        }
+        let input = json!({"alias":"t","namespace":["analytics"],"table":"first"});
+        let joined = json!([input,{"alias":"u","namespace":["analytics"],"table":"second"}]);
+        for (sql, inputs, expected) in [
+            (
+                "SELECT t.id FROM t JOIN u ON t.id=u.id",
+                joined,
+                vec![7; 36],
+            ),
+            (
+                "SELECT count(*) AS n, id FROM t GROUP BY id",
+                json!([input]),
+                vec![6],
+            ),
+            (
+                "SELECT t.id FROM t JOIN u ON t.id=u.id WHERE t.id < 0",
+                json!([input,{"alias":"u","namespace":["analytics"],"table":"second"}]),
+                vec![],
+            ),
+        ] {
+            let run = background_exchange(&h, &alice, sql, inputs).await;
+            let id = run["id"].as_str().unwrap();
+            let bytes = h
+                .http
+                .get(format!(
+                    "{}/api/repos/team/private/tables/queries?result={id}",
+                    h.origin
+                ))
+                .header("cookie", &alice)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let mut values = Vec::new();
+            for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                let batch = batch.unwrap();
+                values.extend_from_slice(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values(),
+                );
+            }
+            assert_eq!(values, expected, "{sql}");
+        }
+        h.close().await;
+    })
+    .await;
 }

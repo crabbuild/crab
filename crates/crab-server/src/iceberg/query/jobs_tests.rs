@@ -85,6 +85,7 @@ async fn background_cancellation_fences_publication_and_keeps_a_completed_result
         let _recovered = h.server.iceberg.jobs.track(successor.lease, &replacement);
         if cancel_first {
             submit(Action::Start(Job {
+                paged: false,
                 background: true,
                 actor: actor.clone(),
                 ownership: repo.ownership_epoch,

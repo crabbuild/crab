@@ -101,7 +101,6 @@ pub(crate) struct State {
     catalogs: search::Catalogs,
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
-    fair: query::fair::Scheduler,
     comparisons: query::compare::Registry,
     jobs: query::jobs::Registry,
     #[cfg(test)]
@@ -130,7 +129,6 @@ impl State {
             catalogs: Default::default(),
             batches: Default::default(),
             coordinators: Default::default(),
-            fair: Default::default(),
             comparisons: Default::default(),
             jobs: Default::default(),
             #[cfg(test)]

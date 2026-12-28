@@ -391,6 +391,9 @@ jobs:
           # Exercise the same binary as both SQL child and HTTP server.
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
             iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+            iceberg::query::quota::tests::fleet_weight_follows_the_account_across_coordinators_and_refunds_a_fence \
+            iceberg::tests::preview::query::distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan \
+            iceberg::tests::preview::query::distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets \
             iceberg::tests::preview::query::comparison_pages_changes_beyond_preview_limit_and_releases_results \
             iceberg::tests::preview::query::weighted_queue_promotes_the_higher_share_first_then_drains_both_accounts \
             iceberg::tests::preview::query::streamed_sql_pages_match_a_multi_object_export_and_delete_without_rescanning \

@@ -67,6 +67,7 @@ pub(in crate::iceberg) async fn interrupt_after_one_partition(
         .ok()
         .unwrap();
     let job = Job {
+        paged: false,
         background: false,
         actor,
         request: serde_json::to_string(&request).unwrap(),
