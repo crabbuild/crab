@@ -15,6 +15,7 @@ use crab_metadata::capsule_protocol::{
 };
 use crab_metadata::git_object_locator::{GitPackInventoryEntry, PagedGitObjectIndex};
 use crab_metadata::git_visibility::GitVisibilityEdit;
+use crab_metadata::shared_collections::SharedMap;
 use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryView};
 use crab_remote_git::{RemoteGitRuntime, RepositoryIdentity, RepositoryOptions};
 use crab_storage::StoreLayout;
@@ -295,7 +296,7 @@ async fn cold_capture_after_gc(replace_readiness: bool) -> crab_metadata::error:
                 },
             )
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<SharedMap<_, _>>();
     publish_blob(&layout, "later").await;
     if replace_readiness {
         let replacement = crab_remote::browse_indexes::ensure(
