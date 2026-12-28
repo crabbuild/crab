@@ -186,6 +186,14 @@ pub(crate) struct Ask {
     pub prompt: String,
 }
 
+pub(crate) const PROMPT_BYTES: usize = 16 * 1024;
+
+// A prompt must fit in one 32 KiB replay page with its event envelope.
+// An escaped string can be much larger than its UTF-8 input.
+pub(crate) fn prompt_fits(prompt: &str) -> serde_json::Result<bool> {
+    Ok(prompt.len() <= PROMPT_BYTES && serde_json::to_vec(prompt)?.len() <= 30 * 1024)
+}
+
 impl Ask {
     pub(crate) fn validate(&self) -> Result<()> {
         self.actor.validate()?;
@@ -199,7 +207,7 @@ impl Ask {
             || !Source::valid_tip(&self.branch, &self.expected_head)
             || !hex(&self.profile_digest, 64)
             || self.prompt.trim().is_empty()
-            || self.prompt.len() > 16 * 1024
+            || !prompt_fits(&self.prompt)?
             // Leave room for the turn key, scope and digests in the inline record.
             || serde_json::to_vec(self)?.len() > 63 * 1024
         {

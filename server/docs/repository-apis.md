@@ -310,9 +310,10 @@ to the submitting account.
 3. Send `POST /sessions` with a fresh request UUID, `mode` set to `ask`,
    `profile` set to the selected ID, `branch` set to a full branch ref,
    `expected_head` set to its exact 40-digit commit and a nonblank `prompt`
-   up to 16 KiB. To attach an issue, include both `issue` and the displayed
-   `issue_version`. An edit before admission returns 409. A 202 response
-   returns `session_id`.
+   up to 16 KiB of UTF-8 text. The JSON string, including quotes and escapes,
+   must also fit in 30 KiB so the prompt can replay in one event. To attach
+   an issue, include both `issue` and the displayed `issue_version`. An edit
+   before admission returns 409. A 202 response returns `session_id`.
 4. Recover a lost response with `GET /submissions/{request_id}`. Reusing
    an ID with changed input returns 409. Check `GET /sessions/{id}` for
    the transition from `starting` to `queued`.
@@ -431,6 +432,8 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
    choice or index outside the list returns 409. Reload before choosing again.
 6. After `completed`, send `POST /sessions/{id}/turns` with a new
    `request_id`, the observed integer `revision` and a nonblank `prompt`.
+   The same prompt limits apply as for a new session. A 413 with
+   `x-crab-write-outcome: rejected` lets you edit and send with a new ID.
    Retry the exact same body after a lost reply. Verify the next assistant
    event and the cumulative usage. Stale turns and conflicting retries return 409.
 

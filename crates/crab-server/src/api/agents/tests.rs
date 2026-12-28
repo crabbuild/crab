@@ -262,6 +262,28 @@ async fn issue_preview_screens_the_whole_version_before_slicing_for_a_writer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_prompts_reject_before_admission_or_continuation() {
+    let (_key, p) = profile();
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    let turns = format!("{SESSIONS}/{}/turns", Uuid::now_v7());
+    for prompt in ["é".repeat(8193), "\\".repeat(15360)] {
+        input["prompt"] = json!(prompt);
+        let turn = json!({"request_id":Uuid::now_v7(), "revision":1, "prompt":prompt});
+        for (path, body) in [(SESSIONS, input.clone()), (turns.as_str(), turn)] {
+            let response = h.write(Method::POST, path, &alice, body).await;
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(response.headers()["x-crab-write-outcome"], "rejected");
+        }
+    }
+    // The JSON string includes two delimiters. The exact limit still admits.
+    input["prompt"] = json!("\\".repeat(15359));
+    create_session(&h, &alice, &input).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_tools_replay_and_refuse_changed_sources() {
     let (key, p) = profile();
     let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());

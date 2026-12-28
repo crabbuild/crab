@@ -70,6 +70,10 @@ close the list or select the current session to keep your unsent draft
 and return to the same view. Opening **All conversations** or a different
 session discards unsent text. Crab keeps that text only in the open tab.
 
+If Crab asks you to shorten a prompt, edit the draft in place. Long runs
+of quotes, backslashes or line breaks take extra space when sent. The
+composer checks both the text and its encoded size before sending.
+
 If a submission is unconfirmed, choose **Check submission** in the original
 tab. For a follow-up or answer, look for the saved message. Use **Retry
 original request** only to send the same input with the same ID. A new

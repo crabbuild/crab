@@ -60,6 +60,17 @@ function usd(microusd: number) {
   return "$" + (microusd / 1e6).toFixed(6);
 }
 
+function promptError(prompt: string, limit: number) {
+  const encoder = new TextEncoder();
+  if (prompt.length > limit || encoder.encode(prompt).length > limit)
+    return "Keep the prompt within " + limit / 1024 + " KiB of UTF-8 text.";
+  if (/\p{Surrogate}/u.test(prompt))
+    return "Remove incomplete Unicode characters before sending.";
+  // Each prompt must fit in a single replay event, including JSON escapes.
+  if (encoder.encode(JSON.stringify(prompt)).length > 30 * 1024)
+    return "Shorten the prompt. It exceeds 30 KiB after JSON encoding.";
+}
+
 function stored(key: string) {
   try {
     return sessionStorage.getItem(key);
@@ -344,9 +355,11 @@ export default function Agents({
       : null,
     head,
   );
-  const tooLong =
-    new TextEncoder().encode(prompt).byteLength >
-    (profile?.limits.prompt_bytes ?? 16384);
+  const promptIssue = promptError(
+    prompt,
+    profile?.limits.prompt_bytes ?? 16384,
+  );
+  const canSendPrompt = !promptIssue && !!prompt.trim();
   const sessionLink = (agent: string) =>
     repoHref(repo, { view: "agents", agent });
   const invalidAnswer = fromAnswer && !copyAnswer;
@@ -495,6 +508,8 @@ export default function Agents({
       ) {
         clear(requestId);
         if (issue.valid && response.status === 409) issue.retry();
+        if (response.status === 413)
+          throw new Error("Shorten the prompt before sending again.");
         if (!id && response.status === 503)
           throw new Error("New conversations are paused for maintenance.");
         throw new Error(
@@ -1229,8 +1244,7 @@ export default function Agents({
                 event.preventDefault();
                 if (
                   !pending &&
-                  prompt.trim() &&
-                  !tooLong &&
+                  canSendPrompt &&
                   !invalidRange &&
                   !invalidAnswer &&
                   head
@@ -1247,6 +1261,10 @@ export default function Agents({
               </label>
               <Textarea
                 id="agent-prompt"
+                aria-invalid={!!promptIssue}
+                aria-describedby={
+                  promptIssue ? "agent-prompt-error" : undefined
+                }
                 className={cn(
                   "border-0 shadow-none max-h-[22dvh] resize-none overflow-y-auto",
                   id ? "min-h-12" : "min-h-24",
@@ -1275,7 +1293,11 @@ export default function Agents({
                 value={prompt}
                 onChange={(e) => edit(e.target.value)}
               />
-              {tooLong && <p role="alert">Keep the prompt under 16 KiB.</p>}
+              {promptIssue && (
+                <p id="agent-prompt-error" role="alert">
+                  {promptIssue}
+                </p>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="px-1 text-xs text-muted-foreground">
                   Ctrl / ⌘ + Enter
@@ -1287,8 +1309,7 @@ export default function Agents({
                     !head ||
                     busy ||
                     !!pending ||
-                    !prompt.trim() ||
-                    tooLong ||
+                    !canSendPrompt ||
                     invalidAnswer ||
                     issue.blocked ||
                     source.blocked ||

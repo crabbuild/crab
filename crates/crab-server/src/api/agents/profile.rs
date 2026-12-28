@@ -156,7 +156,7 @@ impl AgentProfile {
                 organization_spend_microusd: shared.map(|b| b.spend_microusd),
                 organization_actor_spend_microusd: shared.map(|b| b.actor_spend_microusd),
                 tool_calls: self.max_tool_calls,
-                prompt_bytes: 16384,
+                prompt_bytes: crate::cells::agents::PROMPT_BYTES,
                 page_bytes: 32768,
                 queued_seconds: 600,
             },

@@ -85,6 +85,53 @@ async function rejectSubmission(page: Page, root: string) {
   );
 }
 
+test("prompt limits keep the draft editable and release only confirmed rejections", async ({
+  page,
+}) => {
+  const { root } = await setup(page);
+  await rejectSubmission(page, root);
+  const ids: string[] = [];
+  await page.route(
+    (url) => url.pathname === root + "/sessions",
+    (route) => {
+      if (route.request().method() === "GET") return route.fallback();
+      ids.push(route.request().postDataJSON().request_id);
+      return route.fulfill({
+        status: 413,
+        headers: ids.length === 1 ? { "x-crab-write-outcome": "rejected" } : {},
+      });
+    },
+  );
+  await page.goto("/team/project/agents");
+  const question = page.getByLabel("Question", { exact: true });
+  const send = page.getByRole("button", { name: "Send question" });
+  await question.fill("🦀".repeat(4096));
+  await expect(send).toBeEnabled();
+  await question.fill("🦀".repeat(4096) + "a");
+  await expect(question).toHaveAccessibleDescription(/16 KiB/);
+  await expect(send).toBeDisabled();
+  await question.fill("\\".repeat(15360));
+  await expect(question).toHaveAccessibleDescription(/30 KiB/);
+  await question.press("Control+Enter");
+  await expect(send).toBeDisabled();
+  expect(ids).toHaveLength(0);
+
+  const draft = "\\".repeat(15359);
+  await question.fill(draft);
+  await send.click();
+  await expect(
+    page.getByText("Shorten the prompt before sending again."),
+  ).toBeVisible();
+  await expect(question).toHaveValue(draft);
+  await question.fill("Trace the request");
+  await send.click();
+  await expect(question).toBeDisabled();
+  await page.getByRole("button", { name: "Retry original request" }).click();
+  await expect.poll(() => ids.length).toBe(3);
+  expect(ids[1]).not.toBe(ids[0]);
+  expect(ids[2]).toBe(ids[1]);
+});
+
 test("Ask carries the highlighted source lines at the displayed commit", async ({
   page,
 }) => {

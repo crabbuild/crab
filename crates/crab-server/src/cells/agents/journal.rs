@@ -438,7 +438,7 @@ impl Mutation for Update {
                     || log.remaining_turns() == 0
                     || request_id.is_nil()
                     || prompt.trim().is_empty()
-                    || prompt.len() > 16384
+                    || !prompt_fits(&prompt)?
                 {
                     return Ok(reject);
                 }

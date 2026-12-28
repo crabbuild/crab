@@ -462,6 +462,24 @@ fn accepted(profile: &AgentProfile, session: Uuid) -> Response {
         .into_response()
 }
 
+fn reject_prompt(request_id: Uuid, prompt: &str) -> Result<Option<Response>> {
+    use super::write::rejected;
+    if !cells::agents::prompt_fits(prompt)? {
+        return Ok(Some(rejected(StatusCode::PAYLOAD_TOO_LARGE)));
+    }
+    if request_id.is_nil() || prompt.trim().is_empty() {
+        return Ok(Some(rejected(Error::Invalid(
+            "Expected a request ID and a prompt",
+        ))));
+    }
+    if !disclosure::text(prompt) {
+        return Ok(Some(rejected(Error::Invalid(
+            "Remove credentials before sending a prompt",
+        ))));
+    }
+    Ok(None)
+}
+
 async fn create(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -478,13 +496,8 @@ async fn create(
         "develop" if profile.execution.as_ref().is_some_and(|e| e.review_edits) => true,
         _ => return Err(Error::Invalid("Unsupported agent mode")),
     };
-    if !disclosure::text(&input.prompt) {
-        return Ok(crate::api::write::rejected(Error::Invalid(
-            "Remove credentials before sending a prompt",
-        )));
-    }
-    if input.prompt.len() > 16384 || serde_json::to_vec(&input.prompt)?.len() > 30 * 1024 {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    if let Some(response) = reject_prompt(input.request_id, &input.prompt)? {
+        return Ok(response);
     }
     if !profile.ready().await {
         return Err(Error::CellUnavailable);

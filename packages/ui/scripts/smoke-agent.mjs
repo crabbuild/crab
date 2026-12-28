@@ -80,7 +80,13 @@ try {
     await page.getByRole("link", { name: "Ask about line 3" }).click();
     await expect(page.getByLabel("From line")).toHaveValue("3");
     await expect(page.getByLabel("Through line")).toHaveValue("3");
-    await page.getByLabel("Question", { exact: true }).fill("Find the needle");
+    const question = page.getByLabel("Question", { exact: true });
+    await question.fill("\\".repeat(15360));
+    await expect(question).toHaveAccessibleDescription(/30 KiB/);
+    await expect(
+      page.getByRole("button", { name: "Send question" }),
+    ).toBeDisabled();
+    await question.fill("Find the needle");
     await page.getByLabel("Through line").fill("103");
     await expect(
       page.getByRole("button", { name: "Send question" }),
@@ -549,6 +555,24 @@ try {
     const followUp = page.getByLabel("Follow-up", { exact: true });
     await followUp.fill("What is beside it?");
     if (process.argv[3] === "file") {
+      // Simulate a client that missed the encoded limit. The real server
+      // rejection must unlock the same draft without consuming a turn.
+      await page.route(
+        (url) => url.pathname === path + "/turns",
+        (route) =>
+          route.continue({
+            postData: JSON.stringify({
+              ...route.request().postDataJSON(),
+              prompt: "\\".repeat(15360),
+            }),
+          }),
+        { times: 1 },
+      );
+      await send();
+      await expect(
+        page.getByText("Shorten the prompt before sending again."),
+      ).toBeVisible();
+      await expect(followUp).toBeEditable();
       await page.setViewportSize({ width: 375, height: 740 });
       const switcher = page.getByRole("button", { name: "Conversations" });
       await switcher.focus();

@@ -547,7 +547,7 @@ capacity. Avoid a separate environment variable for each limit.
 | Resource | Proposed ceiling |
 | --- | --- |
 | Session | 20 turns, one active attempt, one pending proposal, 7 days from creation |
-| Turn | 16 KiB prompt, 32 model responses, 64 tool calls, 3 worker attempts |
+| Turn | 16 KiB UTF-8 prompt (30 KiB as a JSON string), 32 model responses, 64 tool calls, 3 worker attempts |
 | Time | 10 minutes queued, 30 minutes active per turn across attempts, 10 minutes per command |
 | Lease | 60 seconds, renew by 20 seconds, capped by decision, policy and turn expiry |
 | Worker | 1 MiB protocol frame, 64 KiB inline Cell record, larger values by sealed reference |
@@ -665,6 +665,12 @@ request reuse, 413 for oversized input, 429 for quota pressure and 503 for
 transient capacity or owner unavailability. Preserve standard access and
 resource-concealment behavior. An unknown write outcome stays unconfirmed.
 Honor existing retry headers and `x-crab-write-outcome` semantics.
+
+The composer checks both prompt limits before saving a recovery ID. The
+server checks them again for every new session and follow-up. A prompt
+must fit in one 32 KiB event page with its envelope. Only a confirmed
+rejection lets the composer release an outstanding ID on error. A bare
+413 from an intermediary leaves the original request available for recovery.
 
 ### Event delivery
 
