@@ -2704,6 +2704,110 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn server_review_counts_reordered_rows_and_duplicates_beyond_browser_limit() {
+    use crab_storage::test_support::CountingObjectStore;
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    let mut commits = Vec::new();
+    for head in [false, true] {
+        let content = (0..10002_u64)
+            .map(|i| {
+                let id = if head { 10002 - i } else { i };
+                format!(
+                    "{}\n",
+                    json!({"id":9007199254740992_u64+id,"value":if head&&id==1{2}else{1}})
+                )
+            })
+            .collect::<String>();
+        let commit = publish_history(
+            &repo.layout,
+            if head {
+                "refs/heads/topic"
+            } else {
+                "refs/heads/main"
+            },
+            git::history_with_entries(&[("train.jsonl", 0o100644, content.as_bytes())]),
+            PointerCatalog::new(),
+        )
+        .await;
+        // Direct fixture publication bypasses the server's Git write invalidation.
+        repo.invalidate().await;
+        ready(
+            &h,
+            root,
+            &format!("rev={commit}&config=default&split=train"),
+            &cookie,
+        )
+        .await;
+        commits.push(commit);
+    }
+    let query = format!(
+        "{root}/review?rev={}&config=default&split=train",
+        commits[1]
+    );
+    counter.reset();
+    let compare = h
+        .json(
+            &format!("{query}&base={}&keys=%5B%22id%22%5D", commits[0]),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        compare["result"]["counts"],
+        json!({"added":1,"removed":1,"modified":1,"unchanged":10000})
+    );
+    assert_eq!(
+        compare["result"]["examples"][1],
+        json!({"kind":"modified","base":2,"head":10002})
+    );
+    let downloads = counter
+        .requests()
+        .iter()
+        .filter(|r| r.location.contains("dataset-index-v2/"))
+        .count();
+    assert!(downloads <= 2, "At most one index per revision");
+    eprintln!(
+        "Keyed comparison: {downloads} index reads, {:?}, {} response bytes",
+        counter.counts(),
+        counter.response_bytes()
+    );
+    let duplicates = h
+        .json(&format!("{query}&keys=%5B%22value%22%5D"), &cookie)
+        .await;
+    assert_eq!(duplicates["result"]["duplicates"], 10000);
+    assert_eq!(
+        duplicates["result"]["examples"].as_array().unwrap().len(),
+        20
+    );
+    for key in ["value", "missing"] {
+        let response = h
+            .http
+            .get(format!(
+                "{}{query}&base={}&keys=%5B%22{key}%22%5D",
+                h.origin, commits[0]
+            ))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nested_fields_export_source_rows_and_revocation_blocks_downloads() {
     use crab_storage::test_support::CountingObjectStore;
     use reqwest::{Method, StatusCode};

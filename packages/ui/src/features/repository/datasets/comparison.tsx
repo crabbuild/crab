@@ -235,7 +235,9 @@ export function ProfileComparison({
               right={right}
             />
           )}
-          <RowReview before={before} after={after} split={review} />
+          {!review.sharded && !left?.sharded && !right?.sharded && (
+            <RowReview before={before} after={after} split={review} />
+          )}
         </>
       )}
       {pending ? (
@@ -446,11 +448,10 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
             <ProfileComparison
               key={selection}
               review={
-                a.get(selection)?.viewer &&
-                b.get(selection)?.viewer &&
-                !a.get(selection)?.sharded &&
-                !b.get(selection)?.sharded
-                  ? split
+                a.get(selection)?.viewer && b.get(selection)?.viewer
+                  ? a.get(selection)?.sharded
+                    ? a.get(selection)
+                    : split
                   : undefined
               }
               before={a.has(selection) ? before : undefined}

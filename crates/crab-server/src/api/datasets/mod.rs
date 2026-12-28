@@ -25,6 +25,7 @@ pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;
 mod queries;
+mod review;
 mod rows;
 mod sharded;
 pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
@@ -412,6 +413,10 @@ pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route("/api/repos/{owner}/{name}/datasets/sql", get(index::sql))
         .route("/api/repos/{owner}/{name}/datasets/rows", get(rows::read))
+        .route(
+            "/api/repos/{owner}/{name}/datasets/review",
+            get(review::read),
+        )
         .route(
             "/api/repos/{owner}/{name}/datasets/profile",
             get(index::read_profile),
