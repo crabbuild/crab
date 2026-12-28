@@ -80,9 +80,17 @@ order. The runner resolves the checked-out split from a version 1 Crab
 manifest without builder options, README configs or inferred local paths.
 A changed definition, path list, class mapping, unsupported option or
 unreadable pointer fails the job. Review and reapprove changes to membership
-or labels. The check compares top-level types and class names. It does not
-certify nested schemas or data distributions. The contract is limited
-to 6,000 bytes before encoding. Scheduled runs report drift in Actions.
+or labels. The default check compares top-level types and class names.
+
+For nested or class-labeled data, **Scan for detailed checks** reads up to
+10,000 rows, 100 pages and 16 MiB from a pinned split. The workflow compares
+the set of observed nested paths and types across the split, with array
+positions grouped together. It also restricts the absolute change in each
+declared class ID’s share of all rows, in percentage points. Review nested
+field names before sharing. Candidate class IDs must be integers in range.
+The scan allows 16 levels and 256 nested signatures. Contracts must fit
+6,000 bytes before encoding and 16 KiB with the check script.
+Scheduled runs report drift in Actions.
 Only the PR run supplies required merge evidence.
 
 ## Require a Crab Tables quality check

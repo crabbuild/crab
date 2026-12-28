@@ -15258,7 +15258,24 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
           commit: oid,
           rows: 2,
           truncated: false,
+          class_names: { label: ["cat", "dog"] },
           columns: [
+            {
+              name: "label",
+              absent: 0,
+              nulls: 0,
+              types: { number: 2 },
+              categories: [],
+              numeric: null,
+            },
+            {
+              name: "sample",
+              absent: 0,
+              nulls: 0,
+              types: { array: 2 },
+              categories: [],
+              numeric: null,
+            },
             {
               name: "id",
               absent: 0,
@@ -15287,7 +15304,11 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
         next_offset: null,
         rows: [0, 1].map((row_idx) => ({
           row_idx,
-          row: { id: "sensitive", row_idx },
+          row: {
+            id: "sensitive",
+            label: row_idx,
+            sample: [{ text: "private" }],
+          },
         })),
       },
     });
@@ -15338,4 +15359,30 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
   await report.getByText("Clear scan").click();
   await expect(report.getByText(/Run the same duplicate scan/)).toBeVisible();
   expect(reads).toBe(1);
+  await report
+    .getByRole("button", { name: "Scan for detailed checks" })
+    .click();
+  await expect(report.getByText("Detailed checks included")).toBeVisible();
+  await report
+    .getByRole("combobox", { name: "Allowed class share change" })
+    .click();
+  await page.getByRole("option", { name: "10 pp", exact: true }).click();
+  const detailed = page.waitForEvent("download");
+  await report.getByText("Download workflow").click();
+  const output = await readFile(await (await detailed).path(), "utf8");
+  const policy = Buffer.from(
+    output.split("python3 -I - '")[1].split("'")[0],
+    "base64",
+  ).toString();
+  expect(policy).not.toContain("sensitive");
+  expect(policy).not.toContain("private");
+  expect(JSON.parse(policy).evidence).toEqual({
+    shift: 10,
+    counts: { label: [1, 1] },
+    shapes: [
+      ["sample", null, "object"],
+      ["sample", null, "text", "text"],
+    ],
+  });
+  expect(reads).toBe(2);
 });

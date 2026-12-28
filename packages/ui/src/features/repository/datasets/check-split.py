@@ -133,12 +133,32 @@ def normalize(value):
     return value
 
 
+def inspect(value, path, expected, seen, types):
+    if len(path) > 1:
+        kind = "null" if value is None else types.get(type(value))
+        signature = (*path, kind)
+        require(signature in expected, "Unapproved nested field or type")
+        seen.add(signature)
+        if isinstance(value, float):
+            require(math.isfinite(value), "Non-finite nested number")
+    if isinstance(value, list):
+        for item in value:
+            inspect(item, (*path, None), expected, seen, types)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            inspect(item, (*path, key), expected, seen, types)
+
+
 def main():
     policy = json.loads(base64.b64decode(sys.argv[1], validate=True))
     types = {str: "text", bool: "boolean", int: "number", float: "number",
              list: "array", dict: "object"}
     files = candidate(policy)
     require(files == policy["files"], "Split membership or order changed. Review and reapprove.")
+    evidence = policy.get("evidence", {})
+    expected_shapes = {tuple(entry) for entry in evidence.get("shapes", [])}
+    shapes = set()
+    counts = {k: [0] * len(v) for k, v in evidence.get("counts", {}).items()}
     fields = policy["fields"]
     seen = set()
     observed = {key: set() for key in fields}
@@ -160,6 +180,12 @@ def main():
                         require(math.isfinite(value), "Non-finite value")
                     observed[name].add(types[type(value)])
                     populated[name] += 1
+                    if evidence:
+                        inspect(value, (name,), expected_shapes, shapes, types)
+                    if name in counts:
+                        require(type(value) is int and 0 <= value < len(counts[name]),
+                                "Invalid class ID")
+                        counts[name][value] += 1
             if "unique" in policy:
                 field = policy["unique"]
                 value = row if field is None else row.get(field)
@@ -171,6 +197,14 @@ def main():
     db.close()
     require(rows > 0, "Empty split")
     drift = []
+    if shapes != expected_shapes:
+        drift.append(["nested", "missing field or type"])
+    for name, current in counts.items():
+        for index, count in enumerate(current):
+            before = evidence["counts"][name][index]
+            if 100 * abs(count * policy["rows"] - before * rows) > (
+                    evidence["shift"] * rows * policy["rows"]):
+                drift.append([name, "class share", index])
     if rows * 100 < policy["rows"] * (100 - policy["shrink"]):
         drift.append(["rows", "decrease", rows])
     for name, (expected, missing) in fields.items():
