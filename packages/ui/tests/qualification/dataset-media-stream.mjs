@@ -61,6 +61,14 @@ try {
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   );
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/alice/multimodal/datasets/inventory?row=100003");
+  await expect(prepare.or(last)).toBeVisible({ timeout: 60000 });
+  if (await prepare.isVisible()) await prepare.click();
+  await expect(last).toBeVisible({ timeout: 60000 });
+  await expect(
+    studio.getByRole("columnheader", { name: "record_id" }),
+  ).toBeVisible();
 } finally {
   await browser.close();
 }
