@@ -400,6 +400,7 @@ pub(in crate::cells) fn dispatch_mutation(
         ledger::Append::ID => invoke_mutation::<ledger::Append>(context, input),
         ledger::Publish::ID => invoke_mutation::<ledger::Publish>(context, input),
         ledger::Prune::ID => invoke_mutation::<ledger::Prune>(context, input),
+        payments::Provision::ID => invoke_mutation::<payments::Provision>(context, input),
         payments::BindMerchant::ID => invoke_mutation::<payments::BindMerchant>(context, input),
         webhooks::RecordEvent::ID => invoke_mutation::<webhooks::RecordEvent>(context, input),
         webhooks::Import::ID => invoke_mutation::<webhooks::Import>(context, input),

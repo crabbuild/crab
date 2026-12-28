@@ -161,7 +161,7 @@ def drill(args, work, stack):
         return process
 
     certificates(run)
-    storage, database, public, private = (address() for _ in range(4))
+    storage, public, private = (address() for _ in range(3))
     endpoint = "http://" + storage
     access, secret = secrets.token_hex(8), secrets.token_hex(16)
     (work / "bucket").mkdir()
@@ -182,25 +182,6 @@ def drill(args, work, stack):
     wait_for("isolated RustFS", ready)
     run(*aws, "create-bucket", "--bucket", "billing")
     run(*aws, "put-bucket-versioning", "--bucket", "billing", "--versioning-configuration", "Status=Enabled")
-    password = secrets.token_hex(24)
-    (work / "db.env").write_text(f"POSTGRES_PASSWORD={password}\n")
-    container = run("docker", "run", "--rm", "-d", "--env-file", "db.env",
-                    "-p", f"{database}:5432", "postgres:17-alpine")
-    stack.callback(subprocess.run, ["docker", "stop", container], stdout=log, stderr=log, check=True)
-    pg = ("docker", "exec", container)
-
-    def connected():
-        if subprocess.run([*pg, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
-                          stdout=log, stderr=log, timeout=10).returncode:
-            return False
-        with socket.create_connection(("127.0.0.1", int(database.split(":")[1])), timeout=2):
-            return True
-
-    wait_for("PostgreSQL port", connected)
-
-    def sql(statement, db="postgres"):
-        return run(*pg, "psql", "-U", "postgres", "-d", db, "-v", "ON_ERROR_STOP=1", "-Atc", statement)
-
     key = (Path(os.environ["CRAB_BILLING_TEST_SECRETS"]) / "stripe-key").resolve()
     signing = "whsec_" + secrets.token_hex(32)
     (work / "webhook-secret").write_text(signing)
@@ -220,7 +201,6 @@ peer_certificate = "{work}/peer.crt"
 peer_private_key = "{work}/peer.key"
 peer_ca = "{work}/ca.crt"
 [billing]
-database_url_file = "{work}/database-url"
 stripe_key_file = "{key}"
 stripe_webhook_secret_file = "{work}/webhook-secret"
 stripe_account = "{os.environ['CRAB_BILLING_TEST_ACCOUNT']}"
@@ -231,8 +211,7 @@ public_url = "http://{public}"
     if build["source_revision"] != args.source_revision:
         raise RuntimeError("Server build revision differs from the requested revision")
 
-    def launch(db):
-        (work / "database-url").write_text(f"postgresql://postgres:{password}@{database}/{db}")
+    def launch():
         server = start(*cli, "serve")
 
         def live():
@@ -243,17 +222,7 @@ public_url = "http://{public}"
         wait_for("native listener", live)
         return server
 
-    # Provision a verified merchant on a separate root, then simulate a
-    # pre-cutover backlog. The new root must import it exactly once.
-    stop(launch("postgres"))
-    config = work / "server.toml"
-    (work / "recovery").mkdir()
-    config.write_text(config.read_text().replace("s3://billing/qualification", "s3://billing/recovery")
-                      .replace(str(work / "cells"), str(work / "recovery")))
-    sql("""INSERT INTO crab_billing_webhooks(event,kind,stripe_object,retry_after,received_at)
-           VALUES('evt_historical','checkout.session.completed','cs_test_historical',
-                  NOW()+interval '7 minutes',NOW()-interval '20 minutes')""")
-    server = launch("postgres")
+    server = launch()
     if not json.loads(run(*cli, "billing", "collection", "pause"))["paused"]:
         raise RuntimeError("Collection did not pause")
     event = {"id": "evt_" + uuid.uuid4().hex, "livemode": False, "created": int(time.time()),
@@ -269,15 +238,17 @@ public_url = "http://{public}"
             if response.status != 204:
                 raise RuntimeError("Webhook was not acknowledged")
 
+    # The worker consumes one event every five seconds. Keep enough signed
+    # receipts queued to span the full five-minute alert hold after restart.
+    for _ in range(96):
+        deliver(event | {"id": "evt_" + uuid.uuid4().hex})
     deliver(event)
     server.kill()
     server.wait(timeout=10)
-    run(*pg, "pg_dump", "-U", "postgres", "-Fc", "-f", "/ledger.dump", "postgres")
-    sql("CREATE DATABASE restored")
-    run(*pg, "pg_restore", "--exit-on-error", "-U", "postgres", "-d", "restored", "/ledger.dump")
-    # Prove both deliveries survive independently of the database backup.
-    sql("TRUNCATE crab_billing_webhooks", "restored")
-    launch("restored")
+    # Age real Cellar receipts past the chart threshold with all workers down.
+    print("Waiting for the 15-minute webhook backlog threshold", flush=True)
+    time.sleep(905)
+    launch()
     if not json.loads(run(*cli, "billing", "collection", "status"))["paused"]:
         raise RuntimeError("Collection hold lost on restore")
     try:
@@ -288,13 +259,11 @@ public_url = "http://{public}"
     else:
         raise RuntimeError("Cellar lost the signed receipt across SIGKILL")
     deliver(event)
-    if sql("SELECT count(*) FROM crab_billing_webhooks", "restored") != "0":
-        raise RuntimeError("Redelivery wrote to the retired queue")
     print("Recovered Cellar receipt and collection hold after SIGKILL", flush=True)
     messages, age = monitoring(start, stack, args.rules, private, work)
     fingerprint = notification(messages, "firing", 390)
     # A vanished scrape target can also resolve an alert. Require a fresh zero.
-    wait_for("scraped empty queue", lambda: age() == 0, seconds=210)
+    wait_for("scraped empty queue", lambda: age() == 0, seconds=300)
     if notification(messages, "resolved", 130) != fingerprint:
         raise RuntimeError("Alert resolution does not match the firing notification")
     if json.loads(run(*cli, "billing", "collection", "resume"))["paused"]:

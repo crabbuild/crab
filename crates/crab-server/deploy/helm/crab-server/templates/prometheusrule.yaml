@@ -212,7 +212,7 @@ spec:
             release: {{ .Release.Name | quote }}
           annotations:
             summary: Crab billing ledger samples are stale
-            description: No billing worker in this release has sampled the ledger within two minutes. Check PostgreSQL connectivity and query health.
+            description: No billing worker in this release has sampled the ledger within two minutes. Check billing Cell availability and worker health.
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}

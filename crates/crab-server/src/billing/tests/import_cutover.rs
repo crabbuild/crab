@@ -1,5 +1,4 @@
 use serde_json::json;
-use sqlx_core::query_as::query_as;
 
 use crate::tests::{git::success as git, git_host::GitHost, http::organizations};
 
@@ -9,7 +8,7 @@ use super::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn managed_import_bills_from_catalog_publication_and_replays_later_writes() {
     let harness = billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -19,15 +18,7 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_service(organization).await;
+    billing.fixture_active(organization, previous.start).await;
 
     let storage = tempfile::tempdir().unwrap();
     let source = storage.path().join("source");
@@ -74,21 +65,24 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
     let catalog = harness.server.catalog().unwrap();
     let record = catalog.current_repository(id).await.unwrap();
     let published = i64::try_from(record.import_published_at_ms.unwrap()).unwrap();
-    let (payload, asset, pending): (Uuid, Uuid, bool) = query_as(
-        "SELECT p.id,a.id,p.completed_at IS NULL AND i.published_at_ms IS NULL
-         FROM crab_billing_repository_imports i JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline
-         JOIN crab_billing_asset_baselines a ON a.id=i.asset_baseline WHERE p.repository=$1",
-    ).bind(id).fetch_one(&billing.pool).await.unwrap();
+    let h = billing.fixture_header(Inventory::Live(id)).await;
+    let (g, a) = h.pair().unwrap();
+    let (payload, asset, pending) = (
+        g.id,
+        a.id,
+        g.completed.is_none() && h.origin == Origin::Imported(None),
+    );
     assert!(pending);
     publish_file(&harness, &repo, &owner, "after.txt", "Restored write").await;
     billing.capture_assets(&harness.server).await.unwrap();
     billing.capture_payloads(&harness.server).await.unwrap();
 
-    let (base, step, availability): (i64, i64, i64) = query_as(
-        "SELECT p.source_sequence,p.projected_step,i.published_at_ms
-         FROM crab_billing_repository_imports i JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline
-         WHERE p.id=$1 AND p.completed_at IS NOT NULL",
-    ).bind(payload).fetch_one(&billing.pool).await.unwrap();
+    let h = billing.fixture_header(Inventory::Payload(payload)).await;
+    let Origin::Imported(Some(availability)) = h.origin else {
+        panic!("missing import receipt")
+    };
+    let (g, _) = h.complete().unwrap();
+    let (base, step) = (g.sequence, g.projected.as_ref().unwrap().step);
     assert_eq!((base, step, availability), (0, 1, published));
     let bytes: i64 = billing
         .payload_objects(payload, crate::cells::billing::payload::View::Cut(base))
@@ -111,20 +105,10 @@ async fn managed_import_bills_from_catalog_publication_and_replays_later_writes(
     // Place the genuine import publication evidence in an already closed
     // month. The later native push keeps its observed current-month clock.
     let cut = previous.start + 3600;
-    query(
-        "UPDATE crab_billing_repository_imports SET published_at_ms=$2 WHERE payload_baseline=$1",
-    )
-    .bind(payload)
-    .bind(cut * 1000)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    query("UPDATE crab_billing_payload_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(payload)
-        .bind(cut + 2)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    let mut header = billing.fixture_header(Inventory::Payload(payload)).await;
+    header.origin = Origin::Imported(Some(cut * 1000));
+    header.git.as_mut().unwrap().completed = Some((cut + 2) * 1000);
+    billing.fixture_save(header).await;
     let approval = json!({"period_start":previous.start,"audit_digest":"a".repeat(64),"scopes":[{
         "repository":id,"ownership_epoch":0,"placement_generation":1,"payload_baseline":payload,
         "asset_baseline":asset,"payload_step":step,"payload_digest":digest,"asset_sequence":0,

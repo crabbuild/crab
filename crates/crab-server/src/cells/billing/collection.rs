@@ -110,7 +110,6 @@ impl Read for Due {
 pub(crate) enum Job {
     Collect(PeriodKey),
     Recover(PeriodKey),
-    Stage,
 }
 
 pub(crate) struct Claim;
@@ -132,7 +131,6 @@ impl Mutation for Claim {
             return Ok(MutationResult::Success(false));
         }
         let name = match job {
-            Job::Stage => "stage".to_owned(),
             Job::Collect((payer, start)) | Job::Recover((payer, start)) => format!(
                 "{}:{start}",
                 payer.simple().to_string().to_ascii_uppercase()

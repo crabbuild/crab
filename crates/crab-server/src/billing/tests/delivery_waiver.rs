@@ -4,7 +4,7 @@ use tower::ServiceExt as _;
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_coverage() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -13,19 +13,12 @@ async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_c
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query("INSERT INTO crab_billing_accounts
-             (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at)
-           VALUES ($1,$2,$3,$4,1,true,$4)")
-        .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(previous.start)
-        .execute(&billing.pool).await.unwrap();
-    billing.seed_service(payer).await;
-    query("INSERT INTO crab_billing_deliveries
-             (attempt,organization,repository,ownership_epoch,period_start,admitted_at,confirmed_bytes,
-              checkpointed_at,meter_revision,surface,placement_generation)
-           VALUES ($1,$2,$3,1,$4,$4,8192,to_timestamp($4::bigint),$5,'browser',1)")
-        .bind(attempt).bind(payer).bind(Uuid::now_v7()).bind(previous.start).bind(METER_REVISION)
-        .execute(&billing.pool).await.unwrap();
-    billing.seed_attempts().await;
+    billing.fixture_active(payer, previous.start).await;
+    let mut a = fixtures::delivery(payer, Uuid::now_v7(), previous.start, 8192);
+    a.terminal = false;
+    a.attempt = attempt;
+    a.checkpoint_us = previous.start * 1_000_000;
+    billing.fixture_attempts(vec![a]).await;
     billing
         .approve_delivery_coverage(
             payer,

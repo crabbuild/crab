@@ -9,11 +9,10 @@ use crate::{
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn mid_month_creation_rates_the_first_native_publication() {
     let root = PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
     let harness = Harness::with_billing(BillingConfig {
-        database_url_file: root.join("database-url"),
         stripe_key_file: root.join("stripe-key"),
         stripe_webhook_secret_file: root.join("webhook-secret"),
         stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
@@ -27,9 +26,7 @@ async fn mid_month_creation_rates_the_first_native_publication() {
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready=true, activated_at=$2 WHERE organization=$1")
-        .bind(organization).bind(previous.start).execute(&billing.pool).await.unwrap();
-    billing.seed_service(organization).await;
+    billing.fixture_active(organization, previous.start).await;
 
     let create = format!("/api/organizations/{organization}/repositories/creation");
     let input = json!({"request_id": Uuid::now_v7(), "name": "mid-month", "description": "",
@@ -74,14 +71,17 @@ async fn mid_month_creation_rates_the_first_native_publication() {
     let pending = overview().await;
     assert!(pending["current_usage"]["storage_gib_months"].is_null());
     assert!(pending["current_usage"]["estimate_cents"].is_null());
-    let (payload, asset, initial, verified_ms): (Uuid, Uuid, String, i64) = sqlx_core::query_as::query_as(
-        "SELECT p.id,a.id,p.root_digest,
-                floor(EXTRACT(epoch FROM i.verified_at)*1000)::bigint
-         FROM crab_billing_repository_inceptions i JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline
-         JOIN crab_billing_asset_baselines a ON a.id=i.asset_baseline
-         WHERE i.repository=$1 AND p.source_sequence=0 AND a.head_sequence=0
-           AND p.completed_at=i.verified_at AND a.completed_at=i.verified_at",
-    ).bind(repository_id).fetch_one(&billing.pool).await.unwrap();
+    let header = billing.fixture_header(Inventory::Live(repository_id)).await;
+    let Origin::Empty(verified_ms) = header.origin else {
+        panic!("missing inception")
+    };
+    let (g, a) = header.complete().unwrap();
+    assert_eq!((g.sequence, a.head.0), (0, 0));
+    assert_eq!(
+        (g.completed, a.completed),
+        (Some(verified_ms), Some(verified_ms))
+    );
+    let (payload, asset, initial) = (g.id, a.id, g.root.clone());
     use crate::cells::billing::publication;
     let (receipt, o) = billing
         .read::<publication::Lookup>((repository_id, 1))
@@ -112,25 +112,11 @@ async fn mid_month_creation_rates_the_first_native_publication() {
     assert!(encoded > 0);
     let through = now();
     let recorded_ms = o.unwrap().modified_ms;
-    let mut tx = billing.pool.begin().await.unwrap();
-    query(
-        "INSERT INTO crab_billing_deliveries
-             (attempt,organization,repository,ownership_epoch,period_start,confirmed_bytes,terminal,
-              admitted_at,placement_generation,meter_revision,surface)
-           VALUES ($1,$2,$3,0,$4,$5,true,$6,1,$7,'git')",
-    )
-    .bind(Uuid::now_v7())
-    .bind(organization)
-    .bind(repository_id)
-    .bind(current.start)
-    .bind(300_i64 << 30)
-    .bind(through)
-    .bind(super::super::delivery::METER_REVISION)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    billing.seed_attempts().await;
+    let mut row = fixtures::delivery(organization, repository_id, current.start, 300_i64 << 30);
+    row.source.ownership_epoch = 0;
+    row.admitted_at = through;
+    row.surface = Some("git".into());
+    billing.fixture_attempts(vec![row]).await;
     let report = overview().await;
     let usage = &report["current_usage"];
     let seconds = usage["observed_through"].as_i64().unwrap() - (recorded_ms / 1000);
@@ -162,21 +148,7 @@ async fn mid_month_creation_rates_the_first_native_publication() {
     // recorded instants into a completed UTC month to exercise the cutoff.
     let inception = previous.start + (previous.end - previous.start) / 2;
     let published = inception + 3600;
-    let mut tx = billing.pool.begin().await.unwrap();
-    query("UPDATE crab_billing_repository_inceptions SET verified_at=to_timestamp($2) WHERE repository=$1")
-        .bind(repository_id).bind(inception).execute(&mut *tx).await.unwrap();
-    query("UPDATE crab_billing_payload_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(payload)
-        .bind(inception)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    query("UPDATE crab_billing_asset_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(asset)
-        .bind(inception)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    billing.date_inventory(payload, inception).await;
     assert!(
         crate::billing::write::<publication::Backdate>(
             &billing.cells,
@@ -186,7 +158,6 @@ async fn mid_month_creation_rates_the_first_native_publication() {
         .unwrap()
         .output
     );
-    tx.commit().await.unwrap();
 
     let manifest = json!({"period_start":previous.start,"audit_digest":"a".repeat(64),"scopes":[{
         "repository":repository_id,"ownership_epoch":0,"placement_generation":1,"payload_baseline":payload,

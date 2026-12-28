@@ -26,7 +26,7 @@ async fn drained(billing: &Billing, payer: Uuid) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
     let h = restoration::billing_harness().await;
     let billing = h.server.billing.as_ref().unwrap();
@@ -109,7 +109,6 @@ async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
     drop(isolated);
     drained(billing, payer).await;
     drained(billing, other).await;
-    second.pool.close().await;
     h.close().await;
 }
 
@@ -139,7 +138,7 @@ async fn upload_fixture() -> (Harness, Uuid, String, Arc<Repository>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
     let (h, payer, owner, repo) = upload_fixture().await;
     let billing = h.server.billing.as_ref().unwrap();
@@ -380,7 +379,7 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn multipart_sweep_retries_fenced_sessions_without_blocking_other_uploads() {
     use crate::s3::multipart::sweep_once;
     use reqwest::Method;
@@ -554,7 +553,7 @@ async fn multipart_sweep_retries_fenced_sessions_without_blocking_other_uploads(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
     use reqwest::Method;
 
@@ -637,7 +636,6 @@ async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
         .unwrap()
         .output
     );
-    crashed.pool.close().await;
     drop(crashed);
     let private = crate::server::management::router(h.server.clone(), axum::Router::new());
     let path = |org| format!("/internal/organizations/{org}/billing/recover-upload");

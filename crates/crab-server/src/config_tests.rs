@@ -133,7 +133,6 @@ fn delegated_lfs_requires_authenticated_s3_and_a_separate_https_origin() {
 #[test]
 fn billing_rejects_unqualified_content_listeners() {
     let billing = crate::BillingConfig {
-        database_url_file: "/run/secrets/billing/postgres".into(),
         stripe_key_file: "/run/secrets/billing/stripe".into(),
         stripe_webhook_secret_file: "/run/secrets/billing/webhook".into(),
         stripe_account: "acct_fixture".into(),

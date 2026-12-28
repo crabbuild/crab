@@ -7,7 +7,7 @@ use crate::billing::{Billing, Error};
 use crate::tests::{http::organizations, s3};
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn storage_limits_serialize_claims_and_block_publication_without_blocking_reads() {
     let h = restoration::billing_harness().await;
     let billing = h.server.billing.as_ref().unwrap();
@@ -108,7 +108,6 @@ async fn storage_limits_serialize_claims_and_block_publication_without_blocking_
         billing.protect_lfs_uploads(&repo, &[(winner, 7)]).await,
         Err(Error::Reconcile)
     ));
-    second.pool.close().await;
     let credential: Value = h
         .write(
             reqwest::Method::POST,

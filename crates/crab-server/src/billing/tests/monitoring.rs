@@ -6,7 +6,7 @@ use crate::metrics::CaptureSource;
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -14,19 +14,7 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "INSERT INTO crab_billing_accounts
-           (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at)
-         VALUES ($1,$2,$3,$4,1,true,$4)",
-    )
-    .bind(organization)
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(previous.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_service(organization).await;
+    billing.fixture_active(organization, previous.start).await;
     use crate::cells::billing::{meter, sources::Certificate};
     let source = || Certificate {
         organization,
@@ -61,22 +49,16 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
         .await
         .unwrap()
         .sampled_at_seconds;
-    query(
-        "INSERT INTO crab_billing_deliveries
-           (attempt,organization,repository,ownership_epoch,period_start,checkpointed_at,incomplete,export)
-         VALUES ($1,$3,$4,1,$5,to_timestamp($6::bigint)-interval '45 minutes',true,false),
-                ($2,$3,$4,1,$5,to_timestamp($6::bigint)-interval '2 days',true,true)",
-    )
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(organization)
-    .bind(Uuid::now_v7())
-    .bind(current.start)
-    .bind(sampled)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_attempts().await;
+    let repository = Uuid::now_v7();
+    let rows = [(2700, false), (172800, true)].map(|(age, export)| {
+        let mut row = fixtures::delivery(organization, repository, current.start, 0);
+        row.terminal = false;
+        row.incomplete = true;
+        row.export = export;
+        row.checkpoint_us = (sampled - age) * 1_000_000;
+        row
+    });
+    billing.fixture_attempts(rows.into()).await;
     use crate::cells::billing::webhooks::{Event, Import};
     let ms = sampled * 1000;
     let event = || Event {
@@ -92,18 +74,6 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
             (event(), ms - 259_200_000, ms, true),
         ],
     )
-    .await
-    .unwrap();
-    query(
-        "INSERT INTO crab_billing_periods
-           (organization,period_start,period_end,active_start,active_end,stored_byte_seconds,
-            downloaded_bytes,measured_through,coverage_digest)
-         VALUES ($1,$2,$3,$2,$3,0,0,$3,repeat('b',64))",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .bind(previous.end)
-    .execute(&billing.pool)
     .await
     .unwrap();
     use crate::{
@@ -226,7 +196,7 @@ fn value(metrics: &str, sample: &str) -> i64 {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -242,15 +212,9 @@ async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
     let mar = month(2024, time::Month::March);
     let apr = month(2024, time::Month::April);
     let may = month(2024, time::Month::May);
-    query(
-        "INSERT INTO crab_billing_accounts
-          (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at,cancellation_at,export_ends_at)
-         VALUES ($1,$2,$3,$4,1,true,$4,$5,$6)",
-    )
-    .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(mar - 1).bind(apr)
-    .bind(may)
-    .execute(&billing.pool).await.unwrap();
-    billing.seed_service(payer).await;
+    billing
+        .fixture_service(payer, Uuid::now_v7(), None, Some(mar - 1), Some((apr, may)))
+        .await;
     let record = |period, status: &str| {
         super::super::write::<crate::cells::billing::payments::Reconcile>(
             &billing.cells,

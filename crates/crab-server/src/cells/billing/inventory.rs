@@ -205,6 +205,8 @@ fn retirement(ctx: &Transaction<'_>, t: Target) -> Result<Option<Uuid>> {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Change {
+    #[cfg(test)]
+    Fixture(Box<Header>),
     Open(Box<Header>, Option<String>, Vec<assets::Interval>),
 
     Apply(Option<Uuid>, <assets::Apply as Mutation>::Input),
@@ -236,6 +238,8 @@ impl Mutation for Update {
         use Change::*;
         let now = ctx.now_ms();
         let header = match change {
+            #[cfg(test)]
+            Fixture(h) => *h,
             Open(input, previous, rows) => {
                 let mut h = *input;
                 let t = h.scope;

@@ -60,6 +60,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
+    billing_client: Option<Arc<crate::cells::CellClient>>,
     executor: Option<Box<dyn FnOnce(Uuid, u32) -> crate::ActionsExecutorConfig + Send>>,
     query: Option<(
         Arc<crate::cells::CellClient>,
@@ -111,6 +112,14 @@ impl Harness {
         billing: crate::BillingConfig,
         root: crate::storage_root::StorageRoot,
     ) -> Self {
+        Self::with_billing_client(billing, root, None).await
+    }
+
+    pub(crate) async fn with_billing_client(
+        billing: crate::BillingConfig,
+        root: crate::storage_root::StorageRoot,
+        billing_client: Option<Arc<crate::cells::CellClient>>,
+    ) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let prefix = root.prefix.clone();
@@ -122,6 +131,7 @@ impl Harness {
             Some(TestAuthFiles {
                 state_key: Some(file.path().to_owned()),
                 billing: Some(billing),
+                billing_client,
                 storage_root: Some(root),
                 ..Default::default()
             }),
@@ -684,6 +694,9 @@ impl Harness {
         let origin = format!("http://{address}");
         let mut auth_files = auth_files;
         let configure = auth_files.as_mut().and_then(|files| files.executor.take());
+        let billing_client = auth_files
+            .as_mut()
+            .and_then(|files| files.billing_client.take());
         let query = auth_files.as_mut().and_then(|files| files.query.take());
         let root = auth_files
             .as_mut()
@@ -811,7 +824,10 @@ impl Harness {
         let mut sql_work = None;
         let mut source_work = None;
         let mut executor = None;
-        let external = query.as_ref().map(|(client, _)| client.clone());
+        let external = query
+            .as_ref()
+            .map(|(client, _)| client.clone())
+            .or(billing_client);
         let client = match external {
             Some(client) => client,
             None => {

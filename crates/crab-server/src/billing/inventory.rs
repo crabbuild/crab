@@ -76,7 +76,7 @@ impl Header {
 }
 
 impl Billing {
-    pub(super) async fn inventories(&self, range: inventory::Range) -> Result<Vec<Header>, Error> {
+    pub(crate) async fn inventories(&self, range: inventory::Range) -> Result<Vec<Header>, Error> {
         let mut rows = Vec::new();
         let mut after = None;
         loop {

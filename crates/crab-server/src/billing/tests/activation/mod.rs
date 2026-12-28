@@ -88,7 +88,7 @@ async fn owner_read(harness: &Harness, path: &str, owner: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
+#[ignore = "requires Stripe test credentials, Stripe CLI and agent-browser"]
 async fn stripe_checkout_activates_after_native_qualification() {
     let (harness, mut listener, secret) = forwarding("checkout.session.completed").await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -243,13 +243,13 @@ async fn stripe_checkout_activates_after_native_qualification() {
         .capture_retained_payloads(&harness.server, &repo, &harness.server.cancellation)
         .await
         .unwrap();
-    let projected: bool = query_scalar(
-        "SELECT projected_step IS NOT NULL FROM crab_billing_payload_baselines WHERE repository=$1",
-    )
-    .bind(repository)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let projected = billing
+        .fixture_header(Inventory::Live(repository))
+        .await
+        .git
+        .unwrap()
+        .projected
+        .is_some();
     assert!(projected);
     let shadow = billing
         .observe(
@@ -414,7 +414,7 @@ fn checkout_reference(snapshot: &str, labels: &[&str]) -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -469,15 +469,14 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
         }),
     )
     .await;
-    query("INSERT INTO crab_billing_accounts
-        (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,payment_ready_at)
-        VALUES ($1,$2,$3,$4,1,true,clock_timestamp())")
-        .bind(organization).bind(actor).bind(Uuid::now_v7()).bind(now())
-        .execute(&billing.pool).await.unwrap();
-    billing.seed_service(organization).await;
+    billing
+        .fixture_service(organization, actor, None, None, None)
+        .await;
     tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
     let activate = || async {
-        billing.seed_service(organization).await;
+        billing
+            .fixture_service(organization, actor, None, None, None)
+            .await;
         billing.activate_next(&harness.server).await.unwrap();
         billing
             .account(organization)

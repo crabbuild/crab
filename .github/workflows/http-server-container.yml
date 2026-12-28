@@ -407,7 +407,7 @@ jobs:
           grep -F 'stripe_account = "acct_qualification"' "${billing_resource}"
           grep -F 'secretName: "billing-credentials"' "${billing_resource}"
           test "$(grep -Fc 'mountPath: /run/secrets/crab-billing' "${billing_resource}")" -eq 1
-          for key in database-url stripe-key webhook-secret; do
+          for key in stripe-key webhook-secret; do
             grep -F "path: ${key}" "${billing_resource}"
             grep -F "= \"/run/secrets/crab-billing/${key}\"" "${billing_resource}"
           done

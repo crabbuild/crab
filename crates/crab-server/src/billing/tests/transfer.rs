@@ -5,7 +5,6 @@ use crab_metadata::capsule_protocol::PackSourceKind;
 use crab_read::capsule_protocol::{CapsuleReadLimits, open_view};
 use object_store::path::Path;
 use serde_json::{Value, json};
-use sqlx_core::query_as::query_as;
 
 use crate::{
     repository::Repository,
@@ -19,13 +18,13 @@ use super::{
 };
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn transfer_divides_certified_storage_and_delivery_between_payers() {
     exercise_transfer_close(billing_harness().await, None).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable versioned AWS S3, PostgreSQL, and Stripe test credentials"]
+#[ignore = "requires disposable versioned AWS S3 and Stripe test credentials"]
 async fn aws_s3_billing_closes_a_shadow_cycle_for_two_payers() {
     let (harness, region) = versioned_billing_harness().await;
     exercise_transfer_close(harness, Some(&region)).await;
@@ -53,9 +52,7 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             .stripe_customer
             .unwrap();
         customers.push((payer, customer));
-        query("UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1")
-            .bind(payer).bind(previous.start).execute(&billing.pool).await.unwrap();
-        billing.seed_service(payer).await;
+        billing.fixture_active(payer, previous.start).await;
     }
     assert_ne!(customers[0].1, customers[1].1);
     let catalog = harness.server.catalog().unwrap();
@@ -210,7 +207,6 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             offer = propose().await;
         }
     }
-    recovery.pool.close().await;
     let transfer_started = clock().await;
     let accepted: Value = harness
         .write(
@@ -337,15 +333,19 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
             .reserved_bytes,
         (original_git + additional_git + note.len() as u64) as i64
     );
-    let (event, out_payload, out_asset, in_payload, in_asset): (Uuid, Uuid, Uuid, Uuid, Uuid) =
-        query_as(
-            "SELECT event,old_payload,old_asset,new_payload,new_asset
-         FROM crab_billing_repository_transfers WHERE repository=$1",
-        )
-        .bind(id)
-        .fetch_one(&billing.pool)
+    let arrived = billing.fixture_header(Inventory::Live(id)).await;
+    let Origin::Transferred(event) = arrived.origin else {
+        panic!("missing custody event")
+    };
+    let pin = billing
+        .read::<crate::cells::billing::inventory::Handoff>(event)
         .await
+        .unwrap()
         .unwrap();
+    assert!(pin.completed);
+    let (out_payload, out_asset) = (pin.payload, pin.asset);
+    let (g, a) = arrived.complete().unwrap();
+    let (in_payload, in_asset) = (g.id, a.id);
     let object = billing
         .read::<crate::cells::billing::assets::Intervals>((in_asset, i64::MAX, None, true))
         .await
@@ -395,7 +395,14 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     let latest_asset = (clock.sequence, clock.digest, clock.recorded_at_ms);
     assert_in_window(latest_asset.2, asset_started, asset_finished);
     let pos = async |baseline: Uuid| {
-        let (step,git):(i64,i64)=query_as("SELECT projected_step,projected_sequence FROM crab_billing_payload_baselines WHERE id=$1").bind(baseline).fetch_one(&billing.pool).await.unwrap();
+        let p = billing
+            .fixture_header(Inventory::Payload(baseline))
+            .await
+            .git
+            .unwrap()
+            .projected
+            .unwrap();
+        let (step, git) = (p.step, p.sequence);
         let digest = billing
             .payload_steps(baseline)
             .await
@@ -414,19 +421,7 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     let first = previous.start + 120;
     let cut = first + 600;
     let second = cut + 120;
-    let mut tx = billing.pool.begin().await.unwrap();
-    for statement in [
-        "UPDATE crab_billing_repository_inceptions SET verified_at=to_timestamp($2) WHERE repository=$1",
-        "UPDATE crab_billing_payload_baselines SET completed_at=to_timestamp($2) WHERE repository=$1 AND ownership_epoch=0",
-        "UPDATE crab_billing_asset_baselines SET completed_at=to_timestamp($2) WHERE repository=$1 AND ownership_epoch=0",
-    ] {
-        query(statement)
-            .bind(id)
-            .bind(previous.start)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-    }
+    billing.date_inventory(out_payload, previous.start).await;
     for (seq, ms) in [(1, first * 1000), (2, second * 1000)] {
         assert!(
             crate::billing::write::<crate::cells::billing::publication::Backdate>(
@@ -445,7 +440,7 @@ async fn exercise_transfer_close(harness: Harness, region: Option<&str>) {
     .await
     .unwrap();
     assert_eq!(changed.output, 2);
-    tx.commit().await.unwrap();
+
     // Reuse measured bytes and placement evidence at the fixture's backdated cut.
     use crate::cells::billing::meter;
     assert_eq!(delivered.len(), 4);

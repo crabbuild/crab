@@ -9,19 +9,20 @@ use futures_util::{StreamExt, stream};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
 use sha2::Sha256;
-use sqlx_core::{query::query, query_scalar::query_scalar};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
     BillingConfig,
-    delivery::{Delivery, METER_REVISION, Surface},
+    delivery::{Delivery, Surface},
     delivery_coverage::Approval,
     now,
     rating::{GIB, Period},
     stripe::Id,
 };
 
+mod fixtures;
+use crate::cells::billing::inventory::{Find as Inventory, Origin};
 mod activation;
 mod capacity;
 mod delivery_waiver;
@@ -81,11 +82,10 @@ async fn receipts(billing: &super::Billing, id: &str, kind: &str, object: &str) 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn stripe_test_clock_collects_crab_invoice() {
     let root = PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
     let harness = crate::tests::http::Harness::with_billing(BillingConfig {
-        database_url_file: root.join("database-url"),
         stripe_key_file: root.join("stripe-key"),
         stripe_webhook_secret_file: root.join("webhook-secret"),
         stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
@@ -172,7 +172,7 @@ async fn stripe_test_clock_collects_crab_invoice() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -188,15 +188,7 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let period =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(period.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_service(organization).await;
+    billing.fixture_active(organization, period.start).await;
     certify_empty_storage(&harness, organization, period).await;
     billing
         .approve_delivery_coverage(
@@ -264,13 +256,13 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn retained_payload_baseline_keeps_a_historical_lfs_object_once() {
     exercise_retired_payloads(restoration::billing_harness().await, false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn retiring_xet_claim_preserves_sibling_capacity_and_download() {
     exercise_retired_payloads(restoration::billing_harness().await, false, true).await;
 }
@@ -453,13 +445,13 @@ async fn exercise_retired_payloads(
     );
     assert!(history.len() >= 2);
 
-    let baseline = || {
-        sqlx_core::query_as::query_as::<_, (Uuid, i32, bool)>(
-            "SELECT id, next_source, completed_at IS NOT NULL
-           FROM crab_billing_payload_baselines WHERE repository = $1",
-        )
-        .bind(id)
-        .fetch_one(&billing.pool)
+    let baseline = async || {
+        let g = billing
+            .fixture_header(Inventory::Live(id))
+            .await
+            .git
+            .unwrap();
+        (g.id, g.next, g.completed.is_some())
     };
     lfs.delete(&oid).await.unwrap();
     assert!(matches!(
@@ -470,7 +462,7 @@ async fn exercise_retired_payloads(
             crab_lfs::LfsError::ObjectMissing { .. }
         )))
     ));
-    let (capture, cursor, done) = baseline().await.unwrap();
+    let (capture, cursor, done) = baseline().await;
     assert_eq!((cursor, done), (2, false));
     lfs.put(&oid, body.clone()).await.unwrap();
     billing
@@ -478,7 +470,7 @@ async fn exercise_retired_payloads(
         .await
         .unwrap();
     assert_eq!(
-        baseline().await.unwrap(),
+        baseline().await,
         (capture, (history.len() + 1) as i32, true)
     );
     use crate::cells::billing::payload::View;
@@ -686,30 +678,17 @@ async fn exercise_retired_payloads(
     // Move only the observation date in this historical fixture. The custody
     // and interval evidence still comes from the real native captures above.
     billing.capture_assets(&h.server).await.unwrap();
-    let asset: Uuid =
-        query_scalar("SELECT id FROM crab_billing_asset_baselines WHERE repository=$1")
-            .bind(id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let asset = billing
+        .fixture_header(Inventory::Live(id))
+        .await
+        .asset
+        .unwrap()
+        .id;
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let prior =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready=true, activated_at=$2 WHERE organization=$1")
-        .bind(organization).bind(prior.start).execute(&billing.pool).await.unwrap();
-    billing.seed_service(organization).await;
-    query("UPDATE crab_billing_payload_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(capture)
-        .bind(prior.start)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
-    query("UPDATE crab_billing_asset_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(asset)
-        .bind(prior.start)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    billing.fixture_active(organization, prior.start).await;
+    billing.date_inventory(capture, prior.start).await;
     let audit = serde_json::json!({
         "period_start":prior.start, "audit_digest":"a".repeat(64),
         "scopes":[{
@@ -954,7 +933,6 @@ async fn exercise_retired_payloads(
             before_release - body.len() as i64
         );
     }
-    replacement.pool.close().await;
     super::history_retirement::require_idle(&h.server, id)
         .await
         .unwrap();
@@ -1034,20 +1012,15 @@ async fn issue_team_invoice(
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt,
-           created_at, plan_revision, stripe_customer, payment_ready, activated_at)
-         VALUES ($1, $2, $3, $4, 1, $5, true, $4)",
-    )
-    .bind(organization)
-    .bind(actor)
-    .bind(Uuid::now_v7())
-    .bind(previous.start)
-    .bind(customer)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_service(organization).await;
+    billing
+        .fixture_service(
+            organization,
+            actor,
+            Some(customer.into()),
+            Some(previous.start),
+            None,
+        )
+        .await;
     certify_empty_storage(harness, organization, previous).await;
     billing
         .approve_delivery_coverage(
@@ -1107,16 +1080,35 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
         let digest = "b".repeat(64);
         let asset_receipt = "c".repeat(64);
         let asset_tip = if payload { 0_i64 } else { 1 };
-        query("INSERT INTO crab_billing_payload_baselines
-                  (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
-                   root_digest,view_digest,completed_at,source_sequence,root_record,frontier_digest,projected_sequence,projected_step,projected_root_digest)
-               VALUES ($1,$2,$3,1,1,$4,'fixture',$5,$5,to_timestamp($6),0,decode('aa','hex'),$5,0,0,$5)")
-            .bind(p).bind(repo).bind(payer).bind(namespace).bind(&digest).bind(period.start)
-            .execute(&billing.pool).await.unwrap();
-        query("INSERT INTO crab_billing_asset_baselines
-                  (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,head_sequence,completed_at)
-               VALUES ($1,$2,$3,1,1,$4,'fixture',0,to_timestamp($5))")
-            .bind(a).bind(repo).bind(payer).bind(namespace).bind(period.start).execute(&billing.pool).await.unwrap();
+        use crate::cells::billing::{
+            inventory::{Git, Header},
+            physical::Target,
+        };
+        let scope = Target {
+            repository: repo,
+            organization: payer,
+            epoch: 1,
+            generation: 1,
+        };
+        let mut header = Header::new(scope, namespace, "fixture", Origin::Scan);
+        let mut git = Git {
+            id: p,
+            sequence: 0,
+            root: digest.clone(),
+            size: 1,
+            view: digest.clone(),
+            frontier: digest.clone(),
+            etag: None,
+            version: None,
+            next: 1,
+            completed: Some(period.start * 1000),
+            projected: None,
+        };
+        git.projected = Some(git.initial());
+        header.git = Some(git);
+        header.pin_asset(a, (0, None), None);
+        header.asset.as_mut().unwrap().completed = Some(period.start * 1000);
+        billing.fixture_save(header).await;
         let mut intervals = Vec::new();
         let encoded = (1250 * GIB) as i64;
         if payload {
@@ -1210,11 +1202,10 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     let root = PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
     let harness = crate::tests::http::Harness::with_billing(BillingConfig {
-        database_url_file: root.join("database-url"),
         stripe_key_file: root.join("stripe-key"),
         stripe_webhook_secret_file: root.join("webhook-secret"),
         stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
@@ -1286,9 +1277,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         OffsetDateTime::from_unix_timestamp(current.start).unwrap() - Duration::seconds(1),
     )
     .unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready = true, activated_at = $2 WHERE organization = $1")
-        .bind(organization).bind(previous.start).execute(&billing.pool).await.unwrap();
-    billing.seed_service(organization).await;
+    billing.fixture_active(organization, previous.start).await;
     let target = Delivery {
         organization,
         repository: Uuid::now_v7(),
@@ -1417,24 +1406,23 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     );
     certify_storage_fixture(billing, organization, previous).await;
     let prior_attempt = Uuid::now_v7();
-    query(
-        "INSERT INTO crab_billing_deliveries
-            (attempt, organization, repository, ownership_epoch, period_start, confirmed_bytes, terminal, admitted_at,
-             placement_generation, meter_revision, surface, export)
-         VALUES ($1, $2, $3, 1, $4, $5, false, $4, 1, $6, 'browser', false),
-                ($7, $2, $3, 1, $4, $5, true, $4, 1, $6, 'catalog_s3', true)",
-    )
-    .bind(prior_attempt)
-    .bind(organization)
-    .bind(repository_id)
-    .bind(previous.start)
-    .bind(3000 * GIB as i64)
-    .bind(METER_REVISION)
-    .bind(Uuid::now_v7())
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_attempts().await;
+    let mut pending = fixtures::delivery(
+        organization,
+        repository_id,
+        previous.start,
+        3000 * GIB as i64,
+    );
+    pending.attempt = prior_attempt;
+    pending.terminal = false;
+    let mut export = fixtures::delivery(
+        organization,
+        repository_id,
+        previous.start,
+        3000 * GIB as i64,
+    );
+    export.export = true;
+    export.surface = Some("catalog_s3".into());
+    billing.fixture_attempts(vec![pending, export]).await;
 
     billing.seal_ready_period().await.unwrap();
     assert!(
@@ -1792,13 +1780,10 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         (current.end, current.end + 30 * 86_400)
     );
     billing.require_writable(organization).await.unwrap();
-    query("UPDATE crab_billing_accounts SET cancellation_at = $2, export_ends_at = $2 + 2592000 WHERE organization = $1")
-        .bind(organization)
-        .bind(now() - 1)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
-    billing.seed_service(organization).await;
+    let cancel = now() - 1;
+    billing
+        .fixture_deadlines(organization, cancel, cancel + 2592000)
+        .await;
     assert!(matches!(
         billing.require_writable(organization).await,
         Err(super::Error::ReadOnly)
@@ -1945,10 +1930,9 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
     let boundary = now() + 4;
     let expiry = boundary + 4;
     let repository = Uuid::now_v7();
-    query("UPDATE crab_billing_accounts SET cancellation_at = $2, export_ends_at = $3 WHERE organization = $1")
-        .bind(organization).bind(boundary).bind(expiry)
-        .execute(&billing.pool).await.unwrap();
-    billing.seed_service(organization).await;
+    billing
+        .fixture_deadlines(organization, boundary, expiry)
+        .await;
 
     let source = stream::iter([
         Ok::<_, std::io::Error>(Bytes::from_static(b"active")),
@@ -1977,12 +1961,6 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
             std::time::Duration::try_from(deadline - OffsetDateTime::now_utc()).unwrap_or_default();
         tokio::time::sleep(delay + std::time::Duration::from_millis(100)).await;
     };
-    let mut close = billing.pool.begin().await.unwrap();
-    query("SELECT organization FROM crab_billing_accounts WHERE organization = $1 FOR UPDATE")
-        .bind(organization)
-        .fetch_one(&mut *close)
-        .await
-        .unwrap();
     let waiting_repository = Uuid::now_v7();
     let waiting = billing.observe(
         Delivery {
@@ -1995,8 +1973,7 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
         Surface::Browser,
         Response::new(Body::from("export after period close")),
     );
-    // Poll the waiting response across the service boundary while the old
-    // SQL payer lock is still held. Only the Cell admission clock decides.
+    // Poll only after the service boundary. Admission uses the Cell clock.
     wait(boundary).await;
     let waiting = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
         .await
@@ -2008,7 +1985,7 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
         .find(|a| a.source.repository == waiting_repository)
         .unwrap();
     assert!(admitted.export && admitted.admitted_at >= boundary);
-    close.commit().await.unwrap();
+
     drop(waiting);
     assert_eq!(response.next().await.unwrap().unwrap(), "export");
     wait(expiry).await;
@@ -2069,9 +2046,9 @@ async fn verify_payment_adjustments(
         )
         .await
         .unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready = true, activated_at = $2 WHERE organization = $1")
-        .bind(second_organization).bind(previous.start).execute(&billing.pool).await.unwrap();
-    billing.seed_service(second_organization).await;
+    billing
+        .fixture_active(second_organization, previous.start)
+        .await;
     certify_empty_storage(harness, second_organization, previous).await;
     billing
         .approve_delivery_coverage(

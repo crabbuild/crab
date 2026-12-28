@@ -121,8 +121,6 @@ enum Command {
 
 #[derive(Subcommand)]
 enum BillingCommand {
-    /// Copy and verify a paused PostgreSQL ledger in Cellar without switching writers.
-    StageCellar,
     /// Inspect, pause, or resume Stripe draft collection.
     Collection {
         #[arg(value_enum, default_value = "status")]
@@ -676,25 +674,6 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::Accounts { command } => accounts(&config, command).await,
         Command::Provisioning { command } => provisioning::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
-        Command::Billing {
-            command: BillingCommand::StageCellar,
-        } => {
-            let response = management_request(
-                &config,
-                reqwest::Method::POST,
-                "/internal/billing/stage-cellar",
-                None,
-            )
-            .await?;
-            println!(
-                "{}",
-                response
-                    .text()
-                    .await
-                    .map_err(|source| crab_server::Error::Healthcheck { source })?
-            );
-            Ok(())
-        }
         Command::Billing {
             command: BillingCommand::Collection { action },
         } => {
@@ -1317,11 +1296,7 @@ async fn management_request(
     let authorities = reqwest::Certificate::from_pem_bundle(&std::fs::read(&config.cells.peer_ca)?)
         .map_err(|source| crab_server::Error::Healthcheck { source })?;
     let (url, resolution) = management_target(config, path)?;
-    let timeout = if path == "/internal/billing/stage-cellar" {
-        3600
-    } else {
-        35
-    };
+    let timeout = 35;
     let mut client = reqwest::Client::builder()
         // PEM identities use Rustls; additive workspace features can select
         // Native TLS by default, which rejects this identity before connecting.

@@ -1,5 +1,4 @@
-use crate::cells::billing::assets::{Change, Cursor, Interval, Metadata};
-use uuid::Uuid;
+use crate::cells::billing::assets::{Change, Interval, Metadata};
 
 use crate::{
     catalog::CatalogStore,
@@ -122,11 +121,12 @@ impl Billing {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn save_assets(
         &self,
-        baseline: Uuid,
+        baseline: uuid::Uuid,
         page: Vec<Interval>,
-        head: Option<Cursor>,
+        head: Option<native::Cursor>,
     ) -> Result<(), Error> {
         if !super::write::<native::Seed>(&self.cells, (baseline, page, head))
             .await?

@@ -1,3 +1,4 @@
+use crate::cells::runtime;
 use axum::{
     Extension,
     body::{Body, to_bytes},
@@ -5,8 +6,6 @@ use axum::{
 };
 use crab_storage::Store;
 use serde_json::{Value, json};
-use sqlx_core::sql_str::AssertSqlSafe;
-use tokio::process::Command;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -14,13 +13,13 @@ use super::*;
 use crate::{storage_root::StorageRoot, tests::http::Harness};
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL with CREATEDB, pg_dump, pg_restore and Stripe test credentials"]
+#[ignore = "requires Stripe test credentials"]
 async fn stripe_test_recovers_paid_invoice_after_ledger_backup_restore() {
     exercise_ledger_restore(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL with CREATEDB, pg_dump, pg_restore and Stripe test credentials"]
+#[ignore = "requires Stripe test credentials"]
 async fn stripe_test_recovers_partial_draft_after_ledger_backup_restore() {
     exercise_ledger_restore(true).await;
 }
@@ -28,35 +27,14 @@ async fn stripe_test_recovers_partial_draft_after_ledger_backup_restore() {
 async fn exercise_ledger_restore(partial: bool) {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
     let root = StorageRoot::memory(store, "billing-restore-fixture");
-    let mut config = restoration::billing_config();
+    let config = restoration::billing_config();
     let scratch = tempfile::tempdir().unwrap();
-    let backup = scratch.path().join("ledger.dump");
-    let mut database: url::Url = std::fs::read_to_string(&config.database_url_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let administrator = sqlx_postgres::PgPoolOptions::new()
-        .connect(database.as_str())
-        .await
-        .unwrap();
-    // Database identifiers cannot be bound. Generate both names from a
-    // fixed prefix and UUID hex and use a separate database for each role.
-    let target = format!("crab_restore_{}", Uuid::now_v7().simple());
-    let source = format!("{target}_source");
-    for name in [&source, &target] {
-        query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&administrator)
-            .await
-            .unwrap();
-    }
-    database.set_path(&source);
-    config.database_url_file = scratch.path().join("source-url");
-    std::fs::write(&config.database_url_file, database.as_str()).unwrap();
-    let password = database.password().unwrap_or_default().to_owned();
-    database.set_password(None).unwrap();
-
-    let original = Harness::with_billing_on_root(config.clone(), root.clone()).await;
+    let backup = tempfile::tempdir().unwrap();
+    let address = "127.0.0.1:8788".parse().unwrap();
+    let first = runtime::test_node(scratch.path(), address).await;
+    let original =
+        Harness::with_billing_client(config.clone(), root.clone(), Some(first.client.clone()))
+            .await;
     let billing = original.server.billing.as_ref().unwrap();
     let (organization, actor, _) = crate::tests::http::organizations::bootstrap(&original).await;
     billing.setup(organization, actor).await.unwrap();
@@ -89,26 +67,16 @@ async fn exercise_ledger_restore(partial: bool) {
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    billing.seed_service(organization).await;
+    billing.fixture_active(organization, previous.start).await;
     if partial {
-        query(
-            "INSERT INTO crab_billing_deliveries
-               (attempt,organization,repository,ownership_epoch,period_start,admitted_at,confirmed_bytes,
-                terminal,placement_generation,meter_revision,surface)
-             VALUES ($1,$2,$3,1,$4,$4,$5,true,1,$6,'browser')",
-        )
-        .bind(Uuid::now_v7()).bind(organization).bind(Uuid::now_v7()).bind(previous.start)
-        .bind(i64::try_from(251 * GIB).unwrap()).bind(METER_REVISION)
-        .execute(&billing.pool).await.unwrap();
-        billing.seed_attempts().await;
+        billing
+            .fixture_attempts(vec![fixtures::delivery(
+                organization,
+                Uuid::now_v7(),
+                previous.start,
+                i64::try_from(251 * GIB).unwrap(),
+            )])
+            .await;
     }
     certify_empty_storage(&original, organization, previous).await;
     billing
@@ -125,16 +93,18 @@ async fn exercise_ledger_restore(partial: bool) {
     billing.seal_ready_period().await.unwrap();
     billing.set_collection_paused(true).await.unwrap();
 
-    assert!(
-        postgres_tool("pg_dump", &database, &password)
-            .arg("--format=custom")
-            .stdout(std::fs::File::create(&backup).unwrap())
-            .status()
-            .await
+    // Snapshot only the durable object bucket before Stripe receives any
+    // collection calls. The new owner cannot reuse local journals.
+    let source = scratch.path().join("objects.sqlite");
+    let target = backup.path().join("objects.sqlite");
+    tokio::task::spawn_blocking(move || {
+        rusqlite::Connection::open(source)
             .unwrap()
-            .success()
-    );
-
+            .execute("VACUUM INTO ?1", [target.to_str().unwrap()])
+            .unwrap();
+    })
+    .await
+    .unwrap();
     billing.set_collection_paused(false).await.unwrap();
     let id = if partial {
         let intent = super::super::invoicing::intent(organization, previous.start);
@@ -171,30 +141,10 @@ async fn exercise_ledger_restore(partial: bool) {
     };
     billing.set_collection_paused(true).await.unwrap();
 
-    // Restore the whole database into a new name, keeping the original ledger
-    // and its post-backup Stripe evidence available for comparison.
-    database.set_path(&target);
-    assert!(
-        postgres_tool("pg_restore", &database, &password)
-            .args([
-                "--exit-on-error",
-                "--single-transaction",
-                "--no-owner",
-                "--no-privileges"
-            ])
-            .stdin(std::fs::File::open(&backup).unwrap())
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-    if !password.is_empty() {
-        database.set_password(Some(&password)).unwrap();
-    }
-    config.database_url_file = scratch.path().join("restored-url");
-    std::fs::write(&config.database_url_file, database.as_str()).unwrap();
-
-    let original_pool = billing.pool.clone();
+    let issued = sealed(billing, organization, previous.start).await;
+    assert_eq!(issued.invoice.as_deref(), (!partial).then_some(id.as_str()));
+    tokio::time::sleep(runtime::SERVING_LEASE + std::time::Duration::from_secs(1)).await;
+    let recovered = runtime::test_node(backup.path(), address).await;
     let owner = original.login().await;
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, owner.parse().unwrap());
@@ -205,28 +155,27 @@ async fn exercise_ledger_restore(partial: bool) {
         .unwrap()
         .principal(&headers)
         .await;
-    // Only the financial database is restored. The owner and organization
-    // still use the original test identity provider and native Cells.
     let mut server = crate::server::Server::for_test(
         std::collections::BTreeMap::<_, crate::repository::Repository>::new().into(),
         root.store.clone(),
         4,
     );
-    server.cells = original.server.cells();
+    server.cells = Some(recovered.client.clone());
     let billing = Arc::new(
-        super::super::Billing::open(&config, original.server.cells().unwrap())
+        super::super::Billing::open(&config, recovered.client.clone())
             .await
             .unwrap(),
     );
     server.billing = Some(billing.clone());
     let restored = Arc::new(server);
-    let before:(i64,i64)=sqlx_core::query_as::query_as(
-        "SELECT (SELECT COUNT(*) FROM crab_billing_periods WHERE organization=$1 AND period_start=$2),
-        (SELECT COUNT(*) FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2)"
-    ).bind(organization).bind(previous.start).fetch_one(&billing.pool).await.unwrap();
-    assert_eq!(before, (0, 0));
+    assert!(
+        attempts(&billing, organization, previous.start)
+            .await
+            .is_empty()
+    );
     let saved = sealed(&billing, organization, previous.start).await;
-    assert_eq!(saved.invoice.as_deref(), (!partial).then_some(id.as_str()));
+    assert!(saved.invoice.is_none());
+    assert_eq!(saved.evidence, issued.evidence);
     assert!(billing.collection_paused().await.unwrap());
     billing.collect_next().await.unwrap();
 
@@ -316,19 +265,18 @@ async fn exercise_ledger_restore(partial: bool) {
     let invoice = existing_invoice(&billing, &customer).await;
     assert_eq!(invoice.id, id);
     assert_eq!(invoice.lines.data.len(), if partial { 2 } else { 1 });
-    billing.pool.close().await;
     restored.cancellation.cancel();
     restored.finish_maintenance().await.unwrap();
     restored.shutdown_runtimes().await.unwrap();
     original.close().await;
-    original_pool.close().await;
-    for name in [&target, &source] {
-        query(AssertSqlSafe(format!("DROP DATABASE {name}")))
-            .execute(&administrator)
-            .await
-            .unwrap();
+    for node in [recovered.node, first.node] {
+        runtime::finish_shutdown(
+            node.shutdown(cellule::sdk::ShutdownMode::Preserve)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
     }
-    administrator.close().await;
 }
 
 async fn pay_invoice(billing: &super::super::Billing, id: &str) {
@@ -367,12 +315,4 @@ async fn existing_invoice(
         .unwrap();
     assert_eq!(invoices.data.len(), 1);
     invoices.data.into_iter().next().unwrap()
-}
-
-fn postgres_tool(tool: &str, database: &url::Url, password: &str) -> Command {
-    let mut command = Command::new(tool);
-    command
-        .env("PGPASSWORD", password)
-        .args(["--no-password", "--dbname", database.as_str()]);
-    command
 }

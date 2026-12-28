@@ -116,7 +116,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `src/cells/address.rs` | Identifies native targets. Commands and reads declare their native class. |
-| `src/cells/billing/` | Billing ledger, lifecycle audit, Stripe receipts, capacity and sealed usage. PostgreSQL still projects repository inventories. Run `tests/qualify_billing_capacity.py --cellar-only` for egress and upload performance. |
+| `src/cells/billing/` | Billing ledger, lifecycle audit, Stripe receipts, capacity and sealed usage. Keep repository baseline headers and custody changes in the same Cell. Run `tests/qualify_billing_capacity.py` for egress and upload performance. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
 | `cells/approvals.rs` | The signed approvals in the directory of an operator, also while they change: which ones this server uses, which runs they cover, which workflows an event starts and what the jobs may reach and show. |
@@ -731,7 +731,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Process, S3, Hugging Face, and GitHub
 
 - Repository operations and maintenance share long-lived runtime ownership. Preserve explicit shutdown/draining when changing listener lifecycle. Source: `crates/crab-server/src/server/mod.rs`.
-- `src/billing/` owns the managed test billing database, Stripe checkout,
+- `src/billing/` owns the managed test billing ledger, Stripe checkout,
   and the owner-only billing APIs. HTTP responses, integrity snapshots, and
   native asset commits provide shadow data. A billing period seals only from
   matching certified retention and delivery records. Keep partial
@@ -908,7 +908,7 @@ Dedicated and explicitly ignored qualifications:
 - `api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn` is a local RustFS origin qualification. It drives directory downloads over 2 GiB for both formats and verifies saved hashes and range resume. `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup. Its external scratch and evidence command are in `README.md`.
 - `browser_downloads_large_lfs_and_xet_through_cloudfront` uses real S3 and the deployed edge. `tests/qualify_cloudfront_downloads.py` owns its AWS resources, HTTPS relay, deployment evidence, and cleanup. Local policy tests do not replace a successful native CloudFront run.
 - `tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL, large-file transfer, and complete-root restore on an explicitly selected three-node Kind cluster. Local setup and proof limits live in `deploy/operations.md`.
-- `tests/qualify_billing_alerts.py` checks a signed event across process death and PostgreSQL restore, then verifies private Prometheus scrapes and Alertmanager delivery. See `docs/billing.md` for the isolated fixture.
+- `tests/qualify_billing_alerts.py` checks a signed event across process death and Cellar restart, then verifies private Prometheus scrapes and Alertmanager delivery. See `docs/billing.md` for the isolated fixture.
 
 ## Related documentation
 

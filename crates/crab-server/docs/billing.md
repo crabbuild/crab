@@ -61,28 +61,25 @@ awaiting invoicing and a Stripe request awaiting reconciliation. It shows
 no amount. A reconciled invoice or a confirmed zero-charge month clears
 that period. A deployment-wide collection hold appears separately.
 
-For a new hosted v2 release, start with an empty, dedicated PostgreSQL
-database. The server installs [the billing schema](../src/billing/schema.sql)
-on first startup. Use the same ledger on every replica and restart. The
-unreleased development schemas have no upgrade path.
+Use the same Cellar root on every replica and restart. The first server
+verifies the Stripe account before binding the Billing Cell. A different
+account or incomplete import blocks startup. Keep a separate root and
+secrets for each Stripe test account. Back up the root before accepting
+writes. For an existing pilot, [finish the import](#upgrade-a-pilot-ledger)
+before deploying this server.
 
-Keep sandbox and live
-ledgers separate and retain backups once the service accepts writes. The sandbox qualification uses PostgreSQL 17. Set up a Stripe test
-account and a snapshot webhook destination
-for `/api/billing/stripe/webhook`. Use a separate database and secrets for
-each Stripe test account. Configure the Stripe Customer Portal for test mode.
+Configure Stripe Customer Portal for test mode and a snapshot webhook
+destination for `/api/billing/stripe/webhook`.
 
 ```toml
 [billing]
-database_url_file = "/run/secrets/crab-billing/database-url"
 stripe_key_file = "/run/secrets/crab-billing/stripe-key"
 stripe_webhook_secret_file = "/run/secrets/crab-billing/webhook-secret"
 stripe_account = "acct_REPLACE_ME"
 public_url = "http://localhost:8788"
 ```
 
-Use a PostgreSQL URL with verified TLS for remote database connections and
-an HTTPS public URL for remote browser deployments. For a local Stripe CLI
+Use an HTTPS public URL for remote browser deployments. For a local Stripe CLI
 forwarder, use its webhook signing secret and target the local listener
 without `--live`. Keep credentials out of logs, shell arguments and Git.
 The server checks the configured Stripe account before making payment requests
@@ -244,8 +241,8 @@ reconcile concurrent checkpoint transitions and project the retained objects.
 
 The billing worker also builds an initial Git, Xet and LFS object inventory
 for enrolled repositories. It records the current committed view and each
-retained checkpoint from one root. PostgreSQL tracks the baseline and the
-next source to scan. Cellar preserves the original refs, staged observations,
+retained checkpoint from one root. The Billing Cell tracks the baseline and
+next source to scan. It preserves the original refs, staged observations,
 and the interval during which each physical object was retained.
 
 It uses the Repository Cell's publication sequence only
@@ -832,15 +829,13 @@ Back up the Cellar root alongside the billing database.
 1. Pause collection on the running deployment and keep a read-only copy of
    the original ledger for comparison. Record the Stripe account and the
    latest durable capture and invoice positions before restoring.
-2. Isolate both stores from writers. Verify the Stripe account and restore
-   the matching Cellar root and PostgreSQL capture database. Preserve the
-   latest Cellar receipts when testing a PostgreSQL-only restore. After
-   import, only the Cellar hold controls collection. Use a recovery point
-   taken with collection paused and keep the old deployment offline.
+2. Stop all writers. Verify the Stripe account and restore the complete
+   Cellar root from a point taken with collection paused. Keep the old
+   deployment offline. Preserve the corresponding provider object versions.
 3. Compare the restored payer/customer bindings, period intents, journal,
    invoices, payment attempts, credits, refunds, and disputes with the
    original ledger and Stripe. Check Stripe for the stable intent even when
-   the restored database has no local draft or issued invoice. Resolve each
+   the restored ledger has no local draft or issued invoice. Resolve each
    ambiguous attempt and any missing usage coverage with independent evidence.
 4. Verify collection is paused through private management after bringing up
    the restored workers. Replay native sources and check that usage and
@@ -865,11 +860,9 @@ stays paused. After resume, collection can finish the same draft. A
 disappearing, replaced, or changed recovered item holds collection for
 review. Resolve missing periods and ambiguous Stripe evidence before resuming.
 
-Run the ledger backup fixtures with PostgreSQL client tools
-(`pg_dump` and `pg_restore`) and a disposable database role with `CREATEDB`.
-Each fixture takes a backup before any Stripe invoice mutation and restores
-the SQL capture database on the same PostgreSQL 17 instance while retaining
-the Billing Cell and its newer Stripe receipts.
+The recovery fixtures snapshot the development Cellar object bucket
+before any Stripe invoice mutation. A fresh node opens the saved bucket
+without access to the original node's local state or newer Stripe receipts.
 The paid fixture recovers the original $39.00 sandbox invoice and $1.00
 credit.
 
@@ -917,16 +910,14 @@ quarantined source certificates.
 
 ### Rehearse alert delivery across ledger restore
 
-Use an isolated host with Docker, PostgreSQL 17's `postgres:17-alpine`
-image, RustFS with the `server` subcommand, AWS CLI, OpenSSL with Ed25519,
+Use an isolated host with RustFS with the `server` subcommand, AWS CLI, OpenSSL with Ed25519,
 Prometheus and Alertmanager on PATH. Build Crab with `GIT_SHA` set to the
 checked-out commit. Follow the [Helm rule test](../deploy/helm/crab-server/README.md#install-baseline-alert-rules)
 to produce `billing.rules.yaml` for release `billing` in `billing-test`.
 
 Set `CRAB_BILLING_TEST_ACCOUNT` and provide `stripe-key` in
 `CRAB_BILLING_TEST_SECRETS`. The server verifies the Stripe test account.
-The drill generates its own signing key and starts a disposable PostgreSQL
-container. Use a fresh output directory on the workspace volume.
+The drill generates its own signing key. Use a fresh output directory on the workspace volume.
 
 ```sh
 python3 crates/crab-server/tests/qualify_billing_alerts.py \
@@ -934,14 +925,13 @@ python3 crates/crab-server/tests/qualify_billing_alerts.py \
   --rules "$evidence/billing.rules.yaml" --artifacts "$evidence/alert-restore"
 ```
 
-The drill pauses collection through management, submits a locally signed
-Checkout event for an unrelated session and kills the server after HTTP 204.
-It restores a PostgreSQL backup into a second database, checks the hold and
-empties the restored SQL webhook table. The server must reject a conflicting
+The drill pauses collection, sends signed Checkout events for an unrelated
+session and kills the server after HTTP 204. Workers stay offline for just
+over 15 minutes so the actual receipt times cross the backlog threshold.
+After restart the hold must persist. The server must reject a conflicting
 object for the original event ID and accept an identical redelivery.
 
-The fixture also imports a 20-minute-old pending event with a seven-minute
-retry delay before the crash. Prometheus scrapes the restarted server over mutual TLS
+Prometheus scrapes the restarted server over mutual TLS
 with a separate client identity. After the chart's five-minute hold,
 Alertmanager sends a firing notification to a loopback receiver. The worker
 then drains the event.
@@ -951,18 +941,30 @@ matching resolved notification before collection resumes. Keep `result.json`
 with the build and rendered rules. Repeat the exercise through the target
 cluster's discovery, ingress, real test webhook and on-call route before cutover.
 
-## Stage the billing ledger in Cellar
+## Upgrade a pilot ledger
 
-Keep PostgreSQL configured and back up both stores together. The
-[Billing Cell](../src/cells/billing/mod.rs) checks its Stripe merchant on
-startup and skips completed imports. PostgreSQL still coordinates repository
-baselines, ownership changes and the catalog cursor.
-Activation, provisional estimates and storage reviews still use that metadata.
-The database retains a payer row for repository foreign keys. Read checkout
-consent, activation and cancellation dates from Cellar. A successful Stripe
-confirmation retires the refresh request and queues activation atomically.
+Fresh deployments skip this step. For a pilot with PostgreSQL capture data,
+use the transitional server at revision `6aa0f6a076e` before starting the
+Cellar-only server. Keep its binary and matching configuration with the
+backup. The current server has no PostgreSQL client.
 
-Cellar now stores [Git publication evidence](../src/cells/billing/publication.rs),
+1. Pause collection and verify the hold. Drain writes, stop every old worker
+   and take a consistent backup of the Cellar root and PostgreSQL database.
+2. With traffic isolated, start one transitional server against that pair
+   using the existing `database_url_file` and Stripe settings. Its startup
+   imports missing records, including partial baselines and pending transfers.
+   If interrupted, restart that build with the same inputs. Never replace
+   newer receipts with a stale snapshot.
+3. Verify startup, the collection hold, balances, ownership epochs and pending
+   invoices against the saved positions. Stop the transitional server.
+4. Remove `database_url_file` from the configuration and `database-url`
+   from the mounted Secret. Start one current server on the same root.
+   Check the hold again and reconcile pending Stripe operations before
+   resuming collection and traffic. Keep the backup offline.
+
+## Billing Cell ownership
+
+Cellar stores [Git publication evidence](../src/cells/billing/publication.rs),
 [checkpoint transitions](../src/cells/billing/roots.rs),
 [history retirement jobs and sweep fences](../src/cells/billing/history.rs),
 [Git, LFS and Xet inventory](../src/cells/billing/payload.rs) and
@@ -971,25 +973,13 @@ its ref changes and object intervals together. Recovery can retry that step
 after losing an acknowledgement. A missing provider observation prevents
 certification.
 
-Drain all older servers before the first start. Startup imports egress limits,
-spent windows, upload policies, multipart sessions, reservations, recovery
-receipts, checkout attempts, deployment approvals, service dates, invoice
-operations and signed webhook receipts in pages of 128. The meter import
-includes the collection hold, deliveries, storage observations, retention
-intervals, reviews, certificates, seals, payments, credits and disputes.
-It also copies storage limits, distinct claims, pending deletion marks, LFS
-grace deadlines, transfer fences, lifecycle events, catalog cursors and
-interrupted history sweeps. A sweep keeps its original grace period and
-retry deadline. A worker must resolve pending deletion claims before
-releasing its recorded fence.
-Startup checks each imported balance against the sum of its distinct keys.
-Activation evidence is copied one receipt at a time. Keep the old writers
-offline. An interrupted copy restarts on the next launch.
-
 [Lifecycle capture](../src/billing/lifecycle.rs) reads up to 64 audit
 entries per page. Cellar commits the events, cursor and observation time
 together. Inventory workers replay missed pages from Cellar in cursor order.
-The PostgreSQL baseline rows still serialize retirement with new captures.
+A [header](../src/cells/billing/inventory.rs) binds both baselines to one
+repository, ownership epoch and placement generation. Advancing the catalog
+projection retires the outgoing header in the same transaction. Late capture
+pages must match the retirement event.
 Large publications stage reservation pages below the 4 MiB request limit.
 One decision applies all claims and LFS grace updates under the current
 quota and custody fence. Rejected quota checks discard the staged pages.
@@ -1001,8 +991,7 @@ before catalog publication. Verified receiver inventory permits release of
 the sender’s claims. Recovery of a rejected transfer requires proof that the
 catalog write can no longer succeed.
 
-[Storage approvals](../src/cells/billing/review.rs) are imported one
-manifest at a time. Cellar assigns a writer to each due month and retries
+[Storage approvals](../src/cells/billing/review.rs) bind one manifest at a time. Cellar assigns a writer to each due month and retries
 after one minute. A replacement must identify the same pending approval
 whose clocks failed verification. The worker checks asset and Git evidence
 against the inventory snapshot. Cellar commits both payers’ transfer time,
@@ -1014,19 +1003,14 @@ retries after one minute. Duplicate events preserve the original deadline.
 
 The [checkout worker](../src/billing/checkout.rs) uses Cellar for the owner,
 customer, consent attempt, session and retry deadline. A completed setup
-updates the SQL account for activation. If the worker stops after saving
-confirmation, the next reconciliation retries that update without changing
-the Stripe payment method again. An expired session requires fresh consent.
+queues activation in the same transaction. An expired session requires fresh consent.
 
 The [activation worker](../src/billing/activation.rs) reads approvals and
 claims eligible payers in Cellar. The [Billing Cell](../src/cells/billing/service.rs)
 stores the activation evidence, cancellation cutoff and export deadline.
-Repository access checks use those dates. Usage queries still read a copy
-in PostgreSQL. A pending update survives restart and the worker retries it
-before processing new enrollments. Repeating cancellation preserves both dates.
+Repository access and usage queries use those dates. Repeating
+cancellation preserves both dates.
 
-PostgreSQL backups alone cannot restore this state. Restore the Cellar root
-with the database. Never roll back to a worker that reads the SQL queue.
 Period close saves certified quantities and the seal in Cellar. The
 [issuer](../src/billing/collection.rs) checks sealed usage, request digests,
 original attempt times and recovered line IDs in Cellar before dispatch.
@@ -1037,52 +1021,16 @@ A successful invoice binding clears the alert for that period.
 credit notes, refund links and dispute balances. The owner sees standalone
 refunds net of any amount already represented by an active credit note.
 
-Use the private management listener to stage one consistent snapshot.
-Staging replaces the previous snapshot after verification, including its
-historical Stripe evidence. Never stage a restored or older database over
-the recovery copy.
-
-1. Record the current collection status. Pause collection and wait for the
-   acknowledgment. Leave any existing operator hold in place.
-2. Run the copy from a host with the server configuration and management
-   client identity.
-
-   ```sh
-   crab-server --config server.toml billing stage-cellar
-   ```
-
-3. Check the returned generation, table count, row count, parts, bytes and
-   digest. The [importer](../src/billing/migration.rs) streams all 50 tables
-   in primary-key order under repeatable read. It verifies each page from
-   Cellar before publication. On interruption, run the command again.
-   A retry starts a fresh generation. Identical source rows yield the same
-   digest. The client timeout is one hour.
-4. Resume collection only if this procedure established the hold and the
-   evidence agrees. A collection hold allows usage and payment updates.
-   Writes after the PostgreSQL snapshot require another copy.
-
-Each page holds up to 128 parts and 512 KiB before request encoding.
-Budget one Cell mutation and one verification read per page, plus generation
-management and cleanup in batches of 128 parts. Allow room for both generations
-and interrupted attempts. Replica and checkpoint traffic depends on the
-Cellar storage backend. Staging does not switch database authority.
-
 ## Compare capacity reservations with Cellar
 
-The capacity batch worker runs only in tests.
-The comparison creates synthetic payers and
-uses a disposable PostgreSQL 17 container and a local Cellar node with object
-durability. It needs Docker and the embedded UI build. It uses no Stripe account.
+The benchmark creates synthetic payers on a local Cellar node with object
+durability. Build the embedded UI first. No Stripe account is needed.
 
 Run from the repository root.
 
 ```sh
 python3 crates/crab-server/tests/qualify_billing_capacity.py
 ```
-
-To measure the same six workloads without Docker or a database URL, run
-`python3 crates/crab-server/tests/qualify_billing_capacity.py --cellar-only`.
-This reports Cellar medians without making a PostgreSQL parity claim.
 
 To measure physical reservations through the Cellar client, run this
 separate benchmark. It keeps each batch in the same payer and checks the
@@ -1097,18 +1045,16 @@ cargo test --release --locked -p crab-server --lib \
 To compare a change with an earlier Cellar build, save the earlier
 `crab-server` release library test executable outside the build cache before
 recompiling. Pass its path with `--baseline`. The runner alternates the two
-builds within each profile and round, with a fresh PostgreSQL container per
+builds within each profile and round, with a fresh local bucket per
 run. A qualifying concurrent configuration must also match or improve the
 earlier build's throughput and p99 for all six workloads.
 
 Each row measures 512 operations after 32 warmups. Egress reserves 8 MiB.
 An upload reserves 2 GiB, shrinks to 16 MiB and releases the ticket.
 These are capacity decisions. The benchmark transfers no payload data.
-The runner rotates three configurations through three rounds. Each comparison
-uses a new database and pairs Cellar with PostgreSQL. It records host load
-at the start of each run where available. Raw latencies are in microseconds.
-To pass, one concurrent configuration must match or improve throughput and
-p50, p95 and p99 latency in every workload using the three-run medians.
+The runner rotates three configurations through three rounds. It records
+host load where available and reports three-run medians. Latencies are in
+microseconds.
 
 | Configuration | In-flight groups | WAL truncation threshold |
 | --- | ---: | ---: |
@@ -1196,15 +1142,13 @@ billing fixtures. Keep the existing ledger until those checks pass.
 
 ## Verify against Stripe test mode
 
-The full server tests use a disposable PostgreSQL database, a test API key and a
-Stripe test account ID. Build the embedded UI and make `agent-browser`
+The full server tests use a Stripe test account. Build the embedded UI and make `agent-browser`
 available for the owner Billing and Plan smoke check. Give
 `CRAB_BILLING_TEST_SECRETS` the directory of
-`database-url`, `stripe-key` and `webhook-secret` files. Set
+`stripe-key` and `webhook-secret` files. Set
 `CRAB_BILLING_TEST_ACCOUNT` to the account ID. Keep all files private.
 
-To exercise checkout and invoice issuance without a database URL, provide
-only the Stripe files and account ID. Use an isolated sandbox. This test
+Use an isolated sandbox. The following test
 creates a customer, completes hosted checkout, drops the draft response and
 pays the recovered invoice. It replays collection and checks that the
 customer has exactly one invoice. The fixture supplies a completed service
@@ -1215,7 +1159,7 @@ cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only \
   -E 'test(cellar_checkout_confirms_consent_without_postgres)'
 ```
 
-Run the full server tests with all three files.
+Use the same credentials for the other server tests.
 
 ```sh
 cargo nextest run -p crab-server --lib --locked --run-ignored ignored-only --test-threads 1 \
@@ -1362,7 +1306,7 @@ A separate sandbox fixture verifies that an expired journaled draft request with
 a matching Stripe invoice stays on hold.
 
 The invoice fixture also repairs a Git publication
-on an in-memory object store, verifies that PostgreSQL holds the prepared
+on an in-memory object store, verifies that Cellar holds the prepared
 checkpoint and ref frontier, and replays the committed activation after
 removing the provider records.
 
@@ -1391,7 +1335,7 @@ authenticated owner invoice API.
 
 ### Verify billing on AWS S3
 
-Run this qualification with the same disposable PostgreSQL and Stripe test
+Run this qualification with the same Stripe test
 configuration and an authenticated AWS profile. Store the evidence on the
 mounted workspace volume.
 

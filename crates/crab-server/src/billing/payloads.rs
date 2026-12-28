@@ -421,6 +421,7 @@ impl Billing {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn publish_payload(
         &self,
         baseline: Uuid,

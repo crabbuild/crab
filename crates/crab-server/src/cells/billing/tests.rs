@@ -1,8 +1,6 @@
 use super::{uploads::Ticket, *};
 use crate::cells::{Address, MutationIdentity, runtime::TestRuntime, unix_now_ms};
 use futures_util::{StreamExt as _, stream};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
-use sqlx_postgres::{PgPool, PgPoolOptions};
 use std::time::{Duration, Instant};
 
 fn identity() -> MutationIdentity {
@@ -316,110 +314,57 @@ async fn restart_preserves_upload_custody_and_original_receipts() {
     .unwrap();
 }
 
-#[derive(Clone, Copy)]
-enum Ledger<'a> {
-    Postgres(&'a PgPool),
-    Cellar(&'a batch::Reservations),
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Work {
     Egress,
     Upload,
 }
 
-impl Ledger<'_> {
-    async fn run(self, work: Work, payer: Uuid) {
+impl batch::Reservations {
+    async fn run_work(&self, work: Work, payer: Uuid) {
         match work {
             Work::Egress => {
                 let bytes = 8 * 1024 * 1024;
-                let (granted, micros) = match self {
-                    Self::Postgres(pool) => query_as::<_, (Option<i32>, i64)>(
-                        "SELECT granted, valid_micros FROM crab_billing_reserve_egress($1,$2,$3)",
-                    )
-                    .bind(payer)
-                    .bind(bytes)
-                    .bind(i64::MAX)
-                    .fetch_one(pool)
+                let grant = self
+                    .command::<ReserveEgress>(identity(), (payer, bytes, i64::MAX))
                     .await
-                    .unwrap(),
-                    Self::Cellar(client) => {
-                        let grant = client
-                            .command::<ReserveEgress>(identity(), (payer, bytes, i64::MAX))
-                            .await
-                            .unwrap()
-                            .output
-                            .unwrap();
-                        (grant.bytes, grant.valid_micros)
-                    }
-                };
-                assert_eq!(granted, Some(bytes));
-                assert!((1..=1_000_000).contains(&micros));
+                    .unwrap()
+                    .output
+                    .unwrap();
+                assert_eq!(grant.bytes, Some(bytes));
+                assert!((1..=1_000_000).contains(&grant.valid_micros));
             }
             Work::Upload => {
                 let writer = ticket(payer);
                 let initial = 2_i64 << 30;
                 let final_size = 16_i64 << 20;
-                match self {
-                    Self::Postgres(pool) => {
-                        for (bytes, resize) in [(initial, false), (final_size, true)] {
-                            let accepted: Option<bool> = query_scalar(
-                                "SELECT crab_billing_reserve_upload($1,$2,$3,$4,$5,$6)",
-                            )
-                            .bind(payer)
-                            .bind(writer.repository)
-                            .bind(writer.worker)
-                            .bind(writer.attempt)
-                            .bind(bytes)
-                            .bind(resize)
-                            .fetch_one(pool)
-                            .await
-                            .unwrap();
-                            assert_eq!(accepted, Some(true));
-                        }
-                        let deleted = query(
-                            "DELETE FROM crab_billing_uploads
-                             WHERE attempt=$1 AND multipart IS NULL",
-                        )
-                        .bind(writer.attempt)
-                        .execute(pool)
+                assert_eq!(
+                    self.command::<Reserve>(identity(), (writer, initial))
                         .await
-                        .unwrap();
-                        assert_eq!(deleted.rows_affected(), 1);
-                    }
-                    Self::Cellar(client) => {
-                        assert_eq!(
-                            client
-                                .command::<Reserve>(identity(), (writer, initial))
-                                .await
-                                .unwrap()
-                                .output,
-                            Some(true)
-                        );
-                        assert!(
-                            client
-                                .command::<Resize>(identity(), (writer, final_size))
-                                .await
-                                .unwrap()
-                                .output
-                        );
-                        assert!(
-                            client
-                                .command::<Release>(identity(), writer)
-                                .await
-                                .unwrap()
-                                .output
-                        );
-                    }
-                }
+                        .unwrap()
+                        .output,
+                    Some(true)
+                );
+                assert!(
+                    self.command::<Resize>(identity(), (writer, final_size))
+                        .await
+                        .unwrap()
+                        .output
+                );
+                assert!(
+                    self.command::<Release>(identity(), writer)
+                        .await
+                        .unwrap()
+                        .output
+                );
             }
         }
     }
 
-    async fn measure(self, work: Work, payers: &[Uuid], clients: usize) {
+    async fn measure(&self, work: Work, payers: &[Uuid], clients: usize) {
         let sample = |i: usize| async move {
             let start = Instant::now();
-            self.run(work, payers[i % payers.len()]).await;
+            self.run_work(work, payers[i % payers.len()]).await;
             start.elapsed()
         };
         let _ = stream::iter(0..32)
@@ -436,12 +381,8 @@ impl Ledger<'_> {
         let throughput = latency.len() as f64 / start.elapsed().as_secs_f64();
         latency.sort_unstable();
         let percentile = |p: usize| latency[(latency.len() * p).div_ceil(100) - 1].as_micros();
-        let backend = match self {
-            Self::Postgres(_) => "postgres",
-            Self::Cellar(_) => "cellar",
-        };
         println!(
-            "{backend} {work:?} payers={} clients={clients} ops/s={throughput:.1} p50_us={} p95_us={} p99_us={}",
+            "cellar {work:?} payers={} clients={clients} ops/s={throughput:.1} p50_us={} p95_us={} p99_us={}",
             payers.len(),
             percentile(50),
             percentile(95),
@@ -458,40 +399,25 @@ const LONG_WAL: u32 = 2_048;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "capacity benchmark, run with qualify_billing_capacity.py"]
 async fn serial_capacity() {
-    compare_capacity_ledgers(1, SHORT_WAL).await;
+    measure_capacity(1, SHORT_WAL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "capacity benchmark, run with qualify_billing_capacity.py"]
 async fn concurrent_capacity() {
-    compare_capacity_ledgers(2, SHORT_WAL).await;
+    measure_capacity(2, SHORT_WAL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "capacity benchmark, run with qualify_billing_capacity.py"]
 async fn concurrent_capacity_longer_wal() {
-    compare_capacity_ledgers(2, LONG_WAL).await;
+    measure_capacity(2, LONG_WAL).await;
 }
 
-async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
+async fn measure_capacity(depth: usize, truncate_pages: u32) {
     use crate::cells::runtime;
     use cellule::sdk::ShutdownMode;
 
-    let pool = if let Some(file) = std::env::var_os("CRAB_BILLING_BENCH_DATABASE_FILE") {
-        let url = std::fs::read_to_string(file).unwrap();
-        let parsed = url::Url::parse(url.trim()).unwrap();
-        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
-        assert_eq!(parsed.path(), "/crab_capacity_benchmark");
-        Some(
-            PgPoolOptions::new()
-                .max_connections(8)
-                .connect(url.trim())
-                .await
-                .unwrap(),
-        )
-    } else {
-        None
-    };
     let dir = tempfile::TempDir::new().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let runtime = runtime::start_test_node(
@@ -508,34 +434,6 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
     let target = Address::Billing;
     client.initialize(target).await.unwrap();
     for &payer in &payers {
-        if let Some(pool) = &pool {
-            query(
-                "INSERT INTO crab_billing_accounts
-                (organization,authorizing_actor,setup_attempt,created_at,plan_revision)
-             VALUES($1,$2,$3,0,1)",
-            )
-            .bind(payer)
-            .bind(Uuid::now_v7())
-            .bind(Uuid::now_v7())
-            .execute(pool)
-            .await
-            .unwrap();
-            query("INSERT INTO crab_billing_egress(organization,bytes_per_second) VALUES($1,$2)")
-                .bind(payer)
-                .bind(i64::MAX)
-                .execute(pool)
-                .await
-                .unwrap();
-            query(
-                "INSERT INTO crab_billing_upload_limits(organization,max_concurrent,staging_bytes)
-             VALUES($1,8,$2)",
-            )
-            .bind(payer)
-            .bind(16_i64 << 30)
-            .execute(pool)
-            .await
-            .unwrap();
-        }
         client
             .command::<SetEgress>(target, identity(), (payer, i64::MAX))
             .await
@@ -547,15 +445,8 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
     }
     for work in [Work::Egress, Work::Upload] {
         for (limit, clients) in [(1, 1), (1, 8), (8, 8)] {
-            if let Some(pool) = &pool {
-                Ledger::Postgres(pool)
-                    .measure(work, &payers[..limit], clients)
-                    .await;
-            }
             let queue = batch::Reservations::with_depth(client.clone(), depth);
-            Ledger::Cellar(&queue)
-                .measure(work, &payers[..limit], clients)
-                .await;
+            queue.measure(work, &payers[..limit], clients).await;
             let mut stats = queue.finish().await.unwrap();
             let steps = if matches!(work, Work::Upload) { 3 } else { 1 };
             assert_eq!(stats.requests, (512 + 32) * steps);
@@ -581,20 +472,8 @@ async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
             .unwrap()
             .output;
         assert_eq!((status.active, status.reserved), (0, 0));
-        if let Some(pool) = &pool {
-            let pending: i64 =
-                query_scalar("SELECT count(*) FROM crab_billing_uploads WHERE organization=$1")
-                    .bind(payer)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            assert_eq!(pending, 0);
-        }
     }
     runtime::finish_shutdown(runtime.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
-    if let Some(pool) = pool {
-        pool.close().await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

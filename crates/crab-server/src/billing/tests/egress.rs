@@ -7,7 +7,7 @@ use crate::tests::{http::organizations, s3};
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_delivery() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -73,8 +73,7 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
             .is_success()
     );
 
-    // This independent instance opens its own PostgreSQL connections after the
-    // limit is set. A process-local permit would give each pool a fresh window.
+    // A process-local permit would give each worker a fresh window.
     let second = Arc::new(
         super::super::Billing::open(&restoration::billing_config(), billing.cells.clone())
             .await
@@ -186,25 +185,19 @@ async fn shared_egress_paces_http_and_catalog_across_pools_but_charges_only_deli
     })
     .await
     .unwrap();
-    second.pool.close().await;
     drop(repo);
     harness.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
     let payer = Uuid::now_v7();
     let peer = Uuid::now_v7();
     for org in [payer, peer] {
-        query("INSERT INTO crab_billing_accounts
-              (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at)
-               VALUES ($1,$2,$3,$4,1,true,$4)")
-            .bind(org).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(now()-60)
-            .execute(&billing.pool).await.unwrap();
-        billing.seed_service(org).await;
+        billing.fixture_active(org, now() - 60).await;
     }
     let target = |organization| Delivery {
         organization,
@@ -222,9 +215,7 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
     )
     .await
     .unwrap();
-    query("UPDATE crab_billing_accounts SET cancellation_at=$2,export_ends_at=$3 WHERE organization=$1")
-        .bind(payer).bind(cutoff).bind(cutoff+4).execute(&billing.pool).await.unwrap();
-    billing.seed_service(payer).await;
+    billing.fixture_deadlines(payer, cutoff, cutoff + 4).await;
     let mut response = billing
         .observe(
             target(payer),
@@ -246,8 +237,9 @@ async fn a_queued_grant_cannot_cross_the_paid_or_export_cutoff() {
         }
         tokio::select! {
             _ = &mut first => panic!("unreserved bytes left the payer"),
-            slept = query("SELECT pg_sleep(GREATEST(0, $1::bigint - EXTRACT(epoch FROM clock_timestamp()) + 0.05))")
-                .bind(cutoff).execute(&billing.pool) => { slept.unwrap(); }
+            () = tokio::time::sleep(std::time::Duration::from_millis(
+                u64::try_from((i128::from(cutoff)*1000-OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000+50).max(0)).unwrap()
+            )) => {}
         }
         first.await.unwrap().unwrap().to_vec()
     };

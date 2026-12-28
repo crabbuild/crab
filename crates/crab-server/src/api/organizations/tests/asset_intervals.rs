@@ -1,10 +1,9 @@
+use crate::cells::billing::inventory::{Find, Range};
 use crate::cells::billing::payload::View;
 use axum::http::header;
 use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx_core::query_as::query_as;
-use sqlx_postgres::PgPool;
 use uuid::Uuid;
 
 use crate::{repository::Repository, tests::http::Harness};
@@ -12,18 +11,18 @@ use crate::{repository::Repository, tests::http::Harness};
 pub(super) async fn verify_checkpoint_replay(
     billing: &crate::billing::Billing,
     repository: &Repository,
-    pool: &PgPool,
 ) {
-    let (baseline, initial, current, step, digest): (Uuid, i64, i64, i64, String) = query_as(
-        "SELECT id, source_sequence, projected_sequence, projected_step, projected_root_digest
-         FROM crab_billing_payload_baselines
-         WHERE repository = $1 AND ownership_epoch = $2 AND retirement_event IS NULL",
-    )
-    .bind(repository.id)
-    .bind(i64::from(repository.ownership_epoch))
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let header = billing.fixture_header(Find::Live(repository.id)).await;
+    assert_eq!(header.scope.epoch, i64::from(repository.ownership_epoch));
+    let git = header.git.unwrap();
+    let position = git.projected.unwrap();
+    let (baseline, initial, current, step, digest) = (
+        git.id,
+        git.sequence,
+        position.sequence,
+        position.step,
+        position.digest,
+    );
     let rows = billing
         .payload_steps(baseline)
         .await
@@ -514,16 +513,14 @@ pub(super) async fn verify_payload_intervals(
     repository: &Repository,
     original: &[u8; 32],
     replacement: &[u8],
-    pool: &PgPool,
 ) {
-    let (baseline, cursor): (Uuid, i64) = query_as(
-        "SELECT id, projected_sequence FROM crab_billing_payload_baselines
-         WHERE repository = $1 AND source_sequence = 1",
-    )
-    .bind(repository.id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let git = billing
+        .fixture_header(Find::Live(repository.id))
+        .await
+        .git
+        .unwrap();
+    assert_eq!(git.sequence, 1);
+    let (baseline, cursor) = (git.id, git.projected.unwrap().sequence);
     assert_eq!(cursor, 3);
     let oid = Sha256::digest(replacement).into();
     let key = |oid| {
@@ -547,7 +544,6 @@ pub(super) async fn verify_restoration(
     repository: &Repository,
     owner: &str,
     asset_baseline: Uuid,
-    pool: &PgPool,
 ) {
     use crab_metadata::capsule_protocol::{CapsuleRefHead, RootRecord, load_root};
 
@@ -560,15 +556,12 @@ pub(super) async fn verify_restoration(
     let id = repository.id;
     let organization = repository.owning_organization().unwrap();
     let epoch = i64::from(repository.ownership_epoch);
-    let (payload_baseline, sequence, root): (Uuid, i64, Vec<u8>) = query_as(
-        "SELECT id,source_sequence,root_record FROM crab_billing_payload_baselines
-         WHERE repository=$1 AND ownership_epoch=$2 AND completed_at IS NOT NULL",
-    )
-    .bind(id)
-    .bind(epoch)
-    .fetch_one(pool)
-    .await
-    .unwrap();
+    let git = billing.fixture_header(Find::Live(id)).await;
+    assert_eq!(git.scope.epoch, epoch);
+    let git = git.git.unwrap();
+    assert!(git.completed.is_some());
+    let root = billing.root_bytes(id, &git.root, git.size).await.unwrap();
+    let (payload_baseline, sequence) = (git.id, git.sequence);
     let committed_head = billing
         .payload_heads(payload_baseline, crate::cells::billing::payload::INITIAL)
         .await
@@ -678,20 +671,15 @@ pub(super) async fn verify_restoration(
         ("restored", restored_epoch)
     );
     assert!(restored_event.revision > deleted.revision);
-    for (source, initial) in [
-        (
-            "SELECT id, ownership_epoch, retirement_event FROM crab_billing_asset_baselines
-          WHERE repository = $1 AND completed_at IS NOT NULL ORDER BY ownership_epoch",
-            asset_baseline,
-        ),
-        (
-            "SELECT id, ownership_epoch, retirement_event FROM crab_billing_payload_baselines
-          WHERE repository = $1 AND completed_at IS NOT NULL ORDER BY ownership_epoch",
-            payload_baseline,
-        ),
-    ] {
-        let records: Vec<(Uuid, i64, Option<Uuid>)> =
-            query_as(source).bind(id).fetch_all(pool).await.unwrap();
+    let inventory = billing.inventories(Range::Repository(id)).await.unwrap();
+    for (is_asset, initial) in [(true, asset_baseline), (false, payload_baseline)] {
+        let records = inventory
+            .iter()
+            .filter_map(|h| {
+                let (g, a) = h.complete()?;
+                Some((if is_asset { a.id } else { g.id }, h.scope.epoch, h.retired))
+            })
+            .collect::<Vec<_>>();
         let [retired, active] = records.as_slice() else {
             panic!("expected separate retired and restored baselines: {records:?}");
         };

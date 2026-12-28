@@ -1,16 +1,8 @@
 use crate::cells::billing::service::{self, Account};
 use crate::cells::{Address, CellClient, MutationIdentity, application::Mutation};
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use sqlx_core::{
-    self as sqlx,
-    from_row::FromRow,
-    migrate::{Migration, MigrationType, Migrator},
-    row::Row,
-    sql_str::SqlStr,
-};
-use sqlx_postgres::{PgPool, PgPoolOptions, PgRow};
 use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
@@ -38,7 +30,6 @@ mod inventory;
 mod invoicing;
 mod lfs;
 mod lifecycle;
-mod migration;
 mod observability;
 mod payload_projection;
 mod payloads;
@@ -66,7 +57,6 @@ pub(crate) const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BillingConfig {
-    pub database_url_file: PathBuf,
     pub stripe_key_file: PathBuf,
     pub stripe_webhook_secret_file: PathBuf,
     pub stripe_account: String,
@@ -79,12 +69,6 @@ pub(crate) enum Error {
     Config(&'static str),
     #[error("could not read billing secret file")]
     Secret(#[source] std::io::Error),
-    #[error("billing storage unavailable")]
-    Database(#[from] sqlx::error::Error),
-    #[error("invalid billing meter import")]
-    MeterImport(#[source] serde_json::Error),
-    #[error("could not initialize billing storage")]
-    Schema(#[from] sqlx::migrate::MigrateError),
     #[error("could not read native billing evidence")]
     NativeEvidence(#[from] crate::cells::Error),
     #[error("could not verify the catalog placement for billing evidence")]
@@ -160,7 +144,6 @@ impl Error {
 
 pub(crate) struct Billing {
     worker: Uuid,
-    pool: PgPool,
     cells: std::sync::Arc<crate::cells::CellClient>,
     stripe: Stripe,
     public_url: Url,
@@ -315,7 +298,7 @@ impl Billing {
         {
             return Err(Error::Config("billing public URL must be an origin"));
         }
-        use crate::cells::billing::payments::{BindMerchant, Startup};
+        use crate::cells::billing::payments::{Provision, Startup};
         cells.initialize(Address::Billing).await?;
         let merchant = cells
             .query::<Startup>(Address::Billing, None, ())
@@ -329,72 +312,30 @@ impl Billing {
                 "billing Cell belongs to another Stripe account",
             ));
         }
-        let database_url = secret(&config.database_url_file).await?;
+        if merchant.as_ref().is_some_and(|m| !m.ready) {
+            return Err(Error::Config(
+                "finish the billing inventory import before starting this server",
+            ));
+        }
         let stripe = Stripe::new(
             secret(&config.stripe_key_file).await?,
             secret(&config.stripe_webhook_secret_file).await?,
             config.stripe_account.clone(),
         )?;
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect(&database_url)
-            .await?;
-        Migrator {
-            migrations: vec![Migration::new(
-                1,
-                "managed billing".into(),
-                MigrationType::Simple,
-                SqlStr::from_static(include_str!("schema.sql")),
-                false,
-            )]
-            .into(),
-            ..Migrator::DEFAULT
-        }
-        .run(&pool)
-        .await?;
-        let existing: Option<String> =
-            sqlx::query_scalar::query_scalar("SELECT stripe_account FROM crab_billing_merchant")
-                .fetch_optional(&pool)
-                .await?;
-        if existing.is_none() {
-            // Bind the database only after proving a newly configured Stripe
-            // account. A typo must not strand initial provisioning.
+        if merchant.is_none() {
+            // Verify before binding a new Cell. Never mark a partially imported
+            // merchant ready, even when two servers race initial provisioning.
             stripe.verify_account().await?;
-            sqlx::query::query(
-                "INSERT INTO crab_billing_merchant (stripe_account) VALUES ($1)
-                 ON CONFLICT (test_mode) DO NOTHING",
-            )
-            .bind(&config.stripe_account)
-            .execute(&pool)
-            .await?;
-        }
-        let inventory_merchant: String =
-            sqlx::query_scalar::query_scalar("SELECT stripe_account FROM crab_billing_merchant")
-                .fetch_one(&pool)
-                .await?;
-        if inventory_merchant != config.stripe_account {
-            return Err(Error::Config(
-                "billing database belongs to another Stripe account",
-            ));
+            write::<Provision>(&cells, config.stripe_account.clone()).await?;
         }
         let worker = Uuid::now_v7();
         tracing::info!(%worker, "Started managed billing worker");
-        let billing = Self {
+        Ok(Self {
             worker,
-            pool,
             cells,
             stripe,
             public_url: config.public_url.clone(),
-        };
-        // A restart after an interrupted copy resumes at the first unsealed
-        // source. A fully imported Cell needs no write or replay on restart.
-        if !merchant.is_some_and(|m| m.ready) {
-            let bound = write::<BindMerchant>(&billing.cells, inventory_merchant).await?;
-            billing.import_traffic(bound.receipt).await?;
-            billing.import_headers().await?;
-        }
-        Ok(billing)
+        })
     }
 
     async fn payers(&self) -> Result<std::collections::HashSet<Uuid>, Error> {
@@ -627,18 +568,4 @@ async fn secret(path: &PathBuf) -> Result<String, Error> {
 
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
-}
-
-impl FromRow<'_, PgRow> for UsageRow {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            period_start: row.try_get("period_start")?,
-            period_end: row.try_get("period_end")?,
-            active_start: row.try_get("active_start")?,
-            active_end: row.try_get("active_end")?,
-            stored_byte_seconds: row.try_get("stored_byte_seconds")?,
-            downloaded_bytes: row.try_get("downloaded_bytes")?,
-            measured_through: row.try_get("measured_through")?,
-        })
-    }
 }

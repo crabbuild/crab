@@ -708,9 +708,9 @@ Run `promtool test rules billing-alerts.test.yaml registry-alerts.test.yaml` the
 
 ### Configure managed billing in Stripe test mode
 
-Use a dedicated PostgreSQL database, a Stripe test account, and a Secret in
+Use a Stripe test account, and a Secret in
 the Crab release namespace, as described in [the billing setup](../../../docs/billing.md).
-The Secret needs three keys, `database-url`, `stripe-key`, and `webhook-secret`.
+The Secret needs two keys, `stripe-key`, and `webhook-secret`.
 Configure these values when the chart renders `server.toml`:
 
 ```yaml
@@ -727,7 +727,7 @@ With `config.existingConfigMap`, set `billing.existingSecret` and include the
 Use the public application URL for Stripe's `/api/billing/stripe/webhook`
 destination. Apply deployment approval only after qualifying the exact
 storage placement and enabled metering paths. After rotating the billing
-Secret, use the chart's `rolloutToken` to reload the PostgreSQL and Stripe
+Secret, use the chart's `rolloutToken` to reload the Stripe
 clients in the server pods.
 
 ## Restrict network sources

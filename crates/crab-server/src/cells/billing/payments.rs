@@ -31,6 +31,26 @@ impl Read for Startup {
     }
 }
 
+pub(crate) struct Provision;
+
+impl Mutation for Provision {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 86;
+    type Input = String;
+    type Output = ();
+
+    fn execute(ctx: &mut Transaction<'_>, account: String) -> Result<MutationResult<()>> {
+        ctx.query("INSERT INTO billing_import(singleton,merchant,checkout_ready,service_ready,meter_ready,inventory_ready,headers_ready,history_ready,traffic_ready)
+            VALUES(1,?,1,1,1,1,1,1,1) ON CONFLICT(singleton) DO NOTHING",&[Text(account.clone())])?;
+        if !Startup::execute(ctx, ())?.is_some_and(|m| m.ready && m.account == account) {
+            return Err(Error::Invalid(
+                "billing merchant is unready or belongs to another account",
+            ));
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
 pub(crate) struct BindMerchant;
 
 impl Mutation for BindMerchant {
