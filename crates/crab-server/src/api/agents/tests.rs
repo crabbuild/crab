@@ -1941,12 +1941,14 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
             json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
         );
     }
-    assert!(
-        !body["tools"]
+    let preview = prompt == "Update the stylesheet";
+    assert_eq!(
+        body["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["function"]["name"] == "run_command")
+            .any(|t| t["function"]["name"] == "run_command"),
+        preview
     );
     let messages = body["messages"].as_array().unwrap();
     let from_issue = prompt == "Repair the selected issue";
@@ -2002,6 +2004,19 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
         count
     };
     let decision = match count {
+        2 if preview => call("read", "read_workspace", json!({"path":"retired.html"})),
+        4 if preview => {
+            let file: Value =
+                serde_json::from_str(messages[3]["content"].as_str().unwrap()).unwrap();
+            call(
+                "edit",
+                "edit_files",
+                json!({"revision":0,"edits":[
+                    {"path":"app.css","expected":"absent","text":"body { color: green }","delete":false},
+                    {"path":"retired.html","expected":file["version"],"text":"","delete":true}
+                ]}),
+            )
+        }
         2 => call("read", "read_workspace", json!({"path":"asset"})),
         4 => {
             let read = if from_issue {
@@ -2064,6 +2079,7 @@ async fn develop_fixture(
     exec.review_edits = true;
     exec.review_context = true;
     exec.sandbox_catalog = commands.then(|| "a".repeat(64));
+    exec.browser_preview = commands;
     p.execution = Some(exec);
     let model = Router::new().route("/chat/completions", post(development_model));
     let task = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
@@ -2782,6 +2798,70 @@ async fn pi_never_runs_a_command_locally_when_the_execution_host_is_missing() {
     h.close().await;
     cleanup.await.unwrap().unwrap();
     task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_preview_admits_an_unchanged_page_only_from_the_retained_workspace() {
+    let (h, _file, task, cleanup, store) = develop_fixture(true).await;
+    let alice = h.login().await;
+    let repo = h.server.repositories.values()[0].clone();
+    let history = git::history_with_entries(&[
+        ("retired.html", 0o100644, b"Old page"),
+        (
+            "page.htm",
+            0o100644,
+            b"<link rel=stylesheet href=app.css><p>Original page</p>",
+        ),
+        ("link.html", 0o120000, b"page.htm"),
+        ("private.html", 0o100644, b"API_KEY = 'example-only'"),
+    ]);
+    let head = publish_history(&repo, history).await;
+    let input = json!({"request_id":Uuid::now_v7(),"mode":"develop","profile":"team",
+        "branch":"refs/heads/main","expected_head":head,"prompt":"Update the stylesheet"});
+    let path = submit(&h, &alice, input).await;
+    let _ = stream(&h, &alice, &path, 0).await;
+    let review = h.json(&format!("{path}/changes"), &alice).await;
+    assert_eq!(review["browser_preview"], true);
+    assert_eq!(review["workspace_revision"], 1);
+    publish_history(
+        &repo,
+        git::history_with_entries(&[("later.html", 0o100644, b"New tip")]),
+    )
+    .await;
+    let open = async |name: &str, revision: u32| {
+        let url = format!("{path}/previews/{}", Uuid::now_v7());
+        let body = json!({"revision":review["revision"],"action":{"type":"open",
+            "path":name,"workspace_revision":revision}});
+        h.write(Method::POST, &url, &alice, body).await.status()
+    };
+    assert_eq!(open("page.htm", 0).await, StatusCode::CONFLICT);
+    for name in [
+        "retired.html",
+        "link.html",
+        "private.html",
+        "app.css",
+        "../page.htm",
+    ] {
+        assert_eq!(open(name, 1).await, StatusCode::CONFLICT, "{name}");
+    }
+    store.reset();
+    let passed = browser(&h, "pinned-preview").await;
+    let requests = store.request_count();
+    let bytes = store.response_bytes();
+    eprintln!(
+        "Pinned preview browser {requests} requests, {:?}, {} PUT, {bytes} bytes",
+        store.counts(),
+        store.put_requests()
+    );
+    let after = h.json(&format!("{path}/changes"), &alice).await;
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+    assert!(passed);
+    assert!(requests <= 2048 && bytes <= 8 << 20);
+    assert_eq!(after["digest"], review["digest"]);
+    assert_eq!(after["files"], review["files"]);
 }
 
 #[cfg(target_os = "linux")]

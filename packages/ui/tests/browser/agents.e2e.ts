@@ -1284,6 +1284,7 @@ async function previewSession(
   page: Page,
   browserPreview = false,
   commands?: AgentEvent[],
+  filePath = "index.html",
 ) {
   const { root, session, lifecycle } = await setup(page);
   const usage = { input: 410, output: 125, microusd: 32 };
@@ -1393,11 +1394,13 @@ async function previewSession(
           },
           files: [
             {
-              path: "index.html",
+              path: filePath,
               mode: 33188,
               expected_blob: null,
               before: null,
-              after: html,
+              after: filePath.endsWith(".html")
+                ? html
+                : "body { color: green }",
             },
           ],
         });
@@ -2409,6 +2412,61 @@ test("clarifications wait offline and retry only the exact choice shown", async 
   expect(reads).toBe(1);
 });
 
+test("a stylesheet review opens an existing page only in the offline browser", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  const fixture = await previewSession(page, true, undefined, "app.css");
+  const controls: unknown[] = [];
+  await page.route("**/agents/sessions/*/previews/**", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      controls.push(request.postDataJSON());
+      return route.fulfill({ status: controls.length === 1 ? 409 : 202 });
+    }
+    return route.fulfill({
+      json: { step: 0, jpeg: null, expires_ms: Date.now() + 60_000 },
+    });
+  });
+  await page.getByRole("button", { name: "Review changes" }).click();
+  await page.getByRole("button", { name: "Preview app" }).click();
+  const path = page.getByLabel(/HTML path in the pinned checkout/);
+  const run = page.getByRole("button", { name: "Run in offline browser" });
+  await expect(path).toHaveValue("index.html");
+  await expect(page.getByTitle("Isolated application preview")).toHaveCount(0);
+  for (const invalid of [
+    "../index.html",
+    ".hidden/page.html",
+    "app.css",
+    "/index.html",
+    "https://image.invalid/a.html",
+  ]) {
+    await path.fill(invalid);
+    await expect(run).toBeDisabled();
+  }
+  expect(controls).toEqual([]);
+  await path.fill("missing.html");
+  await run.click();
+  await expect(page.getByRole("alert")).toContainText("Check the HTML path");
+  await page.getByRole("button", { name: "Close live preview" }).click();
+  await expect(path).toHaveValue("missing.html");
+  await path.fill("site/Example page.htm");
+  await run.click();
+  await expect
+    .poll(() => controls)
+    .toEqual(
+      ["missing.html", "site/Example page.htm"].map((path) => ({
+        revision: 5,
+        action: { type: "open", path, workspace_revision: 1 },
+      })),
+    );
+  await page.getByRole("button", { name: "Back to changes" }).click();
+  await expect
+    .poll(() => controls.at(-1))
+    .toEqual({ revision: 5, action: { type: "close" } });
+  expect(fixture.external).toEqual([]);
+});
+
 test("offline preview sends numbered coordinates and discards revoked pixels", async ({
   page,
 }) => {
@@ -2436,6 +2494,13 @@ test("offline preview sends numbered coordinates and discards revoked pixels", a
     });
   });
   await page.getByRole("button", { name: "Preview app" }).click();
+  const select = page.getByRole("combobox", { name: "Preview file" });
+  await select.click();
+  await page.getByRole("option", { name: "Other page in checkout" }).click();
+  await expect(page.getByTitle("Isolated application preview")).toHaveCount(0);
+  await select.click();
+  await page.getByRole("option", { name: "index.html" }).click();
+  await expect(page.getByTitle("Isolated application preview")).toBeVisible();
   await page.getByRole("button", { name: "Run in offline browser" }).click();
   const remote = page.getByRole("button", {
     name: "Interact with remote application",

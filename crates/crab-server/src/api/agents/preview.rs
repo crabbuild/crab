@@ -40,6 +40,9 @@ pub(super) async fn control(
         workspace_revision,
     } = &input.action
     {
+        if !cells::agents::preview_path(path) {
+            return Err(Error::Conflict);
+        }
         let mut log = writer.history(id).await?;
         if log.revision() != input.revision || log.status() != "completed" || log.approval.is_some()
         {
@@ -47,16 +50,25 @@ pub(super) async fn control(
         }
         writer.restore(id, &source, &mut log).await?;
         let saved = workspace::Workspace::load(&log)?;
-        if *workspace_revision != saved.revision
-            || saved
-                .files
-                .get(path)
-                .and_then(|f| f.text.as_ref())
-                .is_none()
-        {
+        if *workspace_revision != saved.revision || saved.files.is_empty() {
             return Err(Error::Conflict);
         }
+        // A deletion shadows the base. Only an untouched entry needs a
+        // bounded lookup in the private pin, before reserving a view.
+        let eligible = match saved.files.get(path) {
+            Some(file) => file.text.is_some(),
+            None => {
+                let _slot = crate::api::read_admission::acquire_bulk(&server)
+                    .map_err(|_| Error::CellUnavailable)?;
+                let tool = tools::Tool::ReadWorkspace { path: path.clone() };
+                let entry = tools::read(&writer, &source, tool, Some(&log)).await?;
+                entry["text"].is_string()
+            }
+        };
         writer.permit(id, &source).await?;
+        if !eligible {
+            return Err(Error::Conflict);
+        }
     }
     writer
         .update(id, view, input.revision, Change::Preview(input.action))

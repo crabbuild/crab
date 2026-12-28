@@ -20,6 +20,16 @@ pub(crate) enum PreviewAction {
     Close,
 }
 
+pub(crate) fn preview_path(path: &str) -> bool {
+    path.len() <= 512
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+        && path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+        })
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct Browser {
     pub path: String,
@@ -108,16 +118,7 @@ pub(super) fn control(
                 && active.deadline > ctx.now_ms()
                 && active.preview.is_some_and(|p| p.path == path));
         }
-        if log.previews.len() >= 3
-            || log.previews.contains(&id)
-            || path.len() > 512
-            || path
-                .split('/')
-                .any(|part| part.is_empty() || part.starts_with('.'))
-            || !path.rsplit_once('.').is_some_and(|(_, ext)| {
-                ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
-            })
-        {
+        if log.previews.len() >= 3 || log.previews.contains(&id) || !preview_path(&path) {
             return Ok(false);
         }
         log.previews.push(id);

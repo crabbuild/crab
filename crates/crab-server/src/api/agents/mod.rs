@@ -385,8 +385,12 @@ pub(crate) async fn command_input(
         }
         json!(workspace.files)
     };
+    // Preview admission checked unchanged entries at this pinned commit.
+    // Do not read the tree again on each frame poll or undo a deletion.
     if let Some((_, path, _)) = preview
-        && !files[path]["text"].is_string()
+        && files
+            .get(path)
+            .is_some_and(|file| !file["text"].is_string())
     {
         return Err(Error::Conflict);
     }

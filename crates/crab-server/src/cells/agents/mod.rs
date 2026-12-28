@@ -22,7 +22,7 @@ mod command;
 pub(crate) use command::PollCommand;
 pub(super) use command::drive;
 mod preview;
-pub(crate) use preview::{PreviewAction, PreviewFrame, ReadPreview};
+pub(crate) use preview::{PreviewAction, PreviewFrame, ReadPreview, preview_path};
 mod journal;
 pub(crate) use journal::*;
 

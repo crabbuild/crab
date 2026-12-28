@@ -97,6 +97,7 @@ impl AgentProfile {
             hash.update(super::worker::SCRIPT.as_bytes());
             hash.update(super::worker::LOCK);
             if self.execution.as_ref().is_some_and(|e| e.browser_preview) {
+                hash.update(include_bytes!("preview.rs"));
                 hash.update(include_bytes!("../../cells/agents/preview.cjs"));
             }
             hash.update(include_bytes!("gateway.rs"));

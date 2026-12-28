@@ -274,7 +274,9 @@ export function Review({
       }
     }
   }
-  const canPreview = pages.length > 0 && detail.status === "completed";
+  const canPreview =
+    detail.status === "completed" &&
+    (pages.length > 0 || (changes.browser_preview && changes.files.length > 0));
   return (
     <section
       className="grid min-w-0 gap-3 text-sm [overflow-wrap:anywhere]"

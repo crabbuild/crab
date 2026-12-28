@@ -118,6 +118,27 @@ try {
     await expect(
       page.getByText("I received a partial comparison.", { exact: true }),
     ).toBeVisible({ timeout: 30000 });
+  } else if (process.argv[3] === "pinned-preview") {
+    await page.getByRole("link", { name: /Update the stylesheet/ }).click();
+    await page.getByRole("button", { name: "Preview app" }).click();
+    const path = page.getByLabel(/HTML path in the pinned checkout/);
+    const run = page.getByRole("button", { name: "Run in offline browser" });
+    await path.fill("later.html");
+    await run.click();
+    await expect(page.getByRole("alert")).toContainText("Check the HTML path");
+    await page.getByRole("button", { name: "Close live preview" }).click();
+    await path.fill("page.htm");
+    const opened = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().includes("/previews/"),
+    );
+    await run.click();
+    expect((await opened).status()).toBe(202);
+    // This host has no signed runner. Admission must never fall back to
+    // opening the pinned page in the reviewer's own browser.
+    await expect(page.getByTitle("Isolated application preview")).toHaveCount(
+      0,
+    );
+    await page.getByRole("button", { name: "Back to changes" }).click();
   } else if (process.argv[3] === "preview") {
     await page.getByRole("link", { name: /Show one failed check/ }).click();
     await page.getByRole("button", { name: "Preview app" }).click();
@@ -781,7 +802,9 @@ try {
     await expect(idle.getByLabel("Follow-up", { exact: true })).toBeVisible();
   }
   // Stop and profile removal already revoked the conversation.
-  if (!["stop", "profiles", "preview"].includes(process.argv[3])) {
+  if (
+    !["stop", "profiles", "preview", "pinned-preview"].includes(process.argv[3])
+  ) {
     await deleteConversation();
     await expect(page.getByText("No private conversations yet.")).toBeVisible();
     if (idle) {

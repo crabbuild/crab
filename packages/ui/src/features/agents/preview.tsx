@@ -115,14 +115,28 @@ export function Preview({
   reconnect: () => void;
 }) {
   const [live, setLive] = useState(false);
-  const [path, select] = useState(files[0].path);
+  const [path, select] = useState(files[0]?.path ?? "/");
+  const [entry, setEntry] = useState("index.html");
   const [mobile, narrow] = useState(false);
   const [generation, reset] = useState(0);
   const [state, setState] = useState<"checking" | "ready" | "expired">(
     "checking",
   );
-  const file = files.find((f) => f.path === path) ?? files[0];
-  const source = useMemo(() => documentFor(file.after ?? ""), [file]);
+  const file = files.find((f) => f.path === path);
+  // Only reviewed replacements may enter the local, scriptless frame.
+  // The guest resolves other entries against its own pinned checkout.
+  const source = useMemo(
+    () => (file ? documentFor(file.after ?? "") : null),
+    [file],
+  );
+  const target = file?.path ?? entry;
+  const invalid =
+    !/\.html?$/i.test(target) ||
+    /[\\:\p{Cc}\p{Surrogate}]/u.test(target) ||
+    new TextEncoder().encode(target).length > 512 ||
+    target
+      .split("/")
+      .some((part) => !part || part.startsWith(".") || /[. ]$/.test(part));
   const capture = useRequestLifetime({ scope: repo.id, route: true });
   const { session_id, revision, expires_ms } = detail;
   const url = endpoint(repo, "agents/sessions/" + session_id);
@@ -197,7 +211,7 @@ export function Preview({
       <LivePreview
         repo={repo}
         detail={detail}
-        path={file.path}
+        path={target}
         csrf={csrf}
         workspace={liveWorkspace}
         back={() => setLive(false)}
@@ -205,70 +219,101 @@ export function Preview({
     );
   return (
     <div className="grid min-w-0 gap-3">
+      {files.length > 0 && (
+        <FieldSelect
+          label="Preview file"
+          value={path}
+          onValueChange={select}
+          className="mr-auto max-w-full truncate"
+          options={[
+            ...files.map((f) => ({ value: f.path, label: f.path })),
+            ...(liveWorkspace !== undefined
+              ? [{ value: "/", label: "Other page in checkout" }]
+              : []),
+          ]}
+        />
+      )}
+      {!file && liveWorkspace !== undefined && (
+        <label className="grid gap-1">
+          HTML path in the pinned checkout
+          <input
+            className="min-w-0 rounded-md border bg-background px-3 py-2 font-mono text-sm"
+            value={entry}
+            spellCheck={false}
+            autoComplete="off"
+            aria-invalid={invalid}
+            onChange={(event) => setEntry(event.target.value)}
+          />
+          <span className="text-xs text-muted-foreground">
+            Use a repository-relative .html or .htm path, such as
+            public/index.html. The browser applies your reviewed changes before
+            loading it.
+          </span>
+        </label>
+      )}
       {liveWorkspace !== undefined && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={() => setLive(true)}>Run in offline browser</Button>
+          <Button disabled={invalid} onClick={() => setLive(true)}>
+            Run in offline browser
+          </Button>
           <span className="text-xs text-muted-foreground">
             Runs local scripts in a separate guest. Up to three starts per
             conversation.
           </span>
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-1">
-        <FieldSelect
-          label="Preview file"
-          value={file.path}
-          onValueChange={select}
-          className="mr-auto max-w-full truncate"
-          options={files.map((f) => ({ value: f.path, label: f.path }))}
-        />
-        <Button
-          size="icon-sm"
-          variant="outline"
-          aria-label="Fit preview"
-          aria-pressed={!mobile}
-          onClick={() => narrow(false)}
-        >
-          <Monitor />
-        </Button>
-        <Button
-          size="icon-sm"
-          variant="outline"
-          aria-label="Phone preview"
-          aria-pressed={mobile}
-          onClick={() => narrow(true)}
-        >
-          <Smartphone />
-        </Button>
-        <Button
-          size="icon-sm"
-          variant="outline"
-          aria-label="Reset preview"
-          onClick={() => reset((n) => n + 1)}
-        >
-          <RotateCcw />
-        </Button>
-      </div>
-      <p className="text-xs text-muted-foreground">
-        Untrusted HTML · Try native controls and inline styles. Scripts, links,
-        network access and form submissions are blocked. Closes after one
-        minute.
-      </p>
-      <div className="grid min-w-0 justify-items-center rounded-lg border bg-muted p-2">
-        {source === null ? (
-          <p role="alert">This file could not be previewed safely.</p>
-        ) : (
-          <iframe
-            key={JSON.stringify([file.path, generation])}
-            title="Isolated application preview"
-            className="h-[max(15rem,calc(100dvh-24rem))] w-full rounded border bg-white"
-            style={{ maxWidth: mobile ? 390 : undefined }}
-            sandbox=""
-            referrerPolicy="no-referrer"
-            srcDoc={source}
-          />
-        )}
-      </div>
+      {file && (
+        <>
+          <div className="flex flex-wrap items-center gap-1">
+            <Button
+              size="icon-sm"
+              variant="outline"
+              aria-label="Fit preview"
+              aria-pressed={!mobile}
+              onClick={() => narrow(false)}
+            >
+              <Monitor />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="outline"
+              aria-label="Phone preview"
+              aria-pressed={mobile}
+              onClick={() => narrow(true)}
+            >
+              <Smartphone />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="outline"
+              aria-label="Reset preview"
+              onClick={() => reset((n) => n + 1)}
+            >
+              <RotateCcw />
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Untrusted HTML · Try native controls and inline styles. Scripts,
+            links, network access and form submissions are blocked. Closes after
+            one minute.
+          </p>
+          <div className="grid min-w-0 justify-items-center rounded-lg border bg-muted p-2">
+            {source === null ? (
+              <p role="alert">This file could not be previewed safely.</p>
+            ) : (
+              <iframe
+                key={JSON.stringify([file.path, generation])}
+                title="Isolated application preview"
+                className="h-[max(15rem,calc(100dvh-24rem))] w-full rounded border bg-white"
+                style={{ maxWidth: mobile ? 390 : undefined }}
+                sandbox=""
+                referrerPolicy="no-referrer"
+                srcDoc={source}
+              />
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

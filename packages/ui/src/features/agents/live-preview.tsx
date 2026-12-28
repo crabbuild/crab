@@ -22,7 +22,7 @@ export function LivePreview({
   const capture = useRequestLifetime({ scope: repo.id, route: true });
   const [id] = useState(() => crypto.randomUUID());
   const [frame, show] = useState<AgentPreviewFrame>();
-  const [error, fail] = useState(false);
+  const [error, fail] = useState("");
   const [point, move] = useState({ x: 384, y: 240 });
   const send = useRef<(x: number, y: number) => void>(undefined);
   const { session_id, revision, expires_ms } = detail;
@@ -60,7 +60,9 @@ export function LivePreview({
     }
     function expire() {
       if (lifetime.current()) {
-        fail(true);
+        fail(
+          "Live preview closed. Check access, browser capacity and remaining starts.",
+        );
         show(undefined);
       }
       close();
@@ -79,6 +81,13 @@ export function LivePreview({
             signal,
             body: JSON.stringify({ revision, action: input }),
           });
+          if (response.status === 409 && step === 0) {
+            started = false;
+            fail(
+              "Could not open this page. Check the HTML path, workspace revision and remaining starts.",
+            );
+            return close();
+          }
           if (response.status !== 202) throw new Error();
         }
         const response = await lifetime.fetch(
@@ -136,10 +145,7 @@ export function LivePreview({
         </Button>
       </div>
       {error ? (
-        <p role="alert">
-          Live preview closed. Check access, browser capacity and remaining
-          starts.
-        </p>
+        <p role="alert">{error}</p>
       ) : !frame ? (
         <p role="status">Waiting for the isolated browser…</p>
       ) : (
