@@ -267,7 +267,11 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
         if self.kind(commit)? == Kind::Commit {
             let mut distance = 0;
             let mut next = LEAST_STEP;
-            while let Some(parent) = parents(&self.load(commit)?).next() {
+            loop {
+                let node = self.load(commit)?;
+                let Some(parent) = parents(&node).next() else {
+                    break;
+                };
                 self.step()?;
                 commit = parent;
                 distance += 1;
