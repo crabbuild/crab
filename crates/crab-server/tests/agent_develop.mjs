@@ -43,6 +43,8 @@ try {
     const created = await response;
     expect(created.status()).toBe(202);
     const request = created.request().postDataJSON();
+    expect(Buffer.byteLength(request.prompt)).toBe(16 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(request.prompt))).toBe(30 * 1024);
     expect(request).toMatchObject({
       mode: "develop",
       issue: 1,

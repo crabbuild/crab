@@ -2159,6 +2159,23 @@ Neither trial used a range read.
 | 0 | 419 | 6 | 18 | 34 | 2 | 2 | 65,921 | 361,425 |
 | 1,200 | 425 | 6 | 18 | 34 | 2 | 2 | 59,301 | 365,400 |
 
+**Prompt limits, 2026-12-28.** The [validation trial](../../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix)
+repeated the lost branch reply on `31f98db87` with exactly 16 KiB of
+text and a 30 KiB JSON string. The macOS ARM64 peer SHA-256 was
+`ade9619194a203e7e85696ef894481a387a0f6bed1351c3e0b63efa8988b6f5c`.
+Both trials recovered the complete first event and the same seven
+loopback calls. Published heads `346e9e25f6be` and `b3ba3596674b` passed
+the regression. A failed required check blocked each merge with 409.
+
+The restored checkpoint stayed within 128 reads and 4 MiB received.
+The intervals include concurrent maintenance. Neither used HEAD, POST
+or DELETE. Range GETs are counted separately.
+
+| Unrelated folders | Full GET | Range GET | LIST | PUT | Sent bytes | Received bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 92 | 1 | 2 | 0 | 0 | 124,799 |
+| 1,200 | 94 | 0 | 3 | 2 | 6,519 | 124,126 |
+
 This exercise used the ordinary status API. Running the full Crab checkout
 with an approved live model, signed guest commands, independent Actions
 checks and separate failure domains remains a release gate.

@@ -16,14 +16,18 @@ UNCHANGED = '> "✓"\r\n' * 640
 BEFORE = "Release notes\nBlue before maintenance\n" + UNCHANGED
 AFTER = "Release notes\nReviewed after maintenance\n" + UNCHANGED
 CASE = "api::agents::tests::restore_peer"
-# Force the prompt onto a private page before Pi asks the author to continue.
-HISTORY = "Private restore history. " * 550
 
 
 class Task:
     def __init__(self, note, validation):
         self.validation = validation
-        self.prompt = (app.PROMPT if validation else f"Update {note}. ") + HISTORY.rstrip()
+        # Force a sealed page. For the validation task fill both prompt limits
+        # exactly. Each backslash adds one byte and JSON adds two delimiters.
+        history = "Private restore history. " * 550
+        self.prompt = f"Update {note}. " + history.rstrip()
+        if validation:
+            escapes = 30 * 1024 - 16 * 1024 - 2
+            self.prompt = (app.PROMPT + history)[:16 * 1024 - escapes] + "\\" * escapes
         self.before = app.BEFORE if validation else {note: BEFORE}
         self.after = app.AFTER if validation else {note: AFTER}
         self.primary = next(iter(self.before))
@@ -170,7 +174,7 @@ def checkpoint(browser, path, calls, task, *, previous=False):
     # The new peer must serve this fixture in exactly two bounded pages.
     assert pages == [1, detail["revision"]] or (previous and pages == [1, 4, detail["revision"]])
     assert events[3]["type"] == "tool_result"
-    assert events[0]["text"].rstrip() == task.prompt
+    assert events[0]["text"] == task.prompt
     assert events[-1]["type"] == {2: "interrupted", task.waiting: "waiting", task.complete: "completed"}[calls]
     if calls == 2:
         assert not detail["resumable"] and events[-1]["reason"] == "unconfirmed_charge"

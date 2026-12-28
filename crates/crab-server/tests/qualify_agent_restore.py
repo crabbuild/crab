@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import uuid
 
 import agent_validation as app
-from agent_develop import CASE, HISTORY, Task, checkpoint, develop_peer
+from agent_develop import CASE, Task, checkpoint, develop_peer
 from project_root_backup import copy_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crab/scripts/e2e"))
@@ -467,7 +467,7 @@ repository_spend_microusd = 2000
         # Replay above authenticated both pages. Inspect the stored copies
         # through the destination-only endpoint for plaintext disclosure.
         page_prefix = page_key.removesuffix("0")
-        for start, contents, marker in [(0, HISTORY, b"Private restore history"),
+        for start, contents, marker in [(0, task.prompt, b"Private restore history"),
                                         (1, task.before[task.primary], task.marker)]:
             inspect("get-object", "--key", page_prefix + str(start), "page.bin")
             sealed = (root / "page.bin").read_bytes()

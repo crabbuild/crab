@@ -1405,7 +1405,9 @@ unverified model output. Repository commands require the
    The [browser](tests/agent_validation.mjs) submits a blank name to a
    loopback server that invokes the Rust validator. The form hides the
    HTTP 422 response.
-2. Chromium opens **Implement with Agent** on issue 1. The local model
+2. Chromium opens **Implement with Agent** on issue 1 and sends exactly
+   16 KiB of text that fills the 30 KiB JSON string limit. Verify the
+   original prompt on replay before and after recovery. The local model
    reads the pinned Rust and React files and the selected issue. It
    submits both changes and a regression test in one edit. Expect
    `review` to report Rust exit 0, an alert and a successful valid save.
