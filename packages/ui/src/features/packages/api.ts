@@ -1,5 +1,4 @@
 import type { Organization } from "@/lib/contracts";
-import { request } from "@/lib/api";
 import { organizationHref } from "@/lib/organization-route";
 
 export type RegistryVisibility = "private" | "internal" | "public";
@@ -9,7 +8,7 @@ export interface RegistryRoute {
   slug: string;
   registry_id: string;
   ecosystem: string;
-  state: "staging" | "active" | "retiring";
+  state: "reserved" | "active" | "retiring" | "retired";
   updated_at_ms: number;
 }
 
@@ -96,29 +95,17 @@ export interface RegistriesResponse {
   stats?: Record<string, RegistryUsageSummary>;
 }
 
-/** Reads every page of an owner's registries, so lists and totals cover all of them. */
-export async function loadRegistries(
-  ...[url, ...rest]: Parameters<typeof request<RegistriesResponse>>
+export function registryPageUrl(
+  url: string,
+  ecosystem?: PackageEcosystem,
+  prefix?: string,
+  after?: string,
 ) {
-  const start = performance.now();
-  const items: RegistryRoute[] = [];
-  const registries: RegistryRecord[] = [];
-  const stats: Record<string, RegistryUsageSummary> = {};
-  for (let page = url; ; ) {
-    const { data } = await request<RegistriesResponse>(page, ...rest);
-    items.push(...data.items);
-    registries.push(...data.registries);
-    Object.assign(stats, data.stats);
-    if (!data.next_slug) break;
-    const [path, query] = url.split("?");
-    const params = new URLSearchParams(query);
-    params.set("after", data.next_slug);
-    page = `${path}?${params}`;
-  }
-  return {
-    data: { items, next_slug: null, registries, stats },
-    timing: { url, roundtrip: performance.now() - start, server: null },
-  };
+  const params = new URLSearchParams({ limit: "12", include_usage: "false" });
+  if (ecosystem) params.set("ecosystem", ecosystem);
+  if (prefix) params.set("prefix", prefix);
+  if (after) params.set("after", after);
+  return `${url}?${params}`;
 }
 
 export interface TagAliasView {
@@ -156,8 +143,7 @@ export interface ImageSummary {
 
 export interface ImagesResponse {
   summaries: ImageSummary[];
-  /** Every image matching the search, listed or not. */
-  total: number;
+  total: number | null;
   more: boolean;
 }
 
@@ -413,8 +399,7 @@ export interface PackageSummary {
 /** One page of a registry's packages, in name order. */
 export interface PackagesListResponse {
   packages: PackageSummary[];
-  /** Every package matching the search, listed or not. */
-  total: number;
+  total: number | null;
   more: boolean;
 }
 
@@ -452,6 +437,7 @@ export interface PackageAssetView {
   storage_kind: BlobStorageKind;
   xet_recipe: XetRecipeSummary | null;
   download_path: string;
+  browser_download_path: string;
 }
 
 export interface PackageFilePage {
@@ -493,6 +479,7 @@ export interface PackageDetailResponse {
 }
 
 export interface TokensResponse {
+  more: boolean;
   tokens: TokenSummary[];
 }
 
@@ -508,7 +495,7 @@ export interface PackagesRouteParams {
   ref?: string;
   pkg?: string;
   ver?: string;
-  view?: "catalog" | "tokens" | "settings";
+  view?: "catalog" | "tokens" | "settings" | "deleted";
   subtab?: string;
 }
 
@@ -539,13 +526,20 @@ export function parsePackagesRouteState(url: URL): PackagesRouteParams {
   const ver = url.searchParams.get("ver") ?? undefined;
   const rawView = url.searchParams.get("view");
   const view =
-    rawView === "settings"
-      ? "settings"
-      : rawView === "tokens"
-        ? "tokens"
-        : "catalog";
+    rawView === "settings" || rawView === "tokens" || rawView === "deleted"
+      ? rawView
+      : "catalog";
   const subtab = url.searchParams.get("subtab") ?? undefined;
   return { ecosystem, registry, image, ref, pkg, ver, view, subtab };
+}
+
+function registryOrigin(host: string) {
+  if (typeof window !== "undefined" && window.location.host === host) {
+    return window.location.origin;
+  }
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host)
+    ? `http://${host}`
+    : `https://${host}`;
 }
 
 export function ecosystemEndpointDisplay(
@@ -554,10 +548,7 @@ export function ecosystemEndpointDisplay(
   owner: string,
   slug: string,
 ) {
-  const origin =
-    host.startsWith("localhost") || host.startsWith("127.0.0.1")
-      ? `http://${host}`
-      : `https://${host}`;
+  const origin = registryOrigin(host);
   if (ecosystem === "oci") return `${host}/${owner}/${slug}`;
   const base = `${origin}/pkg/${owner}/${slug}/${ecosystem}`;
   if (ecosystem === "cargo") return `sparse+${base}/index/`;
@@ -686,7 +677,7 @@ export function buildIntegrationSnippets({
   registrySlug,
   image,
   reference = "latest",
-  tokenPlaceholder = "<CRAB_PKG_TOKEN>",
+  tokenPlaceholder = "$CRAB_PKG_TOKEN",
 }: {
   host: string;
   owner: string;
@@ -711,10 +702,9 @@ export function buildIntegrationSnippets({
   const chartRef = chartVersion
     ? `oci://${repoPath} --version ${chartVersion}`
     : `oci://${reference === "latest" ? repoPath : imageRef}`;
-  const plainHttp =
-    host.startsWith("localhost") || host.startsWith("127.0.0.1")
-      ? " --plain-http"
-      : "";
+  const plainHttp = registryOrigin(host).startsWith("http://")
+    ? " --plain-http"
+    : "";
 
   return {
     repoPath,
@@ -758,7 +748,7 @@ export function buildIntegrationSnippets({
       `kubectl create secret docker-registry crab-${registrySlug}-pull \\`,
       `  --docker-server=${host} \\`,
       "  --docker-username=crab \\",
-      `  --docker-password='${tokenPlaceholder}'`,
+      `  --docker-password="${tokenPlaceholder}"`,
     ].join("\n"),
     kubernetesPod: [
       "apiVersion: apps/v1",
@@ -814,6 +804,7 @@ export function buildInstallCommand({
   displayName,
   version,
   filename,
+  visibility,
 }: {
   ecosystem: string;
   host: string;
@@ -824,11 +815,9 @@ export function buildInstallCommand({
   displayName?: string | null;
   version?: string | null;
   filename?: string | null;
+  visibility?: RegistryVisibility;
 }) {
-  const origin =
-    host.startsWith("localhost") || host.startsWith("127.0.0.1")
-      ? `http://${host}`
-      : `https://${host}`;
+  const origin = registryOrigin(host);
   const base = `${origin}/pkg/${owner}/${registrySlug}/${ecosystem}`;
   switch (ecosystem) {
     case "pypi":
@@ -864,8 +853,15 @@ export function buildInstallCommand({
         : `gem install ${packageName} --source ${base}/`;
     }
     default: {
-      const targetFile = filename || "artifact.tar.gz";
-      return `curl -fsSL -O ${base}/${packageName}/${version ?? "1.0.0"}/${targetFile}`;
+      if (!version || !filename) return null;
+      const path = [packageName, version, filename]
+        .map(encodeURIComponent)
+        .join("/");
+      const auth =
+        visibility === "public"
+          ? ""
+          : ' -H "Authorization: Bearer $CRAB_PKG_TOKEN"';
+      return `curl -fsS${auth} -O "${base}/${path}"`;
     }
   }
 }
@@ -882,26 +878,28 @@ export function buildEcosystemSnippets({
   owner,
   registrySlug,
   packageName,
+  filename,
+  visibility,
   version = "1.0.0",
-  tokenPlaceholder = "<CRAB_PKG_TOKEN>",
 }: {
   ecosystem: string;
   host: string;
   owner: string;
   registrySlug: string;
   packageName?: string;
+  filename?: string;
+  visibility?: RegistryVisibility;
   version?: string;
-  tokenPlaceholder?: string;
 }): { endpointUrl: string; tabs: EcosystemSnippetTab[] } {
-  const origin =
-    host.startsWith("localhost") || host.startsWith("127.0.0.1")
-      ? `http://${host}`
-      : `https://${host}`;
+  const origin = registryOrigin(host);
   const base = `${origin}/pkg/${owner}/${registrySlug}/${ecosystem}`;
 
   if (ecosystem === "pypi") {
     const pkg = packageName || "acme-sdk";
-    const index = `${origin.replace("://", `://crab:${tokenPlaceholder}@`)}/pkg/${owner}/${registrySlug}/pypi/simple/`;
+    const index =
+      visibility === "public"
+        ? `${base}/simple/`
+        : `${base.replace("://", "://crab:$CRAB_PKG_TOKEN@")}/simple/`;
     return {
       endpointUrl: `${base}/simple/`,
       tabs: [
@@ -927,11 +925,11 @@ export function buildEcosystemSnippets({
           blocks: [
             {
               title: "Configure ~/.pypirc",
-              code: `[distutils]\nindex-servers =\n  crab-${registrySlug}\n\n[crab-${registrySlug}]\nrepository: ${base}/\nusername: crab\npassword: ${tokenPlaceholder}`,
+              code: `[distutils]\nindex-servers =\n  crab-${registrySlug}\n\n[crab-${registrySlug}]\nrepository: ${base}/\nusername: crab`,
             },
             {
               title: "Build & Upload Wheels / Source Dist",
-              code: `python -m build\ntwine upload --repository-url ${base}/ -u crab -p "${tokenPlaceholder}" dist/*`,
+              code: `python -m build\nTWINE_PASSWORD="$CRAB_PKG_TOKEN" twine upload -r crab-${registrySlug} dist/*`,
             },
           ],
         },
@@ -951,7 +949,9 @@ export function buildEcosystemSnippets({
 
   if (ecosystem === "npm") {
     const pkg = packageName || `@${owner}/sdk`;
-    const scope = pkg.startsWith("@") ? pkg.split("/")[0] : `@${owner}`;
+    const scopedRegistry = pkg.startsWith("@")
+      ? `${pkg.split("/")[0]}:registry=${base}/\n`
+      : "";
     return {
       endpointUrl: base,
       tabs: [
@@ -961,11 +961,11 @@ export function buildEcosystemSnippets({
           blocks: [
             {
               title: "Configure .npmrc",
-              code: `${scope}:registry=${base}/\n//${host}/pkg/${owner}/${registrySlug}/npm/:_authToken=${tokenPlaceholder}`,
+              code: `${scopedRegistry}//${host}/pkg/${owner}/${registrySlug}/npm/:_authToken=\${CRAB_PKG_TOKEN}`,
             },
             {
               title: "Install & Publish",
-              code: `npm install ${pkg}\nnpm publish --registry=${base}/`,
+              code: `npm install ${pkg}@${version} --registry=${base}/\nnpm publish --registry=${base}/`,
             },
           ],
         },
@@ -1010,7 +1010,7 @@ export function buildEcosystemSnippets({
             },
             {
               title: "Login, Publish & Add Dependency",
-              code: `cargo login --registry crab-${registrySlug} "${tokenPlaceholder}"\ncargo publish --registry crab-${registrySlug}\ncargo add ${crateName} --registry crab-${registrySlug}`,
+              code: `cargo login --registry crab-${registrySlug} "$CRAB_PKG_TOKEN"\ncargo publish --registry crab-${registrySlug}\ncargo add ${crateName} --registry crab-${registrySlug}`,
             },
           ],
         },
@@ -1051,7 +1051,7 @@ export function buildEcosystemSnippets({
           blocks: [
             {
               title: "settings.xml Server Credentials",
-              code: `<server>\n  <id>crab-${registrySlug}</id>\n  <username>crab</username>\n  <password>${tokenPlaceholder}</password>\n</server>`,
+              code: `<server>\n  <id>crab-${registrySlug}</id>\n  <username>crab</username>\n  <password>\${env.CRAB_PKG_TOKEN}</password>\n</server>`,
             },
             {
               title: "pom.xml Repository & Dependency",
@@ -1085,8 +1085,8 @@ export function buildEcosystemSnippets({
             {
               title: "Add the Source",
               description:
-                "Use a read-scoped token to restore; NuGet sends it when the registry asks.",
-              code: `dotnet nuget add source ${source} --name ${name} --username crab --password ${tokenPlaceholder} --store-password-in-clear-text${insecure}`,
+                "NuGet saves this token in clear text. Use a read token and keep the configuration out of source control.",
+              code: `dotnet nuget add source ${source} --name ${name} --username crab --password $CRAB_PKG_TOKEN --store-password-in-clear-text${insecure}`,
             },
             {
               title: "Add a Package",
@@ -1094,7 +1094,7 @@ export function buildEcosystemSnippets({
             },
             {
               title: "Pack & Push a Package",
-              code: `dotnet pack -c Release -o ./nupkgs\ndotnet nuget push ./nupkgs/${id}.${version}.nupkg --source ${name} --api-key ${tokenPlaceholder}`,
+              code: `dotnet pack -c Release -o ./nupkgs\ndotnet nuget push ./nupkgs/${id}.${version}.nupkg --source ${name} --api-key $CRAB_PKG_TOKEN`,
             },
           ],
         },
@@ -1106,7 +1106,7 @@ export function buildEcosystemSnippets({
               title: "Unlist a Package Version",
               description:
                 "Unlisted versions leave search and dotnet add package; projects that pin them still restore.",
-              code: `dotnet nuget delete ${id} ${version} --source ${name} --api-key ${tokenPlaceholder} --non-interactive`,
+              code: `dotnet nuget delete ${id} ${version} --source ${name} --api-key $CRAB_PKG_TOKEN --non-interactive`,
             },
           ],
         },
@@ -1117,7 +1117,10 @@ export function buildEcosystemSnippets({
   if (ecosystem === "rubygems") {
     const gem = packageName || "acme_sdk";
     const gemVersion = version.split("-")[0];
-    const source = `${origin.replace("://", `://crab:${tokenPlaceholder}@`)}/pkg/${owner}/${registrySlug}/rubygems/`;
+    const source =
+      visibility === "public"
+        ? `${base}/`
+        : `${base.replace("://", "://crab:$CRAB_PKG_TOKEN@")}/`;
     return {
       endpointUrl: `${base}/`,
       tabs: [
@@ -1133,7 +1136,7 @@ export function buildEcosystemSnippets({
               title: "Store the Token & Install",
               description:
                 "Use a read-scoped token or anonymous access if public.",
-              code: `bundle config set --global ${base}/ crab:${tokenPlaceholder}\nbundle install`,
+              code: `bundle config set --global ${base}/ crab:$CRAB_PKG_TOKEN\nbundle install`,
             },
           ],
         },
@@ -1143,7 +1146,8 @@ export function buildEcosystemSnippets({
           blocks: [
             {
               title: "Build & Push a Gem",
-              code: `gem build ${gem}.gemspec\nGEM_HOST_API_KEY=${tokenPlaceholder} gem push --host ${base} ${gem}-${gemVersion}.gem`,
+              description: `If gem prompts for sign-in, add the exact URL ${base} as a YAML key in ~/.gem/credentials with a write token as its value. Limit file permissions to 0600.`,
+              code: `gem build ${gem}.gemspec\nGEM_HOST_API_KEY=$CRAB_PKG_TOKEN gem push --host ${base} ${gem}-${gemVersion}.gem`,
             },
             {
               title: "Install a Gem",
@@ -1159,7 +1163,7 @@ export function buildEcosystemSnippets({
               title: "Withdraw a Gem Version",
               description:
                 "Yanked versions leave every index and stop downloading.",
-              code: `GEM_HOST_API_KEY=${tokenPlaceholder} gem yank ${gem} -v ${gemVersion} --host ${base}`,
+              code: `GEM_HOST_API_KEY=$CRAB_PKG_TOKEN gem yank ${gem} -v ${gemVersion} --host ${base}`,
             },
           ],
         },
@@ -1168,22 +1172,38 @@ export function buildEcosystemSnippets({
   }
 
   const pkg = packageName || "release-bundle";
+  const file = filename || "artifact.tar.gz";
+  const path = [pkg, version, file].map(encodeURIComponent).join("/");
+  const download = buildInstallCommand({
+    ecosystem,
+    host,
+    owner,
+    registrySlug,
+    packageName: pkg,
+    version,
+    filename: file,
+    visibility,
+  });
   return {
     endpointUrl: base,
     tabs: [
       {
         key: "curl",
-        label: "curl Upload / Download",
+        label: "curl",
         blocks: [
           {
-            title: "Upload Artifact",
+            title: "Download artifact",
             description:
-              "Files >= 16 MiB are automatically chunk-deduplicated via Xet.",
-            code: `curl -fsSL -X PUT \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  --data-binary @./dist/${pkg}-${version}.tar.gz \\\n  "${base}/${pkg}/${version}/${pkg}-${version}.tar.gz?tag=latest"`,
+              visibility === "public"
+                ? "Public downloads need no token."
+                : "Set CRAB_PKG_TOKEN to a read token in your environment.",
+            code: download ?? "",
           },
           {
-            title: "Download Artifact (supports Range resume)",
-            code: `curl -fsSL -C - \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -o ${pkg}-${version}.tar.gz \\\n  "${base}/${pkg}/${version}/${pkg}-${version}.tar.gz"`,
+            title: "Upload artifact",
+            description:
+              "Set CRAB_PKG_TOKEN to a write token. Replace ./artifact with your file and choose a new version for changed content.",
+            code: `curl -fsS -H "Authorization: Bearer $CRAB_PKG_TOKEN" --upload-file ./artifact "${base}/${path}"`,
           },
         ],
       },
@@ -1227,5 +1247,10 @@ export async function mutatePackage<T>(
       failure?.error?.message ?? `Request failed (${response.status})`,
     );
   }
-  return (parsed ?? undefined) as T | undefined;
+  if (response.status === 204) return undefined;
+  if (parsed === null)
+    throw new Error(
+      "The server did not confirm the change. Refresh before retrying.",
+    );
+  return parsed as T;
 }

@@ -69,7 +69,46 @@ pub(crate) struct Metrics {
     inner: Arc<MetricsInner>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SqlPhase {
+    Admission,
+    Planning,
+    Execution,
+    Publication,
+    Recovery,
+}
+
+const SQL_PHASE_LABELS: [&str; 5] = [
+    "admission",
+    "planning",
+    "execution",
+    "publication",
+    "recovery",
+];
+
+#[must_use]
+pub(crate) struct SqlObservation<'a> {
+    seconds: &'a [Histogram; 2],
+    start: Instant,
+    ok: bool,
+}
+
+impl SqlObservation<'_> {
+    pub(crate) fn finish(mut self, ok: bool) {
+        self.ok = ok;
+    }
+}
+
+impl Drop for SqlObservation<'_> {
+    fn drop(&mut self) {
+        // A deadline or disconnect can drop a phase future before it
+        // returns an error. Count that attempt exactly once as a failure.
+        self.seconds[usize::from(self.ok)].record(self.start.elapsed().as_secs_f64());
+    }
+}
+
 struct MetricsInner {
+    sql_seconds: [[Histogram; 2]; SQL_PHASE_LABELS.len()],
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
@@ -82,6 +121,10 @@ struct MetricsInner {
     draining: Gauge,
     receive_workers: Gauge,
     catalog_refresh_failures: Counter,
+    registry_responses: [Counter; 4],
+    registry_retries: Counter,
+    registry_wait: Histogram,
+    retention_failures: Counter,
     unclaimed_callbacks: Counter,
     transfer_admission_rejections: [Counter; TRANSFER_REJECTION_COUNT],
     projection_probes: [Counter; PROJECTION_PROBE_RESULT_COUNT],
@@ -117,6 +160,7 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) catalog_healthy: bool,
     pub(crate) draining: bool,
     pub(crate) receive_workers: usize,
+    pub(crate) registry_retries: u64,
     pub(crate) admission_available: [usize; ADMISSION_COUNT],
     pub(crate) admission_capacity: [usize; ADMISSION_COUNT],
 }
@@ -132,6 +176,17 @@ impl Metrics {
         Ok(Self {
             inner: Arc::new(MetricsInner {
                 handle: recorder.handle(),
+                sql_seconds: SQL_PHASE_LABELS.map(|phase| {
+                    ["error", "ok"].map(|outcome| {
+                        recorder.register_histogram(
+                            &key(
+                                "crab_iceberg_sql_phase_seconds",
+                                &[("phase", phase), ("outcome", outcome)],
+                            ),
+                            &METADATA,
+                        )
+                    })
+                }),
                 git: git::GitReadMetrics::new(&recorder),
                 webhooks: webhooks::WebhookMetrics::new(&recorder),
                 billing: BillingMetrics::new(&recorder),
@@ -154,6 +209,24 @@ impl Metrics {
                 ),
                 unclaimed_callbacks: recorder.register_counter(
                     &Key::from_static_name("crab_auth_unclaimed_callback_failures_total"),
+                    &METADATA,
+                ),
+                registry_retries: recorder.register_counter(
+                    &Key::from_static_name("crab_registry_cell_retries_total"),
+                    &METADATA,
+                ),
+                registry_responses: ["429", "503", "other_5xx", "other"].map(|status| {
+                    recorder.register_counter(
+                        &key("crab_registry_responses_total", &[("status", status)]),
+                        &METADATA,
+                    )
+                }),
+                registry_wait: recorder.register_histogram(
+                    &Key::from_static_name("crab_registry_admission_wait_seconds"),
+                    &METADATA,
+                ),
+                retention_failures: recorder.register_counter(
+                    &Key::from_static_name("crab_registry_retention_failures_total"),
                     &METADATA,
                 ),
                 catalog_refresh_failures: recorder.register_counter(
@@ -237,6 +310,14 @@ impl Metrics {
         })
     }
 
+    pub(crate) fn start_sql(&self, phase: SqlPhase) -> SqlObservation<'_> {
+        SqlObservation {
+            seconds: &self.inner.sql_seconds[phase as usize],
+            start: Instant::now(),
+            ok: false,
+        }
+    }
+
     pub(crate) fn datasets(&self) -> &DatasetMetrics {
         &self.inner.datasets
     }
@@ -260,6 +341,24 @@ impl Metrics {
 
     pub(crate) fn record_unclaimed_callback_failure(&self) {
         self.inner.unclaimed_callbacks.increment(1);
+    }
+
+    pub(crate) fn registry_response(&self, status: StatusCode) {
+        let index = match status {
+            StatusCode::TOO_MANY_REQUESTS => 0,
+            StatusCode::SERVICE_UNAVAILABLE => 1,
+            status if status.is_server_error() => 2,
+            _ => 3,
+        };
+        self.inner.registry_responses[index].increment(1);
+    }
+
+    pub(crate) fn registry_wait(&self, elapsed: Duration) {
+        self.inner.registry_wait.record(elapsed.as_secs_f64());
+    }
+
+    pub(crate) fn registry_retention_failure(&self) {
+        self.inner.retention_failures.increment(1);
     }
 
     pub(crate) fn record_catalog_refresh_failure(&self) {
@@ -337,6 +436,9 @@ impl Metrics {
     }
 
     pub(crate) fn render(&self, snapshot: RuntimeSnapshot) -> String {
+        self.inner
+            .registry_retries
+            .absolute(snapshot.registry_retries);
         self.inner.repositories.set(snapshot.repositories as f64);
         self.inner
             .catalog_healthy
@@ -600,6 +702,31 @@ impl Drop for ObservedBody {
 }
 
 fn describe_metrics(recorder: &impl Recorder) {
+    recorder.describe_histogram(
+        KeyName::from_const_str("crab_iceberg_sql_phase_seconds"),
+        Some(Unit::Seconds),
+        "Iceberg SQL phase duration by phase and outcome, including failed attempts.".into(),
+    );
+    describe_counter(
+        recorder,
+        "crab_registry_cell_retries_total",
+        "Retries dispatched to registry metadata Cells.",
+    );
+    describe_counter(
+        recorder,
+        "crab_registry_responses_total",
+        "Browser and native registry responses by overload and error status.",
+    );
+    describe_counter(
+        recorder,
+        "crab_registry_retention_failures_total",
+        "Failed registry retention sweeps or individual registry attempts.",
+    );
+    recorder.describe_histogram(
+        KeyName::from_const_str("crab_registry_admission_wait_seconds"),
+        Some(Unit::Seconds),
+        "Wait for browser registry and bulk download capacity.".into(),
+    );
     describe_counter(
         recorder,
         "crab_auth_unclaimed_callback_failures_total",

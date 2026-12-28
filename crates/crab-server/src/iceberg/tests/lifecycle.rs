@@ -2,6 +2,67 @@ use super::*;
 use crate::iceberg::maintenance;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn archived_repository_withholds_a_frozen_no_op_until_write_access_returns() {
+    use crate::{
+        auth::{Identity, Principal},
+        iceberg::{
+            Catalog, CatalogError,
+            commit::{Built, Outcome},
+            replay,
+        },
+        repository::settings::{load_lifecycle, replace_lifecycle},
+    };
+
+    let h = Harness::with_ci_key("iceberg-replay-access").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let actor = Identity {
+        issuer: h.server.auth.as_ref().unwrap().issuer().to_owned(),
+        subject: "alice-id".into(),
+        name: "Alice".into(),
+    };
+    let principal = Principal::table_maintenance(repo.id, actor.clone());
+    let catalog = Catalog::open(h.server.clone(), &principal, &prefix)
+        .await
+        .unwrap();
+    let id = replay::Key::maintenance(Uuid::now_v7());
+    let branch = catalog.branch().unwrap();
+    let lifecycle = load_lifecycle(&h.server, &repo).await.unwrap();
+    let result = catalog
+        .publish_replayable(id, branch, &actor, async {
+            // A no-op never goes through Git receive's final permission check.
+            replace_lifecycle(&h.server, &repo, lifecycle.version, true)
+                .await
+                .unwrap();
+            Ok(Built {
+                commit: None,
+                outcome: Outcome::Done,
+            })
+        })
+        .await;
+    assert!(matches!(result, Err(CatalogError::Forbidden(_))));
+    let archived = load_lifecycle(&h.server, &repo).await.unwrap();
+    replace_lifecycle(&h.server, &repo, archived.version, false)
+        .await
+        .unwrap();
+    let retry = catalog
+        .publish_replayable(id, branch, &actor, async {
+            panic!("the saved result must be recovered without rebuilding")
+        })
+        .await
+        .unwrap();
+    assert!(matches!(retry, Outcome::Done));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn browser_table_commands_pin_the_branch_and_replay_the_original_write() {
     assert_browser_commands(Harness::with_ci_key("iceberg-browser-commands").await).await;
 }
@@ -300,7 +361,7 @@ async fn maintenance_finishes_another_repository_while_one_branch_is_busy() {
     let turn = h
         .server
         .iceberg
-        .turn(repo.id, "refs/heads/dev")
+        .turn(repo.id, "refs/heads/dev", false)
         .await
         .unwrap();
     let worker = tokio::spawn(maintenance::run(h.server.clone()));

@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub(in crate::api::datasets) struct Stats {
     pub(in crate::api::datasets) rows: u64,
     pub(super) fields: BTreeMap<String, Field>,
+    #[serde(default, skip_serializing_if = "ClassNames::is_empty")]
+    pub(super) class_names: ClassNames,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -316,6 +318,14 @@ impl Stats {
     }
 
     pub(in crate::api::datasets) fn merge(&mut self, other: Stats) -> Result<(), Error> {
+        // File profiles can be restored independently from checkpoints.
+        // Only label a column when every file agrees on its entire dictionary.
+        if self.rows == 0 {
+            self.class_names = other.class_names;
+        } else {
+            self.class_names
+                .retain(|name, names| other.class_names.get(name) == Some(names));
+        }
         self.rows = self.rows.checked_add(other.rows).ok_or(Error::Invalid)?;
         for (name, field) in other.fields {
             let entry = self.fields.entry(name).or_default();

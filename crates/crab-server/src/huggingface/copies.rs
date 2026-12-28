@@ -81,7 +81,7 @@ pub(super) async fn duplicate(
         urlencoding::encode(owner),
         urlencoding::encode(name),
     );
-    super::repository_of(&hub.server, &route).await?;
+    super::repository_of(&hub.server, &route, None).await?;
     let (target, _) = hub
         .writer(
             &principal.clone().with_repository_owner(None),

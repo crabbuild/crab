@@ -114,6 +114,15 @@ impl Plan {
         self.live_readers
     }
 
+    /// Bytes from caller-supplied objects still eligible after reader, root
+    /// and grace checks. Delete-time revalidation can reduce this estimate.
+    pub fn additional_bytes(&self) -> u64 {
+        self.candidates
+            .iter()
+            .filter_map(|(object, kind)| matches!(kind, Kind::Additional).then_some(object.size))
+            .fold(0, u64::saturating_add)
+    }
+
     /// Enumerate candidate paths before reclamation consumes the plan.
     ///
     /// Only a successful reclaim matching the entire preview confirms removal.

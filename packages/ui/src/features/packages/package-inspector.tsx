@@ -52,6 +52,7 @@ import {
   type PackageVersionSummary,
   type RegistryRecord,
 } from "./api";
+import { VersionActionDialog, type VersionAction } from "./deleted-versions";
 import { CopyButton } from "./copy-button";
 import { ListError, usePagedList } from "./paged-list";
 import { IntegrationDialog } from "./integration-dialog";
@@ -196,7 +197,7 @@ function FileCard({ asset }: { asset: PackageAssetView }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <PackageIcon className="size-4 text-muted-foreground" />
-            <CardTitle className="font-mono text-sm">
+            <CardTitle className="break-all font-mono text-sm">
               {asset.filename}
             </CardTitle>
             <Badge variant="outline" className="font-mono">
@@ -207,13 +208,13 @@ function FileCard({ asset }: { asset: PackageAssetView }) {
             )}
           </div>
           <Button type="button" size="xs" variant="outline" asChild>
-            <a href={asset.download_path} download={asset.filename}>
+            <a href={asset.browser_download_path} download={asset.filename}>
               <DownloadIcon />
               Download
             </a>
           </Button>
         </div>
-        <CardDescription className="font-mono text-xs">
+        <CardDescription className="break-all font-mono text-xs">
           {asset.media_type} · {asset.download_path}
         </CardDescription>
       </CardHeader>
@@ -288,6 +289,7 @@ export function PackageInspector({
 }) {
   const [rev, setRev] = useState(0);
   const [integrateOpen, setIntegrateOpen] = useState(false);
+  const [target, setTarget] = useState<VersionAction>();
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [tagName, setTagName] = useState("latest");
@@ -379,49 +381,13 @@ export function PackageInspector({
     }
   }
 
-  async function softDeleteVersion(version: string) {
-    setActionBusy(true);
-    setActionError(undefined);
-    try {
-      await mutatePackage(
-        csrf,
-        `/api/package-registries/${encodeURIComponent(registry.id)}/packages/versions?package=${encodeURIComponent(packageName)}&version=${encodeURIComponent(version)}`,
-        "DELETE",
-      );
-      setRev((v) => v + 1);
-    } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : "Failed to delete version",
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  }
-
-  async function restoreVersion(version: string) {
-    setActionBusy(true);
-    setActionError(undefined);
-    try {
-      await mutatePackage(
-        csrf,
-        `/api/package-registries/${encodeURIComponent(registry.id)}/packages/versions/restore?package=${encodeURIComponent(packageName)}&version=${encodeURIComponent(version)}`,
-        "POST",
-      );
-      setRev((v) => v + 1);
-    } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : "Failed to restore version",
-      );
-    } finally {
-      setActionBusy(false);
-    }
-  }
-
   return (
     <Result state={detailState} timingLabel="Package details">
       {(detail) => {
         const current = detail.version;
         const activeVersion = current.version;
+        const withdrawn = registry.ecosystem === "rubygems" && current.yanked;
+        const downloadable = current.deleted_at_ms === null && !withdrawn;
         // Xet totals cover the first page of files; the card says so when
         // more remain.
         const xetStats = summarizePackageXet(detail.files.files);
@@ -441,6 +407,7 @@ export function PackageInspector({
           displayName: detail.display_name,
           version: activeVersion,
           filename: detail.files.files[0]?.filename,
+          visibility: registry.visibility,
         });
 
         const depsEntries: [string, string][] = (() => {
@@ -485,7 +452,25 @@ export function PackageInspector({
         })();
 
         return (
-          <div className="grid gap-5">
+          <div className="grid min-w-0 grid-cols-1 gap-5">
+            {owner && target && (
+              <VersionActionDialog
+                registry={registry}
+                csrf={csrf}
+                target={target}
+                onClose={() => setTarget(undefined)}
+                onChanged={() => setRev((value) => value + 1)}
+              />
+            )}
+            {selectedVersion && selectedVersion !== activeVersion && (
+              <p
+                role="status"
+                className="m-0 wrap-anywhere rounded-lg border p-3 text-sm"
+              >
+                Version {selectedVersion} was not found. Showing {activeVersion}
+                .
+              </p>
+            )}
             <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border bg-card p-4">
               <div className="grid min-w-0 gap-1.5">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -527,14 +512,16 @@ export function PackageInspector({
                     {current.summary}
                   </p>
                 )}
-                <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
-                  <span className="truncate">{installCmd}</span>
-                  <CopyButton
-                    value={installCmd}
-                    label="Copy install"
-                    size="xs"
-                  />
-                </div>
+                {downloadable && installCmd && (
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
+                    <span className="truncate">{installCmd}</span>
+                    <CopyButton
+                      value={installCmd}
+                      label="Copy install"
+                      size="xs"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -573,6 +560,8 @@ export function PackageInspector({
               owner={registry.owner}
               registrySlug={registry.slug}
               packageName={detail.package}
+              filename={detail.files.files[0]?.filename}
+              visibility={registry.visibility}
               version={activeVersion}
               onManageTokens={onManageTokens}
             />
@@ -602,7 +591,7 @@ export function PackageInspector({
                 <CardContent className="text-xs text-muted-foreground">
                   {xetStats.xetAssets > 0
                     ? `${xetStats.xetAssets} Xet assets · ${xetStats.uniqueXorbs} XORBs`
-                    : "Files below 16 MiB Xet CDC threshold"}
+                    : "Files stored as whole blobs"}
                   {detail.files.more &&
                     ` (first ${detail.files.files.length} files)`}
                 </CardContent>
@@ -663,7 +652,7 @@ export function PackageInspector({
             >
               <TabsList
                 variant="line"
-                className="w-full justify-start border-b pb-1"
+                className="max-w-full justify-start overflow-x-auto border-b pb-1"
               >
                 <TabsTrigger value="assets">
                   <HardDriveIcon />
@@ -684,11 +673,19 @@ export function PackageInspector({
               </TabsList>
 
               <TabsContent value="assets" className="mt-4 grid gap-4">
-                <VersionFiles
-                  first={detail.files}
-                  url={`${packagesUrl}/files?${packageQuery}&version=${encodeURIComponent(activeVersion)}`}
-                  version={activeVersion}
-                />
+                {downloadable ? (
+                  <VersionFiles
+                    first={detail.files}
+                    url={`${packagesUrl}/files?${packageQuery}&version=${encodeURIComponent(activeVersion)}`}
+                    version={activeVersion}
+                  />
+                ) : (
+                  <p className="text-sm text-muted-foreground">
+                    {withdrawn
+                      ? "Yanked gems cannot be downloaded."
+                      : "Downloads are unavailable while this version is deleted."}
+                  </p>
+                )}
               </TabsContent>
 
               <TabsContent value="metadata" className="mt-4 grid gap-4">
@@ -839,7 +836,8 @@ export function PackageInspector({
                           <Input
                             value={yankReason}
                             onChange={(e) => setYankReason(e.target.value)}
-                            placeholder="Optional yank / deprecation reason..."
+                            aria-label="Reason for yanking the version"
+                            placeholder="Optional reason for yanking this version"
                             className="max-w-sm"
                             disabled={actionBusy}
                           />
@@ -937,8 +935,13 @@ export function PackageInspector({
                                       size="xs"
                                       variant="ghost"
                                       disabled={actionBusy}
+                                      aria-label={`Delete version ${ver.version}`}
                                       onClick={() =>
-                                        softDeleteVersion(ver.version)
+                                        setTarget({
+                                          name: detail.package,
+                                          version: ver.version,
+                                          action: "delete",
+                                        })
                                       }
                                     >
                                       <Trash2Icon />
@@ -951,7 +954,13 @@ export function PackageInspector({
                                     size="xs"
                                     variant="outline"
                                     disabled={actionBusy}
-                                    onClick={() => restoreVersion(ver.version)}
+                                    onClick={() =>
+                                      setTarget({
+                                        name: detail.package,
+                                        version: ver.version,
+                                        action: "restore",
+                                      })
+                                    }
                                   >
                                     <RotateCcwIcon />
                                     Restore

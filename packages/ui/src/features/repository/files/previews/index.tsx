@@ -228,6 +228,7 @@ function useObjectUrl(bytes: Uint8Array, mime: string) {
 }
 
 export function InlineMedia({
+  zoom,
   url,
   size,
   descriptor,
@@ -237,6 +238,7 @@ export function InlineMedia({
   size: number;
   descriptor: PreviewDescriptor;
   name: string;
+  zoom?: boolean;
 }) {
   const { bytes, error } = useBinary(url, size);
   const src = useObjectUrl(
@@ -245,6 +247,8 @@ export function InlineMedia({
   );
   if (error) return <p role="alert">{error}</p>;
   if (!bytes || !src) return <p role="status">Loading preview…</p>;
+  if (zoom && descriptor.kind === "image")
+    return <ImagePreview descriptor={descriptor} bytes={bytes} name={name} />;
   return descriptor.kind === "image" ? (
     <img
       src={src}
@@ -254,6 +258,7 @@ export function InlineMedia({
   ) : (
     <MediaPlayer
       key={src}
+      bytes={bytes}
       name={name}
       src={src}
       video={descriptor.kind === "video"}

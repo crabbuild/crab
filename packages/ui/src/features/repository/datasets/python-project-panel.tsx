@@ -1,3 +1,4 @@
+import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -502,9 +503,9 @@ function FileList({
           >
             {action !== "delete" && (
               <div className="space-y-1.5">
-                <label htmlFor={id} className="text-sm font-medium">
+                <Label htmlFor={id} className="text-sm font-medium">
                   File path
-                </label>
+                </Label>
                 <Input
                   id={id}
                   value={path}

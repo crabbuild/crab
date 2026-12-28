@@ -32,7 +32,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-use scan_plan::{DONE, InputKind, Operation, ScanPlan};
+use scan_plan::{DONE, InputKind, Operation, ScanPlan, WorkerFailure};
 
 const BATCH_SIZE: usize = 8192;
 type Fetch = Arc<dyn Fn(u8, Option<(i64, i64)>) -> Result<Bytes> + Send + Sync>;
@@ -43,11 +43,42 @@ pub(super) fn main() -> ExitCode {
     // contain SQL, values or file names.
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::from(2),
+        Err(error) => ExitCode::from(classify(error.as_ref()) as u8),
     }
 }
 
+fn classify(error: &(dyn std::error::Error + 'static)) -> WorkerFailure {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if let Some(failure) = current.downcast_ref::<WorkerFailure>() {
+            return *failure;
+        }
+        if let Some(error) = current.downcast_ref::<DataFusionError>() {
+            match error.find_root() {
+                DataFusionError::ResourcesExhausted(_) => return WorkerFailure::ResourceLimit,
+                DataFusionError::Plan(_)
+                | DataFusionError::SQL(..)
+                | DataFusionError::SchemaError(..)
+                | DataFusionError::NotImplemented(_) => return WorkerFailure::UnsupportedSql,
+                _ => {}
+            }
+        }
+        if let Some(io) = current.downcast_ref::<std::io::Error>()
+            && let Some(failure) = io.get_ref().and_then(|e| e.downcast_ref::<WorkerFailure>())
+        {
+            return *failure;
+        }
+        cause = current.source();
+    }
+    WorkerFailure::ExecutionFailed
+}
+
 fn run() -> Result<()> {
+    {
+        let mut out = std::io::stdout().lock();
+        out.write_all(scan_plan::WORKER_HELLO)?;
+        out.flush()?;
+    }
     let (sql, aliases, kind): (String, Vec<String>, scan_plan::InputKind) =
         serde_json::from_slice(&receive(64 << 10)?)?;
 
@@ -68,7 +99,9 @@ fn run() -> Result<()> {
         limit(Resource::Core, 0)?;
         let cpu = match kind {
             InputKind::FullDataset { .. } => 240,
-            InputKind::BackgroundIceberg => scan_plan::BACKGROUND_SECONDS - 120,
+            InputKind::BackgroundIceberg | InputKind::BackgroundCompare => {
+                scan_plan::BACKGROUND_SECONDS - 120
+            }
             _ => 15,
         };
         limit(Resource::Cpu, cpu)?;
@@ -77,6 +110,7 @@ fn run() -> Result<()> {
     }
     let kind = match kind {
         InputKind::BackgroundIceberg => InputKind::Iceberg,
+        InputKind::BackgroundCompare => InputKind::Compare,
         other => other,
     };
     let output = tokio::runtime::Builder::new_current_thread()
@@ -137,6 +171,9 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
     }
+    if matches!(operation, Operation::Partial) {
+        return partial::execute(query).await;
+    }
     let limit = match operation {
         Operation::Reduce { .. } => scan_plan::MAP_BYTES + 4,
         _ => MAX_RESULT,
@@ -168,6 +205,7 @@ fn frame(input: &mut Bytes) -> Result<Bytes> {
 struct Query {
     ctx: SessionContext,
     plan: LogicalPlan,
+    partial: Option<LogicalPlan>,
     plans: Vec<ScanPlan>,
     dataset: bool,
 }
@@ -262,9 +300,18 @@ async fn prepare(
     if rebind {
         plan = logical(&ctx, sql, aliases, dataset).await?;
     }
+    let partial = if !dataset
+        && let [scan] = plans.as_mut_slice()
+        && !scan.additive
+    {
+        partial::averages(&plan, scan)?
+    } else {
+        None
+    };
     Ok(Query {
         ctx,
         plan,
+        partial,
         plans,
         dataset,
     })
@@ -306,7 +353,7 @@ async fn explain(query: Query) -> Result<Vec<u8>> {
         Ok(())
     }
 
-    let plan = widen_sums(query.plan)?;
+    let plan = widen_aggregates(query.plan, query.dataset)?;
     let physical = query.ctx.state().create_physical_plan(&plan).await?;
     let mut steps = Vec::new();
     visit(physical.as_ref(), 0, &mut steps)?;
@@ -322,7 +369,7 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
     } else {
         lineage::metadata(&plan)
     };
-    let plan = widen_sums(plan)?;
+    let plan = widen_aggregates(plan, dataset)?;
     let stream = ctx
         .execute_logical_plan(plan)
         .await?
@@ -338,28 +385,41 @@ async fn encode(
     mut stream: datafusion::physical_plan::SendableRecordBatchStream,
     lineage: Option<String>,
 ) -> Result<Vec<u8>> {
-    let mut output = vec![0; MAX_RESULT];
-    let mut remaining = &mut output[..];
+    let mut output = Vec::new();
     let mut schema = stream.schema();
     if let Some(lineage) = lineage {
         Arc::make_mut(&mut schema)
             .metadata
             .insert("crab.lineage".into(), lineage);
     }
-    let mut writer = StreamWriter::try_new(&mut remaining, &schema)?;
+    let mut writer = StreamWriter::try_new(ResultBuffer(&mut output), &schema)?;
     let mut rows = 0;
     while let Some(batch) = stream.try_next().await? {
         rows += batch.num_rows();
         if rows > 10_000 {
-            return Err("too many rows".into());
+            return Err(WorkerFailure::ResultLimit.into());
         }
         writer.write(&batch)?;
     }
     writer.finish()?;
     drop(writer);
-    let length = MAX_RESULT - remaining.len();
-    output.truncate(length);
     Ok(output)
+}
+
+struct ResultBuffer<'a>(&'a mut Vec<u8>);
+
+impl Write for ResultBuffer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_RESULT - self.0.len() {
+            return Err(std::io::Error::other(WorkerFailure::ResultLimit));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 async fn dataset_rows(
@@ -462,9 +522,22 @@ fn validate(plan: &LogicalPlan, aliases: &[String], dataset: bool) -> Result<()>
                                     | Operator::Modulo
                             )
                     }
+                    Expr::AggregateFunction(f) if !dataset && f.func.name() == "avg" => {
+                        // Reject before advertising a scan or opening an exchange.
+                        let LogicalPlan::Aggregate(group) = node else {
+                            return Err(unsupported());
+                        };
+                        let [arg @ Expr::Column(_)] = f.params.args.as_slice() else {
+                            return Err(unsupported());
+                        };
+                        !f.params.distinct
+                            && matches!(
+                                arg.get_type(group.input.schema().as_ref())?,
+                                DataType::Int32 | DataType::Int64
+                            )
+                    }
                     Expr::AggregateFunction(f) => {
-                        matches!(f.func.name(), "count" | "sum" | "min" | "max")
-                            || dataset && f.func.name() == "avg"
+                        matches!(f.func.name(), "count" | "sum" | "min" | "max" | "avg")
                     }
                     _ => false,
                 };
@@ -482,7 +555,7 @@ fn validate(plan: &LogicalPlan, aliases: &[String], dataset: bool) -> Result<()>
 
 // DataFusion accumulates integer SUM with wrapping addition. A join can
 // contribute 10^10 values. Leave ten digits for the accumulation.
-fn widen_sums(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
+fn widen_aggregates(plan: LogicalPlan, dataset: bool) -> datafusion::error::Result<LogicalPlan> {
     Ok(plan
         .transform_up(|mut node| {
             if let LogicalPlan::Aggregate(aggregate) = &mut node {
@@ -491,6 +564,18 @@ fn widen_sums(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
                     let Expr::AggregateFunction(function) = expr else {
                         return Err(DataFusionError::Plan("unsupported aggregate".into()));
                     };
+                    if !dataset && function.func.name() == "avg" {
+                        // Compute integer totals before rounding to Float64. Each
+                        // grouped reducer owns all rows for its key. Never merge
+                        // partition averages as if they were additive totals.
+                        let [arg @ Expr::Column(_)] = function.params.args.as_slice() else {
+                            return Err(DataFusionError::Plan("AVG requires a column".into()));
+                        };
+                        let kind = arg.get_type(aggregate.input.schema().as_ref())?;
+                        function.func = sum::integer(kind, true);
+                        *expr = expr.clone().alias(name);
+                        continue;
+                    }
                     if function.func.name() != "sum" {
                         continue;
                     }
@@ -502,7 +587,7 @@ fn widen_sums(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
                         kind @ (DataType::Int32 | DataType::Int64)
                             if aggregate.group_expr.is_empty() && !function.params.distinct =>
                         {
-                            function.func = sum::integer(kind);
+                            function.func = sum::integer(kind, false);
                             *expr = expr.clone().alias(name);
                         }
                         DataType::Int32 | DataType::Int64 => {

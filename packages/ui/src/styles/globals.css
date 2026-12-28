@@ -12426,7 +12426,7 @@ body:has(dialog.data-results:modal) {
   [data-compact="studio"] .studio-more,
   [data-compact="studio"] .studio-selectors[data-single="true"],
   [data-compact="studio"]:has([aria-label="SQL workbench"][aria-current])
-    > details:not([open]) {
+    > [data-slot="collapsible"][data-state="closed"] {
     display: none;
   }
   [data-compact="studio"] .studio-selection {

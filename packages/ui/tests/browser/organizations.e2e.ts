@@ -31,6 +31,7 @@ async function fixture(page: Page) {
     writes: unknown[];
     fail: boolean;
     metadataVisible: boolean;
+    packagesEnabled: boolean;
     projectPolicy: OrganizationProjectPolicy;
     policy: {
       version: number;
@@ -67,6 +68,7 @@ async function fixture(page: Page) {
     writes: [],
     fail: false,
     metadataVisible: true,
+    packagesEnabled: true,
     policy: {
       version: 0,
       member_creation: false,
@@ -184,6 +186,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           organization: state.organization,
+          package_registries: state.packagesEnabled,
           role: state.role,
           actor: alice,
         },
@@ -212,6 +215,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           organization: state.organization,
+          package_registries: state.packagesEnabled,
           role: state.role,
           actor: alice,
         },
@@ -3665,4 +3669,363 @@ test("a saved external connector keeps its authorized endpoint on the manual for
   await expect(url).toBeEditable();
   await expect(url).toHaveValue("");
   await expect(page.getByLabel("Connector bearer token")).toHaveValue("");
+});
+
+test("disabled registries stay out of organization navigation and requests", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.packagesEnabled = false;
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/package-registries"))
+      requests.push(request.url());
+  });
+  await page.goto(root);
+  await expect(
+    page.getByRole("heading", { name: state.organization.name }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: /packages/i })).toHaveCount(0);
+  await page.goto(root + "?tab=packages");
+  await expect(
+    page.getByText("Package registries are unavailable on this server."),
+  ).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+test("package directory pages by slug and only loads activity on demand", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  const owner = state.organization.handle;
+  const registry = {
+    id: "01900000-0000-7000-8000-000000000092",
+    owner,
+    slug: "team_python",
+    display_name: "Team wheels",
+    description: "Python packages",
+    visibility: "private",
+    ecosystem: "pypi",
+  };
+  const queries: string[] = [];
+  await page.route("**/api/owners/*/package-registries?*", (route) => {
+    const url = new URL(route.request().url());
+    queries.push(url.search);
+    const more =
+      !url.searchParams.has("after") && !url.searchParams.has("prefix");
+    const item = more
+      ? { ...registry, slug: "first", display_name: "First registry" }
+      : registry;
+    return route.fulfill({
+      json: {
+        registries: [item],
+        items: [],
+        stats: {},
+        next_slug: more ? "first" : null,
+      },
+    });
+  });
+  let activity = 0;
+  await page.route("**/api/package-registries/*/usage", (route) => {
+    activity++;
+    return route.fulfill({
+      json: {
+        package_count: 1,
+        version_count: 3,
+        asset_count: 4,
+        total_size_bytes: 12000,
+        sample_items: [
+          {
+            name: "example",
+            reference: "1.2.3",
+            size_bytes: 5000,
+            updated_at_ms: 1700000000000,
+          },
+        ],
+      },
+    });
+  });
+  await page.goto(`${root}?tab=packages`);
+  await expect(
+    page.getByRole("link", { name: "First registry" }),
+  ).toBeVisible();
+  expect(
+    queries.every((query) => query === "?limit=12&include_usage=false"),
+  ).toBeTruthy();
+  expect(activity).toBe(0);
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Team wheels" })).toBeVisible();
+  expect(queries.at(-1)).toContain("after=first");
+  await page.getByRole("link", { name: "PyPI", exact: true }).click();
+  await page
+    .getByRole("searchbox", { name: "Filter by slug prefix" })
+    .fill("TEAM_");
+  await expect
+    .poll(() => queries.at(-1))
+    .toBe("?limit=12&include_usage=false&ecosystem=pypi&prefix=team_");
+  await page.getByRole("button", { name: "Activity" }).click();
+  await expect(page.getByRole("link", { name: "example" })).toHaveAttribute(
+    "href",
+    `/${owner}?tab=packages&ecosystem=pypi&registry=team_python&pkg=example&ver=1.2.3`,
+  );
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await selectDarkTheme(page);
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+});
+
+test("package registry creation retries the same request and opens a private registry", async ({
+  page,
+}) => {
+  const { organization } = await fixture(page);
+  const record = {
+    id: "01900000-0000-7000-8000-000000000093",
+    owner: organization.handle,
+    slug: "releases",
+    ecosystem: "generic",
+    display_name: "Releases",
+    description: "",
+    visibility: "private",
+    policy_revision: 1,
+    storage_generation: 1,
+    retention: null,
+  };
+  const submissions: unknown[] = [];
+  await page.route("**/api/owners/*/package-registries", (route) => {
+    const request = route.request();
+    expect(request.headers()["x-csrf-token"]).toBe("csrf");
+    submissions.push(request.postDataJSON());
+    if (submissions.length === 1)
+      return route.fulfill({
+        status: 503,
+        json: { error: { message: "Please retry" } },
+      });
+    return route.fulfill({ status: 201, json: record });
+  });
+  await page.route("**/api/owners/*/package-registries/releases", (route) =>
+    route.fulfill({ json: record }),
+  );
+  await page.route("**/api/package-registries/*/packages?*", (route) =>
+    route.fulfill({ json: { packages: [], total: null, more: false } }),
+  );
+  await page.goto(`${root}?tab=packages&ecosystem=generic`);
+  await page.getByRole("button", { name: "New registry" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Display name").fill("Releases");
+  await dialog
+    .getByRole("button", { name: "Create Registry", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toHaveText("Please retry");
+  await dialog
+    .getByRole("button", { name: "Create Registry", exact: true })
+    .click();
+  await expect(
+    page.getByText("Publish your first Generic package"),
+  ).toBeVisible();
+  expect(submissions).toEqual([
+    expect.objectContaining({
+      slug: "releases",
+      ecosystem: "generic",
+      visibility: "private",
+      request_id: expect.any(String),
+    }),
+    submissions[0],
+  ]);
+});
+
+test("registry members see setup without requesting owner credentials", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.role = "member";
+  let tokenReads = 0;
+  await page.route("**/api/owners/*/package-registries/tools", (route) =>
+    route.fulfill({
+      json: {
+        id: "01900000-0000-7000-8000-000000000094",
+        owner: state.organization.handle,
+        slug: "tools",
+        ecosystem: "generic",
+        display_name: "Tools",
+        visibility: "private",
+        retention: null,
+      },
+    }),
+  );
+  await page.route("**/api/package-registries/*/packages?*", (route) =>
+    route.fulfill({ json: { packages: [], total: null, more: false } }),
+  );
+  await page.route("**/api/package-registries/*/tokens**", (route) => {
+    tokenReads++;
+    return route.fulfill({ status: 403 });
+  });
+  await page.goto(`${root}?tab=packages&registry=tools&view=tokens`);
+  await expect(
+    page.getByText("Publish your first Generic package"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", {
+      name: /Access Tokens|Recently deleted|Upload Artifact/,
+    }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "CLI & CI Setup" }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Manage Tokens" })).toHaveCount(
+    0,
+  );
+  expect(tokenReads).toBe(0);
+});
+
+test("package recovery keeps a failed restore open and returns to the exact version on success", async ({
+  page,
+}) => {
+  const { organization } = await fixture(page);
+  const registry = {
+    id: "01900000-0000-7000-8000-000000000095",
+    owner: organization.handle,
+    slug: "builds",
+    ecosystem: "generic",
+    display_name: "Builds",
+    visibility: "private",
+    retention: null,
+  };
+  await page.route("**/api/owners/*/package-registries/builds", (route) =>
+    route.fulfill({ json: registry }),
+  );
+  await page.route("**/api/package-registries/*/deleted", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            package: "tool",
+            version: "1+test",
+            deleted_at_ms: Date.now(),
+            expires_at_ms: Date.now() + 30 * 86400000,
+          },
+        ],
+        more: false,
+      },
+    }),
+  );
+  let attempts = 0;
+  await page.route(
+    "**/api/package-registries/*/packages/versions/restore?*",
+    (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(new URL(route.request().url()).searchParams.get("version")).toBe(
+        "1+test",
+      );
+      attempts++;
+      return attempts === 1
+        ? route.fulfill({
+            status: 503,
+            json: { error: { message: "Registry unavailable" } },
+          })
+        : route.fulfill({ json: { restored: true } });
+    },
+  );
+  await page.goto(`${root}?tab=packages&registry=builds&view=deleted`);
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Reassign tags separately");
+  const submit = dialog.getByRole("button", { name: "Restore version" });
+  await submit.click();
+  await expect(dialog).toContainText("Registry unavailable");
+  await submit.click();
+  await expect(page).toHaveURL(
+    (url) =>
+      url.searchParams.get("pkg") === "tool" &&
+      url.searchParams.get("ver") === "1+test",
+  );
+});
+
+test("OCI versions load on demand and deleting the inspected tag retains its digest link", async ({
+  page,
+}) => {
+  const { organization } = await fixture(page);
+  const registry = {
+    id: "01900000-0000-7000-8000-000000000096",
+    owner: organization.handle,
+    slug: "containers",
+    ecosystem: "oci",
+    display_name: "Team images",
+    visibility: "private",
+    retention: null,
+  };
+  const first = `sha256:${"a".repeat(64)}`;
+  const second = `sha256:${"b".repeat(64)}`;
+  let deleted = false;
+  const manifest = (digest: string) => ({
+    image: "service",
+    digest,
+    media_type: "application/vnd.oci.image.manifest.v1+json",
+    created_at_ms: 1700000000000,
+    deleted_at_ms: deleted && digest === second ? Date.now() : null,
+  });
+  const pages: (string | null)[] = [];
+  await page.route("**/api/owners/*/package-registries/containers", (route) =>
+    route.fulfill({ json: registry }),
+  );
+  await page.route("**/api/package-registries/*/inspect?*", (route) =>
+    route.fulfill({
+      json: {
+        registry,
+        manifest: manifest(second),
+        target_manifest: manifest(second),
+        config: null,
+        layers: [],
+        platforms: [],
+        tags: [],
+        referrers: [],
+        tag_history: [],
+        is_index: false,
+        raw_manifest: {},
+      },
+    }),
+  );
+  await page.route("**/api/package-registries/*/versions?*", (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    pages.push(cursor);
+    return route.fulfill({
+      json: {
+        items: [
+          { manifest: manifest(cursor ? second : first), tags: [], edges: [] },
+        ],
+        next_digest: cursor ? null : first,
+      },
+    });
+  });
+  await page.route("**/api/package-registries/*/versions/*?*", (route) => {
+    expect(route.request().method()).toBe("DELETE");
+    const url = new URL(route.request().url());
+    expect(decodeURIComponent(url.pathname)).toBe(
+      `/api/package-registries/${registry.id}/versions/${second}`,
+    );
+    expect(url.searchParams.get("image")).toBe("service");
+    deleted = true;
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto(
+    `${root}?tab=packages&registry=containers&image=service&ref=latest`,
+  );
+  const pull = page.getByRole("button", { name: "Copy pull" });
+  await expect(pull).toBeVisible();
+  expect(pages).toEqual([]);
+  await page.getByRole("tab", { name: "Versions & Tags" }).click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await page.getByRole("button", { name: `Delete manifest ${second}` }).click();
+  expect(pages.at(-1)).toBe(first);
+  expect(deleted).toBe(false);
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Delete version" })
+    .click();
+  await expect(page).toHaveURL((url) => url.searchParams.get("ref") === second);
+  await expect(
+    page.getByText(/hidden from pulls until restored/),
+  ).toBeVisible();
+  await expect(pull).toHaveCount(0);
 });

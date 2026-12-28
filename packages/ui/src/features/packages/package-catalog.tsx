@@ -35,6 +35,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { Organization } from "@/lib/contracts";
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { formatBytes } from "@/lib/format";
 import {
   buildEcosystemSnippets,
@@ -45,13 +46,14 @@ import {
   type PackagesListResponse,
   type RegistryRecord,
 } from "./api";
+import { CommandBlock } from "./integration-dialog";
 import { CopyButton } from "./copy-button";
 import { EcosystemIcon, ecosystemProfile } from "./ecosystem-meta";
 import { ListError, usePagedList } from "./paged-list";
 
 /** The page of packages after those shown. */
 function packagesAfter(url: string, shown: PackageSummary[]) {
-  return `${url}&skip=${shown.length}`;
+  return `${url}&after=${encodeURIComponent(shown.at(-1)?.package ?? "")}`;
 }
 
 function packagePage(reply: PackagesListResponse) {
@@ -81,6 +83,7 @@ export function PackageCatalog({
   const [upSummary, setUpSummary] = useState("");
   const [upTag, setUpTag] = useState("latest");
   const [upFile, setUpFile] = useState<File | null>(null);
+  const capture = useRequestLifetime({ scope: registry.id });
   const [upBusy, setUpBusy] = useState(false);
   const [upError, setUpError] = useState<string>();
 
@@ -104,13 +107,6 @@ export function PackageCatalog({
   }>();
   if (list.reply && list.reply !== shown?.reply)
     setShown({ reply: list.reply, entries: list.entries });
-  // Offsets shift when a package publishes between pages, which can list a
-  // package twice.
-  const listed = (shown?.entries ?? []).filter(
-    (item, index, all) =>
-      all.findIndex((other) => other.package === item.package) === index,
-  );
-
   const host = registryHostFromLocation();
   const eco = ecosystemInfo(registry.ecosystem);
   const profile = ecosystemProfile(registry.ecosystem);
@@ -119,6 +115,7 @@ export function PackageCatalog({
     host,
     owner: organization.handle,
     registrySlug: registry.slug,
+    visibility: registry.visibility,
   });
 
   function openUploadDialog() {
@@ -127,12 +124,21 @@ export function PackageCatalog({
         ? `com.${organization.handle}:sdk-core`
         : "release-bundle",
     );
+    setUpError(undefined);
+    setUpFile(null);
     setUploadOpen(true);
   }
 
   async function submitUpload(event: React.FormEvent) {
     event.preventDefault();
     if (!upFile || !upPkg.trim() || !upVer.trim()) return;
+    if (upFile.size > 64 * 1024 * 1024) {
+      setUpError(
+        "Browser uploads are limited to 64 MiB. Use the CLI for files up to 256 MiB.",
+      );
+      return;
+    }
+    const operation = capture();
     setUpBusy(true);
     setUpError(undefined);
     try {
@@ -143,7 +149,7 @@ export function PackageCatalog({
       });
       if (upSummary.trim()) params.set("summary", upSummary.trim());
       if (upTag.trim()) params.set("tag", upTag.trim());
-      const resp = await fetch(
+      const resp = await operation.fetch(
         `/api/package-registries/${encodeURIComponent(registry.id)}/packages/upload?${params.toString()}`,
         {
           method: "PUT",
@@ -151,6 +157,7 @@ export function PackageCatalog({
             "X-CSRF-Token": csrf,
           },
           body: upFile,
+          signal: AbortSignal.timeout(300_000),
         },
       );
       if (!resp.ok) {
@@ -160,17 +167,26 @@ export function PackageCatalog({
           const parsed = JSON.parse(txt) as { error?: { message?: string } };
           if (parsed?.error?.message) msg = parsed.error.message;
         } catch {
-          // ignore
+          // A proxy may send a plain HTTP error. Keep the status visible.
         }
         throw new Error(msg);
       }
+      if (
+        resp.status !== 201 ||
+        !resp.headers.get("content-type")?.includes("application/json")
+      ) {
+        throw new Error(
+          "Upload unconfirmed. Check the package before retrying.",
+        );
+      }
       setUploadOpen(false);
       setUpFile(null);
-      setRev((v) => v + 1);
+      onSelectPackage(upPkg.trim(), upVer.trim());
     } catch (error) {
-      setUpError(error instanceof Error ? error.message : "Upload failed");
+      if (operation.current())
+        setUpError(error instanceof Error ? error.message : "Upload failed");
     } finally {
-      setUpBusy(false);
+      if (operation.current()) setUpBusy(false);
     }
   }
 
@@ -179,14 +195,14 @@ export function PackageCatalog({
       <Result
         state={{
           loading: !shown && !list.error,
-          data: shown && { ...shown.reply, packages: listed },
+          data: shown && { ...shown.reply, packages: shown.entries },
           error: shown ? undefined : list.error,
           retry: () => setRev((value) => value + 1),
         }}
         timingLabel={`${eco.shortLabel} packages`}
       >
-        {({ packages, total }) => {
-          if (!search && total === 0) {
+        {({ packages }) => {
+          if (!search && !filter && packages.length === 0) {
             const firstTab = snippets.tabs[0];
             return (
               <Card>
@@ -199,7 +215,9 @@ export function PackageCatalog({
                       </CardTitle>
                       <CardDescription>
                         Endpoint:{" "}
-                        <code className="text-xs">{snippets.endpointUrl}</code>
+                        <code className="wrap-anywhere text-xs">
+                          {snippets.endpointUrl}
+                        </code>
                       </CardDescription>
                     </div>
                     {owner && profile.supportsBrowserUpload && (
@@ -215,19 +233,9 @@ export function PackageCatalog({
                     )}
                   </div>
                 </CardHeader>
-                <CardContent className="grid gap-4">
+                <CardContent className="grid grid-cols-1 gap-4">
                   {firstTab?.blocks.map((block) => (
-                    <div key={block.title} className="grid gap-1.5">
-                      <span className="text-xs font-semibold text-muted-foreground">
-                        {block.title}
-                      </span>
-                      <div className="flex items-start gap-2 rounded-lg border bg-muted/30 px-3 py-2 font-mono text-xs">
-                        <pre className="m-0 min-w-0 flex-1 overflow-x-auto">
-                          {block.code}
-                        </pre>
-                        <CopyButton value={block.code} label="Copy" size="xs" />
-                      </div>
-                    </div>
+                    <CommandBlock key={block.title} {...block} />
                   ))}
                   <div>
                     <Button
@@ -237,7 +245,7 @@ export function PackageCatalog({
                       onClick={onOpenIntegrate}
                     >
                       <TerminalIcon />
-                      View All {eco.shortLabel} Setup & CI Snippets
+                      More setup options
                     </Button>
                   </div>
                 </CardContent>
@@ -253,13 +261,15 @@ export function PackageCatalog({
                   <Input
                     value={filter}
                     onChange={(e) => setFilter(e.target.value)}
+                    aria-label="Search packages"
                     placeholder={`Search ${eco.shortLabel} ${profile.itemLabelPlural.toLowerCase()}...`}
                     className="pl-8"
                   />
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="text-xs text-muted-foreground tabular-nums">
-                    {packages.length} of {total}{" "}
+                    {packages.length}
+                    {list.more ? "+" : ""}{" "}
                     {profile.itemLabelPlural.toLowerCase()}
                   </span>
                   {owner && profile.supportsBrowserUpload && (
@@ -402,12 +412,14 @@ export function PackageCatalog({
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="inline-flex items-center gap-1">
-                              <CopyButton
-                                value={installCmd}
-                                size="icon-xs"
-                                variant="ghost"
-                                label="Copy install command"
-                              />
+                              {installCmd && (
+                                <CopyButton
+                                  value={installCmd}
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  label="Copy install command"
+                                />
+                              )}
                               <Button
                                 type="button"
                                 size="xs"
@@ -449,12 +461,18 @@ export function PackageCatalog({
         }}
       </Result>
 
-      <Dialog open={uploadOpen} onOpenChange={setUploadOpen}>
-        <DialogContent>
+      <Dialog
+        open={uploadOpen}
+        onOpenChange={(open) => {
+          if (!upBusy) setUploadOpen(open);
+        }}
+      >
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Upload Artifact to {registry.slug}</DialogTitle>
             <DialogDescription>
-              Files ≥ 16 MiB are automatically chunked and deduplicated via Xet.
+              Publish a versioned file. An existing file cannot be replaced with
+              different content.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={submitUpload} className="grid gap-4">
@@ -467,7 +485,11 @@ export function PackageCatalog({
               </p>
             )}
             <div className="grid gap-1.5">
-              <Label htmlFor="up-pkg">Package coordinate</Label>
+              <Label htmlFor="up-pkg">
+                {registry.ecosystem === "maven"
+                  ? "Maven coordinate (groupId:artifactId)"
+                  : "Package name"}
+              </Label>
               <Input
                 id="up-pkg"
                 value={upPkg}
@@ -507,7 +529,7 @@ export function PackageCatalog({
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="up-file">
-                File (max 64 MiB in browser; 256 MiB via CLI)
+                File (up to 64 MiB in the browser)
               </Label>
               <Input
                 id="up-file"

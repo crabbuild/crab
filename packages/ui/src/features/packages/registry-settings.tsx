@@ -30,6 +30,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useRequest } from "@/lib/api";
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { date } from "@/lib/format";
 import {
   ecosystemEndpointDisplay,
@@ -40,6 +41,7 @@ import {
   type RegistryRecord,
   type RegistryVisibility,
   type TokenScope,
+  type TokenSummary,
   type TokensResponse,
 } from "./api";
 import { CopyButton } from "./copy-button";
@@ -75,23 +77,37 @@ export function RegistrySettings({
   onRetired: () => void;
 }) {
   const profile = ecosystemProfile(registry.ecosystem);
-  const showTokens = section === "all" || section === "tokens";
+  const showTokens = owner && (section === "all" || section === "tokens");
   const showSettings = section === "all" || section === "settings";
   const [tokenRev, setTokenRev] = useState(0);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const [confirmRevoke, setConfirmRevoke] = useState<TokenSummary>();
   const tokensState = useRequest<TokensResponse>(
-    `/api/package-registries/${encodeURIComponent(registry.id)}/tokens`,
+    showTokens
+      ? `/api/package-registries/${encodeURIComponent(registry.id)}/tokens?limit=25${cursors.at(-1) ?? ""}`
+      : null,
     undefined,
     undefined,
     { revision: tokenRev },
   );
 
   const [tokenName, setTokenName] = useState("");
-  const [tokenScope, setTokenScope] = useState<TokenScope>("write");
+  const [tokenScope, setTokenScope] = useState<TokenScope>("read");
   const [expiryPreset, setExpiryPreset] = useState("90");
   const [createdSecret, setCreatedSecret] =
     useState<CreatedRegistryToken | null>(null);
+  const [revealSecret, setRevealSecret] = useState(false);
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenError, setTokenError] = useState<string>();
+  const capture = useRequestLifetime({
+    scope: registry.id,
+    reset: () => {
+      setCreatedSecret(null);
+      setTokenBusy(false);
+      setConfirmRevoke(undefined);
+      setTokenError(undefined);
+    },
+  });
 
   const [displayName, setDisplayName] = useState(registry.display_name);
   const [description, setDescription] = useState(registry.description);
@@ -122,15 +138,11 @@ export function RegistrySettings({
   ]);
 
   const host = registryHostFromLocation();
-  const origin =
-    host.startsWith("localhost") || host.startsWith("127.0.0.1")
-      ? `http://${host}`
-      : `https://${host}`;
-
   async function createToken(event: React.FormEvent) {
     event.preventDefault();
     const trimmed = tokenName.trim();
     if (!trimmed) return;
+    const operation = capture();
     setTokenBusy(true);
     setTokenError(undefined);
     try {
@@ -148,21 +160,26 @@ export function RegistrySettings({
           ...(expires_at_ms !== undefined ? { expires_at_ms } : {}),
         },
       );
+      operation.check();
       if (created) {
+        setCursors([]);
+        setRevealSecret(false);
         setCreatedSecret(created);
         setTokenName("");
         setTokenRev((v) => v + 1);
       }
     } catch (error) {
+      if (!operation.current()) return;
       setTokenError(
         error instanceof Error ? error.message : "Failed to create token",
       );
     } finally {
-      setTokenBusy(false);
+      if (operation.current()) setTokenBusy(false);
     }
   }
 
   async function revokeToken(tokenId: string) {
+    const operation = capture();
     setTokenBusy(true);
     setTokenError(undefined);
     try {
@@ -171,13 +188,17 @@ export function RegistrySettings({
         `/api/package-registries/${encodeURIComponent(registry.id)}/tokens/${encodeURIComponent(tokenId)}`,
         "DELETE",
       );
+      operation.check();
+      setConfirmRevoke(undefined);
+      if (createdSecret?.summary.token_id === tokenId) setCreatedSecret(null);
       setTokenRev((v) => v + 1);
     } catch (error) {
+      if (!operation.current()) return;
       setTokenError(
         error instanceof Error ? error.message : "Failed to revoke token",
       );
     } finally {
-      setTokenBusy(false);
+      if (operation.current()) setTokenBusy(false);
     }
   }
 
@@ -256,72 +277,51 @@ export function RegistrySettings({
           </CardHeader>
 
           <CardContent className="grid gap-5">
-            {createdSecret &&
-              (() => {
-                const base = `${origin}/pkg/${registry.owner}/${registry.slug}/${registry.ecosystem}`;
-                const quickCmd =
-                  registry.ecosystem === "oci"
-                    ? `echo "${createdSecret.secret}" | docker login ${host} -u crab --password-stdin`
-                    : registry.ecosystem === "cargo"
-                      ? `cargo login --registry crab-${registry.slug} "${createdSecret.secret}"`
-                      : registry.ecosystem === "pypi"
-                        ? `twine upload --repository-url ${base}/ -u crab -p "${createdSecret.secret}" dist/*`
-                        : registry.ecosystem === "npm"
-                          ? `npm config set //${host}/pkg/${registry.owner}/${registry.slug}/npm/:_authToken "${createdSecret.secret}"`
-                          : registry.ecosystem === "maven"
-                            ? `curl -fsSL -u crab:${createdSecret.secret} --upload-file artifact.jar "${base}/com/acme/lib/1.0.0/lib-1.0.0.jar"`
-                            : registry.ecosystem === "nuget"
-                              ? `dotnet nuget push My.Package.1.0.0.nupkg --source ${base}/v3/index.json --api-key ${createdSecret.secret}`
-                              : registry.ecosystem === "rubygems"
-                                ? `GEM_HOST_API_KEY=${createdSecret.secret} gem push --host ${base} my_gem-1.0.0.gem`
-                                : `curl -fsSL -H "Authorization: Bearer ${createdSecret.secret}" "${base}/<pkg>/<version>/<file>"`;
-                return (
-                  <div
-                    role="status"
-                    className="grid gap-3 rounded-lg border border-success/40 bg-success/10 p-4"
+            {createdSecret && (
+              <div className="grid min-w-0 gap-3 rounded-lg border border-success/40 bg-success/10 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong role="status" className="wrap-anywhere text-sm">
+                    Token “{createdSecret.summary.name}” created
+                  </strong>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setCreatedSecret(null)}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-sm font-semibold text-foreground">
-                        Token “{createdSecret.summary.name}” created — copy it
-                        now
-                      </div>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => setCreatedSecret(null)}
-                      >
-                        Dismiss
-                      </Button>
-                    </div>
-                    <p className="m-0 text-xs text-muted-foreground">
-                      This secret is shown once and never stored in plaintext.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 font-mono text-xs">
-                      <span className="min-w-0 flex-1 break-all select-all">
-                        {createdSecret.secret}
-                      </span>
-                      <CopyButton
-                        value={createdSecret.secret}
-                        label="Copy secret"
-                        size="xs"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 rounded-md border bg-background px-3 py-2 font-mono text-xs">
-                      <span className="min-w-0 flex-1 break-all">
-                        {quickCmd}
-                      </span>
-                      <CopyButton
-                        value={quickCmd}
-                        label="Copy command"
-                        size="xs"
-                      />
-                    </div>
-                  </div>
-                );
-              })()}
+                    Dismiss
+                  </Button>
+                </div>
+                <p className="m-0 text-sm">
+                  Copy the secret now and store it in your password manager or
+                  CI secrets. It won’t be shown again.
+                </p>
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Input
+                    readOnly
+                    autoComplete="off"
+                    type={revealSecret ? "text" : "password"}
+                    value={createdSecret.secret}
+                    aria-label="New token secret"
+                    onFocus={(event) => event.target.select()}
+                    className="min-w-0 flex-1 font-mono"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setRevealSecret((value) => !value)}
+                  >
+                    {revealSecret ? "Hide" : "Show"}
+                  </Button>
+                  <CopyButton
+                    value={createdSecret.secret}
+                    label="Copy secret"
+                    size="sm"
+                  />
+                </div>
+              </div>
+            )}
 
-            {tokenError && (
+            {tokenError && !confirmRevoke && (
               <p
                 role="alert"
                 className="m-0 rounded-lg border border-destructive-border bg-destructive-muted px-3 py-2 text-sm text-destructive-muted-foreground"
@@ -340,6 +340,8 @@ export function RegistrySettings({
                     <Label htmlFor="pkg-token-name">Token name</Label>
                     <Input
                       id="pkg-token-name"
+                      autoComplete="off"
+                      maxLength={128}
                       placeholder={profile.tokenPlaceholder}
                       value={tokenName}
                       onChange={(e) => setTokenName(e.target.value)}
@@ -357,6 +359,7 @@ export function RegistrySettings({
                           variant={
                             expiryPreset === opt.value ? "secondary" : "outline"
                           }
+                          aria-pressed={expiryPreset === opt.value}
                           onClick={() => setExpiryPreset(opt.value)}
                         >
                           {opt.label}
@@ -371,6 +374,7 @@ export function RegistrySettings({
                     <button
                       key={item.scope}
                       type="button"
+                      aria-pressed={tokenScope === item.scope}
                       onClick={() => setTokenScope(item.scope)}
                       className={`rounded-lg border p-3 text-left transition-colors ${
                         tokenScope === item.scope
@@ -409,82 +413,117 @@ export function RegistrySettings({
             )}
 
             <Result state={tokensState} timingLabel="Registry tokens">
-              {({ tokens }) =>
+              {({ tokens, more }) =>
                 tokens.length === 0 ? (
                   <p className="m-0 rounded-lg border p-6 text-center text-sm text-muted-foreground">
                     No access tokens have been minted for this registry yet.
                   </p>
                 ) : (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Name</TableHead>
-                        <TableHead>Scope</TableHead>
-                        <TableHead>Created</TableHead>
-                        <TableHead>Expires</TableHead>
-                        <TableHead>Status</TableHead>
-                        {owner && (
-                          <TableHead className="text-right">Action</TableHead>
-                        )}
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {tokens.map((tok) => (
-                        <TableRow key={tok.token_id}>
-                          <TableCell className="font-medium">
-                            <div>{tok.name}</div>
-                            <div className="font-mono text-xs text-muted-foreground">
-                              {tok.token_id.slice(0, 8)}
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <Badge
-                              variant={
-                                tok.scope === "admin"
-                                  ? "destructive"
-                                  : tok.scope === "write"
-                                    ? "info"
-                                    : "outline"
-                              }
-                            >
-                              {tok.scope}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="text-xs text-muted-foreground">
-                            <RelativeTime value={tok.created_at_ms} />
-                          </TableCell>
-                          <TableCell className="text-xs text-muted-foreground">
-                            {tok.expires_at_ms
-                              ? date(Math.floor(tok.expires_at_ms / 1000))
-                              : "Never"}
-                          </TableCell>
-                          <TableCell>
-                            {tok.revoked_at_ms ? (
-                              <Badge variant="outline">Revoked</Badge>
-                            ) : (
-                              <Badge variant="success">Active</Badge>
-                            )}
-                          </TableCell>
+                  <>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Name</TableHead>
+                          <TableHead>Scope</TableHead>
+                          <TableHead>Created</TableHead>
+                          <TableHead>Expires</TableHead>
+                          <TableHead>Status</TableHead>
                           {owner && (
-                            <TableCell className="text-right">
-                              {!tok.revoked_at_ms && (
-                                <Button
-                                  type="button"
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={tokenBusy}
-                                  onClick={() => revokeToken(tok.token_id)}
-                                >
-                                  <Trash2Icon />
-                                  Revoke
-                                </Button>
-                              )}
-                            </TableCell>
+                            <TableHead className="text-right">Action</TableHead>
                           )}
                         </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                      </TableHeader>
+                      <TableBody>
+                        {tokens.map((tok) => (
+                          <TableRow key={tok.token_id}>
+                            <TableCell className="font-medium">
+                              <div>{tok.name}</div>
+                              <div className="font-mono text-xs text-muted-foreground">
+                                …{tok.token_id.slice(-8)}
+                              </div>
+                            </TableCell>
+                            <TableCell>
+                              <Badge
+                                variant={
+                                  tok.scope === "admin"
+                                    ? "destructive"
+                                    : tok.scope === "write"
+                                      ? "info"
+                                      : "outline"
+                                }
+                              >
+                                {tok.scope}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              <RelativeTime value={tok.created_at_ms} />
+                            </TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              {tok.expires_at_ms
+                                ? date(Math.floor(tok.expires_at_ms / 1000))
+                                : "Never"}
+                            </TableCell>
+                            <TableCell>
+                              {tok.revoked_at_ms ? (
+                                <Badge variant="outline">Revoked</Badge>
+                              ) : tok.expires_at_ms !== null &&
+                                tok.expires_at_ms <= Date.now() ? (
+                                <Badge variant="outline">Expired</Badge>
+                              ) : (
+                                <Badge variant="success">Active</Badge>
+                              )}
+                            </TableCell>
+                            {owner && (
+                              <TableCell className="text-right">
+                                {!tok.revoked_at_ms && (
+                                  <Button
+                                    type="button"
+                                    size="xs"
+                                    variant="outline"
+                                    disabled={tokenBusy}
+                                    onClick={() => {
+                                      setTokenError(undefined);
+                                      setConfirmRevoke(tok);
+                                    }}
+                                  >
+                                    <Trash2Icon />
+                                    Revoke
+                                  </Button>
+                                )}
+                              </TableCell>
+                            )}
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                    {(more || cursors.length > 0) && (
+                      <div className="flex justify-between gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={tokenBusy || !cursors.length}
+                          onClick={() => setCursors(cursors.slice(0, -1))}
+                        >
+                          Newer tokens
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={tokenBusy || !more}
+                          onClick={() => {
+                            const last = tokens.at(-1);
+                            if (last)
+                              setCursors([
+                                ...cursors,
+                                `&before_ms=${last.created_at_ms}&before_id=${last.token_id}`,
+                              ]);
+                          }}
+                        >
+                          Older tokens
+                        </Button>
+                      </div>
+                    )}
+                  </>
                 )
               }
             </Result>
@@ -581,6 +620,7 @@ export function RegistrySettings({
                       key={vis}
                       type="button"
                       disabled={!owner || policyBusy}
+                      aria-pressed={visibility === vis}
                       onClick={() => setVisibility(vis)}
                       className={`rounded-lg border p-3 text-left transition-colors disabled:opacity-60 ${
                         visibility === vis
@@ -662,6 +702,40 @@ export function RegistrySettings({
           )}
         </>
       )}
+
+      <Dialog
+        open={!!confirmRevoke}
+        onOpenChange={(open) => {
+          if (!open && !tokenBusy) {
+            setConfirmRevoke(undefined);
+            setTokenError(undefined);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="wrap-anywhere">
+              Revoke “{confirmRevoke?.name}”?
+            </DialogTitle>
+            <DialogDescription>
+              Clients using this token will lose access to {registry.slug}. This
+              cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          {tokenError && <p role="alert">{tokenError}</p>}
+          <DialogFooter showCloseButton>
+            <Button
+              variant="destructive"
+              disabled={tokenBusy}
+              onClick={() =>
+                confirmRevoke && revokeToken(confirmRevoke.token_id)
+              }
+            >
+              {tokenBusy ? "Revoking…" : "Revoke token"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={confirmRetire} onOpenChange={setConfirmRetire}>
         <DialogContent>

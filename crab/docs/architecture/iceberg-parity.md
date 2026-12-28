@@ -162,13 +162,22 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
    Exercise mixed versions, null versions, routing changes, shared vectors
    and eviction against each deployment. Measure repeated position and
    equality delete projections and SQLite contention during publication.
+   [Server turns](iceberg-scale-qualification.md#compare-coordinated-producers)
+   coordinate independent PyIceberg sessions before they write manifests.
+   Measure long uploads that outlive a turn and contention with other engines
+   that skip the queue. Keep schema edits separate from append retries.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around catalog publication and after scheduled
-   compaction, branch review, pinned reads and restore. A separate RustFS test
+   compaction, branch review, pinned reads and restore. The
+   [mixed workload](iceberg-scale-qualification.md#mixed-traffic-during-compaction-failover)
+   interrupts the same job during output and after publication while
+   producers append and readers scan the live branch and a tag. A separate RustFS test
    races two compaction claims and checks one history entry plus tagged rows.
-   Add interrupted multipart completion,
-   replay after failover and GC racing a long scan. Require exactly one commit
+   The [repository sweep](../../../crates/crab-cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs)
+   overlaps a range read, upload and GC using live leases and simulated
+   object ages. Add interrupted multipart completion, replay after failover
+   and GC during a long distributed SQL scan. Require exactly one commit
    for a replayed key, no partial transaction, identical old tag results and
    zero reachable objects collected. Run separate S3, GCS and Azure jobs
    before claiming backend support. RustFS exercises the S3-compatible path.
@@ -214,7 +223,8 @@ distributed joins and shuffles.
 ## Proposed release measurements
 
 Run the same seeded workload cold and warm with one and two replicas. Start
-with 1, 8 and 32 writers on one hot table and on independent tables, then
+with the [1, 8 and 32 writer check](iceberg-scale-qualification.md#concurrent-append-check)
+on one hot table and on independent tables, then
 repeat with 64 range readers and 16 simultaneous uploads. Sweep history depth
 and file count up to the admission boundary and one step beyond.
 

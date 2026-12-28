@@ -419,6 +419,24 @@ fn inspect(
 ) -> ParseResult<(Vec<Group>, ParquetMetaData)> {
     let metadata = ParquetMetaDataReader::decode_metadata(footer)?;
     let file = metadata.file_metadata();
+    // IDs belong to the entire schema, including nested groups. Checking
+    // just projected columns misses collisions in ordinary data fields.
+    let mut ids = std::collections::BTreeSet::new();
+    let mut pending = vec![file.schema_descr().root_schema()];
+    while let Some(parent) = pending.pop() {
+        let parquet::schema::types::Type::GroupType { fields, .. } = parent else {
+            continue;
+        };
+        for field in fields {
+            let info = field.get_basic_info();
+            if info.has_id() && !ids.insert(info.id()) {
+                return Err("Duplicate Iceberg field ID in Parquet schema".into());
+            }
+            if field.is_group() {
+                pending.push(field.as_ref());
+            }
+        }
+    }
     let mut rows = 0_u64;
     let mut groups = Vec::new();
     for group in metadata.row_groups() {

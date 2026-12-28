@@ -7,8 +7,32 @@ fn snapshot() -> RuntimeSnapshot {
         catalog_healthy: true,
         draining: false,
         receive_workers: 1,
+        registry_retries: 2,
         admission_available: [16, 3, 8, 1, 12, 8, 2, 4, 4],
         admission_capacity: [16, 4, 8, 2, 12, 8, 2, 4, 4],
+    }
+}
+
+#[test]
+fn sql_phase_duration_includes_failed_attempts() {
+    let metrics = Metrics::new().unwrap();
+    for (phase, name) in [
+        (SqlPhase::Admission, "admission"),
+        (SqlPhase::Planning, "planning"),
+        (SqlPhase::Execution, "execution"),
+        (SqlPhase::Publication, "publication"),
+        (SqlPhase::Recovery, "recovery"),
+    ] {
+        metrics.start_sql(phase).finish(true);
+        metrics.start_sql(phase).finish(false);
+        drop(metrics.start_sql(phase));
+        let rendered = metrics.render(snapshot());
+        for (outcome, count) in [("ok", 1), ("error", 2)] {
+            let expected = format!(
+                r#"crab_iceberg_sql_phase_seconds_count{{phase="{name}",outcome="{outcome}"}} {count}"#
+            );
+            assert!(rendered.lines().any(|line| line == expected), "{expected}");
+        }
     }
 }
 
@@ -148,4 +172,28 @@ fn webhook_metrics_record_attempts_latency_and_queue_state() {
     assert!(rendered.contains("crab_server_webhook_queue_depth 4"));
     assert!(rendered.contains("crab_server_webhook_oldest_due_age_seconds 12.5"));
     assert!(rendered.contains("crab_server_webhook_circuits_open 1"));
+}
+
+#[test]
+fn registry_pressure_uses_bounded_status_labels() {
+    let metrics = Metrics::new().unwrap();
+    for status in [
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::OK,
+    ] {
+        metrics.registry_response(status);
+    }
+    metrics.registry_wait(Duration::from_millis(20));
+    metrics.registry_retention_failure();
+    let rendered = metrics.render(snapshot());
+    for status in ["429", "503", "other_5xx", "other"] {
+        assert!(rendered.contains(&format!(
+            r#"crab_registry_responses_total{{status="{status}"}} 1"#
+        )));
+    }
+    assert!(rendered.contains("crab_registry_admission_wait_seconds_count 1"));
+    assert!(rendered.contains("crab_registry_retention_failures_total 1"));
+    assert!(rendered.contains("crab_registry_cell_retries_total 2"));
 }

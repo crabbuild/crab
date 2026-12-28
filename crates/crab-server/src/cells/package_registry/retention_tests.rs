@@ -424,6 +424,68 @@ async fn applying_saved_retention_rules_removes_due_versions() {
     shutdown(node).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_concurrent_sweep_cannot_immediately_undo_a_restore() {
+    use crate::cells::package_registry::artifacts::{
+        PackageVersionActionInput, RestorePackageVersion, SoftDeletePackageVersion,
+    };
+    let (_dir, node) = node().await;
+    let client = &node.client;
+    let addr = registry(client, "generic", &[("tool", "1", 40), ("tool", "2", 0)]).await;
+    let policy = RetentionPolicy {
+        delete_after_days: 0,
+        keep_latest: 1,
+    };
+    client
+        .command::<SetRetentionPolicy>(
+            addr,
+            id(),
+            SetRetentionPolicyInput {
+                expected_policy_revision: 1,
+                retention: Some(policy),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(candidates(client, addr, policy).await, ["tool@1"]);
+    let version = PackageVersionActionInput {
+        package: "tool".into(),
+        version: "1".into(),
+        actor: "local".into(),
+    };
+    client
+        .command::<SoftDeletePackageVersion>(addr, id(), version.clone())
+        .await
+        .unwrap();
+    let (restored, sweep) = tokio::join!(
+        client.command::<RestorePackageVersion>(addr, id(), version),
+        client.command::<ApplyRetention>(
+            addr,
+            id(),
+            ApplyRetentionInput {
+                actor: "retention".into()
+            }
+        ),
+    );
+    restored.unwrap();
+    assert_eq!(sweep.unwrap().output.removed, 0);
+    let result = client
+        .query::<ListPackageVersions>(
+            addr,
+            None,
+            ListPackageVersionsInput {
+                package: "tool".into(),
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.output.versions.len(), 2);
+    assert!(candidates(client, addr, policy).await.is_empty());
+    shutdown(node).await;
+}
+
 async fn active_route(client: &CellClient) -> Uuid {
     let registry_id = Uuid::now_v7();
     client

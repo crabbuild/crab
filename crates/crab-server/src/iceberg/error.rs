@@ -14,6 +14,12 @@ use serde_json::json;
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, thiserror::Error)]
 pub(crate) enum CatalogError {
+    #[error("SQL concurrency quota reached. Retry after another query finishes.")]
+    QuotaExceeded,
+    #[error("The retained SQL input is no longer available")]
+    InputExpired,
+    #[error("{0}")]
+    Worker(super::scan_plan::WorkerFailure),
     #[error("{0}")]
     BadRequest(String),
     #[error("{0}")]
@@ -53,7 +59,14 @@ impl CatalogError {
 
     fn status(&self) -> (StatusCode, &'static str) {
         match self {
-            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "BadRequestException"),
+            Self::InputExpired => (StatusCode::GONE, "InputExpiredException"),
+            Self::QuotaExceeded => (StatusCode::TOO_MANY_REQUESTS, "TooManyRequestsException"),
+            Self::Worker(super::scan_plan::WorkerFailure::ExecutionFailed) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailureException")
+            }
+            Self::Worker(_) | Self::BadRequest(_) => {
+                (StatusCode::BAD_REQUEST, "BadRequestException")
+            }
             Self::NotAuthorized(_) => (StatusCode::UNAUTHORIZED, "NotAuthorizedException"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "ForbiddenException"),
             Self::NoSuchNamespace(_) => (StatusCode::NOT_FOUND, "NoSuchNamespaceException"),
@@ -79,11 +92,23 @@ impl CatalogError {
 impl IntoResponse for CatalogError {
     fn into_response(self) -> Response {
         let (status, kind) = self.status();
-        let body = json!({
+        let mut body = json!({
             "error": {"message": self.to_string(), "type": kind, "code": status.as_u16()}
         });
+        if matches!(self, Self::InputExpired) {
+            body["error"]["reason"] = json!("INPUT_EXPIRED");
+        }
+        if matches!(self, Self::QuotaExceeded) {
+            body["error"]["reason"] = json!("QUOTA_EXCEEDED");
+        }
+        if let Self::Worker(failure) = self {
+            body["error"]["reason"] = json!(failure);
+        }
         let mut response = (status, Json(body)).into_response();
-        if status == StatusCode::SERVICE_UNAVAILABLE {
+        if matches!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+        ) {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));

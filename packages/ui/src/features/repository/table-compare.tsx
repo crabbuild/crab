@@ -33,11 +33,14 @@ import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
+import { Quality } from "./table-quality";
+import { Review } from "./table-review";
 import { compareSchema } from "./table-diff";
 import { SchemaDiff, RowDiff } from "./table-diff-view";
 import type { TableSource } from "./table-rows";
 
 type Props = TableSource & {
+  reference: string;
   detail: IcebergTableView;
   refs: Refs;
   url: URL;
@@ -194,8 +197,8 @@ function VersionPicker({
         }}
       >
         <DialogTrigger asChild>
-          <button
-            type="button"
+          <Button
+            variant="outline"
             aria-label={
               "Choose " +
               side +
@@ -205,7 +208,7 @@ function VersionPicker({
               short(commit) +
               (id ? " snapshot " + id : "")
             }
-            className="flex w-full items-center gap-3 rounded-lg border bg-background px-3 py-2.5 text-left shadow-xs hover:border-info/60 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-auto w-full justify-start gap-3 rounded-lg px-3 py-2.5 text-left font-normal whitespace-normal shadow-xs hover:border-info/60 hover:bg-muted/40"
           >
             <span className="w-7 text-xs font-medium text-muted-foreground">
               {side}
@@ -234,7 +237,7 @@ function VersionPicker({
               </span>
             </span>
             <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
-          </button>
+          </Button>
         </DialogTrigger>
         <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-auto sm:max-w-md sm:p-5">
           <DialogHeader>
@@ -295,11 +298,11 @@ function VersionPicker({
               const active =
                 value.commit === commit && value.snapshot === snapshot;
               return (
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
                   key={name + value.commit + String(Item === TagIcon)}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-md p-2 text-left hover:bg-muted",
+                    "h-auto w-full justify-start gap-2 p-2 text-left font-normal whitespace-normal hover:bg-muted",
                     active && "bg-info/5",
                   )}
                   onClick={() => {
@@ -315,7 +318,7 @@ function VersionPicker({
                     </span>
                   </span>
                   {active && <CheckIcon className="size-4 text-info" />}
-                </button>
+                </Button>
               );
             })}
             {mode === "Commits" && history.error && (
@@ -375,7 +378,9 @@ export default function Compare(props: Props) {
   };
   const left = useVersion(props, from),
     right = useVersion(props, to);
-  const [rows, setRows] = useState(false);
+  const [rows, setRows] = useState(
+    params.has("comparison") || params.has("rows"),
+  );
   const schema = useMemo(
     () => compareSchema(left.detail?.schema, right.detail?.schema),
     [left.detail, right.detail],
@@ -390,6 +395,7 @@ export default function Compare(props: Props) {
   }
   function select(a: Version, b: Version) {
     const next = new URL(url);
+    next.searchParams.delete("comparison");
     for (const [name, value] of Object.entries(versions(a, b))) {
       if (value === undefined) next.searchParams.delete(name);
       else next.searchParams.set(name, value);
@@ -491,12 +497,31 @@ export default function Compare(props: Props) {
               </span>
             )}
           </div>
-          <div hidden={rows}>
+          <div hidden={rows} className="space-y-3">
+            <Review
+              repo={repo}
+              commit={to.commit}
+              snapshot={to.snapshot}
+              table={namespace + "." + table}
+              fields={schema.fields}
+            />
             <SchemaDiff {...schema} />
+            {props.canCompute && (
+              <Quality
+                source={props}
+                branch={props.reference}
+                fields={schema.fields}
+                from={from}
+                to={to}
+                left={left.detail.current_snapshot}
+                right={right.detail.current_snapshot}
+              />
+            )}
           </div>
           <div hidden={!rows}>
             <RowDiff
               key={String(props.canCompute)}
+              recovery={params.get("comparison") ?? undefined}
               canCompute={props.canCompute}
               source={props}
               from={from}

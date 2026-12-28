@@ -425,6 +425,7 @@ submissions before HTTP effects.
 | `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
 | `src/s3/tables.rs` | Iceberg table storage: bucket `<repository id>--tables`, keys `<table uuid>/<path>` at `StoreLayout::table_path`. Verified create-only writes of at most 5 GiB, ranged reads, and listing. |
 | `src/iceberg/` | Iceberg REST catalog at `/api/iceberg/v1`, served with `[s3]`. The native receive observer validates `.iceberg/` pointers and their files across Git and catalog publication. Keyed mutations use Repository Cell reservations and native receipts. Design and preview gaps: `crab/docs/architecture/iceberg-tables.md`. |
+| `src/iceberg/append.rs` | Advisory append turns on the repository owner. A turn coordinates manifest preparation only. Publication must still check Iceberg requirements and the Git head after expiry or failover. |
 | `src/iceberg/snapshot.rs` | One retained Git view for browser preview capture and native SQL. Keep the pin live throughout query execution. Only local SQL scans can extend ownership briefly between reads. Distributed scans drain their claims on completion. |
 | `src/iceberg/query/mod.rs` | SQL route. `src/iceberg/query/access.rs` checks admin or member compute grants for submission, peers and delivery. `src/cells/repository/iceberg_query.rs` owns leases and pinned retries. `batch.rs` groups admissions and fenced completions. `src/sql_worker/` plans and executes one DataFusion statement in the same child. Only the server chooses storage ranges. Keep prefetch bounded and publish join ranges only after a complete build scan. See `crab/docs/architecture/iceberg-query.md` for qualification commands. |
 | `src/iceberg/scheduler/mod.rs` | Use deterministic weighted placement for up to 16 partitions for additive scalar scans and exchanges and four queries per repository. Check assigned file pages against the Cell digest before data I/O. Bind row-group splits to the same footer and generation across replicas. Share 32 MiB across each mapper’s buckets. Reserve mapper and reducer scratch through local staging. Fetch only the assigned bucket and expand one map at a time. Only a fresh coordinator’s final output bypasses durable checkpoints. Each replica checks the persisted actor, Git pin and plan fingerprint. The Repository Cell fences task completions and the table maintenance loop recovers abandoned attempts. `src/sql_worker/partial.rs` owns scalar reduction and `exchange.rs` owns Arrow repartitioning. |
@@ -813,6 +814,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log.rs`, `crates/crab-write/src/capsule_protocol/logged/mod.rs` |
+| Package registries | `crates/crab-server/src/api/packages.rs` | `src/packages/`, `src/cells/package_registry/`, `src/cells/package_registry_catalog.rs`, `packages/ui/src/features/packages/`, `docs/packages.md` |
 | Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |
@@ -850,6 +852,7 @@ for a component with several suites. Run `cargo check-layout` and
 `cargo format --check` from the workspace root.
 
 - `server/peer_e2e_tests.rs` exercises process composition and native peer handoff. `server/peer_e2e_tests/push_log.rs` pushes with stock Git while object storage is held, and hands accepted pushes to the next owner.
+- `server/peer_e2e_tests/iceberg.rs` runs RustFS owner-loss checks. `rustfs_iceberg_mixed_compaction_failover` runs independent PyIceberg writers and current and tagged scans across two compaction interruptions.
 - Shared setup lives in test-only `src/tests/`. Feature suites never import fixtures from another suite.
 - `src/tests/http/`: HTTP fixtures and their deterministic identity provider.
 - `src/tests/git.rs`: Git commands/history.
@@ -878,6 +881,8 @@ Dedicated and explicitly ignored qualifications:
 - Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../../crab/docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.
+- `packages::protocols::tests::embedded_registry_browser_round_trip` uses npm, Playwright Chromium, the embedded UI, OIDC and isolated native Cells. See [registry checks](docs/packages.md#check-the-embedded-ui).
+- `packages::protocols::tests::registry_concurrent_publishes_and_reads_preserve_bytes_and_request_budgets` runs the [local Unix load check](docs/packages.md#measure-local-concurrency).
 - `api::organizations::tests::browser` requires `agent-browser` and built embedded UI assets. It drives two real OIDC sessions through invitation, consent, and removal against isolated native Cells.
 - `api::members::tests::team_access_browser` uses the same browser fixture. It verifies repository access before a grant, after saving it, and after revocation.
 - `api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn` is a local RustFS origin qualification. It drives directory downloads over 2 GiB for both formats and verifies saved hashes and range resume. `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup. Its external scratch and evidence command are in `README.md`.

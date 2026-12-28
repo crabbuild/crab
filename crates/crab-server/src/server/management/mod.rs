@@ -562,6 +562,7 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
         catalog_healthy: server.catalog_healthy.load(Ordering::Acquire),
         draining: server.cancellation.is_cancelled(),
         receive_workers: server.receives.len(),
+        registry_retries: server.cells().map_or(0, |cells| cells.registry_retries()),
         admission_available: [
             server.admission.available_permits(),
             server.transfer_admission.available_permits(),

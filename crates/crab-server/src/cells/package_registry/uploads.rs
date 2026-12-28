@@ -93,6 +93,7 @@ impl Mutation for StartUpload {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         if input.upload_id.is_nil() || input.image.is_empty() {
             return Err(Error::Invalid("invalid upload initiation input"));
         }
@@ -238,6 +239,7 @@ impl Mutation for AppendUploadPart {
         if upload.image != input.image {
             return Ok(MutationResult::Rejected(AppendPartOutcome::NotFound));
         }
+        super::tokens::require_writer(context, &upload.actor)?;
         let now = now_u64(context.now_ms())?;
         if upload.state != UploadState::Active || now >= upload.expires_at_ms {
             return Ok(MutationResult::Rejected(AppendPartOutcome::Closed));
@@ -334,10 +336,11 @@ impl Mutation for CompleteUpload {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(CompleteUploadOutcome::NotFound));
         };
-        if upload.image != input.image {
+        if upload.image != input.image || upload.actor != input.actor {
             return Ok(MutationResult::Rejected(CompleteUploadOutcome::NotFound));
         }
         if upload.state == UploadState::Completed

@@ -10,6 +10,9 @@ use crate::{
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const LEASE_MS: i64 = 3 * 60 * 1000;
 const HISTORY_LIMIT: usize = 20;
+const COMPACT_DELAY_MS: i64 = 10 * 60 * 1000;
+// Leave room in the 128 KiB Cell document for the active job and history.
+const QUEUE_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct Scope {
@@ -55,6 +58,10 @@ pub(crate) struct Run {
     pub id: Uuid,
     pub lease: Uuid,
     pub started_ms: i64,
+    #[serde(default)]
+    pub compact_turn: u32,
+    #[serde(default)]
+    pub target: Option<Target>,
     pub until_ms: i64,
     pub reference: String,
     pub actor: Identity,
@@ -93,16 +100,177 @@ struct State {
     settings: Option<Settings>,
     run: Option<Run>,
     next_ms: i64,
+    #[serde(default)]
+    compact_turn: u32,
+    #[serde(default)]
+    pending: Vec<Pending>,
     history: Vec<IcebergMaintenanceResult>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Target {
+    pub table: Uuid,
+    pub namespace: Vec<String>,
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Pending {
+    reference: String,
+    due_ms: i64,
+    target: Target,
+}
+
 impl State {
-    fn view(self) -> IcebergMaintenanceView {
-        let due_ms = self
+    fn schedule(&mut self, input: ScheduleInput, now: i64) -> Result<bool> {
+        let Some(settings) = self.settings.as_ref().filter(|s| s.compact) else {
+            return Ok(false);
+        };
+        if settings
+            .reference
+            .as_ref()
+            .unwrap_or(&input.default_reference)
+            != &input.reference
+        {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let mut bytes = serde_json::to_vec(&self.pending)?.len();
+        for target in input.targets {
+            if self.pending.iter().any(|job| {
+                job.reference == input.reference
+                    && job.target.table == target.table
+                    && job.target.name == target.name
+                    && job.target.namespace == target.namespace
+            }) {
+                // Preserve the first deadline even while writes are continuous.
+                continue;
+            }
+            let job = Pending {
+                reference: input.reference.clone(),
+                target,
+                due_ms: now.saturating_add(COMPACT_DELAY_MS),
+            };
+            let size = serde_json::to_vec(&job)?.len() + 1;
+            if bytes + size > QUEUE_BYTES {
+                // Reconciliation covers missed notifications. Bring it forward
+                // without turning a busy table into an immediate rescan loop.
+                if self.next_ms > job.due_ms {
+                    self.next_ms = job.due_ms;
+                    changed = true;
+                }
+                break;
+            }
+            bytes += size;
+            self.pending.push(job);
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn due(&self) -> Option<i64> {
+        self.run.as_ref().map(|r| r.until_ms).or_else(|| {
+            self.settings.as_ref()?;
+            Some(
+                self.pending
+                    .first()
+                    .map_or(self.next_ms, |p| p.due_ms.min(self.next_ms)),
+            )
+        })
+    }
+
+    fn claim(&mut self, input: ClaimInput, now: i64) -> Option<Run> {
+        if self.due()? > now {
+            return None;
+        }
+        if let Some(mut run) = self.run.clone() {
+            run.lease = input.lease;
+            run.until_ms = now.saturating_add(LEASE_MS);
+            return Some(run);
+        }
+        let settings = self.settings.as_ref()?;
+        let reference = settings.reference.clone().unwrap_or(input.reference);
+        self.pending.retain(|p| p.reference == reference);
+        let target = if self.next_ms <= now {
+            None
+        } else {
+            // A default branch change can discard the job that woke the
+            // worker. Do not run retention early on the new branch.
+            self.pending.first().filter(|p| p.due_ms <= now)?;
+            Some(self.pending.remove(0))
+        };
+        Some(Run {
+            id: input.lease,
+            lease: input.lease,
+            started_ms: now,
+            compact_turn: self.compact_turn,
+            until_ms: now.saturating_add(LEASE_MS),
+            reference,
+            actor: settings.actor.clone(),
+            retention: if target.is_none() {
+                settings.retention
+            } else {
+                None
+            },
+            compact: settings.compact,
+            target: target.map(|p| p.target),
+        })
+    }
+
+    fn finish(&mut self, input: FinishInput, now: i64) -> Result<bool> {
+        let Some(run) = self
             .run
             .as_ref()
-            .map(|run| run.until_ms)
-            .or_else(|| self.settings.as_ref().map(|_| self.next_ms));
+            .filter(|run| run.lease == input.lease)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+
+        self.run = None;
+        if run.target.is_none() {
+            self.next_ms = now.saturating_add(DAY_MS);
+        }
+        let (expired_snapshots, compacted_files, error) = match input.result {
+            Ok(counts) => {
+                if let Some(target) = counts.follow_up {
+                    self.schedule(
+                        ScheduleInput {
+                            scope: input.scope,
+                            reference: run.reference.clone(),
+                            default_reference: run.reference.clone(),
+                            targets: vec![target],
+                        },
+                        now,
+                    )?;
+                }
+                (counts.expired_snapshots, counts.compacted_files, None)
+            }
+            Err(error) => (None, None, Some(error.chars().take(512).collect())),
+        };
+        // A replacement owner resumes the same turn. Only the lease holder
+        // settling a compaction run can advance the next starting table.
+        if run.compact && run.target.is_none() {
+            self.compact_turn = run.compact_turn.wrapping_add(1);
+        }
+        self.history.insert(
+            0,
+            IcebergMaintenanceResult {
+                id: run.id,
+                started_ms: run.started_ms,
+                finished_ms: now,
+                reference: run.reference,
+                expired_snapshots,
+                compacted_files,
+                error,
+            },
+        );
+        self.history.truncate(HISTORY_LIMIT);
+        Ok(true)
+    }
+
+    fn view(self) -> IcebergMaintenanceView {
+        let due_ms = self.due();
         IcebergMaintenanceView {
             retention: self
                 .settings
@@ -169,12 +337,40 @@ impl Mutation for Configure {
             return Ok(MutationResult::Rejected(state.view()));
         }
         state.settings = settings;
+        state.pending.clear();
         // A run already admitted keeps its policy and actor through recovery.
         if state.run.is_none() {
             state.next_ms = cx.now_ms();
         }
         cx.put_document(&input.scope.key(), &state)?;
         Ok(MutationResult::Success(state.view()))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ScheduleInput {
+    pub scope: Scope,
+    pub reference: String,
+    pub targets: Vec<Target>,
+    pub default_reference: String,
+}
+
+pub(crate) struct Schedule;
+
+impl Mutation for Schedule {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 528;
+    type Input = ScheduleInput;
+    type Output = ();
+
+    fn execute(cx: &mut Transaction<'_>, input: Self::Input) -> Result<MutationResult<()>> {
+        let scope = input.scope;
+        let mut state = scope.state(cx)?;
+        if !state.schedule(input, cx.now_ms())? {
+            return Ok(MutationResult::Rejected(()));
+        }
+        cx.put_document(&scope.key(), &state)?;
+        Ok(MutationResult::Success(()))
     }
 }
 
@@ -199,36 +395,22 @@ impl Mutation for Claim {
     ) -> Result<MutationResult<Self::Output>> {
         let now = cx.now_ms();
         let mut state = input.scope.state(cx)?;
-        let run = if let Some(mut run) = state.run.take() {
-            if now < run.until_ms {
-                return Ok(MutationResult::Rejected(None));
-            }
-            run.lease = input.lease;
-            run.until_ms = now.saturating_add(LEASE_MS);
-            run
-        } else {
-            let Some(settings) = state.settings.as_ref().filter(|_| now >= state.next_ms) else {
-                return Ok(MutationResult::Rejected(None));
-            };
-            Run {
-                id: input.lease,
-                lease: input.lease,
-                started_ms: now,
-                until_ms: now.saturating_add(LEASE_MS),
-                reference: settings.reference.clone().unwrap_or(input.reference),
-                actor: settings.actor.clone(),
-                retention: settings.retention,
-                compact: settings.compact,
-            }
-        };
-        state.run = Some(run.clone());
-        cx.put_document(&input.scope.key(), &state)?;
-        Ok(MutationResult::Success(Some(run)))
+        let scope = input.scope;
+        let pending = state.pending.len();
+        let run = state.claim(input, now);
+        if run.is_none() && state.pending.len() == pending {
+            return Ok(MutationResult::Rejected(None));
+        }
+        state.run = run.clone();
+        cx.put_document(&scope.key(), &state)?;
+        Ok(MutationResult::Success(run))
     }
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Counts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<Target>,
     pub expired_snapshots: Option<u64>,
     pub compacted_files: Option<u64>,
 }
@@ -253,29 +435,15 @@ impl Mutation for Finish {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let mut state = input.scope.state(cx)?;
-        let Some(run) = state.run.take().filter(|run| run.lease == input.lease) else {
+        let scope = input.scope;
+        if !state.finish(input, cx.now_ms())? {
             return Ok(MutationResult::Rejected(()));
-        };
-        let now = cx.now_ms();
-        let (expired_snapshots, compacted_files, error) = match input.result {
-            Ok(counts) => (counts.expired_snapshots, counts.compacted_files, None),
-            Err(error) => (None, None, Some(error.chars().take(512).collect())),
-        };
-        state.history.insert(
-            0,
-            IcebergMaintenanceResult {
-                id: run.id,
-                started_ms: run.started_ms,
-                finished_ms: now,
-                reference: run.reference,
-                expired_snapshots,
-                compacted_files,
-                error,
-            },
-        );
-        state.history.truncate(HISTORY_LIMIT);
-        state.next_ms = now.saturating_add(DAY_MS);
-        cx.put_document(&input.scope.key(), &state)?;
+        }
+        cx.put_document(&scope.key(), &state)?;
         Ok(MutationResult::Success(()))
     }
 }
+
+#[cfg(test)]
+#[path = "iceberg_maintenance_tests.rs"]
+mod tests;

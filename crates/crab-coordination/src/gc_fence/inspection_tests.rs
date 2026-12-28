@@ -675,3 +675,33 @@ async fn inspection_never_infers_fixed_control_absence_from_an_incomplete_list()
 
 #[path = "inspection_provider_tests.rs"]
 mod provider;
+
+#[tokio::test]
+async fn activity_observation_detects_completed_writers_and_sweeps_without_writing() {
+    let (backend, store) = store();
+    let writer = GcFenceLease::acquire_writer(&store, "repo", TTL)
+        .await
+        .unwrap();
+    assert!(GcActivity::observe(&store, "repo").await.unwrap().is_none());
+    writer.release().await.unwrap();
+    let writes = backend.writes.load(Ordering::SeqCst);
+    let reads = backend.get_count.load(Ordering::SeqCst);
+    let first = GcActivity::observe(&store, "repo").await.unwrap().unwrap();
+    assert_eq!(backend.get_count.load(Ordering::SeqCst) - reads, 9);
+    assert_eq!(backend.writes.load(Ordering::SeqCst), writes);
+    let writer = GcFenceLease::acquire_writer(&store, "repo", TTL)
+        .await
+        .unwrap();
+    writer.release().await.unwrap();
+    let next = GcActivity::observe(&store, "repo").await.unwrap().unwrap();
+    assert_ne!(first, next);
+    let sweep = GcFenceLease::acquire_sweep(&store, "repo", TTL)
+        .await
+        .unwrap();
+    assert!(GcActivity::observe(&store, "repo").await.unwrap().is_none());
+    sweep.release().await.unwrap();
+    assert_ne!(
+        next,
+        GcActivity::observe(&store, "repo").await.unwrap().unwrap()
+    );
+}

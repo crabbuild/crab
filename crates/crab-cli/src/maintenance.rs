@@ -217,6 +217,10 @@ impl GcSweepLease {
         })
     }
 
+    pub(crate) fn fence(&self) -> &GcFenceLease {
+        &self.fence
+    }
+
     pub(crate) async fn read_retention_time(&self) -> Result<i64> {
         self.fence
             .read_retention_time()

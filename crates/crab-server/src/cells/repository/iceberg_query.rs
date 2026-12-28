@@ -1,8 +1,11 @@
 //! Time-limited retry bindings and concurrent, independently fenced SQL attempts.
+use crab_coordination::read_retention::ReadRetentionRevision;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history};
+use super::{
+    CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history, iceberg_wakes,
+};
 use crate::{
     auth::Identity,
     cells::{Error, Result},
@@ -90,6 +93,14 @@ struct Work {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
+    EditHistory {
+        owner: String,
+        favorite: Option<bool>,
+    },
+    StageResult {
+        start: usize,
+        blocks: Vec<String>,
+    },
     Begin {
         digest: String,
         commit: Option<String>,
@@ -105,6 +116,10 @@ pub(crate) enum Action {
     },
     Start(Job),
     Renew,
+    RenewReader {
+        previous: ReadRetentionRevision,
+        next: ReadRetentionRevision,
+    },
     Complete {
         spill: Option<Spill>,
         slot: usize,
@@ -125,6 +140,12 @@ pub(crate) struct Input {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
+    Restart {
+        scope: Restart,
+        commit: String,
+        statement: String,
+        remaining_ms: u64,
+    },
     Existing(Uuid),
     Unresolved,
     Claimed(Option<String>),
@@ -132,6 +153,7 @@ pub(crate) enum Outcome {
     RecoverBackground(Job),
     Accepted,
     Reclaim(Vec<Uuid>),
+    ReleaseReader(ReaderClaim, Vec<Uuid>),
     Conflict,
     Expired,
     Busy,
@@ -146,8 +168,33 @@ struct Binding {
     background: Option<Uuid>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ReaderClaim {
+    pub owner: String,
+    pub revision: ReadRetentionRevision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Restart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<ReaderClaim>,
+    pub actor: Identity,
+    pub ownership: u32,
+    pub placement: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Local {
+    scope: Restart,
+    deadline: i64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reader: Option<ReaderClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<Local>,
     binding: Option<Binding>,
     active: Option<(Attempt, i64)>,
     work: Option<Work>,
@@ -165,12 +212,19 @@ impl Ledger {
             .any(|b| b.request == request && b.expires > now)
     }
 
-    fn due(&self, now: i64) -> Option<Uuid> {
-        self.work.as_ref()?;
-        if let Some((attempt, until)) = self.active {
-            return (until <= now).then_some(attempt.request);
+    fn wake(&self) -> Option<(Uuid, i64)> {
+        if self.work.is_none() && self.local.is_none() {
+            return None;
         }
-        self.sealed.filter(|id| !self.retained(*id, now))
+        if let Some((attempt, until)) = self.active {
+            return Some((attempt.request, until));
+        }
+        self.sealed
+            .map(|id| (id, self.binding.as_ref().map_or(0, |b| b.expires)))
+    }
+
+    fn due(&self, now: i64) -> Option<Uuid> {
+        self.wake().filter(|(_, at)| *at <= now).map(|(id, _)| id)
     }
 
     fn apply(&mut self, now: i64, attempt: Attempt, action: Action) -> Outcome {
@@ -182,11 +236,16 @@ impl Ledger {
             }
             // Reclaim abandoned chunks even if no client requests this
             // repository again. An expired ID must never start new reads.
-            if !self.retained(request, now) {
+            if !self.recoverable(request, now) {
+                self.local = None;
                 self.active = None;
                 self.sealed = None;
                 self.work = None;
                 return Outcome::Accepted;
+            }
+            if self.local.is_some() {
+                self.active = Some((attempt, now + LEASE_MS));
+                return Outcome::Claimed(self.binding.as_ref().and_then(|b| b.commit.clone()));
             }
             let Some(work) = &self.work else {
                 return Outcome::Expired;
@@ -270,6 +329,8 @@ impl Ledger {
                     }) =>
             {
                 let count = job.partitions * if job.exchange.is_some() { 2 } else { 1 };
+                // After registration only the fingerprinted plan can resume.
+                self.local = None;
                 self.work = Some(Work {
                     job,
                     slots: (0..count).map(|_| None).collect(),
@@ -288,7 +349,7 @@ impl Ledger {
             }
             // A healthy owner can relinquish after a transient failure instead
             // of waiting for crash detection. Expiry fences its late workers.
-            Action::Defer if self.work.is_some() => {
+            Action::Defer if self.work.is_some() || self.local.is_some() => {
                 self.active = Some((attempt, now));
             }
             Action::Release | Action::Defer => {
@@ -390,6 +451,17 @@ impl Ledger {
         Ok(MutationResult::Success(Outcome::Accepted))
     }
 
+    fn spills(&self) -> Vec<Uuid> {
+        self.work
+            .iter()
+            .flat_map(|work| work.slots.iter().flatten())
+            .filter_map(|slot| match &slot.payload {
+                Payload::External(spill) => Some(spill.id),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn clear_chunks(&self, cx: &Transaction<'_>) -> Result<()> {
         let Some(work) = &self.work else {
             return Ok(());
@@ -411,10 +483,14 @@ impl Ledger {
         Ok(())
     }
 
+    fn recoverable(&self, request: Uuid, now: i64) -> bool {
+        self.retained(request, now)
+            && (self.work.is_some() || self.local.as_ref().is_some_and(|job| job.deadline > now))
+    }
+
     fn available(&self, now: i64) -> bool {
-        self.active.is_none_or(|(a, until)| {
-            until <= now && (self.work.is_none() || !self.retained(a.request, now))
-        })
+        self.active
+            .is_none_or(|(a, until)| until <= now && !self.recoverable(a.request, now))
     }
 }
 
@@ -435,6 +511,30 @@ fn live(request: Uuid) -> String {
     format!("{LIVE}{request}")
 }
 
+// The caller has authorized the stable run ID in the same transaction.
+// Fence even a deferred lease, which cannot issue a normal owner release.
+pub(super) fn cancel(cx: &Transaction<'_>, run: &history::IcebergRun) -> Result<(Uuid, Outcome)> {
+    let id = live(run.request_id);
+    let ledger = cx.document::<Ledger>(&id)?.ok_or(Error::Unavailable)?;
+    if ledger.binding.as_ref().and_then(|b| b.background) != Some(run.id) {
+        return Err(Error::Unavailable);
+    }
+    let (attempt, _) = ledger.active.ok_or(Error::Unavailable)?;
+    ledger.clear_chunks(cx)?;
+    cx.delete_document(&id)?;
+    iceberg_wakes::update(cx, run.request_id, None)?;
+    let spills = ledger.spills();
+    Ok((attempt.lease, reclaimed(ledger.reader, spills)))
+}
+
+fn reclaimed(reader: Option<ReaderClaim>, spills: Vec<Uuid>) -> Outcome {
+    match reader {
+        Some(reader) => Outcome::ReleaseReader(reader, spills),
+        None if !spills.is_empty() => Outcome::Reclaim(spills),
+        None => Outcome::Accepted,
+    }
+}
+
 pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
     let now = cx.now_ms();
     Ok(cx
@@ -446,6 +546,28 @@ pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
         })
         .min()
         .map(|(_, id)| id))
+}
+
+pub(crate) struct Reader;
+
+impl Read for Reader {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 530;
+    type Input = Attempt;
+    type Output = Option<ReaderClaim>;
+
+    fn execute(cx: &mut Transaction<'_>, attempt: Attempt) -> Result<Self::Output> {
+        let ledger = cx
+            .document::<Ledger>(&live(attempt.request))?
+            .ok_or(Error::Unavailable)?;
+        if !ledger
+            .active
+            .is_some_and(|(active, until)| active == attempt && until > cx.now_ms())
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(ledger.reader)
+    }
 }
 
 pub(crate) struct Inspect;
@@ -604,19 +726,34 @@ fn claim(
         };
         let (old, stale) = active.remove(index);
         stale.clear_chunks(cx)?;
+        if let Some((id, _)) = stale.wake() {
+            iceberg_wakes::update(cx, id, None)?;
+        }
         cx.delete_document(&old)?;
     }
     let binding = ledger.binding.as_mut().ok_or(Error::Unavailable)?;
-    if let Some(submission) = submission {
+    if let Some(mut submission) = submission {
         if submission.background {
             binding.background = Some(attempt.lease);
+            // Only opt-in SQL is retained for a local restart. Share the
+            // statement document with history instead of storing a second copy.
+            if submission.statement.is_some()
+                && let Some(mut scope) = submission.restart.take()
+            {
+                let budget = crate::iceberg::scan_plan::BACKGROUND_SECONDS as i64 * 1000;
+                ledger.reader = scope.reader.take();
+                ledger.local = Some(Local {
+                    scope,
+                    deadline: binding.expires.min(now + budget),
+                });
+            }
         }
         batch.history.begin(
             cx,
             attempt,
             submission,
             binding.commit.clone(),
-            now + LEASE_MS,
+            ledger.local.as_ref().map_or(now, |job| job.deadline) + LEASE_MS,
         )?;
     }
     if previous.as_ref() != Some(&*binding) {
@@ -634,6 +771,9 @@ fn claim(
             batch.prune = 0;
         }
         cx.put_document(&pin, binding)?;
+    }
+    if let Some((request, at)) = ledger.wake() {
+        iceberg_wakes::update(cx, request, Some(at))?;
     }
     cx.put_document(&id, &ledger)?;
     let index = active.partition_point(|(key, _)| key < &id);
@@ -694,11 +834,30 @@ fn change(
     history: &mut history::Page,
 ) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
+    if let Action::EditHistory { owner, favorite } = action {
+        return Ok(if history.edit(cx, owner, attempt.lease, favorite)? {
+            MutationResult::Success(Outcome::Accepted)
+        } else {
+            MutationResult::Rejected(Outcome::Conflict)
+        });
+    }
     let id = live(attempt.request);
     let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
         return Ok(MutationResult::Rejected(Outcome::Expired));
     };
     let now = cx.now_ms();
+    if let Action::StageResult { start, blocks } = action {
+        if !matches!(ledger.active,Some((a,until)) if a==attempt && until>now) {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        }
+        let run = ledger
+            .binding
+            .as_ref()
+            .and_then(|b| b.background)
+            .ok_or(Error::Unavailable)?;
+        history.stage(cx, run, start, blocks)?;
+        return Ok(MutationResult::Success(Outcome::Accepted));
+    }
     let (action, completion) = if let Action::Finish { done, defer } = action {
         (
             if defer {
@@ -711,9 +870,27 @@ fn change(
     } else {
         (action, None)
     };
+    // The provider CAS and Cell commit can each lose their reply. Never
+    // adopt an observed sequence or extend a lease from a stale revision.
+    let action = match action {
+        Action::RenewReader { previous, next } => {
+            let Some(reader) = ledger.reader.as_mut() else {
+                return Ok(MutationResult::Rejected(Outcome::Expired));
+            };
+            if reader.revision != previous || previous == next {
+                return Ok(MutationResult::Rejected(Outcome::Expired));
+            }
+            reader.revision = next;
+            Action::Renew
+        }
+        Action::Renew if ledger.reader.is_some() => {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        }
+        other => other,
+    };
     let cleanup = matches!(action, Action::Release)
-        || matches!(action, Action::Defer) && ledger.work.is_none()
-        || matches!(action, Action::Resume) && !ledger.retained(attempt.request, now);
+        || matches!(action, Action::Defer) && ledger.work.is_none() && ledger.local.is_none()
+        || matches!(action, Action::Resume) && !ledger.recoverable(attempt.request, now);
     if let Action::Complete {
         spill,
         slot,
@@ -733,18 +910,15 @@ fn change(
         }
         // Return private keys only after a fenced release. A deferred or
         // sealed attempt still needs its immutable blocks for recovery.
-        let mut reclaim = Vec::new();
-        if cleanup && let Some(work) = &ledger.work {
-            for slot in work.slots.iter().flatten() {
-                if let Payload::External(spill) = &slot.payload {
-                    reclaim.push(spill.id);
-                }
-            }
-        }
+        let reclaim = if cleanup { ledger.spills() } else { Vec::new() };
         let registering = matches!(action, Action::Start(_))
-            || matches!(action, Action::Renew) && ledger.work.is_none();
+            || matches!(action, Action::Renew) && ledger.work.is_none() && ledger.local.is_none();
+        let previous = ledger.wake();
         let outcome = ledger.apply(now, attempt, action);
-        if !matches!(outcome, Outcome::Resumed(_) | Outcome::Accepted) {
+        if !matches!(
+            outcome,
+            Outcome::Resumed(_) | Outcome::Claimed(Some(_)) | Outcome::Accepted
+        ) {
             return Ok(MutationResult::Rejected(outcome));
         }
         let background = ledger.binding.as_ref().and_then(|b| b.background);
@@ -762,6 +936,19 @@ fn change(
             history.retain_for_recovery(cx, run, until + LEASE_MS)?;
         }
         let outcome = match outcome {
+            Outcome::Claimed(Some(commit)) => {
+                let job = ledger.local.as_ref().ok_or(Error::Unavailable)?;
+                let run = background.ok_or(Error::Unavailable)?;
+                let statement = cx
+                    .document::<crate::iceberg::query::Request>(&history::statement_key(run))?
+                    .ok_or(Error::Unavailable)?;
+                Outcome::Restart {
+                    scope: job.scope.clone(),
+                    commit,
+                    statement: serde_json::to_string(&statement)?,
+                    remaining_ms: job.deadline.saturating_sub(now).max(0) as u64,
+                }
+            }
             Outcome::Resumed(job) if background.is_some() => Outcome::RecoverBackground(job),
             other => other,
         };
@@ -774,11 +961,13 @@ fn change(
             };
             history.finish(cx, original, done)?;
         }
+        let next = if cleanup { None } else { ledger.wake() };
+        if previous != next {
+            iceberg_wakes::update(cx, attempt.request, next.map(|(_, at)| at))?;
+        }
         if cleanup {
             cx.delete_document(&id)?;
-            if !reclaim.is_empty() {
-                return Ok(MutationResult::Success(Outcome::Reclaim(reclaim)));
-            }
+            return Ok(MutationResult::Success(reclaimed(ledger.reader, reclaim)));
         } else {
             cx.put_document(&id, &ledger)?;
         }
@@ -824,6 +1013,53 @@ mod tests {
             pages: Vec::new(),
             fingerprint: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn local_recovery_fences_late_owners_and_preserves_the_first_deadline() {
+        let first = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let now = (first.request.as_u128() >> 80) as i64;
+        let next = Attempt {
+            lease: Uuid::now_v7(),
+            ..first
+        };
+        let mut ledger = Ledger::default();
+        ledger.apply(
+            now,
+            first,
+            Action::Claim {
+                digest: "d".into(),
+                commit: Some("original".into()),
+            },
+        );
+        ledger.binding.as_mut().unwrap().background = Some(first.lease);
+        ledger.local = Some(Local {
+            scope: Restart {
+                reader: None,
+                actor: job().actor,
+                ownership: 1,
+                placement: 1,
+            },
+            deadline: now + 2 * LEASE_MS,
+        });
+        let mut saved: Ledger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let later = now + LEASE_MS;
+        assert_eq!(saved.due(later - 1), None);
+        assert_eq!(saved.due(later), Some(first.request));
+        assert!(!saved.available(later));
+        assert_eq!(
+            saved.apply(later, next, Action::Resume),
+            Outcome::Claimed(Some("original".into()))
+        );
+        assert_eq!(saved.apply(later, first, Action::Release), Outcome::Expired);
+        let end = later + LEASE_MS;
+        assert!(saved.available(end));
+        assert_eq!(saved.apply(end, first, Action::Resume), Outcome::Accepted);
+        assert_eq!(saved.due(end), None);
     }
 
     #[test]

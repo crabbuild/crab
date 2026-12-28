@@ -4027,6 +4027,21 @@ async fn run_cli_stub(
                                     summary.shards_deleted,
                                     summary.bytes_reclaimed,
                                 );
+                                if let Some(bytes) = summary.iceberg {
+                                    eprintln!(
+                                        "Iceberg pre-sweep bytes by reason — recent {}, active writer {}, unmarked {}, history {}, orphan {}, aged staging {}",
+                                        bytes.recent,
+                                        bytes.active_writer,
+                                        bytes.unmarked,
+                                        bytes.history,
+                                        bytes.orphan,
+                                        bytes.aged_staging,
+                                    );
+                                    eprintln!(
+                                        "Of the orphan and aged staging bytes, {} deferred by readers and {} eligible before deletion checks.",
+                                        bytes.reader_deferred, bytes.eligible,
+                                    );
+                                }
                             }
                             OutputMode::Json => {
                                 crab::core::output::emit_json("gc", "1.0", &summary)?;

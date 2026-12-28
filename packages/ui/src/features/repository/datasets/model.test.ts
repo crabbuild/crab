@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { datasetPath, pathHex } from "./model";
+import { classNameFor, datasetPath, pathHex } from "./model";
 
 describe("dataset paths", () => {
   it("encodes exact UTF-8 Git paths for file links", () => {
@@ -18,5 +18,16 @@ describe("dataset paths", () => {
   });
   it("rejects a file selector with incomplete hex bytes", () => {
     expect(datasetPath("c3a")).toBeUndefined();
+  });
+});
+
+describe("dataset class names", () => {
+  const classes = { label: ["first", "second"] };
+  it("decodes declared integer IDs and preserves unknown values", () => {
+    expect(classNameFor(classes, "label", 0)).toBe("first");
+    expect(classNameFor(classes, "label", -1)).toBe("Unlabeled");
+    for (const raw of ["0", 2, 0.5, null, false, undefined])
+      expect(classNameFor(classes, "label", raw)).toBeUndefined();
+    expect(classNameFor(classes, "constructor", 0)).toBeUndefined();
   });
 });

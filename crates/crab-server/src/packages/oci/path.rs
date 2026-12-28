@@ -1,9 +1,7 @@
 use uuid::Uuid;
 
 use super::error::{OciError, OciErrorCode};
-use crate::packages::{
-    valid_image_name, valid_owner, valid_registry_slug, valid_sha256_digest, valid_tag,
-};
+use crate::packages::{valid_image_name, valid_owner, valid_registry_slug, valid_sha256_digest};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OciRepoName {
@@ -90,12 +88,6 @@ pub(crate) fn parse_v2_tail(tail: &str) -> Result<OciRoute, OciError> {
         });
     }
     if let Some((prefix, reference)) = split_known_suffix(trimmed, "/manifests/") {
-        if !(valid_sha256_digest(reference) || valid_tag(reference)) {
-            return Err(OciError::new(
-                OciErrorCode::TagInvalid,
-                "invalid manifest reference",
-            ));
-        }
         return Ok(OciRoute::Manifest {
             repo: split_repo_segments(prefix)?,
             reference: reference.to_owned(),

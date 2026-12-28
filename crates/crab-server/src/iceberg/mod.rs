@@ -14,6 +14,7 @@
 //! receipt. Table storage accepts create-only writes, including multipart.
 //! Snapshot expiration retains immutable files for earlier Git revisions.
 
+mod append;
 pub(crate) mod browser;
 mod commit;
 mod dependencies;
@@ -31,6 +32,7 @@ pub(crate) mod query;
 mod replay;
 pub(crate) mod scan_plan;
 pub(crate) mod scheduler;
+mod search;
 mod snapshot;
 pub(crate) mod tree;
 mod views;
@@ -45,7 +47,7 @@ use axum::{
     Router,
     extract::Request,
     http::Uri,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use bytes::Bytes;
 use crab_remote_git::{
@@ -87,7 +89,7 @@ const MAX_LISTED: usize = 10_000;
 const LIST_PAGE: usize = 1_000;
 
 /// Each branch's commit turn, by repository and branch.
-type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>;
+type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<Option<commit::Published>>>>;
 
 /// Catalog state shared by every request.
 pub(crate) struct State {
@@ -95,14 +97,20 @@ pub(crate) struct State {
     /// One catalog commit at a time per branch, so commits to one branch
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
+    append_turns: append::Turns,
+    catalogs: search::Catalogs,
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
     comparisons: query::compare::Registry,
+    jobs: query::jobs::Registry,
+    #[cfg(test)]
+    stop_after_sql_acceptance: std::sync::atomic::AtomicBool,
     pressure: Arc<pressure::Pressure>,
     retained: snapshot::Claims,
     requests: Arc<Semaphore>,
     previews: Arc<Semaphore>,
     pub(crate) queries: Arc<Semaphore>,
+    background: Arc<Semaphore>,
     pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
@@ -116,14 +124,23 @@ impl State {
         Self {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
+            append_turns: append::Turns::default(),
+            catalogs: Default::default(),
             batches: Default::default(),
             coordinators: Default::default(),
             comparisons: Default::default(),
+            jobs: Default::default(),
+            #[cfg(test)]
+            stop_after_sql_acceptance: Default::default(),
             pressure: Default::default(),
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
+            // Leave one slot for interactive work on multi-slot hosts.
+            background: Arc::new(Semaphore::new(
+                _capacity.iceberg_slots().saturating_sub(1).max(1),
+            )),
             fleet: None,
             table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
             table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),
@@ -141,7 +158,8 @@ impl State {
         &self,
         repository: Uuid,
         branch: &str,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, CatalogError> {
+        keyed: bool,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Option<commit::Published>>, CatalogError> {
         let turn = {
             let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
             // An entry only this map holds has no commit running or waiting.
@@ -151,6 +169,13 @@ impl State {
         tokio::time::timeout(TURN_WAIT, turn.lock_owned())
             .await
             .map_err(|_| {
+                // A timeout says nothing about a previous attempt with this key.
+                // A 409 would invite a new write before checking its receipt.
+                if keyed {
+                    return CatalogError::Unavailable(
+                        "Branch busy. Retry without changing the request or its ID".into(),
+                    );
+                }
                 CatalogError::CommitFailed(
                     "Other commits kept this branch busy; reload the table and retry".to_owned(),
                 )
@@ -194,6 +219,14 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         .route(
             "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials",
             get(load_credentials),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns",
+            post(append::acquire),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns/{id}",
+            delete(append::release),
         )
         .route("/api/iceberg/v1/{prefix}/tables/rename", post(rename_table))
         .route(
@@ -288,6 +321,15 @@ pub(crate) fn routed_repository(server: &Server, uri: &Uri) -> Option<Uuid> {
         .map(|repository| repository.id)
 }
 
+fn require_write_grant(principal: &Principal, repository: Uuid) -> Result<(), CatalogError> {
+    if !principal.can_write(repository) {
+        return Err(CatalogError::Forbidden(
+            "This key or account cannot write to this repository".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Write admission for table files and catalog commits: repository write
 /// access, and a repository that is neither archived nor a read-only mirror.
 /// Publication rechecks both for catalog commits; table file writes reach no
@@ -297,11 +339,7 @@ pub(crate) async fn writable(
     principal: &Principal,
     repository: &Repository,
 ) -> Result<(), CatalogError> {
-    if !principal.can_write(repository.id) {
-        return Err(CatalogError::Forbidden(
-            "This key or account cannot write to this repository".to_owned(),
-        ));
-    }
+    require_write_grant(principal, repository.id)?;
     if repository.mirror.is_some() {
         return Err(CatalogError::Forbidden(
             "This repository is a read-only mirror".to_owned(),
@@ -443,6 +481,30 @@ impl Catalog {
             principal,
             reference,
         })
+    }
+
+    // A queued writer or a recovered receipt can outlive the original grant.
+    // Never carry that grant over to a moved repository or a new owner.
+    async fn current_access(&self) -> Result<(Arc<Repository>, Principal), CatalogError> {
+        let repo = self
+            .server
+            .repositories
+            .by_id(self.repository.id)
+            .ok_or_else(missing_repository)?;
+        if repo.ownership_epoch != self.repository.ownership_epoch
+            || repo.identity != self.repository.identity
+            || repo.config.prefix != self.repository.config.prefix
+        {
+            return Err(missing_repository());
+        }
+        let principal = admit(&self.server, &self.principal, &repo).await?;
+        Ok((repo, principal))
+    }
+
+    async fn current_writer(&self) -> Result<Principal, CatalogError> {
+        let (repo, principal) = self.current_access().await?;
+        writable(&self.server, &principal, &repo).await?;
+        Ok(principal)
     }
 
     /// The branch catalog changes commit to; tags and commits are read-only.
@@ -607,7 +669,7 @@ impl Reader {
 
     async fn namespace(&self, namespace: &Namespace) -> Result<Marker, Failure> {
         self.marker(namespace).await?.ok_or_else(|| {
-            CatalogError::NoSuchNamespace(format!("Namespace {namespace} does not exist")).into()
+            CatalogError::NoSuchNamespace(format!("Namespace does not exist: {namespace}")).into()
         })
     }
 
@@ -621,7 +683,7 @@ impl Reader {
 
     async fn table(&self, table: &TableName) -> Result<Pointer, Failure> {
         self.pointer(table).await?.ok_or_else(|| {
-            CatalogError::NoSuchTable(format!("Table {table} does not exist")).into()
+            CatalogError::NoSuchTable(format!("Table does not exist: {table}")).into()
         })
     }
 
@@ -744,7 +806,7 @@ async fn read_metadata(
             layout.store(),
             &layout.table_path(&key),
             MAX_METADATA_BYTES,
-            ("table-metadata", repository, pointer.table_uuid),
+            ("table-metadata-v2", repository, pointer.table_uuid),
             |error| match error {
                 crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
                 error => storage_failure(error),
@@ -819,7 +881,9 @@ pub(crate) fn publication_observer(
                         &manifest_cache::Index::default(),
                     )
                     .await?;
-                    dependencies::verify(repository_id, &layout, &metadata, cache.as_deref()).await
+                    let verify =
+                        dependencies::verify(repository_id, &layout, &metadata, cache.as_deref());
+                    commit::timed(repository_id, "verify_dependencies", verify).await
                 })?;
             }
             Ok(())
@@ -857,9 +921,9 @@ async fn write_metadata_bytes(
         .mark_iceberg_write(table)
         .await
         .map_err(storage_failure)?;
-    repository
-        .store
-        .put_if_absent(&repository.layout.table_path(&key), Bytes::from(bytes))
+    let path = repository.layout.table_path(&key);
+    let write = repository.store.put_if_absent(&path, Bytes::from(bytes));
+    commit::timed(repository.id, "metadata_write", write)
         .await
         .map_err(storage_failure)?;
     Ok(())

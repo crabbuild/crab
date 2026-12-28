@@ -231,6 +231,31 @@ fn oci_path_parser_handles_nested_images_and_rejects_traversal() {
     assert!(parse_v2_tail("acme/containers/app/blobs/sha256:short").is_err());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn unresolved_manifest_reference_is_missing_for_reads_and_invalid_for_mutations() {
+    let server = fixture().await;
+    let app = http::router(server.clone());
+    for (method, expected) in [
+        ("GET", StatusCode::NOT_FOUND),
+        ("HEAD", StatusCode::NOT_FOUND),
+        ("PUT", StatusCode::BAD_REQUEST),
+        ("DELETE", StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri("/v2/acme/containers/app/manifests/.invalid")
+            .header("host", "localhost:8788")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected,
+            "{method}"
+        );
+    }
+    close(&server).await;
+}
+
 #[test]
 fn oci_manifest_parser_extracts_edges_platforms_and_subject() {
     let config_digest = format!("sha256:{}", "1".repeat(64));
@@ -1151,6 +1176,21 @@ async fn oci_mount_index_referrers_range_tags_rollback_and_delete_restore() {
         .await
         .unwrap();
     assert_eq!(hidden_m2.status(), StatusCode::NOT_FOUND);
+
+    let deleted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/package-registries/{}/deleted", registry.id))
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = json_body(deleted).await;
+    assert_eq!(page["items"][0]["package"], "app-a");
+    assert_eq!(page["items"][0]["version"], m2_digest);
 
     let restore_m2 = app
         .clone()
@@ -2347,7 +2387,7 @@ async fn live_docker_login_push_pull_end_to_end() {
             .unwrap();
     assert!(
         saved_cfg["auths"][&host_port].is_object(),
-        "expected auth entry in isolated docker config.json, got {saved_cfg}"
+        "expected auth entry in isolated docker config.json"
     );
 
     // 3. `docker import` tar payload and `docker push` `:v1` and `:latest`.
@@ -2377,6 +2417,19 @@ async fn live_docker_login_push_pull_end_to_end() {
         "docker push :latest failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&push_latest.stdout),
         String::from_utf8_lossy(&push_latest.stderr)
+    );
+
+    let inspect = run_docker(&["buildx", "imagetools", "inspect", "--raw", &v1_ref]);
+    assert!(
+        inspect.status.success(),
+        "Buildx failed to inspect the published image"
+    );
+    let manifest: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(manifest["schemaVersion"], 2);
+    assert!(
+        manifest["layers"]
+            .as_array()
+            .is_some_and(|layers| !layers.is_empty())
     );
 
     // 4. Verify Management API lists `docker-e2e`.
@@ -3950,4 +4003,76 @@ async fn revoked_personal_token_stops_its_bearer_token() {
         (StatusCode::NOT_FOUND, StatusCode::UNAUTHORIZED)
     );
     h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated loopback RustFS"]
+async fn rustfs_registry_concurrent_tenants_publish_xet_layers_and_read_ranges() {
+    use futures_util::{StreamExt, stream};
+    use std::time::Instant;
+    let mut server = fixture().await;
+    let store = crate::tests::http::rustfs_store("oci-ranges");
+    Arc::get_mut(&mut server).unwrap().package_storage = Some(
+        crate::packages::PackageStorageRoot::new(store, "registry".into()),
+    );
+    let app = http::router(server.clone());
+    let publish = |owner: &'static str, seed| {
+        let app = &app;
+        async move {
+            let registry =
+                create_test_registry(app, owner, "models", RegistryVisibility::Private).await;
+            let token = create_test_token(app, registry.id, "publisher", TokenScope::Write).await;
+            let repo = format!("{owner}/models/model");
+            let scope = format!("repository:{repo}:pull,push");
+            let jwt = exchange_bearer(app, &token.secret, &[&scope]).await;
+            let mut layer = vec![0; 17 * 1024 * 1024];
+            fill_prng_bytes(&mut layer, seed);
+            let digest = push_blob_monolithic(app, &jwt, &repo, &layer).await;
+            (format!("/v2/{repo}/blobs/{digest}"), jwt, layer)
+        }
+    };
+    let started = Instant::now();
+    let (one, two) = tokio::join!(publish("acme", 123), publish("beta", 456));
+    eprintln!("two 17 MiB OCI publications {:?}", started.elapsed());
+    let layers = [one, two];
+    let storage = server.package_storage.as_ref().unwrap();
+    assert!(storage.last_xet_stats().is_some());
+    storage.clear_xet_caches().await;
+    for pass in ["cold", "warm"] {
+        let mut times = stream::iter(0..32)
+            .map(|i| {
+                let app = app.clone();
+                let (uri, bearer, layer) = &layers[i % 2];
+                async move {
+                    let start = Instant::now();
+                    let from = (i / 2) * 1024 * 1024 + 123;
+                    let end = from + 65536;
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .uri(uri)
+                                .header("host", "localhost:8788")
+                                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                                .header(header::RANGE, format!("bytes={from}-{}", end - 1))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                    assert_eq!(bytes_body(response).await.as_slice(), &layer[from..end]);
+                    start.elapsed()
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+        times.sort_unstable();
+        eprintln!(
+            "RustFS {pass} 32 ranges, p50 {:?}, p95 {:?}, max {:?}",
+            times[15], times[30], times[31]
+        );
+    }
+    close(&server).await;
 }

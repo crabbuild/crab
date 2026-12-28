@@ -1,6 +1,11 @@
+import { exactJson } from "@/lib/exact-json";
+import { FieldSelect } from "@/components/ui/field-select";
+import { Disclosure } from "@/components/ui/collapsible";
+import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
 import { EditRow, type EditTarget } from "./edit";
-import { DatasetValue } from "./media";
+import { DatasetValue, richCell } from "./media";
+import { classNameFor } from "./model";
 import { useRef, useState } from "react";
 import {
   ArrowDownIcon,
@@ -9,6 +14,8 @@ import {
   XIcon,
 } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+import { formatCount } from "@/lib/format";
 import { Link } from "@/components/navigation/link";
 import { displayCell } from "../files/previews/model";
 import type { DatasetRow } from "./chart-data";
@@ -16,6 +23,86 @@ import { columnTypes, type Column, type Ready } from "./profile";
 import { CopyLink, pinned, type StudioView } from "./views";
 
 import type { Condition, Sort } from "./filters";
+
+const colors = [
+  "bg-blue-500/15",
+  "bg-emerald-500/15",
+  "bg-violet-500/15",
+  "bg-amber-500/15",
+  "bg-pink-500/15",
+];
+
+function ClassBadge({ name, id }: { name: string; id: number }) {
+  return (
+    <Badge
+      variant="secondary"
+      className={cn(
+        "max-w-full gap-1.5 rounded-md",
+        id < 0 ? "bg-muted" : colors[id % colors.length],
+      )}
+    >
+      <span className="truncate">{name}</span>
+      <span className="font-mono">{id}</span>
+    </Badge>
+  );
+}
+
+function ClassDistribution({
+  column,
+  rows,
+  classes,
+  filter,
+}: {
+  column: string;
+  rows: DatasetRow[];
+  classes: Record<string, string[]>;
+  filter: (conditions: Condition[]) => void;
+}) {
+  const counts = new Map<number, number>();
+  for (const { row } of rows) {
+    const value = row[column];
+    if (
+      typeof value === "number" &&
+      classNameFor(classes, column, value) !== undefined
+    )
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  if (!counts.size) return null;
+  return (
+    <Disclosure
+      summary="Page distribution"
+      summaryLabel={"Class distribution for " + column + " on this page"}
+      summaryClassName="text-xs"
+    >
+      <div className="space-y-1 py-1">
+        {[...counts]
+          .sort(([a], [b]) => a - b)
+          .map(([id, count]) => {
+            const name = classNameFor(classes, column, id);
+            return (
+              <Button
+                key={id}
+                variant="ghost"
+                size="sm"
+                className="relative flex w-full justify-between overflow-hidden px-1 text-xs"
+                aria-label={`Filter ${column} by ${name} · ID ${id} · ${formatCount(count, "row")} on this page`}
+                onClick={() =>
+                  filter([{ column, op: "eq", value: String(id) }])
+                }
+              >
+                <span
+                  className="absolute inset-y-0 left-0 bg-info/10"
+                  style={{ width: (count * 100) / rows.length + "%" }}
+                />
+                <span className="relative truncate">{name}</span>
+                <span className="relative tabular-nums">{count}</span>
+              </Button>
+            );
+          })}
+      </div>
+    </Disclosure>
+  );
+}
 
 function Distribution({
   column,
@@ -65,11 +152,11 @@ function Distribution({
           aria-label={`${name} distribution across full split`}
         >
           {items.map(({ label, count, conditions }) => (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               key={label}
               disabled={!count}
-              className="flex h-full min-w-4 flex-1 items-end rounded-sm hover:bg-background focus-visible:outline focus-visible:outline-ring pointer-coarse:min-w-6"
+              className="h-full min-w-4 flex-1 items-end rounded-sm border-0 p-0 hover:bg-background pointer-coarse:min-w-6"
               title={`${label} · ${count.toLocaleString()} rows`}
               aria-label={`Filter ${label}, ${count.toLocaleString()} rows`}
               onClick={() => filter(conditions)}
@@ -80,7 +167,7 @@ function Distribution({
                   height: count ? Math.max(5, (100 * count) / max) + "%" : 0,
                 }}
               />
-            </button>
+            </Button>
           ))}
         </div>
       ) : (
@@ -133,10 +220,13 @@ export function RowsTable({
     trigger.current?.focus();
   };
   const onKey = (event: React.KeyboardEvent) => {
+    // Portaled select options bubble through React. Keep their arrows and
+    // Escape local to the menu so they never move or dismiss the inspected row.
     if (
       !current ||
-      (event.target instanceof Element &&
-        event.target.closest("input,textarea,select,video,audio,[role=slider]"))
+      !(event.target instanceof Element) ||
+      !event.currentTarget.contains(event.target) ||
+      event.target.closest("input,textarea,button,video,audio,[role=slider]")
     )
       return;
     if (event.key === "Escape") close();
@@ -173,6 +263,11 @@ export function RowsTable({
               {grid.indices.map((i) => {
                 const column = columns[i];
                 const summary = profile?.columns.find((c) => c.name === column);
+                const names =
+                  profile?.class_names &&
+                  Object.hasOwn(profile.class_names, column)
+                    ? profile.class_names[column]
+                    : undefined;
                 const order = sort?.column === column ? sort : undefined;
                 return (
                   <th
@@ -230,7 +325,41 @@ export function RowsTable({
                         )}
                       </Button>
                     )}
-                    {summary && profile ? (
+                    {names ? (
+                      <div className="space-y-1 text-xs font-normal">
+                        <div>
+                          ClassLabel · {formatCount(names.length, "label")}
+                        </div>
+                        <FieldSelect
+                          className="w-full text-xs"
+                          label={"Filter " + column + " by class"}
+                          value=""
+                          onValueChange={(value) =>
+                            filter([{ column, op: "eq", value }])
+                          }
+                          options={[
+                            {
+                              value: "",
+                              label: "Select a class",
+                              disabled: true,
+                            },
+                            ...names.map((label, id) => ({
+                              value: String(id),
+                              label,
+                            })),
+                            { value: "-1", label: "Unlabeled (−1)" },
+                          ]}
+                        />
+                        {profile?.class_names && (
+                          <ClassDistribution
+                            column={column}
+                            classes={profile.class_names}
+                            filter={filter}
+                            rows={rows}
+                          />
+                        )}
+                      </div>
+                    ) : summary && profile ? (
                       <Distribution
                         column={summary}
                         profile={profile}
@@ -269,20 +398,38 @@ export function RowsTable({
                 </th>
                 {grid.indices.map((i, pos) => {
                   const column = columns[i];
+                  const value = row[column];
+                  const raw =
+                    value !== null && typeof value === "object"
+                      ? exactJson(value)
+                      : value;
+                  const name = classNameFor(
+                    profile?.class_names,
+                    column,
+                    value,
+                  );
                   return (
                     <GridCell
                       key={column}
                       style={grid.style(i)}
                       first={pos === 0 && row_idx === rows[0].row_idx}
-                      value={row[column]}
+                      value={raw}
                       text={
-                        !Object.hasOwn(row, column)
-                          ? "—"
-                          : row[column] === null
-                            ? "NULL"
-                            : displayCell(row[column])
+                        name
+                          ? name + " · " + value
+                          : !Object.hasOwn(row, column)
+                            ? "—"
+                            : row[column] === null
+                              ? "NULL"
+                              : displayCell(raw)
                       }
-                    />
+                    >
+                      {name && typeof value === "number" ? (
+                        <ClassBadge name={name} id={value} />
+                      ) : (
+                        richCell(view, value)
+                      )}
+                    </GridCell>
                   );
                 })}
               </tr>
@@ -344,26 +491,33 @@ export function RowsTable({
             />
           )}
           <dl className="divide-y text-sm">
-            {Object.entries(current.row).map(([field, value]) => (
-              <div className="break-words py-1.5" key={field}>
-                <dt className="text-xs text-muted-foreground">{field}</dt>
-                <dd className="whitespace-pre-wrap">
-                  <DatasetValue
-                    key={current.row_idx}
-                    field={field}
-                    view={view}
-                    value={value}
-                  />
-                </dd>
-              </div>
-            ))}
+            {Object.entries(current.row).map(([field, value]) => {
+              const name = classNameFor(profile?.class_names, field, value);
+              return (
+                <div className="break-words py-1.5" key={field}>
+                  <dt className="text-xs text-muted-foreground">{field}</dt>
+                  <dd className="whitespace-pre-wrap">
+                    {name && typeof value === "number" ? (
+                      <ClassBadge name={name} id={value} />
+                    ) : (
+                      <DatasetValue
+                        key={current.row_idx}
+                        field={field}
+                        view={view}
+                        value={value}
+                      />
+                    )}
+                  </dd>
+                </div>
+              );
+            })}
           </dl>
           <pre
             className="overflow-auto rounded-md border bg-muted/40 p-3 text-xs"
             tabIndex={0}
             aria-label="Row JSON"
           >
-            {JSON.stringify(current.row, null, 2)}
+            {exactJson(current.row, 2)}
           </pre>
         </aside>
       )}

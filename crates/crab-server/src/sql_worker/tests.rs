@@ -78,7 +78,7 @@ async fn physical_plan_omits_literals_and_never_fetches_groups() {
     );
 }
 
-async fn fixture(mut bytes: Bytes, planning: bool) -> Result<Vec<u8>> {
+async fn prepared(mut bytes: Bytes) -> Result<Query> {
     use std::sync::atomic::{AtomicU8, Ordering};
     let (sql, aliases): (String, Vec<String>) = serde_json::from_slice(&frame(&mut bytes)?)?;
     let mut schemas = Vec::new();
@@ -97,14 +97,18 @@ async fn fixture(mut bytes: Bytes, planning: bool) -> Result<Vec<u8>> {
             Bytes::new()
         })
     });
-    let query = prepare(
+    prepare(
         &sql,
         &aliases,
         &schemas,
         fetch,
         scan_plan::InputKind::Iceberg,
     )
-    .await?;
+    .await
+}
+
+async fn fixture(bytes: Bytes, planning: bool) -> Result<Vec<u8>> {
+    let query = prepared(bytes).await?;
     if planning {
         return Ok(serde_json::to_vec(&query.plans)?);
     }
@@ -507,10 +511,11 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         [Some(1), Some(1), None],
         [Some(-2), Some(4), Some(5)],
     ];
-    for (sql, n, expected) in [
+    for (sql, n, partial_key, expected) in [
         (
             "select renamed, count(*) from t group by renamed",
             1,
+            Some(0),
             vec![
                 (None, 2),
                 (Some(-2), 2),
@@ -522,11 +527,19 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         (
             "select renamed as k, count(*) as n, sum(renamed) as total from t where renamed is null or renamed < 5 group by renamed",
             1,
+            Some(0),
+            vec![(None, 2), (Some(-2), 2), (Some(1), 3), (Some(4), 1)],
+        ),
+        (
+            "select renamed, count(*), avg(renamed) from t where renamed is null or renamed < 5 group by renamed",
+            1,
+            None,
             vec![(None, 2), (Some(-2), 2), (Some(1), 3), (Some(4), 1)],
         ),
         (
             "select t.renamed, count(*) from t join u on t.renamed=u.renamed group by t.renamed",
             2,
+            None,
             vec![(Some(-2), 4), (Some(1), 9), (Some(4), 1), (Some(5), 1)],
         ),
     ] {
@@ -557,7 +570,7 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         let mut maps = Vec::new();
         for i in 0..parts {
             let query = make(i).await;
-            assert_eq!(query.plans[0].grouped_key, (n == 1).then_some(0));
+            assert_eq!(query.plans[0].grouped_key, partial_key);
             let bytes = exchange::run(
                 query,
                 sql,
@@ -604,7 +617,16 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         for row in StreamReader::try_new(result.as_slice(), None).unwrap() {
             let row = row.unwrap();
             let values = |i| row.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
-            if row.num_columns() == 3 {
+            if row.num_columns() == 3 && partial_key.is_none() {
+                let averages = row
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<datafusion::arrow::array::Float64Array>()
+                    .unwrap();
+                for (key, avg) in values(0).iter().zip(averages) {
+                    assert_eq!(avg, key.map(|v| v as f64));
+                }
+            } else if row.num_columns() == 3 {
                 let sums = row
                     .column(2)
                     .as_any()
@@ -702,4 +724,119 @@ async fn column_profile_counts_live_repetitions_and_excludes_nulls_from_frequenc
             .values(),
         &[2, 1]
     );
+}
+
+#[tokio::test]
+async fn integer_average_preserves_cancellation_nulls_and_delete_masks() {
+    use datafusion::arrow::array::Float64Array;
+    let sql = "select avg(renamed) from t";
+    for values in [vec![], vec![None; 3]] {
+        assert!(first(input(sql, &values, &[])).await.column(0).is_null(0));
+    }
+    let values = [Some(i64::MAX), Some(6), None, Some(-i64::MAX), Some(100)];
+    for query in [sql, "select avg(renamed) from t group by reused"] {
+        let batch = first(input(query, &values, &[4])).await;
+        let result = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(result.value(0), 2.0);
+        let hints = fixture(input(query, &[], &[]), true).await.unwrap();
+        let scans: Vec<ScanPlan> = serde_json::from_slice(&hints).unwrap();
+        assert!(!scans[0].additive && scans[0].grouped_key.is_none());
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_distinguish_rejected_plans_and_result_limits() {
+    for sql in [
+        "select secret_literal from t",
+        "select avg(distinct renamed) from t",
+        "select avg(1) from t",
+    ] {
+        let error = fixture(input(sql, &[], &[]), true).await.unwrap_err();
+        assert_eq!(classify(error.as_ref()), WorkerFailure::UnsupportedSql);
+    }
+    let error = fixture(input("select * from t", &vec![Some(1); 10_001], &[]), false)
+        .await
+        .unwrap_err();
+    assert_eq!(classify(error.as_ref()), WorkerFailure::ResultLimit);
+}
+
+#[tokio::test]
+async fn arrow_encoding_preserves_the_byte_limit_reason_below_the_row_limit() {
+    let columns = (0..72)
+        .map(|i| format!("renamed AS c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {columns} FROM t");
+    let error = fixture(input(&sql, &vec![Some(1); 8192], &[]), false)
+        .await
+        .unwrap_err();
+    assert_eq!(classify(error.as_ref()), WorkerFailure::ResultLimit);
+}
+
+#[tokio::test]
+async fn uneven_partitions_merge_exact_average_states_with_counts_sums_and_lineage() {
+    for sql in [
+        "select avg(renamed) from t",
+        "select count(*) as n, avg(renamed) as a, sum(renamed) as total, avg(reused) as b from t",
+        "select avg(renamed) as a, avg(renamed) as b from t where renamed > 2",
+    ] {
+        for rows in [
+            vec![vec![], vec![None, None], vec![None]],
+            vec![
+                vec![Some(i64::MAX)],
+                vec![None],
+                vec![Some(9), Some(-i64::MAX), Some(3)],
+            ],
+        ] {
+            let mut states = Vec::new();
+            for values in &rows {
+                let mut physical = values.clone();
+                physical.push(Some(100));
+                let query = prepared(input(sql, &physical, &[values.len() as u32]))
+                    .await
+                    .unwrap();
+                assert!(query.plans[0].scalar() && !query.plans[0].additive);
+                states.push(Bytes::from(partial::execute(query).await.unwrap()));
+            }
+            let expected = first(input(sql, &rows.concat(), &[])).await;
+            let query = prepared(input(sql, &[], &[])).await.unwrap();
+            let mut queue = states.into_iter().rev();
+            let bytes = exchange::run(
+                query,
+                sql,
+                &["t".into()],
+                Operation::Merge {
+                    partitions: rows.len(),
+                },
+                || Ok(queue.next().unwrap()),
+            )
+            .await
+            .unwrap();
+            let mut result = StreamReader::try_new(bytes.as_slice(), None).unwrap();
+            assert_eq!(result.next().unwrap().unwrap(), expected, "{sql}");
+            assert!(result.next().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn average_checkpoint_rejects_final_rows_and_non_partitionable_plans() {
+    for sql in [
+        "select avg(renamed) from t limit 1",
+        "select avg(renamed) from t group by reused",
+        "select avg(renamed) from t having count(*) > 0",
+        "select min(renamed), avg(renamed) from t",
+    ] {
+        let query = prepared(input(sql, &[], &[])).await.unwrap();
+        assert!(!query.plans[0].scalar(), "{sql}");
+        assert!(partial::execute(query).await.is_err());
+    }
+    let sql = "select avg(renamed) from t";
+    let final_row = fixture(input(sql, &[Some(1)], &[]), false).await.unwrap();
+    let query = prepared(input(sql, &[], &[])).await.unwrap();
+    assert!(partial::finalize(query, &final_row).await.is_err());
 }

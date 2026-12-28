@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { expectNoAccessibilityViolations } from "./accessibility";
 
 const commit = "a".repeat(40);
 const repositoryId = "00000000-0000-4000-8000-000000000099";
@@ -52,4 +53,162 @@ test("signed-out readers search the dataset catalog and follow a pinned result",
   await catalog.getByRole("link", { name: "Next page" }).click();
   await expect(result).toBeVisible();
   await expect(page).toHaveURL(/q=movie&after=lab%2Farchive$/);
+});
+
+test("catalog filters persist across empty windows and reset from mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "oidc" } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/datasets",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const filtered = params.get("tag") === "language:fr";
+      const empty = filtered && !params.has("after");
+      return route.fulfill({
+        json: {
+          items: empty
+            ? []
+            : [
+                {
+                  id: repositoryId,
+                  owner: "lab",
+                  name: "reviews",
+                  description: "French reviews",
+                  commit,
+                  configurations: 1,
+                  splits: 2,
+                  tags: ["language:fr", "license:mit"],
+                },
+              ],
+          facets: ["language:fr", "license:mit"],
+          next: empty ? "lab/archive" : null,
+          unavailable: 0,
+        },
+      });
+    },
+  );
+  await page.goto("/-/datasets?q=reviews");
+  const catalog = page.getByRole("region", { name: "Dataset catalog" });
+  await catalog
+    .getByRole("link", { name: "Find datasets · Language · fr" })
+    .click();
+  await expect(catalog.getByText("No datasets on this page.")).toBeVisible();
+  await catalog.getByRole("link", { name: "Next page" }).click();
+  await expect(page).toHaveURL(
+    /q=reviews&tag=language%3Afr&after=lab%2Farchive/,
+  );
+  await page.reload();
+  const filter = catalog.getByRole("combobox", { name: "Filter datasets" });
+  await expect(filter).toHaveText("Language · fr");
+  await expect(
+    catalog.getByRole("link", { name: "lab/reviews" }),
+  ).toHaveAttribute(
+    "href",
+    "/lab/reviews/datasets/" + commit + "?repository_id=" + repositoryId,
+  );
+  expect(await catalog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await expectNoAccessibilityViolations(page);
+  await filter.click();
+  await page.getByRole("option", { name: "All metadata" }).click();
+  await expect(page).toHaveURL(/\/-\/datasets\?q=reviews$/);
+  await expect(filter).toHaveText("All metadata");
+  await catalog.getByRole("link", { name: "Clear filters" }).click();
+  await expect(page).toHaveURL(/\/-\/datasets$/);
+  await expect(catalog.getByRole("searchbox")).toHaveValue("");
+});
+
+test("dataset catalog applies multiple facets once and restores a saved list on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "oidc" } }),
+  );
+  const requests: string[][] = [];
+  await page.route(
+    (url) => url.pathname === "/api/datasets",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.has("view")).toBe(false);
+      requests.push(params.getAll("tag"));
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              id: repositoryId,
+              owner: "lab",
+              name: "reviews",
+              description: "French reviews",
+              commit,
+              configurations: 1,
+              splits: 2,
+              tags: ["language:fr", "license:mit"],
+            },
+          ],
+          facets: ["language:en", "language:fr", "license:mit"],
+          counts: { "language:en": 0, "language:fr": 1, "license:mit": 1 },
+          next: null,
+          unavailable: 0,
+        },
+      });
+    },
+  );
+  await page.goto("/-/datasets?q=reviews");
+  const catalog = page.getByRole("region", { name: "Dataset catalog" });
+  await catalog.getByRole("button", { name: "Filters", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Filter datasets" });
+  await dialog.getByRole("checkbox", { name: "fr" }).check();
+  await dialog.getByRole("checkbox", { name: "mit" }).check();
+  await expect(
+    dialog.getByText("fr", { exact: true }).locator(".."),
+  ).toContainText("1");
+  await expectNoAccessibilityViolations(page);
+  expect(requests).toHaveLength(1);
+  await dialog.getByRole("button", { name: "Apply filters" }).click();
+  await expect(
+    catalog.getByRole("link", { name: "Remove Language · fr" }),
+  ).toBeVisible();
+  await expect
+    .poll(() => requests)
+    .toEqual([[], ["language:fr", "license:mit"]]);
+  await catalog.getByRole("combobox", { name: "Sort datasets" }).click();
+  await page.getByRole("option", { name: "Relevance" }).click();
+  await catalog.getByLabel("List view").click();
+  await expect(page).toHaveURL(/sort=relevance&view=list/);
+  await catalog
+    .getByRole("button", { name: "Save search", exact: true })
+    .click();
+  const saved = page.url();
+  await catalog.getByRole("link", { name: "Remove Language · fr" }).click();
+  await expect(page).toHaveURL(/q=reviews&tag=license%3Amit&sort=relevance/);
+  await catalog.getByRole("link", { name: "Clear filters" }).click();
+  await page.reload();
+  await catalog
+    .getByRole("combobox", { name: "Saved dataset searches" })
+    .click();
+  await page
+    .getByRole("option", { name: /reviews.*Language.*License/ })
+    .click();
+  await expect(page).toHaveURL(saved);
+  await expect(catalog.getByLabel("List view")).toHaveAttribute(
+    "data-state",
+    "on",
+  );
+  await expect(
+    catalog.getByRole("link", { name: "lab/reviews" }),
+  ).toBeVisible();
+  expect(await catalog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await catalog.getByRole("button", { name: "Unsave search" }).click();
+  await expect(
+    catalog.getByRole("combobox", { name: "Saved dataset searches" }),
+  ).toHaveCount(0);
+  await expectNoAccessibilityViolations(page);
 });

@@ -4,12 +4,14 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import socket
 import statistics
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -17,13 +19,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import boto3
-import duckdb
 import pyarrow as pa
 import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from pyiceberg.catalog import load_catalog
-from pyiceberg.exceptions import ServiceUnavailableError
+from pyiceberg.exceptions import CommitFailedException, ServiceUnavailableError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+from iceberg_append import TableAppender
 
 SERVER, S3 = os.environ["CRAB_ICEBERG_SERVER"], os.environ["CRAB_ICEBERG_S3"]
 PUBLIC_HOST = os.environ.get("CRAB_ICEBERG_PUBLIC_HOST", urlsplit(SERVER).netloc)
@@ -1198,22 +1202,264 @@ def page_integrity_gate(tables):
     print("Parquet checksum validation during v2 to v3 upgrade passed", flush=True)
 
 
-def catalog_http(path, payload=None):
+def signed_catalog(method, path, payload=None, request_id=None):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
-    def signed(method, url, body=None):
-        request = AWSRequest(method=method, url=url, data=body, headers={"Content-Type": "application/json"})
-        SigV4Auth(Credentials(KEY, SECRET), "execute-api", "us-east-1").add_auth(request)
-        return requests.request(method, url, data=body, headers=dict(request.headers), timeout=60)
 
-    config = signed("GET", f"{SERVER}/api/iceberg/v1/config?warehouse=team%2Fprivate%2Fdev")
-    config.raise_for_status()
-    prefix = config.json()["overrides"]["prefix"]
-    url = f"{SERVER}/api/iceberg/v1/{prefix}/{path}"
-    if payload is None:
-        return signed("GET", url)
-    return signed("POST", url, json.dumps(payload).encode())
+    body = None if payload is None else json.dumps(payload).encode()
+    url = f"{SERVER}/api/iceberg/v1/{path}"
+    request = AWSRequest(method=method, url=url, data=body,
+                         headers={"Content-Type": "application/json", "Host": PUBLIC_HOST})
+    if request_id:
+        request.headers["Idempotency-Key"] = str(request_id)
+    SigV4Auth(Credentials(KEY, SECRET), "execute-api", "us-east-1").add_auth(request)
+    return requests.request(method, url, data=body, headers=dict(request.headers), timeout=60, allow_redirects=False)
+
+
+def catalog_config():
+    response = signed_catalog("GET", "config?warehouse=team%2Fprivate%2Fdev")
+    response.raise_for_status()
+    return response.json()
+
+
+def catalog_http(path, payload=None):
+    prefix = catalog_config()["overrides"]["prefix"]
+    return signed_catalog("GET" if payload is None else "POST", f"{prefix}/{path}", payload)
+
+
+def catalog_contract():
+    """Exercise each advertised operation against the pinned Apache path and status."""
+    import duckdb
+    import yaml
+
+    spec = Path(os.environ["CRAB_ICEBERG_OPENAPI"]).read_bytes()
+    # Match the Apache Iceberg Java release used by Spark in Architecture Gates.
+    if hashlib.sha256(spec).hexdigest() != "80d2ec83a70eeff6e7194853f8791c17cceb14610fae6a0e6afdd2921806ee4a":
+        raise ValueError("Expected Apache Iceberg 1.11.0 rest-catalog-open-api.yaml")
+    paths = yaml.safe_load(spec)["paths"]
+    config = catalog_config()
+    assert config["idempotency-key-lifetime"] == "PT30M"
+    advertised = set(config["endpoints"])
+    assert len(advertised) == len(config["endpoints"])
+    exercised = set()
+    namespace = "contract_" + uuid.uuid4().hex
+    bindings = dict(prefix=config["overrides"]["prefix"], namespace=namespace,
+                    table="events", view="summary")
+
+    def check(method, template, payload=None, *, error=None, query="", request_id=None, **names):
+        path = "/v1/{prefix}/" + template
+        operation = f"{method} {path}"
+        assert operation in advertised, operation
+        responses = paths[path][method.lower()]["responses"]
+        target = path.removeprefix("/v1/").format(**(bindings | names))
+        reply = signed_catalog(method, target + query, payload, request_id)
+        status = reply.status_code
+        assert status in responses, (operation, status)
+        if error:
+            code, kind = error
+            assert status == code, (operation, status)
+            body = reply.json()["error"]
+            assert (body["code"], body["type"]) == (code, kind) and body["message"]
+            return
+        assert 200 <= status < 300, (operation, status)
+        exercised.add(operation)
+        print(json.dumps({"operation": operation, "status": status}), flush=True)
+        return reply.json() if reply.content else None
+
+    ns = "namespaces/{namespace}"
+    key = new_request_id()
+    body = {"namespace": [namespace]}
+    first = check("POST", "namespaces", body, request_id=key)
+    check("POST", "namespaces", {"namespace": [namespace + "_c"]})
+    check("GET", "namespaces", query="?pageSize=invalid", error=(400, "BadRequestException"))
+    page = check("GET", "namespaces", query="?pageToken=&pageSize=1")
+    assert page["namespaces"] == [[namespace]]
+    check("POST", "namespaces", {"namespace": [namespace + "_b"]})
+    # A retry still sees the first result, and the continuation stays on
+    # the original Git head even after an intervening namespace insertion.
+    assert check("POST", "namespaces", body, request_id=key) == first
+    check("POST", "namespaces", {"namespace": [namespace + "_d"]},
+          request_id=key, error=(400, "BadRequestException"))
+    token = page["next-page-token"]
+    last = check("GET", "namespaces", query=f"?pageToken={token}&pageSize=1")
+    assert last["namespaces"] == [[namespace + "_c"]] and last["next-page-token"] is None
+    assert check("GET", "namespaces")["namespaces"] == [[namespace + s] for s in ("", "_b", "_c")]
+    for suffix in ("_b", "_c"):
+        check("DELETE", ns, namespace=namespace + suffix)
+    check("HEAD", ns)
+    check("POST", ns + "/properties", {"updates": {"owner": "analytics"}})
+    assert check("GET", ns)["properties"] == {"owner": "analytics"}
+    schema = {"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "id", "type": "long", "required": False},
+    ]}
+    tables = ns + "/tables"
+    table = tables + "/{table}"
+    create = {"name": "events", "schema": schema, "properties": {"format-version": "2"}}
+    check("POST", tables, {**create, "location": "s3://external/events"}, error=(400, "BadRequestException"))
+    provisional = {"type": "struct", "schema-id": 7, "fields": [{**schema["fields"][0], "id": 42}]}
+    check("POST", tables, {**create, "schema": {**provisional, "identifier-field-ids": [42]}},
+          error=(400, "BadRequestException"))
+    staging = {
+        **create, "schema": provisional, "stage-create": True,
+        "partition-spec": {"spec-id": 9, "fields": [
+            {"field-id": 2007, "source-id": 42, "name": "part", "transform": "identity"}]},
+        "write-order": {"order-id": 7, "fields": [
+            {"source-id": 42, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}]},
+    }
+    stage_key = new_request_id()
+    staged = check("POST", tables, staging, request_id=stage_key)
+    assert check("POST", tables, staging, request_id=stage_key)["metadata"] == staged["metadata"]
+    assert staged["metadata"]["current-schema-id"] == 0
+    assert staged["metadata"]["schemas"][0]["fields"][0]["id"] == 1
+    spec = staged["metadata"]["partition-specs"][0]
+    order = staged["metadata"]["sort-orders"][0]
+    assert (spec["spec-id"], spec["fields"][0]["field-id"], spec["fields"][0]["source-id"]) == (0, 1000, 1)
+    assert (order["order-id"], order["fields"][0]["source-id"]) == (1, 1)
+    assert "metadata-location" not in staged
+    check("GET", table, error=(404, "NoSuchTableException"))
+    created = check("POST", tables, create)
+    check("POST", tables, create, error=(409, "AlreadyExistsException"))
+    check("DELETE", ns, error=(409, "NamespaceNotEmptyException"))
+    check("HEAD", table)
+    identifier = {"namespace": [namespace], "name": "events"}
+    assert check("GET", tables)["identifiers"] == [identifier]
+    assert check("GET", table + "/credentials")["storage-credentials"][0]["prefix"] == (
+        created["metadata"]["location"] + "/"
+    )
+    change = {"identifier": identifier, "requirements": [
+        {"type": "assert-table-uuid", "uuid": created["metadata"]["table-uuid"]}],
+        "updates": [{"action": "set-properties", "updates": {"owner": "first"}}]}
+    first = check("POST", table, change)
+    other = check("POST", tables, {**create, "name": "other"})
+    change["updates"][0]["updates"]["owner"] = "second"
+    second = {**change, "identifier": {**identifier, "name": "other"}}
+    # The second change still asserts the first table's UUID. Neither pointer may move.
+    transaction = {"table-changes": [change, second]}
+    check("POST", "transactions/commit", transaction, error=(409, "CommitFailedException"))
+    for name, before in [("events", first), ("other", other)]:
+        assert check("GET", table, table=name)["metadata-location"] == before["metadata-location"]
+    second["requirements"] = [{"type": "assert-table-uuid", "uuid": other["metadata"]["table-uuid"]}]
+    transaction_key = new_request_id()
+    check("POST", "transactions/commit", transaction, request_id=transaction_key)
+    committed = [check("GET", table, table=name) for name in ("events", "other")]
+    assert all(t["metadata"]["properties"]["owner"] == "second" for t in committed)
+    check("POST", "transactions/commit", transaction, request_id=transaction_key)
+    for name, before in zip(("events", "other"), committed):
+        assert check("GET", table, table=name)["metadata-location"] == before["metadata-location"]
+    check("DELETE", table, table="other")
+
+    client = catalog("dev")
+    events = client.load_table((namespace, "events"))
+    events.append(rows(1, 2))
+    snapshot = events.current_snapshot().snapshot_id
+    tag = {"action": "set-snapshot-ref", "ref-name": "before_append", "type": "tag", "snapshot-id": snapshot}
+    check("POST", table, {"requirements": [], "updates": [{**tag, "min-snapshots-to-keep": 1}]},
+          error=(400, "BadRequestException"))
+    check("POST", table, {"requirements": [], "updates": [tag]})
+    events.refresh()
+    events.append(rows(3))
+    current = check("GET", table)
+    assert current["metadata"]["refs"]["before_append"]["snapshot-id"] == snapshot
+    assert current["metadata"]["refs"]["main"]["snapshot-id"] == events.current_snapshot().snapshot_id
+    with duckdb.connect() as db:
+        attach_duckdb(db)
+        assert db.execute(f"SELECT id FROM crab.{namespace}.events ORDER BY id").fetchall() == [(1,), (2,), (3,)]
+    assert current["metadata"]["last-sequence-number"] == 2
+    assert current["metadata-location"] == events.metadata_location
+    pointer = s3_client(S3).get_object(Bucket="team", Key=f"private/dev/.iceberg/{namespace}/events.json")
+    with closing(pointer["Body"]) as stream:
+        published = json.load(stream)
+    assert published["metadata-location"] == current["metadata-location"]
+    assert published["table-uuid"] == created["metadata"]["table-uuid"]
+    print(json.dumps({"pointer": published, "refs": current["metadata"]["refs"],
+                      "schemas": current["metadata"]["schemas"], "sequence": 2}), flush=True)
+    stale = {"requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": snapshot}],
+             "updates": change["updates"]}
+    check("POST", table, stale, error=(409, "CommitFailedException"))
+    assert check("GET", table)["metadata-location"] == current["metadata-location"]
+    views = ns + "/views"
+    view = views + "/{view}"
+    definition = {"version-id": 1, "timestamp-ms": int(time.time() * 1000),
+                  "schema-id": -1, "summary": {}, "default-namespace": [namespace],
+                  "representations": [{"type": "sql", "sql": "SELECT 1 AS id", "dialect": dialect}
+                                      for dialect in ("spark", "trino")]}
+    check("POST", views, {"name": "summary", "schema": schema, "view-version": definition})
+    check("POST", "views/rename", {
+        "source": {"name": "summary", "namespace": [namespace]},
+        "destination": {"name": "renamedView", "namespace": [namespace]},
+    }, error=(400, "BadRequestException"))
+    check("HEAD", view)
+    assert check("GET", views)["identifiers"] == [{"namespace": [namespace], "name": "summary"}]
+    check("POST", view, {"requirements": [], "updates": [
+        {"action": "set-properties", "updates": {"owner": "analytics"}}]})
+    loaded = check("GET", view)
+    assert loaded["metadata"]["properties"]["owner"] == "analytics"
+    assert loaded["metadata"]["versions"][0]["representations"] == definition["representations"]
+
+    for kind, route, registration, original in [
+        ("view", view, "register-view", loaded), ("table", table, "register", current),
+    ]:
+        name = bindings[kind]
+        check("POST", kind + "s/rename", {
+            "source": {"name": name, "namespace": [namespace]},
+            "destination": {"name": "renamed", "namespace": [namespace]}})
+        if kind == "table":
+            check("DELETE", route, table="renamed", query="?purgeRequested=true",
+                  error=(400, "BadRequestException"))
+            assert check("GET", route, table="renamed")["metadata-location"] == original["metadata-location"]
+        check("DELETE", route, **{kind: "renamed"})
+        location = original["metadata-location"]
+        check("POST", ns + "/" + registration, {"name": name, "metadata-location": location})
+        assert check("GET", route)["metadata-location"] == location
+        if kind == "table":
+            restored = client.load_table((namespace, name))
+            assert_ids(restored, (1, 2, 3))
+            assert restored.metadata.refs["before_append"].snapshot_id == snapshot
+            assert sorted(restored.scan(snapshot_id=snapshot).to_arrow()["id"].to_pylist()) == [1, 2]
+        check("DELETE", route, query="?purgeRequested=false" if kind == "table" else "")
+    check("DELETE", ns)
+    assert exercised == advertised, sorted(advertised - exercised)
+    print(f"Verified {len(exercised)} advertised Iceberg REST operations", flush=True)
+
+
+def compatibility_kit():
+    """Run selected Apache Iceberg 1.11.0 JUnit cases on fresh, disposable branches."""
+    classpath = os.path.join(os.environ["CRAB_ICEBERG_RCK"], "*")
+    # RCK cleans its own namespaces between tests. Each suite expects an
+    # empty catalog on startup, so the two suites use separate Git refs.
+    failed = []
+    for ref, suite, cases in [
+        ("dev", "Catalog", [
+            "testCreateNamespace", "testCreateExistingNamespace", "testCreateNamespaceWithProperties",
+            "testLoadNamespaceMetadata", "testSetNamespaceProperties", "testUpdateNamespaceProperties",
+            "testRemoveNamespaceProperties", "testDropNamespace", "testListNamespaces",
+            "testBasicCreateTable", "testBasicCreateTableThatAlreadyExists", "testLoadMissingTable",
+            "testRenameTable", "testDropTableWithoutPurge", "testListTables", "testUpdateTableSchema",
+        ]),
+        ("maintenance", "ViewCatalog", [
+            "basicCreateView", "createViewThatAlreadyExists", "listViews", "testSqlForMultipleDialects",
+        ]),
+    ]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CATALOG_")}
+        env.update(CATALOG_URI=SERVER + "/api/iceberg", CATALOG_WAREHOUSE=WAREHOUSE + ref,
+                   CATALOG_IO__IMPL="org.apache.iceberg.aws.s3.S3FileIO",
+                   CATALOG_REST_AUTH_TYPE="sigv4", CATALOG_REST_SIGNING__NAME="execute-api",
+                   CATALOG_REST_SIGNING__REGION="us-east-1", CATALOG_CLIENT_REGION="us-east-1",
+                   CATALOG_S3_ENDPOINT=S3, CATALOG_S3_PATH__STYLE__ACCESS="true")
+        command = ["java", "-Xmx256m", "-cp", classpath, "-Drck.local=false",
+                   "-Drck.requires-namespace-create=true", "-Drck.supports-serverside-retry=false",
+                   "org.junit.platform.console.ConsoleLauncher", "execute", "--disable-ansi-colors",
+                   "--fail-if-no-tests", "--details=tree"]
+        for case in cases:
+            command.extend(["--select-method", f"org.apache.iceberg.rest.RESTCompatibilityKit{suite}Tests#{case}"])
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=900)
+        print(result.stdout, flush=True)
+        if result.returncode or not re.search(rf"\[\s*{len(cases)} tests successful\s*\]", result.stdout):
+            failed.append(suite)
+    if failed:
+        raise AssertionError(f"Failed or incomplete Apache suites: {failed}")
 
 
 def refresh_gate():
@@ -1269,18 +1515,24 @@ def transaction_gate(tables):
     print("Two-table transaction publishes all changes or none", flush=True)
 
 
+def attach_duckdb(db):
+    extensions = Path(os.environ["CRAB_ICEBERG_DUCKDB_EXTENSIONS"])
+    for name in ("httpfs", "aws", "iceberg"):
+        db.execute("LOAD " + "'" + str(extensions / f"{name}.duckdb_extension").replace("'", "''") + "'")
+    db.execute(f"""
+        CREATE SECRET crab_s3 (TYPE s3, KEY_ID '{KEY}', SECRET '{SECRET}', REGION 'us-east-1',
+            ENDPOINT '{urlsplit(S3).netloc}', URL_STYLE 'path', USE_SSL false);
+        ATTACH 'team/private/dev' AS crab (TYPE iceberg, ENDPOINT '{SERVER}/api/iceberg',
+            AUTHORIZATION_TYPE 'sigv4', SECRET crab_s3, SIGV4_SERVICE 'execute-api',
+            SIGV4_REGION 'us-east-1', ACCESS_DELEGATION_MODE 'none');
+    """)
+
+
 def duckdb_gate():
+    import duckdb
+
     with duckdb.connect() as db:
-        extensions = Path(os.environ["CRAB_ICEBERG_DUCKDB_EXTENSIONS"])
-        for name in ("httpfs", "aws", "iceberg"):
-            db.execute("LOAD " + "'" + str(extensions / f"{name}.duckdb_extension").replace("'", "''") + "'")
-        db.execute(f"""
-            CREATE SECRET crab_s3 (TYPE s3, KEY_ID '{KEY}', SECRET '{SECRET}', REGION 'us-east-1',
-                ENDPOINT '{urlsplit(S3).netloc}', URL_STYLE 'path', USE_SSL false);
-            ATTACH 'team/private/dev' AS crab (TYPE iceberg, ENDPOINT '{SERVER}/api/iceberg',
-                AUTHORIZATION_TYPE 'sigv4', SECRET crab_s3, SIGV4_SERVICE 'execute-api',
-                SIGV4_REGION 'us-east-1', ACCESS_DELEGATION_MODE 'none');
-        """)
+        attach_duckdb(db)
         assert db.execute("SELECT id FROM crab.qualification.events ORDER BY id").fetchall() == [
             (0,), (1,), (2,), (3,),
         ]
@@ -1393,9 +1645,219 @@ s3.aws-secret-key={SECRET}
     print("Trino REST v2 and v3 scans, defaults and nanosecond write passed", flush=True)
 
 
+def append_recovery_gate(tables):
+    """Hide one committed response, then lose a different request before it lands."""
+    from unittest.mock import patch
+
+    table = tables.create_table("qualification.recovery", schema=SCHEMA, properties={"commit.retry.num-retries": "0"})
+    writer = TableAppender(table)
+    commit = tables.commit_table
+
+    def lose_response(*args, **kwargs):
+        commit(*args, **kwargs)
+        raise requests.Timeout("lost acknowledgement")
+
+    with patch.object(tables, "commit_table", side_effect=lose_response) as send:
+        snapshot = writer.append(rows(1))
+        assert send.call_count == 1
+    current = tables.load_table("qualification.recovery")
+    assert current.current_snapshot().snapshot_id == snapshot
+    assert_ids(current, [1])
+
+    # An independent producer can still advance the parent. A proven
+    # rejection must leave the handle usable without replaying the batch.
+    current.append(rows(2))
+    try:
+        writer.append(rows(3))
+    except CommitFailedException:
+        assert writer.pending_id is None
+    else:
+        raise AssertionError("stale append passed with retries disabled")
+    writer.append(rows(4))
+
+    with patch.object(tables, "commit_table", side_effect=requests.Timeout) as send:
+        try:
+            writer.append(rows(5))
+        except requests.Timeout:
+            pass
+        else:
+            raise AssertionError("unconfirmed batch acknowledged")
+        try:
+            writer.append(rows(6))
+        except RuntimeError as error:
+            assert writer.pending_id and f"crab.append-id={writer.pending_id}" in str(error)
+        else:
+            raise AssertionError("queued batch passed an unresolved append")
+        assert send.call_count == 1
+    assert_ids(tables.load_table("qualification.recovery"), [1, 2, 4])
+    print("Verified lost append response, stale parent and unresolved write fence", flush=True)
+
+
+def writer_gate(tables, *, coordinated=False, independent_catalog=None):
+    """Exercise concurrent appends and read the original snapshot after every wave."""
+    tables.properties["s3.request-timeout"] = "60"
+
+    for shared in (True, False):
+        mode = "shared" if shared else "independent"
+        names = [f"qualification.{mode}_{i}" for i in range(1 if shared else 32)]
+        writers = {}
+        initial = {}
+        confirmed = {}
+        expected = {}
+        for name in names:
+            # Keep the raw contention control. The coordinated trial must
+            # finish every operation with retries disabled on the test tables.
+            table = tables.create_table(name, schema=SCHEMA, properties={
+                "commit.retry.num-retries": "0" if coordinated else "32",
+                "commit.retry.max-wait-ms": "2000",
+            })
+            table.append(rows(0))
+            initial[name] = table.current_snapshot().snapshot_id
+            confirmed[name] = {initial[name]}
+            expected[name] = [0]
+            if coordinated and independent_catalog is None:
+                writers[name] = TableAppender(table)
+        for width in (1, 8, 32):
+            start = threading.Barrier(width)
+            jobs = []
+            for i in range(width):
+                name = names[i % len(names)]
+                value = width * 100 + i
+                expected[name].append(value)
+                if independent_catalog is not None:
+                    # Each producer owns a distinct REST session and table handle.
+                    # Load before the barrier to force every initial parent stale but one.
+                    client = independent_catalog()
+                    client.properties["s3.request-timeout"] = "60"
+                    writer = TableAppender(client.load_table(name), server_coordinated=True)
+                else:
+                    writer = writers[name] if coordinated else tables.load_table(name)
+                jobs.append((writer, value))
+
+            def append(job):
+                current, value = job
+                start.wait(timeout=60)
+                return current.append(rows(value))
+
+            began = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=width) as pool:
+                receipts = list(pool.map(append, jobs))
+            elapsed = time.monotonic() - began
+            if coordinated:
+                for i, receipt in enumerate(receipts):
+                    confirmed[names[i % len(names)]].add(receipt)
+            for name in names[:width]:
+                current = tables.load_table(name)
+                assert_ids(current, expected[name])
+                assert len(current.snapshots()) == len(expected[name])
+                if coordinated:
+                    assert {s.snapshot_id for s in current.snapshots()} == confirmed[name]
+                original = current.scan(snapshot_id=initial[name]).to_arrow()
+                assert original["id"].to_pylist() == [0]
+            print(f"Verified {width} {mode} writers in {elapsed:.2f}s", flush=True)
+        if shared:
+            # Conflicts can leave unreferenced manifests. Count stored files,
+            # including failed attempts, rather than only the current snapshot.
+            location = urlsplit(current.location())
+            prefix = location.path.strip("/") + "/metadata/"
+            with closing(s3_client(S3)) as storage:
+                pages = storage.get_paginator("list_objects_v2").paginate(Bucket=location.netloc, Prefix=prefix)
+                manifests = sum(item["Key"].endswith(".avro") for page in pages for item in page["Contents"])
+            print(f"Shared table stored {manifests} Avro files for {len(current.snapshots())} snapshots", flush=True)
+            if coordinated:
+                assert manifests == 2 * len(current.snapshots())
+    if coordinated:
+        append_recovery_gate(tables)
+
+
+def mixed_compaction_gate():
+    """Keep independent producers and current and tagged scans active across both owner kills."""
+    from pyiceberg.exceptions import CommitStateUnknownException, ServerError
+    from pyiceberg.table.snapshots import Operation
+
+    original = (SERVER, S3)
+    peer = (os.environ["CRAB_ICEBERG_PEER_SERVER"], os.environ["CRAB_ICEBERG_PEER_S3"])
+    name = "qualification.compaction"
+    tag = "refs/tags/maintenance-before"
+    transient = (OSError, CommitFailedException, CommitStateUnknownException, ServiceUnavailableError, ServerError)
+
+    def load(endpoint, ref="maintenance"):
+        tables = catalog(ref, *endpoint)
+        tables.properties["s3.request-timeout"] = "60"
+        return tables.load_table(name)
+
+    def append(endpoint, value):
+        writer = None
+        try:
+            writer = TableAppender(load(endpoint), server_coordinated=True)
+            return writer.append(rows(value)), None
+        except transient as error:
+            if isinstance(error, requests.HTTPError) and error.response.status_code < 500:
+                raise
+            # A failed response may follow a successful publication. Keep
+            # the ID for final reconciliation and never reuse this row.
+            return None, writer.pending_id if writer else None
+
+    def scan(endpoint):
+        try:
+            assert_ids(load(endpoint, tag), range(4))
+            return load(endpoint).scan().to_arrow()["id"].to_pylist()
+        except transient:
+            return None
+
+    began = time.monotonic()
+    acknowledged, uncertain = {}, {}
+    seen = set(range(4))
+    waves = [0, 0, 0]
+    value = 4
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        while not Path("mixed-finished").exists():
+            stage = 2 if Path("mixed-return").exists() else int(Path("mixed-peer").exists())
+            endpoint = peer if stage == 1 else original
+            read = pool.submit(scan, endpoint)
+            writes = [pool.submit(append, endpoint, value), pool.submit(append, peer if stage == 0 else endpoint, value + 1)]
+            current = read.result()
+            if current is not None:
+                assert len(current) == len(set(current))
+                assert seen <= set(current) and acknowledged.keys() <= set(current)
+                seen = set(current)
+            committed = 0
+            for future in writes:
+                receipt, pending = future.result()
+                if receipt is not None:
+                    acknowledged[value] = receipt
+                    committed += 1
+                elif pending:
+                    uncertain[value] = pending
+                value += 1
+            if current is not None and committed == 2:
+                waves[stage] += 1
+                if stage == 0:
+                    Path("mixed-ready").touch()
+            time.sleep(3)
+
+    # A passing run needs repeated successful reads and writes on each
+    # survivor, not just connection attempts during the recovery windows.
+    assert waves[0] and min(waves[1:]) >= 3, waves
+    table = load(original)
+    history = table.snapshots()
+    assert sum(s.summary.operation == Operation.REPLACE for s in history) == 1
+    by_id = {s.snapshot_id: s.summary.get("crab.append-id") for s in history}
+    assert all(by_id.get(receipt) for receipt in acknowledged.values())
+    recovered = {row for row, pending in uncertain.items() if pending in by_id.values()}
+    expected = set(range(4)) | acknowledged.keys() | recovered
+    assert seen <= expected
+    assert len(history) == 3 + len(acknowledged) + len(recovered)
+    assert_ids(table, sorted(expected))
+    assert_ids(load(original, tag), range(4))
+    print(f"Verified mixed compaction in {time.monotonic() - began:.1f}s, waves={waves}, "
+          f"acknowledged={len(acknowledged)}, recovered={len(recovered)}, rows={len(expected)}", flush=True)
+
+
 def native_scale(tables):
     """Run on fleet_demo_server only. About 1.2 GiB in the test object store."""
     import random
+    import duckdb
 
     endpoint = f"{SERVER}/api/repos/team/private/tables"
     # A local debug server can spend over three seconds completing a
@@ -1564,7 +2026,14 @@ def native_scale(tables):
 
 def main():
     phase = sys.argv[1]
-    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle"):
+    if phase == "contract":
+        return catalog_contract()
+    if phase == "compatibility":
+        return compatibility_kit()
+    if phase == "mixed":
+        mixed_compaction_gate()
+        return
+    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle", "writers", "coordinated-writers", "server-writers"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1573,6 +2042,10 @@ def main():
         s3_client(S3).put_object(Bucket="team", Key="private/dev/README.md", Body=b"iceberg")
         tables = catalog("dev")
         tables.create_namespace("qualification")
+        if phase in ("writers", "coordinated-writers", "server-writers"):
+            writer_gate(tables, coordinated=phase != "writers",
+                        independent_catalog=(lambda: catalog("dev")) if phase == "server-writers" else None)
+            return
         if phase in ("native-scale", "wide-shuffle"):
             native_scale(tables)
             return
@@ -1638,6 +2111,7 @@ def main():
     assert_ids(stale, range(4))
     assert stale.scan(snapshot_id=first).to_arrow().num_rows == 2
     assert not catalog("main").table_exists("qualification.events")
+    append_recovery_gate(tables)
     transaction_gate(tables)
     peer = catalog("dev", os.environ["CRAB_ICEBERG_PEER_SERVER"], os.environ["CRAB_ICEBERG_PEER_S3"])
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

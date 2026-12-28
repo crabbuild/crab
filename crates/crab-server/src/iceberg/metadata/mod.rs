@@ -70,7 +70,7 @@ pub(super) struct TableMetadata {
     pub(super) properties: BTreeMap<String, String>,
     #[serde(default, with = "current_snapshot")]
     pub(super) current_snapshot_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "snapshot_refs")]
     pub(super) refs: BTreeMap<String, SnapshotRef>,
     #[serde(default)]
     pub(super) snapshots: Vec<Snapshot>,
@@ -88,6 +88,12 @@ pub(super) struct TableMetadata {
     encryption_keys: Vec<EncryptedKey>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+fn snapshot_refs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, SnapshotRef>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl TableMetadata {
@@ -379,7 +385,7 @@ pub(super) enum Update {
 
 impl TableMetadata {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let metadata: Self = serde_json::from_slice(bytes).map_err(|error| {
+        let mut metadata: Self = serde_json::from_slice(bytes).map_err(|error| {
             CatalogError::Internal(format!("The table metadata file is invalid: {error}"))
         })?;
         if !matches!(
@@ -390,6 +396,22 @@ impl TableMetadata {
                 "Table format version {} is not supported",
                 metadata.format_version
             )));
+        }
+        // Iceberg makes main implicit when refs is omitted. Requirement
+        // checks and expiration must still see the same head as readers.
+        if let Some(snapshot_id) = metadata.current_snapshot_id
+            && !metadata.refs.contains_key(MAIN)
+        {
+            metadata.refs.insert(
+                MAIN.into(),
+                SnapshotRef {
+                    snapshot_id,
+                    kind: RefKind::Branch,
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                    max_ref_age_ms: None,
+                },
+            );
         }
         Ok(metadata)
     }
@@ -476,6 +498,27 @@ impl TableMetadata {
         {
             return Err(invalid("Table metadata references missing snapshots"));
         }
+        for (name, reference) in &self.refs {
+            if name == MAIN
+                && (reference.kind != RefKind::Branch
+                    || Some(reference.snapshot_id) != self.current_snapshot_id)
+            {
+                return Err(invalid(
+                    "Iceberg main must be a branch at the current snapshot",
+                ));
+            }
+            if reference.max_ref_age_ms.is_some_and(|age| age <= 0)
+                || reference.max_snapshot_age_ms.is_some_and(|age| age <= 0)
+                || reference
+                    .min_snapshots_to_keep
+                    .is_some_and(|count| count <= 0)
+                || (reference.kind == RefKind::Tag
+                    && (reference.min_snapshots_to_keep.is_some()
+                        || reference.max_snapshot_age_ms.is_some()))
+            {
+                return Err(invalid("Invalid Iceberg snapshot reference retention"));
+            }
+        }
         for snapshot in &self.snapshots {
             if let Some(id) = snapshot.parent_snapshot_id
                 && let Some(&parent) = snapshots.get(&id)
@@ -544,24 +587,26 @@ impl TableMetadata {
         properties
             .entry(GC_ENABLED.to_owned())
             .or_insert_with(|| "false".to_owned());
-        let unsorted = serde_json::json!({"order-id": 0, "fields": []});
+        let mut schema = request.schema.clone();
+        let mut spec = request
+            .partition_spec
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({"spec-id": 0, "fields": []}));
+        let mut sort_order = request
+            .write_order
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({"order-id": 0, "fields": []}));
+        schema::assign_ids(&mut schema, &mut spec, &mut sort_order)?;
         let updates = [
             Update::UpgradeFormatVersion { format_version },
             Update::AddSchema {
-                schema: request.schema.clone(),
+                schema,
                 last_column_id: None,
             },
             Update::SetCurrentSchema { schema_id: -1 },
-            Update::AddSpec {
-                spec: request
-                    .partition_spec
-                    .clone()
-                    .unwrap_or_else(|| serde_json::json!({"spec-id": 0, "fields": []})),
-            },
+            Update::AddSpec { spec },
             Update::SetDefaultSpec { spec_id: -1 },
-            Update::AddSortOrder {
-                sort_order: request.write_order.clone().unwrap_or(unsorted),
-            },
+            Update::AddSortOrder { sort_order },
             Update::SetDefaultSortOrder { sort_order_id: -1 },
             Update::SetProperties {
                 updates: properties,

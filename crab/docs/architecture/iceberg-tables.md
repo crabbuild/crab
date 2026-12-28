@@ -137,10 +137,22 @@ Not yet:
 
 `crates/crab-server/src/iceberg/tests/mod.rs` covers the catalog through real
 listeners. `crates/crab-server/tests/demo_iceberg.py` runs the workflow with
-PyIceberg against a running server. The architecture CI job runs the pinned
-Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
-RustFS. GCS and Azure each need their own provider run before they can be
-qualified for tables.
+PyIceberg against a running server. The [Iceberg CI job](../../../.github/workflows/architecture.yml)
+runs the pinned Spark, PyIceberg, DuckDB and Trino suite with RustFS. It
+reports catalog, Java compatibility, transaction recovery, engine,
+coordinator loss, lifecycle, compaction, repository GC and index checks
+separately. GCS and Azure require their own provider runs.
+
+The [catalog probe](../../../crates/crab-server/tests/qualify_iceberg.py)
+checks each advertised method, path and response status against Apache
+Iceberg 1.11.0. It checks selected response bodies, pagination across a Git
+update, staged and two-table retries, transaction conflicts and purge refusal.
+It compares PyIceberg appends with DuckDB rows and the Git pointer read
+through S3. It checks the earlier Iceberg tag after re-registration.
+A separate Java REST Compatibility Kit case runs 16 catalog and four view
+tests on disposable branches. Full compatibility remains open. For example, Apache’s
+`testLoadTable` requests an external location and `renameView` selects a
+mixed-case name. Crab rejects both under its location and naming rules.
 
 ## Spark operator jobs
 
@@ -480,6 +492,31 @@ must reject the reserved shape. `ListBuckets` never lists table storage.
 | DeleteObject, DeleteObjects | `AccessDenied`. Crab removes table files during cleanup. |
 | CopyObject, UploadPartCopy | `NotImplemented` in Milestone 1. No engine needs them to read or write a table. Milestone 4 revisits them for imports. |
 
+An unconditional full GET uses one provider GET. A ranged or conditional
+GET uses one HEAD and, if conditions pass, one streaming GET. Crab rejects
+a mismatch in returned object metadata before sending the body. Retries
+add provider requests.
+
+Each live listing rechecks repository access. V1 uses raw markers. V2
+requires the previous page's token for the same repository, ownership
+epoch, placement, prefix and delimiter. After a scope change, restart
+the listing. A page returns up to 1,000 entries. A cold request scans
+the whole folder, keeping the smallest remaining keys and one lookahead
+in decoded order. Each listener admits four concurrent table listings.
+A busy listener or a listing that exceeds 120 seconds returns `SlowDown`.
+
+After a scan of more than 10,000 objects, V2 continuations can share one
+sorted window per listener with an estimated 64 MiB budget. Reuse requires
+the same storage target and unchanged GC control and writer epochs. A
+writer, sweep, unknown target or busy window forces a fresh scan. The
+window depends on all table writes using the repository writer fence.
+
+At 1,000 keys per provider and client page, a 10,000-object walk costs
+100 LISTs. A stable walk of 100,001 short keys that fit in the window
+costs about 202 LISTs for two scans and 900 validation GETs across 100
+continuations. Repeated cold scans can cost 10,201 LISTs before retries.
+Use a narrow folder prefix where possible.
+
 Writes reuse the storage layer's immutable primitives. Bodies held in memory
 use `Store::put_if_absent` (`crates/crab-storage/src/store/mod.rs:707`), which
 accepts identical bytes and refuses different ones. Larger bodies are staged,
@@ -569,8 +606,8 @@ other request and answers:
   virtual-hosted addressing needs wildcard DNS, and `defaults.client.region`
   is `us-east-1`, the region every Crab bucket reports. These are defaults, so
   a client on a private network can set its own endpoint.
-- `endpoints`: exactly the routes below, so clients never assume the
-  specification's default set.
+- `endpoints` lists the supported standard Iceberg routes. Crab's optional
+  append turns use separate extension routes.
 - `idempotency-key-lifetime`: `PT30M`. Iceberg Java sends `Idempotency-Key`
   only to a server that advertises this
   ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java)).
@@ -608,6 +645,56 @@ defaults. Iceberg Java, PyIceberg, and Trino default the signing name to
 `execute-api`. DuckDB's documentation does not say whether its SigV4 mode
 works against a self-hosted catalog address. Milestone 2 qualifies it.
 
+### Concurrent PyIceberg appends
+
+For multiple producers in one ingestion process, share a
+[TableAppender](../../../crates/crab-server/deploy/iceberg_append.py) per
+identity, Git branch and table. Add `crates/crab-server/deploy` to
+`PYTHONPATH`. With PyIceberg 0.12 and the catalog above, prepare nonempty
+Arrow batches before calling the writer.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from iceberg_append import TableAppender
+
+writer = TableAppender(catalog.load_table("analytics.events"))
+with ThreadPoolExecutor(max_workers=8) as pool:
+    snapshot_ids = list(pool.map(writer.append, batches))
+```
+
+Give the writer exclusive use of its table handle. It serializes file writes
+and commits for that table, using each commit's metadata for the next batch.
+Other tables can proceed in parallel. For independent ingestion processes,
+opt in on each producer with PyIceberg 0.12 and a Crab REST catalog.
+
+```python
+writer = TableAppender(catalog.load_table("analytics.events"), server_coordinated=True)
+snapshot_id = writer.append(batch)
+```
+
+The [repository owner](../../../crates/crab-server/src/iceberg/append.rs)
+queues participating clients by repository, branch and table. The producer
+refreshes the table **after** acquiring a turn and releases it after the
+append. This adds two signed catalog requests and one table refresh per
+batch. No background polling is required. Use prepared batches small enough
+to finish within the 60-second turn.
+
+Turns are advisory. Owner loss or expiry can let another producer proceed.
+Git pushes, maintenance and engines that skip the queue can still advance
+the table. Iceberg requirements and Git publication checks always apply.
+The server admits up to 128 waiting requests and tracks up to 128 table
+queues. A full queue or a wait over 120 seconds returns HTTP 503 before
+the client writes files. A failed release leaves the turn to expire.
+
+After a confirmed conflict or validation rejection, the writer refreshes
+and returns the error without resubmitting the batch. After a lost commit
+reply the writer refreshes once. It accepts the current
+snapshot only when its `crab.append-id` matches the batch. An unresolved
+failure blocks further appends. Record `writer.pending_id`, check that branch's
+snapshot history and resolve the original request before starting a new
+writer. Blindly retrying can duplicate rows. The writer keeps no durable
+record across process restarts.
+
 ### Endpoints
 
 | Route | Milestone |
@@ -622,6 +709,8 @@ works against a self-hosted catalog address. Milestone 2 qualifies it.
 | `POST /v1/{prefix}/transactions/commit` | 2 |
 | `POST /v1/{prefix}/namespaces/{namespace}/register` | Register a managed table |
 | `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials` | Refresh table-scoped S3 credentials |
+| `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns` | Crab extension. Acquire a write turn and return `turn` and `lifetime-ms` |
+| `DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns/{id}` | Crab extension. Release the calling account's matching turn |
 | `GET, POST /v1/{prefix}/namespaces/{namespace}/views` | List and create views |
 | `GET, HEAD, POST, DELETE /v1/{prefix}/namespaces/{namespace}/views/{view}` | Load, check, replace, and drop views |
 | `POST /v1/{prefix}/views/rename` and `POST /v1/{prefix}/namespaces/{namespace}/register-view` | Rename and register views |
@@ -662,6 +751,18 @@ supplies access to referenced tables.
   `s3://<repository-id>--tables/<table-uuid>` and accepts `stage-create`,
   which Spark's CTAS needs. A requested `location` other than the assigned one
   answers 400.
+- **Initial field IDs.** Use the IDs returned by the catalog before writing
+  files. Direct and staged creation assign schema ID zero and number columns
+  from one, assigning siblings before nested fields. Identifier, partition
+  and sort sources follow the assigned IDs. A new table starts with spec
+  ID zero and partition field IDs from 1000. An unsorted table uses order
+  zero and a sorted table starts at order one. Registering an existing
+  table, committing a staged table or evolving a schema preserves assigned
+  IDs. New partition specs reserve explicit IDs before assigning omitted ones.
+- **[Identifier fields](https://iceberg.apache.org/spec/#identifier-field-ids).**
+  Each retained schema must use distinct IDs of required primitive fields
+  other than float or double. Every enclosing field must be a required
+  struct. Engines remain responsible for row uniqueness.
 - **Staged creates.** Iceberg Java and PyIceberg commit a staged table with
   `assign-uuid` and `set-location` updates
   ([Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java),
@@ -706,6 +807,10 @@ supplies access to referenced tables.
   must carry data and file sequences unless the manifest predates both
   fields. Added entries can inherit from the manifest. Crab checks that
   data sequence ≤ file sequence ≤ manifest sequence.
+- **Snapshot refs.** An omitted or null refs map implies a main branch at
+  the current snapshot. An explicit main branch must agree with that
+  snapshot. Retention values must be positive. Tags support only
+  `max-ref-age-ms` as a retention setting.
 - **Snapshots.** Publication reads each retained snapshot's manifest list and
   manifests. Live data files, position and equality delete files, and
   statistics must resolve inside that table's storage with matching sizes.
@@ -772,7 +877,8 @@ supplies access to referenced tables.
   again in a retained data file. A vector can cover the prior matches.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
   checks each live data and non-vector delete file against its declarations
-  across retained snapshots. Parquet footer, row group totals and
+  across retained snapshots. Parquet field IDs must be unique across groups
+  and leaves, including unprojected columns. Parquet footer, row group totals and
   decoded row and level counts must agree with the manifest and column
   metadata. Crab rejects external chunks and invalid ranges. Cold validation
   reads the file magic and a 64 KiB tail, then scans all Parquet columns
@@ -860,8 +966,14 @@ supplies access to referenced tables.
   entire retained prefix and confirms every list and manifest version and
   size with up to 16 concurrent HEADs. Only the suffix needs a new walk.
   Changed versions, reordered history or expiration require fresh verification.
-  The same 4 MiB cache entry limit applies. This saves parsing and merging
-  repeated descriptors. HEAD costs still grow with distinct metadata objects.
+  Local receipts cover up to 16,384 snapshots, manifests and files combined.
+  A root stores the last partial page and references content-addressed pages
+  of up to 512 entries per collection. An append extends only the inline
+  tail and writes new pages after the current inventory passes. Each row
+  retains the 4 MiB limit. A missing or corrupt page invalidates the
+  entire receipt. A rebuild may
+  still reuse individually verified manifests. HEAD costs still grow with
+  distinct metadata objects.
   Statistics and current file inventory are always checked. V3 uses the
   complete lineage verifier.
 - **Physical verification reuse.** The same index stores compressed row
@@ -894,20 +1006,22 @@ supplies access to referenced tables.
 - **Formats.** Tables default to v2. Clients can create v3 tables or upgrade
   v2 to v3. The catalog accepts wrapped key metadata, but rejects activating
   manifest encryption because publication requires readable metadata.
-- **Dropping** a table removes its pointer. `purgeRequested` deletes nothing,
-  because tags and history may still reach the files.
+- **Dropping** a table without `purgeRequested` or with `purgeRequested=false`
+  removes only its branch pointer. Tags and history may still reach the files.
+  Explicit purge, malformed flags and duplicate flags return 400 before any
+  pointer change.
 
 ### Errors
 
 | Condition | Status | Iceberg error |
 | --- | --- | --- |
 | An unsigned request, an unknown key, or a bad signature | 401 | `NotAuthorizedException` |
-| A requirement failed, or the branch stayed busy: the wait for a turn expired, or the branch kept moving after four rebuilds | 409 | `CommitFailedException` |
+| A requirement failed, an unkeyed writer timed out in the queue, or the branch kept moving after four attempts | 409 | `CommitFailedException` |
 | A namespace or table already exists, or a namespace is not empty | 409 | `AlreadyExistsException` or `NamespaceNotEmptyException` |
 | The warehouse, branch, namespace, or table is missing, or the account cannot read the repository | 404 | `NoSuchNamespaceException` or `NoSuchTableException` |
 | A write to a tag or commit ID, a protected branch, a ruleset, an archived repository, or a mirror; a write with a read-scoped key; or an organization with S3 turned off | 403 | `ForbiddenException`, with the policy's reason |
 | An invalid name, location, reserved property, or unsupported update; a request or metadata file over its limit; or an idempotency key reused with a different request | 400 | `BadRequestException` |
-| The server cannot admit the request: it is draining or at capacity, the repository's owner is changing, or its Actions queue is full | 503 with `Retry-After` | `ServiceUnavailableException` |
+| Admission failed due to draining, capacity, owner changes, a keyed queue timeout or a full Actions queue | 503 with `Retry-After` | `ServiceUnavailableException` |
 | Publication may have happened before a failure | 500 | `CommitStateUnknownException`. A client that sent an idempotency key retries with it. |
 
 A commit that Crab knows it did not publish never answers 5xx after it is
@@ -916,9 +1030,10 @@ unknown commit state
 ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/ErrorHandlers.java)),
 which fails the job and leaves its files in place.
 
-Branch contention
-therefore answers 409, which clients retry after they reload the table. A 503
-is sent only before admission and always carries `Retry-After`, which Iceberg
+A confirmed conflict answers 409. Reload the table before submitting a new
+attempt. If a keyed request times out in the branch queue, an earlier attempt
+may still commit. On 503 retry the **same key and request**. Crab includes
+`Retry-After`, which Iceberg
 Java's HTTP layer retries on its own
 ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/ExponentialHttpRequestRetryStrategy.java)).
 
@@ -927,10 +1042,15 @@ API do.
 
 ### Limits
 
-Milestone 2 sets these limits and answers 400 beyond each: the request body,
-the metadata file size, the number of tables in one transaction, and the
-depth of nested namespaces. Namespace and table lists are returned whole,
-because a namespace is one Git tree.
+Catalog requests are limited to 8 MiB, table metadata files to 50 MiB and
+namespaces to 16 levels. Transactions require at least one table and reject
+duplicate identifiers. The request size limits the number of changes.
+There is no separate aggregate limit on the metadata of all changed tables.
+
+Unpaginated namespace, table and view listings allow 10,000 results. Start
+with an empty `pageToken` for pages of 100 results by default. A positive
+`pageSize` can request up to 1,000. Continuation tokens pin the original
+Git commit and listing scope.
 
 ## Commit protocol
 
@@ -940,27 +1060,30 @@ and `transactions/commit` share one path:
 1. **Admit.** Verify the signature, resolve the prefix to a repository and
    ref, and require write access, capped by the key's scope. Tags and commit
    IDs are read-only.
-2. **Reserve.** With an `Idempotency-Key`, read or create the Repository Cell
-   reservation for it, bound to the key, repository, ref, account, and request
-   digest. A key reused with a different request answers 400. The reservation
-   holds metadata only, as browser file reservations do
-   ([browser file command persistence](../../../crates/crab-server/CELLAR.md#browser-file-command-persistence)):
-   the binding, the frozen publication plan, and the digest of an immutable
-   replay object in repository storage. The replay object carries the exact
-   commit objects and result, or the terminal rejection.
-   - A recorded rejection is replayed.
-   - A frozen plan is resolved from the publication receipt
-     (`crates/crab-server/src/git/receive/publish.rs:1605`). If the plan
-     committed, the replay object supplies the original answer. Otherwise
-     native receive retries the frozen attempt.
-3. **Take a turn.** The owning replica runs catalog commits to one branch one
-   at a time, in arrival order. A commit that waits longer than a bound
-   answers 409. The turn is an in-memory queue that is taken before any
-   publication lease, so it adds no lease ordering. It is not what makes
-   commits safe; the compare-and-swap in step 8 is. Without it, writers to
-   different tables would race for the branch head and use up their four
-   attempts under modest concurrency. A retry that arrives while its first
-   attempt is running waits behind it and then finds the reservation resolved.
+2. **Take a turn.** The owner serializes catalog commits per branch before
+   acquiring the storage writer lease. The queue waits up to 30 seconds.
+   An unkeyed request times out with 409. A keyed request gets 503 so the
+   client can check the original publication with the same key.
+   After waiting, recheck repository identity, membership, organization
+   S3 policy and writable status.
+   - If an unkeyed single-table writer was already waiting when another
+     unkeyed publication began, that publication can prove a conflict.
+     A successful commit to the same table with a different `main` snapshot
+     than the waiter requires saves the waiter a lease and metadata read.
+   - The queue never approves a write. Later requests revalidate against
+     Git, even if the queue still remembers an earlier snapshot. Keyed
+     retries always go through the reservation path after admission.
+3. **Reserve.** Bind the `Idempotency-Key` to the repository, ref, account
+   and request digest in the Repository Cell. Reusing the key with a
+   different request returns 400. The [reservation](../../../crates/crab-server/CELLAR.md#browser-file-command-persistence)
+   holds the binding, frozen plan and digest of the immutable replay object.
+   - A retry reads and verifies the stored object. The native receipt
+     settles a committed plan even if the branch has since moved. Otherwise
+     the server returns the recorded rejection or retries the frozen plan.
+   - A new submission can reuse the verified upload when its digest matches
+     the Cell's selected object. This saves one bounded artifact read.
+     If another owner won, load and verify that owner's object instead.
+     If a frozen commit cannot be loaded, the outcome is unknown. Retry with the same key.
 4. **Read.** Open the current repository, take the branch head `H`, read each
    affected pointer and namespace marker at `H`, and load each current
    metadata file. Metadata files are immutable, so they are cached by
@@ -969,8 +1092,10 @@ and `transactions/commit` share one path:
    then apply every `TableUpdate` and the [table rules](#table-rules). A
    failed requirement answers 409. Name checks run against `H`: the table or
    namespace exists, or the new name is free.
-6. **Write metadata.** Write `metadata/<version>-<uuid>.metadata.json` for
-   each changed table with a create-only write.
+6. **Write metadata.** After every table passes step 5, write
+   `metadata/<version>-<uuid>.metadata.json` for each changed table with a
+   create-only write. A stale requirement on the last table therefore
+   leaves no metadata uploads from earlier tables in this attempt.
 7. **Build.** Edit the affected pointer and namespace files on `H` and build
    one commit, authored by the account. Its message names the operation and
    each table, and records each new snapshot ID and its operation, so history
@@ -988,9 +1113,12 @@ and `transactions/commit` share one path:
    is rebuilt. A table whose pointer changed repeats step 5 against the new
    metadata. Stop after four attempts, as S3 writes do
    (`crates/crab-server/src/s3/writes.rs:48`), and answer 409. A keyed request
-   returns 409 for the frozen attempt that lost the race.
-10. **Answer.** Return the new `metadata-location` and metadata. Nothing more
-    is recorded, because the receipt already proves the publication.
+   rechecks the native receipt after a conflict or uncertain publication
+   in case another owner committed the plan during the attempt. A confirmed
+   lost race returns 409. An unresolved publication stays uncertain.
+10. **Answer.** Recheck current write access before returning a keyed
+    result, including staged creates, no-ops and saved refusals. Check
+    current read and write grants before issuing delegated credentials.
 
 A metadata file written by an attempt that does not publish is unreferenced,
 and cleanup removes it. `transactions/commit` runs steps 4-6 for every table
@@ -1072,8 +1200,19 @@ engine tolerates the refusal.
 
 Administrators configure scheduled work in **Tables → Table maintenance**.
 Compaction and snapshot expiration can run together or independently. The
-schedule runs daily on the selected branch, using the repository default when
-no branch is selected.
+daily pass uses the selected branch or the repository default. With compaction
+enabled, a catalog commit adding snapshots to existing tables also queues
+those tables for the selected branch. The first notification sets a deadline
+ten minutes later. Subsequent writes coalesce without delaying the job.
+The worker resolves the name and table UUID against the current branch and
+skips dropped or replaced tables. These runs leave snapshot expiration on
+the repository schedule.
+
+A notification adds one Repository Cell command per publication and may
+load the repository root to resolve the default branch. The pending queue
+uses up to 48 KiB. Overflow advances the next repository pass. Git pushes
+and missed notifications depend on that pass, which supports up to 256
+tables and 256 namespaces. A table job bypasses repository discovery.
 
 The scheduling account must retain its administrator
 grant, and branch rules apply at publication. A Repository Cell lease captures
@@ -1091,16 +1230,27 @@ Settings bind to the repository's ownership and storage placement.
   It preserves the head snapshot, every named Iceberg ref, and any longer
   ref-specific retention window. Older Git commits still name their earlier
   metadata and keep their snapshots.
-- **Compaction** publishes an Iceberg v2 `replace` snapshot. Each run can combine
-  up to 128 Parquet files totaling up to 128 MiB in one unpartitioned table.
+- **Compaction** publishes one Iceberg v2 `replace` snapshot for one
+  unpartitioned table. A run packs up to four groups sequentially, each
+  with at most 128 Parquet files and 128 MiB of input. The scheduler rotates
+  the starting table in sorted order after each repository pass. When
+  four groups succeed and another pair of untouched files fits, the lease
+  holder schedules another table job. A replacement owner resumes the
+  same turn.
   Planning allows one list up to 32 MiB and 32 MiB of manifests combined.
   A bounded pass considers up to 4,096 live files and at most 4,224 records
   in an Avro container. It selects the smallest files first. Files outside
   the batch become existing entries with the original snapshot, data and
   file sequences. The planner skips a partial rewrite if it cannot resolve
   those identities. The new manifest omits optional per-file statistics.
-  A later run can compact the next group.
-  A cold list and two manifests cost three GETs. On a versioned store,
+  Groups with incompatible schemas or Parquet metadata stay untouched
+  if their original identities are known. Replacement paths include a
+  digest of ordered input names and output bytes, so identical groups at
+  different paths preserve duplicate rows and retries reuse staged data.
+  Before retries and publication checks, four full groups cost up to 512
+  data GETs and 512 MiB of input, four data PUTs and up to 512 MiB of
+  output, plus two Avro PUTs and the write marker. A cold list and two
+  manifests cost three GETs. On a versioned store,
   unchanged cached projections cost three HEADs with zero body bytes.
   The planner still reads selected data and publication verifies the result.
   The data files must have matching Parquet schemas and metadata. Tables with
@@ -1113,10 +1263,20 @@ Settings bind to the repository's ownership and storage placement.
   all commits reachable from them. It follows table
   pointers, metadata logs, every retained Iceberg snapshot's manifest closure,
   statistics, and delete files. It checks every referenced path but only
-  retains candidate data paths in memory. Logs distinguish aged bytes pinned
-  by references from orphan bytes in inactive tables, before reader deferral.
+  retains candidate data paths in memory. For bound repositories the
+  `iceberg` field in structured GC output reports pre-sweep bytes.
+  `recent` includes table objects and private staging inside grace.
+  Older objects are classified as `unmarked`, `active_writer`, `history`,
+  `orphan` or `aged_staging`. Shared historical paths count once.
+  Two subsets of orphan and aged staging bytes are reported separately.
+  `reader_deferred` counts bytes held back by live readers. `eligible`
+  counts bytes left after planning filters, before final identity checks.
+  Neither confirms deletion. Dry runs estimate age with local time. Live sweeps require representable provider time.
   A traversal or read failure prevents file collection. An active retained Git
-  reader defers table deletion for that sweep.
+  reader defers table deletion for that sweep. Inventory accounting adds
+  no storage requests. When the plan includes table deletions, each
+  mixed deletion batch rechecks ownership with one control GET and one
+  clock PUT and HEAD before individual identity checks, excluding retries.
 - **Uploads** share the repository GC writer fence at promotion. Each PUT,
   multipart request that writes or completes content, and catalog metadata
   write extends a durable, provider-timestamped table protection window. This

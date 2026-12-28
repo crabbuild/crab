@@ -1050,6 +1050,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
         let mut verified = false;
+        let mut sql_work = Some(started.sql_work);
         let mut source_work = Some(started.source_work);
         // Startup participates in the same lifecycle loop as serving. Signals,
         // peer/runtime failures and management cancellation must drain a restoring
@@ -1101,6 +1102,9 @@ async fn run(config: Config, role: Role) -> Result<()> {
                       background.spawn(async move { payloads.run_payload_capture(&payload_service).await; Ok(()) });
                   }
                   if server.s3.is_some() {
+                      if let Some(work) = sql_work.take() {
+                          background.spawn(crate::iceberg::query::dispatch(server.clone(), work));
+                      }
                       background.spawn(crate::s3::multipart::sweep(server.clone()));
                       if server.billing.is_none() {
                           background.spawn(crate::iceberg::maintenance::run(server.clone()));

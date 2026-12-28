@@ -90,7 +90,7 @@ export function MediaPlayer({
     };
   }, [src, review?.rev]);
   function enableWaveform(player: HTMLMediaElement) {
-    if (!review || bufferedWaveform || video || audio.current) return;
+    if (bufferedWaveform || video || audio.current) return;
     let context: AudioContext | undefined;
     try {
       context = new AudioContext();
@@ -154,7 +154,7 @@ export function MediaPlayer({
         }}
         onError={() => setFeedback("This file could not be played.")}
       />
-      {review && !video && (
+      {!video && (
         <Waveform
           bytes={bufferedWaveform}
           duration={duration}

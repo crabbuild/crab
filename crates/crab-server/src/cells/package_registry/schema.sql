@@ -31,6 +31,9 @@ CREATE TABLE registry_tokens (
     revoked_at_ms INTEGER NULL
 ) STRICT, WITHOUT ROWID;
 
+CREATE INDEX IF NOT EXISTS registry_tokens_by_creation
+ON registry_tokens(created_at_ms, token_id);
+
 CREATE TABLE registry_blobs (
     digest TEXT PRIMARY KEY,
     size INTEGER NOT NULL CHECK (size >= 0),
@@ -197,6 +200,12 @@ ON pkg_versions(package, created_at_ms, version);
 CREATE INDEX IF NOT EXISTS pkg_versions_state
 ON pkg_versions(package, version, deleted_at_ms, updated_at_ms);
 
+CREATE INDEX IF NOT EXISTS pkg_versions_deleted
+ON pkg_versions(deleted_at_ms, package, version) WHERE deleted_at_ms IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS oci_manifests_deleted
+ON oci_manifests(deleted_at_ms, image, digest) WHERE deleted_at_ms IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS pkg_tags (
     package TEXT NOT NULL,
     tag TEXT NOT NULL,
@@ -216,6 +225,13 @@ CREATE TABLE IF NOT EXISTS pkg_tag_history (
     actor TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS pkg_restores (
+    package TEXT NOT NULL,
+    version TEXT NOT NULL,
+    restored_at_ms INTEGER NOT NULL CHECK (restored_at_ms >= 0),
+    PRIMARY KEY (package, version)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS registry_retention (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

@@ -41,6 +41,7 @@ or stop with `docker compose -p crab-demo down` to keep your work.
 | Access | OIDC or GitHub OAuth sign-in, members, teams, and SSO groups | [Team sign-in](docs/sign-in.md), [organizations](docs/organizations.md) |
 | Clients | The GitHub CLI and GitHub API clients | [GitHub API](docs/github-api.md) |
 | S3 | S3 access to catalog repositories, plus a hosted S3 gateway | [S3 access](docs/s3.md) |
+| Packages | Organization registries, client setup, tokens and recovery | [Package registries](docs/packages.md) |
 | Downloads | Large file downloads, optionally through a CDN | [Downloads](docs/downloads.md) |
 
 With the [Hugging Face Hub listener](docs/huggingface.md) enabled, teams can

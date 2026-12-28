@@ -617,12 +617,13 @@ export function DataWorkbench({
           </div>
         </div>
         {onQueryResult && queryTools && (
-          <details className="mb-2 space-y-2">
-            <summary className="cursor-pointer text-xs">
-              Save or share this query
-            </summary>
+          <Disclosure
+            className="mb-2 space-y-2"
+            summaryClassName="text-xs"
+            summary="Save or share this query"
+          >
             {tools}
-          </details>
+          </Disclosure>
         )}
         <SqlEditor
           ref={editor}

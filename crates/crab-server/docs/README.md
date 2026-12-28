@@ -24,6 +24,7 @@ limitations. Only native Cellar application storage is supported.
 | Build and initialize a local server | [Run the current development build](development.md) |
 | Upgrade an existing Git root | [Offline Git root upgrade](development.md#upgrade-an-existing-git-root-offline) |
 | Build and operate the container | [Run the container](container.md) |
+| Publish, consume and restore organization packages | [Package registries](packages.md) |
 | Read and write catalog repositories with S3 clients | [Serve S3 to accounts](s3.md#serve-s3-to-accounts) |
 | Serve gateway buckets from the same process | [Host the S3 gateway](s3.md#host-the-s3-gateway) |
 | Download and upload with Hugging Face Hub clients | [Hugging Face Hub clients](huggingface.md) |

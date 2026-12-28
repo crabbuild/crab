@@ -1,7 +1,7 @@
 # Server-side SQL for Crab Tables
 
 **Crab v2 preview, 18 December 2026.** Foreground and background queries
-can use up to 16 replicas for additive scalar scans and hash exchanges.
+can use up to 16 replicas for scalar reductions and hash exchanges.
 See [scale qualification](iceberg-scale-qualification.md) for production gates.
 Dedicated worker pools and
 general distributed planning remain proposals. The
@@ -17,8 +17,9 @@ Follow [one query](#one-query-from-http-to-results), then compare the
 ## Native worker preview
 
 Deploy one `crab-server` executable. The server starts a copy of itself as
-an isolated worker for each SQL execution. Both use the same protocol by
-construction. No extra build feature or worker service is required.
+an isolated worker for each SQL execution. The parent waits up to five seconds
+for the child’s versioned greeting before sending SQL or schemas.
+No extra build feature or worker service is required.
 Use a dedicated qualification deployment with authentication and S3 enabled.
 Server SQL requires a browser session, current table read access and S3 access.
 
@@ -34,16 +35,52 @@ route with the repository mutation headers. Reload on a revision conflict.
 The Repository Cell scopes grants to issuer, repository, ownership epoch and
 placement generation. Admission, peer reads and delivery recheck access.
 
-The browser smoke test uses `agent-browser` and headless Chromium. Use the
-CI stack size for the debug HTTP fixtures.
+From the repository root, build the embedded UI and debug worker. The
+focused Unix checks below use the CI stack size and run one test at a
+time. Two recovery cases wait for the real 90-second coordinator lease.
+The replica tests use `openssl` to create Ed25519 peer certificates. Check that
+`openssl version` reports OpenSSL 3. On macOS with Homebrew, run
+`export PATH="$(brew --prefix openssl@3)/bin:$PATH"` if LibreSSL is first.
 
 ```sh
 export RUST_MIN_STACK=8388608
 npm run build --prefix packages/ui
 cargo build -p crab-server --locked --bins
 cargo test -p crab-server --locked --bin crab-server sql_worker::
+cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-ignored \
+  cells::repository::iceberg_query::tests iceberg::query::jobs::tests \
+  iceberg::query::admission::tests iceberg::scheduler::tests \
+  sql_phase_duration_includes_failed_attempts \
+  fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+  arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
+  repository_alarm_recovers_sql_after_restart_without_maintenance \
+  issue_transfer_alarm_publishes_the_reserved_number_after_restart \
+  sql_alarm_reopens_the_accepted_commit_after_coordinator_loss \
+  background_retries_keep_one_private_result_and_recheck_access \
+  finished_results_are_private_pinned_and_deleted_with_their_blocks \
+  sql_alarm_refuses_a_reader_with_an_unacknowledged_provider_revision \
+  replacement_coordinator_publishes_once_to_the_original_background_run \
+  rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows \
+  two_replicas_reduce_once_after_losing_a_completed_task \
+  three_replicas_exchange_rows_and_resume_a_stopped_coordinator
+```
+
+The [restart test](../../../crates/crab-server/src/cells/native_tests.rs)
+expects the restored Cell to deliver the original request without a
+maintenance poll. The [HTTP test](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+stops the coordinator just after acceptance and drops the table. An
+identical retry must return the original ID. The recovered Arrow result
+must contain the original average and commit.
+The three-replica case stops a coordinator after one checkpoint and runs
+maintenance on the Repository owner. The client retry must reuse all three
+checkpoints and return the original row count.
+
+The full preview suite also starts a browser and includes scans over
+16 GiB and 32 GiB. Use a qualification host with `agent-browser`,
+headless Chromium and capacity for ten local Cell hosts.
+
+```sh
 cargo test -p crab-server --locked --lib iceberg::tests::preview::query -- --include-ignored
-cargo test -p crab-server --locked --lib cells::repository::iceberg_query
 ```
 
 Send the [request body below](#proposed-http-contract) with a fresh UUIDv7
@@ -86,7 +123,7 @@ needed for the estimate. Editing the price runs entirely in the browser.
 `POST /api/repos/{owner}/{name}/tables/compare` takes a UUIDv7 `request_id`,
 namespace components, a table name, `from` and `to` versions, and an ordered
 array of key field IDs in `keys`. Each version specifies a full Git commit
-and an optional decimal snapshot string. One foreground lease covers both
+and an optional decimal snapshot string. One query lease covers both
 read pins. The server checks the Iceberg table UUID before scanning.
 
 The [worker](../../../crates/crab-server/src/sql_worker/compare.rs) sorts
@@ -96,23 +133,45 @@ columns appear in the schema diff. The worker returns complete changes
 or a limit error. There is no sampling or distributed join.
 
 Budget two full projected scans, including manifest and delete planning.
-The local limit is 16,384 logical reads and 1 GiB per side. Sorting uses
+The per-side limit is 16,384 logical reads and 1 GiB in the foreground or 4 GiB in the background. Sorting uses
 the existing worker memory and spill budgets. A replica holds at most four
 active comparisons or cached results. Each result allows 250,000 changes,
 16 MiB of encoded data, 64 KiB per row and two 32-bit offsets per change.
 
 Use GET with `id` for progress or add a zero-based `page` and optional
-`filter` (`Added`, `Removed` or `Modified`) for 25 changes. The browser
-polls only while the POST is running. Status, pages and DELETE recheck
-compute and repository access. They perform no additional table object
-reads or writes. DELETE cancels the request or releases its result. The
-owner drops pages after five minutes, on restart or at shutdown.
+`filter` (`Added`, `Removed` or `Modified`) for 25 changes. For foreground
+jobs the browser polls while the POST is running. Status, pages and DELETE
+recheck compute and repository access. They perform no additional table object
+reads or writes. DELETE cancels the request or releases its result. Foreground
+results and in-memory indexes expire after five minutes or a restart.
+
+Set `background: true` in the comparison POST body to retain the result.
+The server returns HTTP 202 with the private run ID after admission.
+Poll the comparison URL with `id=<request_id>&run=<run_id>`. Use the same
+pair for pagination. A completed run returns counts. The UI retries a lost
+status read twice with the same IDs. An interrupted run needs explicit
+resubmission with a new UUID and the original inputs. DELETE cancels on
+the executing replica or closes a cached index. Remove the private history
+entry to discard a saved result.
+A cold reopen reads retained blocks once to rebuild the index. Cached pages
+still require a current receipt. An expired grant or deleted run denies access.
+
+Add `download=true` for all changes as newline-delimited JSON. Each line is
+`[kind, key_values, [[field_id, before, after], ...]]`. Kinds 0, 1 and 2
+mean added, removed and modified. Keys follow the submitted field order.
+The UI checks the media type, final newline and total change count before
+saving. No export request reruns a scan.
 
 ### Background requests and retention
 
-Append `?background=true` to the same POST. HTTP 202 returns `{"id":"…"}`
+Append `?background=true` to the SQL query POST. HTTP 202 returns `{"id":"…"}`
 once the Repository Cell commits a run ID and Git binding together.
 Accepted work continues after the HTTP client leaves.
+
+If the admission response is lost, the browser looks up the request UUID
+in private history up to three times. These metadata reads omit statements
+and do not read table objects or submit more work. They apply to both
+background SQL and row comparisons.
 
 Use the same
 UUIDv7 and body to retry a lost acknowledgement. A changed statement, actor,
@@ -120,10 +179,20 @@ mode or repository generation conflicts. A retry can return an ID whose
 result has already rotated out. Start a new request for a fresh execution.
 
 - GET `/api/repos/{owner}/{name}/tables/queries` lists the caller's runs,
-  newest first, inside the repository's 24-entry window. Active attempts
-  survive rollover. The response includes statement digests, timestamps,
+  newest first, inside a 24-entry window per account and repository.
+  Active attempts and up to six favorites survive rollover. The response includes statement digests, timestamps,
   execution status and successful input profiles. SQL text stays out of
   the default response. Distributed checkpoints can contain the original request.
+- GET `/api/repos/{owner}/{name}/tables/queries/{id}` returns one background
+  receipt without SQL or Arrow bytes. While the state is `running`, wait
+  at least two seconds between checks, as indicated by `Retry-After`.
+- DELETE the same job URL to cancel. Supply the browser session, origin,
+  CSRF token and repository UUID as for submission. The Cell records
+  cancellation and revokes the active lease together. A late completion
+  cannot overwrite that decision. If completion won, DELETE returns the
+  completed receipt and preserves its result. Repeat DELETE after a lost
+  response. Requests for another actor's job return 404 to authorized
+  users. Both routes require current repository and compute access.
 - POST with `recover=true` to retain the original SQL, including literals,
   and input bindings alongside the receipt. This option participates in
   retry identity. The SQL editor enables it by default. Previews, profiles,
@@ -136,23 +205,84 @@ result has already rotated out. Start a new request for a fresh execution.
   stream with the original commit and input headers. Both reads recheck
   compute and repository access. An inaccessible or rotated result returns
   404 to an otherwise authorized reader. Removing compute blocks both reads.
-- Results over 64 KiB get status `result_too_large` with the measured size.
+- Background queries retain up to 4 MiB of Arrow IPC. Use PUT on the history
+  URL with `?result=<id>&favorite=true` or `false` to change a favorite.
+  DELETE with `?result=<id>` removes one finished run and its stored data.
   Foreground output stays ephemeral. An admission evicts the oldest inactive
-  entry and deletes its result atomically when full. Idle repositories keep
+  non-favorite entry and deletes its result atomically when full. Idle repositories keep
   these records indefinitely. This window cannot serve as a compliance log.
-- A lost local attempt becomes interrupted after its lease. Once a distributed
-  plan is registered, a replacement coordinator can finish under a new lease
-  and publish to the original ID. The receipt outlives the 15-minute retry
-  window by one lease for recovery. Shutdown can cancel a running attempt.
+- For a page, use `?result=<id>&page=first`. Decode each response as a
+  complete Arrow IPC stream. Copy `X-Crab-Next-Page` into the next
+  request's `page` parameter until the header is absent. A cursor is
+  bound to the caller, repository generations, immutable run ID and page position.
+  Every page rechecks access and retention. Retries return the same rows in
+  emitted order. Use SQL ORDER BY with a unique key for deterministic order
+  across executions. The workbench still fetches the complete export.
+- With both `background=true` and `recover=true`, a replacement owner can
+  reclaim a lost local attempt after lease expiry. It checks the original
+  actor’s grant and repository generations and reopens the bound commit
+  within the remaining execution and retry windows. Admission publishes
+  a separate GC claim from the exact Git view and validates both GC barriers.
+  The Repository Cell persists its private owner and acknowledged revision
+  before HTTP 202. A 30-second heartbeat and each takeover conditionally
+  renew the provider claim before extending the background lease. A lost,
+  expired or superseded revision stops recovery before reopening input. Without saved SQL a
+  lost local attempt is interrupted.
+  Once registered, a distributed plan replaces this restart path. The new
+  owner publishes to the original run ID. Shutdown can cancel running work.
 
-For a single local query, admission and completion still use two Cell mutations.
-Each touches one metadata page. Completion adds at most one encoded result
-document. The per-repository live result budget is 1.5 MiB raw or about 2 MiB
-base64 plus a metadata document bounded by 128 KiB. Recovery adds one
-document per opted-in run, up to 64 KiB encoded or 1.5 MiB per repository.
-It is written on admission and deleted with the receipt. A statement list
-reads one extra Cell document per matching recoverable run, at most 24.
-Ordinary lists and result downloads do not load these documents.
+Cancellation signals the local coordinator after the Cell commits. Peers
+check authority at checkpoints and on the 30-second lease check. A
+`cancelled` receipt fences publication while worker cleanup can still be
+in progress. A status check reads one metadata page, plus one on a miss.
+Neither job route reads table files or result bytes. Cancellation removes
+inline shuffle chunks in the transaction and attempts one DELETE per
+recorded external spill, at most 16 for the map stage. The staging sweeper
+handles abandoned spills. The workbench refreshes history after cancellation
+without starting a polling loop.
+
+### Storage and coordination cost
+
+A short local query uses two Repository mutations and two Directory
+mutations. A running coordinator renews its Directory reservation every
+30 seconds. A background heartbeat reads the reader revision and updates
+the job lease. An opted-in background run adds a private Git capture
+beside its process-local reader. Budget one descriptor PUT, one conditional
+claim PUT and one page PUT per 64 captured runs, plus validation of both
+GC barriers. A 64-run view needs three PUTs and a 640-run view needs
+twelve, before retries or immutable-object verification. Each conditional
+renewal adds one claim GET, a clock PUT and HEAD, and one claim PUT.
+Terminal cleanup uses one GET and one conditional PUT. On an ambiguous
+write the provider's 300-second TTL bounds the abandoned claim. GC reclaims
+unreferenced capture objects separately.
+
+One run-to-owner record supports lease recovery. The first
+write splits any shared history into private pages without changing run IDs.
+Statement recovery stores a separate document per opted-in run (up to
+64 KiB each). Only explicit statement lists read these, at most 24 per call.
+
+Results up to 72 KiB fit one document. Larger results use 72 KiB blocks,
+eight per staging command or read. A 4 MiB SQL export alone needs eight staging
+commands and 57 blocks. A 16 MiB comparison needs 29 commands and 228
+blocks. Only the current lease can stage. Completion publishes the receipt
+after all blocks arrive. Rollover and deletion remove the blocks in the
+receipt transaction. Interrupted attempts can retain unpublished blocks
+until deletion or rollover. Budget at most 384 MiB raw result data per
+account and repository if every entry holds a maximum comparison, about
+512 MiB base64 before journal, backup and replica overhead.
+
+
+For [indexed Arrow pages](../../../crates/crab-server/src/cells/repository/iceberg_results.rs),
+the coordinator writes an independent IPC stream for each group of 1,000
+rows after the export. Completion seals a separate digest and length
+manifest in the same transaction. Each page starts at a block boundary.
+A 9,501-row integer result takes two export blocks plus ten page blocks,
+two staging commands and one block per page read. Reading every page
+uses no table GET or HEAD requests. The UI uses the original download.
+Single-page results reuse the export. For results without an index, the
+server can split the original export at read time. This costs up to
+eight additional Cell reads per page. Both representations share the
+228-block limit and deletion path. There is no automatic result expiry.
 
 The worker traces output positions through the validated DataFusion plan
 before sum widening. Arrow schema metadata `crab.lineage` lists direct
@@ -161,10 +291,7 @@ joins, grouping and sorting. A literal or row count has no direct column.
 Omit the graph if unresolved or larger than 32 KiB. Metadata counts against
 the existing Arrow result limits.
 
-This excludes Cell
-replication, journal and backup overhead. Opening history makes one HTTP
-request and reads no table files. An explicit result download reads one
-result document. There is no idle polling, table LIST, HEAD or GET for
+Opening history makes one HTTP request and reads no table files. There is no idle polling, table LIST, HEAD or GET for
 history or result reads. Object storage costs for Cell persistence depend
 on the deployment and compaction schedule.
 
@@ -265,8 +392,16 @@ on the deployment and compaction schedule.
   the smaller of CPU job credits and half the effective memory divided
   by 640 MiB, clamped to one through four slots. With enough credits,
   2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
-  Each replica admits up to eight coordinators including waiters, two
-  per account and three per organization across repositories. Accepted
+  On multi-slot hosts background execution and recovery share a quota of
+  one fewer slot. A single-slot host shares its worker across classes.
+  Each replica admits up to eight coordinators including waiters. The
+  [Directory Cell](../../../crates/crab-server/src/cells/directory/sql_quota.rs)
+  limits the fleet to two concurrent coordinators per account and three
+  per organization across repositories. Reservations cover foreground,
+  background, explain, comparison and recovery work. Peer tasks use local
+  slots under their coordinator. A reservation expires after 90 seconds.
+  A failed renewal stops work early. Quota rejection returns HTTP 429,
+  `QUOTA_EXCEEDED` and `Retry-After`. Accepted
   contenders have 12 seconds total to wait for coordination pressure
   to clear and acquire a worker and a bulk read permit. Bulk read
   admission can wait up to two seconds within this window. Queue
@@ -278,13 +413,20 @@ on the deployment and compaction schedule.
   a successor or deliver output. A retry with changed inputs returns 409.
 - The [worker](../../../crates/crab-server/src/sql_worker/mod.rs)
   accepts one read-only SELECT with comparisons, IN, BETWEEN, null tests,
-  inner joins, grouping, count, sum, min, max, ordering and limit. No table functions,
+  inner joins, grouping, count, sum, min, max, integer column averages,
+  ordering and limit. No table functions,
   external scans, writes or scalar subqueries. It applies delete masks
   before SQL. It binds flat columns by Parquet field ID, preserves stored
   nulls and supplies initial defaults for absent fields. Ungrouped integer
   [sums](../../../crates/crab-server/src/sql_worker/sum.rs) reduce
   typed Arrow buffers into 128-bit totals without a decimal array per batch.
-  Empty and all-null inputs return null. Grouped and distinct sums keep
+  Non-distinct integer `AVG` tracks a 128-bit sum and a non-null count,
+  returning Float64. For a single-table projection of counts, integer sums
+  and integer averages, each partition checkpoints the exact sum and
+  non-null count per average. The coordinator divides once after merging
+  all partitions. Grouped exchanges send rows to the key owner. Empty
+  and all-null inputs return null.
+  Grouped and distinct sums keep
   DataFusion's widened decimal path. Decimal sums accept up to 28 input digits.
 - Each input can span more than 16 MiB of data. Admission now charges
   [selected ranges](#range-planning) and rows. DataFusion receives a
@@ -298,6 +440,20 @@ on the deployment and compaction schedule.
   projections and omitted identity partition fields.
 
 ### Diagnosing slow SQL
+
+Use the `crab_iceberg_sql_phase_seconds` histogram to compare admission,
+planning, execution, publication and recovery. Dropped phase futures
+count as errors, including timeouts during planning. Execution includes
+coordinator planning and read-pin release. Recovery includes execution
+and publication. These intervals overlap. Publication measures acceptance
+of the final Cell update and shuffle reclamation, so recording a failed
+query can still be a successful publication. A fenced update counts as an
+error even when the RPC succeeded.
+Worker exit codes map to fixed HTTP `error.reason` values for foreground
+requests. Check `UNSUPPORTED_SQL`, `RESULT_LIMIT`, `RESOURCE_LIMIT`,
+`SPILL_LIMIT` and `EXECUTION_FAILED`. A lost child returns HTTP 503.
+The server discards worker stderr.
+
 
 Successful foreground SQL responses include [Server-Timing](../../../crates/crab-server/src/iceberg/query/timing.rs)
 durations in milliseconds. The [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs)
@@ -387,7 +543,7 @@ while the operation is outstanding. No timer runs when the node is idle.
 History and saved result requests use the 32-slot catalog admission
 limit. They wait up to two seconds for a general read permit, held through
 response delivery. A poll reads up to 24 receipts. A download reads one
-retained result of at most 64 KiB. Neither requires a scan worker or bulk
+retained result of at most 4 MiB for SQL or 16 MiB for a comparison. Neither requires a scan worker or bulk
 read permit, so scans can occupy every bulk slot while polling continues.
 Compute grants and repository ownership are rechecked before delivery.
 
@@ -510,7 +666,7 @@ records or vector positions per input. The scanner keeps masks compressed
 and emits offsets only for selected groups. The browser limits are separate.
 
 Planning reads count toward the task's 16,384 logical reads and 1 GiB per
-input. Distributed single-input scalar counts and integer sums have 2 GiB
+input. Distributed single-input scalar counts, integer sums and averages have 2 GiB
 per foreground task. Each distributed background scalar task has 72 GiB.
 The worker pipe has an independent cumulative allowance of the same size.
 Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
@@ -642,7 +798,7 @@ memory limits are unchanged. A 16-way scalar scan admits up to 32 GiB
 in the foreground or 1,152 GiB in the background before retries. A distributed partition
 that exceeds its budget can cause a fresh local execution at the same pin.
 
-- A single-table projection of ungrouped counts and integer sums uses
+- A single-table projection of ungrouped counts, integer sums and averages uses
   [checked scalar reduction](../../../crates/crab-server/src/sql_worker/partial.rs).
 - A direct integer or string grouping key or a two-input, same-type
   integer or string inner equijoin can use
@@ -684,29 +840,41 @@ lost response. Recovery reuses a complete stage from the first read.
 It recomputes only missing partitions. A displaced worker
 cannot replace a result or release the successor's claim.
 
-The S3-enabled table maintenance loop checks eight repositories per
-ten-second poll. It checks for expired jobs in the existing status read.
-A transient capacity or storage failure can yield the job immediately.
-The Cell expires the lease atomically, retaining completed slots and fencing
-late writes.
+The [Repository alarm](../../../crates/crab-server/src/cells/repository/iceberg_wakes.rs)
+tracks up to four SQL deadlines in one Cell document. Opted-in local
+attempts arm it on acceptance. Distributed attempts arm it on registration.
+Renewal moves the deadline. Cancellation and release remove it. A sealed
+foreground plan wakes at binding expiry for cleanup. The next alarm is
+the earliest deadline across SQL, Actions and issue transfers.
 
-If the Cell itself cannot commit the yield, crash expiry still
-applies. A disconnected foreground request releases its work. Maintenance
-prefers the oldest due lease and assigns peers to missing slots first.
-It checks readiness and memory before takeover, stage dispatch, local
-replay and final merge.
+On expiry the Cell commits a ten-second retry before sending one wake for
+the due jobs in that repository. A full channel, busy host or lost message
+leaves the retry armed. The S3-enabled server's
+[dispatcher](../../../crates/crab-server/src/iceberg/query/mod.rs)
+buffers up to 128 wakes, processes four batches concurrently and checks
+local ownership before claiming work. Duplicate wakes for in-flight jobs
+are ignored. Worker, background and read admission still apply.
 
-After a yield or a 90-second lease expiry, an
-eligible server can claim the job, reauthorize the actor, reopen the original commit,
-verify the fingerprint, finish missing slots and seal the work. This
-requires an available commit and a scan of the repository before the
-15-minute request window expires.
+A transient capacity or storage failure can yield the lease immediately,
+retaining completed slots and fencing late writes. If the yield fails to
+commit, the 90-second crash lease still applies. After takeover the server
+reauthorizes the actor, reopens the original commit, verifies the plan
+fingerprint and finishes missing slots. This requires an available commit
+and sufficient worker capacity inside the 15-minute retry window.
 
-A large catalog or an unavailable
-worker can delay recovery beyond this window. A client whose connection
-died resubmits the same request ID and body to collect the result. A new
-request can reclaim sealed scratch space. Normal release deletes the
-chunks. The maintenance loop reclaims abandoned work after expiry.
+The existing table maintenance poll also checks eight repositories every
+ten seconds on eligible deployments. Keep this repair path during alarm
+qualification. Both paths must win the same atomic lease before reading
+data. A disconnected foreground request releases its work. After owner
+loss a client can resubmit the same ID and body to collect a sealed result.
+
+Idle SQL schedules no alarms. Each shared alarm calculation reads one
+bounded SQL deadline document. A lease transition can rewrite or delete
+that document within its existing Cell transaction. A due alarm can
+rewrite it once per ten seconds while delivery is unavailable, up to
+six retries per minute per persistently due repository. Scheduling alone
+makes no table object requests. Execution can reread data for missing
+tasks, and release can delete external shuffle objects.
 
 Each mapper shares a 32 MiB local staging reservation across all buckets.
 One bucket may use all space left by the other streams. The worker writes
@@ -792,7 +960,7 @@ or all metadata work by reducers.
 
 #### Fleet qualification
 
-Build `crab-server` first. The focused Unix query tests above include
+Build `crab-server` first. The full Unix preview tests above include
 peer overload, lost completion replies, a constrained peer, a grouped
 join and automatic recovery with the real lease duration. To run the
 local three-host Spark comparison, use the same disposable settings as
@@ -967,6 +1135,9 @@ cargo test --locked -p crab-server --lib \
 
 The original loopback RustFS run passed both failures in 292.5 seconds.
 The batched admission build repeated both in 355.32 seconds in isolation.
+The [RustFS workflow](../../../.github/workflows/architecture.yml) now runs
+the test alongside the release checks. A local rerun with two Crab Server
+processes passed in 269.15 seconds including both fixed waits.
 An earlier attempt alongside a storage benchmark timed out creating the
 namespace, before fault injection. Failure recovery under simultaneous
 storage saturation remains unqualified.

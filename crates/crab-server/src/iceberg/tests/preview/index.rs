@@ -388,3 +388,212 @@ async fn incremental_v2_append_rechecks_retained_versions_and_inventory() {
         .unwrap();
     assert!(verify(&table).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paged_v2_history_requires_every_page_and_a_fresh_inventory() {
+    verify_history(100, Provider::default(), [3; 32], "v2-pages".into()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated RustFS bucket with versioning enabled"]
+async fn versioned_rustfs_rebuilds_incomplete_v2_history() {
+    let (origin, prefix) = crate::tests::http::rustfs_bucket("v2-pages");
+    let target = *origin.target_identity().unwrap();
+    verify_history(100, Provider::native(&origin), target, prefix).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "large history qualification with 10,000 Avro lists"]
+async fn large_v2_history_requires_every_page_and_a_fresh_inventory() {
+    verify_history(10_000, Provider::default(), [3; 32], "v2-pages".into()).await;
+}
+
+async fn verify_history(snapshots: usize, provider: Provider, target: [u8; 32], prefix: String) {
+    use crate::iceberg::{dependencies, metadata::TableMetadata};
+    let provider = Arc::new(provider);
+    let store = Store::new(provider.clone()).with_target_identity(target);
+    let layout = crab_storage::StoreLayout::new(store.clone(), prefix);
+    let repo = Uuid::now_v7();
+    let request = serde_json::from_value(create("events")).unwrap();
+    let mut table = TableMetadata::create(repo, Uuid::now_v7(), &request, 1).unwrap();
+    let root = table.location.clone();
+    let object = |location: &str| dependencies::key(repo, &layout, &root, location).unwrap();
+    let data: Vec<_> = (0..513)
+        .map(|i| format!("{root}/data/{i:04}.parquet"))
+        .collect();
+    let parquet = bytes::Bytes::from(parquet_rows(&[1]));
+    for path in &data {
+        store.put(&object(path), parquet.clone()).await.unwrap();
+    }
+    // Retain one unchanged manifest across many different manifest lists.
+    let manifest = format!("{root}/metadata/files.avro");
+    let files = manifest_bytes(
+        &data
+            .iter()
+            .map(|p| (p.as_str(), 1, 0, parquet.len() as i64))
+            .collect::<Vec<_>>(),
+    );
+    let list = bytes::Bytes::from(manifest_list(
+        &[(&manifest, files.len() as i64, 0)],
+        false,
+        1,
+        0,
+    ));
+    store.put(&object(&manifest), files.into()).await.unwrap();
+    for i in 1..=snapshots {
+        let path = format!("{root}/metadata/list-{i}.avro");
+        store.put(&object(&path), list.clone()).await.unwrap();
+        table.snapshots.push(serde_json::from_value(json!({
+            "snapshot-id":i,"sequence-number":i,"timestamp-ms":i,"manifest-list":path,"summary":{"operation":"append"}
+        })).unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("index");
+    let verify = async |cached: bool| {
+        dependencies::verify(repo, &layout, &table, cached.then_some(cache.as_path())).await
+    };
+    let requests = || (provider.take_requests(), provider.take_lists());
+    let cold = ((snapshots + 1, 0), 1);
+    let warm = ((0, snapshots + 1), 1);
+    requests();
+    verify(false).await.unwrap();
+    assert_eq!(requests(), cold);
+    verify(true).await.unwrap();
+    assert_eq!(requests(), cold);
+    let db = rusqlite::Connection::open(&cache).unwrap();
+    for damage in [
+        "UPDATE manifests SET payload=x'00'",
+        "DELETE FROM manifests",
+    ] {
+        // Remove per-object projections so only a complete prefix can avoid GETs.
+        db.execute(
+            "DELETE FROM manifests WHERE json_type(CAST(payload AS TEXT),'$.version') IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        verify(true).await.unwrap();
+        assert_eq!(requests(), warm);
+        let sql = format!(
+            "{damage} WHERE id = (SELECT MIN(id) FROM manifests) AND id < (SELECT MAX(id) FROM manifests)"
+        );
+        assert_eq!(db.execute(&sql, []).unwrap(), 1);
+        verify(true).await.unwrap();
+        assert_eq!(requests(), cold);
+    }
+    store.delete(&object(&data[0])).await.unwrap();
+    assert!(verify(true).await.is_err());
+    assert_eq!(requests(), warm);
+    assert!(verify(false).await.is_err());
+    assert_eq!(requests(), cold);
+
+    // Append a file that sorts before the retained page. A failed inventory
+    // must not replace the root, and a retry should reuse the immutable page.
+    let receipt = || {
+        let payload: Vec<u8> = db.query_row(
+            "SELECT payload FROM manifests WHERE json_type(CAST(payload AS TEXT),'$.pages') = 'array'",
+            [], |row| row.get(0)).unwrap();
+        serde_json::from_slice::<Value>(&payload).unwrap()
+    };
+    let before = receipt();
+    assert!(!before["pages"].as_array().unwrap().is_empty());
+    let early = format!("{root}/data/0000-first.parquet");
+    let new_manifest = format!("{root}/metadata/first.avro");
+    let new_list = format!("{root}/metadata/first-list.avro");
+    let entries = manifest_bytes(&[(&early, 1, 0, parquet.len() as i64)]);
+    let next = snapshots as i64 + 1;
+    let list = manifest_list(&[(&new_manifest, entries.len() as i64, 0)], false, next, 0);
+    store.put(&object(&early), parquet.clone()).await.unwrap();
+    store
+        .put(&object(&new_manifest), entries.into())
+        .await
+        .unwrap();
+    store.put(&object(&new_list), list.into()).await.unwrap();
+    table.snapshots.push(serde_json::from_value(json!({
+        "snapshot-id":next,"sequence-number":next,"timestamp-ms":next,"manifest-list":new_list,"summary":{"operation":"append"}
+    })).unwrap());
+    assert!(
+        dependencies::verify(repo, &layout, &table, Some(&cache))
+            .await
+            .is_err()
+    );
+    assert_eq!(receipt(), before);
+    store.put(&object(&data[0]), parquet).await.unwrap();
+    dependencies::verify(repo, &layout, &table, Some(&cache))
+        .await
+        .unwrap();
+    let after = receipt();
+    assert_eq!(after["count"], next);
+    assert_eq!(after["pages"], before["pages"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "large file inventory qualification"]
+async fn v2_reference_limit_applies_across_manifests_with_or_without_cached_reads() {
+    use crate::iceberg::{CatalogError, dependencies, metadata::TableMetadata};
+    let provider = Arc::new(Provider::default());
+    let store = Store::new(provider.clone()).with_target_identity([5; 32]);
+    let layout = crab_storage::StoreLayout::new(store.clone(), "file-limit".into());
+    let repo = Uuid::now_v7();
+    let request = serde_json::from_value(create("events")).unwrap();
+    let mut table = TableMetadata::create(repo, Uuid::now_v7(), &request, 1).unwrap();
+    let root = table.location.clone();
+    let object = |location: &str| dependencies::key(repo, &layout, &root, location).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("index");
+    let parquet = bytes::Bytes::from(parquet_rows(&[1]));
+    let mut previous = 0;
+    for (sequence, count) in [(1, 100_000), (2, 100_001), (3, 131_072)] {
+        let data: Vec<_> = (previous..count)
+            .map(|i| format!("{root}/data/{i}.parquet"))
+            .collect();
+        for path in &data {
+            store.put(&object(path), parquet.clone()).await.unwrap();
+        }
+        // Each Avro file must fit independently. Only the table-wide
+        // reference limit should reject the last two histories.
+        let mut manifests = Vec::new();
+        for (n, chunk) in data.chunks(10_000).enumerate() {
+            let path = format!("{root}/metadata/{sequence}-{n}.avro");
+            let bytes = manifest_bytes(
+                &chunk
+                    .iter()
+                    .map(|p| (p.as_str(), 1, 0, parquet.len() as i64))
+                    .collect::<Vec<_>>(),
+            );
+            manifests.push((path, bytes.len() as i64));
+            store
+                .put(&object(&manifests[n].0), bytes.into())
+                .await
+                .unwrap();
+        }
+        let list = manifest_list(
+            &manifests
+                .iter()
+                .map(|(p, n)| (p.as_str(), *n, 0))
+                .collect::<Vec<_>>(),
+            false,
+            sequence,
+            0,
+        );
+        let path = format!("{root}/metadata/list-{sequence}.avro");
+        store.put(&object(&path), list.into()).await.unwrap();
+        table.snapshots.push(
+            serde_json::from_value(json!({
+                "snapshot-id":sequence,"sequence-number":sequence,"timestamp-ms":sequence,
+                "manifest-list":path,"summary":{"operation":"append"}
+            }))
+            .unwrap(),
+        );
+        for index in [None, Some(cache.as_path()), Some(cache.as_path())] {
+            let result = dependencies::verify(repo, &layout, &table, index).await;
+            if count == 100_000 {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(CatalogError::BadRequest(message)) if message.contains("Too many Iceberg file references"))
+                );
+            }
+        }
+        previous = count;
+    }
+}

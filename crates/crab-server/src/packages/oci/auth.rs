@@ -25,11 +25,14 @@ use crate::{
         directory::{IdentityKey, organizations::ResolveOrganizationHandle},
         organization::{Caller, GetOrganization, Role as OrgRole},
         package_registry::{
-            GetRegistry, RegistryRecord, RegistryVisibility,
+            RegistryRecord, RegistryVisibility,
             tokens::{TokenScope, VerifyToken, VerifyTokenInput},
         },
     },
-    packages::{PackageError, cells, parse_token_secret, resolve_registry, verify_registry_token},
+    packages::{
+        ECOSYSTEM_OCI, PackageError, cells, parse_token_secret, registry_for_route,
+        resolve_registry, verify_registry_token,
+    },
     server::Server,
 };
 
@@ -55,10 +58,75 @@ impl OciAction {
     }
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct AuthorizedOci {
+    pub grant: PublishGrant,
     pub registry: RegistryRecord,
     pub actor: String,
+}
+
+pub(crate) enum PublishGrant {
+    Anonymous,
+    Registry,
+    Personal(Uuid),
+    Owner(Principal),
+}
+
+impl PublishGrant {
+    // Membership and PAT state are outside the registry transaction. Read them
+    // after the body has landed, immediately before dispatching the commit.
+    pub(crate) async fn commit<T>(
+        &self,
+        server: &Server,
+        registry: &RegistryRecord,
+        command: impl Future<Output = crate::cells::Result<T>>,
+        discard: impl Future<Output = ()>,
+    ) -> Result<T, PackageError> {
+        if let Err(error) = self.recheck(server, registry).await {
+            discard.await;
+            return Err(error);
+        }
+        // A timeout can hide a committed publication. Only a definite
+        // refusal permits dropping this locator without checking a receipt.
+        let result = command.await;
+        if matches!(result, Err(CellError::AccessDenied)) {
+            discard.await;
+        }
+        result.map_err(PackageError::Cell)
+    }
+
+    async fn recheck(
+        &self,
+        server: &Server,
+        registry: &RegistryRecord,
+    ) -> Result<(), PackageError> {
+        let denied = PackageError::Cell(CellError::AccessDenied);
+        match self {
+            Self::Anonymous => Err(denied),
+            // The registry Cell checks this grant atomically with publication.
+            Self::Registry => Ok(()),
+            Self::Owner(principal) => {
+                authorize_owner_management(server, principal, &registry.owner, true).await?;
+                Ok(())
+            }
+            Self::Personal(id) => {
+                let auth = server.auth.as_ref().ok_or(PackageError::Unavailable)?;
+                let Some(principal) = auth
+                    .personal_token_grant(*id)
+                    .await
+                    .map_err(|_| PackageError::Unavailable)?
+                else {
+                    return Err(denied);
+                };
+                let allowed = pat_allowed_actions(server, &principal, registry, &[OciAction::Push])
+                    .await
+                    .map_err(|_| PackageError::Unavailable)?;
+                if allowed.is_empty() {
+                    return Err(denied);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,6 +483,7 @@ pub(crate) async fn authorize_repo(
                     Ok(AuthorizedOci {
                         registry,
                         actor: "anonymous".into(),
+                        grant: PublishGrant::Anonymous,
                     })
                 }
                 _ => Err(OciError::unauthorized(Some(bearer_challenge(
@@ -496,6 +565,9 @@ pub(crate) async fn authorize_repo(
         return Ok(AuthorizedOci {
             registry,
             actor: claims.sub,
+            grant: claims
+                .pat_id
+                .map_or(PublishGrant::Registry, PublishGrant::Personal),
         });
     }
 
@@ -526,6 +598,7 @@ pub(crate) async fn authorize_repo(
             Ok(AuthorizedOci {
                 registry,
                 actor: format!("token:{}", verified.token_id),
+                grant: PublishGrant::Registry,
             })
         }
         BasicCred::PersonalToken(principal) => {
@@ -546,7 +619,14 @@ pub(crate) async fn authorize_repo(
                 .identity()
                 .map(|id| format!("{}:{}", id.issuer, id.subject))
                 .unwrap_or_else(|| "user".into());
-            Ok(AuthorizedOci { registry, actor })
+            let pat = principal
+                .personal_token()
+                .ok_or_else(|| OciError::unauthorized(None))?;
+            Ok(AuthorizedOci {
+                registry,
+                actor,
+                grant: PublishGrant::Personal(pat.grant_identity().0),
+            })
         }
         BasicCred::Invalid => Err(OciError::unauthorized(Some(bearer_challenge(
             server,
@@ -561,6 +641,7 @@ pub(crate) async fn authorize_repo(
                 return Ok(AuthorizedOci {
                     registry,
                     actor: "anonymous".into(),
+                    grant: PublishGrant::Anonymous,
                 });
             }
             Err(OciError::unauthorized(Some(bearer_challenge(
@@ -681,16 +762,10 @@ async fn load_registry_for_repo(
     let Some(route) = resolve_registry(server, &repo.owner, &repo.registry).await? else {
         return Ok(None);
     };
-    let cells = cells(server)?;
-    let record = match cells
-        .query::<GetRegistry>(Address::PackageRegistry(route.registry_id), None, ())
-        .await
-    {
-        Ok(observed) => observed.output.filter(|r| !r.retired),
-        Err(CellError::NotInitialized) => None,
-        Err(err) => return Err(err.into()),
-    };
-    Ok(record)
+    if route.ecosystem != ECOSYSTEM_OCI {
+        return Ok(None);
+    }
+    registry_for_route(server, &route).await.map_err(Into::into)
 }
 
 async fn verify_claim_package_token(

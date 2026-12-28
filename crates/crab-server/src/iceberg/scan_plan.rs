@@ -3,6 +3,28 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+// Both ends are built from this module. Reject a different wire version
+// before sending SQL, schemas or data to a child.
+pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x01";
+
+// Only these fixed codes cross the process boundary. DataFusion errors
+// can contain SQL literals, file names and row values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[repr(u8)]
+pub(crate) enum WorkerFailure {
+    #[error("The SQL statement or projection is unsupported")]
+    UnsupportedSql = 2,
+    #[error("The SQL result exceeds the row or byte limit")]
+    ResultLimit = 3,
+    #[error("The SQL worker exhausted its execution resources")]
+    ResourceLimit = 4,
+    #[error("The SQL worker exceeded its shuffle scratch budget")]
+    SpillLimit = 5,
+    #[error("The SQL worker could not execute the query")]
+    ExecutionFailed = 6,
+}
+
 // The server selects the binding rules. Parquet or Iceberg metadata must
 // never opt into name-based resolution or a different result format.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +32,7 @@ pub(crate) enum InputKind {
     Iceberg,
     Compare,
     BackgroundIceberg,
+    BackgroundCompare,
     Dataset,
     FullDataset { rows: u64 },
 }
@@ -52,12 +75,22 @@ pub(crate) struct ScanPlan {
     pub join_key: Option<String>,
     pub prefetch: bool,
     pub additive: bool,
+    // These output positions consume two checkpoint columns. Persist the
+    // layout in the fingerprint so incompatible workers cannot mix states.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub averages: Vec<usize>,
     pub reductions: Vec<(String, Reduction)>,
     pub exchange: Option<String>,
     // The partial IPC schema differs from raw rows. Include the key index
     // in the persisted plan fingerprint so attempts cannot mix encodings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grouped_key: Option<usize>,
+}
+
+impl ScanPlan {
+    pub(crate) fn scalar(&self) -> bool {
+        self.additive || !self.averages.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +133,7 @@ pub(crate) const MAP_BYTES: usize = 32 << 20;
 pub(crate) enum Operation {
     Explain,
     Execute,
+    Partial,
     Map {
         partitions: usize,
         directory: std::path::PathBuf,

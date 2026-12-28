@@ -502,6 +502,51 @@ pub(super) async fn request_preparation(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn discovery_ranks_before_opening_manifests_and_continues_across_empty_pages() {
+    let h = Harness::new(false).await;
+    for i in 0..super::DISCOVERY_WINDOW {
+        h.add_repository(&format!("a-private-{i:02}")).await;
+    }
+    publish(&h, "private").await;
+    publish(&h, "a-private-15").await;
+    let alice = h.login().await;
+    let ranked = "/api/datasets?q=PRIVATE&sort=relevance";
+    let first = h.json(ranked, &alice).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["name"], "private");
+    let next = first["next"].as_str().unwrap();
+    let last = h.json(&format!("{ranked}&after={next}"), &alice).await;
+    assert_eq!(last["items"][0]["name"], "a-private-15");
+    assert!(last["next"].is_null());
+    let updated = "/api/datasets?sort=updated&tag=format:csv";
+    let empty = h.json(updated, &alice).await;
+    assert_eq!(empty["items"], json!([]));
+    let next = empty["next"].as_str().unwrap();
+    let last = h.json(&format!("{updated}&after={next}"), &alice).await;
+    assert!(last["next"].is_null());
+    assert_eq!(last["items"], json!([]));
+    for params in [
+        "tag=format:csv&".repeat(17),
+        "sort=unknown".into(),
+        "q=test&q=other".into(),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}/api/datasets?{params}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{params}"
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
     let h = Harness::new(false).await;
     h.add_repository("library").await;
@@ -530,8 +575,32 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
         h.json("/api/datasets?after=team%2Flibrary", &alice).await["items"][0]["name"],
         "private"
     );
+    let filtered = h.json("/api/datasets?tag=format%3Acsv", &alice).await;
+    assert_eq!(filtered["items"], json!([]));
+    assert_eq!(
+        filtered["facets"],
+        json!(["format:parquet", "modality:tabular"])
+    );
+    let combined = h
+        .json(
+            "/api/datasets?tag=format:csv&tag=format:parquet&tag=modality:tabular&sort=relevance",
+            &alice,
+        )
+        .await;
+    assert_eq!(combined["items"], catalog["items"]);
+    assert_eq!(combined["counts"]["format:parquet"], 2);
+    let excluded = h
+        .json("/api/datasets?tag=format:csv&tag=modality:tabular", &alice)
+        .await;
+    assert_eq!(excluded["items"], json!([]));
+    assert_eq!(
+        excluded["counts"],
+        json!({"format:parquet":2,"modality:tabular":0})
+    );
     let anonymous = h.json("/api/datasets", "").await;
     assert_eq!(anonymous["items"], json!([]));
+    assert_eq!(anonymous["facets"], json!([]));
+    assert_eq!(anonymous["counts"], json!({}));
 
     let root = "/api/repos/team/private/datasets";
     let train = format!("rev={commit}&config=default&split=train");
@@ -874,10 +943,8 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .unwrap();
     assert_eq!(pending.status(), reqwest::StatusCode::CONFLICT);
     let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
-    assert_eq!(
-        ready(&h, root, &query, &alice).await["converted_parquet"],
-        true
-    );
+    let index = ready(&h, root, &query, &alice).await;
+    assert_eq!(index["converted_parquet"], true);
     let profile = h.json(&format!("{root}/profile?{query}"), &alice).await;
     let tags = &profile["columns"][3];
     assert_eq!(tags["name"], "tags");
@@ -919,6 +986,7 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .bytes()
         .await
         .unwrap();
+    assert_eq!(index["converted_bytes"], export.len());
     let source = h.json(&format!("{root}/source?{query}"), &alice).await;
     let converted = h
         .http
@@ -937,6 +1005,32 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .await
         .unwrap();
     assert_eq!(export, converted);
+    use crate::cells::repository::dataset_jobs::{self, Receipt, Status};
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let target = dataset_jobs::Target {
+        scope: super::index::scope(&repo),
+        split: dataset_jobs::Split {
+            commit: commit.to_string(),
+            config: "default".into(),
+            split: "train".into(),
+        },
+    };
+    let Some(Status::Complete(Receipt::Ready {
+        parquet: Some(file),
+        ..
+    })) = cell
+        .client
+        .query::<dataset_jobs::Get>(cell.target, None, target)
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("converted split has no Parquet receipt");
+    };
+    assert_eq!(
+        (file.sha256, file.artifact.bytes),
+        (Sha256::digest(&export).into(), export.len() as u64)
+    );
     let parquet = SerializedFileReader::new(export).unwrap();
     assert_eq!(
         parquet
@@ -2389,6 +2483,80 @@ async fn imported_manifest_takes_priority_over_upstream_readme_mappings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn split_summaries_page_private_jobs_without_probing_missing_receipts() {
+    use crate::tests::auth_state::DelayedAuth;
+    use crab_storage::{Store, test_support::CountingObjectStore};
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(DelayedAuth::default())));
+    let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let limit = super::dataset_jobs::SUMMARY_LIMIT;
+    let splits = (0..=limit)
+        .map(|i| json!({"name": format!("s{i}"), "files":["data.jsonl"]}))
+        .collect::<Vec<_>>();
+    let manifest =
+        json!({"version":1, "configurations":[{"name":"default", "splits":splits}]}).to_string();
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, manifest.as_bytes()),
+        ("data.jsonl", 0o100644, b"{\"id\":1}\n"),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let url = format!("{root}/splits?rev={commit}&summary_offset=");
+    let denied = h
+        .http
+        .get(format!("{}{url}0", h.origin))
+        .send()
+        .await
+        .unwrap();
+    assert!(denied.status().is_client_error());
+    let params = format!("rev={commit}&config=default&split=s0");
+    request_preparation(&h, root, &params, &cookie)
+        .await
+        .error_for_status()
+        .unwrap();
+    counter.reset();
+    let first = h.json(&format!("{url}0"), &cookie).await;
+    assert_eq!(first["commit"], commit.to_string());
+    assert_eq!(first["summaries"].as_array().unwrap().len(), limit);
+    assert_eq!(first["summaries"][0]["state"], "queued");
+    assert_eq!(
+        first["summaries"][1],
+        json!({"state":null, "rows":null, "converted_bytes":null, "config":"default", "split":"s1"})
+    );
+    let last = h.json(&format!("{url}{limit}"), &cookie).await;
+    assert_eq!(last["summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["summaries"][0]["split"], format!("s{limit}"));
+    assert!(
+        counter
+            .requests()
+            .iter()
+            .all(|request| !request.location.ends_with("ready.json"))
+    );
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let index = ready(&h, root, &params, &cookie).await;
+    let done = h.json(&format!("{url}0"), &cookie).await;
+    assert_eq!(
+        done["summaries"][0],
+        json!({"state":"ready","rows":1,"converted_bytes":index["converted_bytes"],"config":"default","split":"s0"})
+    );
+    worker.abort();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn layout_prepares_without_a_manifest_and_sorts_filtered_source_ordinals() {
     let h = Harness::new(false).await;
     let repo = h
@@ -2450,6 +2618,87 @@ async fn layout_prepares_without_a_manifest_and_sorts_filtered_source_ordinals()
     let second = h.json(&format!("{filter}&offset=1"), &cookie).await;
     assert_eq!(second["rows"][0]["row_idx"], 1);
     assert_eq!(second["next_offset"], Value::Null);
+    worker.abort();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let card = b"---\nconfigs:\n- config_name: typed\n  data_files: typed.jsonl\n  features:\n  - name: id\n    dtype: int32\n  - name: label\n    dtype: string\n- config_name: tuned\n  data_files: tuned.csv\n  num_proc: 4\n- config_name: native\n  data_files: native.parquet\n  features:\n  - name: id\n    dtype: int32\n---\n";
+    let history = git::history_with_entries(&[
+        ("README.md", 0o100644, card),
+        (
+            "typed.jsonl",
+            0o100644,
+            b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"b\"}\n",
+        ),
+        ("tuned.csv", 0o100644, b"id,label\n1,a\n"),
+        ("native.parquet", 0o100644, &parquet(&[(1, "one")])),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let cookie = h.login().await;
+    let root = "/api/repos/team/private/datasets";
+    let splits = h
+        .json(&format!("{root}/splits?rev={commit}"), &cookie)
+        .await;
+    assert_eq!(splits["splits"][1]["config"], "tuned");
+    assert_eq!(splits["splits"][1]["viewer"], false);
+    assert_eq!(splits["splits"][2]["viewer"], false);
+    let native = format!("rev={commit}&config=native&split=train");
+    let response = request_preparation(&h, root, &native, &cookie).await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`features`")
+    );
+    let tuned = format!("rev={commit}&config=tuned&split=train");
+    let rejected = request_preparation(&h, root, &tuned, &cookie).await;
+    assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error = rejected.json::<Value>().await.unwrap();
+    assert_eq!(error["error"]["code"], "dataset_capability_unavailable");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`num_proc`")
+    );
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)));
+    let typed = format!("rev={commit}&config=typed&split=train");
+    assert_eq!(ready(&h, root, &typed, &cookie).await["rows"], 2);
+    let export = h
+        .http
+        .get(format!("{}{root}/parquet?{typed}", h.origin))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let schema = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(export)
+        .unwrap()
+        .schema()
+        .clone();
+    assert_eq!(
+        schema.field_with_name("id").unwrap().data_type(),
+        &arrow_schema::DataType::Int32
+    );
     worker.abort();
     h.close().await;
 }

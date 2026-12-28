@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
+  StarIcon,
+  Trash2Icon,
+  GitCompareArrowsIcon,
   CheckIcon,
   GitCommitHorizontalIcon,
   HistoryIcon,
@@ -9,6 +10,9 @@ import {
   RotateCwIcon,
   ExternalLinkIcon,
 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Disclosure } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -18,6 +22,7 @@ import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { QueryResults } from "./files/previews/data/results";
 import { CopyButton } from "@/features/packages/copy-button";
+import { savedComparison, comparisonHref } from "./table-diff-server";
 import { ColumnLineage } from "./table-lineage";
 import { resultData, type Input as Source } from "./table-query";
 
@@ -37,6 +42,7 @@ function sources(run: IcebergRun): IcebergQueryInput[] {
 }
 
 export function QueryHistory({
+  csrf,
   repo,
   commit,
   submitted,
@@ -46,6 +52,7 @@ export function QueryHistory({
   full,
   recovery,
 }: {
+  csrf: string;
   revision: number;
   recovery?: string;
   inputs: Source[];
@@ -57,6 +64,10 @@ export function QueryHistory({
 }) {
   const [open, setOpen] = useState(!!recovery);
   const [search, setSearch] = useState(recovery ?? "");
+  const [favorites, setFavorites] = useState(false);
+  const [confirm, setConfirm] = useState<string>();
+  const [updating, setUpdating] = useState(false);
+  const [failure, setFailure] = useState("");
   const [pinned, setPinned] = useState(false);
   const [selected, setSelected] = useState<string>();
   const [view, setView] = useState<"table" | "chart">("table");
@@ -71,7 +82,16 @@ export function QueryHistory({
     setView("table");
     setError(undefined);
   }
-  const capture = useRequestLifetime({ scope: repo.id, reset: clearResult });
+  const [cancelling, setCancelling] = useState<string>();
+  const [cancelError, setCancelError] = useState<string>();
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    reset() {
+      clearResult();
+      setCancelling(undefined);
+      setCancelError(undefined);
+    },
+  });
   useEffect(() => () => pending.current?.abort(), []);
   async function toggleResult(run: IcebergRun) {
     clearResult();
@@ -97,6 +117,8 @@ export function QueryHistory({
       setOpen(true);
       setSearch("");
       setPinned(false);
+      setFavorites(false);
+      setCancelError(undefined);
       clearResult();
     }
   }, [submitted]);
@@ -106,24 +128,90 @@ export function QueryHistory({
     undefined,
     { revision },
   );
+  async function edit(run: IcebergRun, remove = false) {
+    if (updating) return;
+    const lifetime = capture();
+    setUpdating(true);
+    setFailure("");
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, "tables/queries", {
+          result: run.id,
+          favorite: remove ? undefined : String(!run.favorite),
+        }),
+        {
+          method: remove ? "DELETE" : "PUT",
+          headers: { "X-Crab-Repository-Id": repo.id, "X-CSRF-Token": csrf },
+        },
+      );
+      if (!response.ok)
+        throw new Error(
+          (await response.json().catch(() => null))?.error?.message ??
+            "Unable to update history. Refresh and try again.",
+        );
+      lifetime.check();
+      if (remove && selected === run.id) clearResult();
+      setConfirm(undefined);
+      history.retry();
+    } catch (e) {
+      if (lifetime.current())
+        setFailure(
+          e instanceof Error ? e.message : "Could not update history.",
+        );
+    } finally {
+      if (lifetime.current()) setUpdating(false);
+    }
+  }
+  async function cancelRun(id: string) {
+    const lifetime = capture();
+    setCancelling(id);
+    setCancelError(undefined);
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, "tables/queries/" + encodeURIComponent(id)),
+        {
+          method: "DELETE",
+          headers: {
+            "X-Crab-Repository-Id": repo.id,
+            "X-CSRF-Token": csrf,
+          },
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      if (!response.ok) throw new Error();
+      // Completion can win the race. Show the committed state from history.
+      history.retry();
+    } catch {
+      if (lifetime.current())
+        setCancelError(
+          "Could not confirm cancellation. Refresh history to check the run.",
+        );
+    } finally {
+      if (lifetime.current()) setCancelling(undefined);
+    }
+  }
   return (
-    <details
+    <Disclosure
       className="min-w-0 border-b px-4 py-3 text-xs max-sm:px-2"
-      open={open}
-      onToggle={(e) => {
-        setOpen(e.currentTarget.open);
-        if (!e.currentTarget.open) clearResult();
+      expanded={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) clearResult();
       }}
+      summaryClassName="font-medium"
+      summary={
+        <>
+          <HistoryIcon className="size-4 text-info" /> Query history
+          <span className="max-sm:hidden"> · This repository</span>
+        </>
+      }
     >
-      <summary className="cursor-pointer font-medium">
-        <HistoryIcon className="mx-1 inline size-4 text-info" /> Query history
-        <span className="max-sm:hidden"> · This repository</span>
-      </summary>
       {open && (
         <>
           <p className="my-2 text-muted-foreground">
-            Private to you · Last 24 repository submissions · Background results
-            up to 64 KiB. Reopen creates a new tab without running SQL.
+            Private to you · 24 runs per repository · Keep up to 6 favorites.
+            Background SQL results up to 4 MiB. Reopen creates a new tab without
+            running SQL.
           </p>
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <Input
@@ -134,6 +222,15 @@ export function QueryHistory({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            <Button
+              size="sm"
+              variant={favorites ? "default" : "outline"}
+              aria-pressed={favorites}
+              onClick={() => setFavorites(!favorites)}
+            >
+              <StarIcon />
+              Favorites
+            </Button>
             <Button
               size="sm"
               variant={pinned ? "default" : "outline"}
@@ -153,30 +250,45 @@ export function QueryHistory({
               disabled={history.loading}
               onClick={() => {
                 clearResult();
+                setCancelError(undefined);
                 history.retry();
               }}
             >
               <RotateCwIcon data-icon="inline-start" /> Refresh history
             </Button>
           </div>
+          {failure && (
+            <p role="alert" className="mb-2 text-destructive">
+              {failure}
+            </p>
+          )}
+          {cancelError && <p role="alert">{cancelError}</p>}
           <Result state={history}>
             {(history) => {
               if (!history.length)
                 return <p>No runs retained for this account.</p>;
               const term = search.trim().toLowerCase();
               const entries = history
-                .filter((run) => !pinned || run.commit === commit)
+                .filter(
+                  (run) =>
+                    (!pinned || run.commit === commit) &&
+                    (!favorites || run.favorite),
+                )
                 .map((run) => ({
                   run,
                   inputs: sources(run),
+                  job: savedComparison(run),
                 }))
                 .filter(
-                  ({ run, inputs }) =>
+                  ({ run, inputs, job }) =>
                     !term ||
                     [
                       run.id,
                       run.commit,
                       run.statement?.sql,
+                      job?.table,
+                      job?.namespace,
+                      job?.from.commit,
                       ...(run.statement?.inputs.flatMap((source) => [
                         [...source.namespace, source.table].join("."),
                         source.snapshot,
@@ -232,7 +344,7 @@ export function QueryHistory({
                     </p>
                   )}
                   <ol className="mt-2 max-h-[60dvh] divide-y overflow-auto">
-                    {entries.map(({ run, inputs }) => (
+                    {entries.map(({ run, inputs, job }) => (
                       <li key={run.id} className="space-y-2 py-3">
                         <div className="flex flex-wrap items-center gap-3">
                           <time>
@@ -261,20 +373,110 @@ export function QueryHistory({
                           {run.finished_ms !== null && (
                             <span>{run.finished_ms - run.started_ms} ms</span>
                           )}
-                          {run.background && run.state === "completed" && (
+                          {run.background && run.state === "running" && (
                             <Button
                               variant="outline"
                               size="xs"
                               className="ml-auto"
-                              onClick={() => void toggleResult(run)}
+                              disabled={!!cancelling}
+                              onClick={() => void cancelRun(run.id)}
                             >
-                              {selected === run.id
-                                ? "Close result"
-                                : "View result"}
+                              {cancelling === run.id
+                                ? "Cancelling…"
+                                : "Cancel run"}
                             </Button>
                           )}
+                          {run.state !== "running" && (
+                            <div className="ml-auto flex items-center gap-1">
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled={updating}
+                                aria-label={
+                                  run.favorite
+                                    ? "Remove favorite"
+                                    : "Add favorite"
+                                }
+                                title={
+                                  run.favorite
+                                    ? "Remove favorite"
+                                    : "Add favorite"
+                                }
+                                aria-pressed={!!run.favorite}
+                                onClick={() => void edit(run)}
+                              >
+                                <StarIcon
+                                  className={
+                                    run.favorite
+                                      ? "fill-current text-amber-500"
+                                      : ""
+                                  }
+                                />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label="Delete run"
+                                title="Delete run"
+                                disabled={updating}
+                                onClick={() => setConfirm(run.id)}
+                              >
+                                <Trash2Icon />
+                              </Button>
+                            </div>
+                          )}
+                          {!job &&
+                            run.background &&
+                            run.state === "completed" && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                className="ml-auto"
+                                onClick={() => void toggleResult(run)}
+                              >
+                                {selected === run.id
+                                  ? "Close result"
+                                  : "View result"}
+                              </Button>
+                            )}
                         </div>
-                        {run.statement ? (
+                        {confirm === run.id && (
+                          <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 p-3">
+                            <span className="mr-auto">
+                              Delete this run, saved statement and retained
+                              result?
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={updating}
+                              onClick={() => setConfirm(undefined)}
+                            >
+                              Cancel
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              disabled={updating}
+                              onClick={() => void edit(run, true)}
+                            >
+                              Delete permanently
+                            </Button>
+                          </div>
+                        )}
+                        {job ? (
+                          <Link
+                            className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 p-3 font-medium hover:underline"
+                            href={comparisonHref(repo, job)}
+                          >
+                            <GitCompareArrowsIcon className="size-4" />
+                            Compare {job.namespace}.{job.table}{" "}
+                            <code>
+                              {job.from.commit.slice(0, 7)} →{" "}
+                              {job.to.commit.slice(0, 7)}
+                            </code>
+                          </Link>
+                        ) : run.statement ? (
                           <Statement
                             run={run}
                             statement={run.statement}
@@ -349,7 +551,7 @@ export function QueryHistory({
           </Result>
         </>
       )}
-    </details>
+    </Disclosure>
   );
 }
 

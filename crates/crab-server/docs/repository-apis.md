@@ -1296,10 +1296,24 @@ head through the upstream's configured connection.
 read by case-insensitive repository address or description. Repositories with a
 valid dataset descriptor on their default branch appear in `items`. Each item
 contains repository `id`, `owner`, `name`, `description`, the exact `commit`, and counts for
-`configurations` and `splits`.
+`configurations` and `splits`. Each item and the pinned split listing include
+`tags` for supported formats, inferred modality and available README license,
+language, task and size categories. Crab uses the resolved layout for
+explicit manifests without fetching a separate card.
 
-Discovery checks a window of up to 16 matching
-repositories in address order. Pass the returned `next` as `after` until it is
+Repeat `tag` up to 16 times. Values in one group match as alternatives.
+Different groups must all match. For example,
+`?tag=language:fr&tag=language:en&tag=license:mit` matches MIT datasets
+in either language. `facets` lists choices in the authorized window before
+tag filtering. Each entry in `counts` uses the other groups' filters on
+that window. Counts can change between pages.
+
+Discovery checks up to 16 authorized candidates per page. `sort=name`
+(default) orders by repository address. `sort=relevance` ranks exact name
+or address matches first, followed by name prefixes, name substrings,
+address substrings and description matches. `sort=updated` uses repository
+metadata time, falling back to creation time, newest first. Ties use the
+address. Keep the query and sort unchanged and pass `next` as `after` until it is
 null, including through empty pages. `unavailable` counts candidates whose
 manifests could not be checked. Refresh the page to retry them. Signed-out
 requests see public datasets.
@@ -1326,12 +1340,19 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 | Endpoint | Additional query parameters | Result |
 | --- | --- | --- |
 | `GET /splits` | None | Commit, `definition` (manifest, readme or layout), `imported` indicating a provenance file, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
-| `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, and whether a converted Parquet file is available |
+| `GET /splits` | `summary_offset` | A comparison page with `commit`, zero-based `offset` and up to 16 `summaries` in split listing order |
+| `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, `converted_parquet` and, when converted, the file size in `converted_bytes` |
 | `GET /profile` | `config`, `split` | Whole-split column summaries for the exact commit |
 | `GET /rows` | `config`, `split`, optional `offset` and `length` | Rows in manifest shard order |
 | `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in indexed string values |
 | `GET /filter` | Same as rows plus `column`, `op`, and `value` or `conditions`, optional `sort` and `descending` | Typed scalar comparisons. Operators are `eq`, `ne`, `lt`, `le`, `gt`, and `ge` |
 | `GET /parquet` | `config`, `split` | Download the converted Parquet file, with HTTP byte ranges. Existing Parquet shards keep their repository file URLs |
+
+Each split summary includes `config`, `split`, job `state`, `rows` and
+`converted_bytes`. The last three are nullable. Comparisons read only
+current repository job records. A null state leaves readiness unknown,
+including for older receipts. Use `GET /index` for an individual split.
+Advance by the number of summaries returned. An empty page ends the list.
 
 Pass `conditions` as a URL-encoded JSON array of up to eight comparisons
 (4,096 bytes decoded), for example
@@ -1366,9 +1387,15 @@ visits up to eight object levels and 1,024 fields per row. Nested paths
 over 256 bytes are skipped. Columnar Parquet projects the containing
 column and evaluates the pointer on decoded rows, including list indexes.
 
-`/profile` reads a separate summary published with the index. Each column has
-observed type counts, separate counts of nulls and absent fields, numeric
-minimum and maximum as exact strings, and up to ten histogram bins. For text
+`/profile` reads a separate summary published with the index. Newly prepared
+SQLite and columnar profiles can include `class_names`, a map from top-level
+`ClassLabel` columns to names in ID order. Only dictionaries that agree
+across files are shown. Each has at most 1,024 names of up to 256 bytes,
+within a shared 32 KiB name budget. Use raw IDs when a mapping is absent.
+
+Each column has observed type counts, separate counts of nulls and absent
+fields, numeric minimum and maximum as exact strings, and up to ten
+histogram bins. For text
 and boolean columns, it also returns the ten most frequent eligible values.
 
 Text values longer than 128 UTF-8 bytes are excluded from the category list.
@@ -1457,8 +1484,10 @@ attempt fence. Browser mutations use the current CSRF token and repository ID.
 The Repository Cell persists preparation before the work begins. Workers use
 renewable leases. An expired claim can be picked up after a restart and only
 the current claim can publish. Verified Parquet, indexes and summaries stay
-in repository object storage. Previously published dataset receipts remain
-readable. Stop old dataset workers before upgrading to Cell-owned publication.
+in repository object storage. Stop old dataset workers before upgrading. Version-1 splits whose receipts
+lack file sizes or SHA-256 digests need preparation again. Budget for a
+one-time reread of the sources. New receipts let the Hub list Parquet files
+without fetching shard footers.
 
 Each managed organization admits one active dataset preparation across its
 repositories and server replicas. Each replica rotates its dispatch order
@@ -1477,11 +1506,16 @@ After an interrupted attempt, the
 Organization Cell allows time for cleanup and returns capacity once the
 Repository Cell fences the previous reservation.
 
-The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
-array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
-JSON conversion preserves consistently typed scalars and uses Parquet's JSON
-logical type for nested or mixed columns. Row JSON retains the original shapes
-for indexing and pagination.
+The worker indexes native Parquet and converts CSV, TSV, JSON, JSON Lines,
+text and Arrow IPC streams to Parquet. Use up to 128 files per version-1
+split with one format and compression. For non-Parquet inputs, optional
+`.gz`, `.zst` or `.bz2` compression counts against the source budget after
+decompression. Delimited columns default to strings. Declared feature casts
+apply before indexing and profiling. For `ClassLabel`, the worker resolves
+names before numeric IDs and reserves -1 for an unknown label. Unrecognized
+names and out-of-range IDs fail preparation. Without declared features,
+IPC streams retain their Arrow schema and metadata. Inferred JSON uses
+Parquet’s JSON logical type for nested or mixed columns.
 
 The SQLite worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB

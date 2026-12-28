@@ -20,8 +20,17 @@ export function queryId() {
   );
 }
 
-async function failure(response: Response) {
+async function failure(
+  response: Response,
+  kind: "Query" | "Comparison" = "Query",
+) {
   const body = await response.json().catch(() => null);
+  const message = body?.error?.message;
+  const reason =
+    typeof message === "string"
+      ? message
+      : `${kind} failed (HTTP ${response.status}).`;
+  if (kind === "Comparison") return new Error(reason);
   const hint: Record<number, string> = {
     400: "Use one read-only SELECT. Reduce columns or rows with filters and LIMIT.",
     401: "Sign in again to run SQL.",
@@ -30,17 +39,7 @@ async function failure(response: Response) {
     409: "Run again with a new request.",
     503: "Wait for capacity, then retry or narrow the scan.",
   };
-  const message = body?.error?.message;
-  return new Error(
-    [
-      typeof message === "string"
-        ? message
-        : `Query failed (HTTP ${response.status}).`,
-      hint[response.status],
-    ]
-      .filter(Boolean)
-      .join(" "),
-  );
+  return new Error([reason, hint[response.status]].filter(Boolean).join(" "));
 }
 
 function readInputs(response: Response, commit: string, inputs: Input[]) {
@@ -82,7 +81,56 @@ function readInputs(response: Response, commit: string, inputs: Input[]) {
   return actual;
 }
 
-async function submitQuery(
+// A proxy can lose the 202 after admission. Check private receipts by the
+// original request ID. Reposting with a fresh ID could bill a second scan.
+export async function confirmBackground(
+  kind: "Query" | "Comparison",
+  repo: Repository,
+  id: string,
+  pending: Promise<Response>,
+  signal: AbortSignal,
+  lifetime: RequestLifetime,
+) {
+  const response = await pending.catch(() => undefined);
+  signal.throwIfAborted();
+  lifetime.check();
+  if (response?.status === 202) {
+    const receipt: { id?: unknown } | null = await lifetime.read(() =>
+      response.json().catch(() => null),
+    );
+    if (typeof receipt?.id === "string" && receipt.id) return receipt.id;
+  }
+  if (response && response.status >= 400 && response.status < 500)
+    throw await failure(response, kind);
+  for (const delay of [0, 500, 1500]) {
+    if (delay)
+      await new Promise((resolve) => window.setTimeout(resolve, delay));
+    signal.throwIfAborted();
+    const list = await lifetime
+      .fetch(endpoint(repo, "tables/queries"), {
+        signal,
+        headers: { "X-Crab-Repository-Id": repo.id },
+      })
+      .catch(() => undefined);
+    signal.throwIfAborted();
+    lifetime.check();
+    if (!list || list.status >= 500) continue;
+    if (!list.ok) throw await failure(list, kind);
+    const runs: IcebergRun[] | null = await lifetime.read(() =>
+      list.json().catch(() => null),
+    );
+    if (!Array.isArray(runs)) continue;
+    const match = runs.find((run) => run?.background && run.request_id === id);
+    if (match) return match.id;
+  }
+  throw new Error(
+    kind === "Comparison"
+      ? "Submission unconfirmed. Check Saved comparisons before retrying."
+      : "Submission unconfirmed. Check Query history before retrying.",
+  );
+}
+
+function submitQuery(
   repo: Repository,
   csrf: string,
   commit: string,
@@ -107,7 +155,7 @@ async function submitQuery(
   };
   const { background, recover } =
     options === "explain" ? { background: false, recover: false } : options;
-  const response = await lifetime.fetch(
+  const pending = lifetime.fetch(
     endpoint(repo, "tables/query", {
       explain: options === "explain" ? "true" : undefined,
       background: background ? "true" : undefined,
@@ -124,8 +172,7 @@ async function submitQuery(
       signal,
     },
   );
-  if (!response.ok) throw await failure(response);
-  return response;
+  return { id: request.request_id, pending };
 }
 
 export type Plan = {
@@ -155,7 +202,7 @@ export async function explainQuery(
   signal: AbortSignal,
   lifetime: RequestLifetime,
 ) {
-  const response = await submitQuery(
+  const { pending } = submitQuery(
     repo,
     csrf,
     commit,
@@ -165,6 +212,8 @@ export async function explainQuery(
     lifetime,
     "explain",
   );
+  const response = await pending;
+  if (!response.ok) throw await failure(response);
   const plan: Plan = await lifetime.read(() => response.json());
   if (
     plan?.commit !== commit ||
@@ -216,7 +265,7 @@ export async function runQuery(
   recover = false,
 ) {
   const start = performance.now();
-  const response = await submitQuery(
+  const { id, pending } = submitQuery(
     repo,
     csrf,
     commit,
@@ -226,14 +275,12 @@ export async function runQuery(
     lifetime,
     { background, recover },
   );
-  if (background) {
-    const receipt = await lifetime.read(() => response.json());
-    if (response.status !== 202 || typeof receipt?.id !== "string")
-      throw new Error(
-        "Submission could not be verified. Check query history before retrying.",
-      );
-    return { id: receipt.id as string };
-  }
+  if (background)
+    return {
+      id: await confirmBackground("Query", repo, id, pending, signal, lifetime),
+    };
+  const response = await pending;
+  if (!response.ok) throw await failure(response);
   const bound = readInputs(response, commit, inputs);
   const bytes = await lifetime.read(() => response.arrayBuffer());
   signal.throwIfAborted();

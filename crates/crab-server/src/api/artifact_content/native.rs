@@ -78,12 +78,11 @@ impl Capture {
         Ok(())
     }
 
-    pub(crate) async fn retain(
-        self,
+    async fn publish(
         layout: &StoreLayout<Store>,
         view: &CapsuleRepositoryView,
         lookup: &PointerCatalogLookup,
-    ) -> Result<RetainedRead, ReadError> {
+    ) -> Result<(String, ReadRetentionLease), ReadError> {
         let owner = blake3::hash(Uuid::now_v7().as_bytes()).to_hex().to_string();
         let (hash, size) = store_read_capture(
             layout,
@@ -99,6 +98,29 @@ impl Capture {
             RetainedReadRoot::new(hash, size)?,
         )
         .await?;
+        Ok((owner, lease))
+    }
+
+    // A durable job has a private provider revision. A process-local runtime
+    // must never renew or release it on behalf of another attempt.
+    pub(crate) async fn checkpoint(
+        &self,
+        layout: &StoreLayout<Store>,
+        view: &CapsuleRepositoryView,
+        lookup: &PointerCatalogLookup,
+    ) -> Result<(String, ReadRetentionLease), ReadError> {
+        let claim = Self::publish(layout, view, lookup).await?;
+        self.validate().await?;
+        Ok(claim)
+    }
+
+    pub(crate) async fn retain(
+        self,
+        layout: &StoreLayout<Store>,
+        view: &CapsuleRepositoryView,
+        lookup: &PointerCatalogLookup,
+    ) -> Result<RetainedRead, ReadError> {
+        let (_, lease) = Self::publish(layout, view, lookup).await?;
         let retained = self.admission.retain(lease)?;
         // A sweep that crossed the capture may have missed the new claim.
         tokio::try_join!(self.repository.validate(), self.global.validate())?;

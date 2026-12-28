@@ -193,7 +193,7 @@ async fn captured_catalog_pages_survive_checkpoint_replacement_and_gc() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
-        Vec::new(),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -435,7 +435,7 @@ async fn capsule_gc_does_not_report_revalidated_retained_objects_as_deleted() {
             Duration::from_secs(3600),
             Instant::now(),
             None,
-            Vec::new(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -679,7 +679,7 @@ async fn planned_receipt_survives_checkpoint_and_aged_gc_after_ref_advances() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
-        Vec::new(),
+        Default::default(),
     )
     .await
     .unwrap();

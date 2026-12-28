@@ -36,7 +36,7 @@ impl<W: Write> Write for Budgeted<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let remaining = self.remaining.get();
         if data.len() > remaining {
-            return Err(io::Error::other("exchange scratch full"));
+            return Err(io::Error::other(super::WorkerFailure::SpillLimit));
         }
         let written = self.file.write(data)?;
         self.remaining.set(remaining - written);
@@ -134,7 +134,7 @@ pub(super) async fn run(
     operation: Operation,
     mut next: impl FnMut() -> Result<Bytes>,
 ) -> Result<Vec<u8>> {
-    let scalar = query.plans.iter().all(|scan| scan.additive);
+    let scalar = query.plans.iter().all(|scan| scan.scalar());
     let exchange = query.plans.iter().all(|scan| scan.exchange.is_some());
     let parts = match operation {
         Operation::Merge { partitions } if scalar || exchange => partitions,
@@ -151,6 +151,9 @@ pub(super) async fn run(
             for _ in 1..parts {
                 bytes = partial::merge(&bytes, &next()?)?;
             }
+            if query.partial.is_some() {
+                return partial::finalize(query, &bytes).await;
+            }
             return Ok(bytes);
         }
         return concatenate(parts, next);
@@ -164,7 +167,7 @@ pub(super) async fn run(
         for name in aliases {
             let schema = if grouped.is_some() {
                 Arc::new(
-                    super::widen_sums(query.plan.clone())?
+                    super::widen_aggregates(query.plan.clone(), query.dataset)?
                         .schema()
                         .as_arrow()
                         .clone(),
@@ -266,7 +269,7 @@ pub(super) async fn run(
         let frame = if grouped.is_some() {
             query
                 .ctx
-                .execute_logical_plan(super::widen_sums(query.plan.clone())?)
+                .execute_logical_plan(super::widen_aggregates(query.plan.clone(), query.dataset)?)
                 .await?
         } else {
             query.ctx.table(name.as_str()).await?

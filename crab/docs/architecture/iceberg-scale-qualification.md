@@ -70,7 +70,7 @@ include an opt-in ten-host scan and the extended three-host fixture.
 | Three hosts, 1,025 identity partitions and 100,001 global equality keys | 512 surviving odd values with sum 262,144. Across the fleet 4,109 reads fetched 4,456,589 bytes. All three hosts repeated delete planning. |
 | Versioned v2 fixture, three successive snapshots with one new manifest each | The third append used two metadata GETs and seven HEADs including inventory. A cold verification used six GETs and three HEADs. The incremental walk passed after evicting individual projections. Same-size manifest corruption and a missing retained file were rejected. |
 | Two scheduled compactions | 130 files became three, then one. All 130 row values matched after both passes. The test reconfigured the schedule between passes. |
-| Repository GC with a tagged file and an active upload | The writer fence blocked the first attempt. Three subsequent sweeps removed one, one and zero objects after aging the next orphan. The tagged row and the active table's upload survived. |
+| [Repository GC](../../../crates/crab-cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs) during a range read and upload, in memory and on RustFS | The writer lease blocked the first attempt. A renewed reader capture deferred deletion until the read finished byte-for-byte. After release, three sweeps removed one, one and zero objects. The fixture advances object ages between sweeps. The tagged row and the active table's upload survived. |
 
 The ten-host fixture uses distinct object keys sharing one immutable Parquet
 buffer in memory. Each task fetches and decodes its assigned columns. The
@@ -533,7 +533,8 @@ Unix worker CPU and 660 seconds per peer RPC. The owner renews a
 coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
 [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
-retains only 64 KiB per background result. The
+retains up to 4 MiB per background SQL result and 16 MiB per comparison.
+Each account has 24 slots per repository, including up to six favorites. The
 [UI client](../../../packages/ui/src/features/repository/table-query.ts)
 buffers the response.
 
@@ -601,6 +602,144 @@ against one hot table and independent tables. Inject a lost commit response,
 branch advance, permission change and process death after staging. Require
 one visible commit per successful operation, no lost updates, explicit
 conflicts, unchanged tagged reads and eventual cleanup of unreferenced files.
+
+### Concurrent append check
+
+Start a fresh [disposable demo server](iceberg-query.md#reproducing-the-integrated-check)
+and export its environment. Run from the repository root. This phase creates
+33 test tables on `dev` and writes 82 one-row appends after seeding them.
+It can leave unreferenced files from conflicting attempts in the test store.
+
+```sh
+CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" PYICEBERG_MAX_WORKERS=3 \
+  python3 crates/crab-server/tests/qualify_iceberg.py writers
+```
+
+The [writer check](../../../crates/crab-server/tests/qualify_iceberg.py)
+loads each writer's table before releasing a barrier. Waves of 1, 8 and 32
+clients append to the same table, then to independent tables on one branch.
+Each wave checks exact values, one snapshot per append, and the original
+snapshot's contents. Times include retries and exclude setup and verification.
+The test tables allow PyIceberg up to 32 commit retries on conflicts.
+Keep unknown publication outcomes separate from explicit conflicts.
+
+One run of this check on a single Mac used a debug Crab Server, RustFS and
+PyIceberg 0.12.0 with three internal workers on an isolated branch. All 82
+appends passed the row and snapshot checks. Retry counts are totals across
+each wave, taken from the PyIceberg conflict log.
+
+| Writers | Shared table | Shared retries | Independent tables | Independent retries |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.23 s | 0 | 2.74 s | 0 |
+| 8 | 48.64 s | 28 | 18.85 s | 0 |
+| 32 | 673.53 s | 489 | 75.43 s | 0 |
+
+One writer needed 31 retries. Across the two contended waves, PyIceberg
+reported 1,034 failed cleanup deletes. [Crab refuses client deletes](iceberg-tables.md#decisions)
+to protect retained Git history. This check did not verify reclamation of
+unreferenced files. Measure cleanup after the grace period and reduce
+conflicts before increasing writer concurrency. These single trials do
+not establish a production throughput target.
+
+After adding the [branch queue conflict check](iceberg-tables.md#commit-protocol),
+two runs on the in-memory demo server passed all six waves. In the second run
+a PyIceberg HTTP response hook counted 115 successful table updates including
+seeds, 66 early conflicts and 153 other conflicts. The early replies avoided
+writer lease acquisition and table metadata reads for 30% of the 219 retries.
+Clients still wrote manifests and retried.
+
+#### Compare coordinated producers
+
+Repeat the command on a fresh demo server with `coordinated-writers` in
+place of `writers`. It shares one [PyIceberg appender](iceberg-tables.md#concurrent-pyiceberg-appends)
+per table and sets commit retries to zero. Each returned snapshot ID must
+appear in the correct table's history. A separate 34th table checks a
+lost acknowledgement after publication, a rejected stale parent and an
+unresolved request that must block the next batch.
+
+Use `server-writers` on another fresh server to exercise the
+[server queue](../../../crates/crab-server/src/iceberg/append.rs).
+Each producer opens its own signed REST session and loads its table before
+the barrier. The clients have no shared appender. Each refreshes inside
+its turn and uses the ordinary Iceberg commit with retries disabled.
+
+Each run completed 82 appends on one shared Mac using PyIceberg 0.12.
+The RustFS pair used the same debug Crab Server binary with fresh storage
+per run. The in-memory pair used the HTTP demo fixture. Times below cover
+only the shared table. Each cell measures one wave, with other builds on
+the host. Repeat on the target provider before estimating cloud costs.
+
+| Storage | Producers | 1 | 8 | 32 | Conflict retries | Stored Avro files |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| RustFS | Independent handles | 2.61 s | 48.90 s | 496.04 s | 507 | 1,098 |
+| RustFS | One appender | 2.20 s | 18.99 s | 75.83 s | 0 | 84 |
+| RustFS | Independent sessions with server turns | 2.15 s | 17.40 s | 74.41 s | 0 | 84 |
+| Memory | Independent handles | 0.06 s | 8.11 s | 22.54 s | 226 | 536 |
+| Memory | One appender | 0.07 s | 0.63 s | 3.35 s | 0 | 84 |
+| Memory | Independent sessions with server turns | 0.13 s | 0.79 s | 4.74 s | 0 | 84 |
+
+On RustFS the 32 independent tables took 63.14 seconds with independent
+handles, 64.98 seconds with one appender per table and 63.81 seconds with
+server turns. All had zero conflicts. The benefit was specific to
+contention on the same table.
+
+In a separate RustFS trial, a producer acquired a turn and exited without
+releasing it. Four independent Python processes appended one row each
+with retries disabled. All four returned distinct snapshot IDs in 68.96
+seconds including the wait for expiry. Reading the table returned exactly
+the original row and the four new rows.
+
+The server-turn trial ran separately on the updated debug binary. Its 41
+shared-table appends added 41 acquire requests, 41 refreshes and 41 releases.
+Turn state stays in memory. The refresh can read table metadata, and release
+and acquisition both recheck repository access. Measure physical requests
+on the deployment before drawing conclusions about provider billing.
+
+The check paginates LIST under the shared table's metadata prefix once
+per trial, including abandoned files. The 42 snapshots needed one
+manifest and one manifest list each. On RustFS, coordinating producers
+avoided 1,014 extra Avro uploads and 1,014 rejected cleanup DELETE attempts.
+The appender adds one refresh on a lost reply or confirmed rejection
+and no extra catalog read on ordinary success. These counts
+exclude provider-internal requests and replication. Uncoordinated clients
+and other engines can still conflict.
+
+For a provider trial, point a disposable Crab Server at an isolated storage
+prefix. Reserve two fresh branches in its test repository. Give the Python
+client only the server's catalog and S3 gateway endpoints and a scoped Crab
+write key. Provider credentials stay with the server. For each branch,
+create the `qualification` namespace and call `writer_gate(catalog,
+coordinated=...)` with its PyIceberg catalog, using `False` on the first
+branch and `True` on the second. Record provider request counts and bytes
+by prefix alongside wave times. Retire the isolated test deployment after
+collecting the evidence.
+
+### Mixed traffic during compaction failover
+
+Use the same isolated RustFS, PyIceberg interpreter and server binary as
+the [coordinator loss check](iceberg-query.md). Run from the repository root.
+
+```sh
+cargo test --locked -p crab-server --lib \
+  server::peer_e2e_tests::iceberg::rustfs_iceberg_mixed_compaction_failover \
+  -- --ignored --exact --nocapture
+```
+
+The [two-replica test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+pins the original four rows with a Git tag. Two independent producers
+append while a reader scans that tag and the moving branch. The test kills
+the owner during the compacted Parquet PUT. After the peer takes over and
+rebuilds the compaction, the test kills that peer after the storage commit
+and before acknowledgement. Both recoveries use the normal maintenance
+lease. Clients switch endpoints after each kill.
+
+The local RustFS run sustained traffic for 381.8 seconds. A successful
+wave requires both writes and both reads. One wave completed before
+the first failure, 19 on the peer and 17 after the second failure.
+All 74 acknowledged appends survived exactly once. The final scan returned
+78 unique rows, the tag still returned four, and history contained one
+replacement snapshot and one completed maintenance run. This test permits
+transient request failures during handoff. It does not measure uptime.
 
 ## Evidence required before promotion
 

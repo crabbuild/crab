@@ -264,8 +264,8 @@ pub(super) async fn verify(
     let mut remaining = MAX_REFERENCES;
     let (mut receipt, mut history_prefix) =
         prefix::Prefix::open(repository, layout, &root, metadata, &cache).await?;
-    let mut files = std::mem::take(&mut history_prefix.files);
-    for (path, descriptor) in std::mem::take(&mut history_prefix.manifests) {
+    let (mut files, manifests) = history_prefix.take_inventory();
+    for (path, descriptor) in manifests {
         index.insert(
             path,
             VerifiedManifest {
@@ -361,6 +361,13 @@ pub(super) async fn verify(
             remaining = remaining
                 .checked_sub(references.claims.len() + references.vectors.len())
                 .ok_or_else(|| invalid(path, "Too many live Iceberg manifest entries"))?;
+            if receipt.is_some() {
+                let descriptors = metadata.snapshots.len() + index.len() + 1;
+                if !history_prefix.extend(path, descriptor, descriptors, &files, &references.files)
+                {
+                    receipt = None;
+                }
+            }
             for (location, length) in std::mem::take(&mut references.files) {
                 insert(&mut files, location, length)?;
             }
@@ -394,19 +401,7 @@ pub(super) async fn verify(
                 .await?;
         }
     }
-    if let Some(id) = receipt
-        && history_prefix.count < metadata.snapshots.len()
-        && files.len() + index.len() + history_prefix.count <= 16_384
-    {
-        history_prefix.manifests = index
-            .into_iter()
-            .map(|(path, m)| (path, m.descriptor))
-            .collect();
-        history_prefix.files = files.clone();
-        history_prefix.save(&cache, id, metadata).await;
-    } else {
-        drop(index);
-    }
+    drop(index);
     for statistics in metadata
         .statistics
         .iter()
@@ -429,7 +424,14 @@ pub(super) async fn verify(
     // Full reads and version-bound range responses prove the object size.
     // Keep the independent inventory check for other partial reads.
     files.retain(|location, _| !verified.size_checked(location));
-    inventory(repository, layout, metadata, &root, files).await
+    inventory(repository, layout, metadata, &root, files).await?;
+    // A failed inventory must leave the last complete receipt available.
+    if let Some(id) = receipt
+        && history_prefix.count < metadata.snapshots.len()
+    {
+        history_prefix.save(&cache, id, metadata).await;
+    }
+    Ok(())
 }
 
 async fn inventory(

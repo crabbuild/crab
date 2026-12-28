@@ -2258,6 +2258,7 @@ async fn exercise(case: Case) {
     );
     options.slots = 2;
     let host = application::RepositoryHost {
+        sql_work: tokio::sync::mpsc::channel(1).0,
         publications: Default::default(),
         executor: Some(Arc::new(Enrollment::load(&options).await.unwrap())),
         local: application::LocalOwner::new(application::OwnerNode {

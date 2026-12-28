@@ -1,5 +1,10 @@
 import { useContext, useId, useMemo, useRef, useState, useEffect } from "react";
-import { Columns3Icon, SaveIcon, SquareTerminalIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  Columns3Icon,
+  SaveIcon,
+  SquareTerminalIcon,
+} from "lucide-react";
 import {
   PlayIcon,
   PlusIcon,
@@ -8,9 +13,17 @@ import {
   GitCommitIcon,
   LinkIcon,
 } from "@primer/octicons-react";
-import { CopyButton } from "@/features/packages/copy-button";
 import { Button } from "@/components/ui/button";
+import { Disclosure } from "@/components/ui/collapsible";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { CopyButton } from "@/features/packages/copy-button";
 import { useMediaQuery } from "@/lib/media-query";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest } from "@/lib/api";
@@ -93,12 +106,17 @@ function size(bytes: number) {
 
 function Profile({ sql, bound }: Pick<Execution, "sql" | "bound">) {
   return (
-    <details className="border-b px-3 py-2 text-xs">
-      <summary className="cursor-pointer font-medium">
-        Query profile ·{" "}
-        {size(bound.reduce((sum, input) => sum + input.scan.read_bytes, 0))}{" "}
-        read from data and delete files
-      </summary>
+    <Disclosure
+      className="border-b px-3 py-2 text-xs"
+      summaryClassName="font-medium"
+      summary={
+        <span>
+          Query profile ·{" "}
+          {size(bound.reduce((sum, input) => sum + input.scan.read_bytes, 0))}{" "}
+          read from data and delete files
+        </span>
+      }
+    >
       <pre className="my-2 whitespace-pre-wrap break-all rounded-md bg-muted p-2">
         {sql}
       </pre>
@@ -129,7 +147,7 @@ function Profile({ sql, bound }: Pick<Execution, "sql" | "bound">) {
           </dl>
         </div>
       ))}
-    </details>
+    </Disclosure>
   );
 }
 
@@ -410,10 +428,11 @@ export default function ServerSQL(props: Props) {
                 ))}
             </div>
           ) : (
-            <details className="ml-auto max-sm:w-full open:w-full">
-              <summary className="w-fit cursor-pointer py-1 font-medium hover:underline">
-                Add a second table at this commit
-              </summary>
+            <Disclosure
+              className="ml-auto max-sm:w-full data-[state=open]:w-full"
+              summaryClassName="w-fit py-1 font-medium hover:underline"
+              summary="Add a second table at this commit"
+            >
               <form
                 className="mt-2 flex flex-wrap items-center gap-2"
                 onSubmit={(event) => {
@@ -442,12 +461,13 @@ export default function ServerSQL(props: Props) {
                   Add as other
                 </Button>
               </form>
-            </details>
+            </Disclosure>
           )}
         </div>
       </header>
       <div className="grid grid-cols-2 has-[details[open]]:grid-cols-1">
         <QueryHistory
+          csrf={csrf}
           repo={repo}
           commit={commit}
           inputs={inputs}
@@ -528,23 +548,35 @@ export default function ServerSQL(props: Props) {
               <PlusIcon />
             </Button>
           </div>
-          <select
-            hidden={!saved?.length}
-            className="ml-auto h-7 max-w-full rounded-md border border-input bg-background px-2 text-xs disabled:text-muted-foreground"
-            aria-label="Saved SQL"
-            value=""
-            disabled={tabs.length >= 8}
-            onChange={(e) => add(saved?.[Number(e.target.value)])}
-          >
-            <option value="" disabled>
-              Saved SQL ({saved?.length ?? 0})
-            </option>
-            {saved?.map((d, i) => (
-              <option value={i} key={d.name}>
-                {d.name}
-              </option>
-            ))}
-          </select>
+          {!!saved?.length && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="ml-auto"
+                  disabled={tabs.length >= 8}
+                >
+                  Saved SQL ({saved.length}){" "}
+                  <ChevronDownIcon data-icon="inline-end" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                className="max-w-[min(24rem,90vw)]"
+              >
+                {saved.map((d) => (
+                  <DropdownMenuItem
+                    key={d.name}
+                    onSelect={() => add(d)}
+                    className="wrap-anywhere"
+                  >
+                    {d.name}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
         <div
           id={schemaId}
@@ -621,7 +653,7 @@ export default function ServerSQL(props: Props) {
               {!busy && (
                 <Button
                   variant="outline"
-                  title="Run after leaving this page. Results up to 64 KiB are retained."
+                  title="Run after leaving this page. Results up to 4 MiB are retained."
                   disabled={!ready || !!running || !tab.sql.trim()}
                   onClick={() => void execute(true)}
                 >
@@ -692,7 +724,7 @@ export default function ServerSQL(props: Props) {
             </span>
             Saved queries stay in this browser.
           </p>
-          <label className="mt-2 flex w-fit cursor-pointer items-center gap-2 text-xs">
+          <Label className="mt-2 flex w-fit cursor-pointer items-center gap-2 text-xs">
             <Checkbox
               checked={recover}
               disabled={!!running}
@@ -709,7 +741,7 @@ export default function ServerSQL(props: Props) {
               }}
             />{" "}
             Keep SQL in my private server history
-          </label>
+          </Label>
           <p className="mt-1 text-xs text-muted-foreground">
             {recover
               ? "Includes literal values until this run leaves history."

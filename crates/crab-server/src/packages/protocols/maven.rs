@@ -434,6 +434,27 @@ fn select_checksum(
     }
 }
 
+pub(crate) fn validate_maven_upload(
+    package: &str,
+    filename: &str,
+) -> Result<(), crate::packages::PackageError> {
+    if !package.split_once(':').is_some_and(|(group, artifact)| {
+        group.split('.').all(|part| !part.is_empty())
+            && !matches!(artifact, "" | "." | "..")
+            && !artifact.contains(':')
+    }) {
+        return Err(crate::packages::PackageError::Invalid(
+            "use groupId:artifactId for Maven",
+        ));
+    }
+    if filename == "maven-metadata.xml" || split_checksum_suffix(filename).is_some() {
+        return Err(crate::packages::PackageError::Invalid(
+            "Maven metadata and checksums are generated automatically",
+        ));
+    }
+    Ok(())
+}
+
 fn split_checksum_suffix(path: &str) -> Option<(&str, &str)> {
     for ext in [".sha256", ".sha512", ".sha1", ".md5"] {
         if let Some(base) = path.strip_suffix(ext) {
