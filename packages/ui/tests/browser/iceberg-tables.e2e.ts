@@ -1727,7 +1727,11 @@ test("admins grant and revoke compute independently of membership", async ({
   expect(revision).toBe(2);
 });
 
-async function backgroundHistory(page: Page, cancelled = false) {
+async function backgroundHistory(
+  page: Page,
+  cancelled = false,
+  initial = "running",
+) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route("**/api/session", (route) =>
     route.fulfill({
@@ -1853,7 +1857,7 @@ async function backgroundHistory(page: Page, cancelled = false) {
       return route.fulfill({
         json: [
           counts.lists === 1
-            ? { ...run, state: "running", finished_ms: null, inputs: null }
+            ? { ...run, state: initial, finished_ms: null, inputs: null }
             : counts.lists === 2
               ? terminal
               : { ...run, state: "result_expired" },
@@ -1877,9 +1881,25 @@ async function backgroundHistory(page: Page, cancelled = false) {
   await expect(submit).toBeVisible();
   expect(counts.lists).toBe(0);
   await submit.click();
-  await expect(bench.getByText("running", { exact: true })).toBeVisible();
+  await expect(bench.getByText(initial, { exact: true })).toBeVisible();
   return { bench, counts };
 }
+
+test("background history allows queued cancellation before a worker starts", async ({
+  page,
+}) => {
+  const { bench, counts } = await backgroundHistory(page, true, "queued");
+  const cancel = bench.getByRole("button", { name: "Cancel run" });
+  await expect(bench.getByRole("button", { name: "View result" })).toHaveCount(
+    0,
+  );
+  await cancel.click();
+  await expect(bench.getByText(/Could not confirm cancellation/)).toBeVisible();
+  await cancel.click();
+  await expect(bench.getByText("cancelled", { exact: true })).toBeVisible();
+  expect(counts.submitted).toBe(1);
+  expect(counts.downloads).toBe(0);
+});
 
 test("background history separates pinned results and never polls while closed", async ({
   page,

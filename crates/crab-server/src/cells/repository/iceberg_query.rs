@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history, iceberg_wakes,
+    CLASS, Mutation, MutationResult, Read, Transaction, iceberg_history as history,
+    iceberg_queue as queue, iceberg_wakes,
 };
 use crate::{
     auth::Identity,
@@ -93,6 +94,19 @@ struct Work {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
+    Enqueue {
+        digest: String,
+        commit: String,
+        submission: history::Submission,
+        account: [u8; 32],
+    },
+    Admit,
+    ReserveOutput {
+        bytes: usize,
+    },
+    RemovedOutput {
+        run: Uuid,
+    },
     EditHistory {
         owner: String,
         favorite: Option<bool>,
@@ -140,6 +154,9 @@ pub(crate) struct Input {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Outcome {
+    Reserved(Uuid),
+    QueueFull,
+    OutputFull,
     Restart {
         scope: Restart,
         commit: String,
@@ -514,6 +531,19 @@ fn live(request: Uuid) -> String {
 // The caller has authorized the stable run ID in the same transaction.
 // Fence even a deferred lease, which cannot issue a normal owner release.
 pub(super) fn cancel(cx: &Transaction<'_>, run: &history::IcebergRun) -> Result<(Uuid, Outcome)> {
+    if run.state == history::State::Queued {
+        let attempt = Attempt {
+            request: run.request_id,
+            lease: run.id,
+        };
+        let ledger = cx
+            .document::<Ledger>(&queue::key(run.request_id))?
+            .ok_or(Error::Unavailable)?;
+        if !queue::remove(cx, attempt, true)? {
+            return Err(Error::Unavailable);
+        }
+        return Ok((run.id, reclaimed(ledger.reader, Vec::new())));
+    }
     let id = live(run.request_id);
     let ledger = cx.document::<Ledger>(&id)?.ok_or(Error::Unavailable)?;
     if ledger.binding.as_ref().and_then(|b| b.background) != Some(run.id) {
@@ -546,6 +576,37 @@ pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
         })
         .min()
         .map(|(_, id)| id))
+}
+
+pub(crate) struct Admission;
+
+impl Read for Admission {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 535;
+    type Input = (Uuid, String, [u8; 32]);
+    type Output = Outcome;
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (request, digest, account): Self::Input,
+    ) -> Result<Outcome> {
+        if let Some(old) = cx.document::<Binding>(&format!("{BINDINGS}{request}"))? {
+            return Ok(if old.expires <= cx.now_ms() {
+                Outcome::Expired
+            } else if old.digest == digest
+                && let Some(id) = old.background
+            {
+                Outcome::Existing(id)
+            } else {
+                Outcome::Conflict
+            });
+        }
+        Ok(if queue::full(cx, account)? {
+            Outcome::QueueFull
+        } else {
+            Outcome::Accepted
+        })
+    }
 }
 
 pub(crate) struct Reader;
@@ -660,6 +721,29 @@ struct Batch {
     prune: usize,
 }
 
+// Admission and takeover must apply the same eviction policy. Never evict
+// a recoverable attempt to accelerate a waiter.
+fn make_room(cx: &Transaction<'_>, active: &mut Vec<(String, Ledger)>) -> Result<bool> {
+    if active.len() < MAX_ACTIVE {
+        return Ok(true);
+    }
+    let Some((index, _)) = active
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, l))| l.available(cx.now_ms()))
+        .min_by_key(|(_, (_, l))| l.work.is_some())
+    else {
+        return Ok(false);
+    };
+    let (old, stale) = active.remove(index);
+    stale.clear_chunks(cx)?;
+    if let Some((id, _)) = stale.wake() {
+        iceberg_wakes::update(cx, id, None)?;
+    }
+    cx.delete_document(&old)?;
+    Ok(true)
+}
+
 fn claim(
     batch: &mut Batch,
     cx: &Transaction<'_>,
@@ -670,6 +754,31 @@ fn claim(
     let request = attempt.request;
     let pin = format!("{BINDINGS}{request}");
     let previous = cx.document::<Binding>(&pin)?;
+    let (action, waiting) = match action {
+        Action::Enqueue {
+            digest,
+            commit,
+            submission,
+            account,
+        } => {
+            if !submission.background
+                || submission.restart.is_none()
+                || submission.statement.is_none()
+                || submission.comparison.is_some()
+            {
+                return Err(Error::Invalid("Missing recoverable SQL input"));
+            }
+            (
+                Action::Begin {
+                    digest,
+                    commit: Some(commit),
+                    submission,
+                },
+                Some(account),
+            )
+        }
+        other => (other, None),
+    };
     let (action, submission) = if let Action::Begin {
         digest,
         commit,
@@ -715,21 +824,13 @@ fn claim(
     if !matches!(outcome, Outcome::Claimed(_) | Outcome::Resumed(_)) {
         return Ok(MutationResult::Rejected(outcome));
     }
-    if active.len() == MAX_ACTIVE {
-        let Some((index, _)) = active
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, l))| l.available(now))
-            .min_by_key(|(_, (_, l))| l.work.is_some())
-        else {
-            return Ok(MutationResult::Rejected(Outcome::Busy));
-        };
-        let (old, stale) = active.remove(index);
-        stale.clear_chunks(cx)?;
-        if let Some((id, _)) = stale.wake() {
-            iceberg_wakes::update(cx, id, None)?;
+    if let Some(account) = waiting {
+        let expires = ledger.binding.as_ref().ok_or(Error::Unavailable)?.expires;
+        if !queue::enqueue(cx, attempt, account, expires.min(now + queue::WAIT_MS))? {
+            return Ok(MutationResult::Rejected(Outcome::QueueFull));
         }
-        cx.delete_document(&old)?;
+    } else if !make_room(cx, &mut active)? {
+        return Ok(MutationResult::Rejected(Outcome::Busy));
     }
     let binding = ledger.binding.as_mut().ok_or(Error::Unavailable)?;
     if let Some(mut submission) = submission {
@@ -752,6 +853,7 @@ fn claim(
             cx,
             attempt,
             submission,
+            waiting.is_some(),
             binding.commit.clone(),
             ledger.local.as_ref().map_or(now, |job| job.deadline) + LEASE_MS,
         )?;
@@ -771,6 +873,11 @@ fn claim(
             batch.prune = 0;
         }
         cx.put_document(&pin, binding)?;
+    }
+    if waiting.is_some() {
+        ledger.active = Some((attempt, now));
+        cx.put_document(&queue::key(request), &ledger)?;
+        return Ok(MutationResult::Success(outcome));
     }
     if let Some((request, at)) = ledger.wake() {
         iceberg_wakes::update(cx, request, Some(at))?;
@@ -804,7 +911,10 @@ impl Mutation for Change {
         let mut outcomes = Vec::with_capacity(inputs.len());
         let mut accepted = false;
         for input in inputs {
-            let result = if matches!(input.action, Action::Claim { .. } | Action::Begin { .. }) {
+            let result = if matches!(
+                input.action,
+                Action::Claim { .. } | Action::Begin { .. } | Action::Enqueue { .. }
+            ) {
                 claim(&mut batch, cx, input.attempt, input.action)?
             } else {
                 batch.active = None;
@@ -834,6 +944,10 @@ fn change(
     history: &mut history::Page,
 ) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
+    if let Action::RemovedOutput { run } = action {
+        super::iceberg_outputs::acknowledge(cx, run, attempt.lease)?;
+        return Ok(MutationResult::Success(Outcome::Accepted));
+    }
     if let Action::EditHistory { owner, favorite } = action {
         return Ok(if history.edit(cx, owner, attempt.lease, favorite)? {
             MutationResult::Success(Outcome::Accepted)
@@ -842,11 +956,41 @@ fn change(
         });
     }
     let id = live(attempt.request);
-    let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
-        return Ok(MutationResult::Rejected(Outcome::Expired));
-    };
     let now = cx.now_ms();
-    if let Action::StageResult { start, blocks } = action {
+    let (mut ledger, action) = if matches!(action, Action::Admit) {
+        let Some(mut waiting) = cx.document::<Ledger>(&queue::key(attempt.request))? else {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        };
+        let mut active = cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?;
+        // Admit is sent individually. A failed promotion must roll back even
+        // when a batched sibling succeeds, so isolate the tentative eviction.
+        let admitted = cx.apply(|cx| {
+            Ok(
+                if make_room(cx, &mut active)? && queue::remove(cx, attempt, false)? {
+                    MutationResult::Success(())
+                } else {
+                    MutationResult::Rejected(())
+                },
+            )
+        })?;
+        if matches!(admitted, MutationResult::Rejected(())) {
+            return Ok(MutationResult::Rejected(Outcome::Busy));
+        }
+        let end = waiting.binding.as_ref().ok_or(Error::Unavailable)?.expires;
+        let job = waiting.local.as_mut().ok_or(Error::Unavailable)?;
+        job.deadline = end.min(now + crate::iceberg::scan_plan::BACKGROUND_SECONDS as i64 * 1000);
+        history.leave_queue(cx, attempt.lease, Some(job.deadline + LEASE_MS))?;
+        (waiting, Action::Resume)
+    } else {
+        let Some(ledger) = cx.document::<Ledger>(&id)? else {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        };
+        (ledger, action)
+    };
+    if matches!(
+        action,
+        Action::ReserveOutput { .. } | Action::StageResult { .. }
+    ) {
         if !matches!(ledger.active,Some((a,until)) if a==attempt && until>now) {
             return Ok(MutationResult::Rejected(Outcome::Expired));
         }
@@ -855,8 +999,19 @@ fn change(
             .as_ref()
             .and_then(|b| b.background)
             .ok_or(Error::Unavailable)?;
-        history.stage(cx, run, start, blocks)?;
-        return Ok(MutationResult::Success(Outcome::Accepted));
+        if let Action::StageResult { start, blocks } = action {
+            history.stage(cx, run, start, blocks)?;
+            return Ok(MutationResult::Success(Outcome::Accepted));
+        }
+        if let Action::ReserveOutput { bytes } = action {
+            return Ok(
+                if super::iceberg_outputs::reserve(cx, run, attempt.lease, bytes)? {
+                    MutationResult::Success(Outcome::Reserved(run))
+                } else {
+                    MutationResult::Rejected(Outcome::OutputFull)
+                },
+            );
+        }
     }
     let (action, completion) = if let Action::Finish { done, defer } = action {
         (
@@ -959,6 +1114,13 @@ fn change(
                 lease: background.unwrap_or(attempt.lease),
                 ..attempt
             };
+            if done
+                .object
+                .as_ref()
+                .is_some_and(|m| m.lease != attempt.lease || m.run != original.lease)
+            {
+                return Err(Error::Invalid("Wrong SQL output attempt"));
+            }
             history.finish(cx, original, done)?;
         }
         let next = if cleanup { None } else { ledger.wake() };

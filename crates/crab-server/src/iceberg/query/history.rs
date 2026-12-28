@@ -3,7 +3,7 @@ use crate::cells::repository::iceberg_history::{
     BLOCK, Completion, History, IcebergRun, MAX_BACKGROUND_BYTES, ResultBlocks, State as RunState,
     WINDOW,
 };
-use crate::cells::repository::iceberg_results::Stream;
+use crate::cells::repository::iceberg_outputs::{Manifest, Stored};
 use axum::extract::Query;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -29,30 +29,17 @@ pub(super) async fn stage(
     bytes: &[u8],
     cancel: &CancellationToken,
     comparison: bool,
-) -> Result<Vec<Stream>, CatalogError> {
-    if !comparison && bytes.len() > MAX_BACKGROUND_BYTES {
-        return Ok(Vec::new());
+) -> Result<Option<Manifest>, CatalogError> {
+    if !comparison {
+        if bytes.len() > MAX_BACKGROUND_BYTES {
+            return Ok(None);
+        }
+        return output::store(catalog, lease, bytes, cancel).await.map(Some);
     }
-    let mut encoded = if comparison {
-        Vec::new()
-    } else {
-        result_pages::pages(bytes.to_vec(), None).await?.0
-    };
-    let export = (bytes.len() > BLOCK).then_some(bytes);
-    let export_blocks = export.map_or(0, |b| b.len().div_ceil(BLOCK));
-    let page_blocks = encoded
-        .iter()
-        .map(|p| p.len().div_ceil(BLOCK))
-        .sum::<usize>();
-    // Repeated dictionaries can expand the pages beyond the staging budget.
-    // Keep the export and use the same on-demand reader as unindexed results.
-    if export_blocks + page_blocks > super::super::scan_plan::DIFF_BYTES.div_ceil(BLOCK) {
-        encoded.clear();
+    if bytes.len() <= BLOCK {
+        return Ok(None);
     }
-    let mut blocks = export
-        .into_iter()
-        .chain(encoded.iter().map(Vec::as_slice))
-        .flat_map(|stream| stream.chunks(BLOCK));
+    let mut blocks = bytes.chunks(BLOCK);
     let mut start = 0;
     loop {
         let window: Vec<_> = blocks
@@ -79,17 +66,10 @@ pub(super) async fn stage(
         .await?;
         start += count;
     }
-    let streams = encoded
-        .iter()
-        .map(|page| Stream {
-            bytes: page.len(),
-            digest: blake3::hash(page).to_hex().to_string(),
-        })
-        .collect();
     if start > 0 {
         authorize(catalog).await?;
     }
-    Ok(streams)
+    Ok(None)
 }
 
 pub(super) fn check_result(run: &IcebergRun) -> Result<(), CatalogError> {
@@ -104,12 +84,20 @@ pub(super) async fn load(
     repo: &Repository,
     key: &str,
     run: &IcebergRun,
-    ipc: Option<String>,
+    ipc: Option<Stored>,
 ) -> Result<Vec<u8>, CatalogError> {
     let missing = || CatalogError::NotFound("This result is no longer retained.".into());
     if run.state != RunState::Completed || !run.background {
         return Err(missing());
     }
+    let ipc = match ipc {
+        Some(Stored::Object(manifest)) if manifest.run == run.id => {
+            return output::fetch(server, repo, key, &manifest, 0).await;
+        }
+        Some(Stored::Object(_)) => return Err(busy()),
+        Some(Stored::Inline(bytes)) => Some(bytes),
+        None => None,
+    };
     let mut bytes = Vec::with_capacity(run.result_bytes);
     if run.result_bytes <= BLOCK {
         STANDARD
@@ -139,7 +127,7 @@ pub(super) fn completion(
     background: bool,
     cancelled: bool,
     comparison: bool,
-    pages: Vec<Stream>,
+    object: Option<Manifest>,
 ) -> Completion {
     if let Ok((_, inputs, bytes)) = result
         && !cancelled
@@ -152,7 +140,7 @@ pub(super) fn completion(
                     MAX_BACKGROUND_BYTES
                 };
         return Completion {
-            pages: if large { Vec::new() } else { pages },
+            object,
             state: if large {
                 RunState::ResultTooLarge
             } else {
@@ -160,7 +148,8 @@ pub(super) fn completion(
             },
             inputs: Some(inputs.clone()),
             result_bytes: bytes.len(),
-            ipc: (background && !large && bytes.len() <= BLOCK).then(|| STANDARD.encode(bytes)),
+            ipc: (comparison && background && !large && bytes.len() <= BLOCK)
+                .then(|| STANDARD.encode(bytes)),
         };
     }
     Completion {
@@ -172,7 +161,7 @@ pub(super) fn completion(
         inputs: None,
         result_bytes: 0,
         ipc: None,
-        pages: Vec::new(),
+        object: None,
     }
 }
 

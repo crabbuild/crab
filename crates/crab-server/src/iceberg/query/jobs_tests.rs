@@ -70,7 +70,7 @@ async fn background_cancellation_fences_publication_and_keeps_a_completed_result
         let finish = || Action::Finish {
             defer: false,
             done: Completion {
-                pages: Vec::new(),
+                object: None,
                 state: RunState::Completed,
                 inputs: Some("[]".into()),
                 result_bytes: 1,

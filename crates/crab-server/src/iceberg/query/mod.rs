@@ -7,6 +7,8 @@ mod explain;
 pub(super) mod history;
 pub(super) mod jobs;
 pub(super) mod monitor;
+mod output;
+mod queued;
 mod quota;
 mod result_pages;
 pub(super) mod retention;
@@ -234,6 +236,15 @@ async fn submit(
         request: request.request_id,
         lease: Uuid::now_v7(),
     };
+    if background && recover && comparison.is_none() {
+        let catalog = Catalog {
+            server,
+            repository,
+            principal,
+            reference,
+        };
+        return queued::submit(catalog, lease, *account.as_bytes(), submission, digest).await;
+    }
     let ticket = server
         .iceberg
         .coordinators
@@ -383,12 +394,12 @@ async fn submit(
         let result = async {
             // Preserve a distributed job on transient storage or capacity
             // failures. Explicit disconnects still discard the attempt.
-            let mut pages = Vec::new();
+            let mut object = None;
             let result = match result {
                 Ok(output) if background => {
                     async {
                         authorize(&catalog).await?;
-                        pages = history::stage(
+                        object = history::stage(
                             &catalog,
                             lease,
                             &output.2,
@@ -411,7 +422,7 @@ async fn submit(
                 background,
                 cancel.is_cancelled(),
                 comparison.is_some(),
-                pages,
+                object,
             );
             let input = Input {
                 attempt: lease,
@@ -473,14 +484,18 @@ async fn submit(
         .receives
         .spawn(async move { quota::run(&host, reservation, work).await });
     if background && let Ok(id) = accepted.await {
-        return Ok((
-            axum::http::StatusCode::ACCEPTED,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({"id":id})),
-        )
-            .into_response());
+        return Ok(acknowledgement(id));
     }
     task.await.map_err(|_| busy())?
+}
+
+fn acknowledgement(id: Uuid) -> Response {
+    (
+        axum::http::StatusCode::ACCEPTED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"id":id})),
+    )
+        .into_response()
 }
 
 pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
@@ -584,6 +599,8 @@ pub(super) async fn change(
 fn accepted(outcome: Outcome) -> Result<Outcome, CatalogError> {
     match outcome {
         Outcome::Busy => Err(busy()),
+        Outcome::QueueFull => Err(CatalogError::QuotaExceeded),
+        Outcome::OutputFull => Err(CatalogError::Worker(WorkerFailure::ResourceLimit)),
         Outcome::Conflict => Err(CatalogError::CommitFailed(
             "Query ID already bound to different inputs".into(),
         )),
@@ -717,8 +734,8 @@ pub(crate) async fn dispatch(
                 let Some(repo) = server.repositories.by_id(wake.repository) else { continue };
                 // Coalesce duplicate jobs without blocking a later expired
                 // lease in the same repository behind a long recovery.
-                let requests: Vec<_> = wake.requests.into_iter().filter(|&id| active.insert((repo.id, id))).collect();
-                if requests.is_empty() {
+                let requests: Vec<_> = wake.work.requests.into_iter().filter(|&id| active.insert((repo.id, id))).collect();
+                if requests.is_empty() && wake.work.cleanup.is_empty() && wake.work.queued.is_empty() {
                     continue;
                 }
                 let server = &server;
@@ -726,7 +743,11 @@ pub(crate) async fn dispatch(
                     // Delivery can outlive the owner. A successful lookup
                     // still needs a fenced Resume for each expired lease.
                     if matches!(server.local_repository_owner(&repo).await, Ok(true)) {
-                        join_all(requests.iter().map(|&id| recover(server, &repo, id))).await;
+                        tokio::join!(
+                            join_all(requests.iter().map(|&id| recover(server, &repo, id))),
+                            output::cleanup(server, &repo, wake.work.cleanup),
+                            join_all(wake.work.queued.into_iter().map(|entry| queued::start(server, &repo, entry.attempt, entry.account, None)))
+                        );
                     }
                     (repo.id, requests)
                 });
@@ -771,9 +792,21 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
     ) {
         return;
     }
+    execute_attempt(server, repo, lease, outcome, cancel, false).await;
+}
+
+async fn execute_attempt(
+    server: &Arc<Server>,
+    repo: &Arc<Repository>,
+    lease: Attempt,
+    outcome: Outcome,
+    cancel: CancellationToken,
+    reserved: bool,
+) {
+    let request = lease.request;
     let recovery = server.metrics.start_sql(SqlPhase::Recovery);
     let background = !matches!(outcome, Outcome::Resumed(_));
-    let mut pages = Vec::new();
+    let mut object = None;
     let result = async {
         let (catalog, request, resume, deadline) = match outcome {
             Outcome::Restart {
@@ -815,7 +848,7 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
             organization: repo.organization,
             attempt: lease.lease,
         };
-        quota::run(server, reservation, async {
+        let execution = async {
             if request.background {
                 retention::renew(&catalog, lease).await?;
             }
@@ -823,11 +856,15 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
             let output = run(&catalog, reader, &request, &cancel, deadline, lease, resume).await?;
             authorize(&catalog).await?;
             if background {
-                pages = history::stage(&catalog, lease, &output.2, &cancel, false).await?;
+                object = history::stage(&catalog, lease, &output.2, &cancel, false).await?;
             }
             Ok(Some(output))
-        })
-        .await
+        };
+        if reserved {
+            execution.await
+        } else {
+            quota::run(server, reservation, execution).await
+        }
     }
     .await;
     let result = match result {
@@ -838,7 +875,7 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
     let action = match &result {
         Err(CatalogError::Unavailable(_) | CatalogError::QuotaExceeded) => Action::Defer,
         _ if background => Action::Finish {
-            done: history::completion(&result, true, false, false, pages),
+            done: history::completion(&result, true, false, false, object),
             defer: false,
         },
         Ok(_) => Action::Seal,

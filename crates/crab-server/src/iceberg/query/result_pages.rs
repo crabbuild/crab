@@ -3,6 +3,7 @@ use super::history::load;
 use super::*;
 use crate::cells::repository::{
     iceberg_history::{BLOCK, IcebergRun},
+    iceberg_outputs::Stored,
     iceberg_results::Fetch,
 };
 use base64::{
@@ -99,7 +100,7 @@ pub(super) async fn load_page(
     repo: &Repository,
     owner: &str,
     run: &IcebergRun,
-    ipc: Option<String>,
+    ipc: Option<Stored>,
     token: &str,
 ) -> Result<(Vec<u8>, Option<String>), CatalogError> {
     // The winning run ID is immutable, even across coordinator replacement.
@@ -118,33 +119,48 @@ pub(super) async fn load_page(
         }
         raw[0]
     };
-    let mut data = Vec::new();
-    let mut offset = 0;
-    let more = loop {
-        let chunk =
-            super::read::<Fetch>(server, repo, (owner.to_owned(), run.id, page, offset)).await?;
-        let Some(chunk) = chunk else {
-            history::check_result(run)?;
-            if offset != 0 {
-                return Err(busy());
+    let (data, more) = if let Some(Stored::Object(manifest)) = &ipc
+        && manifest.streams.len() > 1
+    {
+        if manifest.run != run.id {
+            return Err(busy());
+        }
+        let ordinal = usize::from(page) + 1;
+        let data = output::fetch(server, repo, owner, manifest, ordinal).await?;
+        (data, ordinal + 1 < manifest.streams.len())
+    } else {
+        let mut data = Vec::new();
+        let mut offset = 0;
+        let more = loop {
+            let chunk =
+                super::read::<Fetch>(server, repo, (owner.to_owned(), run.id, page, offset))
+                    .await?;
+            let Some(chunk) = chunk else {
+                history::check_result(run)?;
+                if offset != 0 {
+                    return Err(busy());
+                }
+                // Single-page results share the existing export. Older exports
+                // have no index, so split those from their sealed bytes on demand.
+                let export = load(server, repo, owner, run, ipc).await?;
+                let (mut split, more) = pages(export, Some(usize::from(page))).await?;
+                data = split.pop().ok_or_else(invalid_page)?;
+                break more;
+            };
+            offset += chunk.blocks.len();
+            for block in chunk.blocks {
+                STANDARD.decode_vec(block, &mut data).map_err(|_| busy())?;
             }
-            // Single-page results share the existing export. Older exports
-            // have no index, so split those from their sealed bytes on demand.
-            let export = load(server, repo, owner, run, ipc).await?;
-            let (mut split, more) = pages(export, Some(usize::from(page))).await?;
-            data = split.pop().ok_or_else(invalid_page)?;
-            break more;
+            if offset == chunk.bytes.div_ceil(BLOCK) {
+                if data.len() != chunk.bytes
+                    || blake3::hash(&data).to_hex().as_str() != chunk.digest
+                {
+                    return Err(busy());
+                }
+                break chunk.more;
+            }
         };
-        offset += chunk.blocks.len();
-        for block in chunk.blocks {
-            STANDARD.decode_vec(block, &mut data).map_err(|_| busy())?;
-        }
-        if offset == chunk.bytes.div_ceil(BLOCK) {
-            if data.len() != chunk.bytes || blake3::hash(&data).to_hex().as_str() != chunk.digest {
-                return Err(busy());
-            }
-            break chunk.more;
-        }
+        (data, more)
     };
     let next = more.then(|| {
         let mut token = vec![page + 1];

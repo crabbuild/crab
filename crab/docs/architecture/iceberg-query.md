@@ -52,6 +52,7 @@ cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-igno
   iceberg::query::admission::tests iceberg::scheduler::tests \
   sql_phase_duration_includes_failed_attempts \
   fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+  durable_sql_queue_runs_the_pinned_commit_after_capacity_returns \
   arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
   repository_alarm_recovers_sql_after_restart_without_maintenance \
   issue_transfer_alarm_publishes_the_reserved_number_after_restart \
@@ -168,6 +169,22 @@ Append `?background=true` to the SQL query POST. HTTP 202 returns `{"id":"…"}`
 once the Repository Cell commits a run ID and Git binding together.
 Accepted work continues after the HTTP client leaves.
 
+With `recover=true`, the [submission handler](../../../crates/crab-server/src/iceberg/query/queued.rs)
+persists the statement, exact Git capture and queue entry before reserving
+execution capacity. The [queue](../../../crates/crab-server/src/cells/repository/iceberg_queue.rs)
+holds eight waiting jobs per repository and two per account in that
+repository. Each saved request is limited to 64 KiB. Full queues return
+HTTP 429. An identical retry can recover its ID even when the queue is full.
+
+The server tries dispatch immediately. The Repository alarm retries the
+oldest waiter per account every ten seconds. A waiter holds no worker,
+bulk read permit or fleet execution reservation. Admission checks those
+limits before moving the job into the four active slots. The queue deadline
+is the earlier of two minutes and request expiry. This leaves time to renew
+the five-minute Git capture. An expired waiter becomes `interrupted`.
+A delayed alarm cannot start an expired waiter. Requests without saved SQL
+and comparisons keep their original admission path.
+
 If the admission response is lost, the browser looks up the request UUID
 in private history up to three times. These metadata reads omit statements
 and do not read table objects or submit more work. They apply to both
@@ -184,7 +201,7 @@ result has already rotated out. Start a new request for a fresh execution.
   execution status and successful input profiles. SQL text stays out of
   the default response. Distributed checkpoints can contain the original request.
 - GET `/api/repos/{owner}/{name}/tables/queries/{id}` returns one background
-  receipt without SQL or Arrow bytes. While the state is `running`, wait
+  receipt without SQL or Arrow bytes. While the state is `queued` or `running`, wait
   at least two seconds between checks, as indicated by `Retry-After`.
 - DELETE the same job URL to cancel. Supply the browser session, origin,
   CSRF token and repository UUID as for submission. The Cell records
@@ -203,18 +220,20 @@ result has already rotated out. Start a new request for a fresh execution.
   A digest alone cannot recover old SQL.
 - GET the same URL with `?result=<id>` for one completed background Arrow
   stream with the original commit and input headers. Both reads recheck
-  compute and repository access. An inaccessible or rotated result returns
+  compute and repository access. An inaccessible or deleted result returns
   404 to an otherwise authorized reader. Removing compute blocks both reads.
 - Background queries retain up to 4 MiB of Arrow IPC. Use PUT on the history
   URL with `?result=<id>&favorite=true` or `false` to change a favorite.
   DELETE with `?result=<id>` removes one finished run and its stored data.
-  Foreground output stays ephemeral. An admission evicts the oldest inactive
-  non-favorite entry and deletes its result atomically when full.
+  Foreground output stays ephemeral. Rollover removes the oldest inactive
+  non-favorite entry from recent history. Keep the returned run ID to
+  fetch its SQL status, pages or export after rollover. Archived SQL runs
+  still support explicit deletion. Favorite changes require a recent entry.
 - Completed background SQL and comparison bytes expire 24 hours after
   completion, even for favorites. The retained receipt then reports
   `result_expired`. The owner gets HTTP 410 with reason `RESULT_EXPIRED`
-  for a page or export. Other accounts still see 404. Deletion or rotation
-  can remove data earlier.
+  for a page or export. Other accounts still see 404. Explicit deletion
+  ends access earlier. Comparisons also expire on history rollover.
 - Ordinary receipts and opted-in statements expire seven days after completion
   or interruption. A favorite keeps its receipt and saved statement until
   deletion or removal from favorites. Removing a favorite after seven days
@@ -244,7 +263,7 @@ result has already rotated out. Start a new request for a fresh execution.
 Cancellation signals the local coordinator after the Cell commits. Peers
 check authority at checkpoints and on the 30-second lease check. A
 `cancelled` receipt fences publication while worker cleanup can still be
-in progress. A status check reads one metadata page, plus one on a miss.
+in progress. Status checks probe the archived receipt first, then recent history.
 Neither job route reads table files or result bytes. Cancellation removes
 inline shuffle chunks in the transaction and attempts one DELETE per
 recorded external spill, at most 16 for the map stage. The staging sweeper
@@ -253,8 +272,11 @@ without starting a polling loop.
 
 ### Storage and coordination cost
 
-A short local query uses two Repository mutations and two Directory
-mutations. A running coordinator renews its Directory reservation every
+A short foreground query uses two Repository mutations and two Directory
+mutations. Recoverable background SQL adds an admission lookup, enqueue,
+promotion and initial claim renewal. Waiting requires at most twelve scheduled
+retry turns per job under normal clock progression. A failed fleet reservation
+uses one Directory command. Empty queues do not poll. A running coordinator renews its Directory reservation every
 30 seconds. A background heartbeat reads the reader revision and updates
 the job lease. An opted-in background run adds a private Git capture
 beside its process-local reader. Budget one descriptor PUT, one conditional
@@ -271,29 +293,41 @@ write splits any shared history into private pages without changing run IDs.
 Statement recovery stores a separate document per opted-in run (up to
 64 KiB each). Only explicit statement lists read these, at most 24 per call.
 
-Results up to 72 KiB fit one document. Larger results use 72 KiB blocks,
-eight per staging command or read. A 4 MiB SQL export alone needs eight staging
-commands and 57 blocks. A 16 MiB comparison needs 29 commands and 228
-blocks. Only the current lease can stage. Completion publishes the receipt
-after all blocks arrive. Rollover and deletion remove the blocks in the
-receipt transaction. An interrupted upload becomes eligible for cleanup
-at its receipt's interruption deadline. Budget at most 384 MiB raw result data per
-account and repository if every entry holds a maximum comparison, about
-512 MiB base64 before journal, backup and replica overhead.
+New background SQL results use [private objects](../../../crates/crab-server/src/iceberg/query/output.rs)
+outside table files and Git. The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_outputs.rs)
+charges at least 1 MiB per object before upload to bound the number of small
+results. The repository budget is 1 GiB across
+live, incomplete and pending-delete SQL objects. A single export remains
+limited to 4 MiB. Each attempt writes one unique object containing the export
+and, for multi-page results, independently encrypted 1,000-row Arrow streams.
+If the combined size exceeds 16 MiB the server splits the export on demand.
+The terminal lease transaction publishes the manifest with lengths and
+digests. Retain the same authentication state key across replicas and restarts.
+Key replacement makes previous encrypted results unreadable.
 
+| Operation | Direct result storage budget before retries |
+| --- | --- |
+| Publish | One conditional PUT and up to one verification GET, up to 16 MiB each |
+| Read an export or indexed page | One range GET, stream length plus 40 bytes. Zero HEAD and LIST |
+| Unindexed page | One range GET for the export, up to 4 MiB plus 40 bytes |
+| Delete | One logical DELETE per object, retried after a minute if unconfirmed |
 
-For [indexed Arrow pages](../../../crates/crab-server/src/cells/repository/iceberg_results.rs),
-the coordinator writes an independent IPC stream for each group of 1,000
-rows after the export. Completion seals a separate digest and length
-manifest in the same transaction. Each page starts at a block boundary.
-A 9,501-row integer result takes two export blocks plus ten page blocks,
-two staging commands and one block per page read. Reading every page
-uses no table GET or HEAD requests. Previous and next page actions each
-make one HTTP request and reuse the sealed result.
-Single-page results reuse the export. For results without an index, the
-server can split the original export at read time. This costs up to
-eight additional Cell reads per page. Both representations share the
-228-block limit and deletion path.
+A 9,501-row integer result has ten pages. The native test checks one PUT,
+twelve result GETs for an export, ten pages and one repeat, and zero source
+data GETs or HEADs during reads. At 100 full 4 MiB exports with similarly
+sized page indexes, allow about 800 MiB plus encoding overhead. At the
+repository ceiling a writer cannot reserve more bytes until cleanup succeeds.
+
+The shared alarm dispatches up to four object deletions per turn. An unsealed
+upload becomes eligible after 15 minutes. Expiry and explicit deletion remove
+the manifest before provider deletion. Lost replies and unavailable providers
+leave the charge and deletion retry in the Cell. A missing object confirms
+removal. Bucket version retention can retain older versions separately.
+
+Comparisons retain up to 16 MiB in the Cell. Up to 72 KiB fits one document,
+otherwise staging uses eight 72 KiB blocks per command, at most 228 blocks.
+Pre-upgrade SQL blocks and [page indexes](../../../crates/crab-server/src/cells/repository/iceberg_results.rs)
+remain readable for their existing retention window.
 
 The [history owner](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
 indexes the next cleanup deadline per run in the Repository Cell. The shared
@@ -420,15 +454,15 @@ on the deployment and compaction schedule.
   2 GiB admits one worker, 4 GiB admits three and 8 GiB admits four.
   On multi-slot hosts background execution and recovery share a quota of
   one fewer slot. A single-slot host shares its worker across classes.
-  Each replica admits up to eight coordinators including waiters. The
+  The immediate path admits up to eight coordinators per replica including waiters. The
   [Directory Cell](../../../crates/crab-server/src/cells/directory/sql_quota.rs)
   limits the fleet to two concurrent coordinators per account and three
   per organization across repositories. Reservations cover foreground,
   background, explain, comparison and recovery work. Peer tasks use local
   slots under their coordinator. A reservation expires after 90 seconds.
   A failed renewal stops work early. Quota rejection returns HTTP 429,
-  `QUOTA_EXCEEDED` and `Retry-After`. Accepted
-  contenders have 12 seconds total to wait for coordination pressure
+  `QUOTA_EXCEEDED` and `Retry-After`. Recoverable queued SQL waits for fleet
+  quota within its queue deadline. Immediate contenders have 12 seconds total to wait for coordination pressure
   to clear and acquire a worker and a bulk read permit. Bulk read
   admission can wait up to two seconds within this window. Queue
   saturation, shutdown and timeouts can return HTTP 503. The replica limits do
@@ -1167,6 +1201,11 @@ processes passed in 269.15 seconds including both fixed waits.
 An earlier attempt alongside a storage benchmark timed out creating the
 namespace, before fault injection. Failure recovery under simultaneous
 storage saturation remains unqualified.
+
+Before each failure, the gate also submits recoverable background SQL,
+waits for completion and reads the private Arrow export. After takeover,
+the survivor must return identical bytes and the original Git commit for
+that run ID. This checks shared result storage and the shared state key.
 
 The test suspended the coordinator's Parquet GET, killed the process and
 withheld client retries for 115 seconds. The second server recovered the

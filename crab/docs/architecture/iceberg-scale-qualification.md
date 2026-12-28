@@ -534,7 +534,10 @@ coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
 [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
 retains up to 4 MiB per background SQL result and 16 MiB per comparison.
-Each account has 24 slots per repository, including up to six favorites.
+Each account has 24 recent slots per repository, including up to six favorites.
+Completed SQL exports remain accessible by ID after rollover. Recoverable SQL
+can wait up to two minutes in a durable queue of eight jobs per repository,
+with at most two waiting per account.
 Results expire within 24 hours. Ordinary history expires after seven days.
 The [UI client](../../../packages/ui/src/features/repository/table-query.ts)
 buffers one Arrow page at a time unless the user requests all rows.

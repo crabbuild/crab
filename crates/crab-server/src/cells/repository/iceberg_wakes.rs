@@ -17,6 +17,8 @@ pub(super) fn deadline(cx: &Transaction<'_>) -> Result<Option<i64>> {
     Ok(jobs
         .into_iter()
         .chain(super::iceberg_history::deadline(cx)?)
+        .chain(super::iceberg_outputs::deadline(cx)?)
+        .chain(super::iceberg_queue::deadline(cx)?)
         .min())
 }
 
@@ -40,28 +42,46 @@ pub(super) fn update(cx: &Transaction<'_>, request: Uuid, at: Option<i64>) -> Re
     schedule(cx)
 }
 
-pub(in crate::cells) fn take_due(cx: &Transaction<'_>) -> Result<Vec<Uuid>> {
+#[derive(Default)]
+pub(crate) struct Work {
+    pub requests: Vec<Uuid>,
+    pub cleanup: Vec<(Uuid, Uuid)>,
+    pub queued: Vec<super::iceberg_queue::Entry>,
+}
+
+impl Work {
+    pub(in crate::cells) fn empty(&self) -> bool {
+        self.requests.is_empty() && self.cleanup.is_empty() && self.queued.is_empty()
+    }
+}
+
+pub(in crate::cells) fn take_due(cx: &Transaction<'_>) -> Result<Work> {
     super::iceberg_history::expire(cx)?;
-    let Some(mut deadlines) = cx.document::<Deadlines>(KEY)? else {
-        return Ok(Vec::new());
+    let mut work = Work {
+        cleanup: super::iceberg_outputs::take_due(cx)?,
+        queued: super::iceberg_queue::take_due(cx)?,
+        ..Work::default()
     };
-    let mut ready = Vec::new();
+    let Some(mut deadlines) = cx.document::<Deadlines>(KEY)? else {
+        return Ok(work);
+    };
+
     for (&request, at) in &mut deadlines {
         if *at <= cx.now_ms() {
-            ready.push(request);
+            work.requests.push(request);
             *at = cx.now_ms().saturating_add(RETRY_MS);
         }
     }
-    if !ready.is_empty() {
+    if !work.requests.is_empty() {
         // The host can disappear between the alarm and the lease claim.
         // Persist the retry before handing off any work.
         cx.put_document(KEY, &deadlines)?;
         schedule(cx)?;
     }
-    Ok(ready)
+    Ok(work)
 }
 
 pub(crate) struct Wake {
     pub repository: Uuid,
-    pub requests: Vec<Uuid>,
+    pub work: Work,
 }

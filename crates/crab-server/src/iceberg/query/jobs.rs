@@ -82,7 +82,7 @@ pub(in crate::iceberg) async fn handle(
     if method == Method::DELETE {
         catalog.audit("cancel_query", None, run.state == RunState::Cancelled);
     }
-    let running = run.state == RunState::Running;
+    let running = run.active();
     let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(run)).into_response();
     if running {
         response.headers_mut().insert(

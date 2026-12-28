@@ -573,7 +573,9 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   expires after seven days or earlier on rotation. A favorite keeps the
   receipt and any saved SQL until you remove it. **Delete run** removes a
   finished receipt, its saved SQL and retained results.
-  **Cancel run** stops a running background query. If completion wins,
+  Saved background SQL can wait in the queue for up to two minutes.
+  SQL result IDs remain usable through the API after history rotation.
+  **Cancel run** stops a queued or running background query. If completion wins,
   the result stays available. Refresh history after a failed cancellation
   to check the winning state before retrying.
   **Reopen** copies a retained statement into a fresh tab. For a different

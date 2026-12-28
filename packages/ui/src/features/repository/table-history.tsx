@@ -216,9 +216,10 @@ export function QueryHistory({
       {open && (
         <>
           <p className="my-2 text-muted-foreground">
-            Private to you · Up to 24 runs for 7 days. Keep up to 6 favorite
-            entries longer. Background results expire after 24 hours, including
-            favorites. Reopen creates a new tab without running SQL.
+            Private to you · 24 recent runs. SQL result links survive rollover
+            for up to 24 hours. History expires after 7 days. Keep up to 6
+            favorite entries longer. Background results expire after 24 hours,
+            including favorites. Reopen creates a new tab without running SQL.
           </p>
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <Input
@@ -380,20 +381,21 @@ export function QueryHistory({
                           {run.finished_ms !== null && (
                             <span>{run.finished_ms - run.started_ms} ms</span>
                           )}
-                          {run.background && run.state === "running" && (
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              className="ml-auto"
-                              disabled={!!cancelling}
-                              onClick={() => void cancelRun(run.id)}
-                            >
-                              {cancelling === run.id
-                                ? "Cancelling…"
-                                : "Cancel run"}
-                            </Button>
-                          )}
-                          {run.state !== "running" && (
+                          {run.background &&
+                            ["queued", "running"].includes(run.state) && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                className="ml-auto"
+                                disabled={!!cancelling}
+                                onClick={() => void cancelRun(run.id)}
+                              >
+                                {cancelling === run.id
+                                  ? "Cancelling…"
+                                  : "Cancel run"}
+                              </Button>
+                            )}
+                          {!["queued", "running"].includes(run.state) && (
                             <div className="ml-auto flex items-center gap-1">
                               <Button
                                 variant="ghost"
