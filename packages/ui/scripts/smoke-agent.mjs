@@ -43,7 +43,8 @@ try {
   await page.goto("/auth/login?return_to=%2Fteam%2Fprivate");
   const investigate = process.argv[3] === "failure";
   const recover = process.argv[3] === "recover";
-  const fromIssue = process.argv[3] === "issue";
+  const large = process.argv[3] === "large";
+  const fromIssue = process.argv[3] === "issue" || large;
   const comparison = process.argv[3] === "comparison";
   if (comparison) {
     await page.goto("/team/private/pull/1");
@@ -481,13 +482,14 @@ try {
     const reviewed = [];
     if (fromIssue) {
       page.off("response", captureReview);
-      expect(reviewPages).toHaveLength(2);
+      expect(reviewPages).toHaveLength(large ? 3 : 2);
       const url = new URL(reviewPages[0].url());
       const revision = url.searchParams.get("revision");
       expect(revision).toBeTruthy();
       const unpinned = await context.request.get(url.pathname);
       expect(unpinned.status()).toBe(409);
       let digest;
+      let original;
       for (const response of reviewPages) {
         const query = new URL(response.url()).searchParams;
         expect(query.get("revision")).toBe(revision);
@@ -497,7 +499,23 @@ try {
         expect(part.file_count).toBe(3);
         digest ??= part.digest;
         expect(part.digest).toBe(digest);
-        reviewed.push(...part.files);
+        if (part.partial_file) {
+          expect(large).toBe(true);
+          expect(part.files).toEqual([]);
+          const file = part.partial_file;
+          expect(file.path).toBe("asset");
+          if (query.get("after") === "true") {
+            expect(file.before).toBeNull();
+            expect(file.expected_blob).toBe(original.expected_blob);
+            reviewed.push({ ...original, after: file.after });
+          } else {
+            expect(file.after).toBeNull();
+            original = file;
+          }
+        } else {
+          expect(query.has("after")).toBe(false);
+          reviewed.push(...part.files);
+        }
       }
       expect(reviewed.map((file) => file.path)).toEqual([
         "asset",
@@ -515,15 +533,26 @@ try {
       await expect(
         page.getByRole("heading", { name: /discarded\.md/ }),
       ).toHaveCount(0);
-      const tail = '> "✓"\r\n'.repeat(640);
+      const line = '> "✓"\r\n';
+      const tail = line.repeat(large ? 1500 : 640);
+      expect(reviewed[0].before).toBe(
+        "first\nneedle and thread\nlast\n" + tail,
+      );
+      if (large)
+        expect(Buffer.byteLength(JSON.stringify(reviewed[0]))).toBeGreaterThan(
+          32768,
+        );
       for (const [path, expected] of [
         ["asset", "first\nrepaired\nlast\n" + tail],
-        ["notes.md", "fixed\n" + tail],
+        ["notes.md", "fixed\n" + line.repeat(large ? 160 : 640)],
       ]) {
         const file = page
           .getByRole("heading", { name: "Edit " + path })
           .locator("..");
         await file.getByText("Exact contents").click();
+        await expect(file.locator("details pre").first()).toHaveText(
+          JSON.stringify(reviewed.find((item) => item.path === path).before),
+        );
         await expect(file.locator("details pre").last()).toHaveText(
           JSON.stringify(expected),
         );

@@ -34,6 +34,7 @@ pub(crate) struct AgentChanges {
     current_head: Option<String>,
     file_count: usize,
     files: Vec<AgentFile>,
+    partial_file: Option<AgentFile>,
     proposal: Option<Proposal>,
     request_id: Option<Uuid>,
     commit: Option<String>,
@@ -46,6 +47,8 @@ pub(super) struct ReviewPage {
     revision: Option<usize>,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    after: bool,
 }
 
 impl Writer<'_> {
@@ -94,31 +97,59 @@ impl Writer<'_> {
         ))?)
         .to_string();
         let file_count = workspace.files.len();
-        let range = if let Some(page) = page {
+        let (range, split, after) = if let Some(page) = page {
             let pages = workspace.review_pages().ok_or(Error::Conflict)?;
             // An unpinned reader expects a complete diff. Never let it
             // mistake a prefix for the full set of changes.
-            if page.revision.is_none() && pages.len() > 1 {
+            let group = pages
+                .iter()
+                .find(|p| p.range.start == page.offset)
+                .ok_or(Error::Conflict)?;
+            if (page.revision.is_none() && (pages.len() > 1 || group.split))
+                || (page.after && !group.split)
+            {
                 return Err(Error::Conflict);
             }
-            pages
-                .into_iter()
-                .find(|r| r.start == page.offset)
-                .ok_or(Error::Conflict)?
+            (group.range.clone(), group.split, page.after)
         } else {
-            0..file_count
+            (0..file_count, false, false)
         };
         let mut files = Vec::with_capacity(range.len());
-        if !range.is_empty() {
+        let mut partial_file = None;
+        let permit = (!range.is_empty())
+            .then(|| crate::api::read_admission::acquire_bulk(self.server))
+            .transpose()
+            .map_err(|_| Error::CellUnavailable)?;
+        if permit.is_some()
+            && self
+                .repo
+                .ref_oid(&crate::git::agent_root(id))
+                .await?
+                .as_ref()
+                != Some(&source.head)
+        {
+            return Err(Error::Conflict);
+        }
+        if after {
+            // This side is entirely in the restored manifest. The first page
+            // and publication independently verify the original against Git.
+            let (path, file) = workspace
+                .files
+                .into_iter()
+                .nth(range.start)
+                .ok_or(Error::Conflict)?;
+            partial_file = Some(AgentFile {
+                path,
+                expected_blob: file.base.oid,
+                mode: file.base.mode,
+                before: None,
+                after: file.text,
+            });
+        } else if !range.is_empty() {
             let server = self.server;
             let repo = &self.repo;
-            let _permit = crate::api::read_admission::acquire_bulk(server)
-                .map_err(|_| Error::CellUnavailable)?;
             let cancel = server.cancellation.child_token();
             let _guard = cancel.clone().drop_guard();
-            if repo.ref_oid(&crate::git::agent_root(id)).await?.as_ref() != Some(&source.head) {
-                return Err(Error::Conflict);
-            }
             let git = repo
                 .open_current(server, Default::default(), &cancel)
                 .await?;
@@ -142,13 +173,18 @@ impl Writer<'_> {
                     if original.base != file.base {
                         return Ok(false);
                     }
-                    files.push(AgentFile {
+                    let change = AgentFile {
                         path,
                         expected_blob: file.base.oid,
                         mode: file.base.mode,
                         before: original.text,
-                        after: file.text,
-                    });
+                        after: if split { None } else { file.text },
+                    };
+                    if split {
+                        partial_file = Some(change);
+                    } else {
+                        files.push(change);
+                    }
                 }
                 Ok(true)
             }
@@ -157,6 +193,7 @@ impl Writer<'_> {
                 return Err(Error::Conflict);
             }
         }
+        drop(permit);
         let current_head = self.repo.ref_oid(&source.branch).await?;
         let completed = log.status() == "completed";
         let approved = log.approval;
@@ -179,6 +216,7 @@ impl Writer<'_> {
             current_head,
             file_count,
             files,
+            partial_file,
             proposal: workspace.proposal.filter(|_| completed),
             request_id: approved.as_ref().map(|a| a.request_id),
             commit: approved.as_ref().and_then(|a| a.commit.clone()),

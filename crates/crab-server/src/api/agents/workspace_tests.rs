@@ -222,7 +222,7 @@ fn base() -> BTreeMap<String, Base> {
 #[test]
 fn review_pages_keep_escaped_files_whole_and_bound_the_guest_overlay() {
     let mut saved = Workspace::default();
-    assert!(saved.review_pages().unwrap()[0].is_empty());
+    assert!(saved.review_pages().unwrap()[0].range.is_empty());
     for name in ["a", "b", "c"] {
         let edit = Edit {
             path: name.into(),
@@ -241,11 +241,25 @@ fn review_pages_keep_escaped_files_whole_and_bound_the_guest_overlay() {
             .apply(&[edit], &BTreeMap::from([(name.into(), base)]))
             .unwrap();
     }
-    assert_eq!(saved.review_pages().unwrap(), [0..1, 1..2, 2..3]);
+    assert_eq!(
+        saved.review_pages().unwrap(),
+        [0..1, 1..2, 2..3].map(|range| ReviewGroup {
+            range,
+            split: false
+        })
+    );
     let mut extra = saved.files["a"].clone();
     extra.base.encoded_bytes = 19000;
     let mut oversized = Workspace::default();
     oversized.files.insert("a".into(), extra);
+    assert_eq!(
+        oversized.review_pages().unwrap(),
+        [ReviewGroup {
+            range: 0..1,
+            split: true
+        }]
+    );
+    oversized.files.get_mut("a").unwrap().base.encoded_bytes = 24 * 1024;
     assert!(oversized.review_pages().is_none());
 
     let edit = serde_json::from_value(json!({
@@ -262,7 +276,7 @@ fn review_pages_keep_escaped_files_whole_and_bound_the_guest_overlay() {
 #[test]
 fn replacement_rechecks_the_expanded_file() {
     for (original, replacement) in [
-        ("x".repeat(8191) + "!", "!!"),
+        ("x".repeat(FILE_BYTES - 1) + "!", "!!"),
         ("password=!".into(), "example-only"),
     ] {
         let edit = replace(&original, "!", replacement);

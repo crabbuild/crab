@@ -23,26 +23,57 @@ export async function loadChanges(
   const url = new URL(address, window.location.origin);
   const result = await request<AgentChanges>(address, ...args);
   const first = result.data;
-  const files = [...first.files];
+  const files: AgentFile[] = [];
   const count = first.file_count;
   if (
     String(first.revision) !== url.searchParams.get("revision") ||
     !Number.isSafeInteger(count) ||
     count < 0 ||
-    count > 24 ||
-    (!files.length && count)
+    count > 24
   )
     throw new Error("Invalid change summary.");
-  while (files.length < count) {
+  let page = first;
+  let original: AgentFile | undefined;
+  for (;;) {
+    // Never render a partial file as an addition or deletion. Only a
+    // matching second response can advance the complete-file offset.
+    const part = page.partial_file;
+    if (part) {
+      if (page.files.length || !part.expected_blob || files.length >= count)
+        throw new Error("Invalid partial change.");
+      if (original) {
+        if (
+          part.path !== original.path ||
+          part.expected_blob !== original.expected_blob ||
+          part.mode !== original.mode ||
+          part.before !== null ||
+          typeof part.after !== "string"
+        )
+          throw new Error("The file changed while loading.");
+        files.push({ ...original, after: part.after });
+        original = undefined;
+      } else {
+        if (typeof part.before !== "string" || part.after !== null)
+          throw new Error("Missing original file.");
+        original = part;
+      }
+    } else {
+      if (original || (!page.files.length && count))
+        throw new Error("Incomplete change list.");
+      files.push(...page.files);
+    }
+    if (files.length >= count) break;
     url.searchParams.set("offset", String(files.length));
+    if (original) url.searchParams.set("after", "true");
+    else url.searchParams.delete("after");
     const { data } = await request<AgentChanges>(
       url.pathname + url.search,
       ...args,
     );
     if (
-      !data.files.length ||
       data.file_count !== count ||
       data.revision !== first.revision ||
+      data.workspace_revision !== first.workspace_revision ||
       data.digest !== first.digest ||
       data.current_head !== first.current_head ||
       data.request_id !== first.request_id ||
@@ -50,14 +81,14 @@ export async function loadChanges(
       data.pull !== first.pull
     )
       throw new Error("The review changed while loading.");
-    files.push(...data.files);
+    page = data;
   }
   if (
     files.length !== count ||
     new Set(files.map((f) => f.path)).size !== count
   )
     throw new Error("Incomplete change list.");
-  return { ...result, data: { ...first, files } };
+  return { ...result, data: { ...first, files, partial_file: null } };
 }
 
 function Change({ file }: { file: AgentFile }) {

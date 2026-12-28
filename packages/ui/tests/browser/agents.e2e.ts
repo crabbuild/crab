@@ -1532,6 +1532,72 @@ test("only a complete review at one revision can enable publication", async ({
   ).toHaveCount(0);
 });
 
+test("a split edit needs both versions of the same file before review", async ({
+  page,
+}) => {
+  const { head } = await previewSession(page);
+  const approve = page.getByLabel(/I reviewed/);
+  await expect(approve).toBeVisible();
+  const mutations = [
+    { path: "another.ts" },
+    { mode: 33261 },
+    { expected_blob: "b".repeat(40) },
+    { after: null },
+  ];
+  let attempt = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/changes"),
+    async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      const after = query.get("after") === "true";
+      expect(query.get("revision")).toBe("5");
+      expect(Number(query.get("offset"))).toBe(0);
+      await route.fulfill({
+        json: {
+          revision: 5,
+          workspace_revision: 2,
+          digest: "same",
+          branch: "agents/fixture",
+          current_head: head,
+          proposal: {
+            revision: 2,
+            message: "Update",
+            title: "Update",
+            body: "",
+          },
+          file_count: 1,
+          files: [],
+          partial_file: {
+            path: "example.ts",
+            mode: 33188,
+            expected_blob: "a".repeat(40),
+            before: after ? null : "original",
+            after: after ? "corrected" : null,
+            ...(after ? mutations[attempt++] : {}),
+          },
+        },
+      });
+    },
+  );
+  await page.reload();
+  const file = page.getByRole("heading", { name: /example\.ts/ });
+  for (let i = 0; i < mutations.length; i++) {
+    await expect(
+      page.getByText(/Could not load the saved changes/),
+    ).toBeVisible();
+    await expect(approve).toHaveCount(0);
+    await expect(file).toHaveCount(0);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+  }
+  await expect(approve).toBeVisible();
+  await expect(file).toContainText("Edit example.ts");
+  await page.getByText("Exact contents", { exact: true }).click();
+  await expect(file.locator("..").locator("details pre")).toHaveText([
+    '"original"',
+    '"corrected"',
+  ]);
+});
+
 test("mobile review separates command refusals, capacity, timeouts and unknown exits", async ({
   page,
 }) => {

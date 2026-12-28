@@ -69,7 +69,7 @@ pub(super) fn schemas(source: &Source, commands: bool) -> Vec<Value> {
         tools.extend([
             schema("list_files","List workspace paths recursively. Use an empty directory for root. Pass next as cursor with the same directory for more, even after an empty page. Restart after edits.",
                 json!({"directory":string,"cursor":{"type":"integer","minimum":1}}),json!(["directory"])),
-            schema("read_workspace","Read an editable text file and its version. Missing files have version absent.",json!({"path":string}),json!(["path"])),
+            schema("read_workspace","Read an editable text file (up to 20 KiB) and its version. Missing files have version absent.",json!({"path":string}),json!(["path"])),
             schema("edit_files",
                 "Atomic edits, one per path. Use expected from read_workspace. To change part of a file, read it at this revision, set find to an exact unique substring, text to its replacement and delete=false. Omit find to replace the whole file. To delete a file omit find, set delete=true and text empty.",
                 json!({"revision":version,"edits":{"type":"array","minItems":1,"maxItems":8,

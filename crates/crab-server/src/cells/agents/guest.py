@@ -78,7 +78,7 @@ def checkout(commit, files):
         if edit["text"] is None:
             require(name in entries)
         else:
-            require(len(edit["text"].encode()) <= 8192 and "\0" not in edit["text"])
+            require(len(edit["text"].encode()) <= 20 * 1024 and "\0" not in edit["text"])
 
     # All writes finish before any links are created or untrusted code starts.
     links = []

@@ -2140,15 +2140,27 @@ async fn pi_embedded_browser_implements_the_previewed_issue_and_links_the_draft(
     browser_publication("issue").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_assembles_large_edits_before_approval() {
+    browser_publication("large").await;
+}
+
 async fn browser_publication(mode: &str) {
     let (h, _file, task, cleanup, store) = develop_fixture(false).await;
     let repo = h.server.repositories.values()[0].clone();
-    let head = if mode == "issue" {
-        // The overlay fits a single guest command. Reviewing both versions
-        // of both files exceeds one HTTP page after JSON escaping.
-        let tail = "> \"✓\"\r\n".repeat(640);
+    let issue = matches!(mode, "issue" | "large");
+    let head = if issue {
+        // Both overlays fit a command. In the large case even the first
+        // pair alone exceeds one HTTP response after JSON escaping.
+        let line = "> \"✓\"\r\n";
+        let (tail, notes) = if mode == "large" {
+            (line.repeat(1500), line.repeat(160))
+        } else {
+            (line.repeat(640), line.repeat(640))
+        };
         let asset = format!("first\nneedle and thread\nlast\n{tail}");
-        let notes = format!("pending\n{tail}");
+        let notes = format!("pending\n{notes}");
         let history = git::history_with_entries(&[
             ("asset", 0o100644, asset.as_bytes()),
             ("notes.md", 0o100644, notes.as_bytes()),
@@ -2167,9 +2179,9 @@ async fn browser_publication(mode: &str) {
     let passed = browser(&h, mode).await;
     let requests = store.request_count();
     let bytes = store.response_bytes();
-    if mode == "issue" {
+    if issue {
         eprintln!(
-            "Paginated issue review fixture {requests} requests, {:?}, {} PUT, {} COPY, {} multipart starts, {bytes} bytes",
+            "Paginated {mode} review fixture {requests} requests, {:?}, {} PUT, {} COPY, {} multipart starts, {bytes} bytes",
             store.counts(),
             store.put_requests(),
             store.copy_requests(),
@@ -2181,7 +2193,7 @@ async fn browser_publication(mode: &str) {
     cleanup.await.unwrap().unwrap();
     task.abort();
     assert!(passed);
-    if mode == "issue" {
+    if issue {
         assert!(requests <= 4096 && bytes <= 16 << 20);
     }
     assert_eq!(view.refs()["refs/heads/main"], head);
@@ -2225,6 +2237,7 @@ async fn pi_develop_publishes_only_the_reviewed_manifest_and_retires_the_pin() {
     for query in [
         format!("revision={}", revision - 1),
         format!("revision={revision}&offset=1"),
+        format!("revision={revision}&after=true"),
     ] {
         let response = h
             .http

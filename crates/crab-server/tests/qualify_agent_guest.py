@@ -78,6 +78,9 @@ def main():
             return output
 
         run("./test", {}, 7)
+        large = "x" * (20 * 1024)
+        run('test "$(wc -c <large)" = 20480', {"large": edit(None, large)}, 0)
+        run("exit 0", {"large": edit(None, large + "x")}, 125)
         generated = run("echo repaired >src/answer; echo new >generated; echo unselected >temp",
                         {}, 0, outputs=["src/answer", "generated"])
         assert generated["files"] == {

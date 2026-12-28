@@ -167,8 +167,12 @@ fn supported(path: &str) -> bool {
     })
 }
 
+// Leave room in the 24 KiB guest overlay for metadata and JSON escaping.
+// Keep the guest's per-file check in sync.
+const FILE_BYTES: usize = 20 * 1024;
+
 fn ordinary(text: &str) -> bool {
-    text.len() <= 8192
+    text.len() <= FILE_BYTES
         && !text.contains('\0')
         && disclosure::text(text)
         && matches!(
@@ -329,6 +333,12 @@ fn listing_page<'a>(
         page["listing_after"] = json!(STANDARD.encode(path));
     }
     page
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct ReviewGroup {
+    pub range: std::ops::Range<usize>,
+    pub split: bool,
 }
 
 impl Workspace {
@@ -512,10 +522,9 @@ impl Workspace {
         Ok(self)
     }
 
-    // Plan whole-file pages from acknowledged sizes before opening Git.
-    // Reserve 8 KiB per response for the proposal and publication metadata.
-    // At most 48 KiB packed greedily into 24 KiB pages needs at most three.
-    pub(super) fn review_pages(&self) -> Option<Vec<std::ops::Range<usize>>> {
+    // Reserve 8 KiB for proposal and publication metadata. Plan from the
+    // acknowledged sizes so a replacement page never needs to read Git.
+    pub(super) fn review_pages(&self) -> Option<Vec<ReviewGroup>> {
         const PAGE: usize = 24 * 1024;
         let mut pages = Vec::new();
         let mut start = 0;
@@ -523,20 +532,47 @@ impl Workspace {
         let mut total = 0;
         for (index, (path, file)) in self.files.iter().enumerate() {
             // Count escaped values plus the JSON keys and delimiters of AgentFile.
-            let values = (path, &file.base.oid, file.base.mode, &file.text);
-            let bytes = serde_json::to_vec(&values).ok()?.len() + file.base.encoded_bytes + 64;
+            let values = (path, &file.base.oid, file.base.mode);
+            let header = serde_json::to_vec(&values).ok()?.len() + 65;
+            let before = file.base.encoded_bytes;
+            let after = serde_json::to_vec(&file.text).ok()?.len();
+            let bytes = header + before + after;
             total += bytes;
-            if bytes > PAGE || total > 2 * PAGE {
+            if total > 2 * PAGE {
                 return None;
             }
-            if used + bytes > PAGE {
-                pages.push(start..index);
+            if used > 0 && used + bytes > PAGE {
+                pages.push(ReviewGroup {
+                    range: start..index,
+                    split: false,
+                });
                 start = index;
                 used = 0;
             }
-            used += bytes;
+            if bytes > PAGE {
+                // A split always has two real texts. Never turn a missing
+                // side into an apparent addition or deletion.
+                if file.base.oid.is_none()
+                    || file.text.is_none()
+                    || header + before.max(after) + 5 > PAGE
+                {
+                    return None;
+                }
+                pages.push(ReviewGroup {
+                    range: index..index + 1,
+                    split: true,
+                });
+                start = index + 1;
+            } else {
+                used += bytes;
+            }
         }
-        pages.push(start..self.files.len());
+        if used > 0 || pages.is_empty() {
+            pages.push(ReviewGroup {
+                range: start..self.files.len(),
+                split: false,
+            });
+        }
         Some(pages)
     }
 
