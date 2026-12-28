@@ -1,24 +1,54 @@
 import { useState } from "react";
+import {
+  CalendarClockIcon,
+  CheckCircle2Icon,
+  ChevronDownIcon,
+  CircleAlertIcon,
+  Clock3Icon,
+  GitBranchIcon,
+  RefreshCwIcon,
+  Settings2Icon,
+} from "lucide-react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { CopyButton } from "@/features/packages/copy-button";
 import { endpoint, useRequest, type Refs, type Repository } from "@/lib/api";
-import type { IcebergMaintenanceView, IcebergRetention } from "@/lib/contracts";
+import type {
+  IcebergMaintenanceView,
+  IcebergMaintenanceResult,
+} from "@/lib/contracts";
+import { formatCount } from "@/lib/format";
 
-export function TableMaintenance({
-  repo,
-  csrf,
-  refs,
-}: {
-  repo: Repository;
-  csrf: string;
-  refs: Refs;
-}) {
+type Props = { repo: Repository; csrf: string; refs: Refs };
+function branchName(reference: string | null) {
+  return reference?.replace(/^refs\/heads\//, "") ?? "Repository default";
+}
+function policy(status: IcebergMaintenanceView) {
+  return JSON.stringify([
+    status.reference,
+    status.compact,
+    status.retention?.min_snapshots,
+    status.retention?.max_snapshot_age_hours,
+  ]);
+}
+
+export function TableMaintenance(props: Props) {
+  const { repo, refs } = props;
   const [open, setOpen] = useState(false);
-  const path = endpoint(repo, "tables/maintenance");
   const state = useRequest<IcebergMaintenanceView>(
-    open ? path : null,
+    open ? endpoint(repo, "tables/maintenance") : null,
     repo.id,
     undefined,
     {
@@ -29,247 +59,442 @@ export function TableMaintenance({
       },
     },
   );
+  return (
+    <details
+      className="group/maintenance min-w-0 rounded-lg border text-sm"
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary className="flex cursor-pointer list-none items-center gap-2 p-3 font-medium [&::-webkit-details-marker]:hidden">
+        <CalendarClockIcon className="size-4 text-muted-foreground" />
+        Table maintenance
+        <ChevronDownIcon className="ml-auto size-4 text-muted-foreground group-open/maintenance:rotate-180" />
+      </summary>
+      <Result state={state} timingLabel="Table maintenance">
+        {(status) => {
+          const enabled = !!status.retention || status.compact;
+          const running = status.running_since_ms !== null;
+          const due = status.due_ms !== null && status.due_ms <= Date.now();
+          return (
+            <div className="min-w-0 space-y-4 px-3 pb-3">
+              <section
+                aria-label="Schedule"
+                className="space-y-3 rounded-lg bg-muted/60 p-3 sm:p-4"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge
+                    variant={
+                      running
+                        ? "info"
+                        : due
+                          ? "warning"
+                          : enabled
+                            ? "success"
+                            : "secondary"
+                    }
+                  >
+                    {running
+                      ? "Running"
+                      : due
+                        ? "Due"
+                        : enabled
+                          ? "Daily"
+                          : "Off"}
+                  </Badge>
+                  <span role="status" className="mr-auto font-medium">
+                    {status.running_since_ms !== null
+                      ? `Running since ${new Date(status.running_since_ms).toLocaleString()}`
+                      : status.due_ms === null
+                        ? "Scheduled maintenance is off."
+                        : due
+                          ? "Maintenance is due."
+                          : `Next run ${new Date(status.due_ms).toLocaleString()}`}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      aria-label="Refresh maintenance"
+                      title="Refresh maintenance"
+                      onClick={state.retry}
+                    >
+                      <RefreshCwIcon />
+                    </Button>
+                    {repo.can_admin && !repo.archived && (
+                      <Schedule
+                        {...props}
+                        status={status}
+                        refresh={state.retry}
+                      />
+                    )}
+                  </div>
+                </div>
+                {enabled && (
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t pt-3 text-xs text-muted-foreground">
+                    <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                      <GitBranchIcon className="size-3.5 shrink-0" />
+                      {branchName(status.reference ?? refs.head?.name ?? null)}
+                      {!status.reference && refs.head && " (default)"}
+                    </span>
+                    {status.compact && <span>Compact small Parquet files</span>}
+                    {status.retention && (
+                      <span>
+                        Keep at least{" "}
+                        {formatCount(
+                          status.retention.min_snapshots,
+                          "snapshot",
+                        )}{" "}
+                        and all snapshots from the last{" "}
+                        {formatCount(
+                          status.retention.max_snapshot_age_hours,
+                          "hour",
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {running && (
+                  <p className="text-xs text-muted-foreground">
+                    {enabled
+                      ? "The active run keeps its original settings."
+                      : "Future runs are off. The active run will finish."}
+                  </p>
+                )}
+              </section>
+              <RunHistory runs={status.history} />
+            </div>
+          );
+        }}
+      </Result>
+    </details>
+  );
+}
+
+function RunHistory({ runs }: { runs: IcebergMaintenanceResult[] }) {
+  const [failed, setFailed] = useState(false);
+  const failures = runs.filter((run) => run.error !== null);
+  const shown = failed ? failures : runs;
+  return (
+    <section aria-label="Recent runs">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="m-0 flex items-center gap-2 text-sm font-semibold">
+          Recent runs <Badge variant="secondary">{runs.length}</Badge>
+        </h3>
+        {(!!failures.length || failed) && (
+          <Button
+            variant={failed ? "secondary" : "ghost"}
+            size="sm"
+            aria-pressed={failed}
+            onClick={() => setFailed(!failed)}
+          >
+            <CircleAlertIcon />
+            Failed ({failures.length})
+          </Button>
+        )}
+      </div>
+      {shown.length ? (
+        <ul className="divide-y rounded-lg border">
+          {shown.map((run) => {
+            const seconds = Math.max(
+              0,
+              Math.round((run.finished_ms - run.started_ms) / 1000),
+            );
+            const duration =
+              seconds >= 60
+                ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+                : `${seconds}s`;
+            return (
+              <li
+                key={run.id}
+                className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-3 py-2.5 sm:grid-cols-[7rem_minmax(0,1fr)_auto_auto]"
+              >
+                {run.error !== null ? (
+                  <Badge variant="destructive">
+                    <CircleAlertIcon />
+                    Failed
+                  </Badge>
+                ) : (
+                  <Badge variant="success">
+                    <CheckCircle2Icon />
+                    Completed
+                  </Badge>
+                )}
+                <div className="col-span-full min-w-0 space-y-1 sm:col-span-1">
+                  <div className="font-medium">{branchName(run.reference)}</div>
+                  <p
+                    className={
+                      run.error !== null
+                        ? "m-0 text-destructive"
+                        : "m-0 text-muted-foreground"
+                    }
+                  >
+                    {run.error ??
+                      [
+                        run.expired_snapshots !== null &&
+                          formatCount(run.expired_snapshots, "snapshot") +
+                            " expired",
+                        run.compacted_files !== null &&
+                          formatCount(run.compacted_files, "input file") +
+                            " compacted",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                  </p>
+                </div>
+                <div className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground sm:col-span-1">
+                  <time dateTime={new Date(run.finished_ms).toISOString()}>
+                    {new Date(run.finished_ms).toLocaleString()}
+                  </time>
+                  <span className="flex items-center gap-1 tabular-nums">
+                    <Clock3Icon className="size-3.5" />
+                    {duration}
+                  </span>
+                </div>
+                <CopyButton
+                  className="max-sm:col-start-2 max-sm:row-start-1"
+                  label="Copy run ID"
+                  size="icon-sm"
+                  variant="ghost"
+                  value={run.id}
+                />
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="rounded-lg border border-dashed p-4 text-center text-muted-foreground">
+          {failed ? "No failed runs." : "No completed runs."}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function Schedule({
+  status,
+  refresh,
+  repo,
+  refs,
+  csrf,
+}: Props & { status: IcebergMaintenanceView; refresh: () => void }) {
+  const [draft, setDraft] = useState<string>();
   const mutation = useMutation(csrf, repo);
-  const [minimum, setMinimum] = useState<string>();
-  const [hours, setHours] = useState<string>();
-  const [branch, setBranch] = useState<string>();
-  const [compact, setCompact] = useState<boolean>();
-  const [expire, setExpire] = useState<boolean>();
   const branches = refs.refs.filter((ref) =>
     ref.name.startsWith("refs/heads/"),
   );
-
-  async function configure(
-    retention: IcebergRetention | null,
-    reference: string | null = null,
-    compact = false,
-  ) {
-    const updated = await mutation.run<IcebergMaintenanceView>(path, "PUT", {
-      retention,
-      reference,
-      compact,
-    });
-    if (updated) {
-      state.retry();
-      setMinimum(undefined);
-      setHours(undefined);
-      setBranch(undefined);
-      setCompact(undefined);
-      setExpire(undefined);
+  const changed = draft && draft !== policy(status);
+  const [branch, setBranch] = useState("");
+  const [compact, setCompact] = useState(false);
+  const [expire, setExpire] = useState(false);
+  const [minimum, setMinimum] = useState("");
+  const [hours, setHours] = useState("");
+  const enabled = compact || expire;
+  const previous = status.compact || !!status.retention;
+  const missing = branch && !branches.some((ref) => ref.name === branch);
+  const next = {
+    reference: enabled && branch ? branch : null,
+    compact,
+    retention: expire
+      ? {
+          min_snapshots: Number(minimum),
+          max_snapshot_age_hours: Number(hours),
+        }
+      : null,
+  };
+  function edit() {
+    mutation.reset();
+    setDraft(policy(status));
+    setBranch(status.reference ?? "");
+    setCompact(status.compact);
+    setExpire(!!status.retention);
+    setMinimum(String(status.retention?.min_snapshots ?? 1));
+    setHours(String(status.retention?.max_snapshot_age_hours ?? 120));
+  }
+  async function save() {
+    if (changed || mutation.pending) return;
+    const result = await mutation.run<IcebergMaintenanceView>(
+      endpoint(repo, "tables/maintenance"),
+      "PUT",
+      next,
+    );
+    if (result) {
+      setDraft(undefined);
+      refresh();
     }
   }
-
   return (
-    <details
-      className="min-w-0 rounded-lg border p-3 text-sm open:space-y-3"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+    <Dialog
+      open={!!draft}
+      onOpenChange={(visible) => {
+        if (!mutation.pending) {
+          if (visible) edit();
+          else setDraft(undefined);
+        }
+      }}
     >
-      <summary className="cursor-pointer font-medium">
-        Table maintenance
-      </summary>
-
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-base font-semibold">Schedule</h2>
-        <Button variant="outline" size="sm" onClick={state.retry}>
-          Refresh
+      <DialogTrigger asChild>
+        <Button variant="outline">
+          <Settings2Icon />
+          {previous ? "Edit schedule" : "Set schedule"}
         </Button>
-      </div>
-      <Result state={state} timingLabel="Table maintenance">
-        {(status) => (
-          <div className="space-y-3 text-sm">
-            <p role="status">
-              {status.running_since_ms !== null
-                ? `Running since ${new Date(status.running_since_ms).toLocaleString()}`
-                : status.due_ms === null
-                  ? "Scheduled maintenance is off."
-                  : status.due_ms <= Date.now()
-                    ? "Maintenance is due."
-                    : `Next run ${new Date(status.due_ms).toLocaleString()}`}
-            </p>
-            {repo.can_admin && !repo.archived ? (
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void configure(
-                    (expire ?? Boolean(status.retention))
-                      ? {
-                          min_snapshots: Number(
-                            minimum ?? status.retention?.min_snapshots ?? 1,
-                          ),
-                          max_snapshot_age_hours: Number(
-                            hours ??
-                              status.retention?.max_snapshot_age_hours ??
-                              120,
-                          ),
-                        }
-                      : null,
-                    (expire ?? Boolean(status.retention)) ||
-                      (compact ?? status.compact)
-                      ? (branch ?? status.reference) || null
-                      : null,
-                    compact ?? status.compact,
-                  );
-                }}
-                className="space-y-2"
+      </DialogTrigger>
+      <DialogContent
+        showCloseButton={!mutation.pending}
+        className="max-h-[92dvh] grid-cols-1 gap-4 overflow-auto sm:max-w-lg sm:p-6"
+      >
+        <DialogHeader>
+          <DialogTitle className="pr-6 text-lg font-semibold">
+            Maintenance schedule
+          </DialogTitle>
+          <DialogDescription className="m-0">
+            Runs daily on one branch. Changes take effect immediately unless a
+            run is active.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          className="min-w-0 space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <fieldset disabled={mutation.pending} className="min-w-0 space-y-4">
+            <label className="block space-y-1.5 font-medium">
+              <span>Branch</span>
+              <select
+                className="block h-9 w-full rounded-md border border-input bg-background px-2 font-normal"
+                value={branch}
+                onChange={(e) => setBranch(e.currentTarget.value)}
               >
-                <p className="text-muted-foreground">
-                  Runs daily on the selected branch and follows its protection
-                  rules. Older Git revisions keep their table files.
-                </p>
-                <div className="flex flex-wrap gap-x-5 gap-y-2">
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={expire ?? Boolean(status.retention)}
-                      onChange={(event) =>
-                        setExpire(event.currentTarget.checked)
-                      }
-                    />
-                    Expire snapshots
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={compact ?? status.compact}
-                      onChange={(event) =>
-                        setCompact(event.currentTarget.checked)
-                      }
-                    />
-                    Compact small Parquet files
-                  </label>
-                </div>
-                <div className="flex flex-wrap items-end gap-3">
-                  <label className="min-w-0 space-y-1 max-sm:w-full">
-                    <span className="block">Branch</span>
-                    <select
-                      className="h-8 rounded-md border border-input bg-background px-2 max-sm:w-full sm:max-w-64"
-                      value={branch ?? status.reference ?? ""}
-                      onChange={(event) => setBranch(event.currentTarget.value)}
-                    >
-                      <option value="">Repository default</option>
-                      {status.reference &&
-                        !branches.some(
-                          (ref) => ref.name === status.reference,
-                        ) && (
-                          <option value={status.reference}>
-                            {status.reference.replace(/^refs\/heads\//, "")}{" "}
-                            (unavailable)
-                          </option>
-                        )}
-                      {branches.map((ref) => (
-                        <option key={ref.name} value={ref.name}>
-                          {ref.name.replace(/^refs\/heads\//, "")}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  {(expire ?? Boolean(status.retention)) && (
-                    <>
-                      <label className="min-w-0 space-y-1 max-sm:w-full">
-                        <span className="block">Minimum snapshots</span>
-                        <Input
-                          type="number"
-                          min={1}
-                          max={10000}
-                          step={1}
-                          required
-                          value={
-                            minimum ?? status.retention?.min_snapshots ?? 1
-                          }
-                          onChange={(event) =>
-                            setMinimum(event.currentTarget.value)
-                          }
-                        />
-                      </label>
-                      <label className="min-w-0 space-y-1 max-sm:w-full">
-                        <span className="block">
-                          Maximum snapshot age in hours
-                        </span>
-                        <Input
-                          type="number"
-                          min={1}
-                          max={87600}
-                          step={1}
-                          required
-                          value={
-                            hours ??
-                            status.retention?.max_snapshot_age_hours ??
-                            120
-                          }
-                          onChange={(event) =>
-                            setHours(event.currentTarget.value)
-                          }
-                        />
-                      </label>
-                    </>
-                  )}
-                  <Button type="submit" disabled={mutation.pending}>
-                    Save schedule
-                  </Button>
-                  {(status.retention || status.compact) && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={mutation.pending}
-                      onClick={() => void configure(null)}
-                    >
-                      Turn off
-                    </Button>
-                  )}
-                </div>
-                {mutation.error && (
-                  <p role="alert" className="text-destructive">
-                    {mutation.error}
-                  </p>
+                <option value="">
+                  Repository default
+                  {refs.head && " · " + branchName(refs.head.name)}
+                </option>
+                {missing && (
+                  <option value={branch}>
+                    {branchName(branch)} (unavailable)
+                  </option>
                 )}
-              </form>
-            ) : status.retention || status.compact ? (
-              <p>
-                On{" "}
-                {status.reference?.replace(/^refs\/heads\//, "") ??
-                  "the default branch"}
-                {status.retention &&
-                  `, retains at least ${status.retention.min_snapshots} snapshots and all snapshots newer than ${status.retention.max_snapshot_age_hours} hours`}
-                {status.compact && ", compacts eligible small Parquet files"}.
-              </p>
-            ) : null}
-            <div>
-              <h3 className="mt-0 mb-1 text-sm font-medium">Recent runs</h3>
-              {status.history.length ? (
-                <ul className="divide-y">
-                  {status.history.map((run) => (
-                    <li
-                      key={run.id}
-                      className="grid gap-1 py-2 sm:grid-cols-[minmax(10rem,1fr)_2fr]"
-                    >
-                      <span>
-                        {new Date(run.finished_ms).toLocaleString()} ·{" "}
-                        {run.reference.replace(/^refs\/heads\//, "")}
-                      </span>
-                      <span className="min-w-0 break-words">
-                        <strong className="mr-2">
-                          {run.error !== null ? "Failed" : "Completed"}
-                        </strong>{" "}
-                        {run.error ??
-                          [
-                            run.expired_snapshots !== null &&
-                              `${run.expired_snapshots} snapshot${run.expired_snapshots === 1 ? "" : "s"} expired`,
-                            run.compacted_files !== null &&
-                              `${run.compacted_files} input file${run.compacted_files === 1 ? "" : "s"} compacted`,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-muted-foreground">No completed runs.</p>
+                {branches.map((ref) => (
+                  <option key={ref.name} value={ref.name}>
+                    {branchName(ref.name)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="divide-y rounded-lg border">
+              <label className="flex cursor-pointer items-start gap-3 p-3">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={compact}
+                  onCheckedChange={(v) => setCompact(v === true)}
+                />
+                <span>
+                  <span className="block font-medium">
+                    Compact small Parquet files
+                  </span>
+                  <span className="mt-1 block text-xs leading-5 text-muted-foreground">
+                    Combine eligible files to reduce the number of files read
+                    per query.
+                  </span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-3 p-3">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={expire}
+                  onCheckedChange={(v) => setExpire(v === true)}
+                />
+                <span>
+                  <span className="block font-medium">Expire snapshots</span>
+                  <span className="mt-1 block text-xs leading-5 text-muted-foreground">
+                    Remove old snapshots from the branch. Older Git revisions
+                    keep their table files.
+                  </span>
+                </span>
+              </label>
+              {expire && (
+                <div className="grid grid-cols-2 gap-3 bg-muted/40 p-3">
+                  <label className="flex min-w-0 flex-col justify-between gap-1 text-xs font-medium">
+                    Minimum snapshots
+                    <Input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      required
+                      value={minimum}
+                      onChange={(e) => setMinimum(e.currentTarget.value)}
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-col justify-between gap-1 text-xs font-medium">
+                    Maximum age (hours)
+                    <Input
+                      type="number"
+                      min={1}
+                      max={87600}
+                      required
+                      value={hours}
+                      onChange={(e) => setHours(e.currentTarget.value)}
+                    />
+                  </label>
+                </div>
               )}
             </div>
-          </div>
-        )}
-      </Result>
-    </details>
+            <p
+              role="status"
+              className="text-xs leading-5 wrap-anywhere text-muted-foreground"
+            >
+              {enabled ? (
+                <>
+                  Applies to eligible tables on{" "}
+                  <strong className="text-foreground">
+                    {branchName(branch || refs.head?.name || null)}
+                  </strong>
+                  . Branch protection rules apply. Limit of 256 tables and 256
+                  namespaces.
+                </>
+              ) : previous ? (
+                "This turns off future runs. Any active run will finish."
+              ) : (
+                "Choose at least one maintenance task."
+              )}
+            </p>
+            {changed && (
+              <p role="alert" className="text-destructive">
+                The saved schedule changed. Close and reopen to review the
+                latest settings.
+              </p>
+            )}
+            {missing && enabled && (
+              <p role="alert" className="text-destructive">
+                Choose an available branch.
+              </p>
+            )}
+            {mutation.error && (
+              <p role="alert" className="text-destructive">
+                {mutation.error}
+              </p>
+            )}
+            <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 bg-popover pt-2">
+              <Button variant="outline" onClick={() => setDraft(undefined)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={
+                  !!changed || !!(enabled && missing) || (!enabled && !previous)
+                }
+                variant={!enabled && previous ? "destructive" : "default"}
+              >
+                {mutation.pending
+                  ? "Saving…"
+                  : !enabled && previous
+                    ? "Turn off schedule"
+                    : "Save schedule"}
+              </Button>
+            </div>
+          </fieldset>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }

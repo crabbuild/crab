@@ -3,8 +3,6 @@ import {
   DatabaseIcon,
   FolderIcon,
   GitCommitHorizontalIcon,
-  KeyRoundIcon,
-  PlugIcon,
   SearchIcon,
   Table2Icon,
 } from "lucide-react";
@@ -13,19 +11,10 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
-import {
   InputGroup,
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui/input-group";
-import { CopyButton } from "@/features/packages/copy-button";
 import {
   endpoint,
   navigate,
@@ -33,10 +22,12 @@ import {
   type Refs,
   type Repository,
 } from "@/lib/api";
-import type { IcebergBrowserView, IcebergConnection } from "@/lib/contracts";
+import type { IcebergBrowserView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
 import { TableActions } from "./table-actions";
+import { TableConnection } from "./table-connection";
+import { TableFinder } from "./table-finder";
 import { ComputeAccess } from "./table-compute";
 import { TableDetails } from "./table-details";
 import { TableMaintenance } from "./tables-maintenance";
@@ -111,7 +102,7 @@ export default function RepositoryTables({
             );
           })}
         </nav>
-        <div className="flex min-w-0 items-center gap-2 max-sm:w-full [&_.revision-picker-anchor]:shrink">
+        <div className="flex min-w-0 items-center gap-2 max-sm:w-full sm:flex-wrap [&_.revision-picker-anchor]:shrink">
           {revision && (
             <RevisionPicker
               refs={refs}
@@ -136,8 +127,20 @@ export default function RepositoryTables({
               {short(commit)}
             </Link>
           )}
+          {state.data?.connection && commit && (
+            <TableFinder key={commit} repo={repo} commit={commit} />
+          )}
           {state.data?.connection && (
-            <Connection
+            <TableConnection
+              key={JSON.stringify([
+                state.data.connection.warehouse,
+                commit,
+                snapshot,
+                table,
+              ])}
+              commit={commit}
+              table={state.data.table?.name}
+              snapshot={snapshot}
               connection={state.data.connection}
               origin={url.origin}
               account={account}
@@ -405,76 +408,5 @@ function Catalog({
         </nav>
       )}
     </section>
-  );
-}
-
-function Connection({
-  connection,
-  origin,
-  account,
-}: {
-  connection: IcebergConnection;
-  origin: string;
-  account: boolean;
-}) {
-  return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="outline">
-          <PlugIcon data-icon="inline-start" />
-          Connect
-        </Button>
-      </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] grid-cols-1 gap-5 overflow-auto sm:max-w-xl sm:p-6">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 pr-6 text-lg font-semibold">
-            <PlugIcon className="size-5 text-muted-foreground" />
-            Connection settings
-          </DialogTitle>
-          <DialogDescription className="m-0">
-            Use the Iceberg REST catalog with path-style S3 addressing.
-          </DialogDescription>
-        </DialogHeader>
-        <dl className="divide-y rounded-lg border">
-          {[
-            ["REST catalog URI", origin + "/api/iceberg"],
-            ["Warehouse", connection.warehouse],
-            ["S3 endpoint", connection.s3_endpoint],
-            ["Signing region", connection.region],
-            ["Signing service", "execute-api"],
-          ].map(([label, value]) => (
-            <div key={label} className="min-w-0 px-3 py-2">
-              <dt className="text-xs font-medium text-muted-foreground">
-                {label}
-              </dt>
-              <dd className="flex items-center justify-between gap-2 wrap-anywhere">
-                {value ? (
-                  <>
-                    <code>{value}</code>
-                    <CopyButton
-                      size="icon-sm"
-                      variant="ghost"
-                      label={"Copy " + label}
-                      value={value}
-                    />
-                  </>
-                ) : (
-                  "Ask your server operator for the S3 endpoint."
-                )}
-              </dd>
-            </div>
-          ))}
-        </dl>
-        {account && (
-          <Link
-            className="inline-flex w-fit items-center gap-2 font-medium"
-            href="/-/settings/s3-keys"
-          >
-            <KeyRoundIcon className="size-4" />
-            Manage S3 access keys
-          </Link>
-        )}
-      </DialogContent>
-    </Dialog>
   );
 }

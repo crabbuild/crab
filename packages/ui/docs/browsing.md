@@ -265,6 +265,25 @@ with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-list
 
 ## Check Iceberg Tables
 
+**Filter names on this page** narrows the visible catalog. Use **Find tables**
+to search by table or namespace across the selected revision. Each **Search**
+or **Continue** reads up to eight catalog pages. **Cancel** keeps completed
+pages until the dialog closes. Edit the search text to filter those pages
+locally. Open a match and verify the URL uses the displayed commit.
+
+**Connect** offers copyable settings and PyIceberg and PySpark examples.
+Choose **Pin to commit** to keep a branch or tag from moving under a read.
+Selecting a historical snapshot pins it automatically. With the S3 listener
+configured, set your Crab S3 credentials in the client environment. Run the
+example to list namespaces or preview up to ten rows from the selected table.
+The row limit does not cap bytes scanned.
+
+Open **Table maintenance** from the catalog. Verify the target branch,
+next run and recent outcomes. Filter failed runs and copy a run ID for
+investigation. Administrators can schedule compaction and snapshot expiry
+on one branch. Changing an enabled schedule makes it due immediately when
+idle. Clearing both tasks stops future runs. An active run keeps its policy.
+
 Open **Compare** on a table or choose **Compare** beside an older snapshot
 in **History**. Pick a branch, tag or commit for each side, then optionally
 pick a retained snapshot within that revision. **Copy link** pins both

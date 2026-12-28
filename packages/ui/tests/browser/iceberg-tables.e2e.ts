@@ -324,6 +324,13 @@ test("maintenance updates from due to running to a recorded failure", async ({
     "The scheduling account needs current administrator access",
   );
   await expect(page.getByText(/Next run /)).toBeVisible();
+  const filter = page.getByRole("button", { name: "Failed (1)" });
+  await filter.click();
+  await expect(filter).toHaveAttribute("aria-pressed", "true");
+  await expect(result).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit schedule" })).toHaveCount(
+    0,
+  );
   await page.clock.fastForward(60_000);
   expect(reads).toBe(3);
   await page.getByText("Table maintenance", { exact: true }).click();
@@ -399,7 +406,9 @@ async function mockSnapshots(
   canCompute = false,
   version?: (
     params: URLSearchParams,
-  ) => { commit: string; schema: typeof previewSchema } | undefined,
+  ) =>
+    | { commit: string; schema: typeof previewSchema; storage?: string }
+    | undefined,
 ) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route(
@@ -412,7 +421,7 @@ async function mockSnapshots(
           connection: {
             warehouse: "team/project/refs/tags/v1",
             reference: "refs/tags/v1",
-            s3_endpoint: null,
+            s3_endpoint: pinned?.storage ?? null,
             region: "us-east-1",
           },
           commit: pinned?.commit ?? lifecycle.head,
@@ -456,6 +465,122 @@ async function mockSnapshots(
   );
   return lifecycle;
 }
+
+test("finder bounds catalog reads, resumes a canceled page and keeps links pinned", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const { lifecycle } = await mockPullRequest(page);
+  const reads: string[] = [];
+  let resume!: () => void;
+  const paused = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables",
+    async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const namespace = params.get("namespace");
+      const cursor = params.get("cursor");
+      const pinned = params.get("rev") === lifecycle.head;
+      expect(params.has("table")).toBe(false);
+      if (pinned) {
+        reads.push(cursor ?? namespace ?? "root");
+        if (reads.length === 9) await paused;
+      }
+      const pageNumber = Number(cursor ?? 1);
+      return route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          connection: {
+            warehouse: "team/project/refs/heads/main",
+            reference: "refs/heads/main",
+            region: "us-east-1",
+          },
+          namespaces: !namespace
+            ? ["analytics"]
+            : namespace === "analytics" && !cursor
+              ? ["analytics.archive"]
+              : [],
+          next_cursor:
+            namespace === "analytics" && pageNumber < 7
+              ? String(pageNumber + 1)
+              : null,
+          tables:
+            namespace === "analytics.archive"
+              ? ["events"]
+              : namespace
+                ? ["daily_" + pageNumber]
+                : [],
+          table: null,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main");
+  await page.getByRole("button", { name: "Find tables" }).click();
+  const dialog = page.getByRole("dialog");
+  const query = dialog.getByRole("searchbox");
+  await query.fill("EVENT");
+  expect(reads).toHaveLength(0);
+  await query.press("Enter");
+  await expect(dialog.getByText("Partial results")).toBeVisible();
+  expect(reads).toEqual(["root", "analytics", "2", "3", "4", "5", "6", "7"]);
+  const more = dialog.getByRole("button", { name: "Continue" });
+  await more.click();
+  await expect.poll(() => reads.length).toBe(9);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  resume();
+  await more.click();
+  await expect(dialog.getByText("Search complete")).toBeVisible();
+  await expect(dialog.getByRole("link")).toHaveAttribute(
+    "href",
+    "/team/project/tables/" +
+      lifecycle.head +
+      "?namespace=analytics.archive&table=events",
+  );
+  await query.fill("daily");
+  await expect(dialog.getByRole("link")).toHaveCount(7);
+  expect(reads.slice(8)).toEqual(["analytics.archive", "analytics.archive"]);
+  await expectNoAccessibilityViolations(page);
+});
+
+test("client examples pin historical snapshots without rounding IDs", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const commit = "e".repeat(40);
+  await mockSnapshots(page, previewSchema, false, () => ({
+    commit,
+    schema: previewSchema,
+    storage: "http://s3.example.test",
+  }));
+  const url = "/team/project/tables/main?namespace=analytics&table=events";
+  const connect = page.getByRole("button", { name: "Connect", exact: true });
+  await page.goto(url);
+  await connect.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("team/project/refs/tags/v1");
+  await dialog.getByLabel(/Pin to commit/).check();
+  await expect(dialog).toContainText("team/project/" + commit);
+  await page.goto(url + "&snapshot=9007199254740995");
+  await connect.click();
+  await expect(dialog.getByLabel(/Pin to commit/)).toHaveCount(0);
+  for (const client of ["PyIceberg", "PySpark"]) {
+    await dialog.getByRole("tab", { name: client }).click();
+    const example = dialog.getByLabel(client + " example");
+    await expect(example).toContainText("team/project/" + commit);
+    await expect(example).toContainText(
+      client === "PyIceberg"
+        ? 'snapshot_id=int("9007199254740995")'
+        : '.option("snapshot-id", "9007199254740995")',
+    );
+    expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(
+      0,
+    );
+  }
+  await expectNoAccessibilityViolations(page);
+});
 
 test("compares retained snapshots with position deletes and exact 64-bit keys", async ({
   page,
@@ -1194,9 +1319,7 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
   expect(files).toBe(0);
 });
 
-test("admins grant and revoke compute independently of membership", async ({
-  page,
-}) => {
+async function mockTableAdmin(page: Page) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route("**/api/session", (route) =>
     route.fulfill({
@@ -1253,6 +1376,76 @@ test("admins grant and revoke compute independently of membership", async ({
         },
       }),
   );
+  return lifecycle;
+}
+
+test("admins review the maintenance branch, validate retention and explicitly stop future runs", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const lifecycle = await mockTableAdmin(page);
+  let saved: unknown;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/maintenance",
+    (route) => {
+      const request = route.request();
+      if (request.method() === "PUT") {
+        expect(request.headers()["x-crab-repository-id"]).toBe(
+          lifecycle.repositoryId,
+        );
+        saved = request.postDataJSON();
+      }
+      return route.fulfill({
+        json: {
+          running_since_ms: null,
+          history: [],
+          due_ms: Date.now() + 86400000,
+          ...(saved ?? {
+            reference: "refs/heads/main",
+            compact: true,
+            retention: null,
+          }),
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main");
+  await page.getByText("Table maintenance", { exact: true }).click();
+  const edit = page.getByRole("button", { name: "Edit schedule" });
+  await edit.click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("combobox", { name: "Branch" })
+    .selectOption("refs/heads/feature/docs");
+  await dialog.getByRole("checkbox", { name: /Expire snapshots/ }).check();
+  await expect(dialog.getByRole("status")).toContainText("feature/docs");
+  const minimum = dialog.getByLabel("Minimum snapshots");
+  const save = dialog.getByRole("button", { name: "Save schedule" });
+  await minimum.fill("0");
+  await save.click();
+  await expect(minimum).toBeFocused();
+  expect(saved).toBeUndefined();
+  await minimum.fill("3");
+  await expectNoAccessibilityViolations(page);
+  await save.click();
+  await expect(page.getByText(/Keep at least 3 snapshots/)).toBeVisible();
+  expect(saved).toEqual({
+    reference: "refs/heads/feature/docs",
+    compact: true,
+    retention: { min_snapshots: 3, max_snapshot_age_hours: 120 },
+  });
+  await edit.click();
+  await dialog.getByRole("checkbox", { name: /Expire snapshots/ }).uncheck();
+  await dialog.getByRole("checkbox", { name: /Compact small/ }).uncheck();
+  await dialog.getByRole("button", { name: "Turn off schedule" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(saved).toEqual({ reference: null, compact: false, retention: null });
+});
+
+test("admins grant and revoke compute independently of membership", async ({
+  page,
+}) => {
+  const lifecycle = await mockTableAdmin(page);
   let revision = 0;
   let granted = false;
   await page.route(
