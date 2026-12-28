@@ -552,6 +552,9 @@ pub(in crate::cells) fn dispatch_mutation(
     Ok(result)
 }
 
+// Reads share one operation namespace. A duplicate ID would silently
+// decode the second query as the first one.
+#[deny(unreachable_patterns)]
 pub(in crate::cells) fn dispatch_read(
     context: &mut Transaction<'_>,
     id: u32,

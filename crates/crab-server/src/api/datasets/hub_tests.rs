@@ -306,7 +306,7 @@ async fn state_reports_ready_pending_failed_and_unsupported_splits_without_data_
     let f = Fixture::new().await;
     let snapshot = f.prepare().await;
     f.counter.reset();
-    let states = snapshot.state(&f.h.server).await.unwrap();
+    let states = snapshot.state(&f.h.server, None, None).await.unwrap();
     let names: Vec<_> = snapshot.layout()[0]
         .splits
         .iter()
@@ -315,7 +315,7 @@ async fn state_reports_ready_pending_failed_and_unsupported_splits_without_data_
     assert_eq!(names, ["train", "native", "broken", "pending", "metadata"]);
     assert!(
         matches!(
-            states.as_slice(),
+            states.iter().map(|entry| &entry.state).collect::<Vec<_>>().as_slice(),
             [
                 SplitState::Ready(ALL),
                 SplitState::Ready(ALL),
@@ -423,9 +423,9 @@ async fn viewer_rejects_incompatible_shards_without_reading_rows_or_omitting_dow
     );
     assert!(f.reads("lfs/").is_empty());
     assert!(f.reads("dataset-index-v2/").is_empty());
-    let states = snapshot.state(server).await.unwrap();
+    let states = snapshot.state(server, None, None).await.unwrap();
     assert!(matches!(
-        states[1],
+        states[1].state,
         SplitState::Ready(Capabilities {
             page: false,
             search: false,
@@ -510,10 +510,10 @@ async fn queue_admits_one_preparation_however_often_it_is_called() {
         .unwrap();
     let rerun = index(&f.h.server, &f.repo).await.unwrap();
     let unsupported = snapshot.queue(&f.h.server, "default", "metadata").await;
-    let states = snapshot.state(&f.h.server).await.unwrap();
+    let states = snapshot.state(&f.h.server, None, None).await.unwrap();
     assert!(
         matches!(
-            (runs, rerun, unsupported, &states[3]),
+            (runs, rerun, unsupported, &states[3].state),
             (
                 [true, false],
                 false,
@@ -745,9 +745,13 @@ async fn counting_scans_past_the_interactive_budget_fail_but_row_pages_do_not() 
         .filter(&h.server, "default", "train", &filter, window(0, 10))
         .await;
     let refused_reads = counter.counts();
-    let states = snapshot.state(&h.server).await.unwrap();
+    let states = snapshot.state(&h.server, None, None).await.unwrap();
     assert!(matches!(
-        states.as_slice(),
+        states
+            .iter()
+            .map(|entry| &entry.state)
+            .collect::<Vec<_>>()
+            .as_slice(),
         [SplitState::Ready(Capabilities {
             page: true,
             search: false,

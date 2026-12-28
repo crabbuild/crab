@@ -938,11 +938,11 @@ async fn prepare(
             .splits()
             .find(|split| split.config == key.config && split.split == key.split)
             .ok_or(app::Error::NotFound)?;
+        let options = split.options()?;
         if let Some(declaration) = split.inventory {
             let update = sharded::build(server, repo, &data, declaration, lease, cancel).await?;
             Ok::<_, Problem>(Prepared::Sharded(update))
         } else {
-            let options = split.options()?;
             stage(
                 server,
                 repo,

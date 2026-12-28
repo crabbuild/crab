@@ -76,6 +76,13 @@ pub(crate) enum SplitState {
     Unsupported(Problem),
 }
 
+#[derive(Debug)]
+pub(crate) struct Scoped<'a> {
+    pub(crate) config: &'a str,
+    pub(crate) split: &'a str,
+    pub(crate) state: SplitState,
+}
+
 pub(crate) struct Conversion {
     pub(crate) files: Vec<ConversionFile>,
     pub(crate) rows: u64,
@@ -156,17 +163,31 @@ impl Snapshot {
         &self.manifest.configurations
     }
 
-    /// Returns one state per Split in `layout` order, from Cellar job records
-    /// and ready receipts only. Never reads a Data_File or derived artifact.
-    pub(crate) async fn state(&self, server: &Server) -> Result<Vec<SplitState>, Problem> {
+    /// Observes only matching splits, in layout order. An absent job can cost
+    /// a receipt GET, so apply both selectors before observing any job.
+    pub(crate) async fn state(
+        &self,
+        server: &Server,
+        config: Option<&str>,
+        split: Option<&str>,
+    ) -> Result<Vec<Scoped<'_>>, Problem> {
         within_deadline(async {
             let mut states = Vec::new();
             for view in self.manifest.splits() {
+                if config.is_some_and(|name| name != view.config)
+                    || split.is_some_and(|name| name != view.split)
+                {
+                    continue;
+                }
                 let state = match self.key(&view) {
                     Ok(key) => observed(index::observe(server, &self.repo, &key).await?),
                     Err(problem) => SplitState::Unsupported(problem),
                 };
-                states.push(state);
+                states.push(Scoped {
+                    config: view.config,
+                    split: view.split,
+                    state,
+                });
             }
             Ok(states)
         })
@@ -868,9 +889,32 @@ async fn footer(size: u64, file: &mut impl Ranges) -> Result<Footer, Problem> {
         .ok_or(index::Error::Invalid)?;
     let arrow = ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::new())
         .map_err(index::Error::from)?;
+    // The Arrow reader exposes Parquet JSON as UTF-8, but the row index
+    // retains objects and arrays. Restore the annotation for scalar filters.
+    let mut annotated = None;
+    for field in arrow.parquet_schema().root_schema().get_fields() {
+        if matches!(
+            field.get_basic_info().logical_type_ref(),
+            Some(parquet::basic::LogicalType::Json)
+        ) {
+            let i = arrow
+                .schema()
+                .index_of(field.name())
+                .map_err(index::Error::from)?;
+            let schema = annotated
+                .get_or_insert_with(|| arrow_schema::SchemaBuilder::from(arrow.schema().as_ref()));
+            Arc::make_mut(schema.field_mut(i)).metadata_mut().insert(
+                arrow_schema::extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+                "arrow.json".to_owned(),
+            );
+        }
+    }
     Ok(Footer {
         rows,
-        schema: Arc::clone(arrow.schema()),
+        schema: annotated.map_or_else(
+            || Arc::clone(arrow.schema()),
+            |builder| Arc::new(builder.finish()),
+        ),
         uncompressed,
     })
 }

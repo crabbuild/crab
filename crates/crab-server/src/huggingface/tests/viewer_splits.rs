@@ -76,6 +76,9 @@ impl Fixture {
         let size = stored.len() as u64;
         let lfs = crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix);
         lfs.put(&oid, bytes::Bytes::from(stored)).await.unwrap();
+        // Direct fixture publication bypasses the LFS verification that gives
+        // /size and /info a validator for interactive footer range reads.
+        lfs.verify_size(&oid, size).await.unwrap();
         let pointer = crab_git::LfsPointer {
             oid,
             size,
@@ -246,6 +249,41 @@ async fn unknown_config_or_split_is_not_found() {
     }
     let missing = (StatusCode::NOT_FOUND, Some("ResponseNotFound".to_owned()));
     assert_eq!(answers, [missing.clone(), missing.clone(), missing]);
+    f.h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_metadata_skips_receipts_for_other_configurations_and_splits() {
+    let f = Fixture::new().await;
+    for endpoint in ["splits", "is-valid", "size", "info"] {
+        f.counter.reset();
+        let (status, _, body) = f
+            .get(&format!("/{endpoint}?dataset={DATASET}&config=native"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
+        assert!(
+            !f.counter
+                .requests()
+                .iter()
+                .any(|read| read.location.ends_with("ready.json")),
+            "{endpoint}"
+        );
+    }
+    f.counter.reset();
+    let (status, _, _) = f
+        .get(&format!(
+            "/is-valid?dataset={DATASET}&config=waiting&split=test"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        f.counter
+            .requests()
+            .iter()
+            .filter(|read| read.location.ends_with("ready.json"))
+            .count(),
+        1
+    );
     f.h.close().await;
 }
 

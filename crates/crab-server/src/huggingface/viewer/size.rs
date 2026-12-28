@@ -228,31 +228,19 @@ pub(super) async fn measure<'r>(
     request: &'r Request,
 ) -> Result<Vec<Measured<'r>>, ViewerError> {
     let config = request.query.parameters.get("config").map(String::as_str);
-    let names: Vec<(&str, &str)> = request
-        .snapshot
-        .layout()
-        .iter()
-        .flat_map(|configuration| {
-            let name = configuration.name.as_str();
-            configuration
-                .splits
-                .iter()
-                .map(move |split| (name, split.name.as_str()))
-        })
-        .collect();
-    let selected = |name: &str| config.is_none_or(|config| config == name);
-    if config.is_some() && !names.iter().any(|(name, _)| selected(name)) {
-        return Err(ViewerError::NotFound);
-    }
     let server = &hub.server;
     let snapshot = &request.snapshot;
-    // `state` returns one entry per Split in layout order.
-    let states = snapshot.state(server).await?;
+    let states = snapshot.state(server, config, None).await?;
+    if states.is_empty() {
+        return Err(ViewerError::NotFound);
+    }
     let mut measured = Vec::new();
-    for ((config, split), state) in names.into_iter().zip(states) {
-        if !selected(config) {
-            continue;
-        }
+    for datasets::Scoped {
+        config,
+        split,
+        state,
+    } in states
+    {
         let outcome = match state {
             SplitState::Ready(_) => match snapshot.conversion(server, config, split).await {
                 Ok(conversion) => Outcome::Ready(conversion),

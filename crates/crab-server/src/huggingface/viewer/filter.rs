@@ -254,6 +254,9 @@ impl Lowering<'_> {
             ast::Expr::Nested(inner) => self.column(inner),
             ast::Expr::Identifier(ident) => {
                 let field = resolve(self.schema, ident)?;
+                if field.extension_type_name() == Some("arrow.json") {
+                    return None;
+                }
                 let kind = kind(field.data_type())?;
                 let column = Column::new_unqualified(field.name());
                 Some((Expr::Column(column), kind))

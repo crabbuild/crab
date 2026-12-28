@@ -31,6 +31,10 @@ pub(super) enum Encoding {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OptionError {
+    #[error(
+        "Native Parquet uses the file schema. Remove the configuration `features` override or cast the files before uploading."
+    )]
+    NativeFeatures,
     #[error("Builder option `{0}` is not supported")]
     Unsupported(String),
     #[error("Builder option `{0}` has an unsupported value")]
@@ -40,6 +44,18 @@ pub(crate) enum OptionError {
 }
 
 impl Options {
+    pub(in crate::api::datasets) fn validate_source(
+        &self,
+        format: Option<super::Format>,
+    ) -> Result<(), OptionError> {
+        // Both native index paths serve the original bytes. A card override
+        // would advertise a cast that neither index nor download performs.
+        if format == Some(super::Format::Parquet) && self.features.is_some() {
+            return Err(OptionError::NativeFeatures);
+        }
+        Ok(())
+    }
+
     /// Parses the Configuration keys other than `config_name`, `default`,
     /// `data_dir` and `data_files`.
     ///
