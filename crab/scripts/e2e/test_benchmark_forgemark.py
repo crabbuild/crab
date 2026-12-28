@@ -1,18 +1,20 @@
 """Count completed origin calls once and attribute batch participation by writer level."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import qualify_forgemark
 from benchmark_forgemark import (
-    accepted_groups, backend, benchmark, failure_counts, push_costs, push_stock_branches, read_level,
-    server_events, stock_sessions, successful_level, verify_branch_progress,
+    accepted_groups, backend, benchmark, failure_counts, hosted, push_costs, push_stock_branches, read_level,
+    receive_slices, server_events, stock_sessions, successful_level, verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
 from hosted_git import port
@@ -20,6 +22,12 @@ from qualify_forgemark import CONTROLS, evaluate, evaluate_sweep
 
 
 class PushCostsTest(unittest.TestCase):
+    def test_push_intervals_keep_idle_time_and_exclude_warmup_and_partial_windows(self):
+        requests = [("git-receive-pack", 3, end, 200) for end in (4.99, 5, 14.99, 25, 35)]
+        requests.extend([("refs", 1, 15, 200), ("git-receive-pack", 100, 19, 503)])
+        self.assertEqual(receive_slices(requests, 5, 32),
+                         [[0, 2, 3, 3, 3], [10, 0], [20, 1, 3, 3, 3]])
+
     def test_stock_bursts_keep_the_tips_of_earlier_writers(self):
         heads = {b"refs/heads/main": b"seed"}
 
@@ -57,6 +65,36 @@ class PushCostsTest(unittest.TestCase):
                          {"Git receive failed": 1, "Repository owner could not be confirmed": 1,
                           "cell_overload_refused": 1})
         self.assertEqual(server_events(lines)["cell_saturation_events"], 1)
+
+    def test_self_fences_preserve_the_lease_cause_without_node_details(self):
+        for cause in ("node_lease_watchdog_fence", "node_lease_record_missing_fence",
+                      "node_lease_record_mismatch_fence"):
+            with self.subTest(cause=cause):
+                line = f'event="{cause}" node=private SELF-FENCE: halting'.encode()
+                self.assertEqual(failure_counts([line]), {"SELF-FENCE": 1, cause: 1})
+
+    def test_replication_rounds_report_milliseconds_without_peer_names(self):
+        events = server_events([
+            b'event="log_ship_round" capture_ms=5 fsync_us=1200 ship_ms=9',
+            b'event="log_append_serve" leader=private state_fsync_us=3750',
+            b'event="log_append_rtt" member=private rtt_ms=7',
+        ])
+        self.assertEqual(events["phase_ms"], {
+            "capture": [5] * 3, "capture_fsync": [1.2] * 3, "ship": [9] * 3,
+            "follower_fsync": [3.75] * 3, "follower_rtt": [7] * 3,
+        })
+
+    def test_a_successful_mirror_does_not_hide_a_fenced_replica(self):
+        def round_trip(*args, server_stderr, **kwargs):
+            server_stderr.write(b'event="node_lease_watchdog_fence" SELF-FENCE: halting\n')
+
+        args = SimpleNamespace(strategy="clone", append_requests=None, nodes=3, node_workers=None, cellar_disk_gib=32)
+        with (
+            patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
+            patch("benchmark_forgemark.hosted_round_trip", round_trip),
+            self.assertRaisesRegex(RuntimeError, "self-fenced"),
+        ):
+            hosted(None, {}, None, scenario=None, run_client=None, args=args)
 
     def test_session_clone_failure_fails_an_otherwise_successful_level(self):
         level = dict(ok=8, pushes=8, cancelled=0)
@@ -171,6 +209,39 @@ class ReadLevelTest(unittest.TestCase):
                 self.assertEqual((row["reads"], row["ok"]), (2 * readers, 2 * readers))
         self.assertEqual(self.git("-C", "seed", "rev-list", "--count", "HEAD").strip(), b"7")
 
+    def test_public_readers_disable_helpers_without_changing_the_writer(self):
+        for readers, strategy in enumerate(("fetch", "pull"), 1):
+            with self.subTest(strategy=strategy):
+                calls = []
+
+                def git(*args):
+                    calls.append(args)
+                    return self.git(*args)
+
+                result = read_level(git, self.home, self.url, strategy, readers, 1, anonymous=True)
+                self.assertTrue(result["anonymous"])
+                for args in calls:
+                    if "push" in args:
+                        self.assertNotIn("credential.helper=", args)
+                    elif "clone" in args or strategy in args:
+                        self.assertIn("credential.helper=", args)
+
+    def test_upload_pack_timings_exclude_warmup_writes_and_rejected_requests(self):
+        traffic = Traffic()
+        samples = iter([900, 2, 5])
+
+        def git(*args):
+            result = self.git(*args)
+            if args[2:3] == ("fetch",):
+                end = time.time()
+                traffic.git_ms.extend([("refs", 700, end, 200), ("git-receive-pack", 800, end, 200),
+                                       ("git-upload-pack", 600, end, 401),
+                                       ("git-upload-pack", next(samples), end, 200)])
+            return result
+
+        row = read_level(git, self.home, self.url, "fetch", 1, 2, traffic)
+        self.assertEqual((row["upload_pack_http_200"], row["upload_pack_ms"]), (2, [2, 5, 5]))
+
     def test_sessions_delete_only_after_verifying_every_push(self):
         stock_sessions(self.git, self.home, self.url, 2)
         for index in range(2):
@@ -212,6 +283,31 @@ class QualificationTest(unittest.TestCase):
             self.assertEqual(result["failures"], ["git failed session verification"])
             self.assertEqual(result["comparison"], [])
 
+    def test_stock_check_and_both_orders_use_the_reported_node_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "crab-server").write_bytes(b"test")
+            report = root / "report.json"
+            argv = ["qualify", "--bin", directory, "--out", str(report),
+                    "--node-workers", "2", "--cellar-disk-gib", "20"]
+            stock = SimpleNamespace(returncode=0, stdout='{"target":"crab","verified_branches":6}')
+            failed = SimpleNamespace(returncode=1, stdout="")
+            order = [*CONTROLS, "crab"]
+            with (
+                patch("sys.argv", argv), patch("platform.system", return_value="Darwin"),
+                patch("platform.platform", return_value="Mac"), patch("builtins.print"),
+                patch("subprocess.run", side_effect=[stock] + [failed] * (2 * len(order))) as run,
+            ):
+                self.assertEqual(qualify_forgemark.main(), 1)
+            result = json.loads(report.read_text())
+            self.assertEqual((result["node_workers"], result["cellar_disk_gib"]), (2, 20))
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([cmd[cmd.index("--targets") + 1] for cmd in commands],
+                             ["crab", *order, *reversed(order)])
+            for cmd in commands:
+                for flag, value in (("--nodes", "3"), ("--node-workers", "2"), ("--cellar-disk-gib", "20")):
+                    self.assertEqual(cmd[cmd.index(flag) + 1], value)
+
     def test_linux_does_not_time_a_build_that_loses_tips_or_returns_503(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -223,7 +319,8 @@ class QualificationTest(unittest.TestCase):
                 with patch("sys.argv", argv), patch("platform.system", return_value="Linux"), \
                         patch("qualify_forgemark.measure", return_value=check) as run:
                     self.assertEqual(qualify_forgemark.main(), 1)
-                run.assert_called_once_with(root, "crab", [1, 4, 16] + [64] * 6, None, 0)
+                run.assert_called_once_with(root, "crab", [1, 4, 16] + [64] * 6, None, 0,
+                                            node_workers=None, cellar_disk_gib=32)
                 result = json.loads(report.read_text())
                 self.assertFalse(result["passed"])
                 self.assertEqual(result["comparison"], [])

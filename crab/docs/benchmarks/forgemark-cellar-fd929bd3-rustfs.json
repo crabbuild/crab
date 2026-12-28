@@ -1,0 +1,613 @@
+{
+  "server_sha256": "16e8b37c17391731235cda28d4440db5f1a39f2f9ce2775a05b1a5ebe96684d7",
+  "cli_sha256": "59fcf852adcb0ce2c294cb1083e3a887656d5496b1b6765a4d7a122726dbf0f8",
+  "cellar": "fd929bd3a47d457ac5027700b20ca8fca14d7ebb",
+  "stock_check": {
+    "target": "crab",
+    "round": 1,
+    "server_sha256": "16e8b37c17391731235cda28d4440db5f1a39f2f9ce2775a05b1a5ebe96684d7",
+    "load_at_start": [
+      8.935546875,
+      7.0625,
+      6.564453125
+    ],
+    "started": 1798421797.152812,
+    "arguments": [
+      "--targets",
+      "crab",
+      "--nodes",
+      "3",
+      "--strategy",
+      "stock",
+      "--writers",
+      "1",
+      "4",
+      "--node-workers",
+      "2",
+      "--cellar-disk-gib",
+      "20",
+      "--seed-files",
+      "256",
+      "--seed-bytes",
+      "4096",
+      "--clone-depth",
+      "0"
+    ],
+    "results": [
+      {
+        "target": "crab",
+        "strategy": "stock",
+        "writers": [
+          1,
+          4
+        ],
+        "refs_per_push": 1,
+        "storage": {
+          "GET": 73,
+          "path_cellar": 5,
+          "service_us_cellar": 35428,
+          "verb_us_GET": 91148,
+          "out_bytes": 1237947,
+          "in_bytes": 66200,
+          "PUT": 31,
+          "verb_us_PUT": 72385,
+          "LIST": 20,
+          "verb_us_LIST": 19062,
+          "RANGE": 10,
+          "verb_us_RANGE": 18114,
+          "path_other_lock": 2,
+          "service_us_other_lock": 4707,
+          "puts_other_lock": 2,
+          "creates_other_lock": 1,
+          "updates_other_lock": 1,
+          "path_auth": 18,
+          "service_us_auth": 13609,
+          "path_accounts": 4,
+          "service_us_accounts": 4058,
+          "HEAD": 7,
+          "verb_us_HEAD": 4837,
+          "path_root": 9,
+          "service_us_root": 6792,
+          "v2_GET": 22,
+          "v2_PUT": 12,
+          "path_other_v2": 29,
+          "service_us_other_v2": 48581,
+          "path_refs": 18,
+          "service_us_refs": 19091,
+          "v2_LIST": 14,
+          "path_gc": 28,
+          "service_us_gc": 33654,
+          "puts_gc": 10,
+          "updates_gc": 4,
+          "puts_other_v2": 10,
+          "creates_other_v2": 6,
+          "git_payload": 9,
+          "puts_refs": 2,
+          "creates_refs": 2,
+          "v2_RANGE": 8,
+          "git_ranges": 8,
+          "git_range_bytes": 1104714,
+          "clock_requests": 12,
+          "clock_us": 15699,
+          "path_metadata": 12,
+          "service_us_metadata": 21847,
+          "puts_metadata": 3,
+          "creates_metadata": 3,
+          "path_manifests": 16,
+          "service_us_manifests": 17779,
+          "puts_manifests": 4,
+          "creates_manifests": 4,
+          "updates_other_v2": 4
+        },
+        "verified_branches": 6
+      },
+      {
+        "target": "crab",
+        "accepted_groups": {},
+        "failures": {},
+        "receive_pack_http_200": 6,
+        "http_errors": {
+          "401": 9
+        },
+        "git_server_errors": {}
+      }
+    ],
+    "status": 0,
+    "verified": true
+  },
+  "stock_sessions": {
+    "target": "crab",
+    "round": 1,
+    "server_sha256": "16e8b37c17391731235cda28d4440db5f1a39f2f9ce2775a05b1a5ebe96684d7",
+    "load_at_start": [
+      7.99658203125,
+      7.12353515625,
+      6.61181640625
+    ],
+    "started": 1798421834.2592168,
+    "arguments": [
+      "--targets",
+      "crab",
+      "--nodes",
+      "3",
+      "--strategy",
+      "stock-session",
+      "--writers",
+      "1",
+      "4",
+      "--node-workers",
+      "2",
+      "--cellar-disk-gib",
+      "20",
+      "--seed-files",
+      "256",
+      "--seed-bytes",
+      "4096",
+      "--clone-depth",
+      "0"
+    ],
+    "results": [
+      {
+        "target": "crab",
+        "strategy": "stock-session",
+        "clients": 1,
+        "verified_pushes": 5,
+        "deleted": 1
+      },
+      {
+        "target": "crab",
+        "strategy": "stock-session",
+        "clients": 4,
+        "verified_pushes": 20,
+        "deleted": 4
+      },
+      {
+        "target": "crab",
+        "verified_branches": 1
+      },
+      {
+        "target": "crab",
+        "accepted_groups": {},
+        "failures": {},
+        "receive_pack_http_200": 31,
+        "http_errors": {
+          "401": 64
+        },
+        "git_server_errors": {}
+      }
+    ],
+    "status": 0,
+    "verified": true
+  },
+  "passed": false,
+  "failures": [
+    "clone round 1 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "clone round 1 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "clone round 2 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "clone round 2 clients 4 vs git missed p95_ms, p99_ms",
+    "clone round 2 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 1 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 1 clients 4 vs git missed p95_ms, p99_ms",
+    "branch round 1 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 2 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 2 clients 4 vs git missed p95_ms, p99_ms",
+    "branch round 2 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "fetch round 1 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "fetch round 1 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "fetch round 2 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "fetch round 2 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "pull round 1 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "pull round 1 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "pull round 2 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "pull round 2 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec"
+  ],
+  "fetch_diagnostics": [
+    {
+      "stage": "before",
+      "server_sha256": "86956d8142f1641d3a812751dd12fec30b6f1661cd338cebdf43f48da296cfd9",
+      "cli_sha256": "59fcf852adcb0ce2c294cb1083e3a887656d5496b1b6765a4d7a122726dbf0f8",
+      "load_at_start": [
+        7.57,
+        10.77,
+        9.5
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 14.459819385107846,
+          "p50_ms": 67.897,
+          "p95_ms": 78.014,
+          "p99_ms": 81.04,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            1.972,
+            4.313,
+            9.951
+          ],
+          "storage": {
+            "GET": 94,
+            "out_bytes": 504824,
+            "in_bytes": 2161595,
+            "LIST": 17,
+            "PUT": 19,
+            "RANGE": 47,
+            "HEAD": 1
+          },
+          "phases": {
+            "elapsed_ms": [
+              333,
+              0.166,
+              0.476,
+              0.577
+            ],
+            "planned_objects_full_closure": [
+              1,
+              322.0,
+              322.0,
+              322.0
+            ],
+            "visibility_plan_ms_full_closure": [
+              1,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "object_count_canonical_pack": [
+              1,
+              322.0,
+              322.0,
+              322.0
+            ],
+            "pack_generation_ms_canonical_pack": [
+              1,
+              8.0,
+              8.0,
+              8.0
+            ],
+            "planned_objects_recorded_changes": [
+              101,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "visibility_plan_ms_recorded_changes": [
+              101,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "object_count_packed_entries": [
+              101,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "pack_generation_ms_packed_entries": [
+              101,
+              0.0,
+              0.0,
+              2.0
+            ]
+          }
+        },
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 48.360264366001566,
+          "p50_ms": 80.068,
+          "p95_ms": 90.659,
+          "p99_ms": 112.656,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            2.21,
+            4.952,
+            9.082
+          ],
+          "storage": {
+            "LIST": 47,
+            "out_bytes": 2914210,
+            "in_bytes": 2301902,
+            "GET": 261,
+            "RANGE": 62,
+            "HEAD": 6,
+            "PUT": 42
+          },
+          "phases": {
+            "elapsed_ms": [
+              924,
+              0.177,
+              0.371,
+              0.785
+            ],
+            "planned_objects_full_closure": [
+              1,
+              625.0,
+              625.0,
+              625.0
+            ],
+            "visibility_plan_ms_full_closure": [
+              1,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "object_count_packed_entries": [
+              405,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "pack_generation_ms_packed_entries": [
+              405,
+              0.0,
+              0.0,
+              2.0
+            ],
+            "planned_objects_recorded_changes": [
+              404,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "visibility_plan_ms_recorded_changes": [
+              404,
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 203,
+          "http_errors": {
+            "401": 715
+          },
+          "git_server_errors": {}
+        }
+      ]
+    },
+    {
+      "stage": "after",
+      "server_sha256": "16e8b37c17391731235cda28d4440db5f1a39f2f9ce2775a05b1a5ebe96684d7",
+      "cli_sha256": "59fcf852adcb0ce2c294cb1083e3a887656d5496b1b6765a4d7a122726dbf0f8",
+      "load_at_start": [
+        6.5,
+        6.84,
+        6.52
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 13.351296029793318,
+          "p50_ms": 69.81,
+          "p95_ms": 99.647,
+          "p99_ms": 108.084,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            1.881,
+            3.762,
+            11.949
+          ],
+          "storage": {
+            "GET": 140,
+            "out_bytes": 832092,
+            "in_bytes": 2228550,
+            "PUT": 28,
+            "DELETE": 1,
+            "LIST": 40,
+            "HEAD": 6,
+            "RANGE": 102
+          },
+          "phases": {
+            "elapsed_ms": [
+              348,
+              0.177,
+              0.496,
+              0.58
+            ],
+            "planned_objects_full_closure": [
+              1,
+              322.0,
+              322.0,
+              322.0
+            ],
+            "visibility_plan_ms_full_closure": [
+              1,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "object_count_canonical_pack": [
+              1,
+              322.0,
+              322.0,
+              322.0
+            ],
+            "pack_generation_ms_canonical_pack": [
+              1,
+              9.0,
+              9.0,
+              9.0
+            ],
+            "planned_objects_recorded_changes": [
+              101,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "visibility_plan_ms_recorded_changes": [
+              101,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "object_count_packed_entries": [
+              101,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "pack_generation_ms_packed_entries": [
+              101,
+              0.0,
+              0.0,
+              2.0
+            ]
+          }
+        },
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 50.88095710806638,
+          "p50_ms": 76.293,
+          "p95_ms": 87.419,
+          "p99_ms": 94.83,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            1.982,
+            3.05,
+            7.824
+          ],
+          "storage": {
+            "PUT": 55,
+            "out_bytes": 3302483,
+            "in_bytes": 2967484,
+            "GET": 239,
+            "LIST": 40,
+            "HEAD": 5,
+            "RANGE": 50
+          },
+          "phases": {
+            "elapsed_ms": [
+              923,
+              0.173,
+              0.31,
+              0.444
+            ],
+            "planned_objects_full_closure": [
+              1,
+              625.0,
+              625.0,
+              625.0
+            ],
+            "visibility_plan_ms_full_closure": [
+              1,
+              0.0,
+              0.0,
+              0.0
+            ],
+            "object_count_packed_entries": [
+              102,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "pack_generation_ms_packed_entries": [
+              102,
+              0.0,
+              0.0,
+              2.0
+            ],
+            "planned_objects_recorded_changes": [
+              404,
+              3.0,
+              3.0,
+              3.0
+            ],
+            "visibility_plan_ms_recorded_changes": [
+              404,
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 203,
+          "http_errors": {
+            "401": 715
+          },
+          "git_server_errors": {}
+        }
+      ]
+    }
+  ],
+  "lower_load_failures": [
+    "clone round 1 clients 1 vs enroute-fleet missed p50_ms, ops_per_sec",
+    "clone round 1 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "clone round 2 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "clone round 2 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 1 clients 4 vs git missed p99_ms",
+    "branch round 1 clients 1 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 1 clients 4 vs enroute-fleet missed p50_ms, p95_ms, p99_ms, ops_per_sec",
+    "branch round 2 clients 1 vs enroute-fleet missed p95_ms, p99_ms, ops_per_sec"
+  ],
+  "comparison": [
+    {"target": "git", "round": 1, "load_at_start": [5.63134765625, 6.603515625, 6.45703125], "started": 1798421913.2465851, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "fetch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "git", "strategy": "fetch", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 10.501072723900982, "p50_ms": 94.251, "p95_ms": 103.691, "p99_ms": 107.585, "upload_pack_http_200": 200, "upload_pack_ms": [19.557, 24.88, 25.947]}, {"target": "git", "strategy": "fetch", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 35.82368253411309, "p50_ms": 108.128, "p95_ms": 117.991, "p99_ms": 124.312, "upload_pack_http_200": 800, "upload_pack_ms": [22.6, 28.311, 30.675]}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "fetch"},
+    {"target": "enroute-fleet", "round": 1, "load_at_start": [5.1787109375, 6.3125, 6.35546875], "started": 1798421964.631422, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "fetch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "enroute-fleet", "strategy": "fetch", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 23.436609908492375, "p50_ms": 42.128, "p95_ms": 47.0, "p99_ms": 49.403, "upload_pack_http_200": 200, "upload_pack_ms": [0.417, 0.709, 0.799]}, {"target": "enroute-fleet", "strategy": "fetch", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 74.93735833894216, "p50_ms": 51.15, "p95_ms": 58.78, "p99_ms": 68.225, "upload_pack_http_200": 800, "upload_pack_ms": [0.522, 1.069, 1.557]}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "fetch"},
+    {"target": "crab", "round": 1, "load_at_start": [4.94287109375, 6.107421875, 6.27685546875], "started": 1798421997.9984362, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "fetch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "crab", "strategy": "fetch", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 14.681150924407488, "p50_ms": 66.796, "p95_ms": 75.561, "p99_ms": 79.318, "upload_pack_http_200": 200, "upload_pack_ms": [1.65, 3.593, 8.828]}, {"target": "crab", "strategy": "fetch", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 47.13609739314821, "p50_ms": 83.24, "p95_ms": 93.08, "p99_ms": 95.326, "upload_pack_http_200": 800, "upload_pack_ms": [1.814, 3.214, 6.335]}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 203, "http_errors": {"401": 715}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "fetch"},
+    {"target": "crab", "round": 2, "load_at_start": [6.22021484375, 6.29150390625, 6.333984375], "started": 1798422045.111508, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "fetch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "crab", "strategy": "fetch", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 13.806826483507736, "p50_ms": 71.7, "p95_ms": 85.444, "p99_ms": 93.377, "upload_pack_http_200": 200, "upload_pack_ms": [1.782, 2.766, 8.219]}, {"target": "crab", "strategy": "fetch", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 46.947797500470365, "p50_ms": 82.822, "p95_ms": 95.262, "p99_ms": 101.115, "upload_pack_http_200": 800, "upload_pack_ms": [1.839, 3.157, 7.564]}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 203, "http_errors": {"401": 715}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "fetch"},
+    {"target": "enroute-fleet", "round": 2, "load_at_start": [7.17431640625, 6.50048828125, 6.4052734375], "started": 1798422092.40689, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "fetch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "enroute-fleet", "strategy": "fetch", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 22.265049014282727, "p50_ms": 44.89, "p95_ms": 49.157, "p99_ms": 51.598, "upload_pack_http_200": 200, "upload_pack_ms": [0.451, 0.723, 0.897]}, {"target": "enroute-fleet", "strategy": "fetch", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 76.73532073430962, "p50_ms": 50.105, "p95_ms": 57.214, "p99_ms": 61.807, "upload_pack_http_200": 800, "upload_pack_ms": [0.517, 0.981, 1.353]}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "fetch"},
+    {"target": "git", "round": 2, "load_at_start": [7.13525390625, 6.57373046875, 6.43505859375], "started": 1798422125.3562508, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "fetch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "git", "strategy": "fetch", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 11.336380801724653, "p50_ms": 89.886, "p95_ms": 94.252, "p99_ms": 96.974, "upload_pack_http_200": 200, "upload_pack_ms": [17.325, 22.782, 23.526]}, {"target": "git", "strategy": "fetch", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 30.38775102146778, "p50_ms": 105.346, "p95_ms": 218.277, "p99_ms": 266.496, "upload_pack_http_200": 800, "upload_pack_ms": [23.168, 49.092, 70.29]}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "fetch"},
+    {"target": "git", "round": 1, "load_at_start": [8.6201171875, 6.88916015625, 6.54736328125], "started": 1798422178.916833, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "pull", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "git", "strategy": "pull", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 7.403143651843593, "p50_ms": 130.599, "p95_ms": 158.515, "p99_ms": 176.924, "upload_pack_http_200": 200, "upload_pack_ms": [23.872, 30.374, 39.121]}, {"target": "git", "strategy": "pull", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 30.512202158312036, "p50_ms": 126.834, "p95_ms": 140.288, "p99_ms": 150.476, "upload_pack_http_200": 800, "upload_pack_ms": [22.409, 26.746, 29.97]}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "pull"},
+    {"target": "enroute-fleet", "round": 1, "load_at_start": [7.1630859375, 6.85791015625, 6.560546875], "started": 1798422239.554838, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "pull", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "enroute-fleet", "strategy": "pull", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 15.955003072228248, "p50_ms": 61.683, "p95_ms": 70.2, "p99_ms": 74.264, "upload_pack_http_200": 200, "upload_pack_ms": [0.437, 0.745, 0.946]}, {"target": "enroute-fleet", "strategy": "pull", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 51.451670824097604, "p50_ms": 76.306, "p95_ms": 84.5, "p99_ms": 93.964, "upload_pack_http_200": 800, "upload_pack_ms": [0.514, 1.13, 1.547]}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "pull"},
+    {"target": "crab", "round": 1, "load_at_start": [6.78955078125, 6.771484375, 6.53955078125], "started": 1798422277.688482, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "pull", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "crab", "strategy": "pull", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 10.78811480523233, "p50_ms": 90.014, "p95_ms": 101.941, "p99_ms": 115.631, "upload_pack_http_200": 200, "upload_pack_ms": [1.688, 5.576, 10.551]}, {"target": "crab", "strategy": "pull", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 36.90245086356225, "p50_ms": 106.236, "p95_ms": 117.676, "p99_ms": 118.66, "upload_pack_http_200": 800, "upload_pack_ms": [1.912, 3.853, 8.52]}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 203, "http_errors": {"401": 715}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "pull"},
+    {"target": "crab", "round": 2, "load_at_start": [5.89990234375, 6.48974609375, 6.4443359375], "started": 1798422329.325782, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "pull", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "crab", "strategy": "pull", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 10.794586934143407, "p50_ms": 89.712, "p95_ms": 109.417, "p99_ms": 113.407, "upload_pack_http_200": 200, "upload_pack_ms": [1.665, 7.828, 12.999]}, {"target": "crab", "strategy": "pull", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 37.15401023887156, "p50_ms": 103.917, "p95_ms": 123.694, "p99_ms": 129.077, "upload_pack_http_200": 800, "upload_pack_ms": [1.768, 3.192, 7.18]}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 203, "http_errors": {"401": 715}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "pull"},
+    {"target": "enroute-fleet", "round": 2, "load_at_start": [5.8974609375, 6.35986328125, 6.3955078125], "started": 1798422380.439893, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "pull", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "enroute-fleet", "strategy": "pull", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 15.595097723376472, "p50_ms": 63.002, "p95_ms": 72.038, "p99_ms": 81.492, "upload_pack_http_200": 200, "upload_pack_ms": [0.419, 0.68, 0.827]}, {"target": "enroute-fleet", "strategy": "pull", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 52.50833750549574, "p50_ms": 74.373, "p95_ms": 85.997, "p99_ms": 95.97, "upload_pack_http_200": 800, "upload_pack_ms": [0.493, 1.208, 1.787]}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "pull"},
+    {"target": "git", "round": 2, "load_at_start": [8.689453125, 6.96728515625, 6.6123046875], "started": 1798422417.9993641, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "pull", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--read-rounds", "100"], "results": [{"target": "git", "strategy": "pull", "concurrency": 1, "ok": 100, "reads": 100, "ops_per_sec": 8.752666723018237, "p50_ms": 113.458, "p95_ms": 121.597, "p99_ms": 122.792, "upload_pack_http_200": 200, "upload_pack_ms": [19.408, 24.577, 25.505]}, {"target": "git", "strategy": "pull", "concurrency": 4, "ok": 400, "reads": 400, "ops_per_sec": 30.98716608741025, "p50_ms": 124.357, "p95_ms": 136.579, "p99_ms": 153.004, "upload_pack_http_200": 800, "upload_pack_ms": [22.202, 25.697, 27.989]}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "pull"},
+    {"target": "git", "round": 1, "load_at_start": [7.90283203125, 7.04443359375, 6.66259765625], "started": 1798422473.1491368, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 427, "ok": 427, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 14.233333333333333, "p50_ms": 68.339042, "p95_ms": 79.686125, "p99_ms": 102.022458, "p999_ms": 128.666, "max_ms": 128.666, "clones": 427, "clone_ok": 427, "clone_p50_ms": 68.339042, "clone_p95_ms": 79.686125, "clone_p99_ms": 102.022458}, {"target": "git", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1173, "ok": 1173, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 39.1, "p50_ms": 96.351458, "p95_ms": 157.229125, "p99_ms": 222.731542, "p999_ms": 257.744166, "max_ms": 261.272375, "clones": 1173, "clone_ok": 1173, "clone_p50_ms": 96.351458, "clone_p95_ms": 157.229125, "clone_p99_ms": 222.731542}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "enroute-fleet", "round": 1, "load_at_start": [8.53271484375, 8.55859375, 7.4599609375], "started": 1798422710.030862, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 3634, "ok": 3634, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 121.13333333333334, "p50_ms": 8.189541, "p95_ms": 8.8245, "p99_ms": 9.367959, "p999_ms": 15.91875, "max_ms": 55.574459, "clones": 3634, "clone_ok": 3634, "clone_p50_ms": 8.189541, "clone_p95_ms": 8.8245, "clone_p99_ms": 9.367959}, {"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 11583, "ok": 11583, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 386.1, "p50_ms": 10.186875, "p95_ms": 12.161833, "p99_ms": 13.709416, "p999_ms": 16.679417, "max_ms": 19.856291, "clones": 11583, "clone_ok": 11583, "clone_p50_ms": 10.186875, "clone_p95_ms": 12.161833, "clone_p99_ms": 13.709416}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "crab", "round": 1, "load_at_start": [8.5576171875, 8.46923828125, 7.509765625], "started": 1798422785.0203478, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "clone", "storage": {"GET": 575, "path_cellar": 241, "service_us_cellar": 958908, "verb_us_GET": 1718872, "out_bytes": 1759766, "in_bytes": 115190, "PUT": 45, "verb_us_PUT": 319877, "cellar_put_other": 2, "puts_cellar": 44, "LIST": 133, "verb_us_LIST": 300165, "updates_cellar": 42, "RANGE": 51, "verb_us_RANGE": 129231, "cellar_put_node": 32, "cellar_put_capacity": 10, "path_auth": 376, "service_us_auth": 1000503, "path_accounts": 96, "service_us_accounts": 280756, "HEAD": 23, "verb_us_HEAD": 32565, "path_root": 7, "service_us_root": 12842, "v2_GET": 24, "v2_PUT": 1, "path_other_v2": 25, "service_us_other_v2": 59590, "path_refs": 14, "service_us_refs": 24494, "v2_LIST": 12, "path_pins": 9, "service_us_pins": 32317, "path_gc": 6, "service_us_gc": 17390, "puts_other_v2": 1, "creates_other_v2": 1, "git_payload": 9, "v2_RANGE": 9, "git_ranges": 9, "git_range_bytes": 1198566, "path_metadata": 42, "service_us_metadata": 100410, "path_manifests": 11, "service_us_manifests": 13500, "phase_ms": {"owner": [0.132, 0.185, 0.223]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 51.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [2.114, 5.938, 8.279], "git_ms": {"refs": [0.698, 0.916, 1.354], "git-upload-pack": [1.923, 4.748, 6.148]}, "longest_storage_gap_s": 0.988, "active_requests": 827, "total_requests": 827, "total_puts": 45, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2528, "ok": 2528, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 84.26666666666667, "p50_ms": 11.84375, "p95_ms": 13.89125, "p99_ms": 18.465208, "p999_ms": 21.186958, "max_ms": 106.095542, "clones": 2528, "clone_ok": 2528, "clone_p50_ms": 11.84375, "clone_p95_ms": 13.89125, "clone_p99_ms": 18.465208}, {"target": "crab", "strategy": "clone", "storage": {"GET": 650, "path_cellar": 297, "service_us_cellar": 1380887, "verb_us_GET": 1987367, "out_bytes": 351060, "in_bytes": 78438, "PUT": 47, "verb_us_PUT": 343477, "cellar_put_other": 3, "puts_cellar": 47, "creates_cellar": 3, "LIST": 92, "verb_us_LIST": 271264, "cellar_put_wake": 2, "preconditions": 1, "preconditions_cellar": 1, "precondition_us": 4281, "updates_cellar": 42, "cellar_put_node": 30, "cellar_put_capacity": 12, "path_auth": 387, "service_us_auth": 912885, "path_accounts": 106, "service_us_accounts": 276596, "HEAD": 21, "verb_us_HEAD": 39265, "path_pins": 12, "service_us_pins": 47300, "path_gc": 8, "service_us_gc": 23705, "phase_ms": {"owner": [0.162, 0.388, 0.668]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 30}, "slowest_lease_ms": 11.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [2.682, 7.001, 8.002], "git_ms": {"refs": [0.738, 2.359, 3.95], "git-upload-pack": [2.666, 6.294, 8.523]}, "longest_storage_gap_s": 1.304, "active_requests": 810, "total_requests": 810, "total_puts": 47, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 7712, "ok": 7712, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 257.06666666666666, "p50_ms": 14.967458, "p95_ms": 20.936291, "p99_ms": 26.428709, "p999_ms": 35.92325, "max_ms": 46.142666, "clones": 7712, "clone_ok": 7712, "clone_p50_ms": 14.967458, "clone_p95_ms": 20.936291, "clone_p99_ms": 26.428709}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 1, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "crab", "round": 2, "load_at_start": [7.97119140625, 8.3203125, 7.55810546875], "started": 1798422890.9268548, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "clone", "storage": {"GET": 580, "path_cellar": 261, "service_us_cellar": 1145794, "verb_us_GET": 1585929, "out_bytes": 1744475, "in_bytes": 117584, "PUT": 44, "verb_us_PUT": 308243, "cellar_put_other": 1, "puts_cellar": 43, "LIST": 121, "verb_us_LIST": 307713, "updates_cellar": 42, "RANGE": 51, "verb_us_RANGE": 98811, "cellar_put_node": 32, "cellar_put_capacity": 10, "path_auth": 361, "service_us_auth": 739825, "HEAD": 23, "verb_us_HEAD": 31947, "path_accounts": 92, "service_us_accounts": 212546, "path_root": 4, "service_us_root": 8944, "v2_GET": 16, "v2_PUT": 1, "path_other_v2": 20, "service_us_other_v2": 49464, "path_refs": 10, "service_us_refs": 21446, "v2_LIST": 8, "path_pins": 12, "service_us_pins": 54620, "path_gc": 6, "service_us_gc": 13988, "puts_other_v2": 1, "creates_other_v2": 1, "git_payload": 9, "v2_RANGE": 9, "git_ranges": 9, "git_range_bytes": 1198586, "path_metadata": 42, "service_us_metadata": 71939, "path_manifests": 11, "service_us_manifests": 14077, "phase_ms": {"owner": [0.136, 0.21, 0.343]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 12.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [2.258, 6.806, 9.83], "git_ms": {"refs": [0.757, 1.141, 2.094], "git-upload-pack": [1.785, 4.85, 7.127]}, "longest_storage_gap_s": 0.985, "active_requests": 819, "total_requests": 819, "total_puts": 44, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2482, "ok": 2482, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 82.73333333333333, "p50_ms": 11.87375, "p95_ms": 15.612792, "p99_ms": 19.619708, "p999_ms": 30.822125, "max_ms": 35.907958, "clones": 2482, "clone_ok": 2482, "clone_p50_ms": 11.87375, "clone_p95_ms": 15.612792, "clone_p99_ms": 19.619708}, {"target": "crab", "strategy": "clone", "storage": {"GET": 627, "path_cellar": 251, "service_us_cellar": 2187269, "verb_us_GET": 3705115, "out_bytes": 341537, "in_bytes": 71829, "PUT": 46, "verb_us_PUT": 551022, "cellar_put_other": 4, "puts_cellar": 46, "creates_cellar": 3, "LIST": 94, "verb_us_LIST": 586122, "cellar_put_wake": 2, "preconditions": 1, "preconditions_cellar": 1, "precondition_us": 8645, "updates_cellar": 40, "cellar_put_node": 30, "cellar_put_capacity": 10, "path_auth": 406, "service_us_auth": 2088829, "HEAD": 20, "verb_us_HEAD": 110819, "path_accounts": 112, "service_us_accounts": 580047, "v2_GET": 1, "path_other_v2": 1, "service_us_other_v2": 3867, "path_pins": 9, "service_us_pins": 51630, "path_gc": 8, "service_us_gc": 41436, "phase_ms": {"owner": [0.383, 3.812, 12.152]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 30}, "slowest_lease_ms": 62.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [4.774, 13.261, 29.07], "git_ms": {"refs": [2.234, 13.478, 35.406], "git-upload-pack": [6.253, 33.724, 74.767]}, "longest_storage_gap_s": 0.672, "active_requests": 787, "total_requests": 787, "total_puts": 46, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2815, "ok": 2815, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 93.83333333333333, "p50_ms": 30.555042, "p95_ms": 115.567083, "p99_ms": 176.834417, "p999_ms": 228.298791, "max_ms": 264.017375, "clones": 2815, "clone_ok": 2815, "clone_p50_ms": 30.555042, "clone_p95_ms": 115.567083, "clone_p99_ms": 176.834417}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 1, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "enroute-fleet", "round": 2, "load_at_start": [8.423828125, 9.28955078125, 8.13232421875], "started": 1798423054.3851168, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 3633, "ok": 3633, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 121.1, "p50_ms": 8.2145, "p95_ms": 8.89475, "p99_ms": 9.488625, "p999_ms": 10.745458, "max_ms": 19.704542, "clones": 3633, "clone_ok": 3633, "clone_p50_ms": 8.2145, "clone_p95_ms": 8.89475, "clone_p99_ms": 9.488625}, {"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 11511, "ok": 11511, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 383.7, "p50_ms": 10.259791, "p95_ms": 12.228667, "p99_ms": 13.59225, "p999_ms": 16.300583, "max_ms": 23.494, "clones": 11511, "clone_ok": 11511, "clone_p50_ms": 10.259791, "clone_p95_ms": 12.228667, "clone_p99_ms": 13.59225}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "git", "round": 2, "load_at_start": [8.3427734375, 8.89599609375, 8.06787109375], "started": 1798423129.278348, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 466, "ok": 466, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 15.533333333333333, "p50_ms": 63.967333, "p95_ms": 68.373208, "p99_ms": 70.387583, "p999_ms": 72.319708, "max_ms": 72.319708, "clones": 466, "clone_ok": 466, "clone_p50_ms": 63.967333, "clone_p95_ms": 68.373208, "clone_p99_ms": 70.387583}, {"target": "git", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1665, "ok": 1665, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 55.5, "p50_ms": 70.647209, "p95_ms": 79.841125, "p99_ms": 94.698333, "p999_ms": 146.058208, "max_ms": 146.349375, "clones": 1665, "clone_ok": 1665, "clone_p50_ms": 70.647209, "clone_p95_ms": 79.841125, "clone_p99_ms": 94.698333}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "git", "round": 1, "load_at_start": [7.07958984375, 8.34423828125, 7.91943359375], "started": 1798423200.856862, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 518, "ok": 518, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 17.266666666666666, "p50_ms": 56.70325, "p95_ms": 64.01175, "p99_ms": 73.3325, "p999_ms": 98.160834, "max_ms": 98.160834}, {"target": "git", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1902, "ok": 1902, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 63.4, "p50_ms": 61.865, "p95_ms": 71.6935, "p99_ms": 78.652917, "p999_ms": 99.918583, "max_ms": 100.8375}, {"target": "git", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "enroute-fleet", "round": 1, "load_at_start": [7.14697265625, 8.02734375, 7.82861328125], "started": 1798423272.381933, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2782, "ok": 2782, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 92.73333333333333, "p50_ms": 10.161166, "p95_ms": 14.996334, "p99_ms": 19.079833, "p999_ms": 30.005292, "max_ms": 30.905709}, {"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 3762, "ok": 3762, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 125.4, "p50_ms": 31.108708, "p95_ms": 47.308875, "p99_ms": 54.508042, "p999_ms": 73.65825, "max_ms": 89.52}, {"target": "enroute-fleet", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "crab", "round": 1, "load_at_start": [6.1650390625, 7.4814453125, 7.63232421875], "started": 1798423346.0673878, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "branch", "storage": {"GET": 2894, "path_cellar": 322, "service_us_cellar": 2936444, "verb_us_GET": 4551188, "out_bytes": 151990064, "in_bytes": 193463292, "PUT": 1181, "verb_us_PUT": 6874908, "cellar_put_other": 18, "puts_cellar": 73, "LIST": 589, "verb_us_LIST": 892687, "updates_cellar": 45, "RANGE": 889, "verb_us_RANGE": 1753281, "cellar_put_node": 33, "cellar_put_capacity": 12, "path_other": 1, "service_us_other": 37831, "path_other_lock": 63, "service_us_other_lock": 188897, "puts_other_lock": 60, "updates_other_lock": 60, "path_auth": 375, "service_us_auth": 705926, "HEAD": 202, "verb_us_HEAD": 155311, "path_accounts": 96, "service_us_accounts": 230774, "cellar_put_ltx": 10, "path_root": 275, "service_us_root": 397769, "v2_GET": 836, "v2_PUT": 508, "puts_root": 54, "path_other_v2": 1749, "service_us_other_v2": 5734511, "path_refs": 572, "service_us_refs": 951265, "v2_LIST": 434, "path_pins": 10, "service_us_pins": 56875, "path_gc": 846, "service_us_gc": 1084756, "puts_gc": 300, "updates_gc": 120, "puts_other_v2": 379, "creates_other_v2": 259, "git_payload": 772, "puts_refs": 75, "creates_refs": 1, "clock_requests": 360, "clock_us": 504865, "path_metadata": 934, "service_us_metadata": 1334183, "puts_metadata": 120, "creates_metadata": 120, "path_manifests": 513, "service_us_manifests": 605975, "puts_manifests": 120, "creates_manifests": 120, "updates_other_v2": 120, "updates_refs": 74, "updates_root": 54, "v2_RANGE": 818, "git_ranges": 818, "git_range_bytes": 41698668, "POST": 1, "verb_us_POST": 37831, "phase_ms": {"owner": [0.143, 0.266, 0.424], "body": [0.004, 0.005, 0.015], "graph": [0.244, 0.456, 2.095], "visibility": [0.014, 0.019, 0.028], "capsule_input": [0.023, 0.033, 0.041], "capsule_encode": [0.052, 0.072, 0.1], "append": [7.956, 14.658, 20.929], "origin": [15.971, 48.087, 70.957]}, "log_appends": {}, "origin_batches": {"107": 1, "21": 2, "24": 3, "3": 9, "22": 3, "79": 2, "31": 1, "4": 4, "25": 3, "74": 1, "29": 3, "28": 4, "78": 2, "27": 2, "19": 4, "32": 1, "20": 1, "54": 2, "61": 1, "11": 1, "39": 1, "26": 1, "33": 5, "23": 1, "86": 1, "77": 1, "83": 2, "42": 1, "84": 2, "41": 1, "6": 1, "15": 2, "34": 1, "81": 1, "37": 1, "30": 1, "73": 1, "68": 1}, "lease_attempts": {"applied": 33}, "slowest_lease_ms": 26.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 2577, "http_errors": {}, "storage_ms": [1.215, 7.036, 25.707], "git_ms": {"refs": [0.828, 2.904, 8.287], "git-upload-pack": [18.096, 18.096, 18.096], "git-receive-pack": [9.809, 21.111, 28.436]}, "longest_storage_gap_s": 0.787, "active_requests": 5756, "total_requests": 5756, "total_puts": 1181, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2165, "ok": 2165, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 72.16666666666667, "p50_ms": 12.0275, "p95_ms": 25.241, "p99_ms": 33.095208, "p999_ms": 43.279125, "max_ms": 65.248916}, {"target": "crab", "strategy": "branch", "storage": {"GET": 1591, "path_cellar": 369, "service_us_cellar": 4722850, "verb_us_GET": 5349696, "out_bytes": 210094514, "in_bytes": 267466628, "PUT": 746, "verb_us_PUT": 11290760, "cellar_put_other": 21, "puts_cellar": 74, "creates_cellar": 2, "LIST": 266, "verb_us_LIST": 626261, "cellar_put_wake": 2, "updates_cellar": 42, "RANGE": 895, "verb_us_RANGE": 3597966, "cellar_put_node": 31, "cellar_put_capacity": 10, "path_other": 1, "service_us_other": 21114, "path_other_lock": 24, "service_us_other_lock": 65707, "puts_other_lock": 20, "updates_other_lock": 20, "path_auth": 369, "service_us_auth": 967296, "HEAD": 81, "verb_us_HEAD": 78677, "path_accounts": 99, "service_us_accounts": 266958, "cellar_put_ltx": 10, "path_root": 89, "service_us_root": 142521, "v2_GET": 529, "v2_PUT": 476, "puts_root": 20, "path_other_v2": 1494, "service_us_other_v2": 11619917, "path_refs": 436, "service_us_refs": 1677456, "v2_LIST": 138, "path_pins": 11, "service_us_pins": 48971, "path_gc": 286, "service_us_gc": 443284, "puts_gc": 100, "updates_gc": 40, "puts_other_v2": 274, "creates_other_v2": 240, "git_payload": 986, "puts_refs": 182, "creates_refs": 4, "clock_requests": 120, "clock_us": 190169, "path_metadata": 255, "service_us_metadata": 777900, "puts_metadata": 38, "creates_metadata": 38, "path_manifests": 149, "service_us_manifests": 240202, "puts_manifests": 38, "creates_manifests": 38, "updates_other_v2": 34, "updates_refs": 178, "updates_root": 20, "v2_RANGE": 876, "git_ranges": 876, "git_range_bytes": 62548165, "POST": 3, "verb_us_POST": 50816, "phase_ms": {"owner": [1.047, 16.375, 38.969], "body": [0.004, 0.013, 0.026], "graph": [0.384, 3.596, 9.406], "visibility": [0.016, 0.035, 0.06], "capsule_input": [0.025, 0.049, 0.068], "capsule_encode": [0.067, 0.175, 1.66], "append": [17.18, 57.431, 116.627], "origin": [47.344, 70.154, 91.826]}, "log_appends": {}, "origin_batches": {"142": 1, "137": 1, "134": 1, "94": 1, "130": 1, "25": 2, "10": 1, "93": 1, "146": 1, "140": 1, "121": 1, "8": 3, "103": 1, "13": 1, "95": 1, "143": 1, "139": 1, "127": 1, "125": 1, "9": 1, "92": 1, "150": 1, "152": 1, "102": 1, "4": 2, "60": 1, "14": 1, "2": 1, "57": 3, "23": 1, "67": 1, "64": 2, "40": 1, "27": 1, "31": 1, "19": 1, "62": 1, "44": 1, "38": 1}, "lease_attempts": {"applied": 31}, "slowest_lease_ms": 402.0, "fenced": 0, "expired_authority": 2, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 3209, "http_errors": {}, "storage_ms": [2.254, 21.526, 50.904], "git_ms": {"refs": [4.278, 21.705, 43.149], "git-upload-pack": [1.778, 1.778, 1.778], "git-receive-pack": [25.657, 82.555, 150.042]}, "longest_storage_gap_s": 0.89, "active_requests": 3582, "total_requests": 3582, "total_puts": 746, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2555, "ok": 2555, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 85.16666666666667, "p50_ms": 34.3555, "p95_ms": 106.029583, "p99_ms": 199.36125, "p999_ms": 442.654833, "max_ms": 502.196}, {"target": "crab", "verified_branches": 6}, {"target": "crab", "accepted_groups": {}, "failures": {"Git push authority expired": 2}, "receive_pack_http_200": 5787, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "crab", "round": 2, "load_at_start": [8.4111328125, 7.6455078125, 7.65966796875], "started": 1798423444.7644742, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "branch", "storage": {"GET": 2768, "path_cellar": 319, "service_us_cellar": 3292854, "verb_us_GET": 4766393, "out_bytes": 166675552, "in_bytes": 210630782, "PUT": 1155, "verb_us_PUT": 7382512, "cellar_put_other": 19, "puts_cellar": 73, "LIST": 588, "verb_us_LIST": 984458, "cellar_put_wake": 2, "updates_cellar": 44, "DELETE": 2, "verb_us_DELETE": 9164, "RANGE": 884, "verb_us_RANGE": 1850055, "cellar_put_node": 32, "cellar_put_capacity": 10, "path_other": 1, "service_us_other": 32518, "path_other_lock": 61, "service_us_other_lock": 184320, "puts_other_lock": 58, "updates_other_lock": 58, "cellar_put_ltx": 10, "path_auth": 398, "service_us_auth": 698537, "path_accounts": 100, "service_us_accounts": 222502, "HEAD": 199, "verb_us_HEAD": 162462, "path_root": 268, "service_us_root": 410474, "v2_GET": 817, "v2_PUT": 502, "puts_root": 54, "path_other_v2": 1725, "service_us_other_v2": 6203202, "path_refs": 559, "service_us_refs": 997747, "v2_LIST": 422, "path_pins": 9, "service_us_pins": 82607, "path_gc": 818, "service_us_gc": 1087340, "puts_gc": 290, "updates_gc": 116, "puts_other_v2": 374, "creates_other_v2": 258, "git_payload": 768, "puts_refs": 74, "creates_refs": 1, "clock_requests": 348, "clock_us": 502456, "path_metadata": 843, "service_us_metadata": 1328796, "puts_metadata": 116, "creates_metadata": 116, "path_manifests": 496, "service_us_manifests": 646665, "puts_manifests": 116, "creates_manifests": 116, "updates_other_v2": 116, "updates_refs": 73, "updates_root": 54, "v2_RANGE": 811, "git_ranges": 811, "git_range_bytes": 46510910, "POST": 1, "verb_us_POST": 32518, "phase_ms": {"owner": [0.149, 0.278, 0.477], "body": [0.004, 0.005, 0.015], "graph": [0.264, 0.472, 2.24], "visibility": [0.015, 0.02, 0.031], "capsule_input": [0.024, 0.033, 0.043], "capsule_encode": [0.054, 0.076, 0.117], "append": [7.718, 14.446, 20.457], "origin": [18.782, 46.264, 57.559]}, "log_appends": {}, "origin_batches": {"96": 1, "32": 2, "27": 3, "3": 7, "21": 3, "77": 3, "28": 3, "4": 2, "22": 1, "85": 2, "31": 4, "82": 2, "15": 1, "23": 3, "84": 1, "35": 4, "19": 4, "86": 1, "78": 1, "24": 1, "87": 2, "17": 4, "38": 1, "13": 2, "5": 1, "26": 1, "2": 2, "74": 1, "30": 2, "39": 1, "80": 1, "20": 2, "36": 1, "75": 1, "37": 2, "81": 1}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 23.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 2601, "http_errors": {}, "storage_ms": [1.29, 8.515, 24.457], "git_ms": {"refs": [0.824, 3.178, 6.548], "git-upload-pack": [2.275, 2.275, 2.275], "git-receive-pack": [9.643, 21.73, 27.982]}, "longest_storage_gap_s": 0.879, "active_requests": 5597, "total_requests": 5597, "total_puts": 1155, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2181, "ok": 2181, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 72.7, "p50_ms": 11.839416, "p95_ms": 25.618208, "p99_ms": 35.602417, "p999_ms": 46.633375, "max_ms": 56.813}, {"target": "crab", "strategy": "branch", "storage": {"GET": 1197, "path_cellar": 365, "service_us_cellar": 4088912, "verb_us_GET": 4844629, "out_bytes": 97737015, "in_bytes": 172733581, "PUT": 583, "verb_us_PUT": 10894516, "cellar_put_other": 20, "puts_cellar": 71, "creates_cellar": 3, "LIST": 193, "verb_us_LIST": 624544, "cellar_put_wake": 2, "preconditions": 2, "preconditions_cellar": 1, "precondition_us": 10587, "updates_cellar": 42, "RANGE": 259, "verb_us_RANGE": 992106, "cellar_put_node": 30, "cellar_put_capacity": 12, "path_other": 1, "service_us_other": 100588, "path_other_lock": 16, "service_us_other_lock": 67879, "puts_other_lock": 12, "updates_other_lock": 12, "cellar_put_ltx": 7, "path_auth": 345, "service_us_auth": 831444, "path_accounts": 92, "service_us_accounts": 265895, "HEAD": 57, "verb_us_HEAD": 70783, "path_root": 49, "service_us_root": 113966, "v2_GET": 361, "v2_PUT": 394, "puts_root": 12, "path_other_v2": 723, "service_us_other_v2": 9041726, "path_refs": 312, "service_us_refs": 1751168, "v2_LIST": 76, "path_pins": 12, "service_us_pins": 70240, "path_gc": 174, "service_us_gc": 338086, "puts_gc": 60, "updates_gc": 24, "puts_other_v2": 218, "creates_other_v2": 199, "git_payload": 469, "puts_refs": 164, "creates_refs": 4, "clock_requests": 72, "clock_us": 149927, "path_metadata": 125, "service_us_metadata": 681767, "puts_metadata": 23, "creates_metadata": 23, "path_manifests": 78, "service_us_manifests": 193921, "puts_manifests": 23, "creates_manifests": 23, "updates_other_v2": 19, "updates_refs": 160, "updates_root": 12, "v2_RANGE": 253, "git_ranges": 253, "git_range_bytes": 31678680, "POST": 3, "verb_us_POST": 119014, "preconditions_manifests": 1, "phase_ms": {"owner": [0.735, 21.98, 42.758], "body": [0.005, 0.016, 0.045], "graph": [0.574, 6.221, 12.407], "visibility": [0.022, 0.058, 0.1], "capsule_input": [0.033, 0.071, 0.106], "capsule_encode": [0.101, 0.456, 3.903], "append": [27.981, 66.056, 121.796], "origin": [51.83, 104.073, 165.386]}, "log_appends": {}, "origin_batches": {"17": 1, "74": 2, "59": 2, "49": 4, "65": 3, "75": 2, "68": 2, "72": 1, "27": 1, "61": 1, "8": 2, "1": 1, "13": 1, "67": 1, "70": 2, "24": 1, "60": 1, "2": 1, "35": 1, "18": 2, "54": 1, "139": 1, "140": 1, "19": 1, "92": 1, "5": 1, "11": 1, "32": 1, "71": 1, "69": 1}, "lease_attempts": {"applied": 30}, "slowest_lease_ms": 58.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 2188, "http_errors": {}, "storage_ms": [2.882, 31.57, 81.072], "git_ms": {"refs": [6.233, 28.247, 48.183], "git-upload-pack": [10.462, 10.462, 10.462], "git-receive-pack": [49.18, 98.299, 170.033]}, "longest_storage_gap_s": 0.751, "active_requests": 2292, "total_requests": 2292, "total_puts": 583, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 1887, "ok": 1887, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 62.9, "p50_ms": 58.376667, "p95_ms": 122.567042, "p99_ms": 201.120209, "p999_ms": 341.087458, "max_ms": 356.72425}, {"target": "crab", "verified_branches": 6}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 4790, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "enroute-fleet", "round": 2, "load_at_start": [8.4287109375, 7.8671875, 7.74169921875], "started": 1798423539.3955252, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2759, "ok": 2759, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 91.96666666666667, "p50_ms": 10.497209, "p95_ms": 14.859792, "p99_ms": 19.834834, "p999_ms": 30.57275, "max_ms": 31.042792}, {"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 4159, "ok": 4159, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 138.63333333333333, "p50_ms": 27.817292, "p95_ms": 44.239667, "p99_ms": 51.231708, "p999_ms": 63.292167, "max_ms": 78.592375}, {"target": "enroute-fleet", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "git", "round": 2, "load_at_start": [7.189453125, 7.6123046875, 7.65234375], "started": 1798423613.050219, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 507, "ok": 507, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 16.9, "p50_ms": 58.072875, "p95_ms": 64.099041, "p99_ms": 67.408916, "p999_ms": 175.512542, "max_ms": 175.512542}, {"target": "git", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1788, "ok": 1788, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 59.6, "p50_ms": 65.569958, "p95_ms": 78.095959, "p99_ms": 85.51825, "p999_ms": 96.974917, "max_ms": 98.321834}, {"target": "git", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"}
+  ],
+  "lower_load_comparison": [
+    {"target": "git", "round": 1, "load_at_start": [5.53076171875, 7.0390625, 7.42626953125], "started": 1798423739.68674, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 529, "ok": 529, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 17.633333333333333, "p50_ms": 55.709, "p95_ms": 61.639416, "p99_ms": 66.550084, "p999_ms": 114.381458, "max_ms": 114.381458}, {"target": "git", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1506, "ok": 1506, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 50.2, "p50_ms": 73.150042, "p95_ms": 115.38, "p99_ms": 136.83, "p999_ms": 186.6475, "max_ms": 193.889583}, {"target": "git", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "enroute-fleet", "round": 1, "load_at_start": [5.7783203125, 6.822265625, 7.2802734375], "started": 1798423901.5246248, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2737, "ok": 2737, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 91.23333333333333, "p50_ms": 10.614459, "p95_ms": 15.029833, "p99_ms": 18.799958, "p999_ms": 31.624292, "max_ms": 38.197917}, {"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 3906, "ok": 3906, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 130.2, "p50_ms": 29.848333, "p95_ms": 46.4605, "p99_ms": 54.357125, "p999_ms": 108.636, "max_ms": 124.464584}, {"target": "enroute-fleet", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "crab", "round": 1, "load_at_start": [5.76904296875, 6.5283203125, 7.11572265625], "started": 1798423990.186323, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "branch", "storage": {"GET": 2668, "path_cellar": 313, "service_us_cellar": 2966600, "verb_us_GET": 4524680, "out_bytes": 142868880, "in_bytes": 192278543, "PUT": 1081, "verb_us_PUT": 7336723, "cellar_put_other": 17, "puts_cellar": 71, "LIST": 560, "verb_us_LIST": 1004835, "cellar_put_wake": 4, "updates_cellar": 45, "DELETE": 4, "verb_us_DELETE": 22344, "RANGE": 815, "verb_us_RANGE": 2053345, "cellar_put_node": 31, "cellar_put_capacity": 10, "path_other": 1, "service_us_other": 6681, "path_other_lock": 57, "service_us_other_lock": 182476, "puts_other_lock": 54, "updates_other_lock": 54, "cellar_put_ltx": 9, "path_auth": 398, "service_us_auth": 766529, "path_accounts": 100, "service_us_accounts": 228043, "HEAD": 186, "verb_us_HEAD": 190297, "path_root": 253, "service_us_root": 466718, "v2_GET": 773, "v2_PUT": 470, "puts_root": 50, "path_other_v2": 1605, "service_us_other_v2": 6190634, "path_refs": 532, "service_us_refs": 1048883, "v2_LIST": 398, "path_pins": 9, "service_us_pins": 52327, "path_gc": 762, "service_us_gc": 1252965, "puts_gc": 270, "updates_gc": 108, "puts_other_v2": 349, "creates_other_v2": 241, "git_payload": 720, "puts_refs": 71, "creates_refs": 1, "clock_requests": 324, "clock_us": 591822, "path_metadata": 823, "service_us_metadata": 1333749, "puts_metadata": 108, "creates_metadata": 108, "path_manifests": 462, "service_us_manifests": 643300, "puts_manifests": 108, "creates_manifests": 108, "updates_other_v2": 108, "updates_refs": 70, "updates_root": 50, "v2_RANGE": 749, "git_ranges": 749, "git_range_bytes": 40334555, "POST": 1, "verb_us_POST": 6681, "phase_ms": {"owner": [0.172, 0.375, 0.823], "body": [0.004, 0.013, 0.029], "graph": [0.296, 0.657, 2.367], "visibility": [0.015, 0.028, 0.054], "capsule_input": [0.025, 0.045, 0.077], "capsule_encode": [0.058, 0.113, 0.185], "append": [7.641, 15.433, 24.43], "origin": [20.287, 49.462, 66.814]}, "log_appends": {}, "origin_batches": {"1": 1, "53": 1, "70": 2, "4": 6, "22": 4, "3": 5, "31": 1, "72": 3, "32": 4, "26": 5, "96": 1, "6": 1, "23": 2, "28": 1, "73": 1, "29": 3, "91": 1, "8": 1, "99": 1, "30": 1, "86": 1, "12": 1, "24": 1, "41": 3, "5": 1, "27": 1, "84": 2, "17": 1, "35": 2, "71": 1, "36": 1, "34": 1, "2": 1, "20": 1, "62": 1, "18": 1, "77": 1, "25": 2, "79": 1, "39": 1, "15": 1}, "lease_attempts": {"applied": 31}, "slowest_lease_ms": 16.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 2425, "http_errors": {}, "storage_ms": [1.476, 7.634, 24.221], "git_ms": {"refs": [0.891, 3.601, 8.586], "git-upload-pack": [2.409, 2.409, 2.409], "git-receive-pack": [10.135, 22.757, 34.295]}, "longest_storage_gap_s": 0.852, "active_requests": 5315, "total_requests": 5315, "total_puts": 1081, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2104, "ok": 2104, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 70.13333333333334, "p50_ms": 12.332458, "p95_ms": 26.552417, "p99_ms": 38.004125, "p999_ms": 64.623, "max_ms": 67.692958}, {"target": "crab", "strategy": "branch", "storage": {"GET": 1235, "path_cellar": 353, "service_us_cellar": 3919953, "verb_us_GET": 4920464, "out_bytes": 106236422, "in_bytes": 177039091, "PUT": 561, "verb_us_PUT": 9576486, "cellar_put_other": 18, "puts_cellar": 71, "creates_cellar": 3, "LIST": 210, "verb_us_LIST": 555858, "cellar_put_wake": 2, "preconditions": 1, "preconditions_cellar": 1, "precondition_us": 3265, "updates_cellar": 44, "RANGE": 588, "verb_us_RANGE": 2098580, "cellar_put_node": 32, "cellar_put_capacity": 12, "path_other": 1, "service_us_other": 27652, "path_other_lock": 16, "service_us_other_lock": 41118, "puts_other_lock": 12, "updates_other_lock": 12, "cellar_put_ltx": 7, "path_auth": 357, "service_us_auth": 843636, "path_accounts": 96, "service_us_accounts": 282428, "HEAD": 57, "verb_us_HEAD": 59237, "path_root": 58, "service_us_root": 110274, "v2_GET": 383, "v2_PUT": 374, "puts_root": 12, "path_other_v2": 1037, "service_us_other_v2": 9348576, "path_refs": 334, "service_us_refs": 1647687, "v2_LIST": 95, "path_pins": 12, "service_us_pins": 34253, "path_gc": 174, "service_us_gc": 261618, "puts_gc": 60, "updates_gc": 24, "puts_other_v2": 207, "creates_other_v2": 189, "git_payload": 708, "puts_refs": 155, "creates_refs": 4, "clock_requests": 72, "clock_us": 103208, "path_metadata": 130, "service_us_metadata": 497085, "puts_metadata": 22, "creates_metadata": 22, "path_manifests": 86, "service_us_manifests": 255333, "puts_manifests": 22, "creates_manifests": 22, "updates_other_v2": 18, "updates_refs": 151, "updates_root": 12, "v2_RANGE": 577, "git_ranges": 577, "git_range_bytes": 29086593, "POST": 3, "verb_us_POST": 58988, "phase_ms": {"owner": [0.674, 23.018, 43.096], "body": [0.005, 0.017, 0.032], "graph": [0.574, 6.24, 12.203], "visibility": [0.022, 0.059, 0.139], "capsule_input": [0.033, 0.071, 0.105], "capsule_encode": [0.107, 0.489, 4.427], "append": [29.36, 58.813, 100.688], "origin": [49.196, 78.734, 180.865]}, "log_appends": {}, "origin_batches": {"70": 1, "79": 2, "69": 1, "74": 2, "67": 5, "65": 3, "58": 1, "25": 1, "10": 1, "3": 1, "61": 3, "73": 1, "46": 1, "60": 1, "7": 1, "1": 1, "68": 2, "6": 1, "71": 1, "66": 1, "63": 1, "59": 1, "32": 1, "64": 1, "8": 1, "4": 1, "62": 1, "19": 1, "75": 1}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 20.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 2120, "http_errors": {}, "storage_ms": [2.689, 27.652, 58.854], "git_ms": {"refs": [7.295, 29.647, 50.782], "git-upload-pack": [8.061, 8.061, 8.061], "git-receive-pack": [50.093, 87.937, 142.486]}, "longest_storage_gap_s": 1.03, "active_requests": 2654, "total_requests": 2654, "total_puts": 561, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 1775, "ok": 1775, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 59.166666666666664, "p50_ms": 62.334959, "p95_ms": 108.080625, "p99_ms": 203.701667, "p999_ms": 332.257333, "max_ms": 350.91175}, {"target": "crab", "verified_branches": 6}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 4546, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "crab", "round": 2, "load_at_start": [5.24169921875, 6.6728515625, 7.04248046875], "started": 1798424344.990031, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "branch", "storage": {"GET": 3066, "path_cellar": 306, "service_us_cellar": 2345942, "verb_us_GET": 3605521, "out_bytes": 180522934, "in_bytes": 228713706, "PUT": 1291, "verb_us_PUT": 6969394, "cellar_put_other": 18, "puts_cellar": 71, "LIST": 634, "verb_us_LIST": 834085, "updates_cellar": 42, "RANGE": 1068, "verb_us_RANGE": 1861769, "cellar_put_node": 32, "cellar_put_capacity": 10, "path_other": 1, "service_us_other": 9754, "path_other_lock": 69, "service_us_other_lock": 187833, "puts_other_lock": 66, "updates_other_lock": 66, "cellar_put_ltx": 11, "path_auth": 377, "service_us_auth": 544687, "path_accounts": 96, "service_us_accounts": 172116, "HEAD": 221, "verb_us_HEAD": 163194, "path_root": 302, "service_us_root": 390559, "v2_GET": 923, "v2_PUT": 560, "puts_root": 60, "path_other_v2": 2017, "service_us_other_v2": 6043382, "path_refs": 631, "service_us_refs": 979059, "v2_LIST": 478, "path_pins": 9, "service_us_pins": 20808, "path_gc": 930, "service_us_gc": 1071385, "puts_gc": 330, "updates_gc": 132, "puts_other_v2": 419, "creates_other_v2": 287, "git_payload": 937, "puts_refs": 81, "creates_refs": 1, "clock_requests": 396, "clock_us": 500145, "path_metadata": 979, "service_us_metadata": 1133171, "puts_metadata": 132, "creates_metadata": 132, "path_manifests": 564, "service_us_manifests": 545021, "puts_manifests": 132, "creates_manifests": 132, "updates_other_v2": 132, "updates_refs": 80, "updates_root": 60, "v2_RANGE": 989, "git_ranges": 989, "git_range_bytes": 54955960, "POST": 1, "verb_us_POST": 9754, "phase_ms": {"owner": [0.127, 0.229, 0.398], "body": [0.003, 0.004, 0.013], "graph": [0.197, 0.365, 1.728], "visibility": [0.011, 0.016, 0.02], "capsule_input": [0.019, 0.027, 0.03], "capsule_encode": [0.049, 0.064, 0.075], "append": [7.652, 13.151, 18.455], "origin": [15.359, 46.9, 66.476]}, "log_appends": {}, "origin_batches": {"98": 1, "30": 3, "29": 7, "3": 11, "20": 3, "91": 1, "17": 2, "24": 3, "72": 1, "26": 3, "19": 3, "80": 1, "28": 2, "73": 1, "88": 3, "10": 1, "2": 2, "81": 2, "25": 2, "83": 1, "14": 2, "39": 1, "4": 1, "22": 1, "94": 1, "12": 1, "84": 2, "85": 2, "18": 1, "38": 1, "76": 1, "36": 2, "7": 1, "86": 1, "13": 2, "32": 1, "87": 1, "9": 1, "35": 1, "34": 2, "27": 2}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 12.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 2822, "http_errors": {}, "storage_ms": [1.016, 6.006, 19.325], "git_ms": {"refs": [0.642, 2.631, 6.073], "git-upload-pack": [7.16, 7.16, 7.16], "git-receive-pack": [9.195, 19.594, 24.931]}, "longest_storage_gap_s": 0.754, "active_requests": 6281, "total_requests": 6281, "total_puts": 1291, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2397, "ok": 2397, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 79.9, "p50_ms": 10.977417, "p95_ms": 22.80275, "p99_ms": 28.801417, "p999_ms": 37.856041, "max_ms": 46.617833}, {"target": "crab", "strategy": "branch", "storage": {"GET": 1652, "path_cellar": 1153, "service_us_cellar": 6007688, "verb_us_GET": 4218168, "out_bytes": 231393642, "in_bytes": 436142106, "PUT": 1333, "verb_us_PUT": 11300193, "cellar_put_other": 17, "puts_cellar": 709, "creates_cellar": 3, "LIST": 269, "verb_us_LIST": 691611, "cellar_put_wake": 2, "preconditions": 1, "preconditions_cellar": 1, "precondition_us": 886, "updates_cellar": 44, "RANGE": 823, "verb_us_RANGE": 2419825, "cellar_put_node": 32, "cellar_put_capacity": 12, "path_other": 1, "service_us_other": 12076, "path_other_lock": 23, "service_us_other_lock": 74985, "puts_other_lock": 20, "updates_other_lock": 20, "cellar_put_ltx": 646, "path_auth": 324, "service_us_auth": 845027, "path_accounts": 85, "service_us_accounts": 290088, "HEAD": 81, "verb_us_HEAD": 69318, "path_root": 90, "service_us_root": 142465, "v2_GET": 457, "v2_PUT": 424, "puts_root": 20, "path_other_v2": 1348, "service_us_other_v2": 8607372, "path_refs": 381, "service_us_refs": 1456866, "v2_LIST": 140, "path_pins": 12, "service_us_pins": 46329, "path_gc": 286, "service_us_gc": 379952, "puts_gc": 100, "updates_gc": 40, "puts_other_v2": 252, "creates_other_v2": 212, "git_payload": 863, "puts_refs": 152, "creates_refs": 4, "clock_requests": 120, "clock_us": 174108, "path_metadata": 300, "service_us_metadata": 686049, "puts_metadata": 40, "creates_metadata": 40, "path_manifests": 170, "service_us_manifests": 215414, "puts_manifests": 40, "creates_manifests": 40, "updates_other_v2": 40, "updates_refs": 148, "updates_root": 20, "v2_RANGE": 798, "git_ranges": 798, "git_range_bytes": 55829285, "POST": 15, "verb_us_POST": 65196, "phase_ms": {"owner": [0.664, 10.023, 17.073], "body": [0.003, 0.011, 0.021], "graph": [0.329, 2.773, 5.635], "visibility": [0.013, 0.026, 0.041], "capsule_input": [0.022, 0.031, 0.048], "capsule_encode": [0.063, 0.14, 0.843], "append": [14.572, 29.406, 45.104], "origin": [51.057, 64.934, 68.922]}, "log_appends": {}, "origin_batches": {"36": 1, "157": 1, "156": 1, "150": 1, "14": 3, "102": 1, "44": 1, "10": 1, "93": 1, "147": 1, "131": 2, "133": 1, "128": 1, "12": 1, "120": 1, "139": 1, "152": 1, "94": 1, "132": 1, "103": 1, "146": 1, "143": 1, "117": 1, "11": 1, "113": 1, "15": 1, "105": 1, "140": 2, "116": 1, "4": 2, "101": 1, "153": 1, "92": 1}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 31.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 3605, "http_errors": {}, "storage_ms": [2.37, 14.734, 40.091], "git_ms": {"refs": [3.432, 12.642, 21.498], "git-upload-pack": [1.555, 1.555, 1.555], "git-receive-pack": [22.6, 41.665, 57.322]}, "longest_storage_gap_s": 1.541, "active_requests": 4173, "total_requests": 4173, "total_puts": 1333, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2935, "ok": 2935, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 97.83333333333333, "p50_ms": 27.628916, "p95_ms": 48.90475, "p99_ms": 66.653666, "p999_ms": 5240.613917, "max_ms": 5261.567292}, {"target": "crab", "verified_branches": 6}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 6428, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "enroute-fleet", "round": 2, "load_at_start": [4.17822265625, 5.962890625, 6.73388671875], "started": 1798424424.9698508, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2416, "ok": 2416, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 80.53333333333333, "p50_ms": 11.869125, "p95_ms": 17.894958, "p99_ms": 24.198708, "p999_ms": 38.800834, "max_ms": 46.750083}, {"target": "enroute-fleet", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 1334, "ok": 1334, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 44.46666666666667, "p50_ms": 79.171375, "p95_ms": 196.306917, "p99_ms": 297.634667, "p999_ms": 458.902833, "max_ms": 467.066958}, {"target": "enroute-fleet", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "git", "round": 2, "load_at_start": [5.53759765625, 5.9619140625, 6.65185546875], "started": 1798424513.61686, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "branch", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "branch", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 531, "ok": 531, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 17.7, "p50_ms": 55.214125, "p95_ms": 61.77975, "p99_ms": 87.525708, "p999_ms": 110.136416, "max_ms": 110.136416}, {"target": "git", "strategy": "branch", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1468, "ok": 1468, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 48.93333333333333, "p50_ms": 77.509541, "p95_ms": 109.003667, "p99_ms": 127.177791, "p999_ms": 152.173833, "max_ms": 157.145}, {"target": "git", "verified_branches": 6}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "branch"},
+    {"target": "git", "round": 1, "load_at_start": [5.5400390625, 6.80126953125, 6.89990234375], "started": 1798424795.6301491, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 397, "ok": 397, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 13.233333333333333, "p50_ms": 75.259917, "p95_ms": 86.113833, "p99_ms": 96.504333, "p999_ms": 110.698083, "max_ms": 110.698083, "clones": 397, "clone_ok": 397, "clone_p50_ms": 75.259917, "clone_p95_ms": 86.113833, "clone_p99_ms": 96.504333}, {"target": "git", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1347, "ok": 1347, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 44.9, "p50_ms": 88.783583, "p95_ms": 106.6895, "p99_ms": 121.829375, "p999_ms": 175.090666, "max_ms": 177.814583, "clones": 1347, "clone_ok": 1347, "clone_p50_ms": 88.783583, "clone_p95_ms": 106.6895, "clone_p99_ms": 121.829375}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "enroute-fleet", "round": 1, "load_at_start": [5.7734375, 7.2392578125, 7.134765625], "started": 1798425019.862976, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2937, "ok": 2937, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 97.9, "p50_ms": 9.156125, "p95_ms": 16.161209, "p99_ms": 21.752666, "p999_ms": 34.417791, "max_ms": 39.007292, "clones": 2937, "clone_ok": 2937, "clone_p50_ms": 9.156125, "clone_p95_ms": 16.161209, "clone_p99_ms": 21.752666}, {"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 11216, "ok": 11216, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 373.8666666666667, "p50_ms": 10.208583, "p95_ms": 13.725292, "p99_ms": 18.431334, "p999_ms": 34.14, "max_ms": 50.345208, "clones": 11216, "clone_ok": 11216, "clone_p50_ms": 10.208583, "clone_p95_ms": 13.725292, "clone_p99_ms": 18.431334}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "crab", "round": 1, "load_at_start": [5.26416015625, 6.9931640625, 7.078125], "started": 1798425138.893259, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "clone", "storage": {"GET": 599, "path_cellar": 255, "service_us_cellar": 869001, "verb_us_GET": 1242317, "out_bytes": 1740313, "in_bytes": 83646, "PUT": 49, "verb_us_PUT": 275825, "cellar_put_other": 2, "puts_cellar": 48, "LIST": 143, "verb_us_LIST": 300057, "cellar_put_wake": 4, "updates_cellar": 46, "DELETE": 4, "verb_us_DELETE": 12362, "RANGE": 48, "verb_us_RANGE": 136139, "cellar_put_node": 32, "cellar_put_capacity": 10, "path_auth": 405, "service_us_auth": 662674, "path_accounts": 102, "service_us_accounts": 199985, "HEAD": 25, "verb_us_HEAD": 28701, "path_root": 6, "service_us_root": 13131, "v2_GET": 21, "v2_PUT": 1, "path_other_v2": 23, "service_us_other_v2": 59279, "path_refs": 12, "service_us_refs": 24945, "v2_LIST": 10, "path_pins": 9, "service_us_pins": 28675, "path_gc": 6, "service_us_gc": 12862, "puts_other_v2": 1, "creates_other_v2": 1, "git_payload": 9, "v2_RANGE": 9, "git_ranges": 9, "git_range_bytes": 1198540, "path_metadata": 39, "service_us_metadata": 109605, "path_manifests": 11, "service_us_manifests": 15244, "phase_ms": {"owner": [0.108, 0.151, 0.175]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 9.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [1.952, 5.501, 7.352], "git_ms": {"refs": [0.607, 0.764, 0.948], "git-upload-pack": [1.79, 4.627, 5.884]}, "longest_storage_gap_s": 1.344, "active_requests": 868, "total_requests": 868, "total_puts": 49, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2687, "ok": 2687, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 89.56666666666666, "p50_ms": 11.313167, "p95_ms": 12.515167, "p99_ms": 17.212333, "p999_ms": 20.643625, "max_ms": 30.478125, "clones": 2687, "clone_ok": 2687, "clone_p50_ms": 11.313167, "clone_p95_ms": 12.515167, "clone_p99_ms": 17.212333}, {"target": "crab", "strategy": "clone", "storage": {"GET": 722, "path_cellar": 303, "service_us_cellar": 1233956, "verb_us_GET": 1999904, "out_bytes": 379167, "in_bytes": 80507, "PUT": 49, "verb_us_PUT": 315959, "cellar_put_other": 3, "puts_cellar": 49, "creates_cellar": 3, "LIST": 92, "verb_us_LIST": 239748, "cellar_put_wake": 2, "preconditions": 1, "preconditions_cellar": 1, "precondition_us": 3207, "updates_cellar": 44, "cellar_put_node": 32, "cellar_put_capacity": 12, "path_auth": 438, "service_us_auth": 982201, "path_accounts": 123, "service_us_accounts": 313873, "HEAD": 21, "verb_us_HEAD": 34220, "path_pins": 12, "service_us_pins": 40657, "path_gc": 8, "service_us_gc": 19144, "phase_ms": {"owner": [0.134, 0.238, 0.34]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 10.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [2.312, 6.434, 11.46], "git_ms": {"refs": [0.552, 1.73, 2.466], "git-upload-pack": [2.036, 4.414, 5.338]}, "longest_storage_gap_s": 1.212, "active_requests": 884, "total_requests": 884, "total_puts": 49, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 9343, "ok": 9343, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 311.43333333333334, "p50_ms": 12.703833, "p95_ms": 14.991584, "p99_ms": 18.603625, "p999_ms": 23.202417, "max_ms": 30.791666, "clones": 9343, "clone_ok": 9343, "clone_p50_ms": 12.703833, "clone_p95_ms": 14.991584, "clone_p99_ms": 18.603625}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 1, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "crab", "round": 2, "load_at_start": [4.9951171875, 6.5859375, 6.91455078125], "started": 1798425256.645819, "arguments": ["--targets", "crab", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "crab", "strategy": "clone", "storage": {"GET": 578, "path_cellar": 242, "service_us_cellar": 869515, "verb_us_GET": 1209280, "out_bytes": 1724440, "in_bytes": 105667, "PUT": 46, "verb_us_PUT": 273418, "cellar_put_other": 1, "puts_cellar": 45, "LIST": 140, "verb_us_LIST": 322689, "cellar_put_wake": 4, "updates_cellar": 44, "DELETE": 4, "verb_us_DELETE": 19521, "RANGE": 50, "verb_us_RANGE": 110605, "cellar_put_node": 30, "cellar_put_capacity": 10, "path_auth": 397, "service_us_auth": 667723, "path_accounts": 100, "service_us_accounts": 191978, "HEAD": 24, "verb_us_HEAD": 27882, "path_root": 5, "service_us_root": 10034, "v2_GET": 18, "v2_PUT": 1, "path_other_v2": 21, "service_us_other_v2": 52287, "path_refs": 10, "service_us_refs": 27193, "v2_LIST": 8, "path_pins": 9, "service_us_pins": 32491, "path_gc": 6, "service_us_gc": 13539, "puts_other_v2": 1, "creates_other_v2": 1, "git_payload": 9, "v2_RANGE": 9, "git_ranges": 9, "git_range_bytes": 1198590, "path_metadata": 41, "service_us_metadata": 83318, "path_manifests": 11, "service_us_manifests": 15317, "phase_ms": {"owner": [0.102, 0.135, 0.166]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 30}, "slowest_lease_ms": 9.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [1.989, 5.508, 6.474], "git_ms": {"refs": [0.601, 0.731, 0.893], "git-upload-pack": [1.548, 4.345, 5.426]}, "longest_storage_gap_s": 1.013, "active_requests": 842, "total_requests": 842, "total_puts": 46, "grouped_receives": 0, "group_commits": 0}, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 2809, "ok": 2809, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 93.63333333333334, "p50_ms": 10.860584, "p95_ms": 12.081292, "p99_ms": 16.830291, "p999_ms": 20.108, "max_ms": 23.205541, "clones": 2809, "clone_ok": 2809, "clone_p50_ms": 10.860584, "clone_p95_ms": 12.081292, "clone_p99_ms": 16.830291}, {"target": "crab", "strategy": "clone", "storage": {"GET": 769, "path_cellar": 293, "service_us_cellar": 2807599, "verb_us_GET": 5525722, "out_bytes": 390289, "in_bytes": 80553, "PUT": 48, "verb_us_PUT": 597398, "cellar_put_other": 2, "puts_cellar": 48, "creates_cellar": 3, "LIST": 92, "verb_us_LIST": 468213, "cellar_put_wake": 2, "preconditions": 1, "preconditions_cellar": 1, "precondition_us": 4709, "updates_cellar": 44, "cellar_put_node": 32, "cellar_put_capacity": 12, "path_auth": 480, "service_us_auth": 2821855, "path_accounts": 137, "service_us_accounts": 906490, "HEAD": 21, "verb_us_HEAD": 65981, "path_pins": 12, "service_us_pins": 82073, "path_gc": 8, "service_us_gc": 39297, "phase_ms": {"owner": [0.129, 0.224, 0.345]}, "log_appends": {}, "origin_batches": {}, "lease_attempts": {"applied": 32}, "slowest_lease_ms": 34.0, "fenced": 0, "expired_authority": 0, "cell_saturation_events": 0, "queue_expirations": 0, "skipped_append_pushes": 0, "receive_pack_http_200": 0, "http_errors": {}, "storage_ms": [4.117, 20.962, 31.974], "git_ms": {"refs": [0.544, 1.66, 2.557], "git-upload-pack": [1.813, 4.204, 5.533]}, "longest_storage_gap_s": 1.17, "active_requests": 930, "total_requests": 930, "total_puts": 48, "grouped_receives": 0, "group_commits": 0}, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 9606, "ok": 9606, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 320.2, "p50_ms": 12.240333, "p95_ms": 14.503542, "p99_ms": 21.563625, "p999_ms": 36.469833, "max_ms": 62.99575, "clones": 9606, "clone_ok": 9606, "clone_p50_ms": 12.240333, "clone_p95_ms": 14.503542, "clone_p99_ms": 21.563625}, {"target": "crab", "verified_branches": 1}, {"target": "crab", "accepted_groups": {}, "failures": {}, "receive_pack_http_200": 1, "http_errors": {"401": 3}, "git_server_errors": {}}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "enroute-fleet", "round": 2, "load_at_start": [5.39599609375, 6.626953125, 6.89501953125], "started": 1798425411.601224, "arguments": ["--targets", "enroute-fleet", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 3811, "ok": 3811, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 127.03333333333333, "p50_ms": 7.830458, "p95_ms": 8.325125, "p99_ms": 8.613666, "p999_ms": 17.308292, "max_ms": 27.667583, "clones": 3811, "clone_ok": 3811, "clone_p50_ms": 7.830458, "clone_p95_ms": 8.325125, "clone_p99_ms": 8.613666}, {"target": "enroute-fleet", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 3, "window_sec": 30, "pushes": 12927, "ok": 12927, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 430.9, "p50_ms": 9.223042, "p95_ms": 10.133917, "p99_ms": 10.578125, "p999_ms": 11.5815, "max_ms": 12.674292, "clones": 12927, "clone_ok": 12927, "clone_p50_ms": 9.223042, "clone_p95_ms": 10.133917, "clone_p99_ms": 10.578125}, {"target": "enroute-fleet", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"},
+    {"target": "git", "round": 2, "load_at_start": [5.52490234375, 6.416015625, 6.78076171875], "started": 1798425515.643221, "arguments": ["--targets", "git", "--nodes", "3", "--strategy", "clone", "--writers", "1", "4", "--node-workers", "2", "--cellar-disk-gib", "20", "--seed-files", "256", "--seed-bytes", "4096", "--clone-depth", "0", "--seconds", "30", "--warmup", "5"], "results": [{"target": "git", "strategy": "clone", "storage": null, "concurrency": 1, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 507, "ok": 507, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 16.9, "p50_ms": 58.55425, "p95_ms": 62.762125, "p99_ms": 67.385542, "p999_ms": 70.542667, "max_ms": 70.542667, "clones": 507, "clone_ok": 507, "clone_p50_ms": 58.55425, "clone_p95_ms": 62.762125, "clone_p99_ms": 67.385542}, {"target": "git", "strategy": "clone", "storage": null, "concurrency": 4, "repos": 1, "nodes": 1, "window_sec": 30, "pushes": 1205, "ok": 1205, "cas_failures": 0, "other_errors": 0, "cancelled": 0, "ops_per_sec": 40.166666666666664, "p50_ms": 97.472875, "p95_ms": 146.96575, "p99_ms": 190.880916, "p999_ms": 220.493875, "max_ms": 221.362709, "clones": 1205, "clone_ok": 1205, "clone_p50_ms": 97.472875, "clone_p95_ms": 146.96575, "clone_p99_ms": 190.880916}, {"target": "git", "verified_branches": 1}], "status": 0, "verified": true, "writers": [1, 4], "strategy": "clone"}
+  ]
+}
