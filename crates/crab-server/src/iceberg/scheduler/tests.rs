@@ -144,3 +144,18 @@ async fn peer_failures_leave_unassigned_slots_for_checkpoint_reconciliation() {
     let replies = super::assign_pending(&[1, 2, 3], 1, |_, _| std::future::ready(false)).await;
     assert_eq!(replies, [false]);
 }
+
+#[test]
+fn only_fresh_attempts_retry_distributed_worker_limits_locally() {
+    for (failure, retry) in [
+        (WorkerFailure::SpillLimit, true),
+        (WorkerFailure::ResourceLimit, true),
+        (WorkerFailure::ResultLimit, true),
+        (WorkerFailure::UnsupportedSql, false),
+        (WorkerFailure::ExecutionFailed, false),
+    ] {
+        let error = CatalogError::Worker(failure);
+        assert_eq!(retry_locally(&error, false), retry, "{failure:?}");
+        assert!(!retry_locally(&error, true), "{failure:?}");
+    }
+}

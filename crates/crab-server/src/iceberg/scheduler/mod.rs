@@ -7,7 +7,7 @@ use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::{Metrics, PAGE_BYTES, Page},
     query::{self, Logical, Prepared, Worker, busy},
-    scan_plan::{MAP_BYTES, MAX_SLOTS, Operation},
+    scan_plan::{MAP_BYTES, MAX_SLOTS, Operation, WorkerFailure},
     snapshot::Pinned,
 };
 use crate::{
@@ -639,7 +639,7 @@ pub(super) async fn execute(
     match assignment.run(prepared, recovering).await {
         // Distributed partitions share the row and checkpoint budgets.
         // A skewed split must not make a valid local query impossible.
-        Err(Failure::Catalog(CatalogError::BadRequest(_))) if !recovering => {
+        Err(Failure::Catalog(error)) if retry_locally(&error, recovering) => {
             local(
                 catalog,
                 reader,
@@ -649,6 +649,21 @@ pub(super) async fn execute(
         }
         result => result,
     }
+}
+
+// A recovered plan is bound to its existing checkpoints. Only a fresh
+// attempt can discard distributed work and start a single local scan.
+fn retry_locally(error: &CatalogError, recovering: bool) -> bool {
+    !recovering
+        && matches!(
+            error,
+            CatalogError::BadRequest(_)
+                | CatalogError::Worker(
+                    WorkerFailure::SpillLimit
+                        | WorkerFailure::ResourceLimit
+                        | WorkerFailure::ResultLimit
+                )
+        )
 }
 
 struct Assignment<'a, 'pin> {
