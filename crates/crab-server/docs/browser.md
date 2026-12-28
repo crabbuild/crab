@@ -509,10 +509,27 @@ See [required quality checks](checks.md#require-a-crab-tables-quality-check).
 
 1. Open **Quality & access** beside the table name. On phones, use the
    shield or alert icon. Administrators can edit **Settings**.
-2. Enter an owner and classification. To enable checks, select a branch,
-   one column, minimum rows, maximum null percentage and optional uniqueness.
-3. Save to queue a check. Open **Checks** for in-app alerts and the last
-   20 results. **Audit** shows administrators the last 20 policy changes.
+2. Enter an owner and classification. Enable **Schedule server checks**
+   and select a branch. The editor loads columns from that branch, even
+   when you opened a historical snapshot. Choose a column and thresholds.
+3. Optionally choose **Test rule**. This runs one foreground SQL scan at
+   the displayed commit and leaves the schedule unchanged. Adjust the row
+   and null thresholds to reuse those counts. **Refresh branch** loads the
+   latest commit and clears the preview.
+4. Save to queue a check. **Checks** shows alerts and the last 20 results.
+   Open a linked commit to inspect the table as checked. Links require
+   the matching policy in the current settings or retained audit history.
+
+Drafts survive switching tabs and closing the dialog on the same table.
+Reloading the page or leaving the table can discard them. If another
+administrator saves first, choose **Review saved settings** before
+discarding the draft. **Audit** shows the last 20 policy changes.
+
+On save, the server checks that the selected column still exists in the
+branch's current schema. A missing column leaves the previous policy and
+schedule intact. Refresh the branch, select a current column and save again.
+Checks follow the column by name. Review the schedule after schema changes,
+including replacing a column under the same name.
 
 Each enabled save schedules a SQL scan under the saving administrator.
 The repository owner runs one due check per maintenance pass. Hourly,

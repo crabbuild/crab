@@ -688,8 +688,10 @@ the client writes files. A failed release leaves the turn to expire.
 
 After a confirmed conflict or validation rejection, the writer refreshes
 and returns the error without resubmitting the batch. After a lost commit
-reply the writer refreshes once. It accepts the current
-snapshot only when its `crab.append-id` matches the batch. An unresolved
+reply the writer refreshes once. It follows retained parents from the
+current snapshot to find the batch's `crab.append-id`. A later append can
+advance the head while the original receipt remains valid. Snapshots off
+that chain, including rolled-back writes, cannot confirm it. An unresolved
 failure blocks further appends. Record `writer.pending_id`, check that branch's
 snapshot history and resolve the original request before starting a new
 writer. Blindly retrying can duplicate rows. The writer keeps no durable
