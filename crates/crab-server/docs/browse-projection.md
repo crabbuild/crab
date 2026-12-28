@@ -130,8 +130,8 @@ The database file keeps its size. SQLite reuses the free pages.
 Refs are copied for every epoch, so a repository with many refs pays for all of
 them on each rebuild. The
 [maintenance scheduler](../DESIGN.md#keep-readiness-separate-from-acceptance)
-combines the pushes of up to 30 seconds into one rebuild. A reader that needs
-the new source starts the waiting job at once.
+combines the pushes of up to 30 seconds into one rebuild, and waits longer after
+a build that took long. A reader that needs the new source starts it at once.
 
 ## Tests
 

@@ -1522,11 +1522,20 @@ holds no admission permit and opens its view when it runs.
 Shutdown, an explicit repair and a reader that needs the new index wake the
 timer. Every other direct publication keeps normal scheduling.
 Active builds still finish under the existing worker and sweep rules.
-While accepted pushes still wait for object storage, a pass that no reader asked
-for leaves the browse indexes to a later one. The next write would supersede
-them, and building them costs what the whole repository holds.
-A busy repository can therefore show pending browse indexes for longer.
 Foreground checkpoints and publication fencing are independent of this timer.
+
+A pass that no reader asked for leaves the browse indexes to a later one in two
+cases:
+
+- Accepted pushes still wait for object storage. The next write would supersede
+  the indexes.
+- The last build took longer than 1.5 seconds and ended less than twenty times
+  that long ago. A build names every object, so it takes longer the larger the
+  repository is. With this pause it takes less than a twentieth of the time.
+
+A busy or very large repository can therefore show pending browse indexes for
+longer. A background poll builds them after the pause, and a reader that needs
+them gets a build at once.
 
 The three-minute maintenance budget applies only to catalog-only publication.
 A pass that also builds the browse indexes runs until it completes. With such a

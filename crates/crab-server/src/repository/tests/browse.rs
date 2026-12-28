@@ -199,7 +199,8 @@ async fn attribution_survives_force_push_rewind_with_retained_graph_records() {
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
                 probes: repo.browse_probes.clone(),
-                push_log: None,
+                push_log: Arc::clone(&repo.push_log),
+                demand: Default::default(),
             }),
         )
         .await;

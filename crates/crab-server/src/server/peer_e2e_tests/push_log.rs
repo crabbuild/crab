@@ -328,7 +328,8 @@ async fn builds_indexes(host: &Host, repo: &Repository, layout: StoreLayout<Stor
             runtime: Arc::clone(&server.runtime),
             options: server.options,
             probes: repo.browse_probes.clone(),
-            push_log: Some(Arc::clone(&repo.push_log)),
+            push_log: Arc::clone(&repo.push_log),
+            demand: Default::default(),
         }),
     );
     pass.await.unwrap().is_some()

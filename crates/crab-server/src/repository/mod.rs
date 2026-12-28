@@ -146,6 +146,7 @@ pub(crate) struct Repository {
     pub(crate) push_log: Arc<PushLog>,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) browse_probes: BrowseProbes,
+    index_demand: Arc<maintenance::IndexDemand>,
     pub(crate) projection_source: Mutex<Option<crate::repository::projection::CachedSource>>,
     /// Source tokens the code-search and dataset followers finished. A catalog
     /// change installs a new repository object, so its followers start over.
@@ -344,6 +345,7 @@ impl Repository {
             push_log,
             pinned: Mutex::new(None),
             browse_probes: BrowseProbes::default(),
+            index_demand: Default::default(),
             projection_source: Mutex::new(None),
             code_index_source: Mutex::new(None),
             dataset_source: Mutex::new(None),
@@ -418,13 +420,10 @@ impl Repository {
         let mut state = self.maintenance.lock().await;
         let checkpoint = matches!(trigger, MaintenanceTrigger::Checkpoint);
         let branch_move = checkpoint || matches!(trigger, MaintenanceTrigger::BranchMove);
-        if checkpoint {
-            state.wake.take();
-        }
-        if matches!(trigger, MaintenanceTrigger::Repair) {
+        let is_repair = matches!(trigger, MaintenanceTrigger::Repair);
+        if is_repair {
             // A reader waiting for an index or a namespace change takes
             // priority over coalescing optional work after branch moves.
-            state.wake.take();
             state.next_move = None;
         }
         if !matches!(trigger, MaintenanceTrigger::Poll(_)) {
@@ -435,8 +434,10 @@ impl Repository {
             .as_ref()
             .is_some_and(tokio::task::JoinHandle::is_finished)
         {
+            let mut lacks_indexes = false;
             if let Some(worker) = state.worker.take() {
                 let completed = worker.await??;
+                lacks_indexes = completed.is_none();
                 if matches!(trigger, MaintenanceTrigger::Poll(_)) {
                     state.completed = completed.map(|source| (source, Instant::now()));
                 }
@@ -444,10 +445,17 @@ impl Repository {
             *self.projection_source.lock().await = None;
             // The worker's exit already forced a control/index probe. Retain the
             // completed source; invalidate would erase completion and reschedule
-            // the same epoch.
-            if !branch_move {
+            // the same epoch. A pass can leave the indexes out, so a reader that
+            // waits for them needs another one.
+            if !(branch_move || is_repair && lacks_indexes) {
                 return Ok(MaintenanceSchedule::Completed);
             }
+        }
+        if is_repair {
+            self.index_demand.ask();
+        }
+        if is_repair || checkpoint {
+            state.wake.take();
         }
         if state.worker.is_some() {
             return Ok(MaintenanceSchedule::Running);
@@ -469,7 +477,9 @@ impl Repository {
         let (wake, wait) = if delayed.is_some() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             (Some(tx), Some(rx))
-        } else if server.maintenance_admission.available_permits() == 0 {
+        } else if server.maintenance_admission.available_permits() == 0
+            || matches!(trigger, MaintenanceTrigger::Poll(_)) && self.index_demand.rests()
+        {
             return Ok(MaintenanceSchedule::Deferred);
         } else {
             (None, None)
@@ -482,7 +492,6 @@ impl Repository {
         let layout = self.layout.clone();
         let admission = Arc::clone(&server.maintenance_admission);
         let observer = crate::billing::root_transitions::observer(server, self)?;
-        let is_awaited = matches!(trigger, MaintenanceTrigger::Repair);
         let projection = maintenance::ProjectionContext {
             repository_id: self.id,
             client: server.cells().map(|router| (*router).clone()),
@@ -491,13 +500,14 @@ impl Repository {
             runtime: Arc::clone(&server.runtime),
             options: server.options,
             probes: probes.clone(),
-            push_log: (!is_awaited).then(|| Arc::clone(&push_log)),
+            push_log: Arc::clone(&push_log),
+            demand: Arc::clone(&self.index_demand),
         };
         *state = MaintenanceState {
             completed: None,
             wake,
             next_move: (branch_move || delayed.is_some())
-                .then(|| delayed.unwrap_or(now) + Duration::from_secs(30)),
+                .then(|| delayed.unwrap_or(now) + maintenance::BRANCH_MOVE_INTERVAL),
             worker: Some(tokio::spawn(async move {
                 if let (Some(at), Some(wait)) = (delayed, wait) {
                     tokio::select! {

@@ -98,8 +98,8 @@ Projection reads and builds borrow runtime-owned Cells like collaboration
 requests. Cold read completion does not drain the Cell or wait for a build.
 Cellar owns retained Cells, idle eviction, pressure policy, and node shutdown.
 
-The current unshipped path-state codec interns raw components per layer and
-rejects aggregate writes above the reader budget before publishing any layers.
+The path-state codec interns raw components per layer and rejects aggregate
+writes above the reader budget before publishing any layers.
 The full Next.js/RustFS idle and mixed-load qualification remains in progress.
 
 ## Browser navigation

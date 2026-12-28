@@ -1,10 +1,14 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use crab_remote::checkpoint::{CheckpointError, CheckpointOutcome, Publisher};
 use crab_remote_git::{RemoteGitRuntime, RepositoryIdentity, RepositoryOptions};
 use crab_storage::{Store, StoreLayout};
 use crab_write::capsule_protocol::RootTransitionObserver;
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -21,6 +25,11 @@ const CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const DUE_BYTES: u64 = 64 * 1024 * 1024;
 /// Pending bytes at which the next push waits for a checkpoint.
 const FOREGROUND_BYTES: u64 = CHECKPOINT_BYTES / 2;
+/// The least time between two passes that follow branch moves.
+pub(super) const BRANCH_MOVE_INTERVAL: Duration = Duration::from_secs(30);
+/// How many times as long as an index build its repository rests before one that no
+/// reader waits for. Such builds then take less than a twentieth of the time.
+const INDEX_REST: u32 = 20;
 
 /// Whether a push that moves these refs has to wait for a checkpoint first.
 ///
@@ -110,6 +119,57 @@ fn finish_checkpoint(
     }
 }
 
+/// Which passes build the browse indexes of a repository.
+///
+/// An index names one exact state of all refs, so the next push outdates it. Its cost
+/// grows with the whole repository, because it names every object. Readers get theirs
+/// at once, and all other builds have to be rare in proportion to their cost.
+#[derive(Default)]
+pub(crate) struct IndexDemand(Mutex<Demand>);
+
+#[derive(Default)]
+struct Demand {
+    /// A reader asked since the last build ended.
+    is_asked: bool,
+    rests_until: Option<Instant>,
+}
+
+impl IndexDemand {
+    fn lock(&self) -> MutexGuard<'_, Demand> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Have the next pass build indexes, also one that runs already but has not come to
+    /// them.
+    pub(super) fn ask(&self) {
+        self.lock().is_asked = true;
+    }
+
+    fn is_asked(&self) -> bool {
+        self.lock().is_asked
+    }
+
+    /// Whether a build has to wait, because the last one took long and no reader asked.
+    pub(super) fn rests(&self) -> bool {
+        let demand = self.lock();
+        !demand.is_asked
+            && demand
+                .rests_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Record a build, however it ended. A reader that still lacks its index asks again.
+    pub(super) fn built(&self, work: Duration) {
+        let rest = work.saturating_mul(INDEX_REST);
+        // Passes after pushes keep that distance from each other anyway.
+        let is_long = rest > BRANCH_MOVE_INTERVAL;
+        *self.lock() = Demand {
+            is_asked: false,
+            rests_until: Instant::now().checked_add(rest).filter(|_| is_long),
+        };
+    }
+}
+
 pub(crate) struct ProjectionContext {
     pub(crate) repository_id: Uuid,
     pub(crate) client: Option<crate::cells::CellClient>,
@@ -118,13 +178,79 @@ pub(crate) struct ProjectionContext {
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) options: RepositoryOptions,
     pub(crate) probes: crate::repository::BrowseProbes,
-    /// Log whose next write supersedes the indexes, unless a reader waits for them.
-    pub(crate) push_log: Option<Arc<PushLog>>,
+    /// Log whose next write supersedes the indexes.
+    pub(crate) push_log: Arc<PushLog>,
+    pub(crate) demand: Arc<IndexDemand>,
 }
 
 impl ProjectionContext {
-    fn is_superseded(&self) -> bool {
-        self.push_log.as_ref().is_some_and(|log| log.is_ahead())
+    /// Whether this pass builds the indexes instead of leaving them to a later one.
+    fn is_due(&self) -> bool {
+        self.demand.is_asked() || !(self.push_log.is_ahead() || self.demand.rests())
+    }
+}
+
+/// Bring the browse indexes and the refs in the Repository Cell up to date.
+///
+/// Returns the source whose complete indexes this proved, if any.
+async fn index(
+    layout: &StoreLayout<Store>,
+    projection: ProjectionContext,
+    cancel: &CancellationToken,
+) -> Result<Option<SourceIdentity>> {
+    // This process's readers see the page now; other replicas within
+    // their probe window.
+    let published = || projection.probes.invalidate();
+    let indexed = crab_remote::browse_indexes::ensure(
+        layout,
+        &projection.identity,
+        Arc::clone(&projection.runtime),
+        projection.options,
+        CHECKPOINT_BYTES,
+        Some(crab_remote::browse_indexes::FirstPage {
+            limit: crate::repository::FIRST_PAGE_ENTRIES,
+            published: &published,
+        }),
+        cancel,
+    )
+    .await;
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let indexed = indexed?;
+    let repository_id = projection.repository_id;
+    let reconciled = async {
+        if projection.client.is_some() {
+            crate::repository::projection::reconcile(layout, projection, cancel).await
+        } else if indexed.is_some() {
+            let view = crate::repository::projection::open_view(layout).await?;
+            crate::repository::projection::source_identity(&view.git_snapshot()?).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    .await;
+    match reconciled {
+        Ok(Some(source))
+            if indexed.as_ref().is_some_and(|indexes| {
+                // Lease contention and superseded publication are benign, but
+                // cannot prove this exact complete source was verified.
+                indexes.state_digest() == source.journal_state_digest
+                    && Some(indexes.commit_graph_hash()) == source.commit_graph_hash.as_deref()
+                    && indexes.path_state_hash() == source.path_state_hash.as_deref()
+            }) =>
+        {
+            Ok(Some(source))
+        }
+        Ok(_) => Ok(None),
+        Err(error) => {
+            tracing::warn!(
+                repository_id = %repository_id,
+                error = ?error,
+                "Git projection reconciliation was deferred"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -165,65 +291,15 @@ pub(crate) async fn run(
         {
             history.recorded();
         }
-        // An index names one exact state of all refs, and building it costs what the
-        // whole repository holds. Leave it to the pass that follows the last push.
-        let projection = projection.filter(|projection| !projection.is_superseded());
         if checkpoint.is_some()
             && !cancel.is_cancelled()
-            && let Some(projection) = projection
+            && let Some(projection) = projection.filter(ProjectionContext::is_due)
         {
-            // This process's readers see the page now; other replicas within
-            // their probe window.
-            let published = || projection.probes.invalidate();
-            let indexed = crab_remote::browse_indexes::ensure(
-                &layout,
-                &projection.identity,
-                Arc::clone(&projection.runtime),
-                projection.options,
-                CHECKPOINT_BYTES,
-                Some(crab_remote::browse_indexes::FirstPage {
-                    limit: crate::repository::FIRST_PAGE_ENTRIES,
-                    published: &published,
-                }),
-                &cancel,
-            )
-            .await;
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let indexed = indexed?;
-            let repository_id = projection.repository_id;
-            let reconciled = async {
-                if projection.client.is_some() {
-                    crate::repository::projection::reconcile(&layout, projection, &cancel).await
-                } else if indexed.is_some() {
-                    let view = crate::repository::projection::open_view(&layout).await?;
-                    crate::repository::projection::source_identity(&view.git_snapshot()?).map(Some)
-                } else {
-                    Ok(None)
-                }
-            }
-            .await;
-            match reconciled {
-                Ok(Some(source))
-                    if indexed.as_ref().is_some_and(|indexes| {
-                        // Lease contention and superseded publication are benign, but
-                        // cannot prove this exact complete source was verified.
-                        indexes.state_digest() == source.journal_state_digest
-                            && Some(indexes.commit_graph_hash())
-                                == source.commit_graph_hash.as_deref()
-                            && indexes.path_state_hash() == source.path_state_hash.as_deref()
-                    }) =>
-                {
-                    completed = Some(source)
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    repository_id = %repository_id,
-                    error = ?error,
-                    "Git projection reconciliation was deferred"
-                ),
-            }
+            let demand = Arc::clone(&projection.demand);
+            let started = Instant::now();
+            let indexed = index(&layout, projection, &cancel).await;
+            demand.built(started.elapsed());
+            completed = indexed?;
         }
         Ok(())
     };
@@ -307,6 +383,30 @@ mod tests {
             finish_checkpoint(busy(), Pass::ForegroundCheckpoint(1)),
             Err(Error::Checkpoint(_))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_index_build_rests_in_proportion_to_its_work_until_a_reader_asks() {
+        let work = Duration::from_secs(10);
+        let demand = IndexDemand::default();
+        let mut rests = vec![demand.rests()];
+        demand.built(work);
+        rests.push(demand.rests());
+        demand.ask();
+        rests.push(demand.rests());
+        demand.built(work);
+        tokio::time::advance(work * (INDEX_REST - 1)).await;
+        rests.push(demand.rests());
+        tokio::time::advance(work).await;
+        rests.push(demand.rests());
+        assert_eq!(rests, [false, true, false, true, false]);
+    }
+
+    #[test]
+    fn the_time_between_branch_moves_is_rest_enough_for_a_short_index_build() {
+        let demand = IndexDemand::default();
+        demand.built(BRANCH_MOVE_INTERVAL / INDEX_REST);
+        assert!(!demand.rests());
     }
 
     #[test]
