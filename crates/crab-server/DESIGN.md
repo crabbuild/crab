@@ -495,10 +495,14 @@ These files live in the process's own folder below `sessions` in the data
 directory. The process holds a lock there while it runs. The next one to start
 deletes every folder whose lock is free, so a crash leaks no disk.
 
-[Identical clones](src/git/clones.rs) of one process share a pack. Its key names
+[Identical fetches](src/git/clones.rs) of one process share a pack. Its key names
 the wants, depth and filter, not the refs, so a push to another branch doesn't
-end the sharing. Clients that have history, or that name refs to leave out,
-always get a pack of their own.
+end the sharing.
+
+- For a client with complete history, the key also names every commit that the
+  client says it has. Each request still negotiates on its own.
+- Clients with shallow or partial history, or that name refs to leave out,
+  always get a pack of their own.
 
 A reply starts after two seconds even if its pack is not there yet. Stock Git
 then gets empty packets until it is. Clients without `sideband-all`, such as
@@ -507,9 +511,10 @@ the pack of another clone, they plan it themselves after two seconds to learn
 that boundary.
 
 A finished pack stays for five minutes. It gives way at once to a push or a
-fetch that needs its disk space.
+fetch that needs its disk space. At most 64 packs stay, and those of updates
+leave first.
 
-A node also keeps the small replies to clones that it relays. It names the tag
+A node also keeps the small shared replies that it relays. It names the tag
 of its copy when it relays the same request again. The owner still checks each
 request and selects its pack. It answers with the tag alone if its own reply has
 the same one, and the node sends its copy. The tag is a digest of the whole
@@ -1184,6 +1189,13 @@ closes ten seconds after the last push or Git read.
 A client lists refs and asks for their commits in two requests. While the view
 is closed, the second one uses the refs that a client listed within the last ten
 seconds, if they name every commit that it wants.
+
+Without an open view, a request asks object storage for the root and for a list
+of the ref heads at the same time. If neither changed, it uses the
+[last view](src/repository/views.rs) of the repository. If one did, it reads
+only what that view lacks. A new session starts from the last view as well, and
+leaves the one of the origin behind when it ends. These views may take 1/32 of
+the process's memory.
 
 Only the owner can accept a push, so its view was complete when it last proved
 that it is the owner. A node that lost the repository closes its view and

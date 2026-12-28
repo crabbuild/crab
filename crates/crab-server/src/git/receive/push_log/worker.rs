@@ -4,14 +4,16 @@ use std::{sync::Arc, time::Duration};
 
 use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::{CapsuleRun, RepositoryRoot};
+use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use crab_remote::publication::LogPin;
+use crab_remote_git::RepositoryIdentity;
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, KeptRun, Opened, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
+use super::{Accepted, KeptRun, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -21,7 +23,7 @@ use crate::{
         ReceiveError, Result,
         fence::{authority, unavailable},
     },
-    repository::GIT_VIEW_LIMITS,
+    repository::views::{LastViews, Opened},
 };
 
 /// Collects pushes, so that several share a run and a conditional head write.
@@ -215,6 +217,7 @@ enum Step {
 pub(super) struct Worker {
     installer: Installer,
     session: Arc<Session>,
+    views: (Arc<LastViews>, RepositoryIdentity),
     shutdown: CancellationToken,
     gate_poll: Instant,
 }
@@ -223,11 +226,13 @@ impl Worker {
     pub(super) fn new(
         installer: Installer,
         session: Arc<Session>,
+        views: (Arc<LastViews>, RepositoryIdentity),
         shutdown: CancellationToken,
     ) -> Self {
         Self {
             installer,
             session,
+            views,
             shutdown,
             gate_poll: Instant::now() + GATE_POLL,
         }
@@ -262,6 +267,8 @@ impl Worker {
         let Self {
             installer: Installer { log, .. },
             session,
+            views: (views, identity),
+            shutdown,
             ..
         } = self;
         log.live.send_modify(|live| {
@@ -285,6 +292,15 @@ impl Worker {
         });
         if release {
             session.pin.release().await;
+        }
+        let has_moved_refs = session.progress.borrow().applied >= session.opened;
+        if settled && has_moved_refs {
+            // The next push or fetch would otherwise start with several requests to
+            // storage, one after another, to learn what this session did.
+            let renewed = shutdown.run_until_cancelled(views.renew(&identity, &log.origin));
+            if let Some(Err(error)) = renewed.await {
+                tracing::debug!(%error, "Git view was not renewed after its push log closed");
+            }
         }
     }
 
@@ -443,9 +459,11 @@ impl Worker {
             return Ok(());
         }
         let started = Instant::now();
-        let refs = Arc::new(log.capture_origin(root, None).await?);
+        let origin = CapsuleRepositoryCapture::from_root(log.origin.clone(), root).await?;
+        let refs = Arc::new(log.without_leaves(&origin));
         // Open the history before pushes have to wait. The next view continues it.
-        let view = Arc::new(refs.git_view(GIT_VIEW_LIMITS).await?);
+        let (views, identity) = &self.views;
+        let view = views.open(identity, origin).await?;
         let _swap = session.swap.lock().await;
         // This worker has removed none of these since the capture began, so every
         // accepted push is either in the capture or here.

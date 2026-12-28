@@ -52,8 +52,9 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
 | `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
 | `server/http/boundary.rs` | Binds browser mutation headers to the stable repository UUID. The public catalog exposes that UUID. |
-| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. |
+| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. Sends a Git request to the last known owner before this node checks its token (`relay`), if the token is one that this node knows. |
 | `src/repository/mod.rs` | Pinned reads and maintenance. |
+| `repository/views.rs` | The last opened Git view of each repository, for its next request or push log session. |
 | `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
 | `peer/` | Private peer transport. TLS lives in `peer/tls/`. |
 | `server/` | Composes the owners above and manages ordered startup/shutdown. |
@@ -87,7 +88,8 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `git/` | Native Git, object, receive, and LFS endpoints and their route assembly. Also answers at GitHub's `/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone URLs from. |
 | `git/keepalive.rs` | Starts a slow push or fetch reply early and keeps its connection from going idle. |
-| `git/replies.rs` | Fetch replies that carry a small pack in one piece, their memory, and the ones that a node keeps for later clones. |
+| `git/clones.rs` | Packs that fetches with equal wants and haves share, and how long each one stays. |
+| `git/replies.rs` | Fetch replies that carry a small pack in one piece, their memory, and the ones that a node keeps for later clients. |
 | `git/go_import.rs` | Answers Go module discovery (`?go-get=1`) for repository paths from the router fallback, using the path alone. |
 | `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. Pushes and frequent fetches keep a session open. `worker.rs` installs accepted pushes at the origin and recovers them. |
 | `git/receive/fence.rs` | Moves a repository between logged pushes and publications that write object storage directly. |
@@ -474,6 +476,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Credentials
 
 - A successful check of a Git or personal access token may serve the same process for `auth::state::CHECK_REUSE`. Check expiry, local revocation and a personal token's secret on every use. Every durable revocation awaits `revocation_settled` before it reports success. A push asks `Principal::is_admitted` again right before it commits. Never reuse a failed check, a browser session or an S3 key.
+- `Authentication::recognizes` grants nothing. It only tells that a request is worth sending to the owner, or worth reading grants for, before its token is checked. The owner checks every request that arrives. Only a request that this node checked itself can end with the owner's refusal.
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
 - The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.
@@ -497,6 +500,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
 - The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries. Recovery reads every page of the log before it installs, because the origin can already show a head from any of them.
 - Pushes and reads of an open push log session continue one opened Git view. Take it from `PushLog::git_view` or `Turn::git_view`, and never change a view in place.
+- A view that `LastViews` keeps tells nothing about a repository's current refs. Capture them first, with `CapsuleRepositoryCapture::current`, and open their view through `LastViews::open`. It keeps no view that names leaves of a push log.
 - The `Append` of a push reports whether webhook deliveries wait, and only then does the push wake their sender. A wake for every push would make each next append wait for the sender's reads.
 - The `Append` keeps no transport receipt. It finds its own repetition by the transactions of its group, which are new for every attempt. Any other operation that must not run twice needs the receipt.
 - A maintenance pass that no reader asked for builds no browse indexes while accepted pushes wait for object storage. The next push would replace them. Its `BranchMove` pass, or the poll, builds them once the log is empty.

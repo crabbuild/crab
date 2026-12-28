@@ -38,6 +38,16 @@ enum GitTokenAccess {
     Write,
 }
 
+/// The user name and the token of a Git request, with a colon in between.
+fn basic_credential(headers: &HeaderMap) -> Option<String> {
+    let header = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (_, encoded) = header
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic") && header.len() <= 1024)?;
+    let decoded = STANDARD.decode(encoded).ok()?;
+    String::from_utf8(decoded).ok()
+}
+
 impl Authentication {
     pub(crate) async fn git_principal(
         &self,
@@ -45,26 +55,10 @@ impl Authentication {
         headers: &HeaderMap,
         git_transport: bool,
     ) -> Result<Principal, AuthError> {
-        let Some(header) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| value.len() <= 1024)
-        else {
+        let Some(credential) = basic_credential(headers) else {
             return Ok(Principal::anonymous());
         };
-        let Some((scheme, encoded)) = header.split_once(' ') else {
-            return Ok(Principal::anonymous());
-        };
-        if !scheme.eq_ignore_ascii_case("Basic") {
-            return Ok(Principal::anonymous());
-        }
-        let Ok(decoded) = STANDARD.decode(encoded) else {
-            return Ok(Principal::anonymous());
-        };
-        let Some((username, token)) = std::str::from_utf8(&decoded)
-            .ok()
-            .and_then(|value| value.split_once(':'))
-        else {
+        let Some((username, token)) = credential.split_once(':') else {
             return Ok(Principal::anonymous());
         };
         if super::personal_tokens::recognizes(token) {
@@ -104,6 +98,16 @@ impl Authentication {
             .await
             .map(Principal::git)
             .unwrap_or_else(Principal::anonymous))
+    }
+
+    /// Whether a Git request has a personal token that this node verified before. The
+    /// token may have ended since, so this grants nothing.
+    pub(crate) async fn recognizes(&self, headers: &HeaderMap) -> bool {
+        let credential = basic_credential(headers).unwrap_or_default();
+        match credential.split_once(':') {
+            Some((_, token)) => self.knows_personal_token(token).await,
+            None => false,
+        }
     }
 
     /// Authenticates a GitHub API request from its `Authorization` header

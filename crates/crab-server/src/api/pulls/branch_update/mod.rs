@@ -163,7 +163,7 @@ async fn capture(
     destination: &Destination,
     pull: &storage::PullRequest,
 ) -> Result<Option<Comparison>> {
-    let head = destination.head.open_git_view().await?;
+    let head = destination.head.open_git_view(server).await?;
     let Some(head_oid) = head.refs().get(&pull.head_ref) else {
         return Ok(None);
     };

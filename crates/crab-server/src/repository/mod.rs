@@ -27,9 +27,11 @@ use std::{
 use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use views::Opened;
 
 pub(crate) mod access;
 pub(crate) mod catalog;
+pub(crate) mod views;
 pub(crate) const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits =
     crab_read::capsule_protocol::CapsuleReadLimits {
         max_capsule_bytes: 2 * 1024 * 1024 * 1024,
@@ -617,18 +619,19 @@ impl Repository {
     pub(crate) async fn advertised_refs(&self, server: &Server) -> Result<Arc<RepositoryRefs>> {
         self.pending_advertisement
             .capture(Duration::ZERO, async {
-                let capture = self.capture(&self.layout).await?;
+                let last = server.last_views.of(self.read_source().1);
+                let capture = self.capture(&self.layout, last.as_ref()).await?;
                 let view = capture.ref_view()?;
                 let refs = RepositoryRefs::from_maps(view.head(), view.refs(), view.peeled_refs())?;
                 let refs = Arc::new(refs);
-                self.keep_listed(server, capture, &refs);
+                self.expect_fetch(server, capture, &refs);
                 Ok(refs)
             })
             .await
     }
 
     /// Keep these refs for the fetch that usually follows their list.
-    fn keep_listed(
+    fn expect_fetch(
         &self,
         server: &Server,
         capture: CapsuleRepositoryCapture,
@@ -638,6 +641,9 @@ impl Repository {
             // Its view needs no requests and has the latest pushes.
             return;
         }
+        let (layout, identity) = self.read_source();
+        let views = &server.last_views;
+        views.prepare(identity, capture.with_layout(layout.clone()));
         let count = u32::try_from(refs.entries.len()).unwrap_or(u32::MAX);
         let Ok(room) = Arc::clone(&server.listed_refs).try_acquire_many_owned(count) else {
             // The fetch reads them again.
@@ -676,39 +682,41 @@ impl Repository {
     #[cfg(test)]
     pub(crate) fn forget_listed(&self) {
         *self.listed.lock().unwrap() = None;
-        self.push_log.forget_replaced();
+        self.push_log.forget_clients();
     }
 
-    pub(crate) async fn push_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
+    pub(crate) async fn push_view(&self, server: &Server) -> Result<Arc<CapsuleRepositoryView>> {
         // Every caller already holds its own ref lease and GC admission.
         // Only wait for siblings while multiple native pushes are preparing.
         if !self.git_batches.has_peers() {
-            return self.open_git_view().await;
+            return self.open_git_view(server).await;
         }
         self.pending_push
-            .capture(Duration::from_millis(3), self.open_git_view())
+            .capture(Duration::from_millis(3), self.open_git_view(server))
             .await
     }
 
     pub(crate) async fn open_ref_view(
         &self,
     ) -> Result<crab_read::capsule_protocol::CapsuleRefView> {
-        Ok(self.capture(&self.layout).await?.ref_view()?)
+        Ok(self.capture(&self.layout, None).await?.ref_view()?)
     }
 
-    /// Capture current refs. Immutable payloads are read through `layout`.
-    async fn capture(&self, layout: &StoreLayout<Store>) -> Result<CapsuleRepositoryCapture> {
+    /// Capture current refs, at less cost if they are still those of the `last` view.
+    ///
+    /// Ref authority comes from the origin even if `layout` reads immutable payloads
+    /// through a CDN.
+    async fn capture(
+        &self,
+        layout: &StoreLayout<Store>,
+        last: Option<&Opened>,
+    ) -> Result<CapsuleRepositoryCapture> {
         if let Some(live) = self.push_log.capture()? {
             return Ok(live.with_layout(layout.clone()));
         }
-        // Ref authority comes from origin even when immutable reads use CDN.
-        let root = crab_metadata::capsule_protocol::load_root(&self.layout)
-            .await
-            .map_err(|source| crate::Error::Settings {
-                source: Box::new(source),
-            })?;
+        let last = last.map(|last| &*last.refs);
         let recent = Some(&self.git_activations);
-        Ok(CapsuleRepositoryCapture::capture(layout.clone(), root, recent).await?)
+        Ok(CapsuleRepositoryCapture::current(layout.clone(), last, recent).await?)
     }
 
     pub(crate) async fn default_ref(&self) -> Result<String> {
@@ -723,27 +731,46 @@ impl Repository {
         Ok(root.record().root().head().to_owned())
     }
 
-    pub(crate) async fn open_git_view(&self) -> Result<Arc<CapsuleRepositoryView>> {
-        if let Some(view) = self.push_log.git_view().await? {
+    pub(crate) async fn open_git_view(
+        &self,
+        server: &Server,
+    ) -> Result<Arc<CapsuleRepositoryView>> {
+        self.current_view(server, &self.layout, &self.identity)
+            .await
+    }
+
+    /// Open the current Git view through `layout`, reading only what the last one lacks.
+    async fn current_view(
+        &self,
+        server: &Server,
+        layout: &StoreLayout<Store>,
+        identity: &RepositoryIdentity,
+    ) -> Result<Arc<CapsuleRepositoryView>> {
+        // Views of the push log read from the origin, and `layout` may read through a CDN.
+        if *identity == self.identity
+            && let Some(view) = self.push_log.git_view().await?
+        {
             return Ok(view);
         }
-        let capture = self.capture(&self.layout).await?;
-        Ok(Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?))
+        let last = server.last_views.of(identity);
+        let capture = self.capture(layout, last.as_ref()).await?;
+        Ok(server.last_views.open(identity, capture).await?)
     }
 
     /// Open the Git view of `capture`, reading only what the view of an open push log
-    /// session lacks.
+    /// session or the `last` one lacks.
     async fn continued_view(
         &self,
         capture: &CapsuleRepositoryCapture,
+        last: Option<Opened>,
     ) -> Result<CapsuleRepositoryView> {
-        // Those views read from the origin, and `capture` may read through a CDN.
+        // Views of the push log read from the origin, and `capture` may read through a CDN.
         let live = match self.edge_reads {
             Some(_) => None,
             None => self.push_log.git_view().await?,
         };
-        Ok(match live {
-            Some(live) => capture.git_view_after(&live, GIT_VIEW_LIMITS).await?,
+        Ok(match live.or(last.map(|last| last.view)) {
+            Some(last) => capture.git_view_after(&last, GIT_VIEW_LIMITS).await?,
             None => capture.git_view(GIT_VIEW_LIMITS).await?,
         })
     }
@@ -754,8 +781,20 @@ impl Repository {
         options: RepositoryOptions,
         cancellation: &CancellationToken,
     ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
-        let view = self.open_git_view().await?;
         let (layout, identity) = (&self.layout, &self.identity);
+        self.open_repository(server, layout, identity, options, cancellation)
+            .await
+    }
+
+    async fn open_repository(
+        &self,
+        server: &Server,
+        layout: &StoreLayout<Store>,
+        identity: &RepositoryIdentity,
+        options: RepositoryOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
+        let view = self.current_view(server, layout, identity).await?;
         let repository =
             Self::repository_for_view(&view, layout, identity, server, options, cancellation)
                 .await?;
@@ -768,18 +807,9 @@ impl Repository {
         options: RepositoryOptions,
         cancellation: &CancellationToken,
     ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
-        let Some(reader) = &self.edge_reads else {
-            return self
-                .open_capsule_repository(server, options, cancellation)
-                .await;
-        };
-        let (layout, identity) = (&reader.layout, &reader.identity);
-        let capture = self.capture(layout).await?;
-        let view = Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?);
-        let repository =
-            Self::repository_for_view(&view, layout, identity, server, options, cancellation)
-                .await?;
-        Ok((view, repository))
+        let (layout, identity) = self.read_source();
+        self.open_repository(server, layout, identity, options, cancellation)
+            .await
     }
 
     /// Open the repository for a client that asks for `wants`.
@@ -794,11 +824,8 @@ impl Repository {
         cancellation: &CancellationToken,
     ) -> Result<(Arc<CapsuleRepositoryView>, RemoteGitRepository)> {
         if let Some(capture) = self.listed(wants) {
-            let (layout, identity) = match &self.edge_reads {
-                Some(reader) => (&reader.layout, &reader.identity),
-                None => (&self.layout, &self.identity),
-            };
-            let view = Arc::new(capture.git_view(GIT_VIEW_LIMITS).await?);
+            let (layout, identity) = self.read_source();
+            let view = server.last_views.open(identity, capture).await?;
             let repository =
                 Self::repository_for_view(&view, layout, identity, server, options, cancellation)
                     .await?;
@@ -931,9 +958,15 @@ impl Repository {
     }
 
     pub(crate) fn read_layout(&self) -> &StoreLayout<Store> {
-        self.edge_reads
-            .as_ref()
-            .map_or(&self.layout, |reader| &reader.layout)
+        self.read_source().0
+    }
+
+    /// Where clients' reads get immutable payloads from, which can be a CDN.
+    fn read_source(&self) -> (&StoreLayout<Store>, &RepositoryIdentity) {
+        match &self.edge_reads {
+            Some(reader) => (&reader.layout, &reader.identity),
+            None => (&self.layout, &self.identity),
+        }
     }
 
     async fn open_pinned(
@@ -965,9 +998,10 @@ impl Repository {
 
         // The index record names its own state digest, so its GET can overlap
         // ref capture. Both reader reuse and construction check that digest.
+        let last = server.last_views.of(identity);
         let captured = async {
             tokio::try_join!(
-                self.capture(layout),
+                self.capture(layout, last.as_ref()),
                 projection::load_browse_indexes(layout)
             )
         };
@@ -993,7 +1027,7 @@ impl Repository {
         let rebuild = async {
             let view = match retained {
                 Some(view) => view,
-                None => self.continued_view(&capture).await?,
+                None => self.continued_view(&capture, last).await?,
             };
             Self::open_browse(
                 view.with_browse_indexes(indexes),

@@ -139,7 +139,7 @@ pub(crate) struct LocalStaging {
     responses: DiskBudget,
     /// The most that they can hold together.
     response_share: u64,
-    /// Packs that stay for later clones. They give way to every other use.
+    /// Packs that stay for later clients. They give way to every other use.
     clones: Weak<Clones>,
     /// Told whenever a response finds no space.
     shortage: Arc<Notify>,
@@ -230,7 +230,7 @@ impl LocalStaging {
         &self.root
     }
 
-    /// Let the packs that stay for later clones give way to every other use.
+    /// Let the packs that stay for later clients give way to every other use.
     pub(crate) fn with_clones(mut self, clones: &Arc<Clones>) -> Self {
         self.clones = Arc::downgrade(clones);
         self
@@ -252,7 +252,7 @@ impl LocalStaging {
         self.shortage.notified().await;
     }
 
-    /// Repeat `take` while the disk is busy with packs that only later clones would use.
+    /// Repeat `take` while the disk is busy with packs that only later clients would use.
     fn reclaim<T>(&self, take: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
         loop {
             match take() {

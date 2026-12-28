@@ -1,7 +1,7 @@
 //! Replies that carry a small pack in one piece, from memory.
 //!
-//! Many clients clone one commit at about the same time. Servers keep such a reply, so
-//! that they read its pack once. A server that relays these clones also gets it only once
+//! Many clients fetch one commit at about the same time. Servers keep such a reply, so
+//! that they read its pack once. A server that relays these fetches also gets it only once
 //! from the repository's owner: the owner still checks every request, but only names the
 //! reply if the other server has it.
 

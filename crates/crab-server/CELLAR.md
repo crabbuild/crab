@@ -914,7 +914,9 @@ ready matrix ranges and their digest changes with that representation.
   durability checks.
 - Transport requests and replies use bounded JSON.
 - Named public repository requests confirm the Repository Cell owner before
-  dispatch. Concurrent public Iceberg SQL requests for one repository
+  dispatch. A small one can go to a recent owner at once, which then
+  [confirms it](docs/cellar-architecture.md#end-to-end-read-and-write-path).
+  Concurrent public Iceberg SQL requests for one repository
   can share a lookup only if all joined before the Cellar call started.
   Never cache a proof across calls. Forwarded requests and explicit
   revalidation each perform their own lookup.

@@ -729,6 +729,16 @@ impl AuthState {
         Ok(material)
     }
 
+    /// The secret of a credential that this node has checked, even if it has ended since.
+    pub(in crate::auth) async fn known_material(
+        &self,
+        family: Family,
+        id: Uuid,
+    ) -> Option<SecretMaterial> {
+        let known = self.known_credentials.lock().await;
+        known.get(&(family, id)).map(|known| known.material.clone())
+    }
+
     pub(in crate::auth) async fn live_credential(
         &self,
         issuer: &str,

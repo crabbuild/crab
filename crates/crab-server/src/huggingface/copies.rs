@@ -204,7 +204,10 @@ async fn source_files(
     let capture = Capture::observe(&hub.server, &source.layout)
         .await
         .map_err(HubError::content)?;
-    let view = source.open_git_view().await.map_err(HubError::service)?;
+    let view = source
+        .open_git_view(&hub.server)
+        .await
+        .map_err(HubError::service)?;
     let lookup = view
         .pointer_catalog_lookup(&source.layout, MAX_CATALOG_BYTES)
         .map_err(HubError::content)?;

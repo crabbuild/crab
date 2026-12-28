@@ -28,7 +28,7 @@ pub(super) async fn select_pack(
     let (upstream_view, (fork_view, git)) = tokio::try_join!(
         async {
             destination
-                .open_git_view()
+                .open_git_view(server)
                 .await
                 .map_err(ReceiveError::from)
         },

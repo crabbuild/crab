@@ -127,6 +127,11 @@ impl CellCapacityReport {
         self.resources.memory_bytes / 8
     }
 
+    /// Memory for the last view of repositories that no push log session keeps open.
+    pub(super) fn view_memory_bytes(&self) -> u64 {
+        self.resources.memory_bytes / 32
+    }
+
     /// Memory for replies with a small pack, also between the clients that get them.
     pub(super) fn reply_memory_bytes(&self) -> u64 {
         self.resources.memory_bytes / 64

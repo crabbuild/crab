@@ -1351,13 +1351,17 @@ pub(super) async fn writer(
 ///
 /// Take the publication turn first. Another push could otherwise commit between this view
 /// and the publication, and no kept view would have all refs that such a client saw.
-async fn keep_replaced(entry: &Repository, mutation: &RefMutation<'_>) -> Result<()> {
+async fn keep_replaced(
+    server: &Server,
+    entry: &Repository,
+    mutation: &RefMutation<'_>,
+) -> Result<()> {
     let replaced = mutation.replaced();
     if !replaced.is_empty() {
         // The origin shows the update before this process learns that it committed.
         entry
             .push_log
-            .replace(replaced, entry.open_git_view().await?);
+            .replace(replaced, entry.open_git_view(server).await?);
     }
     Ok(())
 }
@@ -1384,9 +1388,9 @@ async fn publish_attempt(
     let mut view = if let Some(turn) = &mut attempt.log {
         turn.git_view().await?
     } else if attempt.batch.is_some() {
-        entry.push_view().await?
+        entry.push_view(server).await?
     } else {
-        entry.open_git_view().await?
+        entry.open_git_view(server).await?
     };
     view.root().root().require_current_format()?;
     let logged = attempt.log.is_some();
@@ -1422,7 +1426,7 @@ async fn publish_attempt(
             break;
         }
         entry.checkpoint_now(server, &view, cancel).await?;
-        view = entry.open_git_view().await?;
+        view = entry.open_git_view(server).await?;
     }
     if is_full(&view) {
         return Err(crab_write::WriteError::Internal(
@@ -1889,7 +1893,7 @@ async fn publish_attempt(
             candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
                 Box::pin(async move {
                     check_locks(principal, &changed_path_hashes, &locks)?;
-                    keep_replaced(entry, &mutation).await?;
+                    keep_replaced(server, entry, &mutation).await?;
                     if let Some(fence) = &mut mutation.fence {
                         fence.ticket = Some(ticket);
                     }
@@ -1901,7 +1905,7 @@ async fn publish_attempt(
         .await
     } else {
         let _turn = publication_turn(entry, cancel).await?;
-        keep_replaced(entry, &mutation).await?;
+        keep_replaced(server, entry, &mutation).await?;
         if changed_path_hashes.is_empty() {
             commit_prepared(server, principal, entry, artifacts, mutation, plan, cancel).await
         } else {

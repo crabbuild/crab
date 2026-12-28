@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{ConnectInfo, Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -187,9 +187,9 @@ impl Moment {
 /// How long a proof of ownership counts, from the moment before it was asked for.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
-    /// Time in which a request goes to the last known owner without another lookup.
-    /// Nothing rests on this alone: the owner checks each request on arrival, or each
-    /// push when it commits.
+    /// Time in which a push goes to the last known owner without another lookup. Nothing
+    /// rests on this alone: the owner checks each request on arrival, or each push when
+    /// it commits. A read always goes there first, because it can run again elsewhere.
     pub(crate) recent: Duration,
     /// Time in which the owner itself lists and fetches refs without another proof.
     pub(crate) lease: Duration,
@@ -297,21 +297,40 @@ impl Routing {
         is_recent.then(|| known.proof.clone())
     }
 
-    /// This node's own proof, if it may still read refs with it.
-    fn leased(&self, repository: Uuid) -> Option<OwnerProof> {
+    /// The owner that a request can rely on without another lookup.
+    fn assumed(&self, repository: Uuid, surface: Surface, request: &Request) -> Option<OwnerProof> {
         let known = self.known();
         let known = known.get(&repository)?;
-        let is_leased = known.asked.is_within(self.limits.lease) && self.is_local(&known.proof);
-        is_leased.then(|| known.proof.clone())
+        let is_recent = || known.asked.is_within(self.limits.recent);
+        let is_assumed = if !self.is_local(&known.proof) {
+            // The peer checks each request on arrival, and a read can run again elsewhere.
+            is_read(surface, request) || is_recent()
+        } else if is_push(surface, request) {
+            // The commit of a push proves the owner in the Cell. A push that fails asks then.
+            is_recent()
+        } else {
+            // The next owner shows nothing newer while this lease lasts.
+            reads_refs(surface, request) && known.asked.is_within(self.limits.lease)
+        };
+        is_assumed.then(|| known.proof.clone())
     }
 
     /// Send a request to an owner that did not confirm its proof for it. The request
-    /// comes back if that peer did not take it.
-    async fn send(&self, replies: &Replies, binding: Binding, request: Request) -> Dispatch {
+    /// comes back if that peer did not take it. So does one that this node has not
+    /// checked, if the peer refused it.
+    async fn send(
+        &self,
+        replies: &Replies,
+        binding: Binding,
+        request: Request,
+        is_checked: bool,
+    ) -> Dispatch {
         let size = http_body::Body::size_hint(request.body()).exact();
         if size.is_none_or(|size| size > MAX_KEPT_BODY as u64) {
             return Dispatch::Local(request);
         }
+        let is_read = is_read(binding.surface, &request);
+        let is_fetch = is_fetch(binding.surface, &request);
         let (parts, body) = request.into_parts();
         let body = axum::body::to_bytes(body, MAX_KEPT_BODY);
         let Ok(Ok(body)) = tokio::time::timeout(BODY_BUDGET, body).await else {
@@ -319,8 +338,12 @@ impl Routing {
         };
         let copy = || Request::from_parts(parts.clone(), Body::from(body.clone()));
         let repository = binding.repository;
-        let relay = is_fetch(&parts).then(|| replies.relay(repository, &parts, &body));
-        match forward(self, &binding, copy(), relay).await {
+        let relay = is_fetch.then(|| replies.relay(repository, &parts, &body));
+        // Only a read can go to a node that may have stopped long ago. Its client should
+        // not wait for a whole lease then.
+        let is_recent = self.recent(repository).is_some();
+        let limit = if is_recent { SERVING_LEASE } else { ASK_BUDGET };
+        match forward(self, &binding, copy(), relay, limit).await {
             Ok(Some(response)) => {
                 // The peer checks every request, so this only tells whom to ask first.
                 if let Some(known) = self.known().get_mut(&repository)
@@ -328,13 +351,20 @@ impl Routing {
                 {
                     known.asked = Moment::now();
                 }
+                let is_refused = matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                );
+                if is_refused && !is_checked {
+                    return Dispatch::Local(copy());
+                }
                 return Dispatch::Response(response);
             }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%repository, %error, "Repository owner transport failed");
                 // The peer may have run the request, and only a read can run again.
-                if !is_read(&parts) {
+                if !is_read {
                     return Dispatch::Response(unavailable());
                 }
             }
@@ -406,32 +436,74 @@ fn unreachable(source: impl std::error::Error + Send + Sync + 'static) -> crate:
 }
 
 /// Whether a request can run twice.
-fn is_read(request: &Parts) -> bool {
-    matches!(request.method, Method::GET | Method::HEAD) || is_fetch(request)
+fn is_read(surface: Surface, request: &Request) -> bool {
+    matches!(*request.method(), Method::GET | Method::HEAD) || is_fetch(surface, request)
 }
 
-fn is_fetch(request: &Parts) -> bool {
-    let tail = crate::git::transport_tail(request.uri.path());
-    request.method == Method::POST && tail == Some("git-upload-pack")
+fn is_fetch(surface: Surface, request: &Request) -> bool {
+    request.method() == Method::POST && git_tail(surface, request) == Some("git-upload-pack")
 }
 
-fn is_push(request: &Request) -> bool {
-    let tail = crate::git::transport_tail(request.uri().path());
-    request.method() == Method::POST && tail == Some("git-receive-pack")
+fn is_push(surface: Surface, request: &Request) -> bool {
+    request.method() == Method::POST && git_tail(surface, request) == Some("git-receive-pack")
 }
 
 /// Whether a request only lists refs or fetches what they reach.
-fn reads_refs(request: &Request) -> bool {
-    match crate::git::transport_tail(request.uri().path()) {
-        Some("info/refs") => request.method() == Method::GET,
-        Some("git-upload-pack") => request.method() == Method::POST,
-        _ => false,
-    }
+fn reads_refs(surface: Surface, request: &Request) -> bool {
+    let lists_refs =
+        request.method() == Method::GET && git_tail(surface, request) == Some("info/refs");
+    lists_refs || is_fetch(surface, request)
+}
+
+fn git_tail(surface: Surface, request: &Request) -> Option<&str> {
+    let is_public = surface == Surface::Public;
+    is_public.then(|| crate::git::transport_tail(request.uri().path()))?
 }
 
 pub(crate) enum Dispatch {
     Local(Request),
     Response(Response),
+}
+
+/// Let the last known owner of a repository answer a Git request that this node has not
+/// checked. The owner checks each request itself.
+///
+/// The request comes back if this node has to check it first, or if the owner refused it.
+/// Its name can have moved to another repository since.
+pub(crate) async fn relay(server: &Server, repository: Uuid, request: Request) -> Dispatch {
+    let surface = Surface::Public;
+    let peer = server.owner_routing.as_ref().and_then(|routing| {
+        let proof = routing.assumed(repository, surface, &request)?;
+        (!routing.is_local(&proof)).then_some((routing, proof))
+    });
+    let Some((routing, proof)) = peer else {
+        return Dispatch::Local(request);
+    };
+    let binding = Binding {
+        repository,
+        proof,
+        surface,
+    };
+    routing.send(&server.replies, binding, request, false).await
+}
+
+/// Whether [`dispatch`] will look up the owner of a repository for a Git request.
+pub(crate) fn needs_proof(server: &Server, repository: Uuid, request: &Request) -> bool {
+    let routing = server.owner_routing.as_ref();
+    routing.is_some_and(|routing| {
+        let assumed = routing.assumed(repository, Surface::Public, request);
+        assumed.is_none()
+    })
+}
+
+/// Look up the owner of a repository while a request for it is still being checked, so
+/// that [`dispatch`] can rely on the proof.
+pub(crate) async fn prove_ahead(server: &Server, repository: Uuid) {
+    if let (Some(routing), Some(client)) = (&server.owner_routing, server.cells())
+        && let Err(error) = routing.owner(&client, repository).await
+    {
+        tracing::debug!(%repository, %error, "Repository owner is unknown");
+    }
 }
 
 pub(crate) async fn dispatch(
@@ -462,29 +534,21 @@ pub(crate) async fn dispatch(
     let Some(client) = server.cells() else {
         return Dispatch::Response(unavailable());
     };
-    let recent = routing.recent(repo);
-    if let Some(proof) = &recent
+    let mut assumed = routing.assumed(repo, surface, &request);
+    if let Some(proof) = assumed.take_if(|proof| !routing.is_local(proof))
         && expected.is_none()
-        && !routing.is_local(proof)
     {
         let binding = Binding {
             repository: repo,
-            proof: proof.clone(),
+            proof,
             surface,
         };
-        request = match routing.send(&server.replies, binding, request).await {
+        request = match routing.send(&server.replies, binding, request, true).await {
             Dispatch::Local(request) => request,
             response => return response,
         };
     }
     let entry = server.repositories.by_id(repo);
-    let assumed = match surface {
-        // The commit of a push proves the owner in the Cell. A push that fails asks then.
-        Surface::Public if is_push(&request) => recent.filter(|proof| routing.is_local(proof)),
-        // The next owner shows nothing newer while this lease lasts.
-        Surface::Public if reads_refs(&request) => routing.leased(repo),
-        _ => None,
-    };
     let assumed = assumed.filter(|proof| {
         expected.is_none_or(|binding| binding.proof == *proof)
             && entry
@@ -564,7 +628,7 @@ pub(crate) async fn dispatch(
         proof,
         surface,
     };
-    let response = match forward(routing, &binding, request, None).await {
+    let response = match forward(routing, &binding, request, None, SERVING_LEASE).await {
         Ok(Some(response)) => response,
         Ok(None) => {
             tracing::warn!(repository = %repo, "Repository moved while its owner was asked");
@@ -594,13 +658,14 @@ fn refused() -> Response {
     response
 }
 
-/// Send a request to the peer in its binding. Without a response, that peer did not
-/// start the request.
+/// Send a request to the peer in its binding, unless that node answers nothing for
+/// `limit`. Without a response, the peer did not start the request.
 async fn forward(
     routing: &Routing,
     binding: &Binding,
     request: Request,
     relay: Option<Relay<'_>>,
+    limit: Duration,
 ) -> crate::Result<Option<Response>> {
     let (mut parts, body) = request.into_parts();
     let target = parts
@@ -632,8 +697,8 @@ async fn forward(
     };
     let answer = tokio::select! {
         answer = request.send() => answer,
-        // After that long, the peer has lost its lease and all repositories.
-        () = routing.silence(&binding.proof.node, SERVING_LEASE) => {
+        // After a whole lease, the peer has lost all repositories.
+        () = routing.silence(&binding.proof.node, limit) => {
             return Err(lost("the owner stopped answering".into()));
         }
     };
@@ -875,26 +940,78 @@ mod tests {
             epoch: 1,
         };
         routing.remember(repo, outdated, Moment::now());
-        assert_eq!(routing.leased(repo).map(|proof| proof.epoch), Some(2));
+        let list = Request::builder().uri("/team/repo.git/info/refs");
+        let list = list.body(Body::empty()).unwrap();
+        let owner = routing.assumed(repo, Surface::Public, &list);
+        assert_eq!(owner.map(|proof| proof.epoch), Some(2));
     }
 
-    #[tokio::test]
-    async fn only_a_peer_that_answers_nothing_loses_its_requests() {
-        let node = |listener: &tokio::net::TcpListener| OwnerNode {
+    /// A node that listens here, but answers nothing yet.
+    async fn listen() -> (tokio::net::TcpListener, OwnerNode) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = OwnerNode {
             name: "peer".into(),
             advertise: listener.local_addr().unwrap().to_string(),
             generation: "one".into(),
         };
-        let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
-        let (busy, frozen) = (bind().await.unwrap(), bind().await.unwrap());
-        let (busy_node, frozen_node) = (node(&busy), node(&frozen));
-        let refuse = || async { StatusCode::BAD_REQUEST };
+        (listener, node)
+    }
+
+    /// Give every request of a peer this status. Returns the client of that peer.
+    fn answer(
+        listener: tokio::net::TcpListener,
+        status: StatusCode,
+    ) -> (
+        reqwest::Client,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
         let files = crate::tests::tls::IdentityFiles::generate();
         let config = files.config("https://localhost:8789".parse().unwrap());
         let tls = crate::peer::tls::LoadedPeerTls::load(&config).unwrap();
         let client = crate::peer::PeerTransport::new(&tls).unwrap().stream_http;
-        let answers = axum::serve(tls.listener(busy), Router::new().route(PATH, any(refuse)));
-        let answers = tokio::spawn(answers.into_future());
+        let app = Router::new().route(PATH, any(move || async move { status }));
+        let answers = axum::serve(tls.listener(listener), app);
+        (client, tokio::spawn(answers.into_future()))
+    }
+
+    /// The name of a repository can have moved, which its last owner does not tell.
+    #[tokio::test]
+    async fn a_refusal_counts_only_after_this_node_checked_the_request() {
+        let (listener, node) = listen().await;
+        let (client, answers) = answer(listener, StatusCode::NOT_FOUND);
+        let routing = Routing::new(node.clone(), client);
+        let replies = Replies::new(0);
+        let send = async |is_checked| {
+            let binding = Binding {
+                repository: Uuid::now_v7(),
+                proof: OwnerProof {
+                    node: node.clone(),
+                    epoch: 1,
+                },
+                surface: Surface::Public,
+            };
+            let request = Request::post("/team/repo.git/git-upload-pack");
+            let request = request.body(Body::from("0000")).unwrap();
+            routing.send(&replies, binding, request, is_checked).await
+        };
+        let checked = match send(true).await {
+            Dispatch::Response(response) => response.status(),
+            Dispatch::Local(_) => panic!("the refusal was ignored"),
+        };
+        assert_eq!(checked, StatusCode::NOT_FOUND);
+        let unchecked = match send(false).await {
+            Dispatch::Local(request) => request.into_body(),
+            Dispatch::Response(response) => panic!("refused with {}", response.status()),
+        };
+        assert_eq!(axum::body::to_bytes(unchecked, 8).await.unwrap(), "0000");
+        answers.abort();
+    }
+
+    #[tokio::test]
+    async fn only_a_peer_that_answers_nothing_loses_its_requests() {
+        let (busy, busy_node) = listen().await;
+        let (_frozen, frozen_node) = listen().await;
+        let (client, answers) = answer(busy, StatusCode::BAD_REQUEST);
 
         let routing = Routing::new(busy_node.clone(), client);
         let limit = Duration::from_millis(500);

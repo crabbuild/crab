@@ -308,7 +308,7 @@ impl ProjectedRead {
                 .await
                 .map_err(ApiError::from)?;
             let view = Phase::GitView
-                .measure(timing, entry.open_git_view())
+                .measure(timing, entry.open_git_view(server))
                 .await
                 .map_err(ApiError::from)?;
             let slot = reuse

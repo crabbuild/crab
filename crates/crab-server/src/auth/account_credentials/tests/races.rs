@@ -390,6 +390,75 @@ async fn a_repeated_check_makes_all_its_reads_at_once() {
     h.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_joins_a_token_check_that_already_reads() {
+    let store = Arc::new(DelayedAuth::default());
+    let (reads, count) = tokio::sync::watch::channel(0);
+    let observed = crab_storage::Store::new(store.clone())
+        .with_read_request_observer(Arc::new(move |_| reads.send_modify(|reads| *reads += 1)));
+    let h = Harness::with_ci_key_store("credential-joined", observed).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let authority::Creation::Issued(issued) = auth
+        .issue_credential(&session.identity, &session, input(&session), material)
+        .await
+        .unwrap()
+    else {
+        panic!("not issued")
+    };
+    let path = auth
+        .state
+        .primary_path(Family::PersonalToken, issued.summary.id);
+    let before = *count.borrow();
+    let (primary, resume) = pause_read(&store, path);
+    let request = || auth.verify_personal_token(&issued.secret);
+    let (first, later) = tokio::join!(request(), async {
+        entered(primary).await;
+        let mut later = Box::pin(request());
+        assert!(futures_util::poll!(later.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        later.await
+    });
+    assert!(first.is_some() && later.is_some());
+    // Preparation, primary, inventory, account and material exactly once.
+    assert_eq!(*count.borrow(), before + 5);
+    h.close().await;
+}
+
+/// Someone may have tried a token's public ID just before the token was issued.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_is_not_refused_by_a_check_that_began_before_its_request() {
+    let store = Arc::new(DelayedAuth::default());
+    let shared = crab_storage::Store::new(store.clone());
+    let h = Harness::with_ci_key_store("credential-refusal", shared).await;
+    let session = actor(&h, &h.login().await).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let request = input(&session);
+    let target = authority::identity_key(&session.identity);
+    let id = auth
+        .credential_id(&target, Family::PersonalToken, request.request_id)
+        .unwrap();
+    let (_, guess) = material(id);
+    let path = auth.state.primary_path(Family::PersonalToken, id);
+    let (primary, resume) = pause_read(&store, path);
+    let (_, later) = tokio::join!(auth.verify_personal_token(&guess), async {
+        entered(primary).await;
+        let authority::Creation::Issued(issued) = auth
+            .issue_credential(&session.identity, &session, request, material)
+            .await
+            .unwrap()
+        else {
+            panic!("not issued")
+        };
+        let mut later = Box::pin(auth.verify_personal_token(&issued.secret));
+        assert!(futures_util::poll!(later.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        later.await
+    });
+    assert!(later.is_some());
+    h.close().await;
+}
+
 /// A slow read must not let a check pass that missed the revocation with its others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_does_not_pass_after_the_report_of_a_revocation() {

@@ -1,7 +1,7 @@
-//! One pack for all clones that ask for the same objects.
+//! One pack for all clients that ask for the same objects.
 //!
-//! The jobs of a pipeline clone one commit at about the same time. The server plans
-//! and builds their pack once.
+//! The jobs of a pipeline clone one commit at about the same time, or update an older
+//! clone to it. The server plans and builds their pack once.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,12 +22,12 @@ use tokio_util::sync::CancellationToken;
 use super::GitError;
 use crate::metrics::Metrics;
 
-/// How long a pack stays for later clones.
+/// How long a pack stays for later clients.
 const KEPT: Duration = Duration::from_secs(5 * 60);
 /// Packs that stay at once. Each one is an open file.
 const MAX_KEPT: usize = 64;
 
-/// All that decides which objects the pack of a clone holds.
+/// All that decides which objects a pack holds.
 ///
 /// What a commit reaches never changes, so the pack stays right when refs move. Each
 /// request still has to prove that it may see its wants.
@@ -35,6 +35,10 @@ const MAX_KEPT: usize = 64;
 pub(super) struct Key {
     repository: RepositoryIdentity,
     wants: Vec<ObjectId>,
+    /// All that the clients of an update named as theirs, known here or not.
+    haves: Vec<ObjectId>,
+    /// Whether a delta may name a base that these clients have.
+    is_thin: bool,
     deepen: Option<u32>,
     deepen_since: Option<i64>,
     filter: UploadPackFilter,
@@ -43,9 +47,11 @@ pub(super) struct Key {
 }
 
 impl Key {
+    /// Name the pack of a clone.
+    ///
     /// Returns `None` if anything else decides about the pack, such as history that
     /// the client has, or if nobody else is likely to ask for it.
-    pub(super) fn new(
+    pub(super) fn clone_of(
         repository: &RemoteGitRepository,
         refs: &RepositoryRefs,
         request: &FetchRequest,
@@ -59,17 +65,35 @@ impl Key {
         if request.wants.is_empty() || !is_clone || is_relative || names_objects {
             return None;
         }
-        let mut wants = request.wants.clone();
-        wants.sort_unstable();
-        wants.dedup();
         if request.deepen.is_none() && request.deepen_since.is_none() {
             // Partial clones fetch files one by one when they need them.
             let tips = refs.entries.iter().map(|reference| reference.target);
             let tips = tips.collect::<HashSet<_>>();
-            if !wants.iter().all(|want| tips.contains(want)) {
+            if !request.wants.iter().all(|want| tips.contains(want)) {
                 return None;
             }
         }
+        Some(Self::new(repository, refs, request))
+    }
+
+    /// Name the pack of an ordinary request with haves.
+    pub(super) fn update(
+        repository: &RemoteGitRepository,
+        refs: &RepositoryRefs,
+        request: &FetchRequest,
+    ) -> Self {
+        Self {
+            haves: sorted(&request.haves),
+            is_thin: request.thin_pack,
+            ..Self::new(repository, refs, request)
+        }
+    }
+
+    fn new(
+        repository: &RemoteGitRepository,
+        refs: &RepositoryRefs,
+        request: &FetchRequest,
+    ) -> Self {
         let tags = request.include_tags.then(|| {
             let mut digest = blake3::Hasher::new();
             for tag in refs.entries.iter().filter(|tag| tag.peeled.is_some()) {
@@ -77,18 +101,27 @@ impl Key {
             }
             digest.finalize()
         });
-        Some(Self {
+        Self {
             repository: repository.identity().placement(),
-            wants,
+            wants: sorted(&request.wants),
+            haves: Vec::new(),
+            is_thin: false,
             deepen: request.deepen,
             deepen_since: request.deepen_since,
             filter: request.filter.clone(),
             tags,
-        })
+        }
     }
 }
 
-/// The packs that clones wait for, and those built within [`KEPT`].
+fn sorted(oids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut oids = oids.to_vec();
+    oids.sort_unstable();
+    oids.dedup();
+    oids
+}
+
+/// The packs that clients wait for, and those built within [`KEPT`].
 #[derive(Default)]
 pub(crate) struct Clones(Mutex<HashMap<Key, Arc<Shared>>>);
 
@@ -99,10 +132,18 @@ struct Shared {
     first: CancellationToken,
     /// Done once the pack is there or has failed.
     built: CancellationToken,
+    /// Done once nobody uses the pack or can find it.
+    gone: CancellationToken,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.gone.cancel();
+    }
 }
 
 impl Shared {
-    /// Whether only later clones would use the pack.
+    /// Whether only later clients would use the pack.
     fn is_kept(self: &Arc<Self>) -> bool {
         let is_free =
             |pack: &Result<GeneratedPack, _>| !pack.as_ref().is_ok_and(|pack| pack.is_shared());
@@ -111,7 +152,7 @@ impl Shared {
 }
 
 impl Clones {
-    /// Join the clients that clone the same objects.
+    /// Join the clients that ask for the same objects.
     pub(super) fn join(self: &Arc<Self>, key: Key, metrics: &Metrics) -> Joined {
         let mut entries = self.entries();
         let found = entries.get(&key).map(Arc::clone);
@@ -134,6 +175,7 @@ impl Clones {
                 opened: Instant::now(),
                 first: CancellationToken::new(),
                 built: CancellationToken::new(),
+                gone: CancellationToken::new(),
             });
             entries.insert(key, Arc::clone(&shared));
             shared
@@ -147,7 +189,7 @@ impl Clones {
         }
     }
 
-    /// Give up the oldest pack that only later clones would use, if there is one.
+    /// Give up the oldest pack that only later clients would use, if there is one.
     pub(crate) fn drop_oldest(&self) -> bool {
         // The pack's file is deleted after others can use the entries again.
         let oldest = take_oldest(&mut self.entries());
@@ -166,14 +208,16 @@ impl Clones {
 }
 
 /// Remove the oldest pack that nobody downloads.
+///
+/// Updates go first. They come with every push, and take less work than a clone.
 fn take_oldest(entries: &mut HashMap<Key, Arc<Shared>>) -> Option<Arc<Shared>> {
     let kept = entries.iter().filter(|(_, shared)| shared.is_kept());
-    let (key, _) = kept.min_by_key(|(_, shared)| shared.opened)?;
+    let (key, _) = kept.min_by_key(|(key, shared)| (key.haves.is_empty(), shared.opened))?;
     let key = key.clone();
     entries.remove(&key)
 }
 
-/// One client among those that clone the same objects.
+/// One client among those that ask for the same objects.
 pub(super) struct Joined {
     clones: Arc<Clones>,
     shared: Arc<Shared>,
@@ -224,13 +268,15 @@ impl Joined {
         })
     }
 
-    /// Return the disk space of the pack in a while, even if nobody clones again.
+    /// Return the disk space of the pack in a while, even if nobody asks for it again.
     fn expire(&self) {
         let clones = Arc::downgrade(&self.clones);
         let shared = Arc::downgrade(&self.shared);
+        let gone = self.shared.gone.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(KEPT).await;
-            if let Some(clones) = clones.upgrade() {
+            // Many packs are gone earlier, and their timers must not pile up.
+            let expired = tokio::time::timeout(KEPT, gone.cancelled()).await.is_err();
+            if expired && let Some(clones) = clones.upgrade() {
                 clones.forget(&shared);
             }
         });

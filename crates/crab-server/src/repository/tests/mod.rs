@@ -80,14 +80,14 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
 
     let _first = repo.git_batches.prepare();
     let _second = repo.git_batches.prepare();
-    let (a, b) = tokio::join!(repo.push_view(), repo.push_view());
+    let (a, b) = tokio::join!(repo.push_view(&server), repo.push_view(&server));
     let initial = a.unwrap();
     assert!(Arc::ptr_eq(&initial, &b.unwrap()));
 
     // A new head can become visible without changing the root ETag or
     // invalidating this process's browse cache.
     publish_next(&repo, root, Some(old), history.oids[1].clone(), None).await;
-    let next = repo.push_view().await.unwrap();
+    let next = repo.push_view(&server).await.unwrap();
     assert_eq!(next.refs()["refs/heads/main"], history.oids[1]);
     assert!(!Arc::ptr_eq(&initial, &next));
     for (method, path, body) in [
@@ -106,8 +106,8 @@ async fn git_discovery_reads_only_the_root_and_visible_head() {
         reads.store(0, Ordering::Relaxed);
         let response = router(server.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        // The uncheckpointed fixture has one independent head. LISTs are separate.
-        let expected = if body == "0000" { 0 } else { 2 };
+        // The listing shows that the head of the last view is current. LISTs are separate.
+        let expected = if body == "0000" { 0 } else { 1 };
         assert_eq!(reads.load(Ordering::Relaxed), expected, "{method} {path}");
         if body != "0000" {
             let bytes = axum::body::to_bytes(response.into_body(), 4096)
@@ -739,7 +739,8 @@ async fn foreground_checkpoint_preserves_headroom_before_the_hard_bound() {
         checkpoint.root_snapshot().clone(),
         old,
         history.oids[56].clone(),
-        None,
+        // The checkpoint kept nothing that no ref showed.
+        Some(history.pack),
     )
     .await;
     let after = repo.open_view().await.unwrap();

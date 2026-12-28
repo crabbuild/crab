@@ -492,19 +492,29 @@ impl Harness {
 
     #[cfg(unix)]
     pub(crate) fn replica_auth(&self) -> Authentication {
+        self.replica_auth_at(&self.origin, self.server.catalog.as_ref().unwrap().root())
+    }
+
+    /// The accounts of this harness for a server at `origin` that reads them from `root`.
+    #[cfg(unix)]
+    pub(crate) fn replica_auth_at(
+        &self,
+        origin: &str,
+        root: &crate::storage_root::StorageRoot,
+    ) -> Authentication {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let config = crate::OidcConfig {
             provider: crate::AuthProvider::Oidc,
             issuer: openidconnect::IssuerUrl::new(self.provider.issuer.clone()).unwrap(),
-            public_url: Url::parse(&self.origin).unwrap(),
+            public_url: Url::parse(origin).unwrap(),
             client_id: "crab-browser".into(),
             client_secret_file: None,
             state_key_file: Some(file.path().to_owned()),
             scim_token_file: None,
             github: None,
         };
-        Authentication::new(config, self.server.catalog.as_ref().unwrap().root()).unwrap()
+        Authentication::new(config, root).unwrap()
     }
 
     pub(crate) async fn with_query_fleet(
