@@ -1,4 +1,5 @@
 import { Disclosure } from "@/components/ui/collapsible";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
@@ -21,6 +22,9 @@ type Job = {
   format: Format;
   selection: boolean;
   matched: number | null;
+  part_count: number;
+  completed: number;
+  parts: { number: number; bytes: number; matched: number; blake3: string }[];
   id: string;
   source: { commit: string; config: string; split: string };
   state: string;
@@ -48,6 +52,7 @@ export function Exports({
   csrf: string;
 }) {
   const { repo, rev, config, split } = view;
+  const [partitioned, partition] = useState(false);
   const [format, setFormat] = useState<Format>("jsonl");
   const [open, setOpen] = useState(false);
   const [first, setFirst] = useState(1);
@@ -69,13 +74,13 @@ export function Exports({
     },
   );
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
-  async function download({ id, format }: Job) {
+  async function download({ id, format }: Job, part?: number) {
     const lifetime = capture();
     setDownloading(true);
     setError("");
     try {
       const response = await lifetime.fetch(
-        endpoint(repo, "datasets/exports/" + id),
+        endpoint(repo, "datasets/exports/" + id, { part: part?.toString() }),
         {
           method: "POST",
           headers: {
@@ -96,7 +101,8 @@ export function Exports({
       lifetime.check();
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
-      link.download = "dataset-" + id + "." + format;
+      link.download =
+        "dataset-" + id + (part ? "-part-" + part : "") + "." + format;
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     } catch {
@@ -123,11 +129,28 @@ export function Exports({
       }
     >
       <p className="my-2 text-xs text-muted-foreground">
-        {matches
-          ? "Keeps the applied filters, sorting and projected fields from the beginning. Up to 100,000 matches, 256 pages and 64 MiB. Narrow the selection if it exceeds a limit."
-          : "In source order, ignoring filters and sorting. Up to 10,000 rows and 16 MiB."}{" "}
+        {partitioned
+          ? "Each part covers 50,000 source rows and up to 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV and Parquet schemas may differ between parts."
+          : matches
+            ? "Keeps the applied filters, sorting and projected fields from the beginning. Up to 100,000 matches, 256 pages and 64 MiB. Narrow the selection if it exceeds a limit."
+            : "In source order, ignoring filters and sorting. Up to 10,000 rows and 16 MiB."}{" "}
         Only you can download with current admin access for 24 hours.
       </p>
+      {matches && !matches.sort && (
+        <Label className="mb-3">
+          <Checkbox
+            checked={partitioned}
+            onCheckedChange={(on) => {
+              partition(on === true);
+              setRequestId(crypto.randomUUID());
+            }}
+          />
+          Partition by source row · Up to 800,000 rows
+        </Label>
+      )}
+      {matches?.sort && (
+        <p className="mb-2 text-xs">Clear sorting for partitioned exports.</p>
+      )}
       <form
         className="grid grid-cols-2 items-end gap-2 sm:flex sm:flex-wrap"
         onChange={() => setRequestId(crypto.randomUUID())}
@@ -141,6 +164,7 @@ export function Exports({
               ? {
                   view: {
                     format,
+                    ...(partitioned ? { partitioned: true } : {}),
                     columns: matches.columns,
                     query:
                       matches.selection.action === "search"
@@ -242,6 +266,11 @@ export function Exports({
                   "–" +
                   (job.offset + job.count)}{" "}
               · {job.format.toUpperCase()} · {job.state}
+              {job.part_count > 0 && (
+                <p>
+                  {job.completed} of {job.part_count} parts complete
+                </p>
+              )}
               {job.bytes !== null && " · " + formatBytes(job.bytes)}
               <div className="text-xs text-muted-foreground">
                 Created {new Date(job.created).toLocaleString()} ·{" "}
@@ -271,7 +300,26 @@ export function Exports({
                 </p>
               )}
             </div>
-            {job.state === "ready" && (
+            {job.state === "ready" && job.part_count > 0 && (
+              <div className="w-full space-y-2">
+                {!job.parts.length && <p>No matching rows.</p>}
+                {job.parts.map((p) => (
+                  <div className="break-all" key={p.number}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={downloading}
+                      onClick={() => download(job, p.number)}
+                    >
+                      Download part {p.number} · {job.format.toUpperCase()}
+                    </Button>{" "}
+                    {p.matched.toLocaleString()} rows · {formatBytes(p.bytes)}
+                    <code className="block text-xs">BLAKE3 {p.blake3}</code>
+                  </div>
+                ))}
+              </div>
+            )}
+            {job.state === "ready" && !job.part_count && (
               <Button
                 size="sm"
                 disabled={downloading}
