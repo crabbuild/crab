@@ -1,3 +1,4 @@
+import { parseExactJson } from "@/lib/exact-json";
 // Replace a single scalar token. Re-serializing the row would round unrelated
 // 64-bit identifiers and change whitespace, escaping and key order.
 export function editCell(
@@ -18,7 +19,7 @@ export function editCell(
   }
   if (index < 0) throw new Error("Row missing from source.");
   const line = lines[index];
-  const original: unknown = JSON.parse(line);
+  const original = parseExactJson(line);
   if (
     !original ||
     typeof original !== "object" ||

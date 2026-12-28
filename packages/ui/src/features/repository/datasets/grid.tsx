@@ -1,3 +1,4 @@
+import { exactJson } from "@/lib/exact-json";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
@@ -332,6 +333,10 @@ export function RowsTable({
                 {grid.indices.map((i, pos) => {
                   const column = columns[i];
                   const value = row[column];
+                  const raw =
+                    value !== null && typeof value === "object"
+                      ? exactJson(value)
+                      : value;
                   const name = classNameFor(
                     profile?.class_names,
                     column,
@@ -342,7 +347,7 @@ export function RowsTable({
                       key={column}
                       style={grid.style(i)}
                       first={pos === 0 && row_idx === rows[0].row_idx}
-                      value={value}
+                      value={raw}
                       text={
                         name
                           ? name + " · " + value
@@ -350,7 +355,7 @@ export function RowsTable({
                             ? "—"
                             : row[column] === null
                               ? "NULL"
-                              : displayCell(row[column])
+                              : displayCell(raw)
                       }
                     >
                       {name && typeof value === "number" ? (
@@ -446,7 +451,7 @@ export function RowsTable({
             tabIndex={0}
             aria-label="Row JSON"
           >
-            {JSON.stringify(current.row, null, 2)}
+            {exactJson(current.row, 2)}
           </pre>
         </aside>
       )}

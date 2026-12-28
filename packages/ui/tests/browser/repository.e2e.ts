@@ -12544,6 +12544,68 @@ test("Data Studio opens a shared large-split sort as a draft until explicitly ru
   expect(scans).toBe(1);
 });
 
+test("Data Studio preserves adjacent 64-bit IDs through Rows, clipboard, inspection and Python", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(75000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const address = { commit: oid, config: "default", split: "train" };
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...address, files: ["train.jsonl"], viewer: true }],
+        },
+      });
+    const ready = { ...address, state: "ready", rows: 2 };
+    if (path.endsWith("/index")) return route.fulfill({ json: ready });
+    if (path.endsWith("/profile"))
+      return route.fulfill({ json: { ...ready, columns: [] } });
+    expect(path.endsWith("/rows")).toBe(true);
+    // Send literal tokens. Serializing a JS number here would round the fixture.
+    return route.fulfill({
+      contentType: "application/json",
+      body:
+        '{"commit":"' +
+        oid +
+        '","config":"default","split":"train","next_offset":null,"rows":[{"row_idx":0,"row":{"id":9007199254740992}},{"row_idx":1,"row":{"id":9007199254740993,"meta":{"ref":-9223372036854775808}}}]}',
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const grid = page.getByRole("table", { name: "Dataset rows" });
+  await expect(
+    grid.getByRole("cell", { name: "9007199254740992", exact: true }),
+  ).toHaveCount(1);
+  const second = grid.getByRole("cell", {
+    name: "9007199254740993",
+    exact: true,
+  });
+  await second.press("Enter");
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe("9007199254740993");
+  await grid.getByRole("button", { name: "Inspect row 2" }).click();
+  const json = page.getByLabel("Row JSON");
+  await expect(json).toContainText('"id": 9007199254740993');
+  await expect(json).toContainText('"ref": -9223372036854775808');
+  await page.goto("/team/project/datasets/main?panel=python");
+  const workbench = page.getByRole("region", { name: "Python workbench" });
+  await workbench
+    .getByRole("textbox", { name: "Python code" })
+    .fill('print(rows[1]["id"] - rows[0]["id"], rows[1]["meta"]["ref"])');
+  await workbench
+    .getByRole("button", { name: "Run Python", exact: true })
+    .click();
+  await expect(workbench.getByLabel("Python console")).toHaveText(
+    "1 -9223372036854775808",
+    { timeout: 45000 },
+  );
+});
+
 test("Data Studio decodes class names and sends numeric filters at the selected commit", async ({
   page,
   context,

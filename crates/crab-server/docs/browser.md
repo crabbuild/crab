@@ -522,6 +522,10 @@ splits. Open **Dataset card** for the rendered description. **Import provenance*
 opens the committed `huggingface-source.json` when present. Its upstream
 revisions can differ from the local Git commit.
 
+**Rows** and the browser Python sample preserve large JSON integer IDs,
+including nested IDs. If your browser lacks exact JSON support, update it
+before opening these rows. Cell edits accept only safe numeric literals.
+
 In **Rows**, declared class labels show a name and the stored numeric ID.
 Select a class in its column header to filter by ID. Copying a cell and
 exporting JSONL keep the raw value. A missing or inconsistent class dictionary
@@ -597,7 +601,9 @@ split row counts, observed types, missing values, ranges and top categories.
 Checks highlight empty splits, mixed types, missing values and increases in
 the missing rate.
 
-They are advisory and cover profiled fields only.
+For columns with class names in both profiles, expand the changed IDs to
+see each old and new label. A dictionary on only one side leaves the mapping
+unknown. Checks are advisory and cover profiled fields only.
 **Dataset changes** on a pull request loads both commits on demand. Open a
 profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with

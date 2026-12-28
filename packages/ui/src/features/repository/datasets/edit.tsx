@@ -1,3 +1,4 @@
+import { exactJson } from "@/lib/exact-json";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Label } from "@/components/ui/label";
@@ -142,7 +143,7 @@ export function EditRow({
                 key={field}
                 name="value"
                 required
-                defaultValue={JSON.stringify(current.row[field])}
+                defaultValue={exactJson(current.row[field])}
               />
             </Label>
             <Label className="grid gap-1.5">

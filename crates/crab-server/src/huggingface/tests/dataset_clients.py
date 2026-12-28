@@ -67,6 +67,13 @@ configs:
         commit_message="Add typed shards",
     )
     (commit.parent / "typed").write_text(typed.oid)
+    # Keep the same counts and range while reversing each ID's meaning.
+    api.create_branch("alice/typed", repo_type="dataset", branch="other-labels")
+    api.upload_file(
+        repo_id="alice/typed", repo_type="dataset", revision="other-labels",
+        path_in_repo="README.md",
+        path_or_fileobj=card.replace(b"'0': neg", b"'0': pos").replace(b"'1': pos", b"'1': neg"),
+    )
     api.create_repo("alice/edits", repo_type="dataset", private=True)
     row = (b'{"label":"before","id":9007199254740993,"photo":"img.png",'
            b'"messages":[{"role":"user","content":"Describe the image"}]}\n')

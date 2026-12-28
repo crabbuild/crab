@@ -20,3 +20,9 @@ it.each([
     expect(() => editCell(line, 0, "a", old, value)).toThrow();
   },
 );
+
+it("checks a stale ID against the exact source token before an edit", () => {
+  expect(() =>
+    editCell('{"id":9007199254740993}', 0, "id", 9007199254740992n, "0"),
+  ).toThrow("Source cell differs");
+});

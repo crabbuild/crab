@@ -1,3 +1,4 @@
+import { exactJson } from "@/lib/exact-json";
 import { Disclosure } from "@/components/ui/collapsible";
 import { lazy, Suspense, useState } from "react";
 import { endpoint, useRequest } from "@/lib/api";
@@ -173,14 +174,12 @@ export function DatasetValue({
               <strong>{String(role ?? event.name ?? event.action)}</strong>
               {content !== undefined && (
                 <div>
-                  {typeof content === "string"
-                    ? content
-                    : JSON.stringify(content)}
+                  {typeof content === "string" ? content : exactJson(content)}
                 </div>
               )}
               {Object.keys(details).length > 0 && (
                 <pre className="whitespace-pre-wrap break-all text-xs">
-                  {JSON.stringify(details, null, 2)}
+                  {exactJson(details, 2)}
                 </pre>
               )}
             </li>
@@ -211,10 +210,10 @@ export function DatasetValue({
         }
       >
         <pre className="max-h-72 overflow-auto rounded bg-muted p-2 text-xs">
-          {JSON.stringify(value, null, 2)}
+          {exactJson(value, 2)}
         </pre>
       </Disclosure>
     );
   }
-  return typeof value === "string" ? value : JSON.stringify(value);
+  return typeof value === "string" ? value : exactJson(value);
 }

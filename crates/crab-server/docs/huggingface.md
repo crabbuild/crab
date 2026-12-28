@@ -171,7 +171,9 @@ preserves the image path, conversation and 64-bit identifier.
 A third repository checks all eleven Viewer routes, anonymous download
 denial and named class labels across two compressed CSV files.
 Chromium finds that dataset by language, follows its pinned overview and
-filters rows by class name. The SQL sum must match the values read from
+filters rows by class name. It compares the original mapping with a branch
+whose class IDs are reversed. It also checks a large ID in a filtered row
+and in the row inspector. The SQL sum must match the values read from
 the pinned Parquet download. The test then updates one shard and checks
 that the original URL still returns an HTTP range at the original commit.
 

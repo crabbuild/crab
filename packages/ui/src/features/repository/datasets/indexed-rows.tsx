@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { endpoint, useRequest } from "@/lib/api";
+import { endpoint, requestExactIntegers, useRequest } from "@/lib/api";
 import { formatCount } from "@/lib/format";
 import {
   ChevronLeftIcon,
@@ -180,7 +180,7 @@ function RowBrowser({
       length: String(PAGE_SIZE),
     }),
     repo.id,
-    undefined,
+    requestExactIntegers<Page>,
     POLL,
   );
   const data = state.data;

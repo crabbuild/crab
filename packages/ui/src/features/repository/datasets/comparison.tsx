@@ -112,6 +112,35 @@ function changes(
   return flags;
 }
 
+function classChanges(name: string, base: Ready, head: Ready) {
+  const labels = (profile: Ready) =>
+    profile.class_names && Object.hasOwn(profile.class_names, name)
+      ? profile.class_names[name]
+      : undefined;
+  const from = labels(base);
+  const to = labels(head);
+  // Old or conflicting profiles can omit a dictionary. Absence on one side
+  // cannot establish that the other revision added or removed every label.
+  if (!from || !to) return from || to ? null : [];
+  const changes: string[] = [];
+  for (let id = 0; id < Math.max(from.length, to.length); id++) {
+    if (from[id] === to[id]) continue;
+    const previous = JSON.stringify(from[id]);
+    const next = JSON.stringify(to[id]);
+    changes.push(
+      "ID " +
+        id +
+        " · " +
+        (previous === undefined
+          ? "Added " + next
+          : next === undefined
+            ? "Removed " + previous
+            : previous + " → " + next),
+    );
+  }
+  return changes;
+}
+
 function profileLink(side: Side, split: Split, column?: number) {
   return repoHref(side.repo, {
     repository_id: side.repo.id,
@@ -148,7 +177,9 @@ export function ProfileComparison({
     const old = a.get(name),
       next = b.get(name);
     const flags = before ? changes(old, next, left, right) : [];
-    const changed = flags.length > 0;
+    const labels =
+      left && right && old && next ? classChanges(name, left, right) : [];
+    const changed = flags.length > 0 || !!labels?.length;
     if (comparing && !old && !changed) flags.push("Outside base profile");
     if (comparing && !next && !changed) flags.push("Outside head profile");
     if (next && columnTypes(next).length > 1) flags.push("Mixed types");
@@ -158,10 +189,11 @@ export function ProfileComparison({
       else if (!flags.some((flag) => flag.startsWith("Missing rate")))
         flags.push("Missing values");
     }
-    return { name, old, next, flags, changed };
+    return { name, old, next, flags, changed, labels };
   });
   const changed = fields.filter((f) => f.changed);
   const visible = comparing && changedOnly ? changed : fields;
+  const unknown = fields.filter((f) => f.labels === null);
   const pending = !!((before && !left) || (after && !right));
   return (
     <div className="min-w-0 space-y-2 text-sm">
@@ -209,6 +241,21 @@ export function ProfileComparison({
               </span>
             </div>
           )}
+          {fields.some((f) => f.labels?.length) && (
+            <p
+              role="status"
+              className="rounded-md border border-warning p-2 font-medium"
+            >
+              Class mappings changed. Check label IDs before reusing a model or
+              training data.
+            </p>
+          )}
+          {unknown.length > 0 && (
+            <p role="status" className="break-words">
+              Class mapping unavailable on one revision for{" "}
+              {unknown.map((f) => f.name).join(", ")}. Compatibility is unknown.
+            </p>
+          )}
           {!visible.length && (
             <p role="status">No confirmed field changes in these profiles.</p>
           )}
@@ -226,7 +273,7 @@ export function ProfileComparison({
                 </tr>
               </thead>
               <tbody>
-                {visible.map(({ name, old, next, flags, changed }) => (
+                {visible.map(({ name, old, next, flags, changed, labels }) => (
                   <tr
                     key={name}
                     className="border-t align-top [&>*]:p-2 [&>*]:wrap-anywhere"
@@ -265,6 +312,20 @@ export function ProfileComparison({
                       </td>
                     )}
                     <td>
+                      {!!labels?.length && (
+                        <Disclosure
+                          summary={
+                            formatCount(labels.length, "class ID") + " changed"
+                          }
+                          summaryClassName="font-medium"
+                        >
+                          <ul className="max-h-48 overflow-auto font-mono text-xs">
+                            {labels.map((label) => (
+                              <li key={label}>{label}</li>
+                            ))}
+                          </ul>
+                        </Disclosure>
+                      )}
                       {flags.length
                         ? flags.map((flag) => (
                             <div
@@ -278,7 +339,9 @@ export function ProfileComparison({
                               {flag}
                             </div>
                           ))
-                        : "—"}
+                        : labels?.length
+                          ? null
+                          : "—"}
                     </td>
                   </tr>
                 ))}

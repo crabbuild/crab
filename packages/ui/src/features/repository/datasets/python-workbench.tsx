@@ -2,7 +2,12 @@ import { Disclosure } from "@/components/ui/collapsible";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { endpoint, request, useRequest, type Repository } from "@/lib/api";
+import {
+  endpoint,
+  requestExactIntegers,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import { PlayIcon, SquareFillIcon, SyncIcon } from "@primer/octicons-react";
 import {
   useContext,
@@ -105,9 +110,11 @@ function openExample(
 }
 
 async function loadSample(
-  ...args: Parameters<typeof request<Sample | PendingPreparation>>
+  ...args: Parameters<typeof requestExactIntegers<Sample | PendingPreparation>>
 ) {
-  const result = await request<Sample | PendingPreparation>(...args);
+  const result = await requestExactIntegers<Sample | PendingPreparation>(
+    ...args,
+  );
   const { data } = result;
   const selection = new URL(args[0], window.location.origin).searchParams;
   if (
