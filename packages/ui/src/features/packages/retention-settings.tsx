@@ -251,7 +251,7 @@ export function RetentionSettings({
                         <Button
                           type="button"
                           variant="outline"
-                          disabled={busy}
+                          disabled={busy || registry.writes_paused}
                           onClick={applyNow}
                         >
                           {running === "remove" ? "Removing..." : "Remove Now"}

@@ -75,6 +75,12 @@ pub(crate) struct CreateTokenInput {
 
 pub(crate) struct CreateToken;
 
+const MAX_WRITER_LIFETIME_MS: u64 = 60 * 60 * 1000;
+
+fn short_lived(created: u64, expires: Option<u64>) -> bool {
+    expires.is_some_and(|end| end > created && end - created <= MAX_WRITER_LIFETIME_MS)
+}
+
 impl Mutation for CreateToken {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 10;
@@ -85,7 +91,7 @@ impl Mutation for CreateToken {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let metadata = require_active_metadata(context)?;
         if input.token_id.is_nil() || input.name.trim().is_empty() || input.name.len() > 128 {
             return Err(Error::Invalid("invalid package registry token input"));
         }
@@ -94,6 +100,12 @@ impl Mutation for CreateToken {
             && (expires_at_ms <= now || expires_at_ms > MAX_VERSION)
         {
             return Err(Error::Invalid("package registry token expiry is invalid"));
+        }
+        if metadata.short_lived_writers
+            && input.scope.allows_push()
+            && !short_lived(now, input.expires_at_ms)
+        {
+            return Err(Error::AccessDenied);
         }
         let existing = context.query(
             "SELECT token_id FROM registry_tokens WHERE token_id = ?",
@@ -325,7 +337,7 @@ impl Read for VerifyToken {
         }
         let now = now_u64(context.now_ms())?;
         let rows = context.query(
-            "SELECT name, scope, secret_digest, expires_at_ms, revoked_at_ms
+            "SELECT name, scope, secret_digest, expires_at_ms, revoked_at_ms, created_at_ms
              FROM registry_tokens
              WHERE token_id = ?",
             &[SqlValue::Blob(input.token_id.as_bytes().to_vec())],
@@ -339,6 +351,7 @@ impl Read for VerifyToken {
             SqlValue::Blob(stored_digest),
             expires_at_ms,
             revoked_at_ms,
+            created_at_ms,
         ] = row.as_slice()
         else {
             return Err(Error::Invalid("token verification row is invalid"));
@@ -362,7 +375,13 @@ impl Read for VerifyToken {
         Ok(Some(VerifiedToken {
             token_id: input.token_id,
             name: req_text(name)?,
-            scope: TokenScope::parse(&req_text(scope)?)?,
+            scope: if metadata.short_lived_writers
+                && !short_lived(req_u64(created_at_ms)?, opt_u64(expires_at_ms)?)
+            {
+                TokenScope::Read
+            } else {
+                TokenScope::parse(&req_text(scope)?)?
+            },
             policy_revision: metadata.policy_revision,
         }))
     }
@@ -371,13 +390,17 @@ impl Read for VerifyToken {
 // Protocol authentication binds the actor before reading the body. Recheck
 // the registry-owned grant in the transaction that makes the write visible.
 // Account grants live outside this Cell and are checked by the HTTP caller.
-pub(super) fn require_writer(context: &Transaction<'_>, actor: &str) -> Result<()> {
+pub(super) fn require_writer(context: &Transaction<'_>, strict: bool, actor: &str) -> Result<()> {
     let Some(id) = actor.strip_prefix("token:") else {
-        return Ok(());
+        return if strict {
+            Err(Error::AccessDenied)
+        } else {
+            Ok(())
+        };
     };
     let token = Uuid::parse_str(id).map_err(|_| Error::AccessDenied)?;
     let active = context.query(
-        "SELECT 1 FROM registry_tokens WHERE token_id = ?
+        "SELECT created_at_ms, expires_at_ms FROM registry_tokens WHERE token_id = ?
          AND scope IN ('write', 'admin') AND revoked_at_ms IS NULL
          AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
         &[
@@ -385,7 +408,10 @@ pub(super) fn require_writer(context: &Transaction<'_>, actor: &str) -> Result<(
             SqlValue::Integer(context.now_ms()),
         ],
     )?;
-    if active.rows.is_empty() {
+    let Some(row) = active.rows.first() else {
+        return Err(Error::AccessDenied);
+    };
+    if strict && !short_lived(req_u64(&row[0])?, opt_u64(&row[1])?) {
         return Err(Error::AccessDenied);
     }
     Ok(())

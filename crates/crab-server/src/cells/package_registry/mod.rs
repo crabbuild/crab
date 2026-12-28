@@ -16,6 +16,8 @@ pub(crate) mod manifests;
 pub(crate) mod retention;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::ExpireUpload;
 pub(crate) mod tokens;
 pub(crate) mod uploads;
 
@@ -64,6 +66,14 @@ pub(crate) struct RegistryRecord {
     pub visibility: RegistryVisibility,
     pub storage_generation: u64,
     pub policy_revision: u64,
+    #[serde(default)]
+    pub writes_paused: bool,
+    #[serde(default)]
+    pub short_lived_writers: bool,
+    #[serde(default)]
+    pub quota_bytes: u64,
+    #[serde(default)]
+    pub stored_bytes: u64,
     pub retired: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -170,6 +180,10 @@ pub(crate) struct UpdateRegistryPolicyInput {
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub visibility: Option<RegistryVisibility>,
+    pub writes_paused: Option<bool>,
+    pub short_lived_writers: Option<bool>,
+    pub quota_bytes: Option<u64>,
+    pub publisher_teams: Option<Vec<Uuid>>,
     pub actor: String,
 }
 
@@ -179,6 +193,26 @@ pub(crate) enum PolicyUpdateOutcome {
     Updated(RegistryRecord),
     Conflict { current_revision: u64 },
     Retired,
+}
+
+// Team IDs may refer to secret teams. Keep them off the member-visible
+// registry record and resolve them only for owners and authorization.
+pub(crate) struct PublisherTeams;
+
+impl Read for PublisherTeams {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65;
+    type Input = ();
+    type Output = Vec<Uuid>;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        require_active_metadata(context)?;
+        let rows = context.query(
+            "SELECT team FROM registry_publisher_teams ORDER BY team",
+            &[],
+        )?;
+        rows.rows.iter().map(|row| req_uuid(&row[0])).collect()
+    }
 }
 
 pub(crate) struct UpdateRegistryPolicy;
@@ -202,20 +236,47 @@ impl Mutation for UpdateRegistryPolicy {
                 current_revision: current.policy_revision,
             }));
         }
+        if let Some(teams) = &input.publisher_teams {
+            if teams.len() > crate::catalog::MAX_TEAM_GRANTS || teams.iter().any(Uuid::is_nil) {
+                return Err(Error::Invalid("invalid registry publisher teams"));
+            }
+            context.query("DELETE FROM registry_publisher_teams", &[])?;
+            for team in teams {
+                context.query(
+                    "INSERT INTO registry_publisher_teams(team) VALUES (?)",
+                    &[SqlValue::Blob(team.as_bytes().to_vec())],
+                )?;
+            }
+        }
         let next_policy = next_policy_revision(&current)?;
         let now = now_u64(context.now_ms())?;
         let display_name = input.display_name.unwrap_or(current.display_name);
         let description = input.description.unwrap_or(current.description);
         let visibility = input.visibility.unwrap_or(current.visibility);
+        let writes_paused = input.writes_paused.unwrap_or(current.writes_paused);
+        let short_lived_writers = input
+            .short_lived_writers
+            .unwrap_or(current.short_lived_writers);
+        let quota_bytes = input.quota_bytes.unwrap_or(current.quota_bytes);
+        if quota_bytes > MAX_VERSION {
+            return Err(Error::Invalid(
+                "registry quota exceeds the supported byte range",
+            ));
+        }
+        context.query(
+            "UPDATE registry_usage SET short_lived_writers = ?, quota_bytes = ? WHERE singleton = 1",
+            &[SqlValue::Integer(i64::from(short_lived_writers)), SqlValue::Integer(quota_bytes as i64)],
+        )?;
         context.query(
             "UPDATE registry_metadata
-             SET display_name = ?, description = ?, visibility = ?,
+             SET display_name = ?, description = ?, visibility = ?, writes_paused = ?,
                  policy_revision = ?, updated_at_ms = ?
              WHERE singleton = 1",
             &[
                 SqlValue::Text(display_name),
                 SqlValue::Text(description),
                 SqlValue::Text(visibility.as_str().to_owned()),
+                SqlValue::Integer(i64::from(writes_paused)),
                 SqlValue::Integer(next_policy as i64),
                 SqlValue::Integer(now as i64),
             ],
@@ -227,6 +288,10 @@ impl Mutation for UpdateRegistryPolicy {
             serde_json::json!({
                 "policy_revision": next_policy,
                 "visibility": visibility,
+                "writes_paused": writes_paused,
+                "short_lived_writers": short_lived_writers,
+                "quota_bytes": quota_bytes,
+                "publisher_teams": input.publisher_teams,
             }),
         )?;
         advance(context)?;
@@ -315,15 +380,18 @@ fn summary_names(
     input: &ListSummariesInput,
     catalog: Catalog,
 ) -> Result<SummaryNames> {
-    let (table, key, search) = match catalog {
-        Catalog::Images => ("oci_manifests", "image", "instr(image, ?) > 0"),
+    let (source, key, search) = match catalog {
+        Catalog::Images => ("FROM oci_usage WHERE 1", "image", "instr(image, ?) > 0"),
+        Catalog::Packages if input.name_contains.is_empty() => {
+            ("FROM pkg_usage WHERE 1", "package", "")
+        }
         Catalog::Packages => (
-            "pkg_versions",
+            "FROM pkg_versions WHERE deleted_at_ms IS NULL",
             "package",
             "(instr(lower(package), ?) > 0 OR instr(lower(display_name), ?) > 0)",
         ),
     };
-    let mut matching = format!("FROM {table} WHERE deleted_at_ms IS NULL");
+    let mut matching = source.to_owned();
     let mut params = Vec::new();
     if !input.name_contains.is_empty() {
         matching.push_str(" AND ");
@@ -404,6 +472,7 @@ pub(in crate::cells) fn initialize(
             return Err(Error::NotInitialized);
         }
         context.install_schema(include_str!("schema.sql"))?;
+        context.install_schema(include_str!("usage.sql"))?;
         context.query(
             "INSERT INTO registry_identity(singleton, id, format, app_revision) VALUES (1, ?, ?, 0)",
             &[
@@ -419,12 +488,32 @@ pub(in crate::cells) fn initialize(
             "package registry Cell identity disagrees with its address",
         ));
     }
+    if context
+        .query(
+            "SELECT 1 FROM pragma_table_info('registry_metadata') WHERE name = 'writes_paused'",
+            &[],
+        )?
+        .rows
+        .is_empty()
+    {
+        context.install_schema("ALTER TABLE registry_metadata ADD COLUMN writes_paused INTEGER NOT NULL DEFAULT 0 CHECK (writes_paused IN (0, 1));")?;
+    }
     let pkg_tables = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pkg_versions'",
         &[],
     )?;
     if pkg_tables.rows.is_empty() {
         context.install_schema(artifacts::UPGRADE_PKG_TABLES_SQL)?;
+    }
+    if context
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'registry_usage'",
+            &[],
+        )?
+        .rows
+        .is_empty()
+    {
+        context.install_schema(include_str!("usage.sql"))?;
     }
     let indexes = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'index'
@@ -454,6 +543,7 @@ pub(in crate::cells) fn dispatch_read(
 ) -> Result<Value> {
     match operation {
         deleted::ListDeleted::ID => invoke_read::<deleted::ListDeleted>(context, input),
+        PublisherTeams::ID => invoke_read::<PublisherTeams>(context, input),
         GetRegistry::ID => invoke_read::<GetRegistry>(context, input),
         tokens::ListTokensV1::ID => invoke_read::<tokens::ListTokensV1>(context, input),
         tokens::ListTokens::ID => invoke_read::<tokens::ListTokens>(context, input),
@@ -498,6 +588,7 @@ pub(in crate::cells) fn dispatch_read(
         artifacts::ListVersionFiles::ID => {
             invoke_read::<artifacts::ListVersionFiles>(context, input)
         }
+        retention::RetentionDue::ID => invoke_read::<retention::RetentionDue>(context, input),
         retention::PreviewRetention::ID => {
             invoke_read::<retention::PreviewRetention>(context, input)
         }
@@ -519,6 +610,8 @@ pub(in crate::cells) fn dispatch_mutation(
         RetireRegistry::ID => invoke_mutation::<RetireRegistry>(context, input),
         tokens::CreateToken::ID => invoke_mutation::<tokens::CreateToken>(context, input),
         tokens::RevokeToken::ID => invoke_mutation::<tokens::RevokeToken>(context, input),
+        uploads::ReapUploads::ID => invoke_mutation::<uploads::ReapUploads>(context, input),
+        uploads::AckPartDeletes::ID => invoke_mutation::<uploads::AckPartDeletes>(context, input),
         uploads::StartUpload::ID => invoke_mutation::<uploads::StartUpload>(context, input),
         #[cfg(test)]
         tests::ExpireUpload::ID => invoke_mutation::<tests::ExpireUpload>(context, input),
@@ -589,8 +682,9 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
     let id = identity_id(context)?;
     let rows = context.query(
         "SELECT owner, slug, ecosystem, display_name, description, visibility,
-                storage_generation, policy_revision, retired, created_at_ms, updated_at_ms
-         FROM registry_metadata WHERE singleton = 1",
+                storage_generation, policy_revision, writes_paused, retired, created_at_ms, updated_at_ms,
+                short_lived_writers, quota_bytes, stored_bytes
+         FROM registry_metadata JOIN registry_usage USING(singleton) WHERE singleton = 1",
         &[],
     )?;
     let Some(row) = rows.rows.first() else {
@@ -605,9 +699,13 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
         SqlValue::Text(visibility),
         SqlValue::Integer(storage_generation),
         SqlValue::Integer(policy_revision),
+        SqlValue::Integer(writes_paused),
         SqlValue::Integer(retired),
         SqlValue::Integer(created_at_ms),
         SqlValue::Integer(updated_at_ms),
+        SqlValue::Integer(short_lived_writers),
+        SqlValue::Integer(quota_bytes),
+        SqlValue::Integer(stored_bytes),
     ] = row.as_slice()
     else {
         return Err(Error::Invalid("package registry metadata row is invalid"));
@@ -622,11 +720,26 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
         visibility: RegistryVisibility::parse(visibility)?,
         storage_generation: to_u64(*storage_generation)?,
         policy_revision: to_u64(*policy_revision)?,
+        writes_paused: *writes_paused != 0,
+        short_lived_writers: *short_lived_writers != 0,
+        quota_bytes: to_u64(*quota_bytes)?,
+        stored_bytes: to_u64(*stored_bytes)?,
         retired: *retired != 0,
         created_at_ms: to_u64(*created_at_ms)?,
         updated_at_ms: to_u64(*updated_at_ms)?,
         retention: retention::load_policy(context)?,
     }))
+}
+
+impl RegistryRecord {
+    // Only new locators consume quota. Replays, mounts and restores must
+    // remain possible even when an owner lowers the limit below current use.
+    fn check_capacity(&self, size: u64) -> Result<()> {
+        if self.quota_bytes != 0 && size > self.quota_bytes.saturating_sub(self.stored_bytes) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
 }
 
 fn next_policy_revision(current: &RegistryRecord) -> Result<u64> {
@@ -641,6 +754,17 @@ pub(super) fn require_active_metadata(context: &Transaction<'_>) -> Result<Regis
     let record = load_metadata(context)?.ok_or(Error::NotInitialized)?;
     if record.retired {
         return Err(Error::NotInitialized);
+    }
+    Ok(record)
+}
+
+// A pause can commit on a peer while an upload is staging. Check inside
+// the content transaction so a refusal also permits staged object cleanup.
+// Policy and credential management stay available during maintenance.
+fn require_writable_metadata(context: &Transaction<'_>) -> Result<RegistryRecord> {
+    let record = require_active_metadata(context)?;
+    if record.writes_paused {
+        return Err(Error::AccessDenied);
     }
     Ok(record)
 }

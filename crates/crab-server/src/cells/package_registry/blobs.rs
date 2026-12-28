@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CLASS, advance, now_u64, record_event, req_text, req_u64, req_uuid, require_active_metadata,
+    CLASS, advance, now_u64, record_event, req_text, req_u64, req_uuid, require_writable_metadata,
 };
 use crate::cells::{
     Error, Result,
@@ -76,8 +76,8 @@ impl Mutation for CommitDirectBlob {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let metadata = require_active_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         if input.image.is_empty() || input.digest.is_empty() || input.locator_id.is_nil() {
             return Err(Error::Invalid("invalid direct blob commit input"));
         }
@@ -87,7 +87,7 @@ impl Mutation for CommitDirectBlob {
             &input.digest,
             input.size,
             input.locator_id,
-            metadata.storage_generation,
+            &metadata,
             input.storage_kind,
             now,
         )?;
@@ -147,8 +147,8 @@ impl Mutation for MountBlob {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let Some(blob) = load_repo_blob(context, &input.source_image, &input.digest)? else {
             return Ok(MutationResult::Rejected(MountBlobOutcome::NotFound));
         };
@@ -210,7 +210,7 @@ pub(super) fn upsert_registry_blob(
     digest: &str,
     size: u64,
     locator_id: Uuid,
-    storage_generation: u64,
+    metadata: &super::RegistryRecord,
     storage_kind: BlobStorageKind,
     now_ms: u64,
 ) -> Result<(BlobRecord, bool)> {
@@ -222,6 +222,7 @@ pub(super) fn upsert_registry_blob(
         }
         return Ok((existing, true));
     }
+    metadata.check_capacity(size)?;
     context.query(
         "INSERT INTO registry_blobs(digest, size, locator_id, storage_generation, storage_kind, created_at_ms)
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -229,7 +230,7 @@ pub(super) fn upsert_registry_blob(
             SqlValue::Text(digest.to_owned()),
             SqlValue::Integer(size as i64),
             SqlValue::Blob(locator_id.as_bytes().to_vec()),
-            SqlValue::Integer(storage_generation as i64),
+            SqlValue::Integer(metadata.storage_generation as i64),
             SqlValue::Text(storage_kind.as_str().to_owned()),
             SqlValue::Integer(now_ms as i64),
         ],

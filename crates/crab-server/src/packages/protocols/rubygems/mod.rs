@@ -243,6 +243,7 @@ async fn yank(
         Some(platform) => format!("{version}-{platform}"),
         None => version,
     };
+    auth.grant.recheck(server, &auth.registry).await?;
     let outcome = cells(server)?
         .command::<SetPackageYank>(
             Address::PackageRegistry(auth.registry.id),

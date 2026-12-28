@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/table";
 import { useRequest } from "@/lib/api";
 import { useRequestLifetime } from "@/lib/request-lifetime";
-import { date } from "@/lib/format";
+import { date, formatBytes } from "@/lib/format";
 import {
   ecosystemEndpointDisplay,
   mutatePackage,
@@ -55,6 +55,8 @@ const SCOPE_LABELS: { scope: TokenScope; label: string }[] = [
 ];
 
 const EXPIRY_OPTIONS: { value: string; label: string; days?: number }[] = [
+  { value: "15m", label: "15 minutes", days: 15 / 1440 },
+  { value: "45m", label: "45 minutes", days: 45 / 1440 },
   { value: "30", label: "30 days", days: 30 },
   { value: "90", label: "90 days", days: 90 },
   { value: "365", label: "1 year", days: 365 },
@@ -94,6 +96,12 @@ export function RegistrySettings({
   const [tokenName, setTokenName] = useState("");
   const [tokenScope, setTokenScope] = useState<TokenScope>("read");
   const [expiryPreset, setExpiryPreset] = useState("90");
+  const restricted = registry.short_lived_writers && tokenScope !== "read";
+  const expiryOptions = restricted
+    ? EXPIRY_OPTIONS.filter((opt) => opt.days && opt.days <= 1 / 24)
+    : EXPIRY_OPTIONS;
+  const expiry =
+    expiryOptions.find((opt) => opt.value === expiryPreset) ?? expiryOptions[0];
   const [createdSecret, setCreatedSecret] =
     useState<CreatedRegistryToken | null>(null);
   const [revealSecret, setRevealSecret] = useState(false);
@@ -118,6 +126,9 @@ export function RegistrySettings({
   const [policyError, setPolicyError] = useState<string>();
   const [policySaved, setPolicySaved] = useState(false);
 
+  const [quota, setQuota] = useState(String(registry.quota_bytes ?? 0));
+  const [strict, setStrict] = useState(registry.short_lived_writers);
+  const [paused, setPaused] = useState(registry.writes_paused);
   const [confirmRetire, setConfirmRetire] = useState(false);
   const [retireError, setRetireError] = useState<string>();
   const [retireBusy, setRetireBusy] = useState(false);
@@ -126,6 +137,9 @@ export function RegistrySettings({
     setDisplayName(registry.display_name);
     setDescription(registry.description);
     setVisibility(registry.visibility);
+    setPaused(registry.writes_paused);
+    setQuota(String(registry.quota_bytes ?? 0));
+    setStrict(registry.short_lived_writers);
     setPolicySaved(false);
     setPolicyError(undefined);
     setCreatedSecret(null);
@@ -135,6 +149,9 @@ export function RegistrySettings({
     registry.display_name,
     registry.description,
     registry.visibility,
+    registry.writes_paused,
+    registry.quota_bytes,
+    registry.short_lived_writers,
   ]);
 
   const host = registryHostFromLocation();
@@ -146,9 +163,8 @@ export function RegistrySettings({
     setTokenBusy(true);
     setTokenError(undefined);
     try {
-      const preset = EXPIRY_OPTIONS.find((item) => item.value === expiryPreset);
-      const expires_at_ms = preset?.days
-        ? Date.now() + preset.days * 86_400_000
+      const expires_at_ms = expiry.days
+        ? Date.now() + expiry.days * 86_400_000
         : undefined;
       const created = await mutatePackage<CreatedRegistryToken>(
         csrf,
@@ -217,6 +233,9 @@ export function RegistrySettings({
           display_name: displayName.trim() || registry.slug,
           description: description.trim(),
           visibility,
+          writes_paused: paused,
+          quota_bytes: Number(quota),
+          short_lived_writers: strict,
         },
       );
       setPolicySaved(true);
@@ -351,15 +370,15 @@ export function RegistrySettings({
                   <div className="grid gap-1.5">
                     <Label>Expiration</Label>
                     <div className="flex flex-wrap gap-1.5">
-                      {EXPIRY_OPTIONS.map((opt) => (
+                      {expiryOptions.map((opt) => (
                         <Button
                           key={opt.value}
                           type="button"
                           size="sm"
                           variant={
-                            expiryPreset === opt.value ? "secondary" : "outline"
+                            expiry.value === opt.value ? "secondary" : "outline"
                           }
-                          aria-pressed={expiryPreset === opt.value}
+                          aria-pressed={expiry.value === opt.value}
                           onClick={() => setExpiryPreset(opt.value)}
                         >
                           {opt.label}
@@ -610,6 +629,70 @@ export function RegistrySettings({
                       disabled={!owner || policyBusy}
                     />
                   </div>
+                </div>
+
+                <div className="grid gap-1.5">
+                  <Label htmlFor="pkg-quota">Storage quota in bytes</Label>
+                  <Input
+                    id="pkg-quota"
+                    type="number"
+                    min={0}
+                    max={Number.MAX_SAFE_INTEGER}
+                    required
+                    value={quota}
+                    disabled={!owner || policyBusy}
+                    onChange={(event) => setQuota(event.target.value)}
+                    aria-describedby="pkg-quota-detail"
+                  />
+                  <p
+                    id="pkg-quota-detail"
+                    className="m-0 text-xs text-muted-foreground"
+                  >
+                    {formatBytes(registry.stored_bytes ?? 0)} stored. Zero means
+                    unlimited. Shared blobs count once. Deleting a version keeps
+                    its bytes for recovery.
+                  </p>
+                </div>
+                <div className="grid gap-1.5">
+                  <Label>
+                    <input
+                      type="checkbox"
+                      checked={strict}
+                      disabled={!owner || policyBusy}
+                      onChange={(event) => setStrict(event.target.checked)}
+                      aria-describedby="pkg-writer-detail"
+                    />
+                    Require short-lived registry tokens
+                  </Label>
+                  <p
+                    id="pkg-writer-detail"
+                    className="m-0 text-xs text-muted-foreground"
+                  >
+                    Publishing, tag changes and deletions require a registry
+                    token issued for at most one hour. Browser uploads and
+                    personal tokens lose write access. Owners can still restore
+                    versions.
+                  </p>
+                </div>
+                <div className="grid gap-1.5">
+                  <Label>
+                    <input
+                      type="checkbox"
+                      checked={paused}
+                      disabled={!owner || policyBusy}
+                      onChange={(event) => setPaused(event.target.checked)}
+                      aria-describedby="pkg-pause-detail"
+                    />
+                    Pause content writes
+                  </Label>
+                  <p
+                    id="pkg-pause-detail"
+                    className="m-0 text-xs text-muted-foreground"
+                  >
+                    Blocks uploads, tag changes, deletions, restores and
+                    retention until you resume. Downloads and access management
+                    stay available.
+                  </p>
                 </div>
 
                 <div className="grid gap-2 sm:grid-cols-3">
