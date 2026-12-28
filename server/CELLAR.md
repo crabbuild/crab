@@ -1173,7 +1173,8 @@ root substitute a local Python and Git image ID with an empty writable
 python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID
 ```
 
-Expect a failing test, two successful reconstructions, the original failure
+Expect a failing test, a successful 20 KiB replacement, refusal at one
+byte over the limit, two successful reconstructions, the original failure
 on a clean base, refused checkouts, selective capture, refused links and
 oversized outputs, timeout, truncated output and zero
 remaining trial containers. This probe bypasses enrollment and exercises
@@ -1461,11 +1462,14 @@ for a required workflow in a Linux guest.
    Even a formatting change to a file included in the digest changes
    the profile. Replaying the original submission then returns 409.
    Both peers must use the same workspace rules. The changes for targeted
-   edits, [paged reviews](docs/repository-apis.md#load-the-complete-review)
-   and [workspace path paging](docs/repository-apis.md#inspect-workspace-paths)
+   edits, [paged reviews](docs/repository-apis.md#load-the-complete-review),
+   [workspace path paging](docs/repository-apis.md#inspect-workspace-paths)
+   and [20 KiB edits](docs/repository-apis.md#edit-a-passage)
    each changed the digest. Before crossing any of these changes,
    [drain the pilot](#drain-the-agent-pilot) and retire existing Ask and
-   Develop sessions on the old build.
+   Develop sessions on the old build. Repositories with an explicit
+   [profile selection](docs/repository-apis.md#restrict-agent-profiles)
+   require administrator approval of the updated profiles.
 2. Repeat the [waiting conversation](#restore-a-waiting-develop-conversation)
    with `--upgrade-from-peer "$PREVIOUS_PEER"` and the new
    `--develop-peer "$TEST_PEER"`. The earlier build runs until every

@@ -117,6 +117,11 @@ their next authorized read.
 
 ## Crab Agent publication
 
+If **Changes** fails to load, choose **Retry**. Large edits can arrive
+in two responses. The browser discards incomplete or mismatched versions
+and keeps preview and approval unavailable until the full review loads.
+Use **Exact contents** to check both versions, including line endings.
+
 Keep the original tab and reopen the Develop session. Before publishing,
 the browser saves the approval ID for this account, repository, session
 and revision. It stores no diff, prompt or PR text. Once the server shows

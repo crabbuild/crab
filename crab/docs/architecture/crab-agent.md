@@ -639,7 +639,7 @@ the wire.
 | `POST /sessions/{id}/cancel` | Revoke the author's execution permit |
 | `POST /admin/sessions/{id}/cancel` | Stop a known session as a repository administrator without reading history |
 | `GET /sessions/{id}/events?after=…` | Bounded JSON page or live server-sent events by content negotiation |
-| `GET /sessions/{id}/changes?revision=…&offset=…` | Verified diff summary and complete file pairs at a session revision. Offset counts files already read. |
+| `GET /sessions/{id}/changes?revision=…&offset=…` | Verified diff at a session revision. Offset counts complete files. For a split edit, add `&after=true` at the same offset to read the replacement. |
 | `POST /sessions/{id}/previews/{view}` | Start, click or close an approved offline view at the reviewed revision |
 | `GET /sessions/{id}/previews/{view}?after=…` | Recheck access and return the current step, expiry and changed JPEG |
 | `POST /sessions/{id}/publish` | Approve the exact proposal and submit the two publication steps, or recover that submission |
@@ -1397,8 +1397,12 @@ and the recorded branch and draft results.
 The [paged review](../../../crates/crab-server/docs/repository-apis.md#load-the-complete-review)
 uses the stored JSON byte counts of the originals to decide page boundaries
 before reading Git. Each request rechecks authorization, restores the
-private journal and reads the base files for its page. Every page binds
-the same full manifest. The browser combines at most 24 files and shows
+private journal and checks the source pin. The replacement side of a
+split edit comes from the restored manifest. Only the original side
+requires opening the Git snapshot. The 48 KiB review budget allows
+one pair over 24 KiB. Other files fit on at most one page before and
+one page after the split. Every page binds the same full manifest.
+The browser combines at most 24 files and shows
 approval only after it has retrieved them all. A partial response cannot
 open the preview. Publication verifies the complete tree again.
 
@@ -1449,6 +1453,32 @@ reloads and publication. It does not isolate the cost of one page or
 measure provider billing. The loopback model used no guest. The workspace
 rules change the profile digest. [Drain existing sessions](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
 before switching to this build.
+
+**2026-12-28, split file review.** At `e39878da0` the [issue trial](../../../crates/crab-server/src/api/agents/tests.rs)
+used a 13,529-byte original with Unicode, quotes and CRLF. Its encoded
+before/after pair alone exceeded 32 KiB. [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
+verified all three pages stayed within 32 KiB, recovered a dropped
+publication reply and compared all three replacements with the draft
+head. Main stayed unchanged. The [browser tests](../../../packages/ui/tests/browser/agents.e2e.ts)
+also withheld approval for a mismatched path, blob, mode or missing text.
+
+The macOS ARM64 loopback trials used the same 4,096-request and 16 MiB
+ceilings. Counts cover the full browser flow. No COPY or multipart upload
+started. The store counts LIST and delete streams together here.
+
+| Review | Pages | Full GET | Range | HEAD | PUT | LIST + delete | Total | Response bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole pairs | 2 | 1,279 | 179 | 286 | 146 | 94 | 1,984 | 1,391,357 |
+| Split pair | 3 | 1,282 | 179 | 282 | 145 | 94 | 1,982 | 1,562,115 |
+
+The [guest trial](../../../crates/crab-server/tests/qualify_agent_guest.py)
+ran separately on Ubuntu 24.04 ARM64 with Docker 29.1.3, runsc
+`release-20261228.0`, a 128 MiB root overlay, Git 2.43 and Python 3.12.3.
+The disposable image ID was
+`sha256:de7768d9ec020f2d8b0c5046f5995bf47e69376d99dd8df8dcceae218067d649`.
+Checkout accepted 20,480 bytes and refused 20,481 before execution.
+All 25 cases passed with zero trial containers remaining. This covers
+guest behavior on a local VM. Signed fleet execution remains open.
 
 The [publication tests](../../../crates/crab-server/src/api/agents/publication_tests.rs)
 interrupt the session checkpoint after each real owner commits. They move

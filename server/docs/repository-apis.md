@@ -752,10 +752,18 @@ one of three files, request `GET /sessions/{id}/changes?revision=R&offset=1`.
 Keep the same revision and set `offset` to the number of files already
 received. Stop at `file_count`. An empty workspace returns zero files.
 
+When a pair exceeds the page budget, `files` is empty and `partial_file`
+contains the original in `before`. Fetch the same revision and offset
+with `&after=true` for the replacement in `partial_file.after`. Both
+responses must name the same path, expected blob and mode. The other
+side is null in each response. **Neither response represents a deletion
+or addition.** Count one file only after receiving both strings.
+
 All pages share one approval digest. Discard the partial review if the
 digest, current head, publication receipts or count change, or if a path
 repeats. Start again from the session detail. A stale revision, an invalid
-page boundary or an unversioned request for a multi-page diff returns 409.
+page boundary, `after=true` on an ordinary page or an unversioned request
+for a multi-page diff returns 409.
 The UI waits for the complete set before showing previews or approval.
 Publication rechecks every original against the pinned tree.
 
@@ -773,12 +781,13 @@ shows the reason. After a successful edit, Pi must read the new revision
 before another partial replacement. Expand **Exact contents** to verify
 line endings and surrounding text before approval.
 
-The pilot limits ordinary UTF-8 files to 8 KiB each, eight operations per
+The pilot limits ordinary UTF-8 files to 20 KiB each, eight operations per
 edit and 24 changed files. The encoded workspace manifest has a 24 KiB
 limit. Original and replacement text, paths and file metadata have a
-separate 48 KiB review budget. A file pair must fit within 24 KiB.
+separate 48 KiB review budget. Each side must fit within 24 KiB after
+JSON encoding with the file metadata. Command captures still share 8 KiB.
 Each response reserves 8 KiB of its 32 KiB for the proposal and other
-metadata. At most three pages are needed. The 4 KiB model
+metadata. At most four pages are needed. The 4 KiB model
 argument limit applies to the request. File and review limits apply to
 the complete result. Shared history limits can bind first. Secret paths,
 workflow and policy files, pointers, symlinks and submodules are excluded.
