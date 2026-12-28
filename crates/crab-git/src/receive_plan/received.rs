@@ -28,6 +28,16 @@ pub trait Received: private::Sealed {
 
     /// Bytes of a received object, if the receiver kept them.
     fn read(&self, oid: &ObjectId) -> Result<Option<BaseObject>>;
+
+    /// Two received trees without the entries that both have, if the receiver knows
+    /// the others. [`Self::load`] can take many times as long.
+    fn difference(
+        &self,
+        _old: &ObjectId,
+        _new: &ObjectId,
+    ) -> Option<(ReceivedObject, ReceivedObject)> {
+        None
+    }
 }
 
 /// Facts the receiver verified about one object.
@@ -97,6 +107,15 @@ impl Received for IncomingPack {
 
     fn read(&self, oid: &ObjectId) -> Result<Option<BaseObject>> {
         Ok(self.read_object(oid)?)
+    }
+
+    fn difference(
+        &self,
+        old: &ObjectId,
+        new: &ObjectId,
+    ) -> Option<(ReceivedObject, ReceivedObject)> {
+        let (old, new) = IncomingPack::difference(self, old, new)?;
+        Some((ReceivedObject(Arc::new(old)), ReceivedObject(Arc::new(new))))
     }
 }
 

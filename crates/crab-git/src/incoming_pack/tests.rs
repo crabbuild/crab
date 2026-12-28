@@ -33,16 +33,32 @@ pub(super) fn pack(entries: &[(Header, Vec<u8>)]) -> Vec<u8> {
     checksum(bytes)
 }
 
-/// A delta that adds one byte to its base.
-pub(super) fn append(base: &[u8], byte: u8) -> Vec<u8> {
+/// The start of a delta between objects of these sizes.
+fn delta_header(base: usize, result: usize) -> Vec<u8> {
     let mut program = Vec::new();
-    for mut size in [base.len(), base.len() + 1] {
+    for mut size in [base, result] {
         while size >= 0x80 {
             program.push(size as u8 | 0x80);
             size >>= 7;
         }
         program.push(size as u8);
     }
+    program
+}
+
+/// A delta that takes nothing from its base.
+pub(crate) fn rewrite(base: &[u8], result: &[u8]) -> Vec<u8> {
+    let mut program = delta_header(base.len(), result.len());
+    for bytes in result.chunks(0x7f) {
+        program.push(bytes.len() as u8);
+        program.extend(bytes);
+    }
+    program
+}
+
+/// A delta that adds one byte to its base.
+pub(super) fn append(base: &[u8], byte: u8) -> Vec<u8> {
+    let mut program = delta_header(base.len(), base.len() + 1);
     for start in (0..base.len()).step_by(0x8000) {
         let size = (base.len() - start).min(0x8000) as u16;
         program.push(0xbf);

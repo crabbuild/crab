@@ -453,7 +453,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         }
         if validator.source.subtree().is_some() && kind == Kind::Commit {
             let tree = validator.commit_tree(current)?;
-            validator.inspect_subtree(tree, &mut inspected_trees)?;
+            validator.inspect_subtree(None, tree, &mut inspected_trees)?;
         }
         if let Some(old) = update.old
             && let Some(watched) = validator.source.watched_directory()

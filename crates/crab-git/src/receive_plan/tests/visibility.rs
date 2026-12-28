@@ -1,6 +1,7 @@
 use super::*;
 
-struct Visibility {
+#[derive(Default)]
+pub(super) struct Visibility {
     source: Source,
     priors: Vec<ObjectId>,
     /// All that any prior tip reaches.

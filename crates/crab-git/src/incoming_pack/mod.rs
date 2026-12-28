@@ -17,10 +17,13 @@ use sha1::{Digest, Sha1};
 
 use crate::{delta, object_check::Node, pointer_detect::PointerKind};
 
+mod changes;
+mod checks;
 mod kept;
 mod prepared;
 mod resolve;
 pub(crate) mod scratch;
+use changes::Changes;
 use kept::{ClientPack, KeptPack};
 pub use prepared::{ExternalDeltaBase, PreparePackError, PreparedPack};
 use resolve::{Base, Entry, Quarantine};
@@ -34,6 +37,10 @@ type Result<T> = std::result::Result<T, IncomingPackError>;
 /// without limiting them. It needs each commit several times, and most trees twice.
 const MAX_HISTORY: usize = 64 * 1024 * 1024;
 const MAX_TREES: usize = 16 * 1024 * 1024;
+
+/// Memory for the changes between the versions of directories in one incoming pack.
+/// Those of a file with a common name take about 150 bytes.
+const MAX_CHANGES: usize = 32 * 1024 * 1024;
 
 /// A tree that takes more than this part of the memory that is left is not kept in it.
 /// Otherwise the versions of a few large directories would displace all the small ones.
@@ -219,39 +226,44 @@ pub(crate) enum Parsed {
     /// Unparsed, or against an object rule. Validation parses it and reports which.
     /// Generated objects start here, since a caller that only packs them never asks.
     Pending,
-    /// A valid object other than a blob that memory has no room for.
+    /// A valid object other than a blob that memory has no room for, or whose
+    /// changes are at hand.
     Dropped,
     Retained(Arc<Node>),
 }
 
-/// Parses received objects within a memory allowance.
-struct Parser {
+/// Keeps what checks found within a memory allowance.
+struct Findings {
     plain_blob: Option<Arc<Node>>,
     trees: usize,
     /// Room for commits and tags. A small pack can expand to commits that
     /// repeat a parent millions of times.
     history: usize,
+    changes: usize,
 }
 
-impl Parser {
+impl Findings {
     fn new() -> Self {
         Self {
             plain_blob: None,
             trees: MAX_TREES,
             history: MAX_HISTORY,
+            changes: MAX_CHANGES,
         }
     }
 
-    fn parse(&mut self, kind: Kind, data: &Bytes) -> Parsed {
-        let Ok(node) = Node::parse(kind, data, |_| data.clone()) else {
-            return Parsed::Pending;
-        };
-        if kind == Kind::Blob && matches!(node.pointer, PointerKind::NotAPointer) {
+    fn admit_changes(&mut self, changes: Changes) -> Option<Box<Changes>> {
+        self.changes = self.changes.checked_sub(changes.size())?;
+        Some(Box::new(changes))
+    }
+
+    fn admit(&mut self, node: Node) -> Parsed {
+        if node.kind == Kind::Blob && matches!(node.pointer, PointerKind::NotAPointer) {
             let shared = self.plain_blob.get_or_insert_with(|| Arc::new(node));
             return Parsed::Retained(Arc::clone(shared));
         }
         let bytes = node.retained_bytes();
-        let (room, share) = match kind {
+        let (room, share) = match node.kind {
             Kind::Blob => return Parsed::Retained(Arc::new(node)),
             Kind::Tree => (&mut self.trees, PARSED_SHARE),
             Kind::Commit | Kind::Tag => (&mut self.history, 1),
@@ -448,6 +460,18 @@ impl IncomingPack {
         }))
     }
 
+    /// Returns two trees without the entries that both have, if the deltas between
+    /// them tell the others.
+    pub(crate) fn difference(&self, old: &ObjectId, new: &ObjectId) -> Option<(Node, Node)> {
+        let Decoded::Kept(pack) = &self.decoded else {
+            return None;
+        };
+        let (old, new) = self.objects.get(old).zip(self.objects.get(new))?;
+        let changes = pack.difference(old.offset as usize, new.offset as usize)?;
+        let [old, new] = [changes.removed, changes.added].map(|tree| Node::valid_tree(tree.into()));
+        Some((old, new))
+    }
+
     /// Returns the bytes of an object. Those from a file are verified again.
     pub(crate) fn read(&self, object: &IncomingObject) -> Result<Bytes> {
         let start = object.offset as usize;
@@ -524,6 +548,9 @@ where
     // The spools go away with the quarantine. A kept pack can outlive it.
     let directory = space.directory(space.path(), "crab-objects-");
     let mut state = Quarantine::new(&directory, limits, cancelled);
+    // The smallest entry has a header of one byte and an empty stream of eight.
+    let entries = u64::from(count).min(size / 9);
+    state.entries.try_reserve(entries as usize)?;
     // Exclude the trailer from decompression. A valid checksum alone does not
     // prove the declared entry count or the boundary of the last zlib stream.
     let mut input = BufReader::new(pack.take(size - 20 - 12));
