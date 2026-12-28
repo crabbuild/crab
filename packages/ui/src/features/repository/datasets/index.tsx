@@ -624,7 +624,8 @@ function DatasetSplits({
             )}
             {split?.viewer && (
               <UseDatasetWith
-                hub={split.sharded ? undefined : repo.huggingface_endpoint}
+                hub={repo.huggingface_endpoint}
+                sharded={split.sharded}
                 readme={manifest.definition === "readme"}
                 key={key}
                 repo={repo}

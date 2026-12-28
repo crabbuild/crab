@@ -207,10 +207,12 @@ function viewerExample({ repo, rev, config, split }: Selection, hub: string) {
 
 export function UseDatasetWith({
   readme,
+  sharded,
   onOpenExample,
   ...selection
 }: Selection & {
   readme: boolean;
+  sharded?: boolean;
   onOpenExample: (file: ProjectFile) => void;
 }) {
   const [library, setLibrary] = useState<Library | null>(null);
@@ -314,6 +316,8 @@ export function UseDatasetWith({
                       using Python’s standard library. The preview may truncate
                       large values. If preparation is pending, retry after the
                       split is ready.{" "}
+                      {sharded &&
+                        "Rows use logical field names. Use /rows for paging. Search and filters are unavailable for this inventory. "}
                     </>
                   ) : (
                     <>

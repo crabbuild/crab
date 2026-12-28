@@ -12714,8 +12714,16 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     });
   });
 
-  await page.goto(`/team/project/datasets/${oid}`);
+  await page.goto(`/team/project/datasets/${oid}?scenario=huggingface`);
   const studio = page.getByRole("region", { name: "Data Studio" });
+  await studio.getByRole("button", { name: "Use with…" }).click();
+  await page.getByRole("menuitem", { name: "Dataset Viewer API" }).click();
+  const viewer = page.getByRole("dialog", {
+    name: "Use with Dataset Viewer API",
+  });
+  await expect(viewer).toContainText("Rows use logical field names");
+  await expect(viewer).toContainText("revision=" + oid);
+  await page.keyboard.press("Escape");
   await expect(
     studio.getByRole("columnheader", { name: "label" }),
   ).toBeVisible();
