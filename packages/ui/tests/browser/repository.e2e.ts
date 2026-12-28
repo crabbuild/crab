@@ -7591,6 +7591,37 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
       .locator("svg"),
   ).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
+  await profile.getByRole("button", { name: "Quality report" }).click();
+  const report = profile.getByRole("region", {
+    name: "Dataset quality report",
+  });
+  await expect(report.getByRole("status")).toContainText(
+    "2 of 2 fields flagged",
+  );
+  await expect(
+    report.getByRole("link", { name: "Inspect quality for language" }),
+  ).toHaveAttribute("href", /panel=profile&column=1/);
+  const save = page.waitForEvent("download");
+  await report.getByRole("button", { name: "Download report" }).click();
+  const contents = JSON.parse(
+    await readFile(await (await save).path(), "utf8"),
+  );
+  expect(contents).toMatchObject({
+    repository_id: "00000000-0000-4000-8000-000000000099",
+    commit: oid,
+    config: "default",
+    split: "train",
+    rows: 120000,
+    flagged: 2,
+  });
+  expect(contents.fields[0]).toMatchObject({ name: "score", missing: 210 });
+  await report.getByRole("combobox", { name: "Missing limit" }).click();
+  await page.getByRole("option", { name: "1%", exact: true }).click();
+  await expect(report.getByRole("status")).toContainText("No findings");
+  expect(
+    await report.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await expectNoAccessibilityViolations(page);
   await profile.getByRole("searchbox", { name: "Find a column" }).fill("lang");
   await expect(profile.getByRole("link", { name: "score Number" })).toHaveCount(
     0,

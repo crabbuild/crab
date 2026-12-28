@@ -675,6 +675,14 @@ It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
 columns, jump to a one-based row number or filter on the indexed integer and selected profile fields.
 
 **Profile** shows the total row count and available indexed-field statistics.
+Open **Profile → Quality report** to check a split for empty fields, mixed
+types, constant values and missing data. Change **Missing limit** to flag
+fields above that percentage of null or absent values. Select a field for
+details. **Download report** saves the counts, findings, coverage and limit
+as JSON pinned to the repository ID, commit, configuration and split.
+The report uses the loaded profile without scanning rows. Unprofiled
+fields remain unknown.
+
 **Server SQL** can count the split or group by the indexed field when its
 values are in 0–511. The browser SQL workbench requires a version-1 split.
 
