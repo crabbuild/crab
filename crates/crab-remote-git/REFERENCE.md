@@ -143,11 +143,14 @@ Index-size producers publish their cache entry before retiring the shared task.
 Object checksum/size checks and operation budgets still apply to late cache hits;
 parsed indexes are reused only within the caller's source-byte limit.
 
-Every retained-object hit still verifies its checksum. Hashes of at least
-64 KiB, Myers comparisons, packed decoding and index parsing use the runtime's
-same bounded CPU admission and tracked blocking work. The actual worker owns
-its permit and input buffers until it exits, even if the awaiting caller drops.
-Cancellation stops pending admission; runtime shutdown drains admitted workers.
+Every retained-object hit still verifies its checksum. It leaves out the search
+for SHA-1 collisions, which each object passed before it entered the cache.
+
+Hashes and response pack writes of at least 64 KiB, Myers comparisons, packed
+decoding and index parsing use the runtime's same bounded CPU admission and
+tracked blocking work. The actual worker owns its permit and input buffers until
+it exits, even if the awaiting caller drops. Cancellation stops pending
+admission; runtime shutdown drains admitted workers.
 The job count bounds concurrent work, not total RSS or caller-retained memory.
 
 Point-read delta traversal uses an explicit bounded stack rather than recursively

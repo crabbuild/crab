@@ -25,6 +25,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::pack_space::ResponseSpace;
+use crate::runtime::INLINE_BYTES;
 use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRepository, Result};
 
 // Keep enough packed entries together for delta dependencies to cross the
@@ -514,6 +515,10 @@ impl GeneratedPack {
     ///
     /// All of it is in memory, so callers bound [`Self::size`] first.
     pub async fn read_sideband(&self, head: Vec<u8>) -> Result<Vec<u8>> {
+        // Callers read a small pack right after it was written, before it leaves memory.
+        if self.size < INLINE_BYTES {
+            return self.append_sideband(head).map_err(io_error);
+        }
         let pack = self.clone();
         let read = tokio::task::spawn_blocking(move || pack.append_sideband(head));
         let read = read.await.map_err(|source| Error::DecodeTask { source })?;
@@ -3177,6 +3182,7 @@ async fn generate_pack_with_operation(
         actual: object_ids.len() as u64,
         maximum: u32::MAX as u64,
     })?;
+    let runtime = operation.runtime();
     let space = operation.state().response_space(0, cancellation).await?;
     let mut writer = PackWriter::new(object_count, operation.max_response_bytes(), space)?;
     let mut emitted = HashSet::with_capacity(object_ids.len());
@@ -3192,23 +3198,14 @@ async fn generate_pack_with_operation(
             });
         }
         let mut entries = object_ids.iter().copied().zip(locators).collect::<Vec<_>>();
-        let ordering_cancellation = cancellation.clone();
-        Some(
-            tokio::task::spawn_blocking(move || {
-                if ordering_cancellation.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                entries.sort_unstable_by_key(|(_, locator)| {
-                    (locator.pack_id, locator.location.pack_offset)
-                });
-                if ordering_cancellation.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                Ok(entries)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })??,
-        )
+        let bytes = size_of_val(entries.as_slice()) as u64;
+        let sort = move || {
+            entries.sort_unstable_by_key(|(_, locator)| {
+                (locator.pack_id, locator.location.pack_offset)
+            });
+            Ok(entries)
+        };
+        Some(runtime.run_sized(bytes, cancellation, sort).await?)
     } else {
         None
     };
@@ -3220,7 +3217,7 @@ async fn generate_pack_with_operation(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    let part_bytes = (operation.runtime().resident.maximum() / GENERATION_PART_SHARE) as u64;
+    let part_bytes = (runtime.resident.maximum() / GENERATION_PART_SHARE) as u64;
     for (batch_index, batch) in object_ids.chunks(OBJECT_BATCH_SIZE).enumerate() {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -3301,7 +3298,7 @@ async fn generate_pack_with_operation(
             // next; every call sees the whole part for in-part delta bases.
             let mut start = 0;
             for slice in materialization_slices(&entries, &materialize, part_bytes)? {
-                let room = &operation.runtime().expanded_room;
+                let room = &runtime.expanded_room;
                 let _expanded_room = room.take(slice.bytes, cancellation).await?;
                 let objects = operation
                     .materialize_packed_entries(entries.clone(), &slice.oids)
@@ -3313,26 +3310,20 @@ async fn generate_pack_with_operation(
                 let end = slice.end;
                 let slice = entries[start..end].to_vec();
                 start = end;
-                writer.reserve(&slice, &materialized, cancellation).await?;
+                let bytes = writer.reserve(&slice, &materialized, cancellation).await?;
                 let part_cancellation = cancellation.clone();
-                let (next_writer, part_stats) = tokio::task::spawn_blocking(move || {
-                    writer.write_entries(slice, materialized, &part_cancellation)
-                })
-                .await
-                .map_err(|source| Error::DecodeTask { source })??;
+                let write = move || writer.write_entries(slice, materialized, &part_cancellation);
+                let (next_writer, part_stats) =
+                    runtime.run_sized(bytes, cancellation, write).await?;
                 writer = next_writer;
                 stats.add(part_stats);
             }
         }
     }
 
-    if cancellation.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let finish_cancellation = cancellation.clone();
-    let pack = tokio::task::spawn_blocking(move || writer.finish(&finish_cancellation))
-        .await
-        .map_err(|source| Error::DecodeTask { source })??;
+    let (bytes, finish_cancellation) = (writer.size, cancellation.clone());
+    let finish = move || writer.finish(&finish_cancellation);
+    let pack = runtime.run_sized(bytes, cancellation, finish).await?;
     let size = pack.size;
     operation
         .charge(BudgetDimension::ResponseBytes, size)
@@ -3577,13 +3568,13 @@ impl PackWriter {
         })
     }
 
-    /// Take the disk space that writing `entries` needs at most.
+    /// Take the disk space that writing `entries` needs at most, and return its size.
     async fn reserve(
         &self,
         entries: &[crate::reader::RemoteGitPackedEntry],
         materialized: &HashMap<ObjectId, RemoteGitObject>,
         cancellation: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         // Beside its data, an entry has a header, perhaps a 20-byte base, and what
         // zlib adds to data that it can't compress.
         let written = |entry: &crate::reader::RemoteGitPackedEntry| {
@@ -3595,7 +3586,8 @@ impl PackWriter {
         let added = entries.iter().map(written).sum::<u64>();
         self.space
             .grow_to(self.size + added + 20, cancellation)
-            .await
+            .await?;
+        Ok(added)
     }
 
     fn write_entries(
