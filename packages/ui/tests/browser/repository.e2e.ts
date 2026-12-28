@@ -15068,3 +15068,85 @@ test("Data Studio analyzes and exports the complete pinned selection without lea
     dialog.getByRole("button", { name: "Download JSONL" }),
   ).toHaveCount(0);
 });
+
+test("Data Studio checks duplicates and applies a pinned contract without sharing values", async ({
+  page,
+}) => {
+  const split = { config: "default", split: "train" };
+  let reads = 0;
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...split,
+          state: "ready",
+          commit: oid,
+          rows: 2,
+          truncated: false,
+          columns: [
+            {
+              name: "id",
+              absent: 0,
+              nulls: 0,
+              types: { text: 2 },
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    if (pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          rows: 2,
+          converted_parquet: false,
+        },
+      });
+    reads++;
+    return route.fulfill({
+      json: {
+        ...split,
+        commit: oid,
+        next_offset: null,
+        rows: [0, 1].map((row_idx) => ({
+          row_idx,
+          row: { id: "sensitive", row_idx },
+        })),
+      },
+    });
+  });
+  await page.goto(`/team/project/datasets/${oid}?panel=profile`);
+  await page.getByRole("button", { name: "Quality report" }).click();
+  const report = page.getByRole("region", { name: "Dataset quality report" });
+  await report.getByRole("combobox", { name: "Match duplicates by" }).click();
+  await page.getByRole("option", { name: "id", exact: true }).click();
+  expect(reads).toBe(0);
+  await report.getByText("Check duplicates").click();
+  await expect(
+    report.getByText("Duplicate rows beyond first occurrences · 1"),
+  ).toBeVisible();
+  await expect(report.getByRole("link", { name: "Row 2" })).toHaveAttribute(
+    "href",
+    new RegExp(oid + ".*row=2"),
+  );
+  const pending = page.waitForEvent("download");
+  await report.getByText("Download report").click();
+  const file = await (await pending).path();
+  expect(await readFile(file, "utf8")).not.toContain("sensitive");
+  await report.getByLabel("Baseline quality report").setInputFiles(file);
+  await expect(report.getByText(/Schema gate failed/)).toBeVisible();
+  await report.getByText("Clear scan").click();
+  await expect(report.getByText(/Run the same duplicate scan/)).toBeVisible();
+  expect(reads).toBe(1);
+});

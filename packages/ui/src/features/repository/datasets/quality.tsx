@@ -1,3 +1,5 @@
+import { useDuplicates, Contract } from "./quality-checks";
+import type { Repository } from "@/lib/api";
 import { useState } from "react";
 import { DownloadIcon, GraphIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
@@ -12,6 +14,7 @@ export function qualityReport(
   data: Ready,
   repositoryId: string,
   limit: number,
+  uniqueness?: { field: string | null; duplicates: number },
 ) {
   const { commit, config, split, rows } = data;
   const fields = data.columns.map(
@@ -47,6 +50,7 @@ export function qualityReport(
         : "No findings";
   return {
     version: 1,
+    uniqueness,
     repository_id: repositoryId,
     commit,
     config,
@@ -62,15 +66,16 @@ export function qualityReport(
 
 export function QualityReport({
   data,
-  repositoryId,
+  repo,
   columnHref,
 }: {
   data: Ready;
-  repositoryId: string;
+  repo: Repository;
   columnHref: (index: number) => string;
 }) {
   const [limit, setLimit] = useState("0");
-  const report = qualityReport(data, repositoryId, Number(limit));
+  const scan = useDuplicates(repo, data);
+  const report = qualityReport(data, repo.id, Number(limit), scan.uniqueness);
   const issues = report.fields
     .filter((f) => f.findings.length)
     .sort((a, b) => b.missing - a.missing);
@@ -120,7 +125,12 @@ export function QualityReport({
               }))}
             />
           </div>
-          <Button size="sm" variant="outline" onClick={download}>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={scan.blocked}
+            onClick={download}
+          >
             <DownloadIcon />
             Download report
           </Button>
@@ -137,6 +147,8 @@ export function QualityReport({
           {report.partial &&
             " Coverage is limited. Unprofiled fields are unknown."}
         </p>
+        {scan.controls}
+        <Contract current={report} />
         {!data.rows && (
           <p>Check source files and split paths before training.</p>
         )}

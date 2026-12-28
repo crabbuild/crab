@@ -88,6 +88,14 @@ try {
   assert.equal(report.rows, 2);
   assert.equal(report.status, "No findings");
   assert.equal(report.fields[0].name, "id");
+  await studio.getByText("Check duplicates").click();
+  await expect(
+    studio.getByText("Duplicate rows beyond first occurrences · 0"),
+  ).toBeVisible();
+  await studio
+    .getByLabel("Baseline quality report")
+    .setInputFiles(await (await reportDownload).path());
+  await expect(studio.getByText(/Schema gate passed/).first()).toBeVisible();
 
   // Both compressed shards and their declared types must reach DuckDB.
   await page.goto("/alice/typed/datasets/other-labels");
