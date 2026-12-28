@@ -3,6 +3,7 @@ import {
   expectNoAccessibilityViolations,
   selectDarkTheme,
 } from "./accessibility";
+import { chooseSelectOption } from "./select";
 import { mockPullRequest } from "./pulls/fixture";
 
 test("table creation pins the displayed branch and retries the same request", async ({
@@ -134,7 +135,7 @@ test("table creation pins the displayed branch and retries the same request", as
   await dialog.getByRole("button", { name: "Remove column 2" }).click();
   await dialog.getByLabel("Table name").fill("events");
   await dialog.getByLabel("Column 1 name").fill("id");
-  await dialog.getByLabel("Column 1 type").selectOption("long");
+  await chooseSelectOption(dialog.getByLabel("Column 1 type"), "long");
   await dialog.getByLabel("Required", { exact: true }).check();
   await dialog
     .getByRole("button", { name: "Create table", exact: true })
@@ -159,9 +160,10 @@ test("table creation pins the displayed branch and retries the same request", as
   });
   const confirm = restore.getByRole("button", { name: "Restore snapshot" });
   await expect(confirm).toBeDisabled();
-  await restore
-    .getByLabel("Snapshot to restore")
-    .selectOption("9007199254740995");
+  await chooseSelectOption(
+    restore.getByLabel("Snapshot to restore"),
+    "9007199254740995",
+  );
   await restore.getByLabel("Type events to confirm").fill("events");
   await confirm.click();
   await expect(restore).toHaveCount(0);
@@ -225,10 +227,23 @@ test("table browsing pins later pages and recovers from an invalid cursor", asyn
   await expect(
     page.getByRole("link", { name: "archive Namespace" }),
   ).toBeVisible();
-  await page.getByLabel("Object type").selectOption("Table");
+  const kind = page.getByRole("combobox", { name: "Object type" });
+  await kind.press("Enter");
+  await expect(page.getByRole("option", { name: "All objects" })).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(
+    page.getByRole("option", { name: "Tables", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(kind).toBeFocused();
   await expect(
     page.getByText("No matching objects on this page."),
   ).toBeVisible();
+  await chooseSelectOption(kind, "");
+  await expect(
+    page.getByRole("link", { name: "archive Namespace" }),
+  ).toBeVisible();
+  await chooseSelectOption(kind, "Table");
   await page.getByRole("button", { name: "Clear filters" }).click();
   await page.getByLabel("Filter catalog entries").fill("ARCH");
   await expect(
@@ -654,7 +669,14 @@ test("migration, quality scheduling and storage trends stay read-only on phones"
   await page.keyboard.press("Escape");
   await click("Swap versions");
   await click("Schedule checks");
-  await dialog.getByRole("combobox").selectOption({ label: "Hourly at :17" });
+  const frequency = dialog.getByRole("combobox", { name: /Choose frequency/ });
+  await frequency.click();
+  await expect(page.getByRole("listbox")).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Escape");
+  await expect(frequency).toBeFocused();
+  await chooseSelectOption(frequency, {
+    label: "Hourly at :17",
+  });
   await expect(dialog.getByLabel("Cron schedule")).toContainText("17 * * * *");
   await fits();
   await click("Copy rules");
@@ -1396,7 +1418,8 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
     `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events&snapshot=${snapshot}&other=analytics.dim&panel=sql`,
   );
   await pinned.click();
-  await bench.getByLabel("Saved SQL").selectOption({ label: "Event IDs" });
+  await bench.getByRole("button", { name: /Saved SQL \(/ }).click();
+  await page.getByRole("menuitem", { name: "Event IDs", exact: true }).click();
   await expect(editor).toContainText(sql);
   await run.click();
   await expect(bench.getByRole("alert")).toContainText(
@@ -1502,9 +1525,10 @@ test("admins review the maintenance branch, validate retention and explicitly st
   const edit = page.getByRole("button", { name: "Edit schedule" });
   await edit.click();
   const dialog = page.getByRole("dialog");
-  await dialog
-    .getByRole("combobox", { name: "Branch" })
-    .selectOption("refs/heads/feature/docs");
+  await chooseSelectOption(
+    dialog.getByRole("combobox", { name: "Branch" }),
+    "refs/heads/feature/docs",
+  );
   await dialog.getByRole("checkbox", { name: /Expire snapshots/ }).check();
   await expect(dialog.getByRole("status")).toContainText("feature/docs");
   const minimum = dialog.getByLabel("Minimum snapshots");
@@ -1689,7 +1713,7 @@ test("background history separates pinned results and never polls while closed",
   await expect(bench.getByText("1 run", { exact: true })).toBeVisible();
   await search.clear();
   await expect(bench.getByText("2 runs")).toBeVisible();
-  await bench.getByRole("button", { name: "This commit" }).click();
+  await bench.getByRole("button", { name: "This commit", exact: true }).click();
   await expect(bench.getByText("1 run", { exact: true })).toBeVisible();
   await expect(
     bench.getByRole("button", { name: "View result" }),
@@ -2214,14 +2238,14 @@ test("profiles a pinned column only on request and resets when changing fields",
     "/team/project/tables/main?namespace=analytics&table=events&panel=profile&snapshot=9007199254740995",
   );
   const column = page.getByLabel("Column to profile");
-  await column.selectOption("payload");
+  await chooseSelectOption(column, "payload");
   expect(queries).toHaveLength(0);
   await page.getByRole("button", { name: "Profile column" }).click();
   await expect(page.getByText("80% populated")).toBeVisible();
   expect(queries[0]).toContain('count(DISTINCT "payload")');
   expect(queries[1]).toContain('GROUP BY "payload"');
   await expectNoAccessibilityViolations(page);
-  await column.selectOption("quota");
+  await chooseSelectOption(column, "quota");
   await expect(page.getByText("80% populated")).toHaveCount(0);
   expect(queries).toHaveLength(2);
 });

@@ -197,8 +197,8 @@ function VersionPicker({
         }}
       >
         <DialogTrigger asChild>
-          <button
-            type="button"
+          <Button
+            variant="outline"
             aria-label={
               "Choose " +
               side +
@@ -208,7 +208,7 @@ function VersionPicker({
               short(commit) +
               (id ? " snapshot " + id : "")
             }
-            className="flex w-full items-center gap-3 rounded-lg border bg-background px-3 py-2.5 text-left shadow-xs hover:border-info/60 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-auto w-full justify-start gap-3 rounded-lg px-3 py-2.5 text-left font-normal whitespace-normal shadow-xs hover:border-info/60 hover:bg-muted/40"
           >
             <span className="w-7 text-xs font-medium text-muted-foreground">
               {side}
@@ -237,7 +237,7 @@ function VersionPicker({
               </span>
             </span>
             <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
-          </button>
+          </Button>
         </DialogTrigger>
         <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-auto sm:max-w-md sm:p-5">
           <DialogHeader>
@@ -298,11 +298,11 @@ function VersionPicker({
               const active =
                 value.commit === commit && value.snapshot === snapshot;
               return (
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
                   key={name + value.commit + String(Item === TagIcon)}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-md p-2 text-left hover:bg-muted",
+                    "h-auto w-full justify-start gap-2 p-2 text-left font-normal whitespace-normal hover:bg-muted",
                     active && "bg-info/5",
                   )}
                   onClick={() => {
@@ -318,7 +318,7 @@ function VersionPicker({
                     </span>
                   </span>
                   {active && <CheckIcon className="size-4 text-info" />}
-                </button>
+                </Button>
               );
             })}
             {mode === "Commits" && history.error && (

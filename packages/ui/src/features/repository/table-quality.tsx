@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   CheckCircle2Icon,
   CircleAlertIcon,
@@ -7,7 +7,10 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
+import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { endpoint, encodePath } from "@/lib/api";
 import type { FilePreview } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
@@ -90,10 +93,13 @@ export function Quality({
   left: string | null;
   right: string | null;
 }) {
-  const options = fields.filter((f) => f.after);
+  const columnId = useId();
+  const options = fields.flatMap(({ after }) =>
+    after ? [{ value: after.name, label: after.name }] : [],
+  );
   const { repo, csrf, table, namespace } = source;
   const name = namespace + "." + table;
-  const [column, setColumn] = useState(options[0]?.after?.name ?? "");
+  const [column, setColumn] = useState(options[0]?.value ?? "");
   const [unique, setUnique] = useState(true);
   const [min, setMin] = useState("1");
   const [max, setMax] = useState("0");
@@ -104,7 +110,7 @@ export function Quality({
   const pending = useRef<AbortController | null>(null);
   const capture = useRequestLifetime({ route: true });
   useEffect(() => () => pending.current?.abort(), []);
-  const field = options.find((f) => f.after?.name === column);
+  const field = fields.find((f) => f.after?.name === column);
   const policy: Policy = {
     version: 1,
     table: name,
@@ -203,7 +209,7 @@ export function Quality({
           !Number.isFinite(rules.maxNullPercent) ||
           rules.maxNullPercent < 0 ||
           rules.maxNullPercent > 100 ||
-          !options.some((f) => f.after?.name === rules.column)
+          !options.some((f) => f.value === rules.column)
         )
           throw new Error(
             "Invalid rules or missing column. Review the checks file.",
@@ -259,26 +265,26 @@ export function Quality({
           Load rules from Git
         </Button>
       </div>
-      <fieldset
+      <FieldSet
         disabled={!!status}
         className="grid min-w-0 gap-3 sm:grid-cols-3"
       >
-        <label className="grid min-w-0 gap-1.5 text-xs font-medium">
-          Column
-          <select
-            className="h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
+        <Field className="min-w-0 gap-1.5">
+          <FieldLabel htmlFor={columnId} className="text-xs">
+            Column
+          </FieldLabel>
+          <FieldSelect
+            id={columnId}
+            disabled={!!status}
             value={column}
-            onChange={(e) => {
-              setColumn(e.target.value);
+            onValueChange={(value) => {
+              setColumn(value);
               setStats(undefined);
             }}
-          >
-            {options.map((f) => (
-              <option key={f.id}>{f.after?.name}</option>
-            ))}
-          </select>
-        </label>
-        <label className="grid gap-1.5 text-xs font-medium">
+            options={options}
+          />
+        </Field>
+        <Label className="grid gap-1.5 text-xs font-medium">
           Minimum rows
           <Input
             type="number"
@@ -286,8 +292,8 @@ export function Quality({
             value={min}
             onChange={(e) => setMin(e.target.value)}
           />
-        </label>
-        <label className="grid gap-1.5 text-xs font-medium">
+        </Label>
+        <Label className="grid gap-1.5 text-xs font-medium">
           Maximum nulls (%)
           <Input
             type="number"
@@ -297,15 +303,15 @@ export function Quality({
             value={max}
             onChange={(e) => setMax(e.target.value)}
           />
-        </label>
-        <label className="flex items-center gap-2 sm:col-span-3">
+        </Label>
+        <Label className="flex items-center gap-2 sm:col-span-3">
           <Checkbox
             checked={unique}
             onCheckedChange={(v) => setUnique(v === true)}
           />
           Require unique non-null values
-        </label>
-      </fieldset>
+        </Label>
+      </FieldSet>
       {!valid && (
         <p role="alert" className="text-xs text-destructive">
           {field

@@ -10,7 +10,6 @@ import {
   GitCompareArrowsIcon,
   ServerIcon,
   LaptopIcon,
-  LoaderCircleIcon,
   SquareIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -20,11 +19,16 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Disclosure } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Popover,
   PopoverTrigger,
   PopoverContent,
 } from "@/components/ui/popover";
+import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import { Link } from "@/components/navigation/link";
 import type { IcebergRun } from "@/lib/contracts";
 import { endpoint, useRequest } from "@/lib/api";
@@ -34,7 +38,7 @@ import {
   comparisonHref,
   stages,
   serverComparison,
-  type Progress,
+  type Progress as ComparisonProgress,
   type RowResult,
 } from "./table-diff-server";
 import { useRequestLifetime } from "@/lib/request-lifetime";
@@ -72,7 +76,7 @@ const savedStates = {
 const grid =
   "grid min-w-0 sm:grid-cols-[minmax(8rem,1fr)_minmax(0,2fr)_minmax(0,2fr)]";
 
-function Comparing({ progress }: { progress: Progress }) {
+function Comparing({ progress }: { progress: ComparisonProgress }) {
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
     const start = performance.now();
@@ -82,11 +86,15 @@ function Comparing({ progress }: { progress: Progress }) {
     );
     return () => window.clearInterval(timer);
   }, []);
-  const step = Object.keys(stages).indexOf(progress.stage);
+  const steps = Object.keys(stages);
+  const step = steps.indexOf(progress.stage) + 1;
   return (
     <div className="space-y-3 rounded-lg border border-info/25 bg-info/[0.035] p-4">
       <div className="flex items-center gap-2">
-        <LoaderCircleIcon className="size-4 shrink-0 text-info motion-safe:animate-spin" />
+        <Spinner
+          aria-hidden="true"
+          className="size-4 shrink-0 text-info motion-reduce:animate-none"
+        />
         <strong role="status" className="font-medium">
           {progress.reconnecting ? "Reconnecting…" : stages[progress.stage]}
         </strong>
@@ -94,28 +102,17 @@ function Comparing({ progress }: { progress: Progress }) {
           {elapsed}s
         </span>
       </div>
-      <div
-        role="progressbar"
+      <Progress
         aria-label="Server comparison"
-        aria-valuetext={stages[progress.stage]}
-        className="flex gap-1.5"
-      >
-        {Object.keys(stages).map((stage, i) => (
-          <span
-            key={stage}
-            className={cn(
-              "h-1.5 flex-1 rounded-full",
-              i < step
-                ? "bg-info"
-                : i === step
-                  ? "bg-info/60 motion-safe:animate-pulse"
-                  : "bg-muted-foreground/15",
-            )}
-          />
-        ))}
-      </div>
+        value={step}
+        max={steps.length}
+        getValueLabel={() => stages[progress.stage]}
+        className="h-1.5 bg-muted-foreground/15 *:data-[slot=progress-indicator]:bg-info motion-reduce:*:transition-none"
+      />
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>Stage {step + 1} of 4</span>
+        <span>
+          Stage {step} of {steps.length}
+        </span>
         <span className="tabular-nums">
           {progress.groups
             ? progress.groups.toLocaleString() +
@@ -173,9 +170,9 @@ function Results({
           }}
           className="flex items-center gap-1.5"
         >
-          <label className="flex items-center gap-1.5">
+          <Label className="flex items-center gap-1.5">
             Page{" "}
-            <input
+            <Input
               name="page"
               aria-label="Go to page"
               type="text"
@@ -186,9 +183,9 @@ function Results({
               onBlur={(e) => {
                 e.currentTarget.value = String(page + 1);
               }}
-              className="h-8 w-14 rounded-md border bg-background px-1 text-center text-sm focus-visible:ring-2 focus-visible:ring-ring"
+              className="w-14 px-1 text-center"
             />
-          </label>{" "}
+          </Label>{" "}
           of {pages.toLocaleString()}
         </form>
         <Button
@@ -482,12 +479,13 @@ function RowPage({
           {compact ? (
             <>
               {values.slice(0, 3)}
-              <details className="space-y-1.5">
-                <summary className="cursor-pointer py-0.5 text-xs font-medium text-info-foreground hover:underline">
-                  {values.length - 3} more fields
-                </summary>
+              <Disclosure
+                className="space-y-1.5"
+                summaryClassName="py-0.5 text-xs font-medium text-info-foreground hover:underline"
+                summary={<>{values.length - 3} more fields</>}
+              >
                 {values.slice(3)}
-              </details>
+              </Disclosure>
             </>
           ) : (
             values
@@ -566,7 +564,7 @@ export function RowDiff({
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<RowResult>();
   const [server, setServer] = useState(canCompute);
-  const [progress, setProgress] = useState<Progress>();
+  const [progress, setProgress] = useState<ComparisonProgress>();
   const [cancelled, setCancelled] = useState<string>();
   const session = useRef<QuerySession | undefined>(undefined);
   const controller = useRef<AbortController | null>(null);
@@ -781,7 +779,7 @@ export function RowDiff({
               </p>
               <div className="max-h-[40dvh] overflow-y-auto">
                 {choices.map((field) => (
-                  <label
+                  <Label
                     key={field.id}
                     className="flex items-center gap-3 rounded-md px-2 py-2 text-sm wrap-anywhere hover:bg-muted"
                   >
@@ -806,7 +804,7 @@ export function RowDiff({
                         field.before.name + " → "}
                       {field.after.name}
                     </span>
-                  </label>
+                  </Label>
                 ))}
               </div>
             </PopoverContent>
@@ -860,13 +858,13 @@ export function RowDiff({
       </div>
       {server && !busy && !result && (
         <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-sm font-medium">
+          <Label className="flex items-center gap-2 text-sm font-medium">
             <Checkbox
               checked={background}
               onCheckedChange={(v) => setBackground(v === true)}
             />
             Run in background
-          </label>
+          </Label>
           <Button
             className="ml-auto"
             variant="outline"
@@ -1032,7 +1030,10 @@ export function RowDiff({
             }}
           >
             {downloading ? (
-              <LoaderCircleIcon className="motion-safe:animate-spin" />
+              <Spinner
+                aria-hidden="true"
+                className="motion-reduce:animate-none"
+              />
             ) : (
               <DownloadIcon />
             )}

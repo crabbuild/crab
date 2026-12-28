@@ -7,14 +7,15 @@ import {
   Table2Icon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { Link } from "@/components/navigation/link";
-import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
+import { FieldSelect } from "@/components/ui/field-select";
 import {
   InputGroup,
   InputGroupAddon,
   InputGroupInput,
 } from "@/components/ui/input-group";
+import { Link } from "@/components/navigation/link";
+import { Result } from "@/components/request/result";
 import {
   endpoint,
   navigate,
@@ -313,16 +314,16 @@ function Catalog({
             />
           </InputGroup>
           {namespace && (
-            <select
-              aria-label="Object type"
-              className="h-8 rounded-md border border-input bg-background px-2 text-sm"
+            <FieldSelect
+              label="Object type"
               value={kind}
-              onChange={(e) => setKind(e.currentTarget.value)}
-            >
-              <option value="">All objects</option>
-              <option value="Namespace">Namespaces</option>
-              <option value="Table">Tables</option>
-            </select>
+              onValueChange={setKind}
+              options={{
+                "": "All objects",
+                Namespace: "Namespaces",
+                Table: "Tables",
+              }}
+            />
           )}
           <span
             role="status"

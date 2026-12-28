@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { ArrowRightIcon, WorkflowIcon } from "lucide-react";
+import { Disclosure } from "@/components/ui/collapsible";
+import { FieldSelect } from "@/components/ui/field-select";
 import type { IcebergSource, IcebergQueryInput } from "@/lib/contracts";
 import type { Lineage, Origin } from "./table-query";
 
@@ -31,28 +33,32 @@ export function ColumnLineage({
     );
   }
   return (
-    <details className="border-b px-4 py-3 text-xs">
-      <summary className="cursor-pointer font-medium">
-        <WorkflowIcon className="mx-1 inline size-4 text-info" /> Column lineage
-        · {columns.length} {columns.length === 1 ? "output" : "outputs"}
-      </summary>
+    <Disclosure
+      className="border-b px-4 py-3 text-xs"
+      summaryClassName="font-medium"
+      summary={
+        <>
+          <WorkflowIcon className="size-4 text-info" /> Column lineage ·{" "}
+          {columns.length} {columns.length === 1 ? "output" : "outputs"}
+        </>
+      }
+    >
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <span className="text-muted-foreground">
           From the executed plan · Filter by source to trace affected outputs.
         </span>
-        <select
-          aria-label="Trace source column"
-          className="h-8 max-w-full rounded-md border bg-background px-2"
+        <FieldSelect
+          label="Trace source column"
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        >
-          <option value="">All source columns</option>
-          {Array.from(upstream, ([id, source]) => (
-            <option key={id} value={id}>
-              {label(source)}
-            </option>
-          ))}
-        </select>
+          onValueChange={setFilter}
+          options={[
+            { value: "", label: "All source columns" },
+            ...Array.from(upstream, ([value, source]) => ({
+              value,
+              label: label(source),
+            })),
+          ]}
+        />
       </div>
       <div className="mt-3 flex flex-wrap gap-2 text-muted-foreground">
         {bound.map((s) => (
@@ -101,6 +107,6 @@ export function ColumnLineage({
           </div>
         </div>
       )}
-    </details>
+    </Disclosure>
   );
 }

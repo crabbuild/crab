@@ -1,6 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   StarIcon,
   Trash2Icon,
@@ -12,6 +10,9 @@ import {
   RotateCwIcon,
   ExternalLinkIcon,
 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Disclosure } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -152,18 +153,21 @@ export function QueryHistory({
     }
   }
   return (
-    <details
+    <Disclosure
       className="min-w-0 border-b px-4 py-3 text-xs max-sm:px-2"
-      open={open}
-      onToggle={(e) => {
-        setOpen(e.currentTarget.open);
-        if (!e.currentTarget.open) clearResult();
+      expanded={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) clearResult();
       }}
+      summaryClassName="font-medium"
+      summary={
+        <>
+          <HistoryIcon className="size-4 text-info" /> Query history
+          <span className="max-sm:hidden"> · This repository</span>
+        </>
+      }
     >
-      <summary className="cursor-pointer font-medium">
-        <HistoryIcon className="mx-1 inline size-4 text-info" /> Query history
-        <span className="max-sm:hidden"> · This repository</span>
-      </summary>
       {open && (
         <>
           <p className="my-2 text-muted-foreground">
@@ -494,7 +498,7 @@ export function QueryHistory({
           </Result>
         </>
       )}
-    </details>
+    </Disclosure>
   );
 }
 

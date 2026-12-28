@@ -1,19 +1,17 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   CalendarClockIcon,
   CheckCircle2Icon,
-  ChevronDownIcon,
   CircleAlertIcon,
   Clock3Icon,
   GitBranchIcon,
   RefreshCwIcon,
   Settings2Icon,
 } from "lucide-react";
-import { useMutation } from "@/components/discussion/mutations";
-import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Disclosure } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -22,7 +20,12 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
+import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { useMutation } from "@/components/discussion/mutations";
+import { Result } from "@/components/request/result";
 import { CopyButton } from "@/features/packages/copy-button";
 import { endpoint, useRequest, type Refs, type Repository } from "@/lib/api";
 import type {
@@ -60,15 +63,17 @@ export function TableMaintenance(props: Props) {
     },
   );
   return (
-    <details
-      className="group/maintenance min-w-0 rounded-lg border text-sm"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+    <Disclosure
+      className="min-w-0 rounded-lg border text-sm"
+      onOpenChange={setOpen}
+      summaryClassName="w-full gap-2 p-3 font-medium"
+      summary={
+        <>
+          <CalendarClockIcon className="size-4 text-muted-foreground" />
+          Table maintenance
+        </>
+      }
     >
-      <summary className="flex cursor-pointer list-none items-center gap-2 p-3 font-medium [&::-webkit-details-marker]:hidden">
-        <CalendarClockIcon className="size-4 text-muted-foreground" />
-        Table maintenance
-        <ChevronDownIcon className="ml-auto size-4 text-muted-foreground group-open/maintenance:rotate-180" />
-      </summary>
       <Result state={state} timingLabel="Table maintenance">
         {(status) => {
           const enabled = !!status.retention || status.compact;
@@ -165,7 +170,7 @@ export function TableMaintenance(props: Props) {
           );
         }}
       </Result>
-    </details>
+    </Disclosure>
   );
 }
 
@@ -282,6 +287,7 @@ function Schedule({
     ref.name.startsWith("refs/heads/"),
   );
   const changed = draft && draft !== policy(status);
+  const branchId = useId();
   const [branch, setBranch] = useState("");
   const [compact, setCompact] = useState(false);
   const [expire, setExpire] = useState(false);
@@ -357,32 +363,38 @@ function Schedule({
             void save();
           }}
         >
-          <fieldset disabled={mutation.pending} className="min-w-0 space-y-4">
-            <label className="block space-y-1.5 font-medium">
-              <span>Branch</span>
-              <select
-                className="block h-9 w-full rounded-md border border-input bg-background px-2 font-normal"
+          <FieldSet disabled={mutation.pending} className="min-w-0">
+            <Field className="gap-1.5">
+              <FieldLabel htmlFor={branchId}>Branch</FieldLabel>
+              <FieldSelect
+                id={branchId}
+                disabled={mutation.pending}
                 value={branch}
-                onChange={(e) => setBranch(e.currentTarget.value)}
-              >
-                <option value="">
-                  Repository default
-                  {refs.head && " · " + branchName(refs.head.name)}
-                </option>
-                {missing && (
-                  <option value={branch}>
-                    {branchName(branch)} (unavailable)
-                  </option>
-                )}
-                {branches.map((ref) => (
-                  <option key={ref.name} value={ref.name}>
-                    {branchName(ref.name)}
-                  </option>
-                ))}
-              </select>
-            </label>
+                onValueChange={setBranch}
+                options={[
+                  {
+                    value: "",
+                    label:
+                      "Repository default" +
+                      (refs.head ? " · " + branchName(refs.head.name) : ""),
+                  },
+                  ...(missing
+                    ? [
+                        {
+                          value: branch,
+                          label: branchName(branch) + " (unavailable)",
+                        },
+                      ]
+                    : []),
+                  ...branches.map((ref) => ({
+                    value: ref.name,
+                    label: branchName(ref.name),
+                  })),
+                ]}
+              />
+            </Field>
             <div className="divide-y rounded-lg border">
-              <label className="flex cursor-pointer items-start gap-3 p-3">
+              <Label className="flex cursor-pointer items-start gap-3 p-3">
                 <Checkbox
                   className="mt-0.5"
                   checked={compact}
@@ -397,8 +409,8 @@ function Schedule({
                     per query.
                   </span>
                 </span>
-              </label>
-              <label className="flex cursor-pointer items-start gap-3 p-3">
+              </Label>
+              <Label className="flex cursor-pointer items-start gap-3 p-3">
                 <Checkbox
                   className="mt-0.5"
                   checked={expire}
@@ -411,10 +423,10 @@ function Schedule({
                     keep their table files.
                   </span>
                 </span>
-              </label>
+              </Label>
               {expire && (
                 <div className="grid grid-cols-2 gap-3 bg-muted/40 p-3">
-                  <label className="flex min-w-0 flex-col justify-between gap-1 text-xs font-medium">
+                  <Label className="min-w-0 flex-col items-start justify-between gap-1 text-xs leading-4">
                     Minimum snapshots
                     <Input
                       type="number"
@@ -424,8 +436,8 @@ function Schedule({
                       value={minimum}
                       onChange={(e) => setMinimum(e.currentTarget.value)}
                     />
-                  </label>
-                  <label className="flex min-w-0 flex-col justify-between gap-1 text-xs font-medium">
+                  </Label>
+                  <Label className="min-w-0 flex-col items-start justify-between gap-1 text-xs leading-4">
                     Maximum age (hours)
                     <Input
                       type="number"
@@ -435,7 +447,7 @@ function Schedule({
                       value={hours}
                       onChange={(e) => setHours(e.currentTarget.value)}
                     />
-                  </label>
+                  </Label>
                 </div>
               )}
             </div>
@@ -492,7 +504,7 @@ function Schedule({
                     : "Save schedule"}
               </Button>
             </div>
-          </fieldset>
+          </FieldSet>
         </form>
       </DialogContent>
     </Dialog>

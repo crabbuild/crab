@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { CalendarClockIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,12 +9,14 @@ import {
   DialogDescription,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { FieldSelect } from "@/components/ui/field-select";
+import { Label } from "@/components/ui/label";
 import { CopyButton } from "@/features/packages/copy-button";
 
 const schedules = [
-  { label: "Daily at 06:17", cron: "17 6 * * *", runs: 30 },
-  { label: "Monday at 06:17", cron: "17 6 * * 1", runs: 4 },
-  { label: "Hourly at :17", cron: "17 * * * *", runs: 720 },
+  { label: "Daily at 06:17", value: "17 6 * * *", runs: 30 },
+  { label: "Monday at 06:17", value: "17 6 * * 1", runs: 4 },
+  { label: "Hourly at :17", value: "17 * * * *", runs: 720 },
 ];
 
 export function MonitorSetup({
@@ -24,13 +26,14 @@ export function MonitorSetup({
   table: string;
   rules: string;
 }) {
+  const frequencyId = useId();
   const [schedule, setSchedule] = useState(schedules[0]);
   // Keep repository, branch and host values out of shell syntax. Only Iceberg
   // identifiers with the checker's restricted grammar may enter the file path.
   if (!/^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/.test(table)) return null;
   const path = "queries/" + table + ".checks.json";
   const command =
-    schedule.cron +
+    schedule.value +
     ' cd "$CRAB_CONTROL" && python3 crates/crab-server/examples/ci/table_checks.py --server "$CRAB_ORIGIN" --s3 "$CRAB_S3" --repository "$CRAB_REPOSITORY" --branch "$CRAB_BRANCH" --quiet-on-success ' +
     path;
   return (
@@ -66,22 +69,20 @@ export function MonitorSetup({
           </p>
         </div>
         <div className="space-y-2 rounded-lg border p-3">
-          <label className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-            2. Choose frequency
-            <select
-              className="h-9 rounded-md border bg-background px-2 font-normal"
-              value={schedule.cron}
-              onChange={(e) =>
-                setSchedule(schedules[e.currentTarget.selectedIndex])
-              }
-            >
-              {schedules.map((s) => (
-                <option value={s.cron} key={s.cron}>
-                  {s.label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label htmlFor={frequencyId} className="font-semibold">
+              2. Choose frequency
+            </Label>
+            <FieldSelect
+              id={frequencyId}
+              value={schedule.value}
+              onValueChange={(value) => {
+                const next = schedules.find((s) => s.value === value);
+                if (next) setSchedule(next);
+              }}
+              options={schedules}
+            />
+          </div>
           <div className="text-xs leading-5 text-muted-foreground">
             Runner time zone · About {schedule.runs} column scans per month.
             Checks stop with an error above one million rows.

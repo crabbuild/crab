@@ -1,3 +1,4 @@
+import { Disclosure } from "@/components/ui/collapsible";
 import type { DiffReviewState } from "./model";
 import { lazy, Suspense, useState } from "react";
 import { Result } from "@/components/request/result";
@@ -23,13 +24,12 @@ export function TableFileDiff({
   const [, folder, table] = match;
   const namespace = folder.slice(0, -1).replaceAll("/", ".");
   return (
-    <details
+    <Disclosure
       className="border-b px-4 py-3 text-sm"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="Iceberg table changes"
     >
-      <summary className="cursor-pointer font-medium">
-        Iceberg table changes
-      </summary>
       {open && (
         <Details
           access={access}
@@ -39,7 +39,7 @@ export function TableFileDiff({
           file={file}
         />
       )}
-    </details>
+    </Disclosure>
   );
 }
 
@@ -115,12 +115,13 @@ function Details({
               : "Table removed · Check downstream readers"}
           </p>
         )}
-        <details className="my-3">
-          <summary className="cursor-pointer text-xs font-medium">
-            Snapshot IDs and schema JSON
-          </summary>
+        <Disclosure
+          className="my-3"
+          summaryClassName="text-xs font-medium"
+          summary="Snapshot IDs and schema JSON"
+        >
           <Comparison old={old} current={current} />
-        </details>
+        </Disclosure>
       </>
     ) : (
       <p className="mt-2 text-muted-foreground">

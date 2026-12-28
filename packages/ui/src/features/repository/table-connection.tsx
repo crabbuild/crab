@@ -1,7 +1,7 @@
 import { GitCommitHorizontalIcon, KeyRoundIcon, PlugIcon } from "lucide-react";
 import { useState } from "react";
-import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -10,7 +10,9 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Link } from "@/components/navigation/link";
 import { CopyButton } from "@/features/packages/copy-button";
 import type { IcebergConnection } from "@/lib/contracts";
 import { short } from "@/lib/format";
@@ -128,18 +130,16 @@ export function TableConnection({
           </DialogDescription>
         </DialogHeader>
         {commit && reference !== commit && !snapshot && (
-          <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2.5">
+          <Label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2.5">
             <span className="flex flex-wrap items-center gap-2">
               <GitCommitHorizontalIcon className="size-4 text-muted-foreground" />
               Pin to commit <code className="text-xs">{short(commit)}</code>
             </span>
-            <input
-              className="size-4 accent-foreground"
-              type="checkbox"
+            <Checkbox
               checked={pinned}
-              onChange={(e) => setPinned(e.currentTarget.checked)}
+              onCheckedChange={(v) => setPinned(v === true)}
             />
-          </label>
+          </Label>
         )}
         <Tabs defaultValue="Settings" className="min-w-0 gap-3">
           <TabsList className="w-full" aria-label="Connection format">
