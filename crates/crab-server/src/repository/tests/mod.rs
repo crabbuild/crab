@@ -739,7 +739,8 @@ async fn foreground_checkpoint_preserves_headroom_before_the_hard_bound() {
         checkpoint.root_snapshot().clone(),
         old,
         history.oids[56].clone(),
-        None,
+        // The checkpoint kept nothing that no ref showed.
+        Some(history.pack),
     )
     .await;
     let after = repo.open_view().await.unwrap();
