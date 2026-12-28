@@ -1,10 +1,12 @@
 //! Authenticated bounded pages shared by immutable metadata indexes.
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(feature = "storage", test))]
 mod audit;
+mod leaf;
 pub(crate) mod object;
 #[cfg(any(feature = "storage", test))]
 pub(crate) use audit::PageAudit;
@@ -184,7 +186,7 @@ pub(crate) type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Debug)]
 pub(crate) enum Page {
-    Leaf(Rows),
+    Leaf(leaf::Leaf),
     Branch(Vec<PageRef>),
 }
 
@@ -442,44 +444,37 @@ pub(crate) fn decode(
     }
     let mut header = Input::new(&bytes[10..HEADER], path);
     let count = header.u32()? as usize;
-    let decoded;
     let payload = match (&bytes[..8], reference.decoded_bytes) {
-        (magic, None) if magic == MAGIC => &bytes[HEADER..],
+        (magic, None) if magic == MAGIC => Cow::Borrowed(&bytes[HEADER..]),
         (magic, Some(length)) if magic == ZSTD_MAGIC => {
             let length = length as usize - HEADER;
-            decoded = zstd::bulk::decompress(&bytes[HEADER..], length)
+            let decoded = zstd::bulk::decompress(&bytes[HEADER..], length)
                 .map_err(|source| corrupt_object(path, format!("invalid Zstd page: {source}")))?;
             if decoded.len() != length {
                 return corrupt_at(path, "metadata page has a different decoded length");
             }
-            decoded.as_slice()
+            Cow::Owned(decoded)
         }
         _ => return corrupt_at(path, "metadata page encoding does not match its reference"),
     };
-    let mut input = Input::new(payload, path);
     if count == 0 {
         return corrupt_at(path, "empty metadata page");
     }
     let page = if reference.height == 0 {
-        if count > input.remaining() / (kind.key_bytes() + 4) {
+        if count > payload.len() / (kind.key_bytes() + 4) {
             return corrupt_at(path, "leaf count exceeds its encoded bytes");
         }
-        let mut rows = Vec::new();
-        for _ in 0..count {
-            let key = input.take(kind.key_bytes())?.to_vec();
-            let length = input.u32()? as usize;
-            let value = input.take(length)?.to_vec();
-            rows.push((key, value));
-        }
-        validate_rows(kind, &rows)?;
+        let leaf = leaf::Leaf::decode(payload.into(), count, kind.key_bytes(), path)?;
+        validate_keys(kind, leaf.iter().map(|(key, _)| key))?;
         if count != reference.count as usize
-            || rows.first().map(|row| &row.0) != Some(&reference.first)
-            || rows.last().map(|row| &row.0) != Some(&reference.last)
+            || leaf.row(0).0 != reference.first
+            || leaf.row(count - 1).0 != reference.last
         {
             return corrupt_at(path, "leaf coverage does not match its reference");
         }
-        Page::Leaf(rows)
+        Page::Leaf(leaf)
     } else {
+        let mut input = Input::new(&payload, path);
         if count > input.remaining() / ref_bytes(kind) {
             return corrupt_at(path, "directory count exceeds its encoded bytes");
         }
@@ -520,9 +515,9 @@ pub(crate) fn decode(
         {
             return corrupt_at(path, "directory coverage does not match its reference");
         }
+        input.finish()?;
         Page::Branch(children)
     };
-    input.finish()?;
     tracing::debug!(target:"crab_metadata::index_decode", index_format=match kind {
         Kind::CommitRecords | Kind::CommitOids | Kind::CommitAncestryRoots | Kind::CommitAncestryNodes => "commit_graph",
         #[cfg(feature = "remote-index")]
@@ -582,7 +577,7 @@ fn scan_pages(
         visit(&reference)?;
         let page = page_bytes(source, &reference, path)?;
         match decode(page, &reference, kind, source.len() as u64, path)? {
-            Page::Leaf(items) => rows.extend(items),
+            Page::Leaf(leaf) => rows.extend(leaf.to_rows()),
             Page::Branch(children) => pending.extend(children.into_iter().rev()),
         }
     }
@@ -626,10 +621,7 @@ impl HeldPages {
                 }
             };
             match page {
-                Page::Leaf(rows) => {
-                    let found = rows.binary_search_by(|row| row.0.as_slice().cmp(key));
-                    return Ok(found.ok().map(|index| rows[index].1.clone()));
-                }
+                Page::Leaf(leaf) => return Ok(leaf.find(key).map(<[u8]>::to_vec)),
                 Page::Branch(children) => {
                     let index = children.partition_point(|child| child.last.as_slice() < key);
                     match children.get(index) {
@@ -663,23 +655,27 @@ pub(crate) fn page_bytes<'a>(
 }
 
 fn validate_rows(kind: Kind, rows: &Rows) -> Result<()> {
-    if rows.is_empty()
-        || rows.iter().any(|row| row.0.len() != kind.key_bytes())
-        || rows.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-    {
-        return Err(corruption("page keys are empty, invalid or unordered"));
+    validate_keys(kind, rows.iter().map(|(key, _)| key.as_slice()))
+}
+
+fn validate_keys<'a>(kind: Kind, keys: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+    let mut previous: Option<&[u8]> = None;
+    for key in keys {
+        if key.len() != kind.key_bytes() || previous.is_some_and(|previous| previous >= key) {
+            return Err(corruption("page keys are empty, invalid or unordered"));
+        }
+        if kind.is_positional()
+            && let Some(previous) = previous
+            && integer(previous)?.checked_add(1) != Some(integer(key)?)
+        {
+            return Err(corruption("positional leaf has a key gap"));
+        }
+        previous = Some(key);
     }
-    if kind.is_positional()
-        && rows.windows(2).any(|pair| {
-            integer(&pair[0].0)
-                .ok()
-                .and_then(|value| value.checked_add(1))
-                != integer(&pair[1].0).ok()
-        })
-    {
-        return Err(corruption("positional leaf has a key gap"));
+    match previous {
+        Some(_) => Ok(()),
+        None => Err(corruption("page keys are empty, invalid or unordered")),
     }
-    Ok(())
 }
 
 fn integer(key: &[u8]) -> Result<u32> {
@@ -780,15 +776,7 @@ impl<'a, 'p> Input<'a, 'p> {
 impl Page {
     pub(crate) fn resident_bytes(&self) -> usize {
         match self {
-            Self::Leaf(rows) => rows.iter().fold(
-                rows.capacity()
-                    .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>()),
-                |total, (key, value)| {
-                    total
-                        .saturating_add(key.capacity())
-                        .saturating_add(value.capacity())
-                },
-            ),
+            Self::Leaf(leaf) => leaf.resident_bytes(),
             Self::Branch(children) => children.iter().fold(
                 children
                     .capacity()

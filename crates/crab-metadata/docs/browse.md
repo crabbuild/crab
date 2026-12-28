@@ -150,7 +150,9 @@ CLI push and read it in the remote helper. Lazy capsule readers reject that
 format; maintenance may rebuild the unreleased eager browse index into pages.
 
 Path and graph readers share the authenticated page codec and an 8-MiB/256-page
-cache; each cache belongs to one immutable captured layer directory.
+cache; each cache belongs to one immutable captured layer directory. A cached leaf
+keeps its stored form, which lookups search directly, so it takes hardly more memory
+than its stored bytes.
 
 ### Budget lookup waves
 
