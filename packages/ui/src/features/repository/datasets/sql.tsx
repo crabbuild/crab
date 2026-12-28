@@ -1,3 +1,4 @@
+import { Reproduce } from "./reproduce";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -49,12 +50,14 @@ export function DatasetWorkbench({
   view,
   initialSql,
   initialChart,
+  expected,
 }: { repo: Repository; rev: string } & {
   files: string[];
   converted?: Conversion;
   name: string;
   historyId: string;
   view?: StudioView;
+  expected?: string | null;
   initialChart?: URLSearchParams;
   initialSql?: string;
 }) {
@@ -158,6 +161,20 @@ export function DatasetWorkbench({
                 initialSql={initialSql}
                 initialChart={initialChart}
                 onQueryResult={guide?.onResult}
+                completedQuery={
+                  view
+                    ? (sql, data) => (
+                        <Reproduce
+                          view={view}
+                          engine="browser"
+                          scan="source"
+                          sql={sql}
+                          data={data}
+                          expected={expected}
+                        />
+                      )
+                    : undefined
+                }
                 queryTools={
                   view
                     ? (sql, chart) => (
@@ -290,7 +307,9 @@ function SqlEngines({
   const [server, setServer] = useState(initialServer);
   const initialChart =
     params.has("chart") && server === initialServer ? params : undefined;
-  const initialSql = params.get("sql") ?? (initialChart ? "" : undefined);
+  const expected = params.get("verify");
+  const initialSql =
+    params.get("sql") ?? (initialChart || expected !== null ? "" : undefined);
   return (
     <section className="min-w-0 space-y-2" aria-label="SQL workbench">
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -346,6 +365,12 @@ function SqlEngines({
           )}
         </span>
       </div>
+      {expected !== null && (
+        <p className="text-xs">
+          Pinned analysis · Review and run the SQL to compare the result with
+          the shared fingerprint.
+        </p>
+      )}
       {initialSql && (!initialChart || server) && (
         <p className="text-xs">
           Review the shared SQL draft before running it.
@@ -360,6 +385,7 @@ function SqlEngines({
             expanded
             initialSql={initialSql}
             initialChart={initialChart}
+            expected={expected}
             initialFull={params.get("scan") === "full"}
           />
         ) : (
@@ -376,6 +402,7 @@ function SqlEngines({
           name={config + " / " + split}
           historyId={historyId}
           view={view}
+          expected={expected}
           initialChart={initialChart}
           initialSql={initialSql}
         />
@@ -385,6 +412,7 @@ function SqlEngines({
 }
 
 export function ServerSql({
+  expected,
   account,
   initialSql,
   expanded,
@@ -401,6 +429,7 @@ export function ServerSql({
   csrf: string;
   initialSql?: string;
   expanded?: boolean;
+  expected?: string | null;
   initialFull?: boolean;
   initialChart?: URLSearchParams;
 }) {
@@ -681,6 +710,18 @@ export function ServerSql({
               <p role="status">Query cancelled.</p>
             ) : table && data ? (
               <div className="mt-2 min-w-0 overflow-clip rounded-md border">
+                {executed && (
+                  <Reproduce
+                    view={{ account, repo, rev, config, split }}
+                    engine="server"
+                    scan={
+                      resultFull ? "full" : sharded ? "interactive" : "summary"
+                    }
+                    sql={executed}
+                    data={table}
+                    expected={expected}
+                  />
+                )}
                 {restoring && !shared && (
                   <p role="status" className="data-query-notice">
                     The shared chart settings do not match this result. Showing
