@@ -270,6 +270,33 @@ try {
     expect(usage.output).toBeLessThanOrEqual(1024);
     expect(usage.microusd).toBeLessThanOrEqual(10000);
     console.log("Synthetic Ask usage", usage);
+  } else if (process.argv[3] === "settlement") {
+    await page.getByLabel("Question", { exact: true }).fill("Find the needle");
+    await send();
+    const alert = page
+      .getByRole("alert")
+      .filter({ hasText: "could not confirm the budget update" });
+    await expect(alert).toBeVisible({ timeout: 30000 });
+    await page.reload();
+    await expect(alert).toBeVisible();
+    const limits = page.locator("summary").filter({ hasText: "Limits" });
+    await expect(limits).toContainText("$0.000002 recorded");
+    await expect(limits).not.toContainText("Up to");
+    await expect(
+      page.getByText(/retry the budget update and reuse/),
+    ).toBeVisible();
+    const resume = page.getByRole("button", { name: "Resume from checkpoint" });
+    await loseReply("resume", resume);
+    await page.getByRole("button", { name: "Check submission" }).click();
+    await expect(page.getByText("The needle is at asset line 2.")).toBeVisible({
+      timeout: 30000,
+    });
+    await page.reload();
+    await expect(page.getByText("Resumed from checkpoint")).toHaveCount(1);
+    await expect(page.getByRole("link", { name: "asset:2–2" })).toHaveCount(1);
+    await expect(limits).toContainText("$0.000004 recorded");
+    await expect(alert).toHaveCount(0);
+    await expect(resume).toHaveCount(0);
   } else if (process.argv[3] === "question") {
     await page.getByLabel("Question", { exact: true }).fill("Choose a view");
     await send();

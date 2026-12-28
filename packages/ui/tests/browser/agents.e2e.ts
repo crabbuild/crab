@@ -2021,7 +2021,7 @@ test("a queued turn shows live command progress and keeps Stop while activity is
   await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
 });
 
-test("only uncertain provider usage shows a separate maximum after reload", async ({
+test("limits distinguish an uncertain charge, a hold and a budget refusal after reload", async ({
   page,
 }) => {
   const { root, session, lifecycle } = await setup(page);
@@ -2089,6 +2089,22 @@ test("only uncertain provider usage shows a separate maximum after reload", asyn
   const limits = page.locator("summary").filter({ hasText: "Limits" });
   await expect(limits).toContainText("Up to $0.000201 unconfirmed");
   await expect(page.getByText(/Remaining in this conversation/)).toHaveCount(0);
+  await expect(limits).toContainText("$0.000000 recorded");
+  await expect(
+    page.getByRole("button", { name: "Resume from checkpoint" }),
+  ).toHaveCount(0);
+
+  events[2] = {
+    seq: 3,
+    type: "interrupted",
+    reason: "reservation_unconfirmed",
+  };
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText(
+    "before contacting the model",
+  );
+  await expect(limits).toContainText("Up to $0.000201 may be held");
+  await expect(limits).not.toContainText("unconfirmed");
   await expect(limits).toContainText("$0.000000 recorded");
   await expect(
     page.getByRole("button", { name: "Resume from checkpoint" }),

@@ -627,10 +627,12 @@ export default function Agents({
     !pending &&
     !busy &&
     (detail.status === "waiting" || detail.status === "completed");
-  // A reservation precedes gateway admission. Only a saved decision
-  // confirms usage, even when a lost reply prevents automatic recovery.
+  // A pre-dispatch hold and a possible provider charge have different
+  // consequences. A saved decision already contributes to recorded usage.
+  const interruption = last?.type === "interrupted" ? last.reason : undefined;
   const reservation =
-    last?.type === "interrupted" && last.reason === "unconfirmed_charge"
+    interruption === "unconfirmed_charge" ||
+    interruption === "reservation_unconfirmed"
       ? events.at(-2)
       : undefined;
   const conversationList = (
@@ -1086,7 +1088,10 @@ export default function Agents({
                 {reservation?.type === "reserved" && (
                   <span className="font-medium text-foreground">
                     {" "}
-                    · Up to {usd(reservation.maximum.microusd)} unconfirmed
+                    · Up to {usd(reservation.maximum.microusd)}{" "}
+                    {interruption === "reservation_unconfirmed"
+                      ? "may be held"
+                      : "unconfirmed"}
                   </span>
                 )}{" "}
                 · Limits
@@ -1187,8 +1192,10 @@ export default function Agents({
                 Resume from checkpoint
               </Button>
               <span>
-                Saved results are reused. New model calls count against your
-                budget.
+                {interruption === "settlement_unconfirmed"
+                  ? "Crab will retry the budget update and reuse the saved response."
+                  : "Saved results are reused."}{" "}
+                New model calls count against your budget.
               </span>
             </div>
           )}

@@ -1189,7 +1189,7 @@ async fn pi_reports_a_lost_budget_receipt_separately_from_an_unconfirmed_model_c
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_file, mut p) = profile();
         p.execution = Some(execution(listener.local_addr().unwrap().port()));
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
         let h = harness(p).await;
         let alice = h.login().await;
@@ -1198,19 +1198,68 @@ async fn pi_reports_a_lost_budget_receipt_separately_from_an_unconfirmed_model_c
         lose_next(repo.id, lost);
         let path = submit(&h, &alice, input.clone()).await;
         let events = stream(&h, &alice, &path, 0).await;
-        assert_eq!(
-            h.json(&path, &alice).await["status"],
-            "interrupted",
-            "{events}"
-        );
+        let detail = h.json(&path, &alice).await;
+        assert_eq!(detail["status"], "interrupted", "{events}");
+        assert_eq!(detail["resumable"], lost == Effect::Settlement);
+        assert_eq!(detail["tool_calls"], 0);
+        assert!(!events.contains("access_changed"));
         assert_eq!(submit(&h, &alice, input).await, path);
         assert_eq!(rx.len(), usize::from(lost == Effect::Settlement));
+        let revision = detail["revision"].as_u64().unwrap() as usize;
+        let body = json!({"request_id":Uuid::now_v7(),"revision":revision});
+        let url = format!("{path}/resume");
+        let resume = async || h.write(Method::POST, &url, &alice, body.clone()).await;
+        if lost == Effect::Reservation {
+            assert!(events.contains("reservation_unconfirmed"), "{events}");
+            assert_eq!(resume().await.status(), StatusCode::CONFLICT);
+            assert_eq!(rx.len(), 0);
+        } else {
+            assert!(events.contains("settlement_unconfirmed"), "{events}");
+            assert_eq!(detail["usage"]["microusd"], 2);
+            let (one, two) = tokio::join!(resume(), resume());
+            assert_eq!(one.status(), StatusCode::ACCEPTED);
+            assert_eq!(two.status(), StatusCode::ACCEPTED);
+            let resumed = stream(&h, &alice, &path, revision).await;
+            assert!(
+                resumed.contains("The needle is at asset line 2."),
+                "{resumed}"
+            );
+            let complete = h.json(&path, &alice).await;
+            assert_eq!(complete["status"], "completed");
+            assert_eq!(complete["usage"]["microusd"], 4);
+            assert_eq!(complete["tool_calls"], 1);
+            for count in [2, 4] {
+                assert_eq!(
+                    rx.try_recv().unwrap()["messages"].as_array().unwrap().len(),
+                    count
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        }
         let report = agent_metrics(&h.server).await;
         assert_writes(&report, lost);
         assert!(report.contains("crab_agent_unconfirmed_calls_total 0"));
         h.close().await;
         task.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_replays_the_saved_decision_after_losing_settlement() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    request(&h).await;
+    lose_next(h.server.repositories.values()[0].id, Effect::Settlement);
+    let passed = browser(&h, "settlement").await;
+    h.close().await;
+    task.abort();
+    assert!(passed);
+    assert_eq!(rx.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

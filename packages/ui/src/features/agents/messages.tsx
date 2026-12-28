@@ -89,6 +89,10 @@ const failures = {
   budget: "This conversation reached a spending, token or tool limit.",
   context_limit: "This conversation reached its context limit.",
   source_unavailable: "The selected source is no longer available.",
+  reservation_unconfirmed:
+    "Crab could not confirm the budget hold. This step stopped before contacting the model. Ask an operator to check the hold.",
+  settlement_unconfirmed:
+    "Crab saved the model response but could not confirm the budget update.",
   unconfirmed_charge:
     "Provider usage could not be confirmed. The full request may count toward your budget. No automatic retry was made.",
   worker: "The agent stopped unexpectedly.",
@@ -101,10 +105,12 @@ const failures = {
 
 function Message({
   event,
+  latest,
   revision,
   developHref,
 }: {
   event: AgentEvent;
+  latest: boolean;
   revision: number;
   developHref?: (seq: number) => string;
 }) {
@@ -229,7 +235,12 @@ function Message({
       );
     case "interrupted":
       return (
-        <p role="alert" className="text-destructive">
+        <p
+          role={latest ? "alert" : undefined}
+          className={
+            latest ? "text-destructive" : "text-xs text-muted-foreground"
+          }
+        >
           {failures[event.reason]}
         </p>
       );
@@ -290,6 +301,7 @@ export function Transcript({
     <Message
       key={event.seq}
       event={event}
+      latest={event === events.at(-1)}
       revision={revision}
       developHref={developHref}
     />

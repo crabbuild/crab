@@ -496,6 +496,28 @@ impl Run<'_> {
         Ok(())
     }
 
+    async fn reserve(&self, decision: usize, maximum: u64) -> Outcome<()> {
+        self.control(queue::Control::Reserve {
+            decision,
+            maximum,
+            actor_limit: self.exec.actor_spend_microusd,
+            repository_limit: self.exec.repository_spend_microusd,
+        })
+        .await?;
+        // Nothing has reached the gateway. A shared refusal is conclusive
+        // only after the Repository acknowledges releasing its own hold.
+        if let Err(reason) = self.organization_charge(decision, maximum, None).await {
+            self.control(queue::Control::Settle {
+                decision,
+                actual: 0,
+            })
+            .await
+            .map_err(|_| Failure::ReservationUnconfirmed)?;
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     async fn decide(&mut self, request: gateway::Request) -> Outcome<()> {
         self.read(tools::Tool::Verify).await?;
         if let Some((number, version)) = self.source.issue
@@ -547,35 +569,13 @@ impl Run<'_> {
             .server
             .metrics
             .agent_write(AgentWrite::Reservation);
-        if let Err(reason) = self
-            .control(queue::Control::Reserve {
-                decision,
-                maximum: maximum.microusd,
-                actor_limit: self.exec.actor_spend_microusd,
-                repository_limit: self.exec.repository_spend_microusd,
-            })
-            .await
-        {
-            if matches!(reason, Failure::Budget) {
+        match self.reserve(decision, maximum.microusd).await {
+            Ok(()) => {}
+            Err(Failure::Budget) => {
                 reservation.confirmed();
+                return Err(Failure::Budget);
             }
-            return Err(reason);
-        }
-        // No request can leave the gateway until both authorities commit.
-        // A declined shared hold incurred no provider cost in this repository.
-        if let Err(reason) = self
-            .organization_charge(decision, maximum.microusd, None)
-            .await
-        {
-            self.control(queue::Control::Settle {
-                decision,
-                actual: 0,
-            })
-            .await?;
-            if matches!(reason, Failure::Budget) {
-                reservation.confirmed();
-            }
-            return Err(reason);
+            Err(_) => return Err(Failure::ReservationUnconfirmed),
         }
         self.writer
             .update(self.id, self.attempt, 0, Change::Renew)
@@ -750,12 +750,14 @@ impl Run<'_> {
                     .metrics
                     .agent_write(AgentWrite::Settlement);
                 self.organization_charge(decision, maximum.microusd, Some(usage.microusd))
-                    .await?;
+                    .await
+                    .map_err(|_| Failure::SettlementUnconfirmed)?;
                 self.control(queue::Control::Settle {
                     decision,
                     actual: usage.microusd,
                 })
-                .await?;
+                .await
+                .map_err(|_| Failure::SettlementUnconfirmed)?;
                 settlement.confirmed();
             }
             used.input += usage.input;

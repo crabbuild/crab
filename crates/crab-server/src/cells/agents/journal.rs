@@ -102,7 +102,9 @@ pub(crate) enum Failure {
     ContextLimit,
     SourceUnavailable,
     PayloadUnavailable,
+    ReservationUnconfirmed,
     UnconfirmedCharge,
+    SettlementUnconfirmed,
     Worker,
     AccessChanged,
     CommandUnknown,
@@ -171,6 +173,7 @@ impl Journal {
                 Some(Record::Interrupted(
                     Failure::Worker
                         | Failure::SourceUnavailable
+                        | Failure::SettlementUnconfirmed
                         | Failure::CommandUnknown
                         | Failure::PayloadUnavailable
                 ))
@@ -314,6 +317,14 @@ impl Journal {
                 }),
                 Done,
             ) => true,
+            // Only a saved decision has the exact usage required to
+            // retry settlement without repeating the provider request.
+            (last, Interrupted(Failure::SettlementUnconfirmed)) => {
+                matches!(last, Some(Decision { .. }))
+            }
+            (last, Interrupted(Failure::ReservationUnconfirmed)) => {
+                matches!(last, Some(Reserved { .. }))
+            }
             (_, Interrupted(_)) => true,
             _ => false,
         };
