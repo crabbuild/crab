@@ -26,6 +26,7 @@ import { MAX_PREVIEW_BYTES } from "../files/previews/model";
 import { SqlStatus, useSqlDraft } from "../files/previews/data/sql-draft";
 import { queryFormat } from "../files/previews/data/query";
 import type { Index } from "./indexed-rows";
+import { IndexPreparing, preparationPoll } from "./preparation";
 import { ViewTools, type StudioView } from "./views";
 
 const DataWorkbench = lazy(() =>
@@ -33,10 +34,13 @@ const DataWorkbench = lazy(() =>
     default: module.DataWorkbench,
   })),
 );
+type Conversion = { url: string; size: number; rows: number };
+
 export function DatasetWorkbench({
   repo,
   rev,
   files,
+  converted,
   name,
   historyId,
   view,
@@ -44,6 +48,7 @@ export function DatasetWorkbench({
   initialChart,
 }: { repo: Repository; rev: string } & {
   files: string[];
+  converted?: Conversion;
   name: string;
   historyId: string;
   view?: StudioView;
@@ -101,8 +106,11 @@ export function DatasetWorkbench({
     },
     [files, repo, rev, urls],
   );
-  const format = queryFormat(displayHex(files[0]));
-  const state = useRequest(format ? urls[0] : null, repo.id, load);
+  const format = converted ? "parquet" : queryFormat(displayHex(files[0]));
+  const raw = useRequest(format && !converted ? urls[0] : null, repo.id, load);
+  const state = converted
+    ? { loading: false, data: [converted], retry: raw.retry }
+    : raw;
   const source = useMemo(() => {
     if (!state.data) return;
     return {
@@ -167,15 +175,7 @@ export function DatasetWorkbench({
   );
 }
 
-export function SplitSql({
-  view,
-  files,
-  sharded,
-  params,
-  csrf,
-  historyId,
-  viewer,
-}: {
+type SplitProps = {
   view: StudioView;
   files: string[];
   sharded?: boolean;
@@ -183,14 +183,104 @@ export function SplitSql({
   csrf: string;
   historyId: string;
   viewer: boolean;
-}) {
+};
+
+export function SplitSql(props: SplitProps) {
+  const { view, viewer, files, sharded, csrf } = props;
   const { repo, rev, config, split } = view;
-  const { data } = useRequest<Index>(
+  const native =
+    files.length > 0 &&
+    files.every((path) => queryFormat(displayHex(path)) === "parquet");
+  const state = useRequest<Index>(
     viewer && !sharded
       ? endpoint(repo, "datasets/index", { rev, config, split })
       : null,
     repo.id,
+    undefined,
+    {
+      interval: (result) =>
+        !native && result.state === "pending" ? preparationPoll(result) : null,
+    },
   );
+  // The file workbench can open a single unindexed source (including
+  // SQLite). It cannot apply card options or combine mixed shards.
+  if (!viewer) {
+    if (files.length === 1 && queryFormat(displayHex(files[0])))
+      return <SqlEngines {...props} />;
+    return (
+      <div className="space-y-2 rounded-lg border p-4 text-sm" role="status">
+        <p className="font-medium">
+          This split can’t be queried as a single dataset.
+        </p>
+        <p className="text-muted-foreground">
+          Check the dataset card and use one supported format and compression
+          across all files. Choose Browse files to inspect individual sources.
+        </p>
+        <details>
+          <summary className="cursor-pointer">
+            Source files ({files.length.toLocaleString()})
+          </summary>
+          <ul className="mt-2 max-h-48 overflow-auto font-mono text-xs">
+            {files.map((file, index) => (
+              <li className="break-all" key={index}>
+                {displayHex(file)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      </div>
+    );
+  }
+  if (native || sharded) return <SqlEngines {...props} data={state.data} />;
+  // Only the prepared file combines every shard with the card's dialect,
+  // compression and declared types. Never query the first raw file alone.
+  return (
+    <Result state={state} timingLabel="Split preparation">
+      {(index) => {
+        if (index.state === "pending")
+          return (
+            <IndexPreparing
+              {...view}
+              csrf={csrf}
+              job={index.job}
+              onRetry={state.retry}
+            />
+          );
+        if (
+          index.commit !== rev ||
+          !index.converted_parquet ||
+          !index.converted_bytes
+        )
+          return (
+            <p role="alert">
+              The prepared Parquet file is unavailable for this revision.
+              Refresh the split.
+            </p>
+          );
+        const url = endpoint(repo, "datasets/parquet", { rev, config, split });
+        return (
+          <SqlEngines
+            {...props}
+            converted={{ url, size: index.converted_bytes, rows: index.rows }}
+          />
+        );
+      }}
+    </Result>
+  );
+}
+
+function SqlEngines({
+  view,
+  viewer,
+  files,
+  sharded,
+  params,
+  csrf,
+  historyId,
+  data,
+  converted,
+}: SplitProps & { data?: Index; converted?: Conversion }) {
+  const { repo, rev, config, split } = view;
   const canServer =
     sharded ||
     (data?.state === "ready" && data.commit === rev && data.columnar);
@@ -212,6 +302,18 @@ export function SplitSql({
             Browser SQL
           </Button>
         )}
+        {converted && (
+          <>
+            <span>
+              {converted.rows.toLocaleString()} rows across{" "}
+              {files.length.toLocaleString()}{" "}
+              {files.length === 1 ? "file" : "files"}
+            </span>
+            <a className="underline" href={converted.url}>
+              Download Parquet ({formatBytes(converted.size)})
+            </a>
+          </>
+        )}
         {canServer && (
           <Button
             size="sm"
@@ -232,10 +334,11 @@ export function SplitSql({
           ) : (
             <>
               <span className="max-sm:sr-only">
-                Full source · up to 1,000 result rows
+                {viewer ? "Full source" : "Source file only · no card settings"}{" "}
+                · up to 1,000 result rows
               </span>
               <span className="sm:hidden" aria-hidden="true">
-                1,000 row cap
+                {!viewer && "Source file only · "}1,000 row cap
               </span>
             </>
           )}
@@ -267,6 +370,7 @@ export function SplitSql({
           repo={repo}
           rev={rev}
           files={files}
+          converted={converted}
           name={config + " / " + split}
           historyId={historyId}
           view={view}

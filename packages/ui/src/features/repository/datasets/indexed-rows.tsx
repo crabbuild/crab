@@ -65,6 +65,7 @@ export type Index =
       commit: string;
       rows: number;
       converted_parquet: boolean;
+      converted_bytes?: number;
       sharded?: boolean;
       columnar?: boolean;
       equality_field?: number | null;

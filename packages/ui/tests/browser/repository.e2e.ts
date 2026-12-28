@@ -1,5 +1,5 @@
 import { chooseSelectOption } from "./select";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import type { FilePreview } from "@/lib/contracts";
 import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { strToU8, zipSync } from "fflate";
@@ -6788,6 +6788,111 @@ test("Data Studio runs Python on the pinned split in a stoppable browser worker"
   await expectNoAccessibilityViolations(page);
 });
 
+function fulfillParquet(route: Route, bytes: Buffer) {
+  const range = /^bytes=(\d+)-(\d*)$/.exec(
+    route.request().headers().range ?? "",
+  );
+  const start = Number(range?.[1] ?? 0);
+  const end = range?.[2]
+    ? Math.min(Number(range[2]) + 1, bytes.length)
+    : bytes.length;
+  return route.fulfill({
+    status: range ? 206 : 200,
+    headers: {
+      "accept-ranges": "bytes",
+      "content-length": String(end - start),
+      ...(range
+        ? {
+            "content-range":
+              "bytes " + start + "-" + (end - 1) + "/" + bytes.length,
+          }
+        : {}),
+    },
+    body:
+      route.request().method() === "HEAD"
+        ? undefined
+        : bytes.subarray(start, end),
+  });
+}
+
+test("Data Studio waits for the complete converted split before running browser SQL", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const files = ["first.csv.gz", "last.csv.gz"];
+  const bytes = Buffer.from(
+    parquetWriteBuffer({
+      columnData: [{ name: "id", type: "INT32", data: [8, 21] }],
+    }),
+  );
+  let ready = false;
+  let reads = 0;
+  await page.route("**/api/repos/team/project/datasets/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [
+            { config: "default", split: "train", viewer: true, files },
+            {
+              config: "default",
+              split: "mixed",
+              viewer: false,
+              files: ["a.csv", "b.json"],
+            },
+          ],
+        },
+      });
+    if (url.pathname.endsWith("/index"))
+      return route.fulfill({
+        json: ready
+          ? {
+              state: "ready",
+              commit: oid,
+              rows: 2,
+              converted_parquet: true,
+              converted_bytes: bytes.length,
+            }
+          : { state: "pending" },
+      });
+    if (!url.pathname.endsWith("/parquet")) return route.fallback();
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      rev: oid,
+      config: "default",
+      split: "train",
+    });
+    reads++;
+    return fulfillParquet(route, bytes);
+  });
+  await page.goto("/team/project/datasets/main?panel=sql");
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await expect(
+    studio.getByText("This revision has no published index yet"),
+  ).toBeVisible();
+  expect(reads).toBe(0);
+  ready = true;
+  await studio.getByRole("button", { name: "Check status" }).click();
+  await expect(studio.getByText("2 rows across 2 files")).toBeVisible();
+  await expect(
+    studio.getByRole("cell", { name: "21", exact: true }),
+  ).toBeVisible({ timeout: 30000 });
+  expect(reads).toBeGreaterThan(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await studio.getByRole("combobox", { name: "Split", exact: true }).click();
+  await page.getByRole("option", { name: "mixed", exact: true }).click();
+  await expect(
+    studio.getByText(/can’t be queried as a single dataset/),
+  ).toBeVisible();
+  await expect(studio.getByRole("textbox", { name: "SQL query" })).toHaveCount(
+    0,
+  );
+  await studio.getByText("Source files (2)").click();
+  await expect(studio.getByText("b.json", { exact: true })).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+});
+
 test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
   page,
 }) => {
@@ -7377,6 +7482,18 @@ test("Data Studio recovers SQL drafts after panel changes and reloads without ru
   page,
 }) => {
   await routeSurvey(page, true);
+  const bytes = Buffer.from(
+    parquetWriteBuffer({
+      columnData: [
+        { name: "site", data: ["Harbour", "Reef", "Harbour"] },
+        { name: "period", data: ["morning", "morning", "evening"] },
+        { name: "sightings", data: ["12", "7", "8"] },
+      ],
+    }),
+  );
+  await page.route("**/datasets/parquet?*", (route) =>
+    fulfillParquet(route, bytes),
+  );
   await page.route(/datasets\/(profile|index)\?/, (route) =>
     route.fulfill({
       json: {
@@ -7384,6 +7501,8 @@ test("Data Studio recovers SQL drafts after panel changes and reloads without ru
         commit: oid,
         config: "survey",
         split: "train",
+        converted_parquet: true,
+        converted_bytes: bytes.length,
         columns: [],
         rows: 3,
       },
@@ -7627,6 +7746,12 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
             files: ["data/test.parquet"],
             viewer: true,
           },
+          {
+            config: "default",
+            split: "evaluation",
+            files: ["runs.sqlite"],
+            viewer: false,
+          },
         ],
       },
     }),
@@ -7761,6 +7886,14 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
   await train.getByRole("button", { name: "Run query" }).click();
   await expect(
     train.getByRole("cell", { name: "60", exact: true }),
+  ).toBeVisible();
+
+  await studio.getByRole("combobox", { name: "Split", exact: true }).click();
+  await page.getByRole("option", { name: "evaluation", exact: true }).click();
+  await expect(
+    studio
+      .getByRole("region", { name: "default / evaluation query workbench" })
+      .getByRole("cell", { name: "sqlite-run" }),
   ).toBeVisible();
 
   await studio.getByRole("combobox", { name: "Split", exact: true }).click();
@@ -12128,6 +12261,60 @@ test("Data Studio seeks by row and runs revision-pinned server counts on a colum
   await page.getByText("Server SQL · Whole-split counts").click();
   await expect(editor).toHaveValue(draft);
   await expect(page.getByText("Draft restored.")).toBeVisible();
+});
+
+test("Data Studio copies a pinned Viewer preview without fetching the split files", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const config = "english";
+  const split = "validation";
+  const reads: string[] = [];
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    reads.push(path);
+    return route.fulfill({
+      json: path.endsWith("/splits")
+        ? {
+            commit: oid,
+            definition: "layout",
+            splits: [
+              { config, split, viewer: true, files: ["validation.csv"] },
+            ],
+          }
+        : { state: "pending", job: null },
+    });
+  });
+  for (const scenario of ["huggingface", "huggingface-public"]) {
+    await page.goto("/team/project/datasets/main?scenario=" + scenario);
+    await page.getByRole("button", { name: "Use with…" }).click();
+    await page.getByRole("menuitem", { name: "Dataset Viewer API" }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "Use with Dataset Viewer API",
+    });
+    await dialog.getByRole("button", { name: "Copy Python" }).click();
+    await expect(dialog.getByRole("status")).toHaveText("Copied");
+    const code = await page.evaluate(() => navigator.clipboard.readText());
+    const url = new URL(code.match(/Request\("([^"]+)"\)/)?.[1] ?? "");
+    expect(url.origin + url.pathname).toBe(
+      "https://hub.crab.example/first-rows",
+    );
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      dataset: "team/project",
+      config,
+      split,
+      revision: oid,
+    });
+    expect(code).toContain('response.headers["X-Crab-Commit"]');
+    if (scenario === "huggingface") {
+      expect(code).toContain('"Bearer " + os.environ["HF_TOKEN"]');
+    } else {
+      expect(code).not.toMatch(/Authorization|HF_TOKEN/);
+    }
+    await expectNoAccessibilityViolations(page);
+  }
+  expect(reads.some((path) => path.endsWith("/source"))).toBe(false);
 });
 
 test("Data Studio shares a filtered view, a source row and a pinned Hub example", async ({

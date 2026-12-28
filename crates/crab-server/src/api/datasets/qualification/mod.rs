@@ -194,9 +194,12 @@ async fn rustfs_dataset_baseline() {
                 continue;
             }
             let status: Value = response.error_for_status().unwrap().json().await.unwrap();
+            let bytes = status["converted_bytes"].as_u64().unwrap();
+            assert!(bytes > 0);
             assert_eq!(
                 status,
-                json!({"state": "ready", "commit": commit, "rows": ROWS, "converted_parquet": true})
+                json!({"state": "ready", "commit": commit, "rows": ROWS,
+                       "converted_parquet": true, "converted_bytes": bytes})
             );
             break;
         }

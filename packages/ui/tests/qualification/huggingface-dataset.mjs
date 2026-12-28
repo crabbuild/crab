@@ -60,7 +60,22 @@ try {
   ).toHaveCount(0);
   assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
 
-  // Use a second private fixture for Git writes, keeping the streamed source
+  // Both compressed shards and their declared types must reach DuckDB.
+  await page.goto("/alice/typed/datasets/main?panel=sql");
+  const sql = studio.getByRole("region", { name: "SQL workbench" });
+  await expect(sql.getByText("2 rows across 2 files")).toBeVisible();
+  await expect(sql.getByRole("cell", { name: "green pear" })).toBeVisible({
+    timeout: 45000,
+  });
+  await sql
+    .getByRole("textbox", { name: "SQL query" })
+    .fill("SELECT sum(id) AS total FROM data");
+  await sql.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    sql.getByRole("cell", { name: "29", exact: true }),
+  ).toBeVisible();
+
+  // Use a separate private fixture for Git writes, keeping the streamed source
   // unchanged. Check the original large integer directly in the committed bytes.
   await page.goto("/alice/edits/datasets/main");
   await studio

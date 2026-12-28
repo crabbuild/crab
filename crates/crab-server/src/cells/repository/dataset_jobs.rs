@@ -126,6 +126,23 @@ pub(crate) struct Artifact {
     pub bytes: u64,
 }
 
+/// A Parquet file produced by conversion. `artifact` addresses the stored
+/// object by BLAKE3. `sha256` backs content-addressed Hub ETags.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Converted {
+    pub artifact: Artifact,
+    pub sha256: [u8; 32],
+}
+
+/// Identity of one native Parquet file, in manifest order.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct NativeFile {
+    /// Ordered Viewer features, including logical labels. None for unsupported types.
+    pub viewer_schema: Option<[u8; 32]>,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Receipt {
@@ -133,9 +150,11 @@ pub(crate) enum Receipt {
         rows: u64,
         index: Artifact,
         profile: Artifact,
-        parquet: Option<Artifact>,
+        parquet: Option<Converted>,
+        native: Vec<NativeFile>,
     },
     Columnar {
+        native: Vec<NativeFile>,
         rows: u64,
         root: Artifact,
     },
@@ -147,6 +166,34 @@ pub(crate) enum Receipt {
     Failed {
         message: String,
     },
+}
+
+impl Receipt {
+    /// Decodes a stored receipt. Returns `None` for a retired receipt.
+    pub(crate) fn decode(value: serde_json::Value) -> serde_json::Result<Option<Self>> {
+        if Self::retired(&value) {
+            return Ok(None);
+        }
+        serde_json::from_value(value).map(Some)
+    }
+
+    // v2.0.0-alpha.3 receipts lack source identities and use a different
+    // binary row encoding. Rebuild derived indexes before serving them.
+    fn retired(value: &serde_json::Value) -> bool {
+        matches!(value["state"].as_str(), Some("ready" | "columnar"))
+            && (value.get("native").is_none() || value["parquet"].get("digest").is_some())
+    }
+}
+
+/// Reads a job, treating one that holds a retired receipt as absent.
+fn load(context: &Transaction<'_>, key: &str) -> Result<Option<Job>> {
+    let Some(value) = context.document::<serde_json::Value>(key)? else {
+        return Ok(None);
+    };
+    if Receipt::retired(&value["state"]["Complete"]) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(value)?))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -435,8 +482,7 @@ impl Read for Get {
     fn execute(context: &mut Transaction<'_>, target: Target) -> Result<Self::Output> {
         target.scope.validate(context)?;
         let key = target.key()?;
-        context
-            .document::<Job>(&key)?
+        load(context, &key)?
             .map(|job| match job.state {
                 State::Complete(Receipt::Failed { .. }) => job.view(context, &key).map(Status::Job),
                 State::Complete(receipt) => Ok(Status::Complete(receipt)),
@@ -457,7 +503,7 @@ impl Mutation for Admit {
     fn execute(context: &mut Transaction<'_>, target: Target) -> Result<MutationResult<bool>> {
         target.scope.validate(context)?;
         let key = target.key()?;
-        if context.document::<Job>(&key)?.is_some() {
+        if load(context, &key)?.is_some() {
             return Ok(MutationResult::Rejected(true));
         }
         if !new_job(target).schedule(context, &key)? {
@@ -484,8 +530,7 @@ impl Read for GetJob {
     fn execute(context: &mut Transaction<'_>, address: JobAddress) -> Result<Self::Output> {
         address.scope.validate(context)?;
         let key = address.scope.job_key(&address.id)?;
-        context
-            .document::<Job>(&key)?
+        load(context, &key)?
             .map(|job| job.view(context, &key))
             .transpose()
     }
@@ -548,9 +593,8 @@ impl Mutation for Control {
             }
             // A replay reads the existing job. It cannot restart or cancel a later attempt.
             let key = input.scope.job_key(&stored.job_id)?;
-            let job = context
-                .document::<Job>(&key)?
-                .ok_or(Error::Invalid("Dataset submission lost its job"))?;
+            let job =
+                load(context, &key)?.ok_or(Error::Invalid("Dataset submission lost its job"))?;
             return Ok(MutationResult::Rejected(JobOutcome::Applied(
                 job.view(context, &key)?,
             )));
@@ -562,9 +606,7 @@ impl Mutation for Control {
                     split,
                 };
                 let key = target.key()?;
-                let mut job = context
-                    .document::<Job>(&key)?
-                    .unwrap_or_else(|| new_job(target));
+                let mut job = load(context, &key)?.unwrap_or_else(|| new_job(target));
                 if matches!(
                     job.state,
                     State::Cancelled | State::Complete(Receipt::Failed { .. })
@@ -576,7 +618,7 @@ impl Mutation for Control {
             }
             JobAction::Cancel(id) => {
                 let key = input.scope.job_key(&id)?;
-                let Some(mut job) = context.document::<Job>(&key)? else {
+                let Some(mut job) = load(context, &key)? else {
                     return Ok(MutationResult::Rejected(JobOutcome::Missing));
                 };
                 if matches!(job.state, State::Complete(_)) {
@@ -618,9 +660,7 @@ impl Read for Due {
         else {
             return super::dataset_sql::pending(context, scope);
         };
-        let job = context
-            .document::<Job>(&key)?
-            .ok_or(Error::Invalid("Dataset job is missing"))?;
+        let job = load(context, &key)?.ok_or(Error::Invalid("Dataset job is missing"))?;
         let due = job
             .due()
             .ok_or(Error::Invalid("Dataset job is already complete"))?;
@@ -692,7 +732,7 @@ impl Mutation for Claim {
             work_ms = work_ms.min(remaining as u64);
             expiry = expiry.min(ticket.work_until());
         }
-        let Some(mut job) = context.document::<Job>(&key)? else {
+        let Some(mut job) = load(context, &key)? else {
             return Ok(MutationResult::Rejected(None));
         };
         if !job.due().is_some_and(|time| time <= context.now_ms()) {
@@ -752,7 +792,7 @@ impl Mutation for FenceTicket {
             context.put_document(&fence, &ticket.generation)?;
             fenced = true;
         }
-        if let Some(mut job) = context.document::<Job>(&key)?
+        if let Some(mut job) = load(context, &key)?
             && job.ticket.as_ref() == Some(&ticket)
         {
             job.save(context, &key, State::Queued(context.now_ms()))?;
@@ -787,7 +827,7 @@ impl Read for Checkpoints {
     fn execute(context: &mut Transaction<'_>, query: CheckpointQuery) -> Result<Self::Output> {
         query.target.scope.validate(context)?;
         let key = query.target.key()?;
-        let Some(job) = context.document::<Job>(&key)? else {
+        let Some(job) = load(context, &key)? else {
             return Ok(None);
         };
         if !job.holds_lease(context, query.attempt) {
@@ -858,6 +898,7 @@ pub(crate) enum Update {
         page: CheckpointPage,
     },
     PublishColumnar {
+        native: Vec<NativeFile>,
         progress: Progress,
         root: Artifact,
     },
@@ -891,7 +932,7 @@ impl Read for Assistance {
 
     fn execute(context: &mut Transaction<'_>, query: CheckpointQuery) -> Result<Self::Output> {
         query.target.scope.validate(context)?;
-        let Some(job) = context.document::<Job>(&query.target.key()?)? else {
+        let Some(job) = load(context, &query.target.key()?)? else {
             return Ok(None);
         };
         if !job.holds_lease(context, query.attempt)
@@ -925,7 +966,7 @@ impl Mutation for Advance {
     fn execute(context: &mut Transaction<'_>, input: LeaseUpdate) -> Result<MutationResult<bool>> {
         input.target.scope.validate(context)?;
         let key = input.target.key()?;
-        let Some(mut job) = context.document::<Job>(&key)? else {
+        let Some(mut job) = load(context, &key)? else {
             return Ok(MutationResult::Rejected(false));
         };
         if !job.holds_lease(context, input.attempt) {
@@ -1085,8 +1126,13 @@ impl Mutation for Advance {
                 context.put_document(&document, &page)?;
                 context.put_document(&key, &job)?;
             }
-            Update::PublishColumnar { progress, root } => {
+            Update::PublishColumnar {
+                progress,
+                root,
+                native,
+            } => {
                 if job.progress != Some(progress)
+                    || native.len() != progress.total_shards as usize
                     || progress.shards != progress.total_shards
                     || root.bytes == 0
                 {
@@ -1096,6 +1142,7 @@ impl Mutation for Advance {
                     context,
                     &key,
                     Receipt::Columnar {
+                        native,
                         rows: progress.rows,
                         root,
                     },
@@ -1154,4 +1201,4 @@ fn exhausted() -> Receipt {
 mod tests;
 
 #[cfg(test)]
-pub(super) use tests::ExpireLease;
+pub(super) use tests::{ExpireLease, RetireReceipt};
