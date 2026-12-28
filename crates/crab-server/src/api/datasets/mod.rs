@@ -294,16 +294,25 @@ impl Manifest {
         self.configurations.iter().flat_map(|config| {
             // Splits with unsupported options stay listed without the viewer, so
             // the worker never admits them and selection reports the key.
-            let supported = index::Options::parse(&config.options).is_ok();
+            let options = index::Options::parse(&config.options);
             config.splits.iter().map(move |split| {
                 let (files, inventory) = match &split.source {
                     Source::Inline(inline) => (inline.files.as_slice(), None),
                     Source::Inventory(declaration) => (&[][..], Some(declaration)),
                 };
+                let format = if inventory.is_some() {
+                    Some(index::Format::Parquet)
+                } else {
+                    index::format(files).ok().map(|(format, _)| format)
+                };
                 SplitView {
                     config: &config.name,
                     split: &split.name,
-                    viewer: supported && (inventory.is_some() || index::format(files).is_ok()),
+                    viewer: format.is_some()
+                        && options
+                            .as_ref()
+                            .is_ok_and(|o| o.validate_source(format).is_ok()),
+                    format,
                     files,
                     sharded: inventory.map(|_| true),
                     inventory,
@@ -319,6 +328,8 @@ struct SplitView<'a> {
     config: &'a str,
     split: &'a str,
     viewer: bool,
+    #[serde(skip_serializing)]
+    format: Option<index::Format>,
     files: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     sharded: Option<bool>,
@@ -330,7 +341,9 @@ struct SplitView<'a> {
 
 impl SplitView<'_> {
     fn options(&self) -> Result<index::Options, Problem> {
-        Ok(index::Options::parse(self.options)?)
+        let options = index::Options::parse(self.options)?;
+        options.validate_source(self.format)?;
+        Ok(options)
     }
 }
 

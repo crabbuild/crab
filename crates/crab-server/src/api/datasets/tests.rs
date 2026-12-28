@@ -2568,7 +2568,7 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
         .repositories
         .get(&("team".into(), "private".into()))
         .unwrap();
-    let card = b"---\nconfigs:\n- config_name: typed\n  data_files: typed.jsonl\n  features:\n  - name: id\n    dtype: int32\n  - name: label\n    dtype: string\n- config_name: tuned\n  data_files: tuned.csv\n  num_proc: 4\n---\n";
+    let card = b"---\nconfigs:\n- config_name: typed\n  data_files: typed.jsonl\n  features:\n  - name: id\n    dtype: int32\n  - name: label\n    dtype: string\n- config_name: tuned\n  data_files: tuned.csv\n  num_proc: 4\n- config_name: native\n  data_files: native.parquet\n  features:\n  - name: id\n    dtype: int32\n---\n";
     let history = git::history_with_entries(&[
         ("README.md", 0o100644, card),
         (
@@ -2577,6 +2577,7 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
             b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"b\"}\n",
         ),
         ("tuned.csv", 0o100644, b"id,label\n1,a\n"),
+        ("native.parquet", 0o100644, &parquet(&[(1, "one")])),
     ]);
     let commit = publish_history(
         &repo.layout,
@@ -2592,6 +2593,16 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
         .await;
     assert_eq!(splits["splits"][1]["config"], "tuned");
     assert_eq!(splits["splits"][1]["viewer"], false);
+    assert_eq!(splits["splits"][2]["viewer"], false);
+    let native = format!("rev={commit}&config=native&split=train");
+    let response = request_preparation(&h, root, &native, &cookie).await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`features`")
+    );
     let tuned = format!("rev={commit}&config=tuned&split=train");
     let rejected = request_preparation(&h, root, &tuned, &cookie).await;
     assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);

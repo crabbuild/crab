@@ -11,17 +11,13 @@ use super::{
 use crate::{
     api::{
         ApiError,
-        datasets::{Problem, hub::SplitState},
+        datasets::{
+            Problem,
+            hub::{Scoped, SplitState},
+        },
     },
     huggingface::Hub,
 };
-
-/// One Split of the requested scope and its state, in layout order.
-struct Scoped<'a> {
-    config: &'a str,
-    split: &'a str,
-    state: SplitState,
-}
 
 pub(super) async fn is_valid(hub: &Hub, request: &Request) -> Result<Answer, ViewerError> {
     let scoped = scope(hub, request, parameter(request, "split")).await?;
@@ -112,35 +108,11 @@ async fn scope<'a>(
     split: Option<&str>,
 ) -> Result<Vec<Scoped<'a>>, ViewerError> {
     let config = parameter(request, "config");
-    let names: Vec<(&str, &str)> = request
-        .snapshot
-        .layout()
-        .iter()
-        .flat_map(|configuration| {
-            configuration
-                .splits
-                .iter()
-                .map(|split| (configuration.name.as_str(), split.name.as_str()))
-        })
-        .collect();
-    let selected = |(name, split_name): (&str, &str)| {
-        config.is_none_or(|config| config == name) && split.is_none_or(|split| split == split_name)
-    };
-    if (config.is_some() || split.is_some()) && !names.iter().copied().any(selected) {
+    let states = request.snapshot.state(&hub.server, config, split).await?;
+    if states.is_empty() {
         return Err(ViewerError::NotFound);
     }
-    // `state` returns one entry per Split in layout order.
-    let states = request.snapshot.state(&hub.server).await?;
-    Ok(names
-        .into_iter()
-        .zip(states)
-        .filter(|(names, _)| selected(*names))
-        .map(|((config, split), state)| Scoped {
-            config,
-            split,
-            state,
-        })
-        .collect())
+    Ok(states)
 }
 
 /// Only answers over ready Splits enter the response cache. Pending and failed

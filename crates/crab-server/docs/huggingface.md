@@ -150,7 +150,15 @@ than 48 files do not support interactive search or filtering.
 For Parquet splits, keep column names, order, types and label mappings
 consistent across files. If they differ, the Viewer disables row access.
 You can still download the original files through `/parquet`.
+Native Parquet keeps its file schema. A configuration-level `features`
+override disables preparation for those splits. Cast the source files
+before uploading or remove the override. For inferred nested and mixed
+JSON columns, use `/rows` to read values. Scalar filtering and ordering
+on JSON-annotated fields return HTTP 422, including null tests.
+
 Check `pending` and `failed` in listings before treating them as complete.
+Use `config` on `/info`, `/size`, `/splits` or `/is-valid` to limit preparation
+state reads to that configuration. `/is-valid` also accepts `split`.
 
 ### Check the private dataset flow locally
 
