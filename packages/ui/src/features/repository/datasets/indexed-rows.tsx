@@ -1,6 +1,8 @@
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { useGrid } from "../files/previews/data/grid-controls";
+import { Analysis } from "./analysis";
+import { continuation, type Position, type RowPage } from "./selection";
 import { Exports } from "./exports";
 import type { EditTarget } from "./edit";
 import { FilterForm, IntegerFilterForm } from "./filter-form";
@@ -46,11 +48,7 @@ import {
   XIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useId, useMemo, useState } from "react";
-import {
-  chartSettings,
-  type ChartSelection,
-  type DatasetRow,
-} from "./chart-data";
+import { chartSettings, type ChartSelection } from "./chart-data";
 import { classNameFor, type DatasetSplit, type FilterSeed } from "./model";
 import {
   IndexPreparing,
@@ -79,19 +77,10 @@ export type Index =
         type?: string;
       }[];
     };
-type Page =
-  | PendingPreparation
-  | {
-      commit: string;
-      config: string;
-      split: string;
-      rows: DatasetRow[];
-      next_offset: number | null;
-      next_cursor?: string | null;
-    };
+type Page = PendingPreparation | RowPage;
 const PAGE_SIZE = 25;
 const MAX_COLUMNS = 40;
-type Position = { offset: string } | { cursor: string };
+
 const FIRST_PAGE: Position[] = [{ offset: "0" }];
 const POLL = {
   interval: (data: Index | Page) =>
@@ -246,11 +235,7 @@ function RowBrowser({
       : "From row " +
         ((page?.rows[0]?.row_idx ?? Number(offset)) + 1).toLocaleString();
   const atStart = offsets.length === 1 && start === 0;
-  const nextPage = page?.next_cursor
-    ? { cursor: page.next_cursor }
-    : page?.next_offset != null && !index.sharded
-      ? { offset: String(page.next_offset) }
-      : null;
+  const nextPage = page ? continuation(page) : null;
   const apply = (next: Selection) => {
     if (JSON.stringify(next) === JSON.stringify(selection) && atStart)
       state.retry();
@@ -454,6 +439,16 @@ function RowBrowser({
                 : undefined
             }
           />
+          {page && (
+            <Analysis
+              key={JSON.stringify([selection, sort, projection, offset])}
+              view={studio}
+              page={page}
+              selection={selection}
+              sort={sort}
+              columns={projection}
+            />
+          )}
           {index.converted_parquet && (
             <Button asChild size="sm" variant="outline">
               <a

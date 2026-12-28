@@ -14614,3 +14614,109 @@ test("Data Studio Rows shares a chart page and manages favorite views in folders
   ).toBeVisible();
   await expect(page.getByRole("cell", { name: "Harbour" })).toBeVisible();
 });
+test("Data Studio analyzes and exports the complete pinned selection without leaking partial results", async ({
+  page,
+}) => {
+  const address = { commit: oid, config: "default", split: "train" };
+  const offsets: string[] = [];
+  let mismatch = false;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams: p } = new URL(route.request().url());
+    expect(p.get("rev")).toBe(oid);
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...address, files: ["train.jsonl"], viewer: true }],
+        },
+      });
+    if (pathname.endsWith("/index") || pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...address,
+          state: "ready",
+          rows: 3,
+          columns: pathname.endsWith("/profile") ? [] : undefined,
+        },
+      });
+    expect(pathname.endsWith("/filter")).toBe(true);
+    expect(p.get("column")).toBe("id");
+    expect(p.get("value")).toBe("9007199254740992");
+    expect(p.get("sort")).toBe("id");
+    expect(p.get("descending")).toBe("true");
+    const second = p.get("offset") === "1";
+    if (p.get("length") === "100") offsets.push(p.get("offset")!);
+    const result = {
+      ...address,
+      commit: second && mismatch ? pathOid : oid,
+      next_offset: second ? null : 1,
+      rows: [
+        {
+          row_idx: second ? 0 : 1,
+          row: {
+            id: "EXACT",
+            score: second ? 23 : 17,
+            text: second ? "=1+1" : "a,b",
+          },
+        },
+      ],
+    };
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify(result).replace(
+        '"EXACT"',
+        second ? "9007199254740992" : "9007199254740993",
+      ),
+    });
+  });
+  const criteria = JSON.stringify([
+    { column: "id", op: "ge", value: "9007199254740992" },
+  ]);
+  await page.goto(
+    "/team/project/datasets/main?sort=id&desc=1&criteria=" +
+      encodeURIComponent(criteria),
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Analyze & export" }).click();
+  const dialog = page.getByRole("dialog", { name: "Analyze & export" });
+  await dialog.getByRole("button", { name: "Use this page (1)" }).click();
+  await expect(dialog.getByText(/This page · 1 row/)).toBeVisible();
+  expect(offsets).toEqual([]);
+  await dialog.getByRole("button", { name: "Load all matches" }).click();
+  await expect(dialog.getByText(/All matches · 2 rows/)).toBeVisible();
+  expect(offsets).toEqual(["0", "1"]);
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1320, height: 940 });
+  await dialog.getByRole("button", { name: "Analyze in SQL" }).click();
+  const query = dialog.getByRole("textbox", { name: "SQL query" });
+  await expect(
+    dialog.getByRole("cell", { name: "9007199254740993", exact: true }),
+  ).toBeVisible({ timeout: 20000 });
+  await query.fill("SELECT sum(score) AS total FROM data");
+  await dialog.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    dialog.getByRole("cell", { name: "40", exact: true }),
+  ).toBeVisible();
+  for (const format of ["JSONL", "CSV"]) {
+    const download = page.waitForEvent("download");
+    await dialog
+      .getByRole("button", { name: "Download " + format, exact: true })
+      .first()
+      .click();
+    const content = await readFile(await (await download).path(), "utf8");
+    expect(content).toBe(
+      format === "JSONL"
+        ? '{"id":9007199254740993,"score":17,"text":"a,b"}\n{"id":9007199254740992,"score":23,"text":"=1+1"}\n'
+        : 'id,score,text\r\n9007199254740993,17,"a,b"\r\n9007199254740992,23,\'=1+1',
+    );
+  }
+  mismatch = true;
+  await dialog.getByRole("button", { name: "Load all matches" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("selection changed");
+  await expect(
+    dialog.getByRole("button", { name: "Download JSONL" }),
+  ).toHaveCount(0);
+});

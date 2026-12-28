@@ -146,6 +146,10 @@ export async function createDuckDbQuerySession(
         );
         sourceEncoding = decoded.encoding;
         await database.registerFileText(fileName, decoded.text);
+      } else if (source.format === "jsonl" && source.bytes) {
+        // Registration transfers its buffer. Keep the caller's exact export
+        // available for downloads and retries after opening the SQL worker.
+        await database.registerFileBuffer(fileName, source.bytes.slice());
       } else
         await database.registerFileURL(
           fileName,
