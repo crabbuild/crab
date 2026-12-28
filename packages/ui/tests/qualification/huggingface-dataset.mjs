@@ -220,6 +220,26 @@ try {
     sql.getByRole("cell", { name: "29", exact: true }),
   ).toBeVisible();
 
+  await sql.getByRole("button", { name: "Reproduce analysis" }).click();
+  const recordFile = page.waitForEvent("download");
+  await sql.getByRole("button", { name: "Download analysis record" }).click();
+  const record = JSON.parse(
+    await readFile(await (await recordFile).path(), "utf8"),
+  );
+  assert.equal(record.sql, "SELECT sum(id) AS total FROM data");
+  assert.equal(record.commit, new URL(pinned, base).pathname.split("/").pop());
+  assert.equal(new URL(record.url).origin, origin.origin);
+  await page.goto(record.url);
+  const rerun = sql.getByRole("button", { name: "Run query", exact: true });
+  await expect(rerun).toBeEnabled({ timeout: 45000 });
+  await expect(sql.getByRole("cell", { name: "29", exact: true })).toHaveCount(
+    0,
+  );
+  await rerun.click();
+  await expect(sql.getByText(/Analysis matches the shared/)).toBeVisible({
+    timeout: 45000,
+  });
+
   // Use a separate private fixture for Git writes, keeping the streamed source
   // unchanged. Check the original large integer directly in the committed bytes.
   const criteria = JSON.stringify([

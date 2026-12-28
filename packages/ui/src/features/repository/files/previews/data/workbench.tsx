@@ -63,6 +63,7 @@ type Props = QuerySource & {
   initialSql?: string;
   onQueryResult?: (sql: string, data: TableData) => void;
   initialChart?: URLSearchParams;
+  completedQuery?: (sql: string, data: TableData) => ReactNode;
   queryTools?: (sql: string, chart?: ChartParams) => ReactNode;
 };
 
@@ -280,6 +281,7 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
 export function DataWorkbench({
   initialSql,
   initialChart,
+  completedQuery,
   queryTools,
   onQueryResult,
   bytes,
@@ -820,6 +822,10 @@ export function DataWorkbench({
           }
         />
       </div>
+      {phase === "ready" &&
+        !error &&
+        result?.mode === "query" &&
+        completedQuery?.(result.sql, result.data)}
       <footer className="data-workbench-footnote">
         Results and run history stay in this browser. Queries return at most{" "}
         {MAX_QUERY_ROWS.toLocaleString()} rows.{" "}

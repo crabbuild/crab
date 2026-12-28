@@ -743,6 +743,19 @@ one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
 literal and a new branch name. Crab checks the original commit and blob
 before opening the pull request form.
 
+After a completed split SQL query, open **Reproduce analysis**. Review the
+executed SQL and choose **Copy analysis link** or **Download analysis record**.
+The link includes SQL literals. Keep secrets out of shared queries. Recipients
+need repository access and must run the query themselves.
+
+The SHA-256 fingerprint covers repository ID, commit, configuration, split,
+engine, scan mode, executed SQL, column names and ordered result values
+as represented by the workbench. Use a deterministic query with a stable
+ORDER BY. Display filters, charts and table sorting do not affect the check.
+It compares results, without authenticating the sender or pinning runtime
+versions. Capped results, nested values, unsafe numbers and records over
+8 MiB cannot be compared. Cast complex values to text or narrow the query.
+
 Choose **Analyze & export** to work with a filtered selection in the browser.
 **Use this page** reuses the loaded rows. **Load all matches** starts at the
 first result, keeping search, filters, sort order and projected columns.

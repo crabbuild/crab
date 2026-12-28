@@ -7774,6 +7774,80 @@ test("Data Studio recovers SQL drafts after panel changes and reloads without ru
   await expect(table.getByText("Reef")).toBeVisible();
 });
 
+test("Data Studio reproduces completed SQL without running links automatically and detects mismatches", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(60000);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeSurvey(page);
+  await page.goto(
+    "/team/project/datasets/main?config=survey&split=train&panel=sql",
+  );
+  const work = page.getByRole("region", { name: "SQL workbench", exact: true });
+  const editor = work.getByRole("textbox", { name: "SQL query" });
+  const run = work.getByRole("button", { name: "Run query", exact: true });
+  const query = "SELECT sum(sightings) AS total FROM data";
+  await expect(
+    work.getByRole("cell", { name: "Reef", exact: true }),
+  ).toBeVisible();
+  await editor.fill(query);
+  await run.click();
+  await expect(
+    work.getByRole("cell", { name: "27", exact: true }),
+  ).toBeVisible();
+  await editor.fill("SELECT 0 AS draft");
+  await work.getByRole("button", { name: "Reproduce analysis" }).click();
+  const record = work.getByRole("region", { name: "Analysis record" });
+  await expect(record.locator("pre")).toHaveText(query);
+  await record.getByRole("button", { name: "Copy analysis link" }).click();
+  await expect(record.getByText("Analysis link copied")).toBeVisible();
+  const link = new URL(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(link.pathname).toBe("/team/project/datasets/" + oid);
+  expect(link.searchParams.get("sql")).toBe(query);
+  const file = page.waitForEvent("download");
+  await record
+    .getByRole("button", { name: "Download analysis record" })
+    .click();
+  expect(
+    JSON.parse(await readFile(await (await file).path(), "utf8")),
+  ).toMatchObject({
+    sql: query,
+    commit: oid,
+    engine: "browser",
+    rows: 1,
+    url: link.href,
+    sha256: link.searchParams.get("verify"),
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(link.href);
+  await expect(editor).toHaveText(query);
+  await expect(run).toBeEnabled();
+  await expect(work.getByRole("cell", { name: "27", exact: true })).toHaveCount(
+    0,
+  );
+  await run.click();
+  await expect(work.getByText(/Analysis matches the shared/)).toBeVisible();
+  await work.getByRole("button", { name: "Reproduce analysis" }).click();
+  expect(
+    await record.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await expectNoAccessibilityViolations(page);
+  await editor.fill("SELECT 28 AS total");
+  await run.click();
+  await expect(
+    work.getByText(/Analysis differs from the shared/),
+  ).toBeVisible();
+  await editor.fill("SELECT * FROM range(1001)");
+  await run.click();
+  await expect(work.getByText(/Result capped. Add a LIMIT/)).toBeVisible();
+  await expect(
+    work.getByRole("button", { name: "Copy analysis link" }),
+  ).toHaveCount(0);
+});
+
 test("Data Studio shares a completed SQL chart with a fresh browser and saves the same view", async ({
   page,
   browser,
@@ -14634,6 +14708,15 @@ test("Data Studio server charts share, sort and download loaded rows without a s
   const editor = work.getByRole("textbox", { name: "Server SQL" });
   await editor.fill("SELECT site,n,id FROM data LIMIT 3");
   await button("Run on server").click();
+  await button("Reproduce analysis").click();
+  await button("Copy analysis link").click();
+  await expect(work.getByText("Analysis link copied")).toBeVisible();
+  const analysisLink = new URL(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(analysisLink.searchParams.get("engine")).toBe("server");
+  expect(analysisLink.searchParams.has("scan")).toBe(false);
+  await button("Reproduce analysis").click();
   await work.getByRole("searchbox", { name: "Search rows" }).fill("Harbour");
   await work
     .getByRole("columnheader", { name: "n", exact: true })
@@ -14688,6 +14771,18 @@ test("Data Studio server charts share, sort and download loaded rows without a s
   await editor.fill("SELECT * FROM data LIMIT 0");
   await button("Run on server").click();
   await expect(work.getByText("The query returned no rows.")).toBeVisible();
+  await page.goto(analysisLink.href);
+  await expect(editor).toHaveValue("SELECT site,n,id FROM data LIMIT 3");
+  expect(scans).toBe(3);
+  await button("Run on server").click();
+  await expect(work.getByText(/Analysis matches the shared/)).toBeVisible();
+  records[0].id = "9007199254740992";
+  await page.reload();
+  await button("Run on server").click();
+  await expect(
+    work.getByText(/Analysis differs from the shared/),
+  ).toBeVisible();
+  expect(scans).toBe(5);
 });
 
 test("Data Studio mobile grid resizes, pins, hides and copies cells in full screen", async ({
