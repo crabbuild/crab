@@ -2,7 +2,7 @@
 //!
 //! URLs come from `convert::resolve_urls`, the builder behind the Hub's own
 //! `/api/datasets/{o}/{n}/parquet`, so both list the same downloadable files.
-//! The listing reads Split states and conversion records only: no data `GET`.
+//! Listings read receipts and bounded inventory metadata, never data bodies.
 use axum::http::StatusCode;
 use bytes::Bytes;
 

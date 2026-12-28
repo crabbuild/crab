@@ -251,22 +251,62 @@ async fn verified_root(
     Ok(root)
 }
 
+pub(in crate::api::datasets) async fn conversion(
+    cache: &Cache,
+    repo: &Repository,
+    key: &index::Key,
+    artifact: &Artifact,
+    rows: u64,
+) -> Result<hub::Conversion, Problem> {
+    let root = verified_root(cache, repo, artifact).await?;
+    if root.rows != rows {
+        return Err(Error::Invalid.into());
+    }
+    // A conversion listing, HEAD or range request must not walk the inventory.
+    // One root plus one verified page is the entire cold metadata budget.
+    let [page] = root.pages.as_slice() else {
+        return Err(Problem::Capability);
+    };
+    let shards = open_page(cache, repo, page, &mut ReadBudget::default()).await?;
+    let mut uncompressed = 0u64;
+    let mut files = Vec::with_capacity(shards.len());
+    for (i, shard) in shards.into_iter().enumerate() {
+        let native = shard.native.ok_or(Problem::Capability)?;
+        uncompressed = uncompressed
+            .checked_add(native.uncompressed)
+            .ok_or(Error::Invalid)?;
+        files.push(hub::ConversionFile {
+            name: format!("{}/{}/{i:04}.parquet", key.config, key.split),
+            sha256: native.sha256,
+            bytes: native.bytes,
+            source: hub::FileSource::Data(dataset_path(&shard.path)?),
+        });
+    }
+    Ok(hub::Conversion {
+        files,
+        rows,
+        schema: logical_schema(&root.schema),
+        uncompressed,
+    })
+}
+
 pub(in crate::api::datasets) async fn viewer_schema(
     cache: &Cache,
     repo: &Repository,
     artifact: &Artifact,
 ) -> Result<arrow_schema::SchemaRef, Problem> {
-    Ok(logical_schema(verified_root(cache, repo, artifact).await?))
+    Ok(logical_schema(
+        &verified_root(cache, repo, artifact).await?.schema,
+    ))
 }
 
-fn logical_schema(root: Root) -> arrow_schema::SchemaRef {
+pub(super) fn logical_schema(schema: &Schema) -> arrow_schema::SchemaRef {
     use arrow_schema::{DataType, Field};
     // Inventory fields can rename or omit physical columns. Expose the same
     // logical schema the projection used, including nullable missing fields.
-    let fields = root
-        .schema
+    let fields = schema
         .fields
-        .into_iter()
+        .iter()
         .map(|field| {
             let kind = match field.kind {
                 inventory::Logical::Int64 => DataType::Int64,
@@ -274,7 +314,7 @@ fn logical_schema(root: Root) -> arrow_schema::SchemaRef {
                 inventory::Logical::Float64 => DataType::Float64,
                 inventory::Logical::Boolean => DataType::Boolean,
             };
-            Field::new(field.name, kind, field.nullable)
+            Field::new(&field.name, kind, field.nullable)
         })
         .collect::<Vec<_>>();
     Arc::new(arrow_schema::Schema::new(fields))
@@ -358,7 +398,7 @@ pub(in crate::api::datasets) async fn viewer(
     Ok(hub::Page {
         rows,
         total: if counting { result.hits } else { total },
-        schema: logical_schema(root),
+        schema: logical_schema(&root.schema),
     })
 }
 

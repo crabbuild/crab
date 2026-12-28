@@ -16,7 +16,7 @@ use inventory::Schema;
 use parquet::{Bounds, Summary};
 
 pub(super) use inventory::{Declaration, MAX_SHARDS_PER_PAGE};
-pub(super) use page::{Query, VIEWER_SCAN_ROWS, read, viewer, viewer_schema};
+pub(super) use page::{Query, VIEWER_SCAN_ROWS, conversion, read, viewer, viewer_schema};
 pub(super) use source::{Reader, Source};
 pub(super) use store::Cache as MetadataCache;
 use store::Cache;
@@ -66,8 +66,17 @@ struct ShardPage {
     shards: Vec<Shard>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct Native {
+    sha256: [u8; 32],
+    bytes: u64,
+    uncompressed: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Shard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: Option<Native>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stats: Option<Stats>,
     path: String,
@@ -79,6 +88,8 @@ struct Shard {
 
 #[derive(Deserialize, Serialize)]
 struct VerifiedShard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: Option<Native>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stats: Option<Stats>,
     identity: [u8; 32],
@@ -157,7 +168,7 @@ fn shard_identity(schema: &Schema) -> Result<blake3::Hasher, Error> {
 }
 
 type ShardKey = (blake3::Hash, u64);
-type ShardSummary = (Artifact, u64, Option<Bounds>, Option<Stats>);
+type ShardSummary = (Artifact, u64, Option<Bounds>, Option<Stats>, Option<Native>);
 
 struct ShardInput {
     path: String,
@@ -220,7 +231,13 @@ async fn verify_batch(
             let count = verified.validate(key.0, key.1)?;
             Ok::<_, Problem>((
                 key,
-                (artifact, count, bounds(&verified.groups), verified.stats),
+                (
+                    artifact,
+                    count,
+                    bounds(&verified.groups),
+                    verified.stats,
+                    verified.native,
+                ),
             ))
         })
         .buffered(2)
@@ -375,10 +392,11 @@ pub(super) async fn build(
             let mut start = progress.rows;
             let mut shards = Vec::with_capacity(keys.len());
             for (path, key) in paths.iter().zip(keys) {
-                let (artifact, count, bounds, stats) =
+                let (artifact, count, bounds, stats, native) =
                     summaries.get(&key).cloned().ok_or(Error::Invalid)?;
                 let end = start.checked_add(count).ok_or(Error::Invalid)?;
                 shards.push(Shard {
+                    native,
                     stats,
                     path: path.clone(),
                     start,
@@ -580,8 +598,10 @@ async fn prepare(
             .ok_or(Error::Invalid)?;
         groups.push(Summary { end, bounds });
     }
+    let native = footer.native(schema, source);
     let footer = store::publish(cache, reader.repo, bytes, parquet::MAX_FOOTER).await?;
     let verified = VerifiedShard {
+        native,
         stats: (!selected.is_empty()).then_some(stats),
         identity: *identity.as_bytes(),
         size: source.size,

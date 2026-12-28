@@ -167,7 +167,12 @@ source data). Ordered filters also need the matches to fit 10,000 rows
 and the 4 MiB page buffer. An incomplete count returns HTTP 422
 `TooBigContentError`. Use Data Studio SQL for larger queries.
 
-Conversion metadata is unavailable for projected inventories. Use the
+For a single prepared index page, `/parquet` can list Git and LFS shards
+when every file has a recorded SHA-256 and exactly matches the declared
+field mapping, order, types, nullability and Viewer features. Listing reads
+at most the root and one page per split. It omits projected inventories,
+multi-page indexes and previously prepared shards without that proof.
+Use the
 [sharded source API](repository-apis.md#browse-sharded-parquet) for physical files.
 
 For Parquet splits, keep column names, order, types and label mappings

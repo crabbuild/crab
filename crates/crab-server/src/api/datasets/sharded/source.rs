@@ -66,6 +66,14 @@ impl Source {
         })
     }
 
+    // Preparing the footer already loads a small Git blob or the LFS
+    // pointer. Never hydrate a native Crab object to derive a download tag.
+    pub(super) fn download_hash(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        self.lfs_oid
+            .or_else(|| self.inline.as_ref().map(|blob| Sha256::digest(blob).into()))
+    }
+
     pub(in crate::api::datasets) async fn read(
         &mut self,
         context: &Reader<'_>,

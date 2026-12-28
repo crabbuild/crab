@@ -62,6 +62,35 @@ pub(super) struct Footer {
 }
 
 impl Footer {
+    pub(super) fn native(&self, schema: &Schema, source: &source::Source) -> Option<Native> {
+        // A matching set of names is insufficient: a mapping could swap
+        // two like-typed fields, or metadata could reinterpret class IDs.
+        if self
+            .physical
+            .iter()
+            .enumerate()
+            .any(|(i, slot)| *slot != Some(i))
+        {
+            return None;
+        }
+        let expected = page::logical_schema(schema);
+        let arrow =
+            ArrowReaderMetadata::try_new(self.metadata.clone(), ArrowReaderOptions::new()).ok()?;
+        if arrow.schema().fields() != expected.fields()
+            || hub::features(arrow.schema()).ok()? != hub::features(&expected).ok()?
+        {
+            return None;
+        }
+        let uncompressed = self.groups().iter().try_fold(0u64, |total, group| {
+            total.checked_add(u64::try_from(group.total_byte_size()).ok()?)
+        })?;
+        Some(Native {
+            sha256: source.download_hash()?,
+            bytes: source.size,
+            uncompressed,
+        })
+    }
+
     pub(super) async fn fetch(
         reader: &source::Reader<'_>,
         source: &mut source::Source,

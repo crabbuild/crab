@@ -195,18 +195,34 @@ impl Snapshot {
     }
 
     /// Whether any Split has a Parquet conversion, observing Splits in
-    /// `layout` order and stopping at the first. Reads what `state` reads.
+    /// `layout` order and stopping at the first. Inventory checks also read
+    /// at most the root and one index page per split.
     pub(crate) async fn has_conversion(&self, server: &Server) -> Result<bool, Problem> {
         within_deadline(async {
             for view in self.manifest.splits() {
                 let Ok(key) = self.key(&view) else {
                     continue;
                 };
-                // Sharded inventories have statistics but no conversion files.
-                if let Some(Status::Complete(Receipt::Ready { .. } | Receipt::Columnar { .. })) =
-                    index::observe(server, &self.repo, &key).await?
-                {
-                    return Ok(true);
+                match index::observe(server, &self.repo, &key).await? {
+                    Some(Status::Complete(Receipt::Ready { .. } | Receipt::Columnar { .. })) => {
+                        return Ok(true);
+                    }
+                    Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
+                        match sharded::conversion(
+                            &server.dataset_indexes.sharded,
+                            &self.repo,
+                            &key,
+                            &root,
+                            rows,
+                        )
+                        .await
+                        {
+                            Ok(_) => return Ok(true),
+                            Err(Problem::Capability) => continue,
+                            Err(problem) => return Err(problem),
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(false)
@@ -223,8 +239,22 @@ impl Snapshot {
     ) -> Result<Vec<ConversionFile>, Problem> {
         let view = self.split(config, split)?;
         let key = self.key(&view)?;
-        let receipt = within_deadline(self.prepared(server, &key)).await?;
-        self.listed(&key, &receipt, view.files)
+        within_deadline(async {
+            let receipt = self.prepared(server, &key).await?;
+            if let Receipt::Sharded { root, rows, .. } = receipt {
+                return Ok(sharded::conversion(
+                    &server.dataset_indexes.sharded,
+                    &self.repo,
+                    &key,
+                    &root,
+                    rows,
+                )
+                .await?
+                .files);
+            }
+            self.listed(&key, &receipt, view.files)
+        })
+        .await
     }
 
     fn listed(
@@ -300,6 +330,16 @@ impl Snapshot {
         let key = self.key(&view)?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
+            if let Receipt::Sharded { root, rows, .. } = receipt {
+                return sharded::conversion(
+                    &server.dataset_indexes.sharded,
+                    &self.repo,
+                    &key,
+                    &root,
+                    rows,
+                )
+                .await;
+            }
             check_schema(&receipt)?;
             let files = self.listed(&key, &receipt, view.files)?;
             let (rows, footer) = match receipt {
