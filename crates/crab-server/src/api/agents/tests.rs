@@ -22,6 +22,18 @@ async fn harness(profile: AgentProfile) -> Harness {
     Harness::with_agent(profile, store).await
 }
 
+fn session_owner(h: &Harness, repo: &Repository, path: &str) -> (Key, IdentityKey, u32) {
+    let key = Key {
+        repository: repo.id,
+        session: path.rsplit('/').next().unwrap().parse().unwrap(),
+    };
+    let actor = IdentityKey {
+        issuer: h.provider.issuer.clone(),
+        subject: repo.config.members[0].subject.clone(),
+    };
+    (key, actor, repo.ownership_epoch)
+}
+
 fn profile() -> (tempfile::NamedTempFile, AgentProfile) {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "fixture-only").unwrap();
@@ -1076,18 +1088,8 @@ async fn pi_listing_skips_retired_history_while_another_conversation_remains_vis
     // Model the window after the list read when the first session's own
     // alarm has retired its source, but the Repository still has its ID.
     let repo = h.server.repositories.values()[0].clone();
-    let key = Key {
-        repository: repo.id,
-        session: first.rsplit('/').next().unwrap().parse().unwrap(),
-    };
-    let erase = Erase {
-        key,
-        actor: IdentityKey {
-            issuer: h.provider.issuer.clone(),
-            subject: repo.config.members[0].subject.clone(),
-        },
-        epoch: repo.ownership_epoch,
-    };
+    let (key, actor, epoch) = session_owner(&h, &repo, &first);
+    let erase = Erase { key, actor, epoch };
     app::repository_cell(&h.server, &repo)
         .unwrap()
         .client
@@ -1332,9 +1334,27 @@ async fn pi_waits_for_one_revision_bound_answer_and_replays_its_archived_receipt
         events.contains("answered") && events.contains("Showing the detailed view."),
         "{events}"
     );
+    // The last JSON page also carries the inline tail. Check the durable
+    // boundary separately so this still proves replay of a sealed answer.
+    let repo = h.server.repositories.values()[0].clone();
+    let owner = session_owner(&h, &repo, &path);
+    let history = app::repository_cell(&h.server, &repo)
+        .unwrap()
+        .client
+        .query::<crate::cells::agents::History>(Address::AgentSession(owner.0), None, owner)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(history.archive.offset(), revision + 1);
     let page = h.json(&format!("{path}/events?after=0"), &alice).await;
-    assert_eq!(page["next"], revision + 1);
-    assert_eq!(page["events"][revision]["text"], "Details");
+    assert_eq!(page["next"], history.revision());
+    assert_eq!(
+        page["events"][revision],
+        json!({
+            "type":"answered", "seq":revision + 1, "request_id":id, "text":"Details"
+        })
+    );
+    assert_eq!(page["events"][history.revision() - 1]["type"], "completed");
     assert_eq!(send(answer).await.status(), StatusCode::ACCEPTED);
     for request_id in [id, Uuid::now_v7()] {
         let other = json!({"request_id":request_id,"revision":revision,"choice":0});
