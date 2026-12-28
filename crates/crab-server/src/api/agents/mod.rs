@@ -205,6 +205,8 @@ impl<'a> Writer<'a> {
 
     async fn control(&self, session: Uuid, change: queue::Control) -> Result<bool> {
         let revoke = matches!(change, queue::Control::Revoke | queue::Control::AdminRevoke);
+        #[cfg(test)]
+        let effect = tests::control_effect(&change);
         let input = (self.access(session), change);
         let accepted = app::command_output(
             self.cell
@@ -212,6 +214,10 @@ impl<'a> Writer<'a> {
                 .command::<queue::Control>(self.repo.id, app::mutation_identity()?, input)
                 .await,
         )?;
+        #[cfg(test)]
+        if accepted && let Some(effect) = effect {
+            tests::acknowledge(self.repo.id, effect)?;
+        }
         if revoke && accepted {
             self.server.agent_events.notify(self.key(session));
         }

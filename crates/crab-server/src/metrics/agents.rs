@@ -13,7 +13,18 @@ pub(crate) enum AgentWakeMiss {
 
 const MISS_REASONS: [&str; 4] = ["lagged", "capacity", "repository", "admission"];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentWrite {
+    Branch,
+    Draft,
+    Reservation,
+    Settlement,
+}
+
+const WRITES: [&str; 4] = ["branch", "draft", "reservation", "settlement"];
+
 pub(super) struct AgentMetrics {
+    uncertain_writes: [Counter; WRITES.len()],
     missed: [Counter; MISS_REASONS.len()],
     retries: Counter,
     active: Gauge,
@@ -55,7 +66,16 @@ impl AgentMetrics {
             active,
             "Claimed Pi attempts active on this server.",
         );
+        let writes = "crab_agent_unconfirmed_writes_total";
+        describe_counter(
+            recorder,
+            writes,
+            "Agent write attempts interrupted or missing confirmation, by operation.",
+        );
         Self {
+            uncertain_writes: WRITES.map(|operation| {
+                recorder.register_counter(&key(writes, &[("operation", operation)]), &METADATA)
+            }),
             missed: MISS_REASONS.map(|reason| {
                 recorder.register_counter(&key(missed, &[("reason", reason)]), &METADATA)
             }),
@@ -135,6 +155,12 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn agent_write(&self, operation: AgentWrite) -> PendingWrite<'_> {
+        PendingWrite(Some(
+            &self.inner.agents.uncertain_writes[operation as usize],
+        ))
+    }
+
     pub(crate) fn agent_call(&self, maximum: u64) -> AgentCall<'_> {
         let metrics = &self.inner.agents;
         metrics.reserved.increment(maximum);
@@ -191,6 +217,25 @@ impl Drop for AgentCall<'_> {
         self.metrics.model.record(self.start.elapsed());
         if !self.saved {
             self.metrics.unconfirmed.increment(1);
+        }
+    }
+}
+
+#[must_use]
+pub(crate) struct PendingWrite<'a>(Option<&'a Counter>);
+
+impl PendingWrite<'_> {
+    pub(crate) fn confirmed(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        // A disconnected browser or cancelled worker can drop a write
+        // between the owner's commit and the session checkpoint.
+        if let Some(counter) = self.0 {
+            counter.increment(1);
         }
     }
 }

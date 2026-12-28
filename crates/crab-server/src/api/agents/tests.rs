@@ -1,7 +1,8 @@
 use super::*;
 use crate::tests::{git, http::Harness};
+use crate::{cells::agents::Change, metrics::AgentWrite as Effect};
 use reqwest::Method;
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 #[path = "comparison_tests.rs"]
 mod comparison;
@@ -14,7 +15,54 @@ mod page_tests;
 mod actions_gate;
 
 #[path = "publication_tests.rs"]
-pub(super) mod publication;
+mod publication;
+
+// Drop one reply after the real owner commits. Each HTTP fixture owns
+// a separate repository, including when a browser supplies the request ID.
+static LOSE: Mutex<BTreeMap<Uuid, Effect>> = Mutex::new(BTreeMap::new());
+
+fn lose_next(repository: Uuid, effect: Effect) {
+    assert!(LOSE.lock().unwrap().insert(repository, effect).is_none());
+}
+
+pub(super) fn before_checkpoint(repository: Uuid, change: &Change) -> Result<()> {
+    match change {
+        Change::Committed { .. } => acknowledge(repository, Effect::Branch),
+        Change::Opened { .. } => acknowledge(repository, Effect::Draft),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn control_effect(change: &queue::Control) -> Option<Effect> {
+    match change {
+        queue::Control::Reserve { .. } => Some(Effect::Reservation),
+        queue::Control::Settle { .. } => Some(Effect::Settlement),
+        _ => None,
+    }
+}
+
+pub(super) fn acknowledge(repository: Uuid, effect: Effect) -> Result<()> {
+    let mut next = LOSE.lock().unwrap();
+    if next.get(&repository) == Some(&effect) {
+        next.remove(&repository);
+        return Err(Error::CellUnavailable);
+    }
+    Ok(())
+}
+
+fn assert_writes(report: &str, lost: Effect) {
+    for (operation, effect) in [
+        ("branch", Effect::Branch),
+        ("draft", Effect::Draft),
+        ("reservation", Effect::Reservation),
+        ("settlement", Effect::Settlement),
+    ] {
+        let count = u8::from(effect == lost);
+        let expected =
+            format!(r#"crab_agent_unconfirmed_writes_total{{operation="{operation}"}} {count}"#);
+        assert!(report.lines().any(|line| line == expected), "{expected}");
+    }
+}
 
 const ROOT: &str = "/api/repos/team/private/agents";
 const SESSIONS: &str = "/api/repos/team/private/agents/sessions";
@@ -820,11 +868,11 @@ async fn restore_peer() {
     let interrupt = path.with_file_name("publication-interrupt");
     if interrupt.try_exists().unwrap() {
         let effect = match std::fs::read_to_string(interrupt).unwrap().as_str() {
-            "branch" => publication::Effect::Branch,
-            "draft" => publication::Effect::Draft,
+            "branch" => Effect::Branch,
+            "draft" => Effect::Draft,
             _ => panic!("unknown publication effect"),
         };
-        publication::lose_next(profile.repository, effect);
+        lose_next(profile.repository, effect);
     }
     let mut exec = execution(port.get());
     exec.review_edits = true;
@@ -1132,6 +1180,37 @@ async fn pi_listing_skips_retired_history_while_another_conversation_remains_vis
     h.close().await;
     task.abort();
     assert_eq!(remaining, json!([live]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_reports_a_lost_budget_receipt_separately_from_an_unconfirmed_model_call() {
+    for lost in [Effect::Reservation, Effect::Settlement] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_file, mut p) = profile();
+        p.execution = Some(execution(listener.local_addr().unwrap().port()));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+        let h = harness(p).await;
+        let alice = h.login().await;
+        let input = request(&h).await;
+        let repo = h.server.repositories.values()[0].clone();
+        lose_next(repo.id, lost);
+        let path = submit(&h, &alice, input.clone()).await;
+        let events = stream(&h, &alice, &path, 0).await;
+        assert_eq!(
+            h.json(&path, &alice).await["status"],
+            "interrupted",
+            "{events}"
+        );
+        assert_eq!(submit(&h, &alice, input).await, path);
+        assert_eq!(rx.len(), usize::from(lost == Effect::Settlement));
+        let report = agent_metrics(&h.server).await;
+        assert_writes(&report, lost);
+        assert!(report.contains("crab_agent_unconfirmed_calls_total 0"));
+        h.close().await;
+        task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1814,7 +1893,7 @@ async fn browser_publication(mode: &str) {
             .await.error_for_status().unwrap();
         head
     } else {
-        publication::lose_next(repo.id, publication::Effect::Branch);
+        lose_next(repo.id, Effect::Branch);
         publish(&repo, b"first\nneedle and thread\nlast\n").await
     };
     store.reset();
@@ -2383,6 +2462,9 @@ async fn pi_organization_budget_stops_the_other_repository_before_dispatch() {
         rx.try_recv().unwrap()["messages"].as_array().unwrap().len(),
         4
     );
+    let report = agent_metrics(&server).await;
+    assert!(report.contains(r#"crab_agent_unconfirmed_writes_total{operation="reservation"} 0"#));
+    assert!(report.contains(r#"crab_agent_unconfirmed_writes_total{operation="settlement"} 0"#));
     server.cancellation.cancel();
     server.receives.close();
     server.receives.wait().await;

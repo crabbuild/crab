@@ -54,6 +54,17 @@ fn missed_agent_wakes_count_notifications_by_local_reason() {
 }
 
 #[test]
+fn only_dropped_agent_writes_need_reconciliation() {
+    let metrics = Metrics::new().unwrap();
+    let write = metrics.agent_write(AgentWrite::Draft);
+    metrics.agent_write(AgentWrite::Draft).confirmed();
+    let sample = r#"crab_agent_unconfirmed_writes_total{operation="draft"}"#;
+    assert!(metrics.render(snapshot()).contains(&format!("{sample} 0")));
+    drop(write);
+    assert!(metrics.render(snapshot()).contains(&format!("{sample} 1")));
+}
+
+#[test]
 fn cancelled_agent_attempt_releases_capacity_and_counts_uncertain_gateway_work() {
     let metrics = Metrics::new().unwrap();
     let attempt = metrics.agent_attempt(Some(Duration::from_millis(5)), false);

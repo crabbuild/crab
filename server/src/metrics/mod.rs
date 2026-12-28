@@ -15,7 +15,7 @@ use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, R
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
 mod agents;
-pub(crate) use agents::{AgentAttempt, AgentWakeMiss};
+pub(crate) use agents::{AgentAttempt, AgentWakeMiss, AgentWrite};
 mod billing;
 mod datasets;
 pub(crate) use datasets::DatasetMetrics;

@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     AgentExecution,
     cells::agents::{Change, Failure, Journal, Part, Record, Usage},
-    metrics::AgentWakeMiss,
+    metrics::{AgentWakeMiss, AgentWrite},
 };
 use std::{
     collections::HashSet,
@@ -540,13 +540,27 @@ impl Run<'_> {
         })
         .await?;
         let decision = self.log.revision();
-        self.control(queue::Control::Reserve {
-            decision,
-            maximum: maximum.microusd,
-            actor_limit: self.exec.actor_spend_microusd,
-            repository_limit: self.exec.repository_spend_microusd,
-        })
-        .await?;
+        // From the first debit to gateway entry, a lost acknowledgement
+        // can leave a hold even though the model never received a request.
+        let reservation = self
+            .writer
+            .server
+            .metrics
+            .agent_write(AgentWrite::Reservation);
+        if let Err(reason) = self
+            .control(queue::Control::Reserve {
+                decision,
+                maximum: maximum.microusd,
+                actor_limit: self.exec.actor_spend_microusd,
+                repository_limit: self.exec.repository_spend_microusd,
+            })
+            .await
+        {
+            if matches!(reason, Failure::Budget) {
+                reservation.confirmed();
+            }
+            return Err(reason);
+        }
         // No request can leave the gateway until both authorities commit.
         // A declined shared hold incurred no provider cost in this repository.
         if let Err(reason) = self
@@ -558,6 +572,9 @@ impl Run<'_> {
                 actual: 0,
             })
             .await?;
+            if matches!(reason, Failure::Budget) {
+                reservation.confirmed();
+            }
             return Err(reason);
         }
         self.writer
@@ -575,6 +592,7 @@ impl Run<'_> {
         }
         // Replay reads saved decisions without entering the gateway or
         // counting the original reservation a second time.
+        reservation.confirmed();
         let call = self.writer.server.metrics.agent_call(maximum.microusd);
         let (part, usage) = request
             .send(self.profile, self.exec)
@@ -726,6 +744,11 @@ impl Run<'_> {
                 cursor += 1;
             }
             if cursor == self.log.revision() {
+                let settlement = self
+                    .writer
+                    .server
+                    .metrics
+                    .agent_write(AgentWrite::Settlement);
                 self.organization_charge(decision, maximum.microusd, Some(usage.microusd))
                     .await?;
                 self.control(queue::Control::Settle {
@@ -733,6 +756,7 @@ impl Run<'_> {
                     actual: usage.microusd,
                 })
                 .await?;
+                settlement.confirmed();
             }
             used.input += usage.input;
             used.output += usage.output;

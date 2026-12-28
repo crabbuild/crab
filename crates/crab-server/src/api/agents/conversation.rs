@@ -29,7 +29,7 @@ impl Writer<'_> {
         change: Change,
     ) -> Result<usize> {
         #[cfg(test)]
-        super::tests::publication::before_checkpoint(self.repo.id, &change)?;
+        super::tests::before_checkpoint(self.repo.id, &change)?;
         let key = self.key(id);
         let input = Update {
             key,

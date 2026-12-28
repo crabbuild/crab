@@ -8,6 +8,7 @@ use crate::{
         agents::Change,
         repository::{CreatePullInput, GetPullCreation, collaboration::creation::Comparison},
     },
+    metrics::AgentWrite,
 };
 use crab_remote_git::OperationKind;
 use serde::Serialize;
@@ -326,6 +327,10 @@ async fn publication(
             message: proposal.message,
         };
         writer.permit(id, &source).await?;
+        // Receipt checks cannot start a new effect. Count a publishing
+        // attempt through its journal acknowledgement, including cancellation.
+        let pending = matches!(action, Action::Publish)
+            .then(|| server.metrics.agent_write(AgentWrite::Branch));
         let result = match action {
             Action::Check => {
                 contents::reviewed_commit(&server, &principal, &writer.repo, command).await
@@ -345,7 +350,15 @@ async fn publication(
                 writer.permit(id, &source).await?;
                 return Ok(Json(json!({"commit":null, "pull":null})).into_response());
             }
-            Err(error) => return Ok(error.into_response()),
+            Err(error) => {
+                let response = error.into_response();
+                if !response.status().is_server_error()
+                    && let Some(write) = pending
+                {
+                    write.confirmed();
+                }
+                return Ok(response);
+            }
         };
         writer
             .update(
@@ -358,6 +371,9 @@ async fn publication(
                 },
             )
             .await?;
+        if let Some(write) = pending {
+            write.confirmed();
+        }
         commit
     };
     let pull = if let Some(pull) = approval.pull {
@@ -365,6 +381,8 @@ async fn publication(
     } else {
         writer.permit(id, &source).await?;
         let head_ref = format!("refs/heads/{}", review.branch);
+        let pending = matches!(action, Action::Publish)
+            .then(|| server.metrics.agent_write(AgentWrite::Draft));
         let result = match action {
             Action::Check => {
                 let input = CreatePullInput {
@@ -419,13 +437,24 @@ async fn publication(
             // A stored rejection is terminal for this submission even if the
             // base moves back. Keep the branch and allow session retirement.
             Err(error @ Error::CreationRejected(_)) => {
+                if let Some(write) = pending {
+                    write.confirmed();
+                }
                 writer
                     .control(id, queue::Control::Published(request_id))
                     .await?;
                 writer.permit(id, &source).await?;
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                let response = error.into_response();
+                if !response.status().is_server_error()
+                    && let Some(write) = pending
+                {
+                    write.confirmed();
+                }
+                return Ok(response);
+            }
         };
         writer
             .update(
@@ -435,6 +464,9 @@ async fn publication(
                 Change::Opened { request_id, pull },
             )
             .await?;
+        if let Some(write) = pending {
+            write.confirmed();
+        }
         pull
     };
     writer

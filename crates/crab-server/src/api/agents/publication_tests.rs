@@ -1,37 +1,7 @@
 use super::*;
-use crate::cells::agents::Change;
-use std::{collections::BTreeMap, sync::Mutex};
 
 const REPO: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Effect {
-    Branch,
-    Draft,
-}
-
-// Drop one acknowledgement after the real owner commits. Separate fixture
-// repositories let Chromium use its own approval UUID and run concurrently.
-static LOSE: Mutex<BTreeMap<Uuid, Effect>> = Mutex::new(BTreeMap::new());
-
-pub(super) fn lose_next(repository: Uuid, effect: Effect) {
-    assert!(LOSE.lock().unwrap().insert(repository, effect).is_none());
-}
-
-pub(in crate::api::agents) fn before_checkpoint(repository: Uuid, change: &Change) -> Result<()> {
-    let effect = match change {
-        Change::Committed { .. } => Effect::Branch,
-        Change::Opened { .. } => Effect::Draft,
-        _ => return Ok(()),
-    };
-    let mut next = LOSE.lock().unwrap();
-    if next.get(&repository) == Some(&effect) {
-        next.remove(&repository);
-        return Err(Error::CellUnavailable);
-    }
-    Ok(())
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24 and pinned Pi dependencies"]
@@ -156,6 +126,10 @@ async fn pi_recovers_each_publication_effect_without_rebinding_a_changed_base() 
                 "comparison_changed"
             );
         }
+        // Checking a receipt, retrying the same approval and receiving a
+        // durable rejection must not report another lost write.
+        let report = agent_metrics(&h.server).await;
+        assert_writes(&report, lost);
         // A durable draft rejection is final too. Retirement must not
         // require waiting out the session after a confirmed partial result.
         assert_eq!(

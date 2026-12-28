@@ -171,6 +171,28 @@ spec:
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}
+        - alert: CrabAgentUnconfirmedPublication
+          expr: sum by (namespace, operation) (increase(crab_agent_unconfirmed_writes_total{ {{- $releaseSelector }},operation=~"branch|draft"}[15m])) > 0
+          labels:
+            severity: warning
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Crab Agent publication needs confirmation
+            description: Check the original approval for the branch and draft receipts. Keep the same request ID and inspect the repository before retrying.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabAgentBudgetReconciliation
+          expr: sum by (namespace, operation) (increase(crab_agent_unconfirmed_writes_total{ {{- $releaseSelector }},operation=~"reservation|settlement"}[15m])) > 0
+          labels:
+            severity: warning
+            release: {{ .Release.Name | quote }}
+          annotations:
+            summary: Crab Agent budget needs reconciliation
+            description: Compare saved decisions with repository and organization debits and provider usage. Do not infer a charge or refund from this warning.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
         - alert: CrabAgentWorkerPressure
           expr: sum by (namespace, reason) (increase(crab_agent_missed_wakes_total{ {{- $releaseSelector }},reason=~"capacity|lagged"}[5m])) > 0
           for: 5m

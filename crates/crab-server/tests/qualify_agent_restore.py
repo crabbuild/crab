@@ -39,10 +39,40 @@ REPO = "alice/restore"
 API = "/api/repos/" + REPO + "/agents"
 
 
-def repository_state(resource, root, management, change=None, *, discover=False):
+def private_connection(root, management):
     context = ssl.create_default_context(cafile=str(root / "peer-ca.crt"))
     context.load_cert_chain(root / "peer.crt", root / "peer.key")
-    connection = http.client.HTTPSConnection(management, context=context, timeout=30)
+    return http.client.HTTPSConnection(management, context=context, timeout=30)
+
+
+def publication_metrics(root, listeners, lost=None):
+    # An approval reaches one ingress. Counters reset on restart even
+    # when the durable publishing hold survives on every restored peer.
+    totals = dict(branch=0, draft=0, reservation=0, settlement=0)
+    for address in listeners:
+        connection = private_connection(root, address)
+        try:
+            connection.request("GET", "/metrics")
+            response = connection.getresponse()
+            assert response.status == 200, response.status
+            report = response.read((2 << 20) + 1)
+            assert len(report) <= 2 << 20
+        finally:
+            connection.close()
+        samples = [line for line in report.decode().splitlines()
+                   if line.startswith("crab_agent_unconfirmed_writes_total{")]
+        assert len(samples) == len(totals)
+        for operation in totals:
+            prefix = f'crab_agent_unconfirmed_writes_total{{operation="{operation}"}} '
+            value, = [int(line.removeprefix(prefix)) for line in samples if line.startswith(prefix)]
+            assert value >= 0
+            totals[operation] += value
+    assert totals == {op: int(op == lost) for op in totals}, totals
+    print(json.dumps(dict(phase="publication_metrics", peers=len(listeners), writes=totals)), flush=True)
+
+
+def repository_state(resource, root, management, change=None, *, discover=False):
+    connection = private_connection(root, management)
     try:
         path = f"/internal/repositories/{REPO}/{resource}"
         if change is None:
@@ -178,7 +208,8 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
     durability = "fleet" if nodes > 1 else "object"
     assert all(tomllib.loads(path.read_text())["cells"]["durability"] == durability for path in configs)
     settings = tomllib.loads(configs[0].read_text())
-    management = settings["management_listen"]
+    listeners = [tomllib.loads(config.read_text())["management_listen"] for config in configs]
+    management = listeners[0]
     identity = admission(root, management, discover=nodes > 1)
     repo = identity["repository"]
     assert identity["admission"]["occupied_slots"] == 0
@@ -375,6 +406,8 @@ repository_spend_microusd = 2000
         assert pending["commit"] == (tip if interrupt == "draft" else None)
         assert pending["pull"] is None
         original = events, pending
+        if initial == peer:
+            publication_metrics(root, listeners, interrupt)
     saved = admission(root, management)
     assert saved["admission"]["publishing"] == int(bool(interrupt))
     assert saved["admission"]["draining"] and saved["admission"]["sessions"] == 1
@@ -428,7 +461,6 @@ repository_spend_microusd = 2000
     # Only switch builds when all writers have stopped. The replacement
     # reads the copied root on empty disks, including subsequent restarts.
     startup_ms = restart(peer, offline=restore)
-    listeners = [tomllib.loads(config.read_text())["management_listen"] for config in configs]
     if initial != peer:
         # Reading a saved proposal still works with an old discussion index,
         # but opening its draft requires the new build's native projections.
@@ -437,6 +469,8 @@ repository_spend_microusd = 2000
         costs("upgrade_preparation", before)
     for address in listeners:
         assert admission(root, address) == saved
+    if interrupt:
+        publication_metrics(root, listeners)
     assert browser.request(API + "/capabilities")["disabled_reason"] == "draining"
     lookup = API + "/submissions/" + body["request_id"]
     assert browser.request(lookup)["session_id"] == accepted["session_id"]
@@ -533,6 +567,8 @@ repository_spend_microusd = 2000
         else:
             approval = approve()
         assert admission(root, management)["admission"]["publishing"] == 0
+        if interrupt:
+            publication_metrics(root, listeners)
 
         def forget_cache():
             for config in configs:

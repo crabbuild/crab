@@ -1,4 +1,4 @@
-# Both suites exercise the same rendered release and PrometheusRule.
+# Exercise the same rendered release and PrometheusRule as the billing suite.
 rule_files:
   - billing.rules.yaml
 evaluation_interval: 1m
@@ -56,4 +56,52 @@ tests:
             exp_annotations: *pressure
       - alertname: CrabAgentWorkerPressure
         eval_time: 21m
+        exp_alerts: []
+
+  - name: missing write receipts stay scoped to the affected operation and release
+    input_series:
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="billing-test",crab_release="billing",pod="a",operation="branch"}'
+        values: '2 2 0 1+0x20'
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="billing-test",crab_release="billing",pod="b",operation="branch"}'
+        values: '0 0 0 1+0x20'
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="billing-test",crab_release="billing",pod="b",operation="draft"}'
+        values: '0+0x3 1+0x19'
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="billing-test",crab_release="billing",pod="b",operation="reservation"}'
+        values: '0+0x3 1+0x19'
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="billing-test",crab_release="billing",pod="a",operation="settlement"}'
+        values: '0+0x3 1+0x19'
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="billing-test",crab_release="billing-canary",pod="billing-crab-server-c",operation="branch"}'
+        values: '0+1x23'
+      - series: 'crab_agent_unconfirmed_writes_total{namespace="other",crab_release="billing",pod="a",operation="reservation"}'
+        values: '0+1x23'
+    alert_rule_test:
+      - alertname: CrabAgentUnconfirmedPublication
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: CrabAgentUnconfirmedPublication
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {namespace: billing-test, release: billing, operation: branch, severity: warning}
+            exp_annotations: &branch
+              summary: Crab Agent publication needs confirmation
+              description: Check the original approval for the branch and draft receipts. Keep the same request ID and inspect the repository before retrying.
+          - exp_labels: {namespace: billing-test, release: billing, operation: draft, severity: warning}
+            exp_annotations: *branch
+      - alertname: CrabAgentUnconfirmedPublication
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: CrabAgentBudgetReconciliation
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: CrabAgentBudgetReconciliation
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {namespace: billing-test, release: billing, operation: reservation, severity: warning}
+            exp_annotations: &reservation
+              summary: Crab Agent budget needs reconciliation
+              description: Compare saved decisions with repository and organization debits and provider usage. Do not infer a charge or refund from this warning.
+          - exp_labels: {namespace: billing-test, release: billing, operation: settlement, severity: warning}
+            exp_annotations: *reservation
+      - alertname: CrabAgentBudgetReconciliation
+        eval_time: 20m
         exp_alerts: []
