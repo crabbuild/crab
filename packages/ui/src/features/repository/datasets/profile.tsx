@@ -1,3 +1,4 @@
+import { QualityReport } from "./quality";
 import { formatCount } from "@/lib/format";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -218,12 +219,14 @@ function ColumnDetails({
 }
 
 function ProfileView({
+  repositoryId,
   data,
   selected,
   columnHref,
   filterHref,
 }: {
   data: Ready;
+  repositoryId: string;
   selected: string | null;
   columnHref: (index: number) => string;
   filterHref: (name: string, kind: FilterKind) => string;
@@ -258,6 +261,11 @@ function ProfileView({
           </p>
         )}
       </header>
+      <QualityReport
+        data={data}
+        repositoryId={repositoryId}
+        columnHref={columnHref}
+      />
       {active ? (
         <div className="grid min-w-0 md:grid-cols-[minmax(14rem,19rem)_minmax(0,1fr)]">
           <nav
@@ -379,6 +387,7 @@ export function SplitProfile({
           data.config === config &&
           data.split === split ? (
           <ProfileView
+            repositoryId={repo.id}
             data={data}
             selected={selected}
             columnHref={columnHref}

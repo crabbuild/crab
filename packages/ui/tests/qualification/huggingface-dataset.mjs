@@ -76,6 +76,19 @@ try {
   ).toHaveCount(0);
   assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
 
+  await studio.getByRole("link", { name: "Profile", exact: true }).click();
+  await studio.getByRole("button", { name: "Quality report" }).click();
+  const reportDownload = page.waitForEvent("download");
+  await studio.getByRole("button", { name: "Download report" }).click();
+  const report = JSON.parse(
+    await readFile(await (await reportDownload).path(), "utf8"),
+  );
+  assert.equal(report.commit, revision);
+  assert.equal(report.split, "test");
+  assert.equal(report.rows, 2);
+  assert.equal(report.status, "No findings");
+  assert.equal(report.fields[0].name, "id");
+
   // Both compressed shards and their declared types must reach DuckDB.
   await page.goto("/alice/typed/datasets/other-labels");
   const prepare = studio.getByRole("button", {
