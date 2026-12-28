@@ -341,6 +341,21 @@ try {
       timeout: 30000,
     });
     if (fromIssue) {
+      await expect(
+        page.getByText(
+          "Edit skipped. The selected text appears more than once.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: /discarded\.md/ }),
+      ).toHaveCount(0);
+      const asset = page
+        .getByRole("heading", { name: /^Edit asset/ })
+        .locator("..");
+      await asset.getByText("Exact contents").click();
+      await expect(asset.locator("details pre").last()).toHaveText(
+        JSON.stringify("first\nrepaired\nlast\n"),
+      );
       await page.getByText("Issue text the model can read").click();
       await expect(
         page.getByRole("region", { name: "Selected issue" }),

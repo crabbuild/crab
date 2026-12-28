@@ -1,4 +1,4 @@
-//! Replacement bytes belong to an immutable decision or a private command
+//! Replacement bytes belong to an immutable decision or a private tool
 //! receipt. Only a matching edit or import observation advances the manifest.
 use super::{disclosure, tools::Tool, *};
 use crate::{
@@ -19,8 +19,56 @@ pub(super) struct Edit {
     // Use an explicit operation so omission can never be mistaken for deletion.
     delete: bool,
     text: String,
+    #[serde(default, deserialize_with = "literal")]
+    find: Option<String>,
     #[serde(skip)]
     imported_mode: Option<u32>,
+}
+
+// Only omission permits whole-file replacement. An explicit null is invalid.
+fn literal<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EditRefusal {
+    InvalidReplacement,
+    WorkspaceReadRequired,
+    StaleFile,
+    TextNotFound,
+    AmbiguousText,
+    InvalidOrOverlappingEdits,
+}
+
+impl Edit {
+    fn replacement(
+        &self,
+        reads: &BTreeMap<String, String>,
+    ) -> std::result::Result<String, EditRefusal> {
+        let Some(find) = &self.find else {
+            return Ok(self.text.clone());
+        };
+        if self.delete || find.is_empty() || find == &self.text {
+            return Err(EditRefusal::InvalidReplacement);
+        }
+        let original = reads
+            .get(&self.path)
+            .ok_or(EditRefusal::WorkspaceReadRequired)?;
+        if blake3::hash(original.as_bytes()).to_string() != self.expected {
+            return Err(EditRefusal::StaleFile);
+        }
+        let start = original.find(find).ok_or(EditRefusal::TextNotFound)?;
+        // Non-overlapping match iterators miss the second "aa" in "aaa".
+        if original.rfind(find) != Some(start) {
+            return Err(EditRefusal::AmbiguousText);
+        }
+        let mut text = original.clone();
+        text.replace_range(start..start + find.len(), &self.text);
+        Ok(text)
+    }
 }
 
 #[derive(Deserialize)]
@@ -73,6 +121,10 @@ pub(super) struct Workspace {
     // Capturing a command result alone must never change a review digest.
     #[serde(skip)]
     capture: Option<Capture>,
+    // Derived from the current revision's private observations. A read
+    // never changes the manifest digest or adds another stored file copy.
+    #[serde(skip)]
+    reads: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -258,7 +310,19 @@ impl Workspace {
             if id != call {
                 return Err(Error::Conflict);
             }
-            let receipt: Value = serde_json::from_str(result)?;
+            let mut receipt: Value = serde_json::from_str(result)?;
+            if name == "read_workspace" {
+                if let Some(Value::String(text)) = receipt.get_mut("text").map(Value::take) {
+                    let path = arguments["path"].as_str().ok_or(Error::Conflict)?;
+                    if receipt["revision"] != saved.revision
+                        || receipt["version"] != blake3::hash(text.as_bytes()).to_string()
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    saved.reads.insert(path.into(), text);
+                }
+                continue;
+            }
             if name == "run_command" {
                 saved.capture = None;
                 if files.is_some() || receipt.get("capture").is_some() {
@@ -290,9 +354,7 @@ impl Workspace {
                 Some(Tool::EditFiles { revision, edits }) if revision == saved.revision => {
                     let bases: BTreeMap<String, Base> =
                         serde_json::from_value(receipt["bases"].clone())?;
-                    if !saved.apply(&edits, &bases) {
-                        return Err(Error::Conflict);
-                    }
+                    saved = saved.apply(&edits, &bases).map_err(|_| Error::Conflict)?;
                 }
                 Some(Tool::ProposeChanges(proposal)) if proposal.revision == saved.revision => {
                     saved.proposal = Some(proposal)
@@ -333,6 +395,7 @@ impl Workspace {
                     path: file.path,
                     expected: file.expected,
                     text: generated.text.clone(),
+                    find: None,
                     delete: false,
                     imported_mode: Some(generated.mode),
                 })
@@ -341,21 +404,28 @@ impl Workspace {
         Some(Tool::EditFiles { revision, edits })
     }
 
-    fn apply(&mut self, edits: &[Edit], bases: &BTreeMap<String, Base>) -> bool {
+    // Consume the draft so a refused batch cannot leak partial mutations
+    // to a later tool or a reconstructed review.
+    fn apply(
+        mut self,
+        edits: &[Edit],
+        bases: &BTreeMap<String, Base>,
+    ) -> std::result::Result<Self, EditRefusal> {
         if edits.is_empty() || edits.len() > 8 || edits.len() != bases.len() {
-            return false;
+            return Err(EditRefusal::InvalidOrOverlappingEdits);
         }
         for edit in edits {
-            let Some(base) = bases.get(&edit.path) else {
-                return false;
-            };
+            let base = bases
+                .get(&edit.path)
+                .ok_or(EditRefusal::InvalidOrOverlappingEdits)?;
+            let text = edit.replacement(&self.reads)?;
             if !supported(&edit.path)
                 || edit.imported_mode.is_some_and(|mode| mode != base.mode)
                 || base.encoded_bytes > 64 * 1024
-                || !ordinary(&edit.text)
-                || (edit.delete && !edit.text.is_empty())
+                || !ordinary(&text)
+                || (edit.delete && !text.is_empty())
             {
-                return false;
+                return Err(EditRefusal::InvalidOrOverlappingEdits);
             }
             if edit.delete && base.oid.is_none() {
                 self.files.remove(&edit.path);
@@ -364,7 +434,7 @@ impl Workspace {
                     edit.path.clone(),
                     File {
                         base: base.clone(),
-                        text: (!edit.delete).then(|| edit.text.clone()),
+                        text: (!edit.delete).then_some(text),
                     },
                 );
             }
@@ -375,18 +445,19 @@ impl Workspace {
                     .any(|(i, _)| self.files.contains_key(&path[..i]))
             })
         {
-            return false;
+            return Err(EditRefusal::InvalidOrOverlappingEdits);
         }
         // Keep the entire before/after review on one 32 KiB page. Account for
         // JSON escaping and reserve space for file headers and the proposal.
         let originals: usize = self.files.values().map(|f| f.base.encoded_bytes).sum();
         if serde_json::to_vec(&self.files).map_or(true, |v| v.len() + originals > 24 * 1024) {
-            return false;
+            return Err(EditRefusal::InvalidOrOverlappingEdits);
         }
         self.revision += 1;
+        self.reads.clear();
         self.proposal = None;
         self.capture = None;
-        true
+        Ok(self)
     }
 
     pub async fn run(
@@ -468,9 +539,10 @@ impl Workspace {
                     }
                     bases.insert(edit.path.clone(), file.base);
                 }
-                if !self.apply(edits, &bases) {
-                    return Ok(refused("invalid_or_overlapping_edits"));
-                }
+                self = match self.apply(edits, &bases) {
+                    Ok(updated) => updated,
+                    Err(reason) => return Ok(json!({"revision":revision,"omitted":reason})),
+                };
             }
             Tool::ProposeChanges(proposal) => {
                 if proposal.revision != revision || self.files.is_empty() {

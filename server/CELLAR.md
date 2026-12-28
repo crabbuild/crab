@@ -1361,10 +1361,12 @@ python crates/crab-server/tests/qualify_agent_restore.py \
 1. The regular binary starts with a non-worker executable, then with the
    local Node installation. Verify Git access throughout and the Agents
    tab only on the healthy installation. The test peer takes over before
-   any model request. Pi edits a private file and asks the author to
-   choose. The trial drains
-   admission and restores a stopped root. Expect the original history,
-   usage, deadline, source pin and edit to survive. The read, edit and
+   any model request. Pi reads a file larger than the 4 KiB argument
+   limit and replaces one passage using `find` in `edit_files`. Expect the
+   prompt and workspace read on separate sealed pages. Pi asks the
+   author to choose. The trial drains admission and restores a stopped
+   root. Expect the original history, usage, deadline, source pin and
+   edit to survive. The read, edit and
    clarification cost three tool attempts. Another writer must receive
    404 for the transcript and changes.
 2. [Chromium](tests/agent_develop.mjs) answers the question and approves
@@ -1387,6 +1389,9 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    Check the [profile digest](src/api/agents/profile.rs) inputs first.
    Even a formatting change to a file included in the digest changes
    the profile. Replaying the original submission then returns 409.
+   Both peers must support `find` in `edit_files`. Before deploying this
+   change over a pilot without it, [drain the pilot](#drain-the-agent-pilot)
+   and retire existing Ask and Develop sessions on the old build.
 2. Repeat the [waiting conversation](#restore-a-waiting-develop-conversation)
    with `--upgrade-from-peer "$PREVIOUS_PEER"` and the new
    `--develop-peer "$TEST_PEER"`. The earlier build runs until every

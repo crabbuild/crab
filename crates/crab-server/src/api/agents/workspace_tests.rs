@@ -51,7 +51,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         result: page.to_string(),
         files,
     });
-    let mut saved = Workspace::load(&log).unwrap();
+    let saved = Workspace::load(&log).unwrap();
     assert_eq!(
         saved.digest().unwrap(),
         Workspace::default().digest().unwrap()
@@ -77,9 +77,9 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
             encoded_bytes: 4,
         },
     )]);
-    assert!(!saved.apply(&edits, &bases));
+    assert!(saved.clone().apply(&edits, &bases).is_err());
     bases.get_mut("a").unwrap().mode = 0o100644;
-    assert!(saved.apply(&edits, &bases));
+    let saved = saved.apply(&edits, &bases).unwrap();
     assert_eq!(saved.files.len(), 1);
     assert_eq!(saved.files["a"].text.as_deref(), Some("first"));
     assert!(saved.resolve(import(&page["capture"])).is_none());
@@ -120,4 +120,113 @@ fn insufficient_journal_space_withholds_the_entire_capture() {
     )
     .unwrap();
     assert_eq!(page, json!({"omitted":"capture_limit"}));
+}
+
+fn replace(original: &str, find: &str, text: &str) -> Edit {
+    serde_json::from_value(json!({
+        "path":"a", "expected":blake3::hash(original.as_bytes()).to_string(),
+        "delete":false,"find":find,"text":text
+    }))
+    .unwrap()
+}
+
+#[test]
+fn replacement_requires_one_exact_match_and_preserves_surrounding_bytes() {
+    let original = "αaaaβ\r\nα";
+    let reads = BTreeMap::from([("a".into(), original.into())]);
+    for (find, text, refusal) in [
+        ("α", "b", EditRefusal::AmbiguousText),
+        ("aa", "b", EditRefusal::AmbiguousText),
+        ("β\n", "b", EditRefusal::TextNotFound),
+        ("", "b", EditRefusal::InvalidReplacement),
+        ("β", "β", EditRefusal::InvalidReplacement),
+    ] {
+        assert_eq!(
+            replace(original, find, text).replacement(&reads),
+            Err(refusal)
+        );
+    }
+    let mut edit = replace(original, "aaa", "");
+    assert_eq!(edit.replacement(&reads).unwrap(), "αβ\r\nα");
+    edit.delete = true;
+    assert_eq!(
+        edit.replacement(&reads),
+        Err(EditRefusal::InvalidReplacement)
+    );
+    for find in [Value::Null, json!(123)] {
+        assert!(
+            serde_json::from_value::<Edit>(json!({
+                "path":"a","expected":"absent","delete":false,"find":find,"text":"whole"
+            }))
+            .is_err()
+        );
+    }
+}
+
+fn base() -> BTreeMap<String, Base> {
+    BTreeMap::from([(
+        "a".into(),
+        Base {
+            oid: None,
+            mode: 0o100644,
+            encoded_bytes: 4,
+        },
+    )])
+}
+
+#[test]
+fn replacement_rechecks_the_expanded_file() {
+    for (original, replacement) in [
+        ("x".repeat(8191) + "!", "!!"),
+        ("password=!".into(), "example-only"),
+    ] {
+        let edit = replace(&original, "!", replacement);
+        let mut saved = Workspace::default();
+        saved.reads.insert("a".into(), original);
+        assert!(matches!(
+            saved.apply(&[edit], &base()),
+            Err(EditRefusal::InvalidOrOverlappingEdits)
+        ));
+    }
+}
+
+#[test]
+fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
+    let mut log = journal();
+    let mut edit = replace("old", "old", "new");
+    log.records.push(Record::Decision {
+        part: Part::ToolCall {
+            id: "read".into(),
+            name: "read_workspace".into(),
+            arguments: json!({"path":"a"}),
+        },
+        usage: Default::default(),
+    });
+    log.records.push(Record::Observation {
+        id: "read".into(),
+        result: json!({"revision":0,"text":"old","version":edit.expected}).to_string(),
+        files: None,
+    });
+    let saved = Workspace::load(&log).unwrap();
+    assert_eq!(
+        saved.digest().unwrap(),
+        Workspace::default().digest().unwrap()
+    );
+    assert_eq!(
+        replace("wrong", "old", "new").replacement(&saved.reads),
+        Err(EditRefusal::StaleFile)
+    );
+    edit.path = "b".into();
+    assert_eq!(
+        edit.replacement(&saved.reads),
+        Err(EditRefusal::WorkspaceReadRequired)
+    );
+    edit.path = "a".into();
+    let changed = saved.apply(&[edit], &base()).unwrap();
+    assert_eq!(changed.files["a"].text.as_deref(), Some("new"));
+    assert!(changed.reads.is_empty());
+    if let Record::Observation { result, .. } = &mut log.records[1] {
+        *result = result.replace("old", "tampered");
+    }
+    assert!(Workspace::load(&log).is_err());
 }

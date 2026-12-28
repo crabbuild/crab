@@ -69,7 +69,14 @@ pub(super) fn schemas(source: &Source, commands: bool) -> Vec<Value> {
         tools.extend([
             schema("list_files","List ordinary paths. Empty directory means root.",json!({"directory":string}),json!(["directory"])),
             schema("read_workspace","Read an editable text file and its version. Missing files have version absent.",json!({"path":string}),json!(["path"])),
-            schema("edit_files","Atomically replace ordinary files. Pass the current version as expected. Delete only with delete=true and empty text.",json!({"revision":version,"edits":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"properties":{"path":string,"expected":string,"text":string,"delete":{"type":"boolean"}},"required":["path","expected","text","delete"]}}}),json!(["revision","edits"])),
+            schema("edit_files",
+                "Atomic edits, one per path. Use expected from read_workspace. To change part of a file, read it at this revision, set find to an exact unique substring, text to its replacement and delete=false. Omit find to replace the whole file. To delete a file omit find, set delete=true and text empty.",
+                json!({"revision":version,"edits":{"type":"array","minItems":1,"maxItems":8,
+                    "items":{"type":"object","additionalProperties":false,
+                        "properties":{"path":string,"expected":string,"text":string,"delete":{"type":"boolean"},
+                            "find":{"type":"string","minLength":1}},
+                        "required":["path","expected","text","delete"]}}}),
+                json!(["revision","edits"])),
             schema("propose_changes","Propose a commit and draft pull request for human review.",json!({"revision":version,"message":string,"title":string,"body":string}),json!(["revision","message","title","body"])),
         ]);
     }

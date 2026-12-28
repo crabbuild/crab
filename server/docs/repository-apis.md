@@ -674,12 +674,26 @@ Crab keeps the original file-command and draft submission IDs. A confirmed
 draft rejection releases the publication hold so the author can delete the
 conversation. Neither deletion nor recovery rewrites the published branch.
 
+To change part of a file, ask Develop to replace a unique passage. After
+`read_workspace`, Pi can use `edit_files` with the same path, revision and
+file version. It sets `find` to the exact passage, `text` to its replacement
+and `delete` to false. An empty replacement removes only the passage.
+Omitting `find` keeps whole-file edits, creation and deletion available.
+
+Crab refuses the entire batch if the passage is empty, unchanged, missing
+or matches more than once, including overlapping matches. **Tool activity**
+shows the reason. After a successful edit, Pi must read the new revision
+before another partial replacement. Expand **Exact contents** to verify
+line endings and surrounding text before approval.
+
 The pilot limits ordinary UTF-8 files to 8 KiB each, eight operations per
 edit and 24 changed files. The encoded manifest and original text share
 a 24 KiB limit so the full review fits one 32 KiB page. The 4 KiB model
-argument limit and shared inline history budget can bind first. Secret paths, workflow and policy files,
-pointers, symlinks and submodules are excluded. Each acknowledged edit
-records the manifest digest against immutable decision bytes. Review reads
+argument limit applies to the request. File and review limits apply to
+the complete result. Shared history limits can bind first. Secret paths,
+workflow and policy files, pointers, symlinks and submodules are excluded.
+Each acknowledged edit records the manifest digest against immutable
+decisions and private tool results. Review reads
 the retained tree again and checks original blob IDs and modes. Expiry
 retires the hidden root independently of the published branch.
 

@@ -24,7 +24,7 @@ import tomllib
 from urllib.parse import urlsplit
 import uuid
 
-from agent_develop import CASE, HISTORY, checkpoint, develop_peer
+from agent_develop import BEFORE, CASE, HISTORY, checkpoint, develop_peer
 from project_root_backup import copy_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crab/scripts/e2e"))
@@ -152,14 +152,14 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
         git("add", "packages")
         note = f"packages/{folders - 1}/note.txt"
 
-    def publish(line):
-        (writer / note).write_text("Release notes\n" + line + "\n")
+    def publish(contents):
+        (writer / note).write_text(contents)
         git("add", note)
         git("commit", "-m", "Change the release note")
         git("push", "origin", "main")
         return git("rev-parse", "HEAD")
 
-    head = publish("Blue before maintenance")
+    head = publish(BEFORE if model else "Release notes\nBlue before maintenance\n")
     configs = [root / "server.toml", *sorted(root.glob("node-*.toml"))]
     assert len(configs) == nodes
     durability = "fleet" if nodes > 1 else "object"
@@ -321,7 +321,7 @@ repository_spend_microusd = 2000
         detail = dict(detail, tool_calls=1)
 
         # Make a read of the current tip observably wrong after restoration.
-        moved = publish("Green after maintenance")
+        moved = publish("Release notes\nGreen after maintenance\n")
         assert moved != head
     drain = dict(repository=repo, owner_epoch=identity["owner_epoch"],
                  version=identity["admission"]["version"], draining=True)
@@ -435,11 +435,14 @@ repository_spend_microusd = 2000
                                    *args, "--bucket", bucket], cwd=root, env=env, capture_output=True,
                                   check=True, timeout=30).stdout
 
-        # Read through the destination-only endpoint. Transcript replay above
-        # already verified the authenticated page and its original contents.
-        inspect("get-object", "--key", page_key, "page.bin")
-        sealed = (root / "page.bin").read_bytes()
-        assert len(sealed) > len(HISTORY) and b"Private restore history" not in sealed
+        # Replay above authenticated both pages. Inspect the stored copies
+        # through the destination-only endpoint for plaintext disclosure.
+        page_prefix = page_key.removesuffix("0")
+        for start, contents, marker in [(0, HISTORY, b"Private restore history"),
+                                        (1, BEFORE, b"Blue before maintenance")]:
+            inspect("get-object", "--key", page_prefix + str(start), "page.bin")
+            sealed = (root / "page.bin").read_bytes()
+            assert len(sealed) > len(contents.encode()) and marker not in sealed
     else:
         assert read("restored_read") == page
     recovery = time.monotonic() - stopped
@@ -521,7 +524,7 @@ repository_spend_microusd = 2000
                 break
             assert time.monotonic() < deadline, state
             time.sleep(0.5)
-        pages = json.loads(inspect("list-objects-v2", "--prefix", page_key[:-1]))
+        pages = json.loads(inspect("list-objects-v2", "--prefix", page_prefix))
         assert not pages.get("Contents")
         assert state["open_reservations_microusd"] == 0
         assert state["debited_microusd"] == (243 if crash else 10)

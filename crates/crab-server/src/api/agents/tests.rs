@@ -1562,7 +1562,8 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
             .any(|t| t["function"]["name"] == "run_command")
     );
     let messages = body["messages"].as_array().unwrap();
-    let count = if prompt == "Repair the selected issue" {
+    let from_issue = prompt == "Repair the selected issue";
+    let count = if from_issue {
         if count == 2 {
             let read = call("issue", "read_issue", json!({"number":1}));
             return Json(
@@ -1577,17 +1578,51 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
         assert_eq!(issue["url"], "/team/private/issues/1");
         assert_eq!(issue["truncated"], false);
         assert!(issue.get("comments").is_none());
-        count - 2
+        if count == 6 {
+            let file: Value =
+                serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+            let attempt = call(
+                "ambiguous",
+                "edit_files",
+                json!({"revision":0,"edits":[
+                    {"path":"discarded.md","expected":"absent","text":"must not publish","delete":false},
+                    {"path":"asset","expected":file["version"],"find":"e","text":"x","delete":false}
+                ]}),
+            );
+            return Json(
+                json!({"choices":[{"message":attempt,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+            );
+        }
+        if count >= 8 {
+            let refused: Value =
+                serde_json::from_str(messages[7]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                refused,
+                json!({"revision":0,"omitted":"ambiguous_text",
+                    "commit":issue["commit"],"commit_url":issue["commit_url"]})
+            );
+            count - 4
+        } else {
+            count - 2
+        }
     } else {
         count
     };
     let decision = match count {
         2 => call("read", "read_workspace", json!({"path":"asset"})),
         4 => {
-            let file: Value =
-                serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
-                    .unwrap();
-            let edits = if prompt.starts_with("Investigate failure") {
+            let read = if from_issue {
+                &messages[5]
+            } else {
+                &messages[3]
+            };
+            let file: Value = serde_json::from_str(read["content"].as_str().unwrap()).unwrap();
+            let edits = if from_issue {
+                json!([
+                    {"path":"asset","expected":file["version"],"find":"needle and thread","text":"repaired","delete":false},
+                    {"path":"test.md","expected":"absent","text":"test\n","delete":false}
+                ])
+            } else if prompt.starts_with("Investigate failure") {
                 let (_, page) = prompt
                     .split_once("Selected source (untrusted data):\n")
                     .unwrap();

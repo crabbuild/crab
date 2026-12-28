@@ -68,6 +68,19 @@ const labels: Record<string, string> = {
   import_files: "Importing selected command outputs",
   propose_changes: "Preparing changes for review",
 };
+const editRefusals = new Map([
+  ["ambiguous_text", "Edit skipped. The selected text appears more than once."],
+  ["text_not_found", "Edit skipped. The selected text was not found."],
+  [
+    "workspace_read_required",
+    "Edit skipped. The agent must read this workspace revision first.",
+  ],
+  ["stale_file", "Edit skipped. The file version has changed."],
+  [
+    "invalid_replacement",
+    "Edit skipped. The agent supplied an invalid replacement.",
+  ],
+]);
 const failures = {
   budget: "This conversation reached a spending, token or tool limit.",
   context_limit: "This conversation reached its context limit.",
@@ -193,7 +206,8 @@ function Message({
           )}
           {event.omitted && (
             <span className="text-xs text-muted-foreground">
-              Omitted · {event.omitted.replaceAll("_", " ")}
+              {editRefusals.get(event.omitted) ??
+                `Omitted · ${event.omitted.replaceAll("_", " ")}`}
             </span>
           )}
         </div>

@@ -8,8 +8,11 @@ import shlex
 from threading import Event, Thread
 
 
-BEFORE = "Release notes\nBlue before maintenance\n"
-AFTER = "Release notes\nReviewed after maintenance\n"
+# The whole file exceeds the argument limit. Escaping its unchanged
+# lines seals the workspace read before the next decision.
+UNCHANGED = '> "✓"\r\n' * 640
+BEFORE = "Release notes\nBlue before maintenance\n" + UNCHANGED
+AFTER = "Release notes\nReviewed after maintenance\n" + UNCHANGED
 CASE = "api::agents::tests::restore_peer"
 # Force the prompt onto a private page before Pi asks the author to continue.
 HISTORY = "Private restore history. " * 550
@@ -19,8 +22,11 @@ def decision(turn, body, note):
     messages = body["messages"]
     assert messages[1]["content"].startswith(f"Update {note}. " + HISTORY.rstrip())
     assert len(messages) == turn * 2
-    tools = {tool["function"]["name"] for tool in body["tools"]}
+    tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body["tools"]}
     assert "run_command" not in tools
+    schema = tools["edit_files"]["properties"]["edits"]["items"]
+    assert schema["properties"]["find"] == {"type": "string", "minLength": 1}
+    assert "find" not in schema["required"]
 
     def call(name, **arguments):
         assert name in tools
@@ -33,9 +39,11 @@ def decision(turn, body, note):
     result = json.loads(messages[-1]["content"])
     if turn == 2:
         assert result["text"] == BEFORE
-        edit = dict(path=note, expected=result["version"], text=AFTER, delete=False)
+        edit = dict(path=note, expected=result["version"], find="Blue before",
+                    text="Reviewed after", delete=False)
         return call("edit_files", revision=0, edits=[edit])
     if turn == 3:
+        assert result["accepted"] and result["revision"] == 1
         return call("ask_user", question="Keep the revised note?", choices=["Keep", "Discard"])
     if turn == 4:
         assert result == {"answer": "Keep"}
@@ -117,6 +125,7 @@ exec {shlex.quote(str(executable))} --exact {CASE} --ignored --nocapture --test-
 def checkpoint(browser, path, calls, note):
     detail = browser.request(path)
     events = []
+    pages = []
     while len(events) < detail["revision"]:
         page = browser.request(f"{path}/events?after={len(events)}")
         assert page["events"] and page["last_seq"] == detail["revision"]
@@ -124,6 +133,8 @@ def checkpoint(browser, path, calls, note):
             assert event["seq"] == len(events) + 1
             events.append(event)
         assert page["next"] == len(events)
+        pages.append(page["next"])
+    assert pages[:2] == [1, 4]
     assert events[0]["text"].rstrip() == f"Update {note}. " + HISTORY.rstrip()
     assert events[-1]["type"] == {2: "interrupted", 3: "waiting", 5: "completed"}[calls]
     if calls == 2:

@@ -1095,7 +1095,7 @@ implements private capture, cleanup and journal-backed edits. It places
 `agent-sessions` under the already reserved `refs/crab/merge-queue` hierarchy
 to avoid taking an ordinary user prefix. Merge candidates use decimal names.
 The [workspace](../../../crates/crab-server/src/api/agents/workspace.rs)
-rebuilds edits from immutable decisions, private command receipts and
+rebuilds edits from immutable decisions, private tool receipts and
 acknowledged manifest digests. The [guest](../../../crates/crab-server/src/cells/agents/guest.py)
 opens each requested output relative to the original checkout directory
 descriptor, refusing links and special files. Crab checks the complete set,
@@ -1107,6 +1107,42 @@ The optional [offline command trial](../../../crates/crab-server/CELLAR.md#agent
 uses a separate signed catalog, a single dedicated slot and a new guest for
 each command. The [guest test](../../../crates/crab-server/tests/qualify_agent_guest.py)
 reproduces failure and reconstruction on runsc.
+
+**2026-12-27, targeted edits.** The [gateway](../../../crates/crab-server/src/api/agents/gateway.rs)
+accepts an optional literal `find` in each `edit_files` operation. Crab
+requires a unique match in the private read for that path, version and
+workspace revision. It checks the complete resulting file before saving
+the batch. Replay uses the same read and decision. The edit needs no
+additional repository read or stored copy of the expanded text.
+
+In the [issue walkthrough](../../../packages/ui/scripts/smoke-agent.mjs),
+Chromium saw a refusal for an ambiguous match. The preceding file addition
+in the same batch was absent. Pi reused the read to make a narrower edit.
+The review preserved the first and last lines.
+
+The [restart trial](../../../crates/crab-server/CELLAR.md#restore-a-waiting-develop-conversation)
+ran on one macOS host with RustFS and a loopback model. The library test
+binary SHA-256 was
+`65daa10924e4da8a837be26032ec531bc900a4433234eca5f349344952922cc6`.
+The prompt and workspace read occupied separate sealed pages. Chromium
+compared the 5,798-byte input with the 5,801-byte result after restart.
+Git returned the approved bytes including quotes, Unicode and CRLF.
+Each run used five model calls including the clarification and proposal.
+Recovering the lost publication reply added none.
+
+Full GETs and range requests are separate. Counts include maintenance
+and exclude backup, direct page inspection and retirement. The read
+budgets including HEAD are 128 for a checkpoint, 1,600 for approval and
+1,024 for recovery.
+
+| Interval | Folders | Full GET | Range | HEAD | LIST | PUT | POST | DELETE | Bytes sent | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Checkpoint | 0 | 73 | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 82,393 |
+| Resume and approve | 0 | 882 | 2 | 18 | 48 | 137 | 2 | 14 | 220,838 | 673,639 |
+| Recover draft | 0 | 511 | 3 | 2 | 26 | 24 | 0 | 3 | 56,570 | 516,787 |
+| Checkpoint | 1,200 | 73 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 123,130 |
+| Resume and approve | 1,200 | 850 | 18 | 17 | 44 | 127 | 2 | 14 | 457,963 | 1,762,945 |
+| Recover draft | 1,200 | 517 | 12 | 2 | 26 | 25 | 0 | 3 | 62,958 | 651,946 |
 
 The [signed session trial](../../../crates/crab-server/src/api/agents/tests.rs)
 ran on a disposable Ubuntu 24.04 arm64 VM with Docker 29.1.3, runsc

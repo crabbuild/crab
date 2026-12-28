@@ -70,6 +70,13 @@ try {
     await expect(
       page.getByText("Revise the release note", { exact: true }),
     ).toBeVisible();
+    const contents = page.getByText("Exact contents", { exact: true });
+    await contents.click();
+    const [before, after] = (
+      await contents.locator("..").locator("pre").allTextContents()
+    ).map((value) => JSON.parse(value));
+    expect(Buffer.byteLength(before)).toBeGreaterThan(4096);
+    expect(after).toBe(before.replace("Blue before", "Reviewed after"));
     const publish = page.getByRole("button", {
       name: "Publish branch and open draft PR",
     });
