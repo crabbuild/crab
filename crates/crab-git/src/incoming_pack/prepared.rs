@@ -206,10 +206,11 @@ impl PreparedPack {
 impl IncomingPack {
     /// Prepares self-contained artifacts without Git, an object database or storage writes.
     ///
-    /// Empty quarantines return `None`. Each unique object of a small pack, including
-    /// thin bases, becomes a full zlib entry in OID order; this trades delta compression
-    /// for independent readability. A large received pack keeps its entries, and missing
-    /// thin bases follow them in full. `max_pack_bytes` bounds the output, not the input.
+    /// Returns `None` if there is nothing to store. Each object that the client of a small
+    /// pack sent becomes a full zlib entry in OID order; this trades delta compression for
+    /// independent readability, and leaves out the bases that the repository supplied.
+    /// A large received pack keeps its entries, and missing thin bases follow them in
+    /// full. `max_pack_bytes` bounds the output, not the input.
     /// Use a blocking worker and an existing temporary volume directory. Peak
     /// additional disk is two bounded packs; the sidecars stay in memory. Indexing
     /// uses one worker and allocations bounded by quarantine's object count and
@@ -298,11 +299,10 @@ impl IncomingPack {
         max_delta_object_bytes: usize,
     ) -> Result<Option<PreparedPack>> {
         check(cancelled)?;
-        if self.objects.is_empty() {
+        let object_count = self.stored_count()?;
+        if object_count == 0 {
             return Ok(None);
         }
-        let object_count = u32::try_from(self.objects.len())
-            .map_err(|_| PreparePackError::Mismatch("object count"))?;
         let directory = self
             .directory
             .space()
@@ -361,7 +361,7 @@ impl IncomingPack {
         if !index_entries
             .iter()
             .map(|entry| &entry.oid)
-            .eq(self.objects.keys())
+            .eq(self.stored())
         {
             return Err(PreparePackError::Mismatch("indexed object identities"));
         }
@@ -528,11 +528,23 @@ impl IncomingPack {
         })
     }
 
+    /// The IDs of the objects that a prepared pack holds.
+    ///
+    /// The repository has the bases that it supplied. Only the deltas of a kept pack
+    /// need another copy of them.
+    fn stored(&self) -> impl Iterator<Item = &ObjectId> {
+        let is_kept = matches!(self.decoded, Decoded::Kept(_));
+        let stored = self.objects.iter();
+        stored.filter_map(move |(oid, object)| (is_kept || !object.base).then_some(oid))
+    }
+
+    fn stored_count(&self) -> Result<u32> {
+        u32::try_from(self.stored().count()).map_err(|_| PreparePackError::Mismatch("object count"))
+    }
+
     fn pack_header(&self) -> Result<Vec<u8>> {
-        let count = u32::try_from(self.objects.len())
-            .map_err(|_| PreparePackError::Mismatch("object count"))?;
         let mut header = b"PACK\0\0\0\x02".to_vec();
-        header.extend_from_slice(&count.to_be_bytes());
+        header.extend_from_slice(&self.stored_count()?.to_be_bytes());
         Ok(header)
     }
 
@@ -573,6 +585,9 @@ impl IncomingPack {
                 .objects
                 .get(&oid)
                 .ok_or(PreparePackError::Mismatch("ordered object disappeared"))?;
+            if object.base {
+                continue;
+            }
             let entry_offset = size;
             let delta = prepare_delta(
                 &mut decoded,

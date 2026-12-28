@@ -673,7 +673,7 @@ The publisher must recheck the same base while holding writer authority. A graph
 
 | Decoded objects | Stored pack | Reason |
 | --- | --- | --- |
-| Up to 1 MiB together | Every object in full, sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
+| Up to 1 MiB together | Every object that the client sent, in full and sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
 | More | The client's pack, byte for byte | Its deltas keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. |
 
 A kept pack must still be independent. If the client left out delta bases that the
@@ -691,8 +691,9 @@ Preparation then creates:
 - Crab object-kind sidecar
 - Git pack identity, Blake3 body identity, size, and object count
 
-The indexed OID set must equal the quarantined OID set. Preparation writes the
-version 2 index after normalized validation and verifies it through the locator.
+The index must name every quarantined object, except for bases that the repository
+supplied and the stored form does not need. Preparation writes the version 2 index
+after normalized validation and verifies it through the locator.
 
 An empty deletion-only request needs no pack. Partial output and sidecars remain private and disappear with their temporary owner.
 

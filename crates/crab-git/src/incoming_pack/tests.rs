@@ -722,6 +722,8 @@ fn native_git_full_and_thin_packs_reconstruct_byte_identical_objects() {
         } else {
             assert_eq!(lookups, 0);
         }
+        let bases = accepted.objects().filter(|object| object.base).count();
+        assert_eq!(bases, lookups);
         let listed = git(&source, &["rev-list", "--objects", "HEAD"], b"");
         for line in String::from_utf8(listed).unwrap().lines() {
             let oid = ObjectId::from_hex(line.split(' ').next().unwrap().as_bytes()).unwrap();
@@ -761,10 +763,14 @@ fn verify_prepared_artifacts_with_native_git(
     prepared: &PreparedPack,
     temp: &Path,
 ) -> Vec<u8> {
+    // Only the deltas of a kept pack need the bases that the repository supplied.
+    let is_kept = matches!(accepted.decoded, Decoded::Kept(_));
+    let stored = accepted.objects().filter(|object| is_kept || !object.base);
+    let stored = stored.collect::<Vec<_>>();
     let bytes = prepared.body().read().unwrap();
     assert_eq!(prepared.content_hash(), blake3::hash(&bytes));
     assert_eq!(prepared.size(), bytes.len() as u64);
-    assert_eq!(prepared.object_count() as usize, accepted.objects().count());
+    assert_eq!(prepared.object_count() as usize, stored.len());
     assert_eq!(prepared.git_sha1().as_bytes(), &bytes[bytes.len() - 20..]);
 
     // Native Git sees only the new self-contained pack, with no alternates or
@@ -780,11 +786,8 @@ fn verify_prepared_artifacts_with_native_git(
     .unwrap();
     let mut kinds = crate::decode_pack_kind_metadata(prepared.kinds(), locations).unwrap();
     kinds.sort_unstable_by_key(|(oid, _)| *oid);
-    let expected = accepted
-        .objects()
-        .map(|o| (o.oid, o.kind))
-        .collect::<Vec<_>>();
-    assert_eq!(kinds, expected);
+    let expected = stored.iter().map(|object| (object.oid, object.kind));
+    assert_eq!(kinds, expected.collect::<Vec<_>>());
     let verification = git(
         client.path(),
         &[
@@ -807,7 +810,7 @@ fn verify_prepared_artifacts_with_native_git(
         b"",
     );
     assert_eq!(&std::fs::read(oracle).unwrap(), prepared.index());
-    for object in accepted.objects() {
+    for object in stored {
         let bytes = git(
             client.path(),
             &[
@@ -1393,6 +1396,44 @@ fn prepared_artifacts_are_deterministic_and_empty_packs_need_no_artifacts() {
     )
     .unwrap();
     assert!(empty.prepare(temp.path(), 0, &flag).unwrap().is_none());
+}
+
+#[test]
+fn a_small_thin_push_stores_only_what_the_repository_lacks() {
+    use std::sync::atomic::AtomicBool;
+    let temp = tempfile::tempdir().unwrap();
+    let base_id = object_id(Kind::Blob, b"abc");
+    let prepare = |program: Vec<u8>| {
+        let accepted = quarantine(
+            Cursor::new(pack(&[(Header::RefDelta { base_id }, program)])),
+            &ScratchSpace::new(temp.path(), limits()),
+            limits(),
+            || false,
+            |_| {
+                let data = b"abc".to_vec();
+                let kind = Kind::Blob;
+                Ok(Some(BaseObject { kind, data }))
+            },
+        )
+        .unwrap();
+        accepted
+            .prepare(temp.path(), 1024, &AtomicBool::new(false))
+            .unwrap()
+    };
+    let alone = quarantine(
+        Cursor::new(pack(&[(Header::Blob, b"abcd".to_vec())])),
+        &ScratchSpace::new(temp.path(), limits()),
+        limits(),
+        || false,
+        no_base,
+    )
+    .unwrap();
+    let alone = alone.prepare(temp.path(), 1024, &AtomicBool::new(false));
+    let thin = prepare(append(b"abc", b'd')).unwrap();
+    assert_eq!(thin.content_hash(), alone.unwrap().unwrap().content_hash());
+
+    // A delta that builds its own base adds nothing.
+    assert!(prepare(rewrite(b"abc", b"abc")).is_none());
 }
 
 #[test]

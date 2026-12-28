@@ -83,9 +83,9 @@ OFS/REF deltas retain the same Git format, identity checks, and output byte limi
 ### Keep the client's pack for a large push
 
 Up to 1 MiB of decoded objects is stored as full entries, so any of them is one
-read away. A larger push keeps the client's pack byte for byte, because its deltas
-hold a long history in a tenth of the room. Bases that a thin pack left out are
-appended in full.
+read away. The bases that the repository supplied are not among them. A larger push
+keeps the client's pack byte for byte, because its deltas hold a long history in a
+tenth of the room. Bases that a thin pack left out are appended in full.
 
 Other packs and readers have to work with a kept pack. If one breaks a rule,
 quarantine stores all of its objects and preparation writes a new pack from them:
