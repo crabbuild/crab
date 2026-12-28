@@ -927,6 +927,7 @@ disable new use. Keep the signed sandbox executor separate from CI.
 | [Ask about changes](docs/repository-apis.md#attach-a-source) | [Chromium and Pi](../../crab/docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews), 98 changed paths and 2,400 unchanged files, base movement during preview rejected | Representative production repositories and fleet load |
 | [Investigate failure](../../crab/docs/architecture/crab-agent.md#phase-3--reviewed-publication-and-issue-implementation) | Chromium, rendered Actions log, wrong merge rejected, separate repair and recheck | Live provider and fleet contention |
 | [Run commands](#agent-command-qualification) | Linux ARM64, signed offline image, one slot, synthetic repository | Non-root installation, concurrent CI, runner host failure |
+| [Check out Crab](#check-the-committed-crab-tree) | Server pack, 128 MiB refusal and 512 MiB offline checkout with Python tests on Linux ARM64 | Full Rust and UI build through signed dispatch |
 | [Worker installation](#install-the-agent-worker-offline) | Signed fixtures, offline install, non-root Pi check and side-by-side restore on Debian 13 ARM64 | Approved release and coordinated server upgrade |
 | [Source preview restore](#restore-a-private-source-preview) | Versioned RustFS root, cold caches, two writers, one process with object durability and three with fleet durability on macOS ARM64 | Independent failure domains |
 | [Develop restore](#restore-a-waiting-develop-conversation) | Same topologies, encrypted history, saved edit, browser approval, [unconfirmed branch and draft at backup](#restore-an-unconfirmed-publication), cold replay, cleanup and a [stopped build change](#restore-develop-on-a-different-build) with a waiting session on one or three local processes | Active guest, release upgrades and independent hosts |
@@ -1117,6 +1118,11 @@ The local pool reserves one compute-2 slot, two CPUs and 4 GiB of memory.
 Apply the Actions runsc overlay and capacity checks. The signed runner image
 must have user `65534:65534`, no entrypoint, a writable `/tmp/job` in its
 root overlay, Python 3, Git, prlimit, env, sleep and standard shell tools.
+Create `/tmp/job` when building the image. An empty `/tmp` can become a
+separate tmpfs under runsc. The guest refuses that layout.
+The guest is part of each sandbox-enabled profile digest. Drain affected
+sessions before upgrading and reapprove the new digests in repositories
+that restrict profiles.
 Use a separate approved Cellar fence image. Include no credentials or
 network helpers. The operator approves the contents of both local image IDs.
 
@@ -1164,10 +1170,17 @@ frame acknowledgments and cleanup retries. Idle sessions do not poll
 the daemon. Actual store request counts and host pressure under load
 remain qualification gates.
 
+The guest checks free space before Git copies the pack, then again with
+Git's objects and index in place. It charges 4 KiB per entry plus each
+blob rounded up to 4 KiB, counting repeats. The estimate plus 8 MiB of
+headroom must fit both free space and a 256 MiB ceiling. Reserve extra
+[disk for build output](#disk-space-for-jobs). A larger overlay cannot
+raise the expansion ceiling.
+
 To test the [guest](src/cells/agents/guest.py) alone, use a disposable
-daemon configured with a 128 MiB runsc root overlay. From the repository
-root substitute a local Python and Git image ID with an empty writable
-`/tmp`. The script supplies only a synthetic pack.
+daemon configured with a 128 or 512 MiB runsc root overlay. From the
+repository root substitute a local runner image ID with a writable
+`/tmp/job`. The default trial supplies only synthetic packs.
 
 ```sh
 python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID
@@ -1179,6 +1192,38 @@ on a clean base, refused checkouts, selective capture, refused links and
 oversized outputs, timeout, truncated output and zero
 remaining trial containers. This probe bypasses enrollment and exercises
 no model or server requests.
+
+#### Check the committed Crab tree
+
+**This trial copies the entire committed tree into a private pack.**
+Use a fresh, private output path on a trusted machine and a disposable
+daemon. Only run the guest on a reviewed checkout. Keep the pack out
+of logs and release media. Remove it after the trial.
+
+1. From the repository root, build the embedded UI. Set
+   `CRAB_AGENT_CHECKOUT` to an absolute output path that does not yet
+   exist. Run the [export test](src/cells/checkout_tests.rs).
+
+   ```sh
+   cargo test -p crab-server --lib --locked agent_checkout_exports_the_crab_tree_for_the_guest -- --ignored --nocapture
+   ```
+
+2. The test pushes a parentless commit with the current HEAD tree through
+   local Crab Server Git receive. Check the reported tree ID against
+   `git rev-parse HEAD^{tree}`. Transfer only `source.pack` and `source.json`
+   to a private directory on the trial host if it differs.
+3. With the same guest script and runner image, run the following command
+   on each overlay size. Substitute the directory holding both files.
+
+   ```sh
+   python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID --checkout DIRECTORY
+   ```
+
+4. Expect a disk refusal at 128 MiB for the current Crab tree. At 512 MiB
+   expect the guest to verify the Git bytes and modes, run the Agent
+   session qualification unit tests and leave no trial containers.
+
+#### Exercise the signed command path
 
 For the full signed trial on a disposable Linux host, build the embedded
 UI and install the [worker dependencies](../../packages/agent-worker/README.md#run-the-server-integration-tests).

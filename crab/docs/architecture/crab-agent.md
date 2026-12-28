@@ -384,8 +384,11 @@ agent-specific ticket over repository, epoch, session, attempt, allocation,
 commit and expiry. Refuse Actions tickets and mismatched scope. The
 [existing checkout](../../../crates/crab-server/src/cells/checkout.rs)
 limits a tree to 100,000 entries, each file to 64 MiB and the pack to
-256 MiB. Check expanded size against disk capacity too. Leave LFS and Xet
-pointers intact, skip submodules and refuse unsupported edits visibly.
+256 MiB. The [guest](../../../crates/crab-server/src/cells/agents/guest.py)
+checks space for the pack copy during indexing. The expanded tree plus
+8 MiB must fit the remaining root overlay and a separate 256 MiB ceiling.
+Leave LFS and Xet pointers intact, skip submodules and refuse unsupported
+edits visibly.
 Do not download a dataset to answer a code question.
 
 ### Editing and running commands
@@ -1362,8 +1365,30 @@ the largest observed difference during all four trials was under 1 ms.
 Every trial restored the original daemon inventory. Lease settings were
 unchanged. This exercise did not test recovery of a fenced fleet node.
 
-Runner host loss, concurrent CI and large private payloads remain
-release gates.
+**Full Crab tree, 2026-12-28.** The [checkout trial](../../../crates/crab-server/CELLAR.md#check-the-committed-crab-tree)
+at `bf94d2aca` pushed a parentless commit with the tree of `9b8954559`
+(`041e3dae4ccfa0427de4d3f4e3ed050cdff2b2b4`) through local Git receive.
+After push maintenance drained, the server built a 42,935,463-byte
+depth-one pack in 1.18 s. The in-memory store recorded seven range GETs,
+42,948,945 bytes read and zero full GETs, HEADs, LISTs, PUTs or DELETEs.
+The limits are 8,192 reads and 1 GiB. The measurement excludes the push,
+authorization, ticket delivery and remote storage latency.
+
+The same pack went to an offline Linux ARM64 guest with one CPU and
+512 MiB of memory under Docker 29.1.3 and runsc `release-20261228.0`.
+Its 8,159 entries held 118,832,341 blob bytes and cost 160 MiB under
+the expansion rule before the 8 MiB reserve.
+
+| Root overlay | 130 MiB repeated data | 260 MiB repeated data | Crab tree including guest startup |
+| --- | --- | --- | --- |
+| 128 MiB | Skipped | Skipped | `checkout_space` in 1.14 s, command never started |
+| 512 MiB | Passed | Skipped | Verified 7,256 files and 24 symlinks, two Python tests passed in 3.62 s total |
+
+Each run covered 28 cases, refused a separate job tmpfs and left zero
+containers. The verifier checked the tree ID, blob bytes, link targets
+and modes. This trial bypassed signed enrollment and model calls. The
+full Rust and React build, runner host loss, concurrent CI and large
+private payloads remain release gates.
 
 1. Extend the hidden ref filter and its consumers. Add capture, confirmation,
    expiry and restore using the normal publication owner. Qualify ref hiding

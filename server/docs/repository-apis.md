@@ -830,6 +830,11 @@ API clients can compare `command_call` and `command_result` by workspace
 revision. A null exit means no confirmed exit. A validation refusal before
 dispatch appears as a `tool_result` with an omission reason.
 
+With `checkout_space`, the guest skipped the command because the pack
+or expanded checkout exceeded its disk budget. Retrying the same tree on
+the same runner will not free space. Ask the operator to check the
+[runner overlay and expansion limit](../CELLAR.md#agent-command-qualification).
+
 Commands accept one shell line of up to 2,048 bytes. A fresh offline
 guest receives the pinned commit and acknowledged edits for each command.
 The command has 30 seconds within a 90-second allocation and observation
