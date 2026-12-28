@@ -210,7 +210,8 @@ pub(super) async fn read(
                 crate::api::query::merge_base_snapshot(&git, &tip, &snapshot, &op).await?;
             let delta = snapshot.compare(&ancestor, &op).await?;
             let mut changes = Vec::new();
-            let mut remaining = 8192;
+            // Count the brackets and only the commas between entries.
+            let mut remaining = 8192 - 2;
             let total = delta.changes.len();
             for change in delta.changes {
                 let Ok(path) = std::str::from_utf8(change.path.as_bytes()) else {
@@ -223,7 +224,7 @@ pub(super) async fn read(
                     continue;
                 }
                 let item = json!({"path":path,"kind":format!("{:?}",change.kind)});
-                let size = item.to_string().len() + 1;
+                let size = item.to_string().len() + usize::from(!changes.is_empty());
                 if size > remaining || changes.len() == 64 {
                     break;
                 }

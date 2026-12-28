@@ -3,6 +3,9 @@ use crate::tests::{git, http::Harness};
 use reqwest::Method;
 use std::time::Duration;
 
+#[path = "comparison_tests.rs"]
+mod comparison;
+
 #[path = "payload_tests.rs"]
 mod page_tests;
 
@@ -123,14 +126,17 @@ async fn publish(repo: &Repository, body: &[u8]) -> String {
 }
 
 async fn publish_history(repo: &Repository, history: git::GitHistory) -> String {
+    publish_branch(repo, "refs/heads/main", history).await
+}
+
+async fn publish_branch(repo: &Repository, branch: &str, history: git::GitHistory) -> String {
     use crab_metadata::capsule_protocol::{
         Capsule, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind, CapsuleTransaction,
         CapsuleVisibilityDelta,
     };
     use crab_metadata::git_visibility::GitVisibilityEdit;
-    let branch = "refs/heads/main";
     let old = repo.ref_oid(branch).await.unwrap();
-    let head = history.oids[0].clone();
+    let head = history.oids.last().unwrap().clone();
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();

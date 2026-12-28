@@ -69,22 +69,26 @@ pub(super) async fn preview(
         issue: None,
         selection: None,
     };
-    let page = match input.selection {
+    let page = match &input.selection {
         Selection::File(file) => {
-            tools::read(&writer, &source, tools::Tool::ReadFile(file), None).await?
+            tools::read(&writer, &source, tools::Tool::ReadFile(file.clone()), None).await?
         }
         selection => {
             let now = cells::unix_now_ms().map_err(Error::Cell)?;
             writer
                 .feedback(
                     &source,
-                    &selection,
+                    selection,
                     now.saturating_add(cells::agents::QUEUE_MS),
                 )
                 .await?
         }
     };
-    if repo.ref_oid(&source.branch).await?.as_ref() != Some(&source.head) {
+    // A merge-base walk can outlive the PR or its base tip even if the
+    // selected head has not moved. Check both refs in the same view.
+    if let Some((pull, base)) = input.selection.comparison() {
+        writer.verify_pull(&source, pull, base).await?;
+    } else if repo.ref_oid(&source.branch).await?.as_ref() != Some(&source.head) {
         return Err(Error::Conflict);
     }
     writer.authorize(writer.login).await?;

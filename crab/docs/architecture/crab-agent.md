@@ -1515,6 +1515,28 @@ measurements exclude fleet durability traffic.
 | Root file | 25 | 4 | 15,499 |
 | Nested file with 2,400 siblings | 29 | 9 | 40,641 |
 
+**2026-12-28, Ask about changes.** The [comparison test](../../../crates/crab-server/src/api/agents/comparison_tests.rs)
+opened a PR between diverged branches on macOS ARM64. The head added
+98 paths since the merge base. The preview excluded a sensitive name,
+a control character path and the file added only on the base branch.
+[Chromium](../../../packages/ui/scripts/smoke-agent.mjs) showed the first
+64 eligible paths and a truncation notice. The Pi request to a loopback
+provider included exactly the previewed attachment. A separate HTTP case
+used escaped filenames. Including entry 32 would have required 8,193
+bytes with brackets and separators. Moving only the base during a paused
+Git read returned HTTP 409 without disclosing the list.
+
+The preview alone used three HEADs, two LISTs and no PUTs or DELETEs
+in each case, under the file preview budgets above. The wide case adds
+one unchanged directory with 2,400 files sharing a blob. The counts
+exclude opening the PR, browsing the diff and submitting the question.
+
+| Unchanged files | Names | Paths shared | GETs | Range subset | Bytes read |
+| --- | --- | --- | --- | --- | --- |
+| 0 | Short | 64 | 34 | 6 | 26,909 |
+| 2,400 | Short | 64 | 35 | 7 | 33,346 |
+| 2,400 | Escaped | 31 | 35 | 7 | 33,446 |
+
 An optional [offline Chromium view](../../../crates/crab-server/docs/repository-apis.md#inspect-a-running-html-change)
 runs a saved HTML entry and local assets. The operator approves the browser
 in both the signed runner catalog and the pinned execution profile.

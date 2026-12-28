@@ -624,10 +624,12 @@ versions in these examples with the values from the source.
 
 For a comparison or comment, use the PR head ref as `branch`, its commit
 as `expected_head` and the base branch tip as `base`. Crab computes the
-merge base. Comparison entries share an 8 KiB JSON budget and contain no
-file contents. Crab marks the list truncated when it omits paths and stops
-if no eligible paths remain. The agent can request files at the head under
-the regular read policy.
+merge base. For **Ask about changes**, Crab checks both tips before and
+after reading the comparison. The encoded `changes` array fits in 8 KiB,
+including brackets, commas and escaped filenames. Entries contain only a
+path and change type. Crab marks the list truncated when it omits paths
+and stops if no eligible paths remain. The agent can request files at the
+head under the regular read policy.
 
 For a branch failure, select the exact branch and commit of the run and
 omit `comparison`. For a PR failure, select the PR head as above. Set

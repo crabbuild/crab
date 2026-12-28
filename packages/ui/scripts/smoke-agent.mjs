@@ -44,7 +44,12 @@ try {
   const investigate = process.argv[3] === "failure";
   const recover = process.argv[3] === "recover";
   const fromIssue = process.argv[3] === "issue";
-  if (fromIssue) {
+  const comparison = process.argv[3] === "comparison";
+  if (comparison) {
+    await page.goto("/team/private/pull/1");
+    await page.getByRole("link", { name: /Files changed/ }).click();
+    await page.getByRole("link", { name: "Ask about changes" }).click();
+  } else if (fromIssue) {
     await page.goto("/team/private/issues/1");
     await page.getByRole("link", { name: "Implement with Agent" }).click();
     await expect(
@@ -97,7 +102,22 @@ try {
   } else {
     await page.getByRole("link", { name: "Agents", exact: true }).click();
   }
-  if (process.argv[3] === "preview") {
+  if (comparison) {
+    const preview = page.getByRole("region", { name: "Selected source" });
+    await expect(preview).toContainText("only part of the source");
+    const files = Array.from(
+      { length: 64 },
+      (_, i) => "Added  " + String(i).padStart(3, "0") + ".rs",
+    );
+    await expect(preview.locator("code")).toHaveText(files.join("\n"));
+    await page
+      .getByLabel("Question", { exact: true })
+      .fill("Review the partial list");
+    await send();
+    await expect(
+      page.getByText("I received a partial comparison.", { exact: true }),
+    ).toBeVisible({ timeout: 30000 });
+  } else if (process.argv[3] === "preview") {
     await page.getByRole("link", { name: /Show one failed check/ }).click();
     await page.getByRole("button", { name: "Preview app" }).click();
     const remote = page.getByRole("button", {
