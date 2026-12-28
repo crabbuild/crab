@@ -41,6 +41,10 @@ const ASK_BUDGET: Duration = Duration::from_secs(1);
 const FLUSH_BUDGET: Duration = Duration::from_secs(30);
 /// Owners to remember before starting over.
 const KNOWN_OWNERS: usize = 16 * 1024;
+/// How long an admission lets later requests of its client go to the owner first.
+const ADMISSION: Duration = Duration::from_secs(10 * 60);
+/// Admissions to remember before starting over.
+const MAX_ADMISSIONS: usize = 16 * 1024;
 /// Largest body to keep, so that another owner can get the whole request.
 const MAX_KEPT_BODY: usize = 64 * 1024;
 /// How long a client may take to send such a body.
@@ -214,7 +218,19 @@ pub(crate) struct Routing {
     client: reqwest::Client,
     /// Owners of the repositories that were last requested here.
     known: Mutex<HashMap<Uuid, Known>>,
+    /// When this node last admitted a credential to a repository.
+    admitted: Mutex<HashMap<blake3::Hash, Instant>>,
     pub(crate) limits: Limits,
+}
+
+/// What an admission is remembered by.
+fn admission(repository: Uuid, headers: &HeaderMap) -> Option<blake3::Hash> {
+    let credential = headers.get(header::AUTHORIZATION)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update(repository.as_bytes())
+        .update(credential.as_bytes());
+    Some(hasher.finalize())
 }
 
 struct Known {
@@ -230,6 +246,7 @@ impl Routing {
             client,
             queries: QueryOwners::default(),
             known: Mutex::default(),
+            admitted: Mutex::default(),
             limits: Limits::default(),
         }
     }
@@ -341,8 +358,12 @@ impl Routing {
         let relay = is_fetch.then(|| replies.relay(repository, &parts, &body));
         // Only a read can go to a node that may have stopped long ago. Its client should
         // not wait for a whole lease then.
-        let is_recent = self.recent(repository).is_some();
-        let limit = if is_recent { SERVING_LEASE } else { ASK_BUDGET };
+        let may_have_stopped = is_read && self.recent(repository).is_none();
+        let limit = if may_have_stopped {
+            ASK_BUDGET
+        } else {
+            SERVING_LEASE
+        };
         match forward(self, &binding, copy(), relay, limit).await {
             Ok(Some(response)) => {
                 // The peer checks every request, so this only tells whom to ask first.
@@ -429,6 +450,32 @@ impl Routing {
     fn known(&self) -> MutexGuard<'_, HashMap<Uuid, Known>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn admitted(&self) -> MutexGuard<'_, HashMap<blake3::Hash, Instant>> {
+        self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn admit(&self, repository: Uuid, headers: &HeaderMap) {
+        let Some(admission) = admission(repository, headers) else {
+            return;
+        };
+        let mut admitted = self.admitted();
+        if admitted.len() >= MAX_ADMISSIONS {
+            admitted.retain(|_, admitted| admitted.elapsed() < ADMISSION);
+        }
+        if admitted.len() >= MAX_ADMISSIONS {
+            admitted.clear();
+        }
+        admitted.insert(admission, Instant::now());
+    }
+
+    fn admitted_lately(&self, repository: Uuid, headers: &HeaderMap) -> bool {
+        admission(repository, headers).is_some_and(|admission| {
+            let admitted = self.admitted();
+            let admitted = admitted.get(&admission);
+            admitted.is_some_and(|admitted| admitted.elapsed() < ADMISSION)
+        })
+    }
 }
 
 fn unreachable(source: impl std::error::Error + Send + Sync + 'static) -> crate::Error {
@@ -465,16 +512,27 @@ pub(crate) enum Dispatch {
     Response(Response),
 }
 
+/// Note that this node admitted the client of a Git request to a repository.
+pub(crate) fn admit(server: &Server, repository: Uuid, headers: &HeaderMap) {
+    if let Some(routing) = &server.owner_routing {
+        routing.admit(repository, headers);
+    }
+}
+
 /// Let the last known owner of a repository answer a Git request that this node has not
 /// checked. The owner checks each request itself.
 ///
 /// The request comes back if this node has to check it first, or if the owner refused it.
-/// Its name can have moved to another repository since.
+/// Its name can have moved to another repository since. A client that this node has not
+/// admitted lately could tell from the time or the kind of an answer that the repository
+/// exists.
 pub(crate) async fn relay(server: &Server, repository: Uuid, request: Request) -> Dispatch {
     let surface = Surface::Public;
     let peer = server.owner_routing.as_ref().and_then(|routing| {
         let proof = routing.assumed(repository, surface, &request)?;
-        (!routing.is_local(&proof)).then_some((routing, proof))
+        let is_peer = !routing.is_local(&proof);
+        (is_peer && routing.admitted_lately(repository, request.headers()))
+            .then_some((routing, proof))
     });
     let Some((routing, proof)) = peer else {
         return Dispatch::Local(request);

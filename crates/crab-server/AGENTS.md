@@ -52,7 +52,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
 | `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
 | `server/http/boundary.rs` | Binds browser mutation headers to the stable repository UUID. The public catalog exposes that UUID. |
-| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. Sends a Git request to the last known owner before this node checks its token (`relay`), if the token is one that this node knows. |
+| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. Sends a Git request to the last known owner before this node checks it (`relay`), if this node admitted the same credential to that repository in the last ten minutes. |
 | `src/repository/mod.rs` | Pinned reads and maintenance. |
 | `repository/views.rs` | The last opened Git view of each repository, for its next request or push log session. |
 | `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
@@ -476,7 +476,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Credentials
 
 - A successful check of a Git or personal access token may serve the same process for `auth::state::CHECK_REUSE`. Check expiry, local revocation and a personal token's secret on every use. Every durable revocation awaits `revocation_settled` before it reports success. A push asks `Principal::is_admitted` again right before it commits. Never reuse a failed check, a browser session or an S3 key.
-- `Authentication::recognizes` grants nothing. It only tells that a request is worth sending to the owner, or worth reading grants for, before its token is checked. The owner checks every request that arrives. Only a request that this node checked itself can end with the owner's refusal.
+- An earlier admission (`owner::admit`) grants nothing. It only lets the owner check a request first, which checks every request that arrives. Only a request that this node checked itself can end with the owner's refusal. Never send the owner an unchecked request of a client without an admission: the time or the kind of the answer would tell that a private repository exists.
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
 - The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.

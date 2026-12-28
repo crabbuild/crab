@@ -251,18 +251,13 @@ impl Authentication {
         // still prove the secret independently of every peer.
         let check = self.check_personal_token(id).await;
         let record = check.live.get()?.as_ref()?;
-        is_secret_of(token, &record.material)
-            .then(|| personal_principal(id, record))
-            .flatten()
-    }
-
-    /// Whether this node verified a token before, even if it has ended since.
-    pub(super) async fn knows_personal_token(&self, token: &str) -> bool {
-        let Some(id) = parse(token) else {
-            return false;
+        let SecretMaterial::PersonalToken { digest } = record.material else {
+            return None;
         };
-        let known = self.state.known_material(Family::PersonalToken, id).await;
-        known.is_some_and(|material| is_secret_of(token, &material))
+        if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
+            return None;
+        }
+        personal_principal(id, record)
     }
 
     /// Whether a token that a request has already proven is still in force.
@@ -358,14 +353,6 @@ impl Authentication {
             .await?
             .and_then(|record| personal_principal(id, &record)))
     }
-}
-
-fn is_secret_of(token: &str, material: &SecretMaterial) -> bool {
-    matches!(
-        *material,
-        SecretMaterial::PersonalToken { digest }
-            if blake3::Hash::from_bytes(digest) == blake3::Hash::from_bytes(key(token))
-    )
 }
 
 fn personal_principal(id: Uuid, record: &LiveCredential) -> Option<Principal> {

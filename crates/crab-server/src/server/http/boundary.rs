@@ -119,12 +119,27 @@ pub(crate) struct HandlerTiming {
 }
 
 /// Wait for a check, and run `ahead` meanwhile unless the answer is known at once.
-async fn beside<T>(check: impl Future<Output = T>, ahead: impl Future<Output = ()>) -> T {
+///
+/// A refusal is final, so it waits for nothing else. Its time would tell otherwise that
+/// there is a repository to read `ahead` for.
+async fn beside<T>(
+    check: impl Future<Output = T>,
+    is_refusal: impl FnOnce(&T) -> bool,
+    ahead: impl Future<Output = ()>,
+) -> T {
     let mut check = std::pin::pin!(check);
-    match futures_util::poll!(check.as_mut()) {
-        Poll::Ready(output) => output,
-        Poll::Pending => tokio::join!(check, ahead).0,
+    if let Poll::Ready(output) = futures_util::poll!(check.as_mut()) {
+        return output;
     }
+    let mut ahead = std::pin::pin!(ahead);
+    let output = tokio::select! {
+        output = check.as_mut() => output,
+        () = ahead.as_mut() => return check.await,
+    };
+    if !is_refusal(&output) {
+        ahead.await;
+    }
+    output
 }
 
 async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next) -> Response {
@@ -229,13 +244,12 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let git_repository = address
         .filter(|_| (git_push || git_fetch) && delegated.is_none() && internal_import.is_none())
         .and_then(|(owner, name)| server.repositories.get(&(owner.into(), name.into())));
-    // The owner checks each request itself. A client whose token this node knows need not
-    // wait until both have checked it.
-    if let (Some(repository), Some(auth)) = (&git_repository, &server.auth)
+    // The owner checks each request itself. A client that this node admitted lately need
+    // not wait until both have checked it.
+    if let Some(repository) = &git_repository
         && !forwarded
         && !git_capabilities
         && server.billing.is_none()
-        && auth.recognizes(request.headers()).await
     {
         match super::owner::relay(&server, repository.id, request).await {
             super::owner::Dispatch::Local(local) => request = local,
@@ -280,7 +294,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         match &server.auth {
             Some(auth) if git_request || token_request => {
                 let principal = auth.git_principal(&server, request.headers(), git_request);
-                match beside(principal, ahead.as_mut()).await {
+                let is_refusal = |principal: &Result<Principal, _>| {
+                    !principal.as_ref().is_ok_and(Principal::authenticated)
+                };
+                match beside(principal, is_refusal, ahead.as_mut()).await {
                     Ok(principal) => principal,
                     Err(error) => {
                         authentication_refusal = Some(error.into_response());
@@ -455,11 +472,11 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 } else {
                     let current = if git_push {
                         let access = app::push_membership(&server, &principal, &repository);
-                        let access = beside(access, ahead.as_mut()).await;
+                        let access = beside(access, Result::is_err, ahead.as_mut()).await;
                         access.map(|(current, _)| current)
                     } else if git_fetch {
                         let access = app::fetch_membership(&server, &principal, &repository);
-                        beside(access, ahead.as_mut()).await
+                        beside(access, Result::is_err, ahead.as_mut()).await
                     } else {
                         app::membership(&server, &principal, &repository).await
                     };
@@ -476,6 +493,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     }
                 };
                 if current {
+                    if git_repository.is_some() {
+                        super::owner::admit(&server, repository.id, request.headers());
+                    }
                     admitted_public_repository = principal.is_public_reader(repository.id);
                     resolved_repository_id = Some(repository.id);
                     principal = principal.scoped_to_repository(Some(repository.id));

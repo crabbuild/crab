@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crab_git::receive_wire::MAX_COMMANDS;
 use crab_lfs::LfsLockManager;
 use crab_metadata::capsule_protocol::CapsuleRun;
@@ -18,6 +19,10 @@ use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, ope
 use futures_util::future::join_all;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    net::TcpStream,
+};
 use uuid::Uuid;
 
 use super::{Bucket, Host, HostOptions, ShutdownMode};
@@ -1738,7 +1743,7 @@ async fn a_read_goes_to_the_last_owner_without_another_lookup() {
 
 /// Its owner has to check a request in any case.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_owner_checks_a_request_whose_token_another_node_knows() {
+async fn only_the_owner_checks_a_request_of_a_client_that_another_node_admitted() {
     let requests = Arc::new(Requests::default());
     let fleet = Fleet::with_accounts(&requests).await;
     let owner = fleet.start("owner", &requests).await;
@@ -1762,6 +1767,45 @@ async fn only_the_owner_checks_a_request_whose_token_another_node_knows() {
     ingress.stop(ShutdownMode::Preserve).await;
     owner.stop(ShutdownMode::Preserve).await;
     accounts.close().await;
+}
+
+/// Otherwise a client could find out which private repositories there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_without_access_ends_like_one_to_an_absent_repository() {
+    let requests = Arc::new(Requests::default());
+    let fleet = Fleet::with_accounts(&requests).await;
+    let owner = fleet.start("owner", &requests).await;
+    let token = fleet.token(&owner).await;
+    owner.create_repository("secret").await;
+    let ingress = fleet.start("ingress", &requests.peer()).await;
+    // This node checked the token before.
+    assert_eq!(token.list(&ingress).await, StatusCode::OK);
+    // Push without the body. Its server asks for it once it wants to read it.
+    let push = async |name: &str| {
+        let host = ingress.origin.strip_prefix("http://").unwrap();
+        let credential = STANDARD.encode(format!("crab:{}", token.secret));
+        let head = format!(
+            "POST /git/team/{name}.git/git-receive-pack HTTP/1.1\r\nhost: {host}\r\n\
+             authorization: Basic {credential}\r\nexpect: 100-continue\r\n\
+             content-length: 4\r\n\r\n"
+        );
+        let mut client = BufReader::new(TcpStream::connect(host).await.unwrap());
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        let reply = client.read_line(&mut status);
+        let reply = tokio::time::timeout(Duration::from_secs(20), reply).await;
+        reply.expect("the server waits for the body").unwrap();
+        status
+    };
+    let absent = push("absent").await;
+    // The first one finds the owner of the repository, so the second one could go there.
+    assert_eq!(
+        [push("secret").await, push("secret").await],
+        [absent.clone(), absent]
+    );
+    ingress.stop(ShutdownMode::Preserve).await;
+    owner.stop(ShutdownMode::Preserve).await;
+    fleet.accounts.unwrap().close().await;
 }
 
 /// Each of these checks waits for storage or a Cell.
