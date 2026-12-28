@@ -756,7 +756,13 @@ async fn three_replicas_exchange_rows_and_resume_a_stopped_coordinator() {
         )
         .await;
         stopped.stop(cellar::sdk::ShutdownMode::Preserve).await;
-        let survivor = hosts[0].server.as_ref().unwrap().clone();
+        // Only the Repository owner scans this ledger during maintenance.
+        // The HTTP harness holds that Cell while the other peer runs tasks.
+        let survivor = h.server.clone();
+        assert!(survivor.local_repository_owner(&repo).await.unwrap());
+        survivor
+            .node_healthy
+            .store(true, std::sync::atomic::Ordering::Release);
         let recovery = tokio::spawn(crate::iceberg::maintenance::run(survivor.clone()));
         tokio::time::sleep(Duration::from_secs(108)).await;
         let response = submit(&request).await.unwrap();

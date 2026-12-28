@@ -37,8 +37,8 @@ placement generation. Admission, peer reads and delivery recheck access.
 
 From the repository root, build the embedded UI and debug worker. The
 focused Unix checks below use the CI stack size and run one test at a
-time. Allow for the real 90-second coordinator lease. The replica tests
-use `openssl` to create Ed25519 peer certificates. Check that
+time. Two recovery cases wait for the real 90-second coordinator lease.
+The replica tests use `openssl` to create Ed25519 peer certificates. Check that
 `openssl version` reports OpenSSL 3. On macOS with Homebrew, run
 `export PATH="$(brew --prefix openssl@3)/bin:$PATH"` if LibreSSL is first.
 
@@ -58,7 +58,8 @@ cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-igno
   background_result_survives_foreground_history_rotation_only_for_its_owner \
   replacement_coordinator_publishes_once_to_the_original_background_run \
   rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows \
-  two_replicas_reduce_once_after_losing_a_completed_task
+  two_replicas_reduce_once_after_losing_a_completed_task \
+  three_replicas_exchange_rows_and_resume_a_stopped_coordinator
 ```
 
 The [restart test](../../../crates/crab-server/src/cells/native_tests.rs)
@@ -67,6 +68,9 @@ maintenance poll. The [HTTP test](../../../crates/crab-server/src/iceberg/tests/
 stops the coordinator just after acceptance and drops the table. An
 identical retry must return the original ID. The recovered Arrow result
 must contain the original average and commit.
+The three-replica case stops a coordinator after one checkpoint and runs
+maintenance on the Repository owner. The client retry must reuse all three
+checkpoints and return the original row count.
 
 The full preview suite also starts a browser and includes scans over
 16 GiB and 32 GiB. Use a qualification host with `agent-browser`,
