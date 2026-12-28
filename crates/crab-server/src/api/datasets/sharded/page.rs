@@ -238,27 +238,29 @@ fn cursor_token(key: &[u8; 32], query: [u8; 32], offset: u64) -> Result<String, 
     ))
 }
 
-pub(in crate::api::datasets) async fn viewer(
-    reader: &source::Reader<'_>,
-    key: &index::Key,
+pub(in crate::api::datasets) const VIEWER_SCAN_ROWS: u64 = 250_000;
+
+async fn verified_root(
+    cache: &Cache,
+    repo: &Repository,
     artifact: &Artifact,
-    total: u64,
-    window: hub::Window,
-) -> Result<hub::Page, Problem> {
+) -> Result<Root, Problem> {
+    let root: Root = cache.json(repo, artifact, ROOT_BYTES).await?;
+    root.schema.validate()?;
+    check_pages(&root)?;
+    Ok(root)
+}
+
+pub(in crate::api::datasets) async fn viewer_schema(
+    cache: &Cache,
+    repo: &Repository,
+    artifact: &Artifact,
+) -> Result<arrow_schema::SchemaRef, Problem> {
+    Ok(logical_schema(verified_root(cache, repo, artifact).await?))
+}
+
+fn logical_schema(root: Root) -> arrow_schema::SchemaRef {
     use arrow_schema::{DataType, Field};
-    let query = Query {
-        offset: Some(window.offset),
-        length: window.length,
-        columns: None,
-        cursor: None,
-    };
-    let (page, root) = read_page(reader, key, artifact, rows::Selection::Rows, query).await?;
-    let rows::Page::Ready { mut rows, .. } = page else {
-        return Err(Error::Invalid.into());
-    };
-    if root.rows != total {
-        return Err(Error::Invalid.into());
-    }
     // Inventory fields can rename or omit physical columns. Expose the same
     // logical schema the projection used, including nullable missing fields.
     let fields = root
@@ -275,24 +277,88 @@ pub(in crate::api::datasets) async fn viewer(
             Field::new(field.name, kind, field.nullable)
         })
         .collect::<Vec<_>>();
-    // Browser rows use decimal strings to protect JS precision. Viewer
-    // clients expect the advertised integer, including IDs beyond 2^53.
-    for field in fields.iter().filter(|f| f.data_type() == &DataType::Int64) {
-        for row in &mut rows {
-            let cell = row.row.get_mut(field.name()).ok_or(Error::Invalid)?;
-            if !cell.is_null() {
-                *cell = Value::from(
-                    cell.as_str()
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .ok_or(Error::Invalid)?,
-                );
-            }
-        }
+    Arc::new(arrow_schema::Schema::new(fields))
+}
+
+pub(in crate::api::datasets) async fn viewer(
+    reader: &source::Reader<'_>,
+    artifact: &Artifact,
+    total: u64,
+    selection: rows::Selection,
+    window: hub::Window,
+) -> Result<hub::Page, Problem> {
+    let counting = !matches!(selection, rows::Selection::Rows);
+    if counting && total > VIEWER_SCAN_ROWS {
+        return Err(Problem::Budget);
+    }
+    let sorted = matches!(&selection, rows::Selection::Where { order, .. } if !order.is_empty());
+    let mut budget = ReadBudget::default();
+    budget.metadata(artifact)?;
+    let cache = &reader.server.dataset_indexes.sharded;
+    let root = verified_root(cache, reader.repo, artifact).await?;
+    if root.rows != total {
+        return Err(Error::Invalid.into());
+    }
+    let projection = Projection::query(&root, None, rows::Selection::Rows)?;
+    // Match offsets count hits, never physical rows. Ordered windows need
+    // every hit before slicing, so cap their buffer as well as its bytes.
+    let offset = if counting { 0 } else { window.offset };
+    let length = if sorted { 10_000 } else { window.length };
+    let selection = Arc::new(selection);
+    let mut result = PageResult::new(offset);
+    result.viewer = Some((selection.clone(), if sorted { 0 } else { window.offset }));
+    let scan = read_pages(
+        reader,
+        &root,
+        &projection,
+        offset,
+        length,
+        &mut result,
+        &mut budget,
+    )
+    .await;
+    // A preview may return a prefix. Counted responses must never report
+    // the prefix count as num_rows_total, even when the window is full.
+    match scan {
+        Err(Problem::Budget) if !counting && !result.rows.is_empty() => {}
+        other => other?,
+    }
+    if counting && (result.next.is_some() || (sorted && result.hits > length as u64)) {
+        return Err(Problem::Budget);
+    }
+    let mut rows = result.rows;
+    if sorted {
+        rows = tokio::task::spawn_blocking(move || {
+            let rows::Selection::Where { order, .. } = selection.as_ref() else {
+                return Err(Error::Invalid);
+            };
+            let mut hits = rows
+                .into_iter()
+                .map(|row| {
+                    let keys = order
+                        .iter()
+                        .map(|s| rows::cell(&row.row, &s.column))
+                        .collect::<Vec<_>>();
+                    (keys, row)
+                })
+                .collect::<Vec<_>>();
+            hits.sort_unstable_by(|a, b| {
+                rows::order(order, &a.0, &b.0).then(a.1.row_idx.cmp(&b.1.row_idx))
+            });
+            Ok(hits
+                .into_iter()
+                .skip(usize::try_from(window.offset).unwrap_or(usize::MAX))
+                .take(window.length)
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>())
+        })
+        .await
+        .map_err(Error::from)??;
     }
     Ok(hub::Page {
         rows,
-        total,
-        schema: Arc::new(arrow_schema::Schema::new(fields)),
+        total: if counting { result.hits } else { total },
+        schema: logical_schema(root),
     })
 }
 
@@ -303,24 +369,12 @@ pub(in crate::api::datasets) async fn read(
     selection: rows::Selection,
     query: Query,
 ) -> Result<rows::Page, Problem> {
-    Ok(read_page(reader, key, artifact, selection, query).await?.0)
-}
-
-async fn read_page(
-    reader: &source::Reader<'_>,
-    key: &index::Key,
-    artifact: &Artifact,
-    selection: rows::Selection,
-    query: Query,
-) -> Result<(rows::Page, Root), Problem> {
     let source::Reader { server, repo, .. } = *reader;
     let cache = &server.dataset_indexes.sharded;
     let index_timing = Phase::Index.start(reader.timing);
     let mut budget = ReadBudget::default();
     budget.metadata(artifact)?;
-    let root: Root = cache.json(repo, artifact, ROOT_BYTES).await?;
-    root.schema.validate()?;
-    check_pages(&root)?;
+    let root = verified_root(cache, repo, artifact).await?;
     let projection = Projection::query(&root, query.columns.as_deref(), selection)?;
     let digest = projection.digest(repo, key, artifact)?;
     let offset = match (query.cursor.as_deref(), query.offset) {
@@ -329,12 +383,7 @@ async fn read_page(
         _ => return Err(input("Pass a dataset offset or continuation")),
     };
     drop(index_timing);
-    let mut result = PageResult {
-        rows: Vec::new(),
-        next: None,
-        scanned: offset,
-        bytes: RESPONSE_BYTES,
-    };
+    let mut result = PageResult::new(offset);
     let scan = read_pages(
         reader,
         &root,
@@ -357,14 +406,11 @@ async fn read_page(
         .next
         .map(|offset| cursor_token(&server.cursor_key, digest, offset))
         .transpose()?;
-    Ok((
-        rows::Page::Ready {
-            rows: result.rows,
-            next_offset: result.next,
-            next_cursor: Some(cursor),
-        },
-        root,
-    ))
+    Ok(rows::Page::Ready {
+        rows: result.rows,
+        next_offset: result.next,
+        next_cursor: Some(cursor),
+    })
 }
 
 pub(super) fn check_pages(root: &Root) -> Result<(), Error> {
@@ -384,7 +430,28 @@ pub(super) fn check_pages(root: &Root) -> Result<(), Error> {
     Ok(())
 }
 
+impl PageResult {
+    fn new(offset: u64) -> Self {
+        Self {
+            rows: Vec::new(),
+            next: None,
+            scanned: offset,
+            bytes: RESPONSE_BYTES,
+            viewer: None,
+            hits: 0,
+        }
+    }
+
+    fn counting(&self) -> bool {
+        self.viewer
+            .as_ref()
+            .is_some_and(|(s, _)| !matches!(s.as_ref(), rows::Selection::Rows))
+    }
+}
+
 struct PageResult {
+    viewer: Option<(Arc<rows::Selection>, u64)>,
+    hits: u64,
     rows: Vec<rows::Row>,
     next: Option<u64>,
     scanned: u64,
@@ -464,7 +531,8 @@ async fn read_pages(
             if result.next.is_some() {
                 return Ok(());
             }
-            if projection.predicate.is_empty()
+            if !result.counting()
+                && projection.predicate.is_empty()
                 && result.rows.len() == length
                 && shard.end < root.rows
             {
@@ -565,6 +633,10 @@ async fn load_shard(
             )
             .await?;
         let query = GroupQuery {
+            viewer: result
+                .viewer
+                .as_ref()
+                .map(|(selection, skip)| (selection.clone(), skip.saturating_sub(result.hits))),
             offset,
             base,
             predicate: projection.predicate.clone(),
@@ -582,13 +654,15 @@ async fn load_shard(
             })
             .await
             .map_err(Error::from)??;
+        result.hits += page.hits;
         result.bytes -= page.bytes;
         result.rows.extend(page.rows);
         if let Some(next) = page.next {
             result.next = Some(next);
             return Ok(());
         }
-        if projection.predicate.is_empty()
+        if !result.counting()
+            && projection.predicate.is_empty()
             && result.rows.len() == length
             && shard.start + end < shard.end
         {

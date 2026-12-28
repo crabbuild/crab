@@ -268,6 +268,27 @@ impl Snapshot {
             .collect()
     }
 
+    /// Reads the logical schema for validating a Viewer filter before scanning rows.
+    pub(crate) async fn filter_schema(
+        &self,
+        server: &Server,
+        config: &str,
+        split: &str,
+    ) -> Result<SchemaRef, Problem> {
+        let view = self.split(config, split)?;
+        if view.inventory.is_none() {
+            return Ok(self.conversion(server, config, split).await?.schema);
+        }
+        let key = self.key(&view)?;
+        within_deadline(async {
+            let Receipt::Sharded { root, .. } = self.prepared(server, &key).await? else {
+                return Err(index::Error::Invalid.into());
+            };
+            sharded::viewer_schema(&server.dataset_indexes.sharded, &self.repo, &root).await
+        })
+        .await
+    }
+
     /// Measures a prepared split from its receipts and Parquet footers.
     pub(crate) async fn conversion(
         &self,
@@ -451,11 +472,7 @@ impl Snapshot {
         admission.acquire(server).await?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
-            if matches!(receipt, Receipt::Sharded { .. }) {
-                if !matches!(selection, Selection::Rows) {
-                    return Err(Problem::Capability);
-                }
-            } else {
+            if !matches!(receipt, Receipt::Sharded { .. }) {
                 check_schema(&receipt)?;
             }
             let cancel = server.cancellation.child_token();
@@ -480,7 +497,7 @@ impl Snapshot {
                     Some(&admission),
                 );
                 if let Receipt::Sharded { root, rows, .. } = &receipt {
-                    return sharded::viewer(&reader, &key, root, *rows, window).await;
+                    return sharded::viewer(&reader, root, *rows, selection, window).await;
                 }
                 let schema = self
                     .schema(&key, &receipt, (&data, &reader), view.files)
@@ -660,9 +677,9 @@ fn observed(status: Option<Status>) -> SplitState {
         Some(Status::Complete(Receipt::Failed { message })) => SplitState::Failed(message),
         Some(Status::Complete(receipt)) => {
             let page = matches!(receipt, Receipt::Sharded { .. }) || check_schema(&receipt).is_ok();
-            // Columnar counting scans reject larger splits before evaluating a predicate.
+            // Larger splits reject counting scans before evaluating a predicate.
             let countable = page
-                && !matches!(receipt, Receipt::Sharded { .. })
+                && !matches!(&receipt, Receipt::Sharded { rows, .. } if *rows > sharded::VIEWER_SCAN_ROWS)
                 && !matches!(&receipt, Receipt::Columnar { native, .. } if native.len() > index::SCAN_FILES);
             SplitState::Ready(Capabilities {
                 page,

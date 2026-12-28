@@ -160,8 +160,14 @@ than 48 files do not support interactive search or filtering.
 
 Version 2 inventories support preview, row pages and partial statistics
 after preparation. Rows follow the declared logical schema. Use a smaller
-`length` if a window exceeds the interactive budget. Search, filter and
-conversion metadata are unavailable for these inventories. Use the
+`length` if a window exceeds the interactive budget. Search and filter
+count all matches in splits of up to 250,000 rows. A scan shares one
+interactive budget across shards (16 groups, 96 column ranges, 32 MiB of
+source data). Ordered filters also need the matches to fit 10,000 rows
+and the 4 MiB page buffer. An incomplete count returns HTTP 422
+`TooBigContentError`. Use Data Studio SQL for larger queries.
+
+Conversion metadata is unavailable for projected inventories. Use the
 [sharded source API](repository-apis.md#browse-sharded-parquet) for physical files.
 
 For Parquet splits, keep column names, order, types and label mappings
