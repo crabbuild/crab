@@ -502,6 +502,51 @@ pub(super) async fn request_preparation(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn discovery_ranks_before_opening_manifests_and_continues_across_empty_pages() {
+    let h = Harness::new(false).await;
+    for i in 0..super::DISCOVERY_WINDOW {
+        h.add_repository(&format!("a-private-{i:02}")).await;
+    }
+    publish(&h, "private").await;
+    publish(&h, "a-private-15").await;
+    let alice = h.login().await;
+    let ranked = "/api/datasets?q=PRIVATE&sort=relevance";
+    let first = h.json(ranked, &alice).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["name"], "private");
+    let next = first["next"].as_str().unwrap();
+    let last = h.json(&format!("{ranked}&after={next}"), &alice).await;
+    assert_eq!(last["items"][0]["name"], "a-private-15");
+    assert!(last["next"].is_null());
+    let updated = "/api/datasets?sort=updated&tag=format:csv";
+    let empty = h.json(updated, &alice).await;
+    assert_eq!(empty["items"], json!([]));
+    let next = empty["next"].as_str().unwrap();
+    let last = h.json(&format!("{updated}&after={next}"), &alice).await;
+    assert!(last["next"].is_null());
+    assert_eq!(last["items"], json!([]));
+    for params in [
+        "tag=format:csv&".repeat(17),
+        "sort=unknown".into(),
+        "q=test&q=other".into(),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}/api/datasets?{params}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{params}"
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
     let h = Harness::new(false).await;
     h.add_repository("library").await;
@@ -536,9 +581,26 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
         filtered["facets"],
         json!(["format:parquet", "modality:tabular"])
     );
+    let combined = h
+        .json(
+            "/api/datasets?tag=format:csv&tag=format:parquet&tag=modality:tabular&sort=relevance",
+            &alice,
+        )
+        .await;
+    assert_eq!(combined["items"], catalog["items"]);
+    assert_eq!(combined["counts"]["format:parquet"], 2);
+    let excluded = h
+        .json("/api/datasets?tag=format:csv&tag=modality:tabular", &alice)
+        .await;
+    assert_eq!(excluded["items"], json!([]));
+    assert_eq!(
+        excluded["counts"],
+        json!({"format:parquet":2,"modality:tabular":0})
+    );
     let anonymous = h.json("/api/datasets", "").await;
     assert_eq!(anonymous["items"], json!([]));
     assert_eq!(anonymous["facets"], json!([]));
+    assert_eq!(anonymous["counts"], json!({}));
 
     let root = "/api/repos/team/private/datasets";
     let train = format!("rev={commit}&config=default&split=train");

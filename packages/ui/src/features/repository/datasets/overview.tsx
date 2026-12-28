@@ -42,18 +42,15 @@ export function tagLabel(tag: string) {
 
 export function DatasetTags({
   tags,
-  query,
+  href,
 }: {
   tags?: string[];
-  query?: string;
+  href?: (tag: string) => string;
 }) {
   if (!tags?.length) return null;
   return (
     <div className="flex min-w-0 flex-wrap gap-1.5 text-xs">
       {tags.map((tag) => {
-        const params = new URLSearchParams();
-        if (query) params.set("q", query);
-        params.set("tag", tag);
         return (
           <Badge
             asChild
@@ -62,7 +59,9 @@ export function DatasetTags({
             className="h-auto max-w-full rounded-md bg-background py-1 break-all whitespace-normal text-muted-foreground hover:border-foreground"
           >
             <Link
-              href={"/-/datasets?" + params}
+              href={
+                href?.(tag) ?? "/-/datasets?" + new URLSearchParams({ tag })
+              }
               aria-label={"Find datasets · " + tagLabel(tag)}
             >
               {tagLabel(tag)}
