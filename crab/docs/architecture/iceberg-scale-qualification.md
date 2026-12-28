@@ -534,9 +534,10 @@ coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
 [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
 retains up to 4 MiB per background SQL result and 16 MiB per comparison.
-Each account has 24 slots per repository, including up to six favorites. The
-[UI client](../../../packages/ui/src/features/repository/table-query.ts)
-buffers the response.
+Each account has 24 slots per repository, including up to six favorites.
+Results expire within 24 hours. Ordinary history expires after seven days.
+The [UI client](../../../packages/ui/src/features/repository/table-query.ts)
+buffers one Arrow page at a time unless the user requests all rows.
 
 1. **Give each submission one durable ID.** Extend the existing Cell record
    with a fair queue, workload class, owner, cost ceiling, pinned inputs,

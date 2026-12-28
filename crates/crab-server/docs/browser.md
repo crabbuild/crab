@@ -564,9 +564,14 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   history for the original SQL or comparison request. Check for the run
   before resubmitting an unconfirmed request. Open **Query history** and choose
   **Refresh history** to see status, commit, input snapshots, scan bytes and retained
-  size. **View result** opens a completed background result up to 4 MiB.
-  History keeps up to 24 runs per account and repository. Active runs
-  and up to six favorites keep their slots. **Delete run** removes a
+  size. **View result** loads up to 1,000 rows. Navigate with **Next page**
+  and **Previous page**. Charts, filters and downloads apply to the current
+  page. Select **Load all rows** to work with the full result up to 4 MiB.
+- History holds up to 24 runs per account and repository. Active runs and
+  up to six favorites keep their slots. Background SQL and comparison
+  results expire after 24 hours, including favorites. Ordinary history
+  expires after seven days or earlier on rotation. A favorite keeps the
+  receipt and any saved SQL until you remove it. **Delete run** removes a
   finished receipt, its saved SQL and retained results.
   **Cancel run** stops a running background query. If completion wins,
   the result stays available. Refresh history after a failed cancellation

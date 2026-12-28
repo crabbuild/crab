@@ -92,6 +92,13 @@ pub(super) async fn stage(
     Ok(streams)
 }
 
+pub(super) fn check_result(run: &IcebergRun) -> Result<(), CatalogError> {
+    if run.result_expired(crate::cells::unix_now_ms().map_err(|_| busy())?) {
+        return Err(CatalogError::ResultExpired);
+    }
+    Ok(())
+}
+
 pub(super) async fn load(
     server: &Server,
     repo: &Repository,
@@ -113,6 +120,7 @@ pub(super) async fn load(
             let blocks =
                 super::read::<ResultBlocks>(server, repo, (key.to_owned(), run.id, start)).await?;
             if blocks.is_empty() {
+                check_result(run)?;
                 return Err(missing());
             }
             for block in blocks {
@@ -252,6 +260,7 @@ pub(in crate::iceberg) async fn read(
                     "No background SQL result is retained for this account.".into(),
                 )
             })?;
+        check_result(run)?;
         let data = if let Some(token) = &selection.page {
             let (data, cursor) =
                 result_pages::load_page(&server, &repo, &key, run, ipc, token).await?;
@@ -293,6 +302,9 @@ pub(in crate::iceberg) async fn read(
     let Some((run, bytes)) = payload else {
         return Ok(deliver(([no_store], Json(runs)).into_response()));
     };
+    // Expiry can race a multi-window read or the final access check.
+    check_result(run)?;
+    let size = bytes.len().to_string();
     let mut response = deliver(
         (
             [
@@ -301,6 +313,7 @@ pub(in crate::iceberg) async fn read(
                     header::CONTENT_TYPE.as_str(),
                     "application/vnd.apache.arrow.stream",
                 ),
+                ("x-crab-result-bytes", size.as_str()),
                 ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
                 (
                     "x-crab-table-inputs",

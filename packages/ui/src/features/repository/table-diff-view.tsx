@@ -71,6 +71,7 @@ const savedStates = {
   interrupted: { label: "Retry comparison", tone: "warning" },
   cancelled: { label: "Reuse key", tone: "secondary" },
   failed: { label: "Reuse key", tone: "destructive" },
+  result_expired: { label: "Reuse key", tone: "secondary" },
   result_too_large: { label: "Reuse key", tone: "warning" },
 } as const;
 const grid =
@@ -609,6 +610,7 @@ export function RowDiff({
       if (
         job.state === "cancelled" ||
         job.state === "failed" ||
+        job.state === "result_expired" ||
         job.state === "result_too_large"
       )
         return;

@@ -16,6 +16,8 @@ pub(crate) const MAX_BACKGROUND_BYTES: usize = 4 << 20;
 pub(crate) const BLOCK: usize = 72 << 10;
 pub(crate) const WINDOW: usize = 8;
 const MAX_SAVED: usize = 6;
+const DAY: i64 = 86_400_000;
+const EXPIRY: &str = "iceberg-expiry/";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Submission {
@@ -40,6 +42,7 @@ pub(crate) enum State {
     Cancelled,
     Interrupted,
     ResultTooLarge,
+    ResultExpired,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,6 +70,8 @@ pub(crate) struct IcebergRun {
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_ms: Option<i64>,
     #[serde(default)]
     blocks: usize,
     #[serde(default)]
@@ -106,20 +111,132 @@ pub(super) fn block_key(id: Uuid, i: usize) -> String {
     format!("iceberg-block/{id}/{i}")
 }
 
-fn remove(cx: &Transaction<'_>, entry: Receipt) -> Result<()> {
+impl IcebergRun {
+    pub(crate) fn result_expired(&self, now: i64) -> bool {
+        self.state == State::ResultExpired
+            || (self.background
+                && self.state == State::Completed
+                && self
+                    .finished_ms
+                    .is_none_or(|at| at.saturating_add(DAY) <= now))
+    }
+}
+
+impl Receipt {
+    fn forgotten(&self, now: i64) -> bool {
+        !self.run.favorite && self.run.state != State::Running && self.history_end() <= now
+    }
+
+    fn history_end(&self) -> i64 {
+        self.run
+            .finished_ms
+            .unwrap_or(self.until)
+            .saturating_add(7 * DAY)
+    }
+
+    fn next_cleanup(&self) -> Option<i64> {
+        // Favorites pin the receipt and saved statement, never the result.
+        if self.run.background && self.run.state == State::Completed {
+            return Some(
+                self.run
+                    .finished_ms
+                    .unwrap_or(self.until)
+                    .saturating_add(DAY),
+            );
+        }
+        if self.blocks > 0 && matches!(self.run.state, State::Running | State::Interrupted) {
+            return Some(self.until);
+        }
+        (!self.run.favorite).then(|| self.history_end())
+    }
+
+    fn visible(mut self, now: i64) -> Option<Self> {
+        if self.forgotten(now) {
+            return None;
+        }
+        // A delayed alarm must not extend access. Do not persist this projection
+        // until the same transaction also removes the staged and sealed bytes.
+        if self.run.result_expired(now) {
+            self.run.state = State::ResultExpired;
+        }
+        Some(self)
+    }
+
+    fn clear_result(&mut self, cx: &Transaction<'_>) -> Result<()> {
+        if self.run.background {
+            let id = self.run.id;
+            cx.delete_document(&result_key(id))?;
+            cx.delete_document(&iceberg_results::key(id))?;
+            for i in 0..self.blocks {
+                cx.delete_document(&block_key(id, i))?;
+            }
+            self.blocks = 0;
+        }
+        Ok(())
+    }
+}
+
+fn expiry_key(at: i64, id: Uuid) -> String {
+    format!("{EXPIRY}{at:019}/{id}")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Expiry {
+    at: i64,
+    id: Uuid,
+    owner: String,
+}
+
+pub(super) fn deadline(cx: &Transaction<'_>) -> Result<Option<i64>> {
+    Ok(cx
+        .documents_after::<Expiry>(EXPIRY, None, 1)?
+        .first()
+        .map(|(_, e)| e.at))
+}
+
+pub(super) fn expire(cx: &Transaction<'_>) -> Result<()> {
+    // Bound one alarm to two exports even if a repository was offline for days.
+    // The index, owner page, bytes and next alarm share a Cell transaction.
+    let end = format!("{EXPIRY}{:019}/", cx.now_ms().saturating_add(1));
+    let due = cx.oldest_before::<Expiry>(EXPIRY, end, 2)?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let mut history = Page::default();
+    for (key, expiry) in due {
+        cx.delete_document(&key)?;
+        let entries = history.entries(cx, expiry.owner)?;
+        let Some(index) = entries
+            .iter()
+            .position(|e| e.run.id == expiry.id && e.cleanup_ms == Some(expiry.at))
+        else {
+            continue;
+        };
+        let entry = &mut entries[index];
+        entry.cleanup_ms = None;
+        if entry.forgotten(cx.now_ms()) {
+            remove(cx, entries.remove(index))?;
+        } else if entry.run.result_expired(cx.now_ms()) {
+            entry.clear_result(cx)?;
+            entry.run.state = State::ResultExpired;
+        } else if entry.run.state == State::Interrupted {
+            entry.clear_result(cx)?;
+        }
+    }
+    history.reschedule = true;
+    history.flush(cx)
+}
+
+fn remove(cx: &Transaction<'_>, mut entry: Receipt) -> Result<()> {
     let id = entry.run.id;
     cx.delete_document(&owner_key(id))?;
     if entry.recoverable {
         cx.delete_document(&statement_key(id))?;
     }
-    if entry.run.background {
-        cx.delete_document(&result_key(id))?;
-        cx.delete_document(&iceberg_results::key(id))?;
-        for i in 0..entry.blocks {
-            cx.delete_document(&block_key(id, i))?;
-        }
+    if let Some(at) = entry.cleanup_ms {
+        cx.delete_document(&expiry_key(at, id))?;
     }
-    Ok(())
+    entry.clear_result(cx)
 }
 
 fn receipts(cx: &Transaction<'_>, owner: &str) -> Result<Vec<Receipt>> {
@@ -147,6 +264,7 @@ fn receipts(cx: &Transaction<'_>, owner: &str) -> Result<Vec<Receipt>> {
 pub(super) struct Page {
     pages: BTreeMap<String, Vec<Receipt>>,
     migrated: bool,
+    reschedule: bool,
 }
 
 impl Page {
@@ -190,9 +308,38 @@ impl Page {
         self.entries(cx, owner)
     }
 
-    pub(super) fn flush(self, cx: &Transaction<'_>) -> Result<()> {
-        for (owner, entries) in self.pages {
-            cx.put_document(&page_key(&owner), &entries)?;
+    pub(super) fn flush(mut self, cx: &Transaction<'_>) -> Result<()> {
+        for (owner, mut entries) in self.pages {
+            for entry in &mut entries {
+                let next = entry.next_cleanup();
+                if entry.cleanup_ms == next {
+                    continue;
+                }
+                let id = entry.run.id;
+                if let Some(old) = entry.cleanup_ms {
+                    cx.delete_document(&expiry_key(old, id))?;
+                }
+                if let Some(at) = next {
+                    cx.put_document(
+                        &expiry_key(at, id),
+                        &Expiry {
+                            at,
+                            id,
+                            owner: owner.clone(),
+                        },
+                    )?;
+                }
+                entry.cleanup_ms = next;
+                self.reschedule = true;
+            }
+            if entries.is_empty() {
+                cx.delete_document(&page_key(&owner))?;
+            } else {
+                cx.put_document(&page_key(&owner), &entries)?;
+            }
+        }
+        if self.reschedule {
+            super::schedule(cx)?;
         }
         Ok(())
     }
@@ -205,10 +352,9 @@ impl Page {
         favorite: Option<bool>,
     ) -> Result<bool> {
         let entries = self.entries(cx, owner)?;
-        let Some(index) = entries
-            .iter()
-            .position(|e| e.run.id == id && e.run.state != State::Running)
-        else {
+        let Some(index) = entries.iter().position(|e| {
+            e.run.id == id && e.run.state != State::Running && !e.forgotten(cx.now_ms())
+        }) else {
             return Ok(false);
         };
         if let Some(value) = favorite {
@@ -221,6 +367,7 @@ impl Page {
             entries[index].run.favorite = value;
         } else {
             remove(cx, entries.remove(index))?;
+            self.reschedule = true;
         }
         Ok(true)
     }
@@ -283,6 +430,7 @@ impl Page {
             cx.put_document(&statement_key(attempt.lease), statement)?;
         }
         entries.push(Receipt {
+            cleanup_ms: None,
             blocks: 0,
             recoverable: submission.statement.is_some(),
             owner: submission.owner,
@@ -397,6 +545,7 @@ impl Read for History {
         let runs = receipts(cx, &owner)?
             .into_iter()
             .rev()
+            .filter_map(|e| e.visible(cx.now_ms()))
             .filter(|e| e.owner == owner && result.is_none_or(|id| id == e.run.id))
             .map(|mut e| {
                 if statements && result.is_none() && e.recoverable {
@@ -430,12 +579,16 @@ impl Read for ResultBlocks {
     type Output = Vec<String>;
 
     fn execute(cx: &mut Transaction<'_>, (owner, id, start): Self::Input) -> Result<Self::Output> {
-        let Some(entry) = receipts(cx, &owner)?.into_iter().find(|e| {
-            e.owner == owner
-                && e.run.id == id
-                && e.run.background
-                && e.run.state == State::Completed
-        }) else {
+        let Some(entry) = receipts(cx, &owner)?
+            .into_iter()
+            .filter_map(|e| e.visible(cx.now_ms()))
+            .find(|e| {
+                e.owner == owner
+                    && e.run.id == id
+                    && e.run.background
+                    && e.run.state == State::Completed
+            })
+        else {
             return Ok(vec![]);
         };
         // Appended pages cannot leak into the original export.
@@ -460,6 +613,7 @@ impl Read for Status {
         if let Some(entry) = receipts(cx, &owner)?
             .into_iter()
             .find(|e| e.run.id == id && e.owner == owner && e.run.background)
+            .and_then(|e| e.visible(cx.now_ms()))
         {
             return Ok(Some(entry.run));
         }
@@ -491,7 +645,7 @@ impl Mutation for Cancel {
         let run = &mut page[index].run;
         if run.state != State::Running {
             return Ok(MutationResult::Rejected((
-                Some(page.swap_remove(index).run),
+                page.swap_remove(index).visible(cx.now_ms()).map(|e| e.run),
                 None,
             )));
         }
@@ -500,12 +654,50 @@ impl Mutation for Cancel {
         let cleanup = super::iceberg_query::cancel(cx, run)?;
         run.state = State::Cancelled;
         run.finished_ms = Some(cx.now_ms());
-        for i in 0..page[index].blocks {
-            cx.delete_document(&block_key(id, i))?;
-        }
-        page[index].blocks = 0;
+        page[index].clear_result(cx)?;
         let run = page[index].run.clone();
         history.flush(cx)?;
         Ok(MutationResult::Success((Some(run), Some(cleanup))))
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct Age;
+
+#[cfg(test)]
+impl Mutation for Age {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_404;
+    type Input = (Uuid, i64);
+    type Output = (bool, bool);
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (id, days): Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        if days > 0 {
+            let mut history = Page::default();
+            let entry = history
+                .for_run(cx, id)?
+                .iter_mut()
+                .find(|e| e.run.id == id)
+                .unwrap();
+            if entry.run.state == State::Running {
+                entry.until = cx.now_ms();
+            } else {
+                entry.run.finished_ms = Some(cx.now_ms() - days * DAY);
+            }
+            history.flush(cx)?;
+        }
+        let retained = cx.document::<String>(&result_key(id))?.is_some()
+            || cx
+                .document::<Vec<iceberg_results::Stream>>(&iceberg_results::key(id))?
+                .is_some()
+            || !cx
+                .documents_after::<String>(&format!("iceberg-block/{id}/"), None, 1)?
+                .is_empty();
+        let metadata = cx.document::<String>(&owner_key(id))?.is_some()
+            || cx.document::<Request>(&statement_key(id))?.is_some();
+        Ok(MutationResult::Success((retained, metadata)))
     }
 }

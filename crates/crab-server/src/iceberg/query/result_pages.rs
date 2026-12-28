@@ -124,6 +124,7 @@ pub(super) async fn load_page(
         let chunk =
             super::read::<Fetch>(server, repo, (owner.to_owned(), run.id, page, offset)).await?;
         let Some(chunk) = chunk else {
+            history::check_result(run)?;
             if offset != 0 {
                 return Err(busy());
             }

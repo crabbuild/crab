@@ -653,7 +653,7 @@ export default function ServerSQL(props: Props) {
               {!busy && (
                 <Button
                   variant="outline"
-                  title="Run after leaving this page. Results up to 4 MiB are retained."
+                  title="Run after leaving this page. Results up to 4 MiB are retained for up to 24 hours."
                   disabled={!ready || !!running || !tab.sql.trim()}
                   onClick={() => void execute(true)}
                 >
