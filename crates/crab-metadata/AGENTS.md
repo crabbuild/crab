@@ -40,6 +40,8 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   log order. A ref that shows a transaction outside its logged chain is an error.
   The heads it builds must never reach the origin.
   Source: `crates/crab-metadata/src/capsule_protocol/store.rs`.
+- `RefHeadSnapshot::is_current` proves by one listing that no ref moved since a capture. It rests on two facts. Every write of a ref head has its own transaction, so a head never returns to an earlier body. A committed activation stays committed. A snapshot with an undecided activation, with accepted pushes or without strong object identities is never current. Keep that true for every new way to write a head.
+  Source: `crates/crab-metadata/src/capsule_protocol/store.rs`.
 - Validate manifest payloads before trusting refs and bulk index pointers; preserve the distinction between compacted manifest and journal-overlay snapshot.
   Source: `crates/crab-metadata/src/manifest_store.rs`.
 - Pack presence alone does not authorize object visibility; inspect closure evidence and its generation binding together.

@@ -25,8 +25,8 @@ use crab_read::{
 };
 use crab_remote::checkpoint::maintain_capsule_repository;
 use crab_remote_git::{
-    ObjectLimits, OperationKind, OperationLimits, RemoteGitRepository, RemoteGitRuntime,
-    RepositoryIdentity, RepositoryOptions,
+    GeneratedPack, ObjectLimits, OperationKind, OperationLimits, RemoteGitRepository,
+    RemoteGitRuntime, RepositoryIdentity, RepositoryOptions,
 };
 use crab_storage::{
     PendingObjects, StorageObservation, StorageObserver, StorageOperation, Store, StoreLayout,
@@ -76,6 +76,12 @@ fn setting(name: &str, default: usize) -> usize {
 }
 
 fn git(directory: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    let output = try_git(directory, args, input);
+    output.unwrap_or_else(|| panic!("git {args:?}"))
+}
+
+/// Run Git, and return its output if it succeeds.
+fn try_git(directory: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
         .args(args)
         .current_dir(directory)
@@ -90,8 +96,7 @@ fn git(directory: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let output = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
-    assert!(output.status.success(), "git {args:?}");
-    output.stdout
+    output.status.success().then_some(output.stdout)
 }
 
 /// Import marked commits into a new repository, and list them by mark.
@@ -192,6 +197,8 @@ struct Session {
     capture: CapsuleRepositoryCapture,
     /// The last opened view. Each push continues it, as the server does.
     view: Option<CapsuleRepositoryView>,
+    /// What the origin showed at last. The server also keeps it between two sessions.
+    origin: Option<(CapsuleRepositoryCapture, CapsuleRepositoryView)>,
     /// Accepted pushes that the origin lacks.
     waiting: Vec<LoggedPublication>,
     installed: InstalledHeads,
@@ -214,6 +221,7 @@ impl Session {
             runtime: Arc::new(RemoteGitRuntime::default()),
             layout,
             view: None,
+            origin: None,
             waiting: Vec::new(),
             installed: InstalledHeads::default(),
             borrows: true,
@@ -265,8 +273,18 @@ impl Session {
 
     /// Capture the origin and show the pushes that it lacks.
     async fn rebase(&mut self) {
-        self.capture = capture(&self.layout).await;
-        self.view = Some(self.capture.git_view(LIMITS).await.unwrap());
+        let (last, view) = self.origin.take().unzip();
+        let refs = CapsuleRepositoryCapture::current(self.layout.clone(), last.as_ref(), None);
+        let refs = refs.await.unwrap();
+        let is_unchanged = last.is_some_and(|last| last.shows_the_same(&refs));
+        let view = match view {
+            Some(view) if is_unchanged => view,
+            Some(view) => refs.git_view_after(&view, LIMITS).await.unwrap(),
+            None => refs.git_view(LIMITS).await.unwrap(),
+        };
+        self.capture = with_leaves(&refs);
+        self.view = Some(view.clone());
+        self.origin = Some((refs, view));
         for logged in std::mem::take(&mut self.waiting) {
             self.show(&logged).await;
             self.waiting.push(logged);
@@ -412,19 +430,16 @@ async fn repository(
     .unwrap()
 }
 
-/// Capture the origin's refs for views that also read leaves of their own.
 async fn capture(layout: &StoreLayout<Store>) -> CapsuleRepositoryCapture {
-    let root = crab_write::capsule_protocol::open_root(layout)
-        .await
-        .unwrap();
+    let refs = CapsuleRepositoryCapture::current(layout.clone(), None, None);
+    with_leaves(&refs.await.unwrap())
+}
+
+/// Refs of the origin for views that also read leaves of their own.
+fn with_leaves(refs: &CapsuleRepositoryCapture) -> CapsuleRepositoryCapture {
     // A test that observes these reads brings a store with such leaves.
-    let layout = match layout.store().pending_objects() {
-        Some(_) => layout.clone(),
-        None => layout.with_pending_objects(&PendingObjects::default()),
-    };
-    CapsuleRepositoryCapture::capture(layout, root, None)
-        .await
-        .unwrap()
+    let layout = refs.layout();
+    refs.with_layout(layout.with_pending_objects(&PendingObjects::default()))
 }
 
 async fn maintain(layout: &StoreLayout<Store>) {
@@ -518,6 +533,38 @@ impl Developer {
         commit
     }
 
+    /// Commit many versions of one large file. Git sends most of them as deltas, and the
+    /// repository stores such a pack as it came.
+    fn grow(&mut self, old: ObjectId) -> ObjectId {
+        const LINES: usize = 512;
+        let line = |number: usize| blake3::hash(&number.to_le_bytes()).to_hex().repeat(2);
+        let mut lines = (0..LINES).map(line).collect::<Vec<_>>();
+        let first = self.commits.len();
+        let mut stream = String::new();
+        for version in 0..24 {
+            let mark = version + 1;
+            let written = person(first + version);
+            stream.push_str(&format!("commit refs/scratch/{first}\nmark :{mark}\n"));
+            stream.push_str(&format!("committer {written}\ndata 4\ngrow\n"));
+            if version == 0 {
+                stream.push_str(&format!("from {old}\n"));
+            }
+            lines[self.random.below(LINES)] = line(self.random.below(1 << 20));
+            let content = lines.concat();
+            stream.push_str(&format!(
+                "M 100644 inline d0/large\ndata {}\n{content}\n",
+                content.len()
+            ));
+        }
+        let mut tip = old;
+        for commit in import(self.directory.path(), stream.as_bytes()) {
+            self.commits.push(commit);
+            self.parents.insert(commit, vec![tip]);
+            tip = commit;
+        }
+        tip
+    }
+
     /// Tag a commit, or an older tag.
     fn tag(&mut self, name: &str) -> ObjectId {
         let (kind, target) = match self.random.below(3) {
@@ -557,7 +604,7 @@ impl Developer {
                 _ => any,
             });
         };
-        Some(match self.random.below(11) {
+        Some(match self.random.below(13) {
             0 if name != MAIN => return None,
             1 => any,
             2 => self.commit(vec![old, any]),
@@ -565,6 +612,7 @@ impl Developer {
             // Rewrite the last commit, or the last two of them as one.
             4 | 5 => self.commit(self.parents[&old].clone()),
             6 => self.merge_many(old),
+            7 | 8 => self.grow(old),
             _ => {
                 let next = self.commit(vec![old]);
                 match self.random.below(3) {
@@ -678,6 +726,8 @@ async fn assert_closures(view: &CapsuleRepositoryView, developer: &Developer, st
 struct Fetched {
     planned: usize,
     stock: usize,
+    /// Objects of the clients that the sent deltas build on.
+    bases: usize,
 }
 
 /// Some client's fetch must bring all that it lacks and nothing that it cannot see.
@@ -763,10 +813,52 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
     assert!(lacked.is_empty(), "{step}: it lacks {lacked:?}");
     let hidden = &sent - &wanted;
     assert!(hidden.is_empty(), "{step}: it also gets {hidden:?}");
+    let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
+    let pack = repository.generate_pack_with_bases(&plan.object_ids, haves, completed, &cancel);
+    let pack = pack.await.unwrap();
     Fetched {
         planned: sent.len(),
         stock: developer.missing(&wants, &common).len(),
+        bases: receive(developer, &common, &pack, &wants, &step),
     }
+}
+
+/// Add a pack to a client that has only what `haves` reach. It must then have all
+/// that `wants` reach. Returns how many of its own objects the pack's deltas need.
+fn receive(
+    developer: &Developer,
+    haves: &[ObjectId],
+    pack: &GeneratedPack,
+    wants: &[ObjectId],
+    step: &str,
+) -> usize {
+    let list = |oids: &[ObjectId]| {
+        oids.iter()
+            .map(|oid| format!("{oid}\n"))
+            .collect::<String>()
+    };
+    let args = ["pack-objects", "--stdout", "--revs", "--quiet"];
+    let held = git(developer.directory.path(), &args, list(haves).as_bytes());
+    let client = tempfile::tempdir().unwrap();
+    git(client.path(), &["init", "--bare", "--quiet", "."], b"");
+    git(client.path(), &["index-pack", "--stdin"], &held);
+    let sent = std::fs::read(pack.path()).unwrap();
+    let args = ["index-pack", "--stdin", "--fix-thin"];
+    let installed = try_git(client.path(), &args, &sent);
+    let installed = installed.unwrap_or_else(|| panic!("{step}: the client lacks a delta base"));
+    let args = ["rev-list", "--objects", "--quiet", "--stdin"];
+    let reached = try_git(client.path(), &args, list(wants).as_bytes());
+    assert!(
+        reached.is_some(),
+        "{step}: the client lacks a wanted object"
+    );
+    // Git appends the bases to the pack, which then counts them too.
+    let name = String::from_utf8(installed).unwrap();
+    let name = name.trim_end().rsplit('\t').next().unwrap();
+    let path = client.path().join(format!("objects/pack/pack-{name}.pack"));
+    let installed = std::fs::read(path).unwrap();
+    let count = u32::from_be_bytes(installed[8..12].try_into().unwrap());
+    (count - pack.object_count()) as usize
 }
 
 /// Open what the origin shows by itself, without the pushes that it lacks.
@@ -906,6 +998,7 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
             let fetch = assert_fetch(&session, &mut developer, &step).await;
             fetched.planned += fetch.planned;
             fetched.stock += fetch.stock;
+            fetched.bases += fetch.bases;
         }
         // Continue from views of different ages.
         session.view = view.filter(|_| developer.random.below(6) > 0);
@@ -1000,12 +1093,19 @@ async fn a_continued_view_equals_a_fresh_one_and_git_itself() {
         borrowed += refs;
         fetched.planned += fetches.planned;
         fetched.stock += fetches.stock;
+        fetched.bases += fetches.bases;
     }
     println!("{borrowed} of the refs in {count} histories built on another one");
     assert!(borrowed >= count);
-    let Fetched { planned, stock } = fetched;
+    let Fetched {
+        planned,
+        stock,
+        bases,
+    } = fetched;
     println!("fetches send {planned} objects, and Git itself sends {stock}");
     assert!(planned * 20 < stock * 21);
+    println!("their deltas build on {bases} objects of the clients");
+    assert!(bases > 0);
 }
 
 #[derive(Default)]

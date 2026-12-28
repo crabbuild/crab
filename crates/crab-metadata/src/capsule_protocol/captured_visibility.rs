@@ -435,6 +435,17 @@ impl CapturedVisibility {
         Self::seed(store, initial, Some(reader), tips, present)
     }
 
+    /// Copy this capture for a reader whose `store` has everything that it names.
+    ///
+    /// Later controls can name leaves that only the reader's store shows.
+    #[must_use]
+    pub fn for_store(&self, store: Store) -> Self {
+        Self {
+            store,
+            ..self.clone()
+        }
+    }
+
     /// Forget the steps that the checkpoint recorded, so that no older tip is known.
     ///
     /// Use this for a root of the tagged format. Its steps can repeat objects that the

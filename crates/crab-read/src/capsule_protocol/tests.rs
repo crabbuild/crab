@@ -1920,6 +1920,69 @@ async fn activity_poll_matches_full_view_without_fetching_capsules() {
 }
 
 #[tokio::test]
+async fn a_capture_of_unchanged_refs_takes_one_round_trip() {
+    let inner = Arc::new(InMemory::new());
+    seed_prepared_multi_ref(inner.clone(), true, false).await;
+    let observer = Arc::new(RecordingObserver::default());
+    let store = Store::new(inner).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/test".to_owned());
+    let mut operations = Vec::new();
+    let mut last = None;
+    for _ in 0..2 {
+        let capture = CapsuleRepositoryCapture::current(router.clone(), last.as_ref(), None);
+        last = Some(capture.await.unwrap());
+        let observed = std::mem::take(&mut *observer.observations.lock().unwrap());
+        let observed = observed.iter().map(|observation| observation.operation);
+        operations.push(observed.collect::<Vec<_>>());
+    }
+    operations[1].sort_unstable_by_key(|operation| format!("{operation:?}"));
+    assert_eq!(
+        operations[1],
+        [StorageOperation::Get, StorageOperation::List],
+        "after {:?}",
+        operations[0]
+    );
+}
+
+#[tokio::test]
+async fn a_capture_shares_only_the_refs_that_are_still_there() {
+    let inner = Arc::new(InMemory::new());
+    let preparing = seed_prepared_multi_ref(inner.clone(), false, false).await;
+    let router = StoreLayout::new(Store::new(inner), "repositories/test".to_owned());
+    let current = async |last: Option<&CapsuleRepositoryCapture>| {
+        let capture = CapsuleRepositoryCapture::current(router.clone(), last, None);
+        capture.await.unwrap()
+    };
+    // Its publication is still open, so a write elsewhere can move its refs.
+    let open = current(None).await;
+    let path = router.capsule_transaction_path(preparing.activation_id());
+    let committed = preparing.commit().unwrap().encode().unwrap();
+    router
+        .store()
+        .put_overwrite(&path, committed)
+        .await
+        .unwrap();
+    let committed = current(Some(&open)).await;
+    assert!(!committed.shows_the_same(&open));
+    assert_eq!(committed.ref_view().unwrap().refs().len(), 2);
+    let again = current(Some(&committed)).await;
+    assert!(again.shows_the_same(&committed));
+    // The root names the default branch, and its heads stay as they are.
+    let root = again.root_snapshot().record();
+    let (last, next) = ("refs/heads/main", "refs/heads/feature");
+    let moved = root
+        .root()
+        .retarget_head(root.digest(), last, next)
+        .unwrap();
+    let moved = RootRecord::encode(moved).unwrap().bytes().clone();
+    let path = router.capsule_root_path();
+    router.store().put_overwrite(&path, moved).await.unwrap();
+    let moved = current(Some(&again)).await;
+    assert!(!moved.shows_the_same(&again));
+    assert_eq!(moved.ref_view().unwrap().head(), next);
+}
+
+#[tokio::test]
 async fn capsule_must_match_every_root_pointer_identity() {
     let inner = Arc::new(InMemory::new());
     seed_one_capsule(inner.clone(), Some("3".repeat(64))).await;

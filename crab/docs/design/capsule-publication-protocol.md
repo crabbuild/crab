@@ -93,10 +93,11 @@ The hard-cutover implementation is wired to the user-facing ordinary Git path:
   Ordinary incremental reads authenticate its footer range without transferring
   the complete visibility body or stable pack bodies. Selected source ranges
   retain Git pack checksum, entry CRC/delta, and reconstructed-object checks;
-- terminal unfiltered thin-pack fetches retain only delta bases covered by the
-  complete authenticated common-have set. OFS deltas are rewritten to
-  REF_DELTA without a full dependency sort; filtered, shallow, deepen, and
-  incomplete negotiations retain the self-contained conservative path;
+- thin-pack fetches retain only delta bases that the client provably has. It
+  named the object as a common have, or a wanted closure holds the object and an
+  unfiltered, non-shallow response leaves it out. OFS deltas are rewritten to
+  REF_DELTA without a full dependency sort. Any other base makes the response
+  carry the whole object;
 - `crab init`, native and remote-helper push, full and filtered
   clone/fetch/pull, `crab repack`, and repository GC use protocol v2 without
   a v1 fallback;
@@ -794,10 +795,10 @@ locator. Adjacent encoded entries are combined into bounded range reads.
 
 Every selected object is reconstructed and Git-object-ID verified. Delta bases
 are recursively read from the pinned view unless the response is thin and the
-base is a client-proven common have. Crab then writes one response pack:
+client provably has the base. Crab then writes one response pack:
 
 - a self-contained pack when thin-pack negotiation is absent;
-- a thin pack only when every omitted base is a proven common have.
+- a thin pack only when the client provably has every omitted base.
 
 Checkpoint visibility snapshots retain the complete incremental transition
 history needed to prove an exact prior tip-to-current-tip object delta.

@@ -766,16 +766,52 @@ pub struct RefHeadSnapshot {
     repository_id: String,
     ref_epoch: String,
     origin: Option<String>,
+    /// Digest of the listing behind this snapshot, if an equal one proves it current.
+    listed: Option<[u8; 32]>,
+}
+
+/// The ref-head objects of one repository, as its origin listed them.
+pub struct RefHeadListing(Vec<ObjectMeta>);
+
+impl RefHeadListing {
+    /// List the ref heads at `router`. This can overlap the read of the root.
+    pub async fn read(router: &StoreLayout<Store>) -> Result<Self> {
+        list_ref_head_objects(router).await.map(Self)
+    }
 }
 
 impl RefHeadSnapshot {
+    /// Capture the refs of `root`, starting from a `listing` of the same origin.
+    ///
+    /// The snapshot rests on another listing that begins after this call, so `listing`
+    /// can be older than `root`.
+    pub async fn capture_listed(
+        router: &StoreLayout<Store>,
+        root: &super::RepositoryRoot,
+        listing: RefHeadListing,
+        recent: Option<&CommittedActivations>,
+    ) -> Result<Self> {
+        capture_ref_head_snapshot_inner(router, root, None, recent, Some(listing))
+            .await?
+            .resolve_history(router, root)
+            .await
+    }
+
+    /// Whether `listing` proves that no ref moved since this capture.
+    ///
+    /// Both must come from the same origin, under the same root.
+    #[must_use]
+    pub fn is_current(&self, listing: &RefHeadListing) -> bool {
+        self.listed.is_some() && self.listed == listing_digest(&listing.0)
+    }
+
     /// Capture physical heads and activation outcomes for tip advertisement only.
     /// Resolve history on this same origin and root before reading objects.
     pub async fn capture_for_advertisement(
         router: &StoreLayout<Store>,
         root: &super::RepositoryRoot,
     ) -> Result<Self> {
-        capture_ref_head_snapshot_inner(router, root, None, None).await
+        capture_ref_head_snapshot_inner(router, root, None, None, None).await
     }
 
     /// Load the visible immutable pages without repeating mutable discovery.
@@ -859,6 +895,7 @@ impl RefHeadSnapshot {
             // Accepted heads have no provider identity to bind a body cache.
             identities: Vec::new(),
             origin: None,
+            listed: None,
         })
     }
 
@@ -950,7 +987,7 @@ pub async fn capture_ref_tips(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<super::RefTips> {
-    let snapshot = capture_ref_head_snapshot_inner(router, root, None, None).await?;
+    let snapshot = capture_ref_head_snapshot_inner(router, root, None, None, None).await?;
     super::materialize_ref_tips(root, &snapshot.heads, &snapshot.active)
 }
 
@@ -1049,7 +1086,7 @@ impl CommittedActivations {
         layout: &StoreLayout<Store>,
         root: &super::RepositoryRoot,
     ) -> Result<RefHeadSnapshot> {
-        capture_ref_head_snapshot_inner(layout, root, None, Some(self))
+        capture_ref_head_snapshot_inner(layout, root, None, Some(self), None)
             .await?
             .resolve_history(layout, root)
             .await
@@ -1070,7 +1107,7 @@ pub async fn capture_ref_heads_bounded(
         max_heads,
         remaining: std::sync::atomic::AtomicU64::new(max_body_bytes),
     };
-    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget), None).await?;
+    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget), None, None).await?;
     Ok(snapshot.into_heads())
 }
 
@@ -1101,6 +1138,7 @@ async fn capture_ref_head_snapshot_inner(
     root: &super::RepositoryRoot,
     budget: Option<&RefCaptureBudget>,
     recent: Option<&CommittedActivations>,
+    listed: Option<RefHeadListing>,
 ) -> Result<RefHeadSnapshot> {
     // A checkpoint, retained GET or preceding attempt can supply a body. The
     // fresh listing must still identify it before reuse. Empty tokens
@@ -1118,7 +1156,12 @@ async fn capture_ref_head_snapshot_inner(
                 None => load_checkpoint_ref_heads(router, root, origin.as_deref()).await,
             }
         },
-        list_ref_head_objects_bounded(router, budget),
+        async {
+            match listed {
+                Some(RefHeadListing(objects)) => Ok(objects),
+                None => list_ref_head_objects_bounded(router, budget).await,
+            }
+        },
     )?;
     let scope = origin
         .as_ref()
@@ -1179,6 +1222,12 @@ async fn capture_ref_head_snapshot_inner(
                     .ok_or_else(|| contract_error("captured head has no provider receipt"))
             })
             .collect::<Result<Vec<_>>>()?;
+        // A committed activation stays committed. Any other can still change without
+        // its head, so only a new capture tells what it became.
+        let is_settled = heads
+            .iter()
+            .filter_map(CapsuleRefHead::prepared_activation_id)
+            .all(|id| active.contains(id));
         return Ok(RefHeadSnapshot {
             heads: heads.into_iter().map(Arc::new).collect(),
             active: Arc::new(active),
@@ -1186,6 +1235,7 @@ async fn capture_ref_head_snapshot_inner(
             repository_id: root.repository_id().to_owned(),
             ref_epoch: root.ref_epoch().to_owned(),
             origin,
+            listed: listing_digest(&before).filter(|_| is_settled),
         });
     }
     Err(contract_error(
@@ -1314,6 +1364,30 @@ async fn list_ref_head_objects_bounded(
         .ok_or_else(|| contract_error("capsule ref-head limit exceeded"))?;
     objects.sort_unstable_by(|left, right| left.location.cmp(&right.location));
     Ok(objects)
+}
+
+/// Identify a listing whose objects all name their bodies.
+///
+/// Every write of a ref head has its own transaction, so no head returns to an earlier
+/// body. Equal listings therefore show that nothing changed between them, even if their
+/// pages were read at different times.
+fn listing_digest(objects: &[ObjectMeta]) -> Option<[u8; 32]> {
+    let mut hash = blake3::Hasher::new_derive_key("crab ref head listing v1");
+    for object in objects {
+        let (etag, version) = (object.e_tag.as_deref(), object.version.as_deref());
+        if !super::ref_head::cache::identifies_body(etag, version) {
+            return None;
+        }
+        for part in [Some(object.location.as_ref()), etag, version] {
+            hash.update(
+                &part
+                    .map_or(u64::MAX, |part| part.len() as u64)
+                    .to_le_bytes(),
+            );
+            hash.update(part.unwrap_or_default().as_bytes());
+        }
+    }
+    Some(*hash.finalize().as_bytes())
 }
 
 fn listed_version_matches(object: &ObjectMeta, etag: &ETag) -> bool {

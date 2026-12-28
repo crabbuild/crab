@@ -7,9 +7,9 @@ use crab_metadata::capsule_protocol::{
     AcceptedPublication, Capsule, CapsuleControl, CapsulePointer, CapsuleRun, CapsuleRunControl,
     CapturedVisibility, CheckpointPointer, LayeredCheckpoint, PackMemberDescriptor, PackRange,
     PackSourceDescriptor, PackSourceKind, PointerCatalog, PointerCatalogAssembly, RefHeadCache,
-    RefHeadSnapshot, RootRecord, RootSnapshot, VisibilityReconciliation, VisibleRefHeads,
-    apply_transaction_visibility_index, borrowed_tips, capture_ref_head_snapshot, capture_ref_tips,
-    load_root, resolve_referenced_activations, visibility_is_ready,
+    RefHeadListing, RefHeadSnapshot, RootRecord, RootSnapshot, VisibilityReconciliation,
+    VisibleRefHeads, apply_transaction_visibility_index, borrowed_tips, capture_ref_head_snapshot,
+    capture_ref_tips, load_root, resolve_referenced_activations, visibility_is_ready,
 };
 use crab_metadata::capsule_protocol::{
     materialize_visible_ref_heads, order_ref_controls, refs_before, select_ref_control_frontiers,
@@ -241,6 +241,50 @@ impl CapsuleRepositoryCapture {
         })
     }
 
+    /// Capture the root and refs that this repository has now.
+    ///
+    /// One round trip answers if neither changed since `earlier`, which must be a
+    /// capture of this repository from the same origin.
+    pub async fn current(
+        layout: StoreLayout<Store>,
+        earlier: Option<&Self>,
+        recent: Option<&crab_metadata::capsule_protocol::CommittedActivations>,
+    ) -> Result<Self> {
+        let (root, listing) = tokio::try_join!(
+            crab_metadata::capsule_protocol::load_root(&layout),
+            RefHeadListing::read(&layout),
+        )
+        .map_err(metadata_control_error)?;
+        let unchanged = earlier.filter(|earlier| {
+            earlier.root.record().digest() == root.record().digest()
+                && earlier.heads.is_current(&listing)
+        });
+        let heads = match unchanged {
+            // Neither ever returns to an earlier state, so both still held when the
+            // first of these two requests was answered.
+            Some(earlier) => Arc::clone(&earlier.heads),
+            None => Arc::new(
+                RefHeadSnapshot::capture_listed(&layout, root.record().root(), listing, recent)
+                    .await
+                    .map_err(metadata_control_error)?,
+            ),
+        };
+        Ok(Self {
+            layout,
+            root,
+            heads,
+        })
+    }
+
+    /// Whether both captures show the same root and refs.
+    ///
+    /// Only captures that share their heads count, as [`Self::current`] leaves them.
+    #[must_use]
+    pub fn shows_the_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.heads, &other.heads)
+            && self.root.record().digest() == other.root.record().digest()
+    }
+
     /// Show heads that a durable log accepted before this origin holds them.
     ///
     /// This capture's store must also serve the accepted leaves. Supply every
@@ -403,10 +447,11 @@ impl CapsuleRepositoryCapture {
     /// A checkpoint or run that both views name is not read again. Under the
     /// same root, only transactions that `previous` lacks are ordered and
     /// applied. Refs and closures equal those of [`Self::git_view`];
-    /// independent transactions can have another valid order. `previous` must
-    /// read this repository through the same store. A view of another kind or
-    /// repository supplies nothing, and neither does one that keeps other
-    /// accepted leaves than this capture.
+    /// independent transactions can have another valid order. The new view reads
+    /// through the layout of this capture. A view of another kind or repository
+    /// supplies nothing, and neither does one that keeps other accepted leaves
+    /// than this capture. A view without any read only what the origin has, so
+    /// every capture can continue it.
     pub async fn git_view_after(
         &self,
         previous: &CapsuleRepositoryView,
@@ -416,7 +461,8 @@ impl CapsuleRepositoryCapture {
             let layout = view.metadata_layout.as_ref();
             view.paged_visibility.is_some()
                 && layout.is_some_and(|layout| layout.repo_prefix() == self.layout.repo_prefix())
-                && view.pending.as_ref() == self.layout.store().pending_objects()
+                && (view.pending.is_none()
+                    || view.pending.as_ref() == self.layout.store().pending_objects())
         });
         if let Some(previous) = previous
             && let Some(view) = self.extend_git_view(previous, limits).await?
@@ -538,7 +584,8 @@ impl CapsuleRepositoryCapture {
         }
         let mut refs = previous.refs.clone();
         let mut peeled_refs = previous.peeled_refs.clone();
-        let mut visibility = VisibilityReconciliation::Paged(Arc::clone(closures));
+        let closures = closures.for_store(self.layout.store().clone());
+        let mut visibility = VisibilityReconciliation::Paged(Arc::new(closures));
         let controls = order_ref_controls(
             &mut refs,
             &mut peeled_refs,
@@ -5745,10 +5792,11 @@ async fn assemble_layered_control_view(
         for control in view.capsule_controls.iter() {
             journal.remove(control.transaction_id());
         }
+        let closures = closures.for_store(router.store().clone());
         (
             view.refs.clone(),
             view.peeled_refs.clone(),
-            VisibilityReconciliation::Paged(Arc::clone(closures)),
+            VisibilityReconciliation::Paged(Arc::new(closures)),
             view.capsule_controls.clone(),
         )
     } else {
