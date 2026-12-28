@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { evaluate } from "./table-quality";
+import { evaluate } from "./table-quality-query";
 import { binding } from "./table-review";
 
 const policy = {
