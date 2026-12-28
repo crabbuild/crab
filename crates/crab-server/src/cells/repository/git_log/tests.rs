@@ -47,6 +47,29 @@ fn oid(value: u8) -> String {
     format!("{value:040x}")
 }
 
+fn pusher() -> IdentityKey {
+    IdentityKey {
+        issuer: "issuer".into(),
+        subject: "subject".into(),
+    }
+}
+
+/// What a push of `main` tells about its pusher.
+fn recent(push: &Submission) -> recent_pushes::RecordInput {
+    let update = &push.entry.accepted.refs[0];
+    recent_pushes::RecordInput {
+        actor: pusher(),
+        intent: recent_pushes::Intent {
+            plan: push.transaction.plan_id().unwrap().into(),
+            branches: vec![recent_pushes::Branch {
+                name: update.name.clone(),
+                oid: update.oid.clone().unwrap(),
+            }],
+            transaction: None,
+        },
+    }
+}
+
 /// Does to the log what only time or another version of the server does.
 pub(in crate::cells::repository) struct Exercise;
 
@@ -57,13 +80,15 @@ pub(in crate::cells::repository) struct Steps {
     /// Time that passes before the log is settled.
     wait_ms: i64,
     settle: Option<Mark>,
+    /// Whose recent pushes to list.
+    recent_of: Option<IdentityKey>,
 }
 
 impl Mutation for Exercise {
     const CLASS: &'static str = Append::CLASS;
     const ID: u32 = 65_506;
     type Input = Steps;
-    /// Keys of the log afterwards.
+    /// Keys of the log afterwards, or the plans of the recent pushes.
     type Output = Vec<String>;
 
     fn execute(context: &mut Transaction<'_>, steps: Steps) -> Result<MutationResult<Vec<String>>> {
@@ -73,6 +98,11 @@ impl Mutation for Exercise {
         context.wait(steps.wait_ms);
         if let Some(mark) = steps.settle {
             Settle::execute(context, mark)?;
+        }
+        if let Some(actor) = steps.recent_of {
+            let recent = recent_pushes::List::execute(context, actor)?;
+            let plans = recent.into_iter().map(|push| push.plan);
+            return Ok(MutationResult::Success(plans.collect()));
         }
         Ok(MutationResult::Success(context.keys("git/log/")?))
     }
@@ -539,10 +569,6 @@ async fn a_session_ends_only_after_its_last_entry_is_filed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn readers_find_the_hints_of_a_push_before_and_after_it_is_filed() {
     let mut owner = Owner::start().await;
-    let actor = IdentityKey {
-        issuer: "issuer".into(),
-        subject: "subject".into(),
-    };
     let merges = push_attribution::Authority {
         repository: owner.cell.target,
         ownership_epoch: 1,
@@ -556,17 +582,7 @@ async fn readers_find_the_hints_of_a_push_before_and_after_it_is_filed() {
         let (mut group, _) = owner.prepare(plan, 64).await;
         let push = &mut group.pushes[0];
         let transaction = push.transaction.id().unwrap();
-        push.hints.recent = Some(recent_pushes::RecordInput {
-            actor: actor.clone(),
-            intent: recent_pushes::Intent {
-                plan: push.transaction.plan_id().unwrap().into(),
-                branches: vec![recent_pushes::Branch {
-                    name: MAIN.into(),
-                    oid: oid(plan),
-                }],
-                transaction: None,
-            },
-        });
+        push.hints.recent = Some(recent(push));
         push.hints.attribution = Some(push_attribution::Attribution {
             publication: version(&transaction),
             authority: Some(merges),
@@ -580,7 +596,7 @@ async fn readers_find_the_hints_of_a_push_before_and_after_it_is_filed() {
     let mut answers = Vec::new();
     for filed in 0..=3 {
         owner.settle(owner.epoch, filed).await.unwrap();
-        let recent = owner.read::<recent_pushes::List>(actor.clone()).await;
+        let recent = owner.read::<recent_pushes::List>(pusher()).await;
         let recent = recent.into_iter().filter_map(|push| push.transaction);
         let chain = push_attribution::VerifyInput {
             reference: MAIN.into(),
@@ -593,6 +609,27 @@ async fn readers_find_the_hints_of_a_push_before_and_after_it_is_filed() {
     }
     transactions.reverse();
     assert_eq!(answers, vec![(transactions, true); 4]);
+    fixtures::close(&owner._server).await;
+}
+
+/// The last push of a session waits to be filed until the session ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfiled_push_is_recent_for_a_day() {
+    let mut owner = Owner::start().await;
+    let (mut group, _) = owner.prepare(1, 64).await;
+    let push = &mut group.pushes[0];
+    push.hints.recent = Some(recent(push));
+    owner.commit(group).await;
+    let mut listed = Vec::new();
+    for hours in [0, 25] {
+        let steps = Steps {
+            wait_ms: hours * 60 * 60 * 1000,
+            recent_of: Some(pusher()),
+            ..Default::default()
+        };
+        listed.push(owner.write::<Exercise>(steps).await.len());
+    }
+    assert_eq!(listed, [1, 0]);
     fixtures::close(&owner._server).await;
 }
 

@@ -120,11 +120,13 @@ impl Read for List {
 
     fn execute(context: &mut Transaction<'_>, actor: IdentityKey) -> Result<Self::Output> {
         let mut entries = retained(context, &key(&actor)?)?;
+        let earliest = context.now_ms().saturating_sub(WINDOW_MS);
         // The log holds the latest pushes before it files them here.
         let unfiled = super::git_log::unfiled(context)?.filter_map(|push| {
             let recent = push.map(|(accepted_at, hints)| {
-                let recent = hints.recent.filter(|recent| recent.actor == actor)?;
-                Some((recent.intent, accepted_at))
+                let is_wanted = |recent: &RecordInput| recent.actor == actor;
+                let recent = hints.recent.filter(is_wanted)?;
+                (accepted_at >= earliest).then_some((recent.intent, accepted_at))
             });
             recent.transpose()
         });

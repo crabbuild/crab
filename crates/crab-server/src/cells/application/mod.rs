@@ -388,7 +388,7 @@ fn decode_bytes(value: cellar::storage::StoredValue) -> Result<Vec<u8>> {
     let cellar::storage::StoredValue::Structured(value) = value else {
         return Err(Error::Invalid("Cell value is a document"));
     };
-    let mut value = clone::decode(&value).map_err(Error::sdk)?;
+    let mut value = clone::decode(&value).map_err(|_| Error::Invalid("Cell value is damaged"))?;
     match value.objects.pop() {
         Some(Object::ArrayBuffer { bytes, .. }) => Ok(bytes),
         _ => Err(Error::Invalid("Cell value holds no bytes")),
