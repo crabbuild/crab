@@ -1208,10 +1208,20 @@ async fn writer_lifetime_and_quota_apply_to_concurrent_publications_but_allow_re
     let issued = manage(&app, "POST", &tokens, Body::from(body.to_string())).await;
     assert_eq!(issued.status(), StatusCode::CREATED);
     let writer: CreatedRegistryToken = serde_json::from_value(json_body(issued).await).unwrap();
-    let (a, b) = tokio::join!(
-        send(&app, "PUT", first, &writer.secret, "left"),
-        send(&app, "PUT", second, &writer.secret, "next")
-    );
+    // A PUT without a declared length reserves the maximum upload size
+    // and can exhaust admission before both clients reach the quota check.
+    let publish = |path: &str, bytes: &'static str| {
+        app.clone().oneshot(
+            Request::put(path)
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, bearer(&writer.secret))
+                .header(header::CONTENT_LENGTH, bytes.len())
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+    };
+    let (a, b) = tokio::join!(publish(first, "left"), publish(second, "next"));
+    let (a, b) = (a.unwrap(), b.unwrap());
     let (loser, winner) = match (a.status(), b.status()) {
         (StatusCode::CREATED, StatusCode::FORBIDDEN) => (second, "left"),
         (StatusCode::FORBIDDEN, StatusCode::CREATED) => (first, "next"),
