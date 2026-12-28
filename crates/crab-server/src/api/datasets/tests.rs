@@ -534,6 +534,18 @@ async fn discovery_ranks_before_opening_manifests_and_continues_across_empty_pag
     assert_eq!(empty["items"], json!([]));
     assert_eq!(empty["matches"], 0);
     assert!(empty["next"].is_null());
+    // Expiring the probes must restore the cold budget even when every
+    // repository still has a projection in memory.
+    for repo in h.server.repositories.values() {
+        repo.expire_browse_probe().await;
+    }
+    let updated = "/api/datasets?sort=updated&tag=format:csv";
+    let cold = h.json(updated, &alice).await;
+    assert_eq!(cold["items"], json!([]));
+    let next = cold["next"].as_str().unwrap();
+    let last = h.json(&format!("{updated}&after={next}"), &alice).await;
+    assert!(last["next"].is_null());
+    assert_eq!(last["items"], json!([]));
     for params in [
         "tag=format:csv&".repeat(17),
         "sort=unknown".into(),
