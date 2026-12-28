@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crab_git::receive_wire::MAX_COMMANDS;
 use crab_lfs::LfsLockManager;
 use crab_metadata::capsule_protocol::CapsuleRun;
 use crab_remote::checkpoint::publish_capsule_checkpoint;
@@ -1014,6 +1015,29 @@ async fn a_name_that_storage_may_refuse_is_published_directly() {
     // The client hears of a refusal only if the origin answers before the reply.
     let origin = origin_tip(&requests, &repo, &name).await;
     assert_eq!(origin.as_deref(), Some(tip.as_str()));
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_push_can_create_move_and_delete_every_branch_that_it_can_name() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let names = (0..MAX_COMMANDS).map(|number| format!("refs/heads/team/{number}"));
+    let names = names.collect::<Vec<_>>();
+    let push_all = async |source: &str| {
+        let updates = names.iter().map(|name| format!("{source}:{name}"));
+        push(&path, &url(&host), updates).await;
+    };
+    push_all("HEAD").await;
+    let second = commit(&path, "second").await;
+    push_all("HEAD").await;
+    let moved = requests.refs(&repo).await;
+    assert!(names.iter().all(|name| moved.get(name) == Some(&second)));
+    push_all("").await;
+    let left = requests.refs(&repo).await.into_keys();
+    assert_eq!(left.collect::<Vec<_>>(), ["refs/heads/main"]);
     host.stop(ShutdownMode::Preserve).await;
 }
 

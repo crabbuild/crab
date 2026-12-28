@@ -8,7 +8,8 @@ use crate::validation::validate_content_hash;
 use super::{CapsuleTransaction, CapsuleTransactionRecord, CapsuleTransactionStatus};
 
 const CAPSULE_PLAN_VERSION: u32 = 1;
-const MAX_CAPSULE_PLAN_BYTES: u64 = 64 * 1024;
+// A root names every ref, so its size also bounds the edits of one transaction.
+const MAX_CAPSULE_PLAN_BYTES: u64 = super::MAX_ROOT_BYTES;
 
 /// Immutable binding between one reviewed plan and its capsule commit marker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,9 +81,11 @@ pub async fn ensure_capsule_plan_unattempted(
     Ok(())
 }
 
-/// Persist the plan binding before any ref head can become visible.
-pub async fn prepare_capsule_plan(
-    store: &Store,
+/// Bind a plan to one activation without storing anything.
+///
+/// Call this before a durable decision about the transaction. Recovery stores the same
+/// binding, so a decision whose plan cannot be stored would never end.
+pub fn bind_capsule_plan(
     router: &StoreLayout<Store>,
     transaction: &CapsuleTransaction,
     activation_id: &str,
@@ -102,7 +105,20 @@ pub async fn prepare_capsule_plan(
         transaction: transaction.clone(),
     };
     validate(router, &intent)?;
-    write_exact(store, &router.capsule_plan_intent_path(plan_id), &intent).await?;
+    encode(&intent)?;
+    Ok(intent)
+}
+
+/// Persist the plan binding before any ref head can become visible.
+pub async fn prepare_capsule_plan(
+    store: &Store,
+    router: &StoreLayout<Store>,
+    transaction: &CapsuleTransaction,
+    activation_id: &str,
+) -> Result<CapsulePlanReceipt> {
+    let intent = bind_capsule_plan(router, transaction, activation_id)?;
+    let path = router.capsule_plan_intent_path(intent.plan_id());
+    write_exact(store, &path, &intent).await?;
     Ok(intent)
 }
 
@@ -403,11 +419,7 @@ async fn read_optional(
     Ok(Some(receipt))
 }
 
-async fn write_exact(
-    store: &Store,
-    path: &object_store::path::Path,
-    receipt: &CapsulePlanReceipt,
-) -> Result<()> {
+fn encode(receipt: &CapsulePlanReceipt) -> Result<Bytes> {
     let body = serde_json::to_vec(receipt)
         .map(Bytes::from)
         .map_err(|error| MetadataError::Internal(format!("serialize capsule plan: {error}")))?;
@@ -417,6 +429,15 @@ async fn write_exact(
             maximum: MAX_CAPSULE_PLAN_BYTES,
         });
     }
+    Ok(body)
+}
+
+async fn write_exact(
+    store: &Store,
+    path: &object_store::path::Path,
+    receipt: &CapsulePlanReceipt,
+) -> Result<()> {
+    let body = encode(receipt)?;
     match store.create_strict(path, body.clone()).await {
         Ok(()) => Ok(()),
         Err(StorageError::StateConflict { .. }) => {
