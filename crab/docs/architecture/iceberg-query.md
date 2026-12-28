@@ -37,7 +37,10 @@ placement generation. Admission, peer reads and delivery recheck access.
 
 From the repository root, build the embedded UI and debug worker. The
 focused Unix checks below use the CI stack size and run one test at a
-time. Allow for the real 90-second coordinator lease.
+time. Allow for the real 90-second coordinator lease. The replica tests
+use `openssl` to create Ed25519 peer certificates. Check that
+`openssl version` reports OpenSSL 3. On macOS with Homebrew, run
+`export PATH="$(brew --prefix openssl@3)/bin:$PATH"` if LibreSSL is first.
 
 ```sh
 export RUST_MIN_STACK=8388608

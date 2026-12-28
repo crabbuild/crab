@@ -1493,6 +1493,12 @@ async fn sql_alarm_reopens_the_accepted_commit_after_coordinator_loss() {
 
     let (mut h, s3, key, alice, path) = setup().await;
     populate(&h, &s3, &key, &path, "first", &[[1, 2, 9]]).await;
+    // The HTTP harness skips serve's readiness transition. Recovery only
+    // admits work after the local Cell host has started serving.
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(h.server.accepts_new_cells());
     let recovery = tokio::spawn(crate::iceberg::query::dispatch(
         h.server.clone(),
         h.sql_work.take().unwrap(),
