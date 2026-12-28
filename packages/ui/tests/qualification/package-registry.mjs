@@ -296,7 +296,7 @@ try {
   const strict = page.getByLabel("Require short-lived registry tokens");
   const quota = page.getByLabel("Storage quota in bytes");
   await strict.check();
-  await quota.fill(String(bytes.length));
+  await quota.fill(String(bytes.length + 4));
   await pause.check();
   await button("Save Policy").click();
   const paused = page.getByText("Writes paused", { exact: true });
@@ -304,7 +304,7 @@ try {
   await page.reload();
   await expect(pause).toBeChecked();
   await expect(strict).toBeChecked();
-  await expect(quota).toHaveValue(String(bytes.length));
+  await expect(quota).toHaveValue(String(bytes.length + 4));
   assert.deepEqual(await (await page.request.get(path)).body(), bytes);
   await pause.uncheck();
   await button("Save Policy").click();
@@ -340,6 +340,27 @@ try {
   await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
   await expect(secret).toHaveCount(0);
   assert.equal((await read()).status, 401);
+  await page.getByLabel("Token name").fill("Release publisher");
+  await page.getByRole("button", { name: /^Write write/ }).click();
+  await expect(button("15 minutes")).toHaveAttribute("aria-pressed", "true");
+  await expect(button("90 days")).toHaveCount(0);
+  await button("Create Package Token").click();
+  const writer = await secret.inputValue();
+  const publish = (version, body) =>
+    fetch(
+      new URL(`/pkg/${owner}/releases/generic/tool/${version}/file`, origin),
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${writer}` },
+        body,
+        redirect: "error",
+      },
+    );
+  const results = await Promise.all([publish(2, "left"), publish(3, "next")]);
+  assert.deepEqual(results.map((reply) => reply.status).sort(), [201, 403]);
+  const firstWon = results[0].status === 201;
+  const reuse = await publish(firstWon ? 3 : 2, firstWon ? "left" : "next");
+  assert.equal(reuse.status, 201);
   if (failures.length)
     throw new AggregateError(failures, "Registry clients failed");
 } finally {
