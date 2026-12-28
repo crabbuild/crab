@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 from urllib.parse import urlsplit
 import uuid
 
@@ -67,9 +68,11 @@ def evaluate_table(args):
         raise ValueError("Check exceeds one million rows. Use the Spark operator check.")
     distinct = pc.count_distinct(values).as_py() if policy["unique"] else None
     checks = evaluate(policy, len(values), values.null_count, distinct)
-    print(json.dumps({"commit": args.commit, "rules_sha256": hashlib.sha256(raw).hexdigest(),
-                      "checks": checks}))
-    return 0 if all(checks.values()) else 2
+    passed = all(checks.values())
+    if not passed or not args.quiet_on_success:
+        print(json.dumps({"commit": args.commit, "rules_sha256": hashlib.sha256(raw).hexdigest(),
+                          "table": policy["table"], "checks": checks}))
+    return 0 if passed else 2
 
 
 def report(args, state):
@@ -85,15 +88,31 @@ def report(args, state):
         raise RuntimeError(f"Could not publish quality status (HTTP {response.status_code})")
 
 
+def branch_head(server, repository, branch):
+    # Resolve once without checking out the monitored repository. Both the
+    # Iceberg warehouse and any status report must use this exact commit.
+    ref = "refs/heads/" + branch
+    url = f"{server.rstrip('/')}/git/{repository}.git"
+    result = subprocess.run(["git", "ls-remote", "--exit-code", "--refs", url, ref],
+                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                            capture_output=True, timeout=30, check=True)
+    oid, separator, name = result.stdout.decode().rstrip("\n").partition("\t")
+    if not separator or name != ref or not re.fullmatch("[0-9a-f]{40}", oid):
+        raise ValueError("Expected one exact branch head")
+    return oid
+
+
 def check(args):
-    if not re.fullmatch("[0-9a-f]{40}", args.commit):
-        raise ValueError("Expected a full Git commit")
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repository) or ".." in args.repository.split("/"):
         raise ValueError("Expected owner/repository")
     origin = urlsplit(args.server)
     if (origin.scheme != "https" or not origin.hostname or origin.username is not None
             or origin.path not in ("", "/") or origin.query or origin.fragment):
         raise ValueError("Choose the HTTPS origin of the Crab Server")
+    if args.commit is None:
+        args.commit = branch_head(args.server, args.repository, args.branch)
+    if not re.fullmatch("[0-9a-f]{40}", args.commit):
+        raise ValueError("Expected a full Git commit")
     if not args.report:
         return evaluate_table(args)
     report(args, "pending")
@@ -108,8 +127,12 @@ def check(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("server", "s3", "repository", "commit"):
+    for option in ("server", "s3", "repository"):
         parser.add_argument("--" + option, required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--commit", help="Full candidate commit for a required check")
+    target.add_argument("--branch", help="Branch name to resolve once for a scheduled check")
+    parser.add_argument("--quiet-on-success", action="store_true", help="Only print failing checks for cron")
     parser.add_argument("--report", metavar="CONTEXT", help="Report this required status with CRAB_STATUS_TOKEN")
     parser.add_argument("rules", type=Path)
     raise SystemExit(check(parser.parse_args()))

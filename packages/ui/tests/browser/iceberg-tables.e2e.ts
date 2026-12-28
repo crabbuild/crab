@@ -480,15 +480,14 @@ test("finder bounds catalog reads, resumes a canceled page and keeps links pinne
     (url) => url.pathname === "/api/repos/team/project/tables",
     async (route) => {
       const params = new URL(route.request().url()).searchParams;
-      const namespace = params.get("namespace");
       const cursor = params.get("cursor");
       const pinned = params.get("rev") === lifecycle.head;
       expect(params.has("table")).toBe(false);
       if (pinned) {
-        reads.push(cursor ?? namespace ?? "root");
-        if (reads.length === 9) await paused;
+        expect(params.has("namespace")).toBe(false);
+        reads.push(params.get("find") + "/" + (cursor ?? "first"));
+        if (reads.length === 2) await paused;
       }
-      const pageNumber = Number(cursor ?? 1);
       return route.fulfill({
         json: {
           commit: lifecycle.head,
@@ -497,20 +496,15 @@ test("finder bounds catalog reads, resumes a canceled page and keeps links pinne
             reference: "refs/heads/main",
             region: "us-east-1",
           },
-          namespaces: !namespace
-            ? ["analytics"]
-            : namespace === "analytics" && !cursor
-              ? ["analytics.archive"]
-              : [],
+          namespaces: pinned ? [] : ["analytics"],
           next_cursor:
-            namespace === "analytics" && pageNumber < 7
-              ? String(pageNumber + 1)
-              : null,
-          tables:
-            namespace === "analytics.archive"
-              ? ["events"]
-              : namespace
-                ? ["daily_" + pageNumber]
+            params.get("find") === "event" && !cursor ? "next" : null,
+          tables: !pinned
+            ? []
+            : params.get("find") === "daily"
+              ? ["analytics.daily_1", "archive.daily_2"]
+              : cursor
+                ? ["analytics.archive.events"]
                 : [],
           table: null,
         },
@@ -525,10 +519,10 @@ test("finder bounds catalog reads, resumes a canceled page and keeps links pinne
   expect(reads).toHaveLength(0);
   await query.press("Enter");
   await expect(dialog.getByText("Partial results")).toBeVisible();
-  expect(reads).toEqual(["root", "analytics", "2", "3", "4", "5", "6", "7"]);
+  expect(reads).toEqual(["event/first"]);
   const more = dialog.getByRole("button", { name: "Continue" });
   await more.click();
-  await expect.poll(() => reads.length).toBe(9);
+  await expect.poll(() => reads.length).toBe(2);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   resume();
   await more.click();
@@ -539,9 +533,14 @@ test("finder bounds catalog reads, resumes a canceled page and keeps links pinne
       lifecycle.head +
       "?namespace=analytics.archive&table=events",
   );
+  await query.fill("archive.events");
+  await expect(dialog.getByRole("link")).toHaveCount(1);
+  expect(reads).toEqual(["event/first", "event/next", "event/next"]);
   await query.fill("daily");
-  await expect(dialog.getByRole("link")).toHaveCount(7);
-  expect(reads.slice(8)).toEqual(["analytics.archive", "analytics.archive"]);
+  await expect(dialog.getByRole("link")).toHaveCount(0);
+  await query.press("Enter");
+  await expect(dialog.getByRole("link")).toHaveCount(2);
+  expect(reads.at(-1)).toBe("daily/first");
   await expectNoAccessibilityViolations(page);
 });
 
@@ -580,6 +579,95 @@ test("client examples pin historical snapshots without rounding IDs", async ({
     );
   }
   await expectNoAccessibilityViolations(page);
+});
+
+test("migration, quality scheduling and storage trends stay read-only on phones", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 812 });
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const base = structuredClone(previewSchema);
+  base.fields[1].name = 'event "type"';
+  const older = "9007199254740995";
+  const lifecycle = await mockSnapshots(page, previewSchema, true, (params) =>
+    params.get("snapshot") === older
+      ? { commit: params.get("rev")!, schema: base }
+      : undefined,
+  );
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (
+      (pathname.includes("/tables/") && pathname.startsWith("/api/")) ||
+      request.method() === "POST"
+    )
+      requests.push(pathname);
+  });
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&panel=history",
+  );
+  const dialog = page.getByRole("dialog");
+  const click = (name: string) =>
+    page.getByRole("button", { name, exact: true }).click();
+  const fits = async () => {
+    expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(
+      0,
+    );
+    await expectNoAccessibilityViolations(page);
+  };
+  await click("Storage trends");
+  await expect(
+    dialog
+      .getByRole("list", { name: "File size by snapshot" })
+      .getByRole("link"),
+  ).toHaveCount(2);
+  await dialog.getByRole("tab", { name: "Data files" }).click();
+  await expect(dialog.getByRole("link").first()).toHaveAttribute(
+    "href",
+    new RegExp(lifecycle.head + ".*snapshot=712"),
+  );
+  await fits();
+  await dialog.getByRole("tab", { name: "Delete files" }).click();
+  await expect(dialog).toContainText("No delete files reported");
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("link", { name: /Compare snapshot 9007199254740995/ })
+    .click();
+  await click("Migration preview");
+  await click("Needs review (1)");
+  await expect(dialog.getByLabel("Migration SQL")).toContainText(
+    '"payload" AS "event ""type"""',
+  );
+  const target = dialog.getByRole("link", { name: "Open target in SQL" });
+  await expect(target).toHaveAttribute(
+    "href",
+    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events&panel=sql`,
+  );
+  await fits();
+  await page.keyboard.press("Escape");
+  await click("Swap versions");
+  await click("Migration preview");
+  await expect(target).toHaveAttribute(
+    "href",
+    new RegExp(lifecycle.head + ".*snapshot=" + older + "&panel=sql"),
+  );
+  await page.keyboard.press("Escape");
+  await click("Swap versions");
+  await click("Schedule checks");
+  await dialog.getByRole("combobox").selectOption({ label: "Hourly at :17" });
+  await expect(dialog.getByLabel("Cron schedule")).toContainText("17 * * * *");
+  await fits();
+  await click("Copy rules");
+  await expect(dialog.getByRole("button", { name: "Copied" })).toBeVisible();
+  const policy = JSON.parse(
+    await page.evaluate(() => navigator.clipboard.readText()),
+  );
+  expect(policy).toMatchObject({
+    column: "event_id",
+    table: "analytics.events",
+    unique: true,
+  });
+  expect(requests).toEqual([]);
 });
 
 test("compares retained snapshots with position deletes and exact 64-bit keys", async ({

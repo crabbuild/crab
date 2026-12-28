@@ -13,6 +13,7 @@ import type { FilePreview } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import type { Version } from "./table-compare";
 import { sqlIdentifier } from "./files/previews/data/query";
+import { MonitorSetup } from "./table-monitor";
 import { CommitFile } from "./table-library";
 import { runQuery } from "./table-query";
 import type { Pair } from "./table-diff";
@@ -112,6 +113,7 @@ export function Quality({
     minRows: Number(min),
     maxNullPercent: Number(max),
   };
+  const rules = JSON.stringify(policy, null, 2) + "\n";
   const loaded =
     original &&
     Object.entries(original.policy).every(
@@ -325,6 +327,7 @@ export function Quality({
             Run checks
           </Button>
         )}
+        {valid && !status && <MonitorSetup table={name} rules={rules} />}
         <span className="text-xs text-muted-foreground">
           {loaded ? "Git rules · " : ""}Up to two server scans. Only target
           values determine pass or fail.
@@ -380,7 +383,7 @@ export function Quality({
           branch={branch}
           commit={source.commit}
           inputs={[]}
-          tab={{ name, sql: JSON.stringify(policy, null, 2) + "\n" }}
+          tab={{ name, sql: rules }}
         />
       )}
       <p className="text-xs text-muted-foreground">

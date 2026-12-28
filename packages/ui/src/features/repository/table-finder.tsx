@@ -24,13 +24,11 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { endpoint, request, type Repository } from "@/lib/api";
 import type { IcebergBrowserView } from "@/lib/contracts";
-import { formatCount, short } from "@/lib/format";
+import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 
-type Page = { namespace?: string; cursor?: string };
-type Entry = { namespace: string; table: string };
-const PAGE_BUDGET = 8;
+type Results = { term: string; names: string[]; cursor: string | null };
 
 export function TableFinder({
   repo,
@@ -69,12 +67,15 @@ function Finder({
   capture: ReturnType<typeof useRequestLifetime>;
 }) {
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Entry[]>([]);
-  const [pages, setPages] = useState(0);
+  const [results, setResults] = useState<Results>();
+  const term = query.trim().toLowerCase();
+  // Narrowing a result set is local. A broader query needs its own cursor.
+  const loaded = results && term.includes(results.term) ? results : undefined;
+  const matches = loaded?.names.filter((name) => name.includes(term)) ?? [];
+  const more = !loaded || !!loaded.cursor;
   const [limit, setLimit] = useState(30);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const queue = useRef<Page[]>([{}]);
   const abort = useRef<AbortController | null>(null);
   useEffect(() => () => abort.current?.abort(), []);
 
@@ -86,40 +87,30 @@ function Finder({
     setError("");
     setLoading(true);
     try {
-      // A cursor belongs to the exact reference that issued it. Start at
-      // the commit even when the visible catalog is browsing a branch.
-      for (let i = 0; i < PAGE_BUDGET && queue.current.length; i++) {
-        const { namespace, cursor } = queue.current[0];
-        const { data } = await request<IcebergBrowserView>(
-          endpoint(repo, "tables", { rev: commit, namespace, cursor }),
-          controller.signal,
-          repo.id,
-          undefined,
-          undefined,
-          operation.current,
+      const find = loaded?.term ?? term;
+      const cursor = loaded?.cursor ?? undefined;
+      const { data } = await request<IcebergBrowserView>(
+        endpoint(repo, "tables", { rev: commit, find, cursor }),
+        controller.signal,
+        repo.id,
+        undefined,
+        undefined,
+        operation.current,
+      );
+      operation.check();
+      if (!data.connection || data.commit !== commit)
+        throw new Error(
+          "The catalog revision changed. Close search and refresh the catalog.",
         );
-        operation.check();
-        if (!data.connection || data.commit !== commit)
-          throw new Error(
-            "The catalog revision changed. Close search and refresh the catalog.",
-          );
-        if (cursor && cursor === data.next_cursor)
-          throw new Error(
-            "The catalog returned a repeated page. Refresh the catalog.",
-          );
-        queue.current.shift();
-        if (data.next_cursor)
-          queue.current.unshift({ namespace, cursor: data.next_cursor });
-        queue.current.push(
-          ...data.namespaces.map((namespace) => ({ namespace })),
+      if (cursor && cursor === data.next_cursor)
+        throw new Error(
+          "The catalog returned a repeated page. Restart the search.",
         );
-        if (namespace && data.tables.length)
-          setResults((previous) => [
-            ...previous,
-            ...data.tables.map((table) => ({ namespace, table })),
-          ]);
-        setPages((count) => count + 1);
-      }
+      setResults({
+        term: find,
+        names: [...(loaded?.names ?? []), ...data.tables],
+        cursor: data.next_cursor,
+      });
     } catch (reason) {
       if (operation.current())
         setError(
@@ -133,11 +124,6 @@ function Finder({
     }
   }
 
-  const term = query.trim().toLowerCase();
-  const matches = results.filter(({ namespace, table }) =>
-    (namespace + "." + table).toLowerCase().includes(term),
-  );
-  const more = queue.current.length > 0;
   return (
     <DialogContent className="max-h-[88dvh] grid-cols-1 gap-4 overflow-auto sm:max-w-xl sm:p-6">
       <DialogHeader>
@@ -149,7 +135,7 @@ function Finder({
           </Badge>
         </DialogTitle>
         <DialogDescription className="m-0">
-          Search across namespaces. Results open at this commit.
+          Results open at the displayed commit.
         </DialogDescription>
       </DialogHeader>
       <form
@@ -167,9 +153,11 @@ function Finder({
             type="search"
             aria-label="Table or namespace"
             placeholder="Table or namespace"
+            readOnly={loading}
             value={query}
             onChange={(event) => {
               setQuery(event.currentTarget.value);
+              setError("");
               setLimit(30);
             }}
           />
@@ -190,70 +178,90 @@ function Finder({
         ) : (
           more && (
             <Button key="submit" size="lg" type="submit">
-              {error ? "Retry" : pages ? "Continue" : "Search"}
+              {error ? "Retry" : loaded ? "Continue" : "Search"}
             </Button>
           )
         )}
       </form>
       {error && (
-        <p role="alert" className="text-destructive wrap-anywhere">
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 text-destructive wrap-anywhere"
+        >
           {error}
-        </p>
+          {loaded && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setResults(undefined);
+                setError("");
+                setLimit(30);
+              }}
+            >
+              Restart search
+            </Button>
+          )}
+        </div>
       )}
       <div
         role="status"
         className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
       >
         {loading && <Spinner />}
-        {pages || loading ? (
+        {loaded || loading ? (
           <>
             <strong className="text-foreground">
-              {matches.length} {matches.length === 1 ? "match" : "matches"}
+              {matches.length.toLocaleString()}{" "}
+              {matches.length === 1 ? "match" : "matches"}
             </strong>
-            <span>·</span>
-            <span>{formatCount(results.length, "table")} checked</span>
             <span className="ml-auto">
               {loading
-                ? `Searching page ${pages + 1}…`
+                ? "Searching catalog…"
                 : more
                   ? "Partial results"
                   : "Search complete"}
             </span>
           </>
         ) : (
-          `Search reads up to ${PAGE_BUDGET} catalog pages at a time. No table rows are loaded.`
+          "Search by table or namespace. Search reads catalog names only."
         )}
       </div>
       {matches.length ? (
         <div className="max-h-[46dvh] overflow-auto rounded-lg border">
           <ul className="divide-y">
-            {matches.slice(0, limit).map(({ namespace, table }) => (
-              <li key={namespace + "." + table}>
-                <Link
-                  href={repoHref(repo, {
-                    view: "tables",
-                    rev: commit,
-                    namespace,
-                    table,
-                  })}
-                  onClick={close}
-                  className="group flex items-center gap-3 p-3 text-foreground hover:bg-muted focus-visible:bg-muted"
-                >
-                  <span className="rounded-md bg-info/10 p-2 text-info">
-                    <Table2Icon className="size-4" />
-                  </span>
-                  <span className="min-w-0 grow wrap-anywhere">
-                    <span className="block font-medium group-hover:text-info">
-                      {table}
+            {matches.slice(0, limit).map((name) => {
+              const dot = name.lastIndexOf(".");
+              const namespace = name.slice(0, dot);
+              const table = name.slice(dot + 1);
+              return (
+                <li key={name}>
+                  <Link
+                    href={repoHref(repo, {
+                      view: "tables",
+                      rev: commit,
+                      namespace,
+                      table,
+                    })}
+                    onClick={close}
+                    className="group flex items-center gap-3 p-3 text-foreground hover:bg-muted focus-visible:bg-muted"
+                  >
+                    <span className="rounded-md bg-info/10 p-2 text-info">
+                      <Table2Icon className="size-4" />
                     </span>
-                    <span className="block text-xs text-muted-foreground">
-                      {namespace}
+                    <span className="min-w-0 grow wrap-anywhere">
+                      <span className="block font-medium group-hover:text-info">
+                        {table}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        {namespace}
+                      </span>
                     </span>
-                  </span>
-                  <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" />
-                </Link>
-              </li>
-            ))}
+                    <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" />
+                  </Link>
+                </li>
+              );
+            })}
           </ul>
           {matches.length > limit && (
             <Button
@@ -266,7 +274,7 @@ function Finder({
           )}
         </div>
       ) : (
-        !!pages &&
+        loaded &&
         !error &&
         !loading && (
           <p className="rounded-lg border border-dashed p-6 text-center text-muted-foreground">

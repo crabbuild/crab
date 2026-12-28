@@ -18,6 +18,7 @@ import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import type { IcebergTableView } from "@/lib/contracts";
 import type { DiffReviewState } from "./diff/model";
+import { MigrationPreview } from "./table-migration";
 import { Quality } from "./table-quality";
 import { Rows3Icon, ShieldCheckIcon, Columns3Icon } from "lucide-react";
 import { SchemaDiff, RowDiff } from "./table-diff-view";
@@ -200,16 +201,19 @@ function ImpactScan({
 export function Review({
   repo,
   commit,
+  snapshot,
   table,
   fields,
   href,
 }: {
   repo: Repo;
   commit: string;
+  snapshot?: string;
   table: string;
   fields: Pair[];
   href?: string;
 }) {
+  const dot = table.lastIndexOf(".");
   const changed = fields.filter((f) => f.change);
   const warnings = changed.flatMap((f) =>
     risks(f).map((reason) => ({ field: f, reason })),
@@ -239,6 +243,22 @@ export function Review({
             </>
           )}
         </div>
+        {!!changed.length && (
+          <MigrationPreview
+            fields={fields}
+            table={table}
+            commit={commit}
+            snapshot={snapshot}
+            href={repoHref(repo, {
+              view: "tables",
+              rev: commit,
+              namespace: table.slice(0, dot),
+              table: table.slice(dot + 1),
+              snapshot,
+              panel: "sql",
+            })}
+          />
+        )}
         {href && (
           <Link
             className="inline-flex items-center gap-1 text-sm font-medium text-info hover:underline"

@@ -266,10 +266,11 @@ with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-list
 ## Check Iceberg Tables
 
 **Filter names on this page** narrows the visible catalog. Use **Find tables**
-to search by table or namespace across the selected revision. Each **Search**
-or **Continue** reads up to eight catalog pages. **Cancel** keeps completed
-pages until the dialog closes. Edit the search text to filter those pages
-locally. Open a match and verify the URL uses the displayed commit.
+to search across namespaces at the selected commit. Each **Search** or
+**Continue** makes one request for up to 100 matches. A partial response
+can contain zero matches. **Cancel** preserves earlier results. Narrow the
+search locally or submit a new term for a different result set. Open a
+match and verify the URL uses the displayed commit.
 
 **Connect** offers copyable settings and PyIceberg and PySpark examples.
 Choose **Pin to commit** to keep a branch or tag from moving under a read.
@@ -284,12 +285,22 @@ investigation. Administrators can schedule compaction and snapshot expiry
 on one branch. Changing an enabled schedule makes it due immediately when
 idle. Clearing both tasks stops future runs. An active run keeps its policy.
 
+Choose **Storage trends** in **History**. Switch between reported size,
+data files and delete files. Missing values should appear as a dash. Open
+a bar to see the pinned snapshot. Changing metrics reads no table rows.
+
 Open **Compare** on a table or choose **Compare** beside an older snapshot
 in **History**. Pick a branch, tag or commit for each side, then optionally
 pick a retained snapshot within that revision. **Copy link** pins both
 commits and any explicit snapshot IDs. Opening a link reads only metadata.
 
 **Schema** matches top-level fields by Iceberg ID, including renamed fields.
+Open **Migration preview** and filter to **Needs review**. Check the SQL
+aliases against the original field names. A dropped ID prevents copying a
+projection even when a new column has the same name. Choose **Copy SQL**
+and **Open target in SQL**. Verify the new tab matches the **To** commit
+and snapshot before pasting and running the query.
+
 **Rows** needs a unique, non-null key. Combine columns if necessary. Matched
 rows show changes in shared columns. Added and removed columns appear in
 the schema diff.
@@ -310,7 +321,8 @@ In a PR, expand **Iceberg table changes** to check field IDs, renames and
 snapshot totals. Choose **Check impact** to inspect the team library. Choose
 **Quality** to check row count, null rate and non-null uniqueness on a pinned
 target. The [server guide](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
-describes Git rules and CI setup.
+describes Git rules and CI setup. **Schedule checks** prepares rules and a
+cron entry for a [trusted runner](../../../crates/crab-server/docs/checks.md#schedule-a-table-monitor).
 See the [server limits](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench).
 
 **Browser** downloads both snapshots, including deleted records still

@@ -501,6 +501,7 @@ export default function Compare(props: Props) {
             <Review
               repo={repo}
               commit={to.commit}
+              snapshot={to.snapshot}
               table={namespace + "." + table}
               fields={schema.fields}
             />

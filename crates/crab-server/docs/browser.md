@@ -417,6 +417,14 @@ name or object type. **Connect** shows the REST catalog and S3 settings for
 the selected Git revision. Open **Table maintenance** in the catalog to see
 its schedule and latest runs. Closing it stops status polling.
 
+**Find tables** searches fully qualified names at a pinned commit. Each
+request returns up to 100 matches and indexes up to eight new catalog
+pages. Choose **Continue** while results are partial, even if a page has
+no matches. Each server reuses up to four in-memory indexes with an 8 MiB
+accounting budget per repository and commit pair. After eviction or failover,
+restart the search if the continuation expires. For a catalog over budget,
+browse a namespace directly.
+
 Choose a table to inspect it. The URL records the active panel. Switching
 panels keeps your SQL editor and loaded rows in memory for that table version.
 
@@ -459,7 +467,17 @@ after five minutes or a restart. **New comparison** releases the foreground
 result. **Download changes** saves [all changes as NDJSON](../../../crab/docs/architecture/iceberg-query.md#server-row-comparison).
 An incomplete download can be retried without running another scan.
 
+In **History**, **Storage trends** compares the newest and oldest snapshot
+on the displayed page. Totals come from writer summaries. They cannot
+tell you how much physical space deletion or compaction would reclaim.
+
 Expand **Iceberg table changes** in a file diff to inspect schema changes.
+**Migration preview** also works in **Compare**. Its advisory checks cover
+top-level fields. If every original ID survives, choose **Copy SQL** and
+**Open target in SQL**. Paste the projection in the new tab, pinned to the
+target commit and any selected snapshot. It restores original names and
+order while retaining target types and nullability. Review nested types
+and consumers separately.
 Same-repository PRs with compute access also offer **Rows** and **Quality**.
 **Check impact** inspects up to 20 SQL and dashboard files under `queries/`
 at the target commit. SQL matches are lexical hints. Dashboard matches

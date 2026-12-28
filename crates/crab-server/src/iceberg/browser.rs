@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{app, auth::Principal, server::Server};
 
-const BROWSE_PAGE_SIZE: usize = 100;
+const BROWSE_PAGE_SIZE: usize = super::search::PAGE_SIZE;
 const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
@@ -235,6 +235,7 @@ async fn apply(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
+    find: Option<String>,
     rev: Option<String>,
     namespace: Option<String>,
     table: Option<String>,
@@ -472,7 +473,21 @@ async fn browse_view(
         principal: membership.principal,
         reference: connection_ref,
     };
-    if let Some(name) = selection.table.as_deref() {
+    if let Some(query) = selection.find {
+        if namespace.is_some() || selection.table.is_some() || selection.rev.is_none() {
+            return Err(
+                CatalogError::BadRequest("Search the catalog at a full commit ID".into()).into(),
+            );
+        }
+        let limit = selection
+            .limit
+            .unwrap_or(BROWSE_PAGE_SIZE)
+            .min(BROWSE_PAGE_SIZE);
+        (view.tables, view.next_cursor) = catalog
+            .find_tables(&query, selection.cursor.as_deref(), limit)
+            .await?;
+        view.commit = Some(catalog.reference.clone());
+    } else if let Some(name) = selection.table.as_deref() {
         let namespace =
             namespace.ok_or_else(|| CatalogError::BadRequest("Choose a table namespace".into()))?;
         let table = TableName::new(namespace, name)?;

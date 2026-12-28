@@ -87,6 +87,29 @@ refuses to certify more than one million. Enforce memory and time limits
 in CI. Use [Spark checks](../../../crab/docs/architecture/iceberg-tables.md#operator-quality-checks)
 for larger inputs. An interactive browser check cannot publish a status.
 
+### Schedule a table monitor
+
+1. In **Tables → Compare → Quality checks**, set the thresholds and choose
+   **Schedule checks**. Copy the rules into the indicated file in a trusted
+   control checkout. Review the rules before installing the schedule.
+2. On the runner, configure the Python dependencies above, read-only S3
+   credentials and noninteractive Git read access to Crab. Set `CRAB_CONTROL`
+   to the absolute control checkout path, `CRAB_ORIGIN` to the HTTPS origin,
+   `CRAB_S3` to the S3 endpoint, `CRAB_REPOSITORY` to `owner/name` and
+   `CRAB_BRANCH` to a branch name such as `main`.
+3. Run the command without its five cron fields first. The checker resolves
+   the branch once with `git ls-remote` and scans that commit. Exit 0 is a
+   pass, 2 is a failed rule and 1 indicates a check error. Verify an
+   intentional failure using a copy of the rules.
+4. Configure `MAILTO` on a mail-enabled cron host and install the copied
+   entry in the runner's crontab. Check its time zone. With
+   `--quiet-on-success`, only failures and errors produce alert output.
+
+Each invocation reads one column even if the branch has not moved. Choose
+a frequency that fits the scan budget and job duration. The monitor does
+not publish a required PR status. Use `--commit` with the candidate SHA
+and `--report` in the trusted merge check above.
+
 ## Create and update a check run
 
 | Method and route | Purpose |

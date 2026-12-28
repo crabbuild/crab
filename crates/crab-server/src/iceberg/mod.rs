@@ -32,6 +32,7 @@ pub(crate) mod query;
 mod replay;
 pub(crate) mod scan_plan;
 pub(crate) mod scheduler;
+mod search;
 mod snapshot;
 pub(crate) mod tree;
 mod views;
@@ -97,6 +98,7 @@ pub(crate) struct State {
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
     append_turns: append::Turns,
+    catalogs: search::Catalogs,
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
     comparisons: query::compare::Registry,
@@ -119,6 +121,7 @@ impl State {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
             append_turns: append::Turns::default(),
+            catalogs: Default::default(),
             batches: Default::default(),
             coordinators: Default::default(),
             comparisons: Default::default(),

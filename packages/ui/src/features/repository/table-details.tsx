@@ -31,6 +31,7 @@ import type {
 } from "@/lib/contracts";
 import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
+import { StorageTrends } from "./table-storage";
 import { TableRows, topLevelColumns, type TableSource } from "./table-rows";
 
 const ServerSQL = lazy(() => import("./table-workbench"));
@@ -583,6 +584,11 @@ function History({
         No snapshots have been committed.
       </p>
     );
+  const page = offset
+    ? state.data?.commit === commit && state.data.table?.name === detail.name
+      ? state.data.table.snapshots
+      : []
+    : detail.snapshots;
   function rows(items: IcebergSnapshot[]) {
     return (
       <div className="max-h-[65vh] overflow-auto rounded-lg border">
@@ -692,6 +698,11 @@ function History({
     <section className="min-w-0 space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="my-0 mr-auto font-semibold">Snapshots</h3>
+        <StorageTrends
+          key={offset}
+          snapshots={page}
+          snapshotLink={snapshotLink}
+        />
         {detail.snapshot_count > size && (
           <>
             <span className="text-xs text-muted-foreground">
@@ -721,11 +732,9 @@ function History({
         rows(detail.snapshots)
       ) : (
         <Result state={state}>
-          {(page) =>
-            page.commit === commit &&
-            page.table?.name === detail.name &&
-            page.table.snapshots.length ? (
-              rows(page.table.snapshots)
+          {() =>
+            page.length ? (
+              rows(page)
             ) : (
               <p role="alert">
                 History does not match this table revision. Reopen the table.

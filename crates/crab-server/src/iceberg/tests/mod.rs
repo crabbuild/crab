@@ -175,6 +175,84 @@ async fn browser_pages_stay_pinned_when_a_namespace_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn catalog_search_reuses_pinned_names_and_scopes_continuations() {
+    use std::sync::Arc;
+
+    use crab_storage::{Store, test_support::CountingObjectStore};
+
+    let store = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::with_ci_key_store("iceberg-find", Store::new(store.clone())).await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    for levels in [vec!["analytics"], vec!["analytics", "archive"]] {
+        let folder = levels.join("%1F");
+        let (status, answer) = call(
+            &h,
+            &key,
+            Method::POST,
+            &namespaces,
+            Some(json!({"namespace": levels})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let tables = format!("{namespaces}/{folder}/tables");
+        let (status, answer) = call(&h, &key, Method::POST, &tables, Some(create("events"))).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let path = "/api/repos/team/private/tables";
+    let head = h.json(&format!("{path}?rev=dev"), &alice).await;
+    let commit = head["commit"].as_str().unwrap();
+    let search = format!("{path}?rev={commit}&find=EVENT&limit=1");
+    store.reset();
+    let first = h.json(&search, &alice).await;
+    assert_eq!(first["tables"], json!(["analytics.events"]));
+    let repeat = h.json(&search, &alice).await;
+    assert_eq!(repeat, first);
+    // Search indexes Git names. Even a cold index must skip table metadata,
+    // manifests and data files.
+    assert!(
+        store
+            .requests()
+            .iter()
+            .all(|r| !r.location.contains("/tables/"))
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let tables = format!("{namespaces}/analytics/tables");
+    let (status, answer) = call(&h, &key, Method::POST, &tables, Some(create("event_log"))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let last = h.json(&format!("{search}&cursor={cursor}"), &alice).await;
+    assert_eq!(last["tables"], json!(["analytics.archive.events"]));
+    assert!(last["next_cursor"].is_null());
+    let new_head = h.json(&format!("{path}?rev=dev"), &alice).await;
+    let next = new_head["commit"].as_str().unwrap();
+    let latest = h
+        .json(&format!("{path}?rev={next}&find=event"), &alice)
+        .await;
+    assert_eq!(latest["tables"].as_array().unwrap().len(), 3);
+    for params in [
+        format!("rev={commit}&find=log&cursor={cursor}"),
+        format!("rev={next}&find=event&cursor={cursor}"),
+        format!("rev={commit}&find=event&namespace=analytics"),
+        "rev=dev&find=event".into(),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}{path}?{params}", h.origin))
+            .header(reqwest::header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn registration_adopts_only_verified_managed_metadata() {
     let h = Harness::with_ci_key("iceberg").await;
     let alice = h.login().await;

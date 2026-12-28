@@ -185,6 +185,35 @@ export async function compareRows(
   return { counts, page };
 }
 
+function widening(before: string, after: string) {
+  if (before === "int" && after === "long") return true;
+  if (before === "float" && after === "double") return true;
+  const decimal = /^decimal\((\d+),\s*(\d+)\)$/;
+  const a = decimal.exec(before),
+    b = decimal.exec(after);
+  return (
+    !!a && !!b && Number(a[2]) === Number(b[2]) && Number(a[1]) < Number(b[1])
+  );
+}
+
+// Preserve the old projection in its original order. A replacement with the
+// same name but a new ID must never stand in for a dropped column.
+export function migrationSql(fields: Pair[]) {
+  const columns: string[] = [];
+  for (const { before, after } of fields) {
+    if (!before) continue;
+    if (!after) return;
+    const name = sqlIdentifier(after.name);
+    columns.push(
+      before.name === after.name
+        ? name
+        : name + " AS " + sqlIdentifier(before.name),
+    );
+  }
+  if (columns.length)
+    return "SELECT\n  " + columns.join(",\n  ") + "\nFROM data\nLIMIT 100";
+}
+
 // Name-bound readers can break on a rename even when Iceberg's field ID
 // keeps the stored values readable.
 export function risks({ before, after }: Pair) {
@@ -194,10 +223,7 @@ export function risks({ before, after }: Pair) {
   if (before.name !== after.name) reasons.push("Renamed");
   if (
     before.definition !== after.definition &&
-    !(
-      (before.type === "int" && after.type === "long") ||
-      (before.type === "float" && after.type === "double")
-    )
+    !widening(before.type, after.type)
   )
     reasons.push("Type changed");
   if (before.required !== after.required)
