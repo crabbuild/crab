@@ -43,6 +43,8 @@ Commit of the page
 - Without a complete path state the endpoint answers 202. The first page of
   the default branch can come earlier. See
   [Browse indexing](browser.md#browse-indexing).
+- After a build that failed, `retry_after_ms` names the time until the next one can
+  start. No request starts one before.
 - The path state always belongs to the commit graph of the same captured
   source, so an answer never mixes two snapshots.
 
@@ -65,7 +67,8 @@ one, the server starts a repair and answers 503 with `review_index_pending`.
 
 ## Build protocol
 
-Maintenance runs these steps after it has published the browse indexes:
+Maintenance runs these steps after it has built the browse indexes. It also runs them
+if that build failed, because the filters above need only the refs:
 
 1. Open the current view and derive its source token. If the ready epoch
    already has it, only resume pending collection.

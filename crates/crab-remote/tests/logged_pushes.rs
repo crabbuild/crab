@@ -2053,6 +2053,7 @@ struct Browsed {
     session: Session,
     commits: Vec<ObjectId>,
     tip: Option<ObjectId>,
+    options: RepositoryOptions,
 }
 
 impl Browsed {
@@ -2068,6 +2069,7 @@ impl Browsed {
             objects,
             commits,
             tip: None,
+            options: options(),
         }
     }
 
@@ -2093,7 +2095,8 @@ impl Browsed {
         let runtime = Arc::new(RemoteGitRuntime::default());
         let layout = &self.session.layout;
         let (identity, runs) = (identity(), Arc::clone(&runtime));
-        let built = browse_indexes::ensure(layout, &identity, runs, options(), LIMIT, None, cancel);
+        let options = self.options;
+        let built = browse_indexes::ensure(layout, &identity, runs, options, LIMIT, None, cancel);
         let built = built.await;
         runtime.shutdown().await;
         built
@@ -2259,6 +2262,37 @@ async fn a_push_during_the_first_index_build_continues_what_it_stored() {
     browsed.assert_attribution(&indexes).await;
     // A build from the start would have published its graph first.
     assert_eq!(browsed.published_records().await, 2);
+    browsed.session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_pass_that_outgrows_path_state_publishes_the_other_indexes() {
+    let mut browsed = Browsed::new(4, 42).await;
+    browsed.push(40).await;
+    let first = browsed.index().await;
+    let paths = browsed.assert_attribution(&first).await;
+    // The stored index still fits with a descriptor for the next graph, but one
+    // more layer does not.
+    let layers = serde_json::to_value(&paths.descriptor().layers).unwrap();
+    let decoded = |layer: &serde_json::Value| {
+        let size = layer.get("decoded_bytes").unwrap_or(&layer["bytes"]);
+        size.as_u64().unwrap()
+    };
+    let layers = layers.as_array().unwrap().iter().map(decoded).sum::<u64>();
+    let descriptor = serde_json::to_vec(paths.descriptor()).unwrap().len() as u64;
+    let limits = ObjectLimits {
+        max_path_state_bytes: layers + descriptor + 64,
+        ..browsed.options.object_limits()
+    };
+    let operations = browsed.options.operation_limits();
+    browsed.options = RepositoryOptions::new(limits, operations).unwrap();
+    browsed.push(41).await;
+    let built = browsed.try_index(&CancellationToken::new()).await;
+    let layout = &browsed.session.layout;
+    let record = crab_metadata::capsule_protocol::load_browse_indexes(layout).await;
+    let record = record.unwrap().unwrap();
+    assert_ne!(record.state_digest(), first.state_digest());
+    assert_eq!((built.is_err(), record.path_state_hash()), (true, None));
     browsed.session.runtime.shutdown().await;
 }
 

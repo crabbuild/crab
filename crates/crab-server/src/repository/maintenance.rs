@@ -30,6 +30,8 @@ pub(super) const BRANCH_MOVE_INTERVAL: Duration = Duration::from_secs(30);
 /// How many times as long as an index build its repository rests before one that no
 /// reader waits for. Such builds then take less than a twentieth of the time.
 const INDEX_REST: u32 = 20;
+/// The longest rest after a first failed build. Each further failure doubles it.
+const FAILURE_REST: Duration = Duration::from_secs(30);
 
 /// Whether a push that moves these refs has to wait for a checkpoint first.
 ///
@@ -123,15 +125,25 @@ fn finish_checkpoint(
 ///
 /// An index names one exact state of all refs, so the next push outdates it. Its cost
 /// grows with the whole repository, because it names every object. Readers get theirs
-/// at once, and all other builds have to be rare in proportion to their cost.
+/// at once, and all other builds have to be rare in proportion to their cost. The same
+/// holds for a build that fails time after time, whoever asks for it.
 #[derive(Default)]
 pub(crate) struct IndexDemand(Mutex<Demand>);
 
 #[derive(Default)]
 struct Demand {
-    /// A reader asked since the last build ended.
+    /// A reader asked since the last pass ended.
     is_asked: bool,
     rests_until: Option<Instant>,
+    /// Builds that failed since the last one that did not.
+    failures: u32,
+}
+
+impl Demand {
+    fn rest(&self) -> Option<Duration> {
+        let rest = self.rests_until?.saturating_duration_since(Instant::now());
+        (!rest.is_zero()).then_some(rest)
+    }
 }
 
 impl IndexDemand {
@@ -145,28 +157,43 @@ impl IndexDemand {
         self.lock().is_asked = true;
     }
 
+    /// End a pass. A reader that still lacks its index asks again.
+    pub(super) fn answered(&self) {
+        self.lock().is_asked = false;
+    }
+
     fn is_asked(&self) -> bool {
         self.lock().is_asked
     }
 
-    /// Whether a build has to wait, because the last one took long and no reader asked.
+    /// Whether a build has to wait, because the last one took long and no reader asked,
+    /// or because it failed.
     pub(super) fn rests(&self) -> bool {
         let demand = self.lock();
-        !demand.is_asked
-            && demand
-                .rests_until
-                .is_some_and(|until| Instant::now() < until)
+        demand.rest().is_some() && (demand.failures > 0 || !demand.is_asked)
     }
 
-    /// Record a build, however it ended. A reader that still lacks its index asks again.
-    pub(super) fn built(&self, work: Duration) {
-        let rest = work.saturating_mul(INDEX_REST);
-        // Passes after pushes keep that distance from each other anyway.
-        let is_long = rest > BRANCH_MOVE_INTERVAL;
-        *self.lock() = Demand {
-            is_asked: false,
-            rests_until: Instant::now().checked_add(rest).filter(|_| is_long),
-        };
+    /// How long even a reader has to wait for the next build, if the last one failed.
+    pub(crate) fn failure_rest(&self) -> Option<Duration> {
+        let demand = self.lock();
+        demand.rest().filter(|_| demand.failures > 0)
+    }
+
+    /// Record a build that ended.
+    pub(super) fn built(&self, work: Duration, has_failed: bool) {
+        let mut demand = self.lock();
+        let mut rest = work.saturating_mul(INDEX_REST);
+        if has_failed {
+            // A failure can be over soon. One that lasts, such as an index that
+            // outgrew its limit, must not keep this server busy.
+            rest = rest.min(FAILURE_REST.saturating_mul(1 << demand.failures.min(16)));
+            demand.failures = demand.failures.saturating_add(1);
+        } else {
+            demand.failures = 0;
+        }
+        // Without a failure, passes after pushes keep a short distance anyway.
+        let is_kept = has_failed || rest > BRANCH_MOVE_INTERVAL;
+        demand.rests_until = Instant::now().checked_add(rest).filter(|_| is_kept);
     }
 }
 
@@ -192,6 +219,8 @@ impl ProjectionContext {
 
 /// Bring the browse indexes and the refs in the Repository Cell up to date.
 ///
+/// The refs do not depend on the indexes, and some readers need only them. So they
+/// follow also if the build failed, or if it rests after a failure.
 /// Returns the source whose complete indexes this proved, if any.
 async fn index(
     layout: &StoreLayout<Store>,
@@ -201,28 +230,34 @@ async fn index(
     // This process's readers see the page now; other replicas within
     // their probe window.
     let published = || projection.probes.invalidate();
-    let indexed = crab_remote::browse_indexes::ensure(
-        layout,
-        &projection.identity,
-        Arc::clone(&projection.runtime),
-        projection.options,
-        CHECKPOINT_BYTES,
-        Some(crab_remote::browse_indexes::FirstPage {
-            limit: crate::repository::FIRST_PAGE_ENTRIES,
-            published: &published,
-        }),
-        cancel,
-    )
-    .await;
+    let started = Instant::now();
+    let indexed = if projection.demand.rests() {
+        Ok(None)
+    } else {
+        let indexed = crab_remote::browse_indexes::ensure(
+            layout,
+            &projection.identity,
+            Arc::clone(&projection.runtime),
+            projection.options,
+            CHECKPOINT_BYTES,
+            Some(crab_remote::browse_indexes::FirstPage {
+                limit: crate::repository::FIRST_PAGE_ENTRIES,
+                published: &published,
+            }),
+            cancel,
+        )
+        .await;
+        projection.demand.built(started.elapsed(), indexed.is_err());
+        indexed
+    };
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let indexed = indexed?;
     let repository_id = projection.repository_id;
     let reconciled = async {
         if projection.client.is_some() {
             crate::repository::projection::reconcile(layout, projection, cancel).await
-        } else if indexed.is_some() {
+        } else if matches!(indexed, Ok(Some(_))) {
             let view = crate::repository::projection::open_view(layout).await?;
             crate::repository::projection::source_identity(&view.git_snapshot()?).map(Some)
         } else {
@@ -230,6 +265,7 @@ async fn index(
         }
     }
     .await;
+    let indexed = indexed?;
     match reconciled {
         Ok(Some(source))
             if indexed.as_ref().is_some_and(|indexes| {
@@ -296,9 +332,8 @@ pub(crate) async fn run(
             && let Some(projection) = projection.filter(ProjectionContext::is_due)
         {
             let demand = Arc::clone(&projection.demand);
-            let started = Instant::now();
             let indexed = index(&layout, projection, &cancel).await;
-            demand.built(started.elapsed());
+            demand.answered();
             completed = indexed?;
         }
         Ok(())
@@ -390,11 +425,12 @@ mod tests {
         let work = Duration::from_secs(10);
         let demand = IndexDemand::default();
         let mut rests = vec![demand.rests()];
-        demand.built(work);
+        demand.built(work, false);
         rests.push(demand.rests());
         demand.ask();
         rests.push(demand.rests());
-        demand.built(work);
+        demand.built(work, false);
+        demand.answered();
         tokio::time::advance(work * (INDEX_REST - 1)).await;
         rests.push(demand.rests());
         tokio::time::advance(work).await;
@@ -405,8 +441,30 @@ mod tests {
     #[test]
     fn the_time_between_branch_moves_is_rest_enough_for_a_short_index_build() {
         let demand = IndexDemand::default();
-        demand.built(BRANCH_MOVE_INTERVAL / INDEX_REST);
+        demand.built(BRANCH_MOVE_INTERVAL / INDEX_REST, false);
         assert!(!demand.rests());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_index_build_that_keeps_failing_rests_longer_each_time() {
+        let work = Duration::from_secs(10);
+        let demand = IndexDemand::default();
+        let mut rests = Vec::new();
+        for has_failed in [true, true, true, true, false, true] {
+            demand.built(work, has_failed);
+            rests.push(demand.failure_rest().map(|rest| rest.as_secs()));
+        }
+        // It never rests longer than after a success.
+        let expected = [Some(30), Some(60), Some(120), Some(200), None, Some(30)];
+        assert_eq!(rests, expected);
+    }
+
+    #[test]
+    fn a_reader_cannot_wake_an_index_build_that_just_failed() {
+        let demand = IndexDemand::default();
+        demand.built(Duration::from_secs(1), true);
+        demand.ask();
+        assert!(demand.rests());
     }
 
     #[test]

@@ -146,7 +146,7 @@ pub(crate) struct Repository {
     pub(crate) push_log: Arc<PushLog>,
     pinned: Mutex<Option<PinnedRepository>>,
     pub(crate) browse_probes: BrowseProbes,
-    index_demand: Arc<maintenance::IndexDemand>,
+    pub(crate) index_demand: Arc<maintenance::IndexDemand>,
     pub(crate) projection_source: Mutex<Option<crate::repository::projection::CachedSource>>,
     /// Source tokens the code-search and dataset followers finished. A catalog
     /// change installs a new repository object, so its followers start over.

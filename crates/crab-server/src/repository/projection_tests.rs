@@ -297,7 +297,9 @@ async fn a_pass_after_a_push_leaves_costly_indexes_to_the_next_reader() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    repository.index_demand.built(Duration::from_secs(60));
+    repository
+        .index_demand
+        .built(Duration::from_secs(60), false);
     publish_tag(&repository).await;
     let push = repository.schedule_maintenance(&server, MaintenanceTrigger::BranchMove);
     push.await.unwrap();
@@ -321,7 +323,9 @@ async fn a_queued_pass_that_a_reader_wakes_builds_costly_indexes() {
     let schedule = |trigger| repository.schedule_maintenance(&server, trigger);
     schedule(MaintenanceTrigger::BranchMove).await.unwrap();
     repository.finish_maintenance().await.unwrap();
-    repository.index_demand.built(Duration::from_secs(60));
+    repository
+        .index_demand
+        .built(Duration::from_secs(60), false);
     publish_tag(&repository).await;
     schedule(MaintenanceTrigger::BranchMove).await.unwrap();
     schedule(MaintenanceTrigger::Repair).await.unwrap();
@@ -337,13 +341,71 @@ async fn a_poll_comes_again_while_a_costly_index_build_rests() {
     let source = current_source(&repository, &server, &server.cancellation)
         .await
         .unwrap();
-    repository.index_demand.built(Duration::from_secs(60));
+    repository
+        .index_demand
+        .built(Duration::from_secs(60), false);
     let scheduled = repository
         .schedule_maintenance(&server, MaintenanceTrigger::Poll(&source))
         .await
         .unwrap();
     fixtures::close(&server).await;
     assert_eq!(scheduled, MaintenanceSchedule::Deferred);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_index_build_still_brings_the_refs_to_the_cell() {
+    let mut server = fixtures::fixture().await;
+    let limits = crab_remote_git::ObjectLimits {
+        max_path_state_bytes: 1,
+        ..server.options.object_limits()
+    };
+    Arc::get_mut(&mut server).unwrap().options =
+        crab_remote_git::RepositoryOptions::new(limits, server.options.operation_limits()).unwrap();
+    let repository = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    crate::tests::git::publish_blob_at_current(&repository.layout, b"Too large\n").await;
+    let pass = repository.schedule_maintenance(&server, MaintenanceTrigger::Repair);
+    pass.await.unwrap();
+    let pass = repository.finish_maintenance().await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    let cell = state(&server.cells().unwrap(), repository.id)
+        .await
+        .unwrap();
+    fixtures::close(&server).await;
+    assert_eq!(
+        (pass.is_err(), cell.source_token),
+        (true, Some(source.source_token))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_brings_the_refs_to_the_cell_while_a_failed_index_build_rests() {
+    let server = fixtures::fixture().await;
+    let repository = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    crate::tests::git::publish_blob_at_current(&repository.layout, b"Only refs\n").await;
+    repository.index_demand.built(Duration::from_secs(60), true);
+    let pass = repository.schedule_maintenance(&server, MaintenanceTrigger::Repair);
+    pass.await.unwrap();
+    repository.finish_maintenance().await.unwrap();
+    let is_indexed = has_indexes(&server, &repository).await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    let cell = state(&server.cells().unwrap(), repository.id)
+        .await
+        .unwrap();
+    fixtures::close(&server).await;
+    assert_eq!(
+        (is_indexed, cell.source_token),
+        (false, Some(source.source_token))
+    );
 }
 
 #[tokio::test]

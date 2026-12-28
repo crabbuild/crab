@@ -298,7 +298,12 @@ impl Pass<'_> {
             self.cancel,
         );
         let complete = if built.completes_soon() {
-            complete.await?
+            let complete = complete.await;
+            if complete.is_err() && !self.cancel.is_cancelled() {
+                // Readers of these refs at least get their graph and object index.
+                self.publish(indexes, published).await?;
+            }
+            complete?
         } else {
             // Physical readiness serves foreground readers independently.
             if !self.publish(indexes, published).await? {

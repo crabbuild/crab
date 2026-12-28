@@ -1555,6 +1555,12 @@ A busy or very large repository can therefore show pending browse indexes for
 longer. A background poll builds them after the pause, and a reader that needs
 them gets a build at once.
 
+Only after a build that failed does a reader wait too: up to 30 seconds at first and
+twice as long after each further failure, but never longer than after a success. A
+failure can last, for example once an index outgrows its size limit. The pass still
+brings the refs in the Repository Cell up to date for pull request filters, and
+`tree-attribution` tells the browser when the next build can start.
+
 The three-minute maintenance budget applies only to catalog-only publication.
 A pass that also builds the browse indexes runs until it completes. With such a
 limit, a large repository would repeat most of its origin reads on every

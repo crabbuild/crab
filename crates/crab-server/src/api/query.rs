@@ -138,7 +138,7 @@ pub(super) async fn execute(
                     // page proves nothing else, so any other listing keeps 202.
                     if !first_page.answers(snapshot.commit_oid(), &result.items) {
                         return Ok(Payload::Response(
-                            super::indexing(),
+                            super::indexing(None),
                             std::time::Duration::ZERO,
                         ));
                     }
