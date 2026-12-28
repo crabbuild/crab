@@ -215,9 +215,10 @@ impl Fleet {
                 Instant::now() < deadline,
                 "the repository's Cell stays open"
             );
-            for _ in 0..self.options.open_cells.unwrap() {
-                client.repository_owner(Uuid::now_v7()).await.unwrap();
-            }
+            // All at once. A busy machine can take seconds to open them one by one.
+            let others = 0..self.options.open_cells.unwrap();
+            let others = others.map(|_| client.repository_owner(Uuid::now_v7()));
+            futures_util::future::try_join_all(others).await.unwrap();
         }
     }
 }
