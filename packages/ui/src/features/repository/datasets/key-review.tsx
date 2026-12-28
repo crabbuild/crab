@@ -1,3 +1,4 @@
+import { ServerComparison, serverRows } from "./server-review";
 import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -19,10 +20,19 @@ export function KeyReview(props: Pair) {
     .filter((name) => right.columns.some((c) => c.name === name));
   const [keys, setKeys] = useState(() => (fields.includes("id") ? ["id"] : []));
   const [active, start] = useState(false);
-  if (left.rows > maxScanRows || right.rows > maxScanRows || !fields.length)
+  const server =
+    left.rows > maxScanRows ||
+    right.rows > maxScanRows ||
+    left.sharded ||
+    right.sharded;
+  if (server && props.before.repo.id !== props.after.repo.id)
+    return (
+      <p>Large comparisons require both revisions in the same repository.</p>
+    );
+  if (left.rows > serverRows || right.rows > serverRows || !fields.length)
     return (
       <p>
-        Key comparison needs shared fields and at most 10,000 rows per split.
+        Key comparison needs shared fields and at most 250,000 rows per split.
       </p>
     );
   return (
@@ -34,7 +44,9 @@ export function KeyReview(props: Pair) {
         <h3 className="font-semibold">Match records by primary key</h3>
         <p className="text-xs text-muted-foreground">
           Choose fields that identify each record uniquely. Ignores reordering.
-          Reads both splits on demand, up to 100 pages and 16 MiB each.
+          {server
+            ? "The server checks up to 250,000 rows and 256 MiB per revision. Choose up to 16 fields."
+            : "Reads both splits on demand, up to 100 pages and 16 MiB each."}
         </p>
       </div>
       <div className="flex flex-wrap gap-3 max-h-36 overflow-auto p-1">
@@ -42,6 +54,7 @@ export function KeyReview(props: Pair) {
           <Label key={name} className="wrap-anywhere">
             <Checkbox
               checked={keys.includes(name)}
+              disabled={!!server && keys.length >= 16 && !keys.includes(name)}
               onCheckedChange={(on) => {
                 start(false);
                 setKeys(on ? [...keys, name] : keys.filter((k) => k !== name));
@@ -60,7 +73,17 @@ export function KeyReview(props: Pair) {
           {active ? "Close key comparison" : "Compare by key"}
         </Button>
       </div>
-      {active && <Result {...props} keys={keys} />}
+      {active &&
+        (server ? (
+          <ServerComparison
+            repo={props.after.repo}
+            left={left}
+            right={right}
+            keys={keys}
+          />
+        ) : (
+          <Result {...props} keys={keys} />
+        ))}
     </section>
   );
 }

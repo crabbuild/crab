@@ -361,3 +361,82 @@ test("dataset review compares complete reordered splits and rejects ambiguous ke
     await review.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
   ).toBe(true);
 });
+
+test("dataset review requests large splits on the server and checks complete pinned counts", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const { base_oid, head_oid } = fixture.pull();
+  let reads = 0;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url()),
+      commit = url.searchParams.get("rev");
+    const split = { config: "default", split: "train" };
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit,
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (url.pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...split,
+          commit,
+          state: "ready",
+          rows: 10001,
+          columns: [
+            {
+              name: "id",
+              types: { number: 10001 },
+              absent: 0,
+              nulls: 0,
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    expect(url.pathname).toMatch(/\/review$/);
+    expect(url.searchParams.get("base")).toBe(base_oid);
+    expect(url.searchParams.get("keys")).toBe('["id"]');
+    reads++;
+    return route.fulfill({
+      json: {
+        commit,
+        base: base_oid,
+        ...split,
+        keys: ["id"],
+        rows: 10001,
+        result: {
+          base_rows: 10001,
+          counts: {
+            modified: 1,
+            unchanged: reads === 1 ? 0 : 10000,
+            added: 0,
+            removed: 0,
+          },
+          examples: [{ kind: "modified", base: 1, head: 10001 }],
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1");
+  await page.getByText("Dataset changes", { exact: true }).click();
+  const region = page.getByRole("region", { name: "Primary key comparison" });
+  await region.getByText("Compare by key").click();
+  await expect(region.getByRole("alert")).toContainText(
+    "Incomplete comparison",
+  );
+  await region.getByText("Close key comparison").click();
+  await region.getByText("Compare by key").click();
+  await expect(region.getByRole("status")).toContainText(
+    "1 modified · 10000 unchanged",
+  );
+  await expect(region.getByText("Head row 10001")).toHaveAttribute(
+    "href",
+    new RegExp(head_oid + ".*row=10001"),
+  );
+  expect(reads).toBe(2);
+});

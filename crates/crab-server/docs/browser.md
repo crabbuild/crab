@@ -738,8 +738,8 @@ as JSON pinned to the repository ID, commit, configuration and split.
 The report uses the loaded profile without scanning rows. Unprofiled
 fields remain unknown.
 
-**Check duplicates** reads the pinned split locally (non-sharded, at most
-10,000 rows, 100 pages and 16 MiB). Match complete records or a non-null
+**Check duplicates** reads small pinned splits locally (up to 10,000 rows,
+100 pages and 16 MiB). Larger or sharded splits run on the server. Match complete records or a non-null
 scalar field. Open example row links to investigate. Download after a
 successful scan to require the same check on future reports. The report
 includes the field and duplicate count without row values.
@@ -814,6 +814,12 @@ Only unique, non-null scalar keys qualify. The browser reads each pinned
 split on demand (up to 10,000 rows, 100 pages and 16 MiB per side). An
 incomplete scan gives no totals. Download the JSON report for all changed
 records including their values and zero-based source indices.
+
+For larger or sharded splits, the server compares up to 16 key fields in
+one repository. The server returns complete totals and links to up to 20
+examples. Both server checks require prepared revisions and stop without
+totals above 250,000 rows, 512 pages or 256 MiB per side, or after 25 seconds.
+Use smaller splits if a review exceeds those limits.
 
 Open a profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with

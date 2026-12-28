@@ -7476,6 +7476,20 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
       });
     expect(searchParams.get("config")).toBe("default");
     expect(searchParams.get("split")).toBe("train");
+    if (action === "review") {
+      expect(searchParams.get("keys")).toBe("[]");
+      return route.fulfill({
+        json: {
+          commit: oid,
+          base: null,
+          config: "default",
+          split: "train",
+          keys: [],
+          rows: 120000,
+          result: { duplicates: 1, examples: [{ first: 1, repeat: 120000 }] },
+        },
+      });
+    }
     if (action === "profile") {
       profileReads++;
       return profileReads === 1
@@ -7622,6 +7636,15 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
     await report.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
   ).toBe(true);
   await expectNoAccessibilityViolations(page);
+  await report.getByText("Check duplicates").click();
+  await expect(
+    report.getByText("Duplicate rows beyond first occurrences · 1"),
+  ).toBeVisible();
+  await expect(report.getByText("Row 120000")).toHaveAttribute(
+    "href",
+    /row=120000/,
+  );
+  await report.getByText("Clear scan").click();
   await profile.getByRole("searchbox", { name: "Find a column" }).fill("lang");
   await expect(profile.getByRole("link", { name: "score Number" })).toHaveCount(
     0,
@@ -7631,7 +7654,7 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
   await expect(
     profile.getByRole("region", { name: "Top values" }),
   ).toContainText("79,999");
-  expect(reads).toEqual(["splits", "profile", "profile"]);
+  expect(reads).toEqual(["splits", "profile", "profile", "review"]);
   await expectNoAccessibilityViolations(page);
   await profile.getByRole("link", { name: "Filter rows" }).click();
   const filter = studio.getByRole("form", { name: "Filter dataset rows" });

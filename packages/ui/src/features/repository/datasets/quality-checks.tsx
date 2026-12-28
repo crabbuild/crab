@@ -1,3 +1,4 @@
+import { useServerReview, serverRows } from "./server-review";
 import { useMemo, useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
@@ -48,18 +49,37 @@ export function useDuplicates(repo: Repository, data: Ready) {
   const [by, setBy] = useState("all"),
     [active, start] = useState(false);
   const field = data.columns[Number(by)]?.name ?? null;
-  const available = !data.sharded && data.rows > 0 && data.rows <= maxScanRows;
-  const scan = useWholeSplit(repo, data, active && available);
+  const available = data.rows > 0 && data.rows <= serverRows;
+  const remote = !!data.sharded || data.rows > maxScanRows;
+  const review = useServerReview<{
+    duplicates: number;
+    examples: { first: number; repeat: number }[];
+  }>(repo, data, field === null ? [] : [field], active && available && remote);
+  const scan = useWholeSplit(repo, data, active && available && !remote);
   const outcome = useMemo(() => {
+    if (remote) {
+      if (!review.result) return;
+      const { duplicates: count, examples } = review.result;
+      if (
+        !Number.isSafeInteger(count) ||
+        count < 0 ||
+        count >= data.rows ||
+        !Array.isArray(examples)
+      )
+        return { error: "Incomplete duplicate scan." };
+      return { count, examples };
+    }
     if (!scan.data) return;
     try {
       return duplicates(scan.data, field);
     } catch (e) {
       return { error: e instanceof Error ? e.message : "Invalid field." };
     }
-  }, [scan.data, field]);
+  }, [scan.data, field, review.result, remote, data.rows]);
   const error =
-    scan.error || (outcome && "error" in outcome ? outcome.error : undefined);
+    review.error ||
+    scan.error ||
+    (outcome && "error" in outcome ? outcome.error : undefined);
   const result = outcome && "count" in outcome ? outcome : undefined;
   const rowLink = (n: number) => (
     <Link
@@ -86,8 +106,11 @@ export function useDuplicates(repo: Repository, data: Ready) {
       <div className="grid gap-2 border-t pt-3">
         <h4 className="font-medium">Duplicate check</h4>
         <p className="text-xs text-muted-foreground">
-          Reads up to 100 pages and 16 MiB locally. A completed scan adds a
-          uniqueness requirement to the downloaded contract.
+          {remote
+            ? "Checks up to 250,000 rows and 256 MiB on the server."
+            : "Reads up to 100 pages and 16 MiB locally."}{" "}
+          A completed scan adds a uniqueness requirement to the downloaded
+          contract.
         </p>
         <div className="flex flex-wrap gap-2">
           <FieldSelect
@@ -128,7 +151,7 @@ export function useDuplicates(repo: Repository, data: Ready) {
           ))}
       </div>
     ) : (
-      <p>Duplicate scans need 1–10,000 rows on a non-sharded split.</p>
+      <p>Duplicate scans need 1–250,000 rows.</p>
     ),
   };
 }
