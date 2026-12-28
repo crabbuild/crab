@@ -593,6 +593,7 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
                 sql,
                 aliases,
                 Operation::Reduce {
+                    stream: false,
                     partitions: parts,
                     bucket,
                 },

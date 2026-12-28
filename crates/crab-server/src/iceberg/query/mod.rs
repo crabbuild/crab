@@ -4,7 +4,6 @@ pub(super) mod admission;
 pub(super) mod batch;
 pub(super) mod compare;
 mod explain;
-pub(super) mod fair;
 pub(super) mod history;
 pub(super) mod jobs;
 pub(super) mod monitor;
@@ -13,7 +12,7 @@ mod queued;
 mod quota;
 mod result_pages;
 pub(super) mod retention;
-mod streaming;
+pub(super) mod streaming;
 pub(super) mod timing;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -480,7 +479,7 @@ async fn submit(
     });
     let task = server
         .receives
-        .spawn(async move { quota::run(&host, reservation, work).await });
+        .spawn(async move { quota::run(&host, reservation, false, work).await });
     if background && let Ok(id) = accepted.await {
         return Ok(acknowledgement(id));
     }
@@ -875,7 +874,7 @@ async fn execute_attempt(
         if reserved {
             execution.await
         } else {
-            quota::run(server, reservation, execution).await
+            quota::run(server, reservation, false, execution).await
         }
     }
     .await;
@@ -1161,24 +1160,52 @@ impl Worker {
         operation: Operation,
         local: Option<&[u8]>,
         parts: &[Part],
-        source: Option<(&Catalog, Uuid)>,
     ) -> Result<Vec<u8>, CatalogError> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        // Reserve the worst skew before feeding the reducer. Its worker
-        // streams private IPC files separately from DataFusion spill.
-        let _reservation = if let Some((catalog, _)) = source {
-            let bytes = (parts.len() * super::scan_plan::MAP_BYTES) as u64;
-            Some(
-                catalog
-                    .server
-                    .local_staging
-                    .create(bytes, &catalog.server.cancellation)
-                    .await
-                    .map_err(|_| busy())?,
-            )
-        } else {
-            None
+        self.feed(operation, local, parts, None).await?;
+        self.control(DONE).await?;
+        self.output().await
+    }
+
+    pub(super) async fn reduce(
+        &mut self,
+        catalog: &Catalog,
+        request: Uuid,
+        job: &Job,
+        bucket: usize,
+        maps: &[Part],
+    ) -> Result<streaming::Partition, CatalogError> {
+        // Reserve worst-case skew through worker exit, including blocked
+        // checkpoint writes while the reducer still owns its IPC files.
+        let bytes = (maps.len() * super::scan_plan::MAP_BYTES) as u64;
+        let _reservation = catalog
+            .server
+            .local_staging
+            .create(bytes, &catalog.server.cancellation)
+            .await
+            .map_err(|_| busy())?;
+        let op = Operation::Reduce {
+            partitions: job.partitions,
+            bucket,
+            stream: job.paged,
         };
+        self.feed(op, None, maps, Some((catalog, request))).await?;
+        if job.paged {
+            return self
+                .checkpoint_pages(catalog, request, job.part_limit())
+                .await;
+        }
+        self.control(DONE).await?;
+        self.output().await.map(streaming::Partition::Inline)
+    }
+
+    async fn feed(
+        &mut self,
+        operation: Operation,
+        local: Option<&[u8]>,
+        parts: &[Part],
+        source: Option<(&Catalog, Uuid)>,
+    ) -> Result<(), CatalogError> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         self.send(&super::tree::canonical(&operation)?).await?;
         if let Some(bytes) = local {
             self.send(bytes).await?;
@@ -1195,8 +1222,7 @@ impl Worker {
                     .await?;
             }
         }
-        self.control(DONE).await?;
-        self.output().await
+        Ok(())
     }
 
     pub(super) async fn execute(

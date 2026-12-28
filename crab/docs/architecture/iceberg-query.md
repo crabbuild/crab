@@ -52,6 +52,9 @@ cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-igno
   iceberg::query::admission::tests iceberg::scheduler::tests \
   sql_phase_duration_includes_failed_attempts \
   fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+  fleet_weight_follows_the_account_across_coordinators_and_refunds_a_fence \
+  distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan \
+  distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets \
   weighted_queue_promotes_the_higher_share_first_then_drains_both_accounts \
   streamed_sql_pages_match_a_multi_object_export_and_delete_without_rescanning \
   durable_sql_queue_runs_the_pinned_commit_after_capacity_returns \
@@ -195,21 +198,31 @@ A repository admin can set a direct member's weight from 1 through 8 under
 removes the weight. The server snapshots the weight and input count with
 each recoverable submission. It rechecks access at execution.
 
-The [host scheduler](../../../crates/crab-server/src/iceberg/query/fair.rs)
-considers one waiting head per account from a repository alarm. With
-contention it compares organizations by worker time, then accounts by
-worker time divided by weight. Personal workloads compete using the account
-score directly. A weight of 3 targets three times the share of a weight of
-1 for equal-cost work within one organization. A job waiting 60 seconds
-takes priority by age. Account order, the foreground reservation and
-Directory quotas still apply.
+The [Directory Cell](../../../crates/crab-server/src/cells/directory/sql_quota.rs)
+ranks live offers from all hosts. A repository alarm submits one waiting
+head per account. A host with background capacity registers an offer,
+allows 80 ms for overlapping offers and waits up to two seconds for its
+local slot. An offer expires after three seconds and holds no execution
+quota. Promotion removes the offer, compares all eligible heads and
+atomically reserves the winning account and organization limits.
+A refused job keeps its durable queue position for the next alarm.
 
-Estimate one second per input, then charge actual occupied time between
-100 ms and 60 seconds per admission. Refund a failed promotion. A host
-tracks up to 64 contenders and 512 recent scores. A local contender waits
-up to nine seconds before yielding to the next durable retry. Scores expire
-after two idle minutes or a host restart. This is local arbitration among
-eligible waiters. Fleet-wide service accounting and preemption remain open.
+Organizations compete on coordinator time. Within an organization the
+Directory divides account time by weight. Personal workloads use the
+account score directly. With equal job costs and sustained contention,
+weight 3 targets three times the share of weight 1 within one organization.
+After 60 seconds the oldest waiting job takes priority. Per-account FIFO,
+local interactive capacity and hard fleet limits still apply.
+
+The Directory initially charges one second per input. On release it
+reconciles the charge with elapsed reservation time, bounded between
+100 ms and 60 seconds. A failed promotion into the Repository refunds the
+estimate. An ambiguous or missing release reaches the cost cap after
+60 seconds. Hard quota leases expire independently. The Directory stores
+up to 64 offers, 128 unsettled charges and 256 recent scores in one bounded
+document. Service scores survive host changes and expire after two idle
+minutes. This ranks competing recoverable jobs only. It does not preempt
+running work or meter CPU and bytes consumed by each peer.
 
 If the admission response is lost, the browser looks up the request UUID
 in private history up to three times. These metadata reads omit statements
@@ -294,7 +307,7 @@ check authority at checkpoints and on the 30-second lease check. A
 in progress. Status checks probe the archived receipt first, then recent history.
 Neither job route reads table files or result bytes. Cancellation removes
 inline shuffle chunks in the transaction and attempts one DELETE per
-recorded external spill, at most 16 for the map stage. The staging sweeper
+recorded external spill, at most 16 maps and 128 reducer chunks per winning plan. The staging sweeper
 handles abandoned spills. The workbench refreshes history after cancellation
 without starting a polling loop.
 
@@ -303,8 +316,10 @@ without starting a polling loop.
 A short foreground query uses two Repository mutations and two Directory
 mutations. Recoverable background SQL adds admission and weight lookups, enqueue,
 promotion and initial claim renewal. Waiting requires at most twelve scheduled
-retry turns per job under normal clock progression. A failed fleet reservation
-uses one Directory command. Empty queues do not poll. A running coordinator renews its Directory reservation every
+retry turns per job under normal clock progression. Allow one Directory
+offer and one promotion or withdrawal per turn with available capacity.
+Immediate quota rejection costs one command. Settlement and quota release
+share one Directory command. Empty queues do not poll. A running coordinator renews its Directory reservation every
 30 seconds. A background heartbeat reads the reader revision and updates
 the job lease. An opted-in background run adds a private Git capture
 beside its process-local reader. Budget one descriptor PUT, one conditional
@@ -326,7 +341,7 @@ outside table files and Git. The [Repository Cell](../../../crates/crab-server/s
 charges at least 1 MiB per attempt. A 1 GiB repository budget includes
 live results, incomplete uploads, encryption overhead and pending deletes.
 
-For a local background plan the [worker](../../../crates/crab-server/src/sql_worker/stream.rs)
+For local background queries and eligible exchange reducers the [worker](../../../crates/crab-server/src/sql_worker/stream.rs)
 sends up to 4,096 independently decodable Arrow frames. Each frame holds
 up to 1,000 rows, targeting 1 MiB. A single row may use up to 4 MiB
 including IPC framing. The child waits for credit after each frame.
@@ -484,8 +499,9 @@ on the deployment and compaction schedule.
   lease is rejected. Storage errors abort the whole command. Large checkpoints and
   recovery transitions still run individually. Distributed
   execution registers a plan, checkpoints every mapper in an exchange
-  and persists the final outputs from peers. On a fresh query, the
+  and persists the final outputs from peers. On a fresh buffered query, the
   coordinator sends its own terminal output directly to the merge worker.
+  Streamed exchanges checkpoint every reducer before publication.
   An existing binding wins even when the branch moved or disappeared. The
   server closes a displaced view and reopens the bound commit under the
   same deadline. The
@@ -543,9 +559,9 @@ on the deployment and compaction schedule.
   use this directory. Other allocations can still fail. The
   distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds in the foreground and 600 seconds for background SQL.
   Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
-  Foreground results and distributed merges retain the 10,000-row and
-  4 MiB output limits. Local background SQL uses the larger page and
-  repository budgets described under [storage cost](#storage-and-coordination-cost).
+  Foreground results and scalar finalization retain the 10,000-row and
+  4 MiB output limits. Local background SQL and distributed background
+  group and join results use the page and repository budgets described under [storage cost](#storage-and-coordination-cost).
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
   projections and omitted identity partition fields.
 
@@ -1020,7 +1036,29 @@ after seven days, subject to its 10,000-object listing limit. Monitor
 that prefix and orphan growth. Deferred or sealed jobs retain their
 objects for takeover until release or expiry.
 
-Reducer and scalar outputs each fit the smaller of
+For distributed background queries with disjoint result keys, the
+[reducer](../../../crates/crab-server/src/sql_worker/exchange.rs) emits
+independent Arrow pages with one outstanding credit. Each page adds two
+32-bit fields for row count and length. A small reducer checkpoint fits
+the Cell block limit. A larger reducer checkpoints up to eight immutable
+8 MiB chunks in private staging. The Cell fences the ordered IDs, lengths
+and digests under the same task lease as the maps. The coordinator
+[merges](../../../crates/crab-server/src/iceberg/query/streaming.rs) one
+verified chunk at a time, validates identical schemas across slots and
+feeds the encrypted result writer in partition order. Each result chunk
+is at most 16 MiB. An over-budget reducer fails the attempt. A takeover
+reuses completed slots and writes a new attempt's result manifest.
+
+For K external reducer chunks add K conditional PUTs, up to K verification
+GETs, K range GETs and K DELETEs on release. No HEAD or LIST is needed.
+At 16 partitions allow up to 1 GiB of temporary reducer data before retries,
+in addition to mapper spill and the independent result budget. A failed
+task can leave uncommitted chunks for the staging sweep. No global order
+is implied. Ordered or limited SQL stays local and additive scalars still
+use their typed finalization step. Deploy the matching worker binary with
+each server. Drain in-flight exchanges before a mixed-version rollback.
+
+Buffered reducer and scalar outputs each fit the smaller of
 256 KiB and 1 MiB divided by the number of slots. The total raw reply
 budget stays at 1 MiB. The largest Cell-only exchange retains 16 MiB
 of map blocks and 1 MiB of
@@ -1252,10 +1290,17 @@ An earlier attempt alongside a storage benchmark timed out creating the
 namespace, before fault injection. Failure recovery under simultaneous
 storage saturation remains unqualified.
 
-Before each failure, the gate submits small and multi-object recoverable
-background queries, waits for completion and reads both private Arrow exports. After takeover,
+Before each of the first two failures, the gate submits a small query and a distributed
+300,001-group background query, checks remote reduction and reads both
+private Arrow exports. After takeover,
 the survivor must return identical bytes and the original Git commit for
-that run ID. This checks shared result storage and the shared state key.
+each run ID. This checks shared result storage and the shared state key.
+
+A third failure blocks the second private result PUT after all reducer
+checkpoints commit. The unsealed result must be unreadable. Kill the
+coordinator, withhold retries for 115 seconds and check that the survivor
+publishes the original run using both completed map slots. Decode the
+export and verify every group exactly once.
 
 The test suspended the coordinator's Parquet GET, killed the process and
 withheld client retries for 115 seconds. The second server recovered the

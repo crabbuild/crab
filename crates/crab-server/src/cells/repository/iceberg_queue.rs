@@ -1,7 +1,10 @@
 //! Repository-local admission order. No worker, execution quota or bulk read
 //! permit is held while a recoverable statement waits for dispatch.
 use super::{Transaction, iceberg_history as history, iceberg_query::Attempt, schedule};
-use crate::cells::{Result, directory::sql_quota::ACCOUNT_LIMIT};
+use crate::cells::{
+    Result,
+    directory::sql_quota::{ACCOUNT_LIMIT, Share},
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,23 +12,6 @@ const KEY: &str = "iceberg-query/waiting";
 const LIMIT: usize = 8;
 // Leave time to renew the five-minute retained capture after handoff.
 pub(super) const WAIT_MS: i64 = 120_000;
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct Share {
-    pub weight: u8,
-    pub inputs: u8,
-    pub submitted: i64,
-}
-
-impl Default for Share {
-    fn default() -> Self {
-        Self {
-            weight: 1,
-            inputs: 1,
-            submitted: 0,
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {

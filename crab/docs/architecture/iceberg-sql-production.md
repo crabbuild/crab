@@ -47,7 +47,7 @@ cancellation. The [SQL wake index](../../../crates/crab-server/src/cells/reposit
 shares the Repository alarm with issue transfers and Actions. A bounded
 dispatcher handles due work independently of table maintenance. The Cell fences late publication and
 the workbench refreshes the winning state. Per-attempt progress, immediate
-peer interruption and durable cleanup tracking remain open. SQL-B streams local background SQL in up to 4,096 independently decodable
+peer interruption and durable cleanup tracking remain open. SQL-B streams local background SQL and eligible distributed groups and joins in up to 4,096 independently decodable
 Arrow pages of at most 1,000 rows. The shared 1 GiB repository budget
 includes encrypted chunks and pending deletion. Favorites, individual deletion and background comparisons
 share the private history window. The workbench requests one page at a
@@ -55,7 +55,7 @@ time with an explicit full export. Repository alarms reclaim interrupted
 uploads, expire results after 24 hours and expire ordinary receipts and
 statements after seven days. Favorites preserve metadata only. Encrypted SQL objects survive
 rollover by run ID. The Cell records upload intent, publication, byte charges
-and retryable deletion. Distributed merge streaming, archived history pagination,
+and retryable deletion. Global ordered merge streaming, archived history pagination,
 comparison storage and backfill for inactive pre-upgrade accounts remain open.
 Opted-in background jobs persist their own reader revision and renew it
 on the job heartbeat and on takeover. A stalled or ambiguous renewal can
@@ -63,10 +63,11 @@ still stop the job. Independent renewal scheduling remains open.
 SQL-C reserves interactive capacity and adds fleet-wide account and
 organization coordinator limits through the Directory Cell. Recoverable SQL
 uses a durable per-repository queue with per-account ordering and a two-minute
-wait limit inside the five-minute capture lifetime. Each host schedules by
-organization and weighted account time with aging. Fleet-wide scheduling,
-task resource accounting and per-tenant sharding remain open. SQL-D versions child startup. SQL-E
-reuses surviving peers across waves of pending slots. SQL-F adds integer
+wait limit inside the five-minute capture lifetime. The Directory ranks concurrent offers across hosts
+by organization and weighted account time with aging. It reconciles
+the estimate on release. Task resource accounting and per-tenant
+sharding remain open. SQL-D versions child startup. SQL-E
+reuses surviving peers across waves of pending slots and streams disjoint reducer checkpoints into private results. SQL-F adds integer
 column averages with mergeable sum and count checkpoints for eligible
 single-table scalar queries. Grouped averages exchange the input rows.
 All release gates below remain open.
@@ -78,8 +79,8 @@ All release gates below remain open.
 | [Submission](../../../crates/crab-server/src/iceberg/query/mod.rs) | Recoverable SQL commits the queue entry and binding before worker admission. Other modes acquire capacity first. | Git capture and queue limits can still reject a request before HTTP 202. |
 | [Recovery](../../../crates/crab-server/src/cells/repository/iceberg_query.rs) | A registered distributed plan can resume. Local execution and the period before plan registration lack that checkpoint. The lease is 90 seconds and request retry window is 15 minutes. | Repeating a lost acknowledgement can return the original run ID even when the job is interrupted. |
 | [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs) | 24 entries per account and repository, active entries and six favorites protected. | SQL exports survive rollover by ID. Comparison results can rotate early. Ordinary history expires after seven days. |
-| [Worker](../../../crates/crab-server/src/sql_worker/mod.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Foreground and distributed merge results buffer up to 10,000 rows and 4 MiB. Local background output streams. | A valid analytical query can exhaust a worker or finish without a usable background result. |
-| [Admission](../../../crates/crab-server/src/iceberg/query/admission.rs) | Four active runs and eight queued per repository. Two executing per account and three per organization across the fleet. | Waiting limits are per repository. Service scores are local to a host. |
+| [Worker](../../../crates/crab-server/src/sql_worker/mod.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Foreground results buffer up to 10,000 rows and 4 MiB. Local and disjoint exchange background output streams. | A valid analytical query can exhaust a worker or finish without a usable background result. |
+| [Admission](../../../crates/crab-server/src/iceberg/query/admission.rs) | Four active runs and eight queued per repository. Two executing per account and three per organization across the fleet. | Waiting limits are per repository. Fleet scores share one bounded Directory document. |
 | [Scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs) | Up to 16 partitions for selected scalar reductions and hash exchanges. Other plans can stay local. | A large input or skewed key can overload one task. |
 | [SQL validation](../../../crates/crab-server/src/sql_worker/mod.rs) | One read-only statement, one or two inputs, 8 KiB of SQL, restricted expressions and joins. | Dataset SQL and Iceberg SQL expose different subsets through the shared worker. |
 

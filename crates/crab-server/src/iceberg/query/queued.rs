@@ -2,7 +2,7 @@
 //! before touching worker capacity. Alarm delivery repeats until admission.
 use super::*;
 use crate::cells::repository::iceberg_history::Submission;
-use crate::cells::repository::{iceberg_compute, iceberg_queue::Share};
+use crate::cells::{directory::sql_quota::Share, repository::iceberg_compute};
 use tokio::sync::oneshot;
 
 pub(super) async fn submit(
@@ -106,32 +106,6 @@ pub(super) async fn start(
     {
         return;
     }
-    let state = &server.iceberg;
-    if ack.is_some() && state.background.available_permits() == 0 {
-        return;
-    }
-    let Some(mut turn) = state
-        .fair
-        .acquire(
-            &state.background,
-            repo.organization,
-            account,
-            attempt.lease,
-            share,
-        )
-        .await
-    else {
-        return;
-    };
-    if !server.accepts_query_work() || state.pressure.stalled() || state.pressure.local_only() {
-        return;
-    }
-    let Ok(_slot) = server.iceberg.queries.clone().try_acquire_owned() else {
-        return;
-    };
-    let Ok(_bulk) = read_admission::acquire_bulk(server) else {
-        return;
-    };
     // Each delivery must own its own quota claim. Losing the Cell race must
     // never release the winning coordinator's reservation.
     let ticket = Reservation {
@@ -139,9 +113,21 @@ pub(super) async fn start(
         organization: repo.organization,
         attempt: Uuid::now_v7(),
     };
-    let _ = quota::run(server, ticket, async {
+    let Some(_class) = quota::contend(server, ticket, share).await else {
+        return;
+    };
+    let _ = quota::run(server, ticket, true, async {
+        let state = &server.iceberg;
+        if !server.accepts_query_work() || state.pressure.stalled() || state.pressure.local_only() {
+            return Err(busy());
+        }
+        let _slot = state
+            .queries
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        let _bulk = read_admission::acquire_bulk(server).map_err(|_| busy())?;
         let outcome = change(server, repo, attempt, Action::Admit).await?;
-        turn.started();
         let cancel = server.cancellation.child_token();
         let _guard = server.iceberg.jobs.track(attempt.lease, &cancel);
         if let Some(tx) = ack {

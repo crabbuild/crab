@@ -2,6 +2,7 @@
 //! can turn the private upload intents into a readable result.
 use super::*;
 use crate::cells::repository::iceberg_outputs::{Chunk, Index, Manifest, OVERHEAD, PART_BYTES};
+use crate::cells::repository::iceberg_query::{Block, REDUCE_BYTES, REDUCE_CHUNKS};
 use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, PAGE, PAGE_ROWS};
 use axum::body::Body;
 use bytes::Bytes;
@@ -55,7 +56,34 @@ fn append(
     Ok(())
 }
 
+#[derive(Default)]
+struct Frames {
+    schema: Vec<u8>,
+    bytes: u64,
+    pages: usize,
+    rows: usize,
+}
+
+impl Frames {
+    fn check(&mut self, frame: &[u8], rows: usize) -> Result<(), CatalogError> {
+        if rows > PAGE_ROWS || frame.len() > FRAME_BYTES {
+            return Err(busy());
+        }
+        let header = inspect(frame, rows)?;
+        if self.schema.is_empty() {
+            self.schema.extend_from_slice(&frame[..header]);
+        } else if self.schema != frame[..header] {
+            return Err(busy());
+        }
+        self.rows += rows;
+        self.pages += 1;
+        self.bytes += frame.len() as u64;
+        Ok(())
+    }
+}
+
 struct Upload {
+    frames: Frames,
     index: Index,
     pending: Vec<Vec<u8>>,
     bytes: usize,
@@ -80,31 +108,84 @@ impl Upload {
         self.index.chunks.push(Chunk { pages, digest });
         Ok(run)
     }
-}
 
-impl Worker {
-    pub(in crate::iceberg) async fn stream(
-        &mut self,
-        catalog: &Catalog,
-        inputs: &mut [InputScan],
-        attempt: Attempt,
-    ) -> Result<Payload, CatalogError> {
+    fn new(catalog: &Catalog) -> Result<Self, CatalogError> {
         let actor = app::actor(&catalog.principal).map_err(super::super::app_failure)?;
-        let mut upload = Upload {
+        Ok(Self {
             owner: history::owner(&catalog.repository, &actor)?,
             index: Index {
                 rows: 0,
                 schema: 0,
                 chunks: Vec::new(),
             },
+            frames: Frames::default(),
             pending: Vec::new(),
             bytes: 0,
-        };
-        self.send(&super::super::tree::canonical(&Operation::Stream)?)
-            .await?;
-        let mut schema = Vec::new();
-        let mut bytes = 0u64;
-        let mut pages = 0;
+        })
+    }
+
+    async fn push(
+        &mut self,
+        catalog: &Catalog,
+        attempt: Attempt,
+        frame: Vec<u8>,
+    ) -> Result<(), CatalogError> {
+        if self.frames.pages > MAX_PAGES {
+            return Err(CatalogError::Worker(WorkerFailure::ResultLimit));
+        }
+        let len = frame.len() + OVERHEAD;
+        if self.bytes + len > PART_BYTES {
+            self.flush(catalog, attempt).await?;
+        }
+        self.bytes += len;
+        self.pending.push(frame);
+        Ok(())
+    }
+
+    async fn finish(
+        mut self,
+        catalog: &Catalog,
+        attempt: Attempt,
+    ) -> Result<Payload, CatalogError> {
+        self.index.schema = self.frames.schema.len();
+        self.index.rows = self.frames.rows;
+        if self.frames.pages == 0 {
+            return Err(busy());
+        }
+        if self.frames.bytes <= MAX_RESULT && self.index.rows <= 10_000 {
+            let mut export = Vec::with_capacity(self.frames.bytes as usize);
+            for (i, frame) in self.pending.iter().enumerate() {
+                append(
+                    &mut export,
+                    frame,
+                    self.index.schema,
+                    i == 0,
+                    i + 1 == self.frames.pages,
+                )?;
+            }
+            return Ok(Payload::Buffered(export));
+        }
+        let run = self.flush(catalog, attempt).await?;
+        Ok(Payload::Stored(Manifest {
+            run,
+            lease: attempt.lease,
+            streams: Vec::new(),
+            index: Some(self.index),
+        }))
+    }
+}
+
+impl Worker {
+    // Grant the next credit only after the previous page has been staged.
+    async fn next_page(
+        &mut self,
+        catalog: &Catalog,
+        inputs: &mut [InputScan],
+        state: &mut Frames,
+    ) -> Result<Option<(usize, Vec<u8>)>, CatalogError> {
+        if state.pages != 0 {
+            self.send(&[]).await?;
+        }
         while let Some(tag) = self.request().await? {
             if tag != PAGE {
                 self.supply(catalog, inputs, &Operation::Stream, None, tag)
@@ -114,11 +195,10 @@ impl Worker {
             let n = self.stdout.read_u32_le().await.map_err(|_| busy())? as usize;
             let rows = self.stdout.read_u32_le().await.map_err(|_| busy())? as usize;
             let len = self.stdout.read_u32_le().await.map_err(|_| busy())? as usize;
-            if n != pages
+            if n != state.pages
                 || n >= MAX_PAGES
                 || len > FRAME_BYTES
-                || rows > PAGE_ROWS
-                || (n > 0 && (rows == 0 || upload.index.rows == 0))
+                || (n > 0 && (rows == 0 || state.rows == 0))
             {
                 return Err(busy());
             }
@@ -127,46 +207,128 @@ impl Worker {
                 .read_exact(&mut frame)
                 .await
                 .map_err(|_| busy())?;
-            let header = inspect(&frame, rows)?;
-            if n == 0 {
-                schema.extend_from_slice(&frame[..header]);
-                upload.index.schema = header;
-            } else if schema != frame[..header] {
-                return Err(busy());
-            }
-            if upload.bytes + len + OVERHEAD > PART_BYTES {
-                upload.flush(catalog, attempt).await?;
-            }
-            upload.index.rows += rows;
-            upload.bytes += len + OVERHEAD;
-            bytes += len as u64;
-            pages += 1;
-            upload.pending.push(frame);
-            // One outstanding page, including during slow provider writes.
-            self.send(&[]).await?;
+            state.check(&frame, rows)?;
+            return Ok(Some((rows, frame)));
         }
         let footer = self.output_limited(16).await?;
         let mut expected = Vec::new();
-        expected.extend((pages as u32).to_le_bytes());
-        expected.extend((upload.index.rows as u32).to_le_bytes());
-        expected.extend(bytes.to_le_bytes());
-        if pages == 0 || footer != expected {
+        expected.extend((state.pages as u32).to_le_bytes());
+        expected.extend((state.rows as u32).to_le_bytes());
+        expected.extend(state.bytes.to_le_bytes());
+        if state.pages == 0 || footer != expected {
             return Err(busy());
         }
-        if bytes <= MAX_RESULT && upload.index.rows <= 10_000 {
-            let mut export = Vec::with_capacity(bytes as usize);
-            for (i, frame) in upload.pending.iter().enumerate() {
-                append(&mut export, frame, schema.len(), i == 0, i + 1 == pages)?;
-            }
-            return Ok(Payload::Buffered(export));
+        Ok(None)
+    }
+
+    pub(in crate::iceberg) async fn stream(
+        &mut self,
+        catalog: &Catalog,
+        inputs: &mut [InputScan],
+        attempt: Attempt,
+    ) -> Result<Payload, CatalogError> {
+        let mut upload = Upload::new(catalog)?;
+        self.send(&super::super::tree::canonical(&Operation::Stream)?)
+            .await?;
+        while let Some((_, frame)) = self.next_page(catalog, inputs, &mut upload.frames).await? {
+            upload.push(catalog, attempt, frame).await?;
         }
-        let run = upload.flush(catalog, attempt).await?;
-        Ok(Payload::Stored(Manifest {
-            run,
-            lease: attempt.lease,
-            streams: Vec::new(),
-            index: Some(upload.index),
-        }))
+        upload.finish(catalog, attempt).await
+    }
+
+    pub(super) async fn checkpoint_pages(
+        &mut self,
+        catalog: &Catalog,
+        request: Uuid,
+        inline: usize,
+    ) -> Result<Partition, CatalogError> {
+        let mut state = Frames::default();
+        let mut buffer = Vec::new();
+        let mut chunks = Vec::new();
+        while let Some((rows, frame)) = self.next_page(catalog, &mut [], &mut state).await? {
+            if buffer.len() + 8 + frame.len() > REDUCE_BYTES {
+                spill(catalog, request, &mut chunks, std::mem::take(&mut buffer)).await?;
+            }
+            buffer.extend((rows as u32).to_le_bytes());
+            buffer.extend((frame.len() as u32).to_le_bytes());
+            buffer.extend(frame);
+        }
+        if chunks.is_empty() && buffer.len() <= inline {
+            return Ok(Partition::Inline(buffer));
+        }
+        spill(catalog, request, &mut chunks, buffer).await?;
+        Ok(Partition::Reduced(chunks))
+    }
+}
+
+pub(in crate::iceberg) enum Partition {
+    Inline(Vec<u8>),
+    Reduced(Vec<(Uuid, Block)>),
+}
+
+async fn spill(
+    catalog: &Catalog,
+    request: Uuid,
+    chunks: &mut Vec<(Uuid, Block)>,
+    bytes: Vec<u8>,
+) -> Result<(), CatalogError> {
+    if chunks.len() >= REDUCE_CHUNKS {
+        return Err(CatalogError::Worker(WorkerFailure::ResultLimit));
+    }
+    authorize(catalog).await?;
+    chunks.push(scheduler::shuffle::store_reduced(&catalog.repository, request, bytes).await?);
+    Ok(())
+}
+
+// Exchange eligibility proves disjoint keys and no global ordering, limit
+// or scalar finalization. Read only committed slots in partition order.
+pub(in crate::iceberg) async fn merge(
+    catalog: &Catalog,
+    attempt: Attempt,
+    parts: Vec<Part>,
+) -> Result<Payload, CatalogError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut upload = Upload::new(catalog)?;
+    for part in parts {
+        if part.reduced.is_empty() {
+            let bytes = STANDARD.decode(part.data).map_err(|_| busy())?;
+            upload.consume(catalog, attempt, &bytes).await?;
+        } else {
+            for (id, block) in part.reduced {
+                authorize(catalog).await?;
+                let bytes =
+                    scheduler::shuffle::read(&catalog.repository, attempt.request, id, 0, &block)
+                        .await?;
+                upload.consume(catalog, attempt, &bytes).await?;
+            }
+        }
+    }
+    upload.finish(catalog, attempt).await
+}
+
+impl Upload {
+    async fn consume(
+        &mut self,
+        catalog: &Catalog,
+        attempt: Attempt,
+        mut data: &[u8],
+    ) -> Result<(), CatalogError> {
+        use bytes::Buf;
+        if data.is_empty() {
+            return Err(busy());
+        }
+        while !data.is_empty() {
+            if data.len() < 8 {
+                return Err(busy());
+            }
+            let rows = data.get_u32_le() as usize;
+            let len = data.get_u32_le() as usize;
+            let (frame, tail) = data.split_at_checked(len).ok_or_else(busy)?;
+            self.frames.check(frame, rows)?;
+            self.push(catalog, attempt, frame.to_vec()).await?;
+            data = tail;
+        }
+        Ok(())
     }
 }
 
