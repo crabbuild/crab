@@ -175,6 +175,46 @@ fn base() -> BTreeMap<String, Base> {
 }
 
 #[test]
+fn review_pages_keep_escaped_files_whole_and_bound_the_guest_overlay() {
+    let mut saved = Workspace::default();
+    assert!(saved.review_pages().unwrap()[0].is_empty());
+    for name in ["a", "b", "c"] {
+        let edit = Edit {
+            path: name.into(),
+            expected: "unused".into(),
+            delete: false,
+            text: "\"".repeat(3200),
+            find: None,
+            imported_mode: None,
+        };
+        let base = Base {
+            oid: Some("a".repeat(40)),
+            mode: 0o100644,
+            encoded_bytes: 7002,
+        };
+        saved = saved
+            .apply(&[edit], &BTreeMap::from([(name.into(), base)]))
+            .unwrap();
+    }
+    assert_eq!(saved.review_pages().unwrap(), [0..1, 1..2, 2..3]);
+    let mut extra = saved.files["a"].clone();
+    extra.base.encoded_bytes = 19000;
+    let mut oversized = Workspace::default();
+    oversized.files.insert("a".into(), extra);
+    assert!(oversized.review_pages().is_none());
+
+    let edit = serde_json::from_value(json!({
+        "path":"d", "expected":"absent", "text":"x".repeat(7000), "delete":false
+    }))
+    .unwrap();
+    let bases = BTreeMap::from([("d".into(), base().remove("a").unwrap())]);
+    assert!(matches!(
+        saved.apply(&[edit], &bases),
+        Err(EditRefusal::ReviewLimit)
+    ));
+}
+
+#[test]
 fn replacement_rechecks_the_expanded_file() {
     for (original, replacement) in [
         ("x".repeat(8191) + "!", "!!"),

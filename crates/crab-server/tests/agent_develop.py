@@ -177,9 +177,11 @@ def checkpoint(browser, path, calls, task, *, previous=False):
         assert events[-2]["type"] == "reserved" and events[-2]["maximum"]["microusd"] == 239
     assert [e["tool"] for e in events if e["type"] == "tool_call"] == task.tools[:calls]
     assert detail["usage"] == dict(input=100 * calls, output=50 * calls, microusd=2 * calls)
-    changes = browser.request(path + "/changes")
+    changes = browser.request(f"{path}/changes?revision={detail['revision']}")
+    assert changes["revision"] == detail["revision"]
     assert changes["workspace_revision"] == 1
     files = changes["files"]
+    assert len(files) == changes["file_count"]
     assert [file["path"] for file in files] == sorted(task.after)
     for file in files:
         assert file["mode"] == 0o100644

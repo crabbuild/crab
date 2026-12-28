@@ -3,7 +3,7 @@ import { parseDiffFromFile } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
-import { endpoint, type Repository } from "@/lib/api";
+import { endpoint, request, type Repository } from "@/lib/api";
 import type {
   AgentChanges,
   AgentEvent,
@@ -14,6 +14,51 @@ import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { CommandReview } from "./commands";
 import { Preview } from "./preview";
+
+// A partial diff must never reach approval or the app preview. Keep all
+// reads bound to the same account, repository and request lifetime.
+export async function loadChanges(
+  ...[address, ...args]: Parameters<typeof request>
+) {
+  const url = new URL(address, window.location.origin);
+  const result = await request<AgentChanges>(address, ...args);
+  const first = result.data;
+  const files = [...first.files];
+  const count = first.file_count;
+  if (
+    String(first.revision) !== url.searchParams.get("revision") ||
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    count > 24 ||
+    (!files.length && count)
+  )
+    throw new Error("Invalid change summary.");
+  while (files.length < count) {
+    url.searchParams.set("offset", String(files.length));
+    const { data } = await request<AgentChanges>(
+      url.pathname + url.search,
+      ...args,
+    );
+    if (
+      !data.files.length ||
+      data.file_count !== count ||
+      data.revision !== first.revision ||
+      data.digest !== first.digest ||
+      data.current_head !== first.current_head ||
+      data.request_id !== first.request_id ||
+      data.commit !== first.commit ||
+      data.pull !== first.pull
+    )
+      throw new Error("The review changed while loading.");
+    files.push(...data.files);
+  }
+  if (
+    files.length !== count ||
+    new Set(files.map((f) => f.path)).size !== count
+  )
+    throw new Error("Incomplete change list.");
+  return { ...result, data: { ...first, files } };
+}
 
 function Change({ file }: { file: AgentFile }) {
   const diff = useMemo(

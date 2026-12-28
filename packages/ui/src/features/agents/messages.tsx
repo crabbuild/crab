@@ -69,6 +69,10 @@ const labels: Record<string, string> = {
   propose_changes: "Preparing changes for review",
 };
 const editRefusals = new Map([
+  [
+    "review_limit",
+    "Edit skipped. The changes exceed the workspace or review size limit.",
+  ],
   ["ambiguous_text", "Edit skipped. The selected text appears more than once."],
   ["text_not_found", "Edit skipped. The selected text was not found."],
   [

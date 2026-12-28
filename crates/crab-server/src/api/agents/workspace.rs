@@ -40,6 +40,7 @@ enum EditRefusal {
     StaleFile,
     TextNotFound,
     AmbiguousText,
+    ReviewLimit,
     InvalidOrOverlappingEdits,
 }
 
@@ -91,7 +92,7 @@ struct Capture {
     files: BTreeMap<String, Generated>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Base {
     pub oid: Option<String>,
     pub mode: u32,
@@ -447,17 +448,45 @@ impl Workspace {
         {
             return Err(EditRefusal::InvalidOrOverlappingEdits);
         }
-        // Keep the entire before/after review on one 32 KiB page. Account for
-        // JSON escaping and reserve space for file headers and the proposal.
-        let originals: usize = self.files.values().map(|f| f.base.encoded_bytes).sum();
-        if serde_json::to_vec(&self.files).map_or(true, |v| v.len() + originals > 24 * 1024) {
-            return Err(EditRefusal::InvalidOrOverlappingEdits);
+        // The guest still receives the entire overlay in one command.
+        if serde_json::to_vec(&self.files).map_or(true, |v| v.len() > 24 * 1024)
+            || self.review_pages().is_none()
+        {
+            return Err(EditRefusal::ReviewLimit);
         }
         self.revision += 1;
         self.reads.clear();
         self.proposal = None;
         self.capture = None;
         Ok(self)
+    }
+
+    // Plan whole-file pages from acknowledged sizes before opening Git.
+    // Reserve 8 KiB per response for the proposal and publication metadata.
+    // At most 48 KiB packed greedily into 24 KiB pages needs at most three.
+    pub(super) fn review_pages(&self) -> Option<Vec<std::ops::Range<usize>>> {
+        const PAGE: usize = 24 * 1024;
+        let mut pages = Vec::new();
+        let mut start = 0;
+        let mut used = 0;
+        let mut total = 0;
+        for (index, (path, file)) in self.files.iter().enumerate() {
+            // Count escaped values plus the JSON keys and delimiters of AgentFile.
+            let values = (path, &file.base.oid, file.base.mode, &file.text);
+            let bytes = serde_json::to_vec(&values).ok()?.len() + file.base.encoded_bytes + 64;
+            total += bytes;
+            if bytes > PAGE || total > 2 * PAGE {
+                return None;
+            }
+            if used + bytes > PAGE {
+                pages.push(start..index);
+                start = index;
+                used = 0;
+            }
+            used += bytes;
+        }
+        pages.push(start..self.files.len());
+        Some(pages)
     }
 
     pub async fn run(

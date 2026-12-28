@@ -649,10 +649,12 @@ trigger workflows.
    selected commit. Only the session can use that hidden root. From an
    issue, choose **Implement with Agent** to pin the issue version and
    include its reference in the draft text before approval.
-2. Review `GET /sessions/{id}/changes` after completion. It includes the
-   workspace revision, original and replacement contents, target branch,
-   commit message, PR text and current base tip. A follow-up invalidates
-   the previous proposal. A changed base requires a new session.
+2. Review `GET /sessions/{id}/changes?revision=R` after completion. Set `R`
+   to the `revision` from `GET /sessions/{id}`. The response includes
+   the workspace revision, original and replacement contents, target branch,
+   commit message, PR text and current base tip. Load [every page](#load-the-complete-review)
+   before approval. A follow-up invalidates the previous proposal. A changed
+   base requires a new session.
 3. Confirm the reviewed digest with `POST /sessions/{id}/publish`. Supply
    only `request_id`, `revision` and `digest`. A successful response contains
    `commit` and `pull`. The branch name is `agents/<session-uuid>`.
@@ -676,6 +678,23 @@ Crab keeps the original file-command and draft submission IDs. A confirmed
 draft rejection releases the publication hold so the author can delete the
 conversation. Neither deletion nor recovery rewrites the published branch.
 
+### Load the complete review
+
+Each response includes `file_count` for the entire review and a sorted
+`files` array of complete before/after pairs. If the first page returns
+one of three files, request `GET /sessions/{id}/changes?revision=R&offset=1`.
+Keep the same revision and set `offset` to the number of files already
+received. Stop at `file_count`. An empty workspace returns zero files.
+
+All pages share one approval digest. Discard the partial review if the
+digest, current head, publication receipts or count change, or if a path
+repeats. Start again from the session detail. A stale revision, an invalid
+page boundary or an unversioned request for a multi-page diff returns 409.
+The UI waits for the complete set before showing previews or approval.
+Publication rechecks every original against the pinned tree.
+
+### Edit a passage
+
 To change part of a file, ask Develop to replace a unique passage. After
 `read_workspace`, Pi can use `edit_files` with the same path, revision and
 file version. It sets `find` to the exact passage, `text` to its replacement
@@ -689,8 +708,11 @@ before another partial replacement. Expand **Exact contents** to verify
 line endings and surrounding text before approval.
 
 The pilot limits ordinary UTF-8 files to 8 KiB each, eight operations per
-edit and 24 changed files. The encoded manifest and original text share
-a 24 KiB limit so the full review fits one 32 KiB page. The 4 KiB model
+edit and 24 changed files. The encoded workspace manifest has a 24 KiB
+limit. Original and replacement text, paths and file metadata have a
+separate 48 KiB review budget. A file pair must fit within 24 KiB.
+Each response reserves 8 KiB of its 32 KiB for the proposal and other
+metadata. At most three pages are needed. The 4 KiB model
 argument limit applies to the request. File and review limits apply to
 the complete result. Shared history limits can bind first. Secret paths,
 workflow and policy files, pointers, symlinks and submodules are excluded.

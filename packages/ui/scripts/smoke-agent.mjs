@@ -319,6 +319,15 @@ try {
     await expect(
       page.getByText("Ready for review.", { exact: true }),
     ).toBeVisible({ timeout: 30000 });
+    const reviewPages = [];
+    const captureReview = (response) => {
+      if (new URL(response.url()).pathname.endsWith("/changes"))
+        reviewPages.push(response);
+    };
+    if (fromIssue) {
+      await expect(page.getByLabel(/I reviewed/)).toBeVisible();
+      page.on("response", captureReview);
+    }
     await page.reload();
     if (ask) {
       const develop = page.url();
@@ -340,7 +349,35 @@ try {
     await expect(page.getByText("Repair asset", { exact: true })).toBeVisible({
       timeout: 30000,
     });
+    const reviewed = [];
     if (fromIssue) {
+      page.off("response", captureReview);
+      expect(reviewPages).toHaveLength(2);
+      const url = new URL(reviewPages[0].url());
+      const revision = url.searchParams.get("revision");
+      expect(revision).toBeTruthy();
+      const unpinned = await context.request.get(url.pathname);
+      expect(unpinned.status()).toBe(409);
+      let digest;
+      for (const response of reviewPages) {
+        const query = new URL(response.url()).searchParams;
+        expect(query.get("revision")).toBe(revision);
+        expect(Number(query.get("offset"))).toBe(reviewed.length);
+        expect((await response.body()).length).toBeLessThanOrEqual(32768);
+        const part = await response.json();
+        expect(part.file_count).toBe(3);
+        digest ??= part.digest;
+        expect(part.digest).toBe(digest);
+        reviewed.push(...part.files);
+      }
+      expect(reviewed.map((file) => file.path)).toEqual([
+        "asset",
+        "notes.md",
+        "test.md",
+      ]);
+      expect(Buffer.byteLength(JSON.stringify(reviewed))).toBeGreaterThan(
+        32768,
+      );
       await expect(
         page.getByText(
           "Edit skipped. The selected text appears more than once.",
@@ -349,13 +386,19 @@ try {
       await expect(
         page.getByRole("heading", { name: /discarded\.md/ }),
       ).toHaveCount(0);
-      const asset = page
-        .getByRole("heading", { name: /^Edit asset/ })
-        .locator("..");
-      await asset.getByText("Exact contents").click();
-      await expect(asset.locator("details pre").last()).toHaveText(
-        JSON.stringify("first\nrepaired\nlast\n"),
-      );
+      const tail = '> "✓"\r\n'.repeat(640);
+      for (const [path, expected] of [
+        ["asset", "first\nrepaired\nlast\n" + tail],
+        ["notes.md", "fixed\n" + tail],
+      ]) {
+        const file = page
+          .getByRole("heading", { name: "Edit " + path })
+          .locator("..");
+        await file.getByText("Exact contents").click();
+        await expect(file.locator("details pre").last()).toHaveText(
+          JSON.stringify(expected),
+        );
+      }
       await page.getByText("Issue text the model can read").click();
       await expect(
         page.getByRole("region", { name: "Selected issue" }),
@@ -432,6 +475,17 @@ try {
         title: "Repair asset",
         body: "Refs #1\n\nProposed fix",
       });
+      for (const file of reviewed) {
+        const params = {
+          rev: (detail.pull ?? detail).head_oid,
+          path_hex: Buffer.from(file.path).toString("hex"),
+        };
+        const blob = await context.request.get("/api/repos/team/private/blob", {
+          params,
+        });
+        expect(blob.ok()).toBeTruthy();
+        expect(await blob.text()).toBe(file.after);
+      }
     } else if (investigate) {
       await expect(pull).toHaveText("Open pull request #2");
     } else {

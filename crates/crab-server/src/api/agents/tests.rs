@@ -1628,7 +1628,13 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
                 json!({"revision":0,"omitted":"ambiguous_text",
                     "commit":issue["commit"],"commit_url":issue["commit_url"]})
             );
-            count - 4
+            if count == 8 {
+                let read = call("notes", "read_workspace", json!({"path":"notes.md"}));
+                return Json(
+                    json!({"choices":[{"message":read,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+                );
+            }
+            count - 6
         } else {
             count - 2
         }
@@ -1645,8 +1651,11 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
             };
             let file: Value = serde_json::from_str(read["content"].as_str().unwrap()).unwrap();
             let edits = if from_issue {
+                let notes: Value =
+                    serde_json::from_str(messages[9]["content"].as_str().unwrap()).unwrap();
                 json!([
                     {"path":"asset","expected":file["version"],"find":"needle and thread","text":"repaired","delete":false},
+                    {"path":"notes.md","expected":notes["version"],"find":"pending","text":"fixed","delete":false},
                     {"path":"test.md","expected":"absent","text":"test\n","delete":false}
                 ])
             } else if prompt.starts_with("Investigate failure") {
@@ -1723,24 +1732,50 @@ async fn pi_embedded_browser_implements_the_previewed_issue_and_links_the_draft(
 }
 
 async fn browser_publication(mode: &str) {
-    let (h, _file, task, cleanup, _) = develop_fixture(false).await;
-    let input = request(&h).await;
+    let (h, _file, task, cleanup, store) = develop_fixture(false).await;
     let repo = h.server.repositories.values()[0].clone();
-    if mode == "issue" {
+    let head = if mode == "issue" {
+        // The overlay fits a single guest command. Reviewing both versions
+        // of both files exceeds one HTTP page after JSON escaping.
+        let tail = "> \"✓\"\r\n".repeat(640);
+        let asset = format!("first\nneedle and thread\nlast\n{tail}");
+        let notes = format!("pending\n{tail}");
+        let history = git::history_with_entries(&[
+            ("asset", 0o100644, asset.as_bytes()),
+            ("notes.md", 0o100644, notes.as_bytes()),
+        ]);
+        let head = publish_history(&repo, history).await;
         let alice = h.login().await;
         h.write(Method::POST, "/api/repos/team/private/issues", &alice,
             json!({"request_id":Uuid::now_v7(),"title":"Validation message missing","body":"Repair the asset and cover the regression."}))
             .await.error_for_status().unwrap();
+        head
     } else {
         publication::lose_next(repo.id, publication::Effect::Branch);
-    }
+        publish(&repo, b"first\nneedle and thread\nlast\n").await
+    };
+    store.reset();
     let passed = browser(&h, mode).await;
+    let requests = store.request_count();
+    let bytes = store.response_bytes();
+    if mode == "issue" {
+        eprintln!(
+            "Paginated issue review fixture {requests} requests, {:?}, {} PUT, {} COPY, {} multipart starts, {bytes} bytes",
+            store.counts(),
+            store.put_requests(),
+            store.copy_requests(),
+            store.multipart_starts()
+        );
+    }
     let view = repo.open_ref_view().await.unwrap();
     h.close().await;
     cleanup.await.unwrap().unwrap();
     task.abort();
     assert!(passed);
-    assert_eq!(view.refs()["refs/heads/main"], input["expected_head"]);
+    if mode == "issue" {
+        assert!(requests <= 4096 && bytes <= 16 << 20);
+    }
+    assert_eq!(view.refs()["refs/heads/main"], head);
     assert_eq!(
         view.refs()
             .keys()
@@ -1776,6 +1811,21 @@ async fn pi_develop_publishes_only_the_reviewed_manifest_and_retires_the_pin() {
     assert!(events.contains("Ready for review."), "{events}");
     let changes = format!("{path}/changes");
     let review = h.json(&changes, &alice).await;
+    assert_eq!(review["file_count"], 2);
+    let revision = review["revision"].as_u64().unwrap();
+    for query in [
+        format!("revision={}", revision - 1),
+        format!("revision={revision}&offset=1"),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}{changes}?{query}", h.origin))
+            .header(reqwest::header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
     assert_eq!(review["files"][0]["after"], "repaired\n");
     assert_eq!(review["files"][1]["before"], Value::Null);
     assert_eq!(review["proposal"]["title"], "Repair asset");

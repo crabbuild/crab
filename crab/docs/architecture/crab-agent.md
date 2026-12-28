@@ -637,7 +637,7 @@ the wire.
 | `POST /sessions/{id}/cancel` | Revoke the author's execution permit |
 | `POST /admin/sessions/{id}/cancel` | Stop a known session as a repository administrator without reading history |
 | `GET /sessions/{id}/events?after=…` | Bounded JSON page or live server-sent events by content negotiation |
-| `GET /sessions/{id}/changes?revision=…` | Verified diff summary and paginated file content pinned to one proposal |
+| `GET /sessions/{id}/changes?revision=…&offset=…` | Verified diff summary and complete file pairs at a session revision. Offset counts files already read. |
 | `POST /sessions/{id}/previews/{view}` | Start, click or close an approved offline view at the reviewed revision |
 | `GET /sessions/{id}/previews/{view}?after=…` | Recheck access and return the current step, expiry and changed JPEG |
 | `POST /sessions/{id}/publish` | Approve the exact proposal and submit the two publication steps, or recover that submission |
@@ -1262,6 +1262,14 @@ Approval freezes independent file-command and PR submission UUIDs. The
 [review pane](../../../packages/ui/src/features/agents/review.tsx) shows
 original and replacement contents, command exits for the reviewed revision
 and the recorded branch and draft results.
+
+The [paged review](../../../crates/crab-server/docs/repository-apis.md#load-the-complete-review)
+uses the stored JSON byte counts of the originals to decide page boundaries
+before reading Git. Each request rechecks authorization, restores the
+private journal and reads the base files for its page. Every page binds
+the same full manifest. The browser combines at most 24 files and shows
+approval only after it has retrieved them all. A partial response cannot
+open the preview. Publication verifies the complete tree again.
 
 The [issue panel](../../../packages/ui/src/features/agents/issue.tsx) shows
 the same title and body excerpt as [`read_issue`](../../../crates/crab-server/src/api/agents/tools.rs).

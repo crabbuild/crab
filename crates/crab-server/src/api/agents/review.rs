@@ -31,6 +31,7 @@ pub(crate) struct AgentChanges {
     digest: String,
     branch: String,
     current_head: Option<String>,
+    file_count: usize,
     files: Vec<AgentFile>,
     proposal: Option<Proposal>,
     request_id: Option<Uuid>,
@@ -38,12 +39,33 @@ pub(crate) struct AgentChanges {
     pull: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewPage {
+    revision: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+}
+
 impl Writer<'_> {
-    async fn review(&self, id: Uuid, source: &Source) -> Result<AgentChanges> {
+    async fn review(
+        &self,
+        id: Uuid,
+        source: &Source,
+        page: Option<ReviewPage>,
+    ) -> Result<AgentChanges> {
         let mut log = self.conversation(id, source).await?;
         let key = self.key(id);
         if source.capture != Some(key) {
             return Err(Error::NotFound);
+        }
+        let revision = log.revision();
+        if page
+            .as_ref()
+            .and_then(|p| p.revision)
+            .is_some_and(|r| r != revision)
+        {
+            return Err(Error::Conflict);
         }
         self.restore(id, source, &mut log).await?;
         let mut workspace = Workspace::load(&log)?;
@@ -54,7 +76,8 @@ impl Writer<'_> {
             proposal.body = format!("Refs #{number}\n\n{}", proposal.body);
         }
         let branch = format!("agents/{id}");
-        let revision = log.revision();
+        // Hash the full manifest even for a single page. Approval and receipt
+        // recovery must always rebuild and validate every file.
         let digest = blake3::hash(&serde_json::to_vec(&(
             "agent-review/v1",
             key,
@@ -69,8 +92,23 @@ impl Writer<'_> {
             &workspace,
         ))?)
         .to_string();
-        let mut files = Vec::new();
-        if !workspace.files.is_empty() {
+        let file_count = workspace.files.len();
+        let range = if let Some(page) = page {
+            let pages = workspace.review_pages().ok_or(Error::Conflict)?;
+            // An unpinned reader expects a complete diff. Never let it
+            // mistake a prefix for the full set of changes.
+            if page.revision.is_none() && pages.len() > 1 {
+                return Err(Error::Conflict);
+            }
+            pages
+                .into_iter()
+                .find(|r| r.start == page.offset)
+                .ok_or(Error::Conflict)?
+        } else {
+            0..file_count
+        };
+        let mut files = Vec::with_capacity(range.len());
+        if !range.is_empty() {
             let server = self.server;
             let repo = &self.repo;
             let _permit = crate::api::read_admission::acquire_bulk(server)
@@ -91,11 +129,16 @@ impl Writer<'_> {
                 .map_err(crate::Error::from)?;
             let result = async {
                 let snapshot = git.snapshot_retained(oid, &op).await?;
-                for (path, file) in workspace.files {
+                for (path, file) in workspace
+                    .files
+                    .into_iter()
+                    .skip(range.start)
+                    .take(range.len())
+                {
                     let Some(original) = workspace::base_file(&snapshot, &op, &path).await? else {
                         return Ok(false);
                     };
-                    if original.base.oid != file.base.oid || original.base.mode != file.base.mode {
+                    if original.base != file.base {
                         return Ok(false);
                     }
                     files.push(AgentFile {
@@ -133,6 +176,7 @@ impl Writer<'_> {
             digest,
             branch,
             current_head,
+            file_count,
             files,
             proposal: workspace.proposal.filter(|_| completed),
             request_id: approved.as_ref().map(|a| a.request_id),
@@ -146,11 +190,16 @@ pub(super) async fn changes(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, id)): Path<(String, String, Uuid)>,
+    Query(page): Query<ReviewPage>,
 ) -> Result<Json<AgentChanges>> {
     let writer = Writer::open(&server, &principal, owner, name).await?;
     writer.active(id).await?;
     let source = writer.source(id).await?;
-    Ok(Json(writer.review(id, &source).await?))
+    let review = writer.review(id, &source, Some(page)).await?;
+    if serde_json::to_vec(&review)?.len() > 32 * 1024 {
+        return Err(Error::Conflict);
+    }
+    Ok(Json(review))
 }
 
 #[derive(Deserialize)]
@@ -194,7 +243,7 @@ async fn publication(
     let writer = Writer::open(&server, &principal, owner.clone(), name.clone()).await?;
     writer.active(id).await?;
     let source = writer.source(id).await?;
-    let review = writer.review(id, &source).await?;
+    let review = writer.review(id, &source, None).await?;
     let Approve {
         request_id,
         revision,

@@ -30,7 +30,7 @@ import type {
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 import { useConversation } from "./conversation";
-import { Review } from "./review";
+import { loadChanges, Review } from "./review";
 import { useSelectedIssue } from "./issue";
 import { useSelectedSource } from "./selection";
 import { Transcript } from "./messages";
@@ -213,10 +213,17 @@ export default function Agents({
     fromAnswer || selection.get("mode") === "develop" ? "develop" : "ask",
   );
   const develop = id ? detail?.source.develop : mode === "develop";
+  const active =
+    id &&
+    (!detail || detail.status === "queued" || detail.status === "running");
+  const caughtUp = detail && events.length === detail.last_seq;
   const changes = useRequest<AgentChanges>(
-    id && develop && detail ? endpoint(repo, path + "/changes") : null,
+    id && develop && caughtUp && !active
+      ? endpoint(repo, path + "/changes", { revision: String(detail.revision) })
+      : null,
     repo.id,
-    undefined,
+    loadChanges,
+    // Keep a confirmed publication check mounted during a receipt refresh.
     { revision: detail?.revision },
   );
   const file = !id && selection.get("from_file");
@@ -285,9 +292,6 @@ export default function Agents({
   const [pending, setPending] = useState(() => stored(key));
   const [original, setOriginal] = useState<{ body: string; resume: boolean }>();
   const last = events.at(-1);
-  const active =
-    id &&
-    (!detail || detail.status === "queued" || detail.status === "running");
   const head = id ? detail?.source.commit : ref?.oid;
   const issueNumber = id
     ? detail?.source.issue
@@ -570,9 +574,6 @@ export default function Agents({
       </p>
     );
   const draining = caps.data?.disabled_reason === "draining";
-  // A revision refresh can keep the previous HTTP response on screen.
-  // Don't attach a preview or approval to it while the new turn is arriving.
-  const caughtUp = detail && events.length === detail.last_seq;
   const saved =
     caughtUp &&
     develop &&
@@ -963,11 +964,15 @@ export default function Agents({
                   ? "Turn interrupted"
                   : detail?.status === "waiting"
                     ? "Waiting for your answer"
-                    : changes.data?.request_id
-                      ? "Conversation closed for edits"
-                      : detail?.remaining_turns === 0
-                        ? "Turn limit reached"
-                        : "Ready for a follow-up"
+                    : changes.loading
+                      ? "Loading changes for review…"
+                      : changes.error
+                        ? "Review unavailable"
+                        : changes.data?.request_id
+                          ? "Conversation closed for edits"
+                          : detail?.remaining_turns === 0
+                            ? "Turn limit reached"
+                            : "Ready for a follow-up"
               }
             />
           )}

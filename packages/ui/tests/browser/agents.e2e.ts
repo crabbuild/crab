@@ -749,6 +749,7 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
             return json({
               revision: detail?.revision,
               workspace_revision: 0,
+              file_count: 0,
               files: [],
               proposal: null,
               request_id: null,
@@ -757,6 +758,7 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
             return json({
               revision: 12,
               workspace_revision: 1,
+              file_count: 1,
               digest: "reviewed",
               branch: "agents/" + session,
               current_head:
@@ -1238,6 +1240,7 @@ async function previewSession(
         return json({
           revision: events.length,
           workspace_revision: 1,
+          file_count: 1,
           browser_preview: browserPreview,
           digest: "reviewed",
           current_head: lifecycle.head,
@@ -1267,6 +1270,7 @@ async function previewSession(
   await page.goto("/team/project/agents/" + session);
   return {
     expires: detail.expires_ms,
+    head: lifecycle.head,
     external,
     reads: () => reads,
     revoke: () => {
@@ -1274,6 +1278,84 @@ async function previewSession(
     },
   };
 }
+
+test("only a complete review at one revision can enable publication", async ({
+  page,
+}) => {
+  const { head } = await previewSession(page);
+  const approve = page.getByLabel(/I reviewed/);
+  await expect(approve).toBeVisible();
+  const offsets: number[] = [];
+  let attempt = 0;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/changes"),
+    async (route) => {
+      const url = new URL(route.request().url());
+      expect(url.searchParams.get("revision")).toBe("5");
+      const offset = Number(url.searchParams.get("offset"));
+      offsets.push(offset);
+      if (!offset) attempt++;
+      if (offset === 1 && attempt === 4) return route.fulfill({ status: 404 });
+      if (offset === 1 && attempt === 3) await pending;
+      const path = offset && attempt !== 2 ? "second.md" : "first.md";
+      await route.fulfill({
+        json: {
+          revision: 5,
+          workspace_revision: 2,
+          digest: offset && attempt === 1 ? "different" : "same",
+          branch: "agents/fixture",
+          current_head: head,
+          request_id: null,
+          commit: null,
+          pull: null,
+          proposal: {
+            revision: 2,
+            message: "Update",
+            title: "Update",
+            body: "Two files",
+          },
+          file_count: 2,
+          files: [{ path, mode: 33188, before: null, after: "updated" }],
+        },
+      });
+    },
+  );
+  await page.reload();
+  for (let i = 0; i < 2; i++) {
+    await expect(
+      page.getByText(/Could not load the saved changes/),
+    ).toBeVisible();
+    await expect(approve).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: /first.md/ })).toHaveCount(
+      0,
+    );
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+  }
+  await expect.poll(() => offsets.length).toBe(6);
+  await expect(approve).toHaveCount(0);
+  finish();
+  await expect(page.getByText("Exact contents", { exact: true })).toHaveCount(
+    2,
+  );
+  await expect(approve).toBeVisible();
+  const publish = page.getByRole("button", {
+    name: "Publish branch and open draft PR",
+  });
+  await expect(publish).toBeDisabled();
+  await approve.check();
+  await expect(publish).toBeEnabled();
+  expect(offsets).toEqual([0, 1, 0, 1, 0, 1]);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  await expect(approve).toHaveCount(0);
+  await expect(
+    page.getByRole("region", { name: "Conversation history" }),
+  ).toHaveCount(0);
+});
 
 test("mobile review separates command refusals, capacity, timeouts and unknown exits", async ({
   page,
@@ -1654,7 +1736,8 @@ test("a running command keeps its progress and stop action while activity is col
               contentType: "text/event-stream",
               body: ": keep-alive\n\n",
             });
-      if (path.endsWith("/changes")) return json({ revision: 2, files: [] });
+      if (path.endsWith("/changes"))
+        return json({ revision: 2, file_count: 0, files: [] });
       return route.fulfill({ status: 404 });
     },
   );
