@@ -55,7 +55,7 @@ use crate::{
         repository::{
             collaboration::links::commits,
             git_log::{
-                self, Append, Authority, Entry, FindRequest, Group, Load, Outcome, Submission,
+                self, Append, Authority, Entry, FindRequest, Group, Leaf, Load, Outcome, Submission,
             },
             git_publication::{Admit, Hints, PolicyVersion},
         },
@@ -86,6 +86,8 @@ const RESUME_WINDOW: Duration = Duration::from_secs(2);
 /// Bounds the effect of a lock change that another process made without this owner.
 const LFS_LOCKS_AGE: Duration = Duration::from_secs(10);
 const APPEND_ATTEMPTS: usize = 5;
+/// Leaves up to this size take a fraction of a millisecond to compress.
+const PACKED_HERE: usize = 64 * 1024;
 /// Longest preparation that may keep pushes off the refs that it builds on.
 const QUICK_PREPARATION: Duration = Duration::from_millis(500);
 /// Git reads within `IDLE` that open a session. One clone makes two of them.
@@ -402,10 +404,7 @@ impl Session {
     ) -> cells::Result<Option<Outcome>> {
         let send = async |pushes| {
             let (policy, auto_merge) = self.policy();
-            let (applied, seen) = {
-                let progress = self.progress.borrow();
-                (progress.applied, progress.newest())
-            };
+            let applied = self.progress.borrow().applied;
             let group = Group {
                 session: self.id,
                 opened: self.opened,
@@ -413,7 +412,6 @@ impl Session {
                 policy,
                 auto_merge,
                 applied,
-                seen,
                 pushes,
             };
             let identity = crate::app::mutation_identity().map_err(cells::Error::sdk)?;
@@ -435,7 +433,7 @@ impl Session {
         if alone {
             return Ok(send(vec![push]).await?.pop());
         }
-        let text = push.leaf.iter().map(String::len).sum::<usize>();
+        let text = push.leaf.as_ref().map_or(0, Leaf::text_len);
         let refs = push.transaction.edits().len();
         let bytes = text + refs * REF_BYTES;
         self.appends.commit(push, bytes, send).await
@@ -803,7 +801,7 @@ impl PushLog {
         if page.epoch != epoch {
             return Err(unavailable());
         }
-        let gate = if page.state.is_settled() {
+        let gate = if page.state.has_ended() {
             gate
         } else {
             tracing::info!(repository = %repo.id, epoch, "installing accepted Git pushes");
@@ -1398,7 +1396,7 @@ impl Turn {
             webhooks,
             replaced,
         } = push;
-        let (leaf, chunks) = if is_large(&accepted.leaf) {
+        let (leaf, packed) = if is_large(&accepted.leaf) {
             if self.is_full_of_large_leaves()? {
                 return Ok(Commit::Direct);
             }
@@ -1407,19 +1405,18 @@ impl Turn {
             let store = self.log.origin.store();
             let body = leaf.bytes().clone();
             store.put_direct_capsule(&path, body).await?;
-            (None, Vec::new())
+            (None, None)
         } else {
             // The direct path also ends the session, which frees what its view keeps.
             let Some(bytes) = server.leaf_memory.keep(leaf.bytes().clone()) else {
                 return Ok(Commit::Direct);
             };
-            let chunks = git_log::encode_leaf(&bytes);
-            (Some(KeptRun { run: leaf, bytes }), chunks)
+            let packed = pack(bytes.clone()).await?;
+            (Some(KeptRun { run: leaf, bytes }), Some(packed))
         };
         let entry = Entry {
             placement: self.session.placement,
             accepted,
-            chunks: chunks.len(),
         };
         if !entry.fits() {
             return Ok(Commit::Direct);
@@ -1443,6 +1440,7 @@ impl Turn {
         self.slot = None;
         let mut refused = None;
         let mut alone = false;
+        let mut seen = None;
         let mut granted = Some(granted);
         for _ in 0..APPEND_ATTEMPTS {
             let started = Instant::now();
@@ -1476,14 +1474,18 @@ impl Turn {
                 }
             };
             granted = Some(current);
+            // Later attempts repeat this position, so that the Cell also finds a commit
+            // of this one if its reply gets lost.
+            let seen = *seen.get_or_insert_with(|| self.session.progress.borrow().newest());
             let submission = Submission {
                 authority: current,
                 events: self.events.clone(),
                 replaces: !replaced.is_empty(),
                 request: self.request.clone(),
+                seen,
                 transaction: transaction.clone(),
                 entry: entry.clone(),
-                leaf: chunks.clone(),
+                leaf: packed.clone(),
                 hints: hints.clone(),
                 closure: closure.clone(),
                 webhooks: webhooks.clone(),
@@ -1590,7 +1592,7 @@ impl Turn {
             find_request(server, repo, &self.request).await
         };
         match settled.await {
-            Ok(found) => Ok(found.as_ref() == Some(transaction)),
+            Ok(found) => Ok(found == Some(transaction.id()?)),
             Err(error) => {
                 tracing::warn!(repository = %repo.id, ?error, "Git push outcome is unknown");
                 Err(unavailable())
@@ -1602,6 +1604,16 @@ impl Turn {
 /// Whether the owner stores this leaf itself, because the log does not take it.
 fn is_large(leaf: &CapsulePointer) -> bool {
     leaf.size() > git_log::MAX_LEAF as u64
+}
+
+/// Compress a leaf for the log, elsewhere if that takes long enough to delay others.
+async fn pack(leaf: Bytes) -> Result<Leaf> {
+    let packed = if leaf.len() <= PACKED_HERE {
+        Leaf::pack(&leaf)
+    } else {
+        tokio::task::spawn_blocking(move || Leaf::pack(&leaf)).await?
+    };
+    Ok(packed.map_err(authority)?)
 }
 
 impl Slot {
@@ -1644,11 +1656,13 @@ impl Slot {
 }
 
 /// Find the latest transaction that the log committed for one client request.
+///
+/// The digest of a request covers its ref updates, so the transaction made the same.
 pub(super) async fn find_request(
     server: &Server,
     repo: &Repository,
     request: &str,
-) -> Result<Option<CapsuleTransaction>> {
+) -> Result<Option<String>> {
     // Fixtures and administrative commands have no Cell to ask.
     let Some(client) = server.cells() else {
         return Ok(None);

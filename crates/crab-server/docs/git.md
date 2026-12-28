@@ -753,7 +753,7 @@ publications that write object storage directly.
 After a marker attempt, the transaction can be committed even when the client loses the response.
 The server binds the exact receive wire body, repository, and authenticated subject to a deterministic publication plan.
 
-Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction. A logged push keeps such a receipt for one hour.
+Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction. The [push log](../DESIGN.md#recover) recognizes a repeated request for one hour.
 
 An inconclusive outcome with no committed receipt still returns HTTP 503 without inventing a per-ref rejection; do not change the request and blindly replay it, because matching current refs alone do not prove which historical transaction committed.
 

@@ -100,7 +100,7 @@ A repeated Cell request reads its original receipt. A replay from Git checks
 the wire request against the accepted transaction on either path. An annotated
 tag keeps both its tag object and the commit the runner checks out.
 
-See [the append and replay tests](../../../crates/crab-server/src/cells/repository/git_log_tests.rs)
+See [the append and replay tests](../../../crates/crab-server/src/cells/repository/git_log/tests.rs)
 and [the Git and HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs).
 
 The sections below keep earlier decisions and measurements with their dates.

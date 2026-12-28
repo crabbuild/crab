@@ -1159,7 +1159,31 @@ Pushes that find all four taken go together in the next one, up to 32 pushes and
 | Policy changed, or another session took over | It refuses all pushes, as it would refuse each |
 | The access check of one push expired | Only that push is checked and sent again |
 | It fails for another reason | Nothing is committed. Each push goes alone and reports its own error |
-| Its reply is lost | Each push waits for the session to close, then looks up its receipt |
+| Its reply is lost | Each push waits for the session to close, then looks for its transaction in the log |
+
+#### Store each push in one row
+
+Every node that proves a commit writes each changed page of the Cell's database
+several times. So a push changes few pages: it adds
+[one row](src/cells/repository/git_log/record.rs) with all that belongs to it.
+Its leaf is compressed.
+
+```text
+git push                             later, for 32 or more pushes at once
+  → add one row to the log             → move their hints to the readers' records
+      names    request, transaction    → keep their names as one receipts row
+      header   accepted refs, hints    → delete their rows
+      leaf     compressed
+```
+
+Later appends file the installed pushes, the oldest first. A log that ends its
+session files the rest, so nothing is left in it when a direct publication starts.
+
+| Reader | Finds a push that is not filed yet |
+| --- | --- |
+| Recent pushes of a user, attribution of a merge | In the log's rows, before it looks at the records |
+| A client that repeats its request | In the log's rows, then in the receipts |
+| The next owner | In the log's rows. It installs what the origin lacks |
 
 #### Share storage writes
 
@@ -1299,8 +1323,14 @@ rules and the auto-merge setting, and the append compares both.
 | A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
 
 A client that repeats the same request within an hour gets the original answer
-unless its refs moved since. Leaves above 1 MiB go to object storage before the
-append, and their entry names the stored object.
+unless its refs moved since. Receipts of the latest 131,072 pushes stay that long.
+Earlier ones can go after ten minutes, because a search may have to read them all.
+
+The server searches only if it knows every commit that the request names. A push
+that lost a race usually brings a new one, so it is refused without a search.
+
+Leaves above 1 MiB go to object storage before the append, and their entry names
+the stored object.
 
 A copy of the Git prefix alone lacks the pushes that still wait in the log.
 Keep the whole storage root, which also holds the Cells.
@@ -1312,7 +1342,8 @@ Update other programs that open the storage root directly as well, such as the
 S3 gateway and the CLI. New versions read everything that older ones wrote.
 
 There is no way back once a push has been logged. Older nodes know nothing of
-the log. Older versions also refuse a ref head whose run holds several pushes,
+the log or, as v2.0.0-alpha.3 and v2.0.0-alpha.4, refuse the rows of newer ones.
+Older versions also refuse a ref head whose run holds several pushes,
 and [evidence that starts from another branch](../crab-metadata/docs/visibility.md#start-from-another-refs-closure).
 To return to one, restore the whole storage root from
 [before the upgrade](deploy/operations.md#replace-a-version-or-restore-a-deployment).
@@ -1598,7 +1629,7 @@ The design is backed by component, composition, provider, and independent-client
 | Snapshot-bound lookup | `FileIndexLookupSession::for_snapshot` | Later-generation isolation, scan budget, and retained-admission tests |
 | Combined Crab and LFS proof | `dependency_proof` and `LfsObjectStore` | Mixed pointer, deduplication, corruption, receipt bypass, and origin-only tests |
 | Authoritative LFS path locking | `receive_plan::changed_paths`, `crab-lfs::LfsLockManager`, and `receive::publish` | Raw-path unit cases, shared-guard HTTP test, and native change-and-revert rejection |
-| Logged push commit, order, recovery and authority | `receive::push_log` and the Repository Cell's `git_log` | `git_log_tests.rs`, `peer_e2e_tests/push_log.rs` with stock Git and held object storage, `organizations/tests/logged_pushes.rs` |
+| Logged push commit, order, recovery and authority | `receive::push_log` and the Repository Cell's `git_log` | `git_log/tests.rs`, `peer_e2e_tests/push_log.rs` with stock Git and held object storage, `organizations/tests/logged_pushes.rs` |
 | Leases and uncertain outcome | `crab-remote::publication` | Contention, durable-holder recovery, marker readback, and cancellation tests |
 | Journal and namespace gate | `crab-write::journal` | Conflicting sibling refs, atomic batches, compaction, and holder-safe cleanup tests |
 | Read readiness | `crab-write::generation` | Superseded state, missing proof, cancellation, catalog close, and repeated pass tests |

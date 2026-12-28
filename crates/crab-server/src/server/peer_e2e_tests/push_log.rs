@@ -57,6 +57,8 @@ const TOKENS: &str = "/credential-authorities/personal-tokens/";
 const LIST: &str = "0014command=ls-refs\n00010000";
 /// Cell operation that commits pushes.
 const APPEND: u32 = <git_log::Append as crate::cells::application::Mutation>::ID;
+/// Cell operation that finds out whether an earlier attempt of a push committed.
+const FIND: u32 = <git_log::FindRequest as crate::cells::application::Read>::ID;
 /// Cell operation that finds out whether names of repositories changed.
 const NAMES: u32 = <ReadView as crate::cells::application::Read>::ID;
 
@@ -552,31 +554,34 @@ async fn recovery_continues_from_a_head_on_any_page_of_the_log() {
     let (repo, path) = fleet.repository(&first).await;
     requests.hold(LEAVES);
     let mut tip = String::new();
-    for index in 0..=git_log::PAGE {
+    for index in 0..5_u8 {
+        // Two of these make up a page.
+        let mut content = vec![0; 300 * 1024];
+        let mut seed = blake3::Hasher::new();
+        seed.update(&[index]).finalize_xof().fill(&mut content);
+        std::fs::write(path.join("large"), content).unwrap();
         tip = commit(&path, &format!("push-{index}")).await;
         success(&path, &["push", &url(&first), "main"]).await;
     }
     // The lost owner wrote its newest head and stopped before it told the log.
     let mut entries = Vec::new();
+    let mut pages = 0;
     let mut after = 0;
     loop {
         let client = &first.cells.client;
         let query = client.query::<git_log::Load>(repo.id, None, after);
         let page = query.await.unwrap().output;
-        let Some((last, _)) = page.entries.last() else {
+        let Some((last, ..)) = page.entries.last() else {
             break;
         };
         after = *last;
-        for (sequence, entry) in page.entries {
-            // These leaves are small enough for one page of documents.
-            let input = git_log::LeafInput { sequence, skip: 0 };
-            let query = client.query::<git_log::Leaf>(repo.id, None, input);
-            let chunks = query.await.unwrap().output;
-            let leaf = git_log::decode_leaf(&entry.accepted.leaf, &chunks).unwrap();
+        pages += 1;
+        for (_, entry, leaf) in page.entries {
+            let leaf = leaf.unwrap().unpack(&entry.accepted.leaf).unwrap();
             entries.push((entry.accepted, CapsuleRun::decode(leaf).unwrap()));
         }
     }
-    assert!(entries.len() > git_log::PAGE);
+    assert!(pages > 1);
     let origin = StoreLayout::with_global_prefix(
         requests.bucket(),
         repo.layout.repo_prefix().to_owned(),
@@ -700,6 +705,32 @@ async fn a_stale_push_is_rejected_by_the_live_branch() {
     assert!(!rejected.status.success());
     assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, second);
     requests.release();
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_lost_a_race_is_refused_without_a_search_for_an_earlier_one() {
+    let fleet = Fleet::new();
+    let host = fleet.start("owner", &Arc::default()).await;
+    let (_, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    let first = success(&path, &["rev-parse", "HEAD"]).await;
+    let late = commit(&path, "late").await;
+    let pack = git(&path, &["pack-objects", "--stdout", "--all"]).await;
+    // Another client listed the same tip and is faster.
+    success(&path, &["reset", "--hard", &first]).await;
+    commit(&path, "second").await;
+    success(&path, &["push", &remote, "main"]).await;
+    let cells = host.server.as_ref().unwrap().cells().unwrap();
+    let before = cells.sent().len();
+    let command = format!("{first} {late} refs/heads/main\0report-status");
+    let mut body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    body.extend(pack.stdout);
+    let report = post(&remote, "git-receive-pack", body).await.text().await;
+    assert!(report.unwrap().contains("ng refs/heads/main"));
+    // No earlier attempt can have published a commit that is unknown here.
+    let sent = cells.sent().split_off(before);
+    assert!(sent.iter().all(|sent| sent.operation != FIND));
     host.stop(ShutdownMode::Preserve).await;
 }
 
@@ -1608,7 +1639,7 @@ async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
 }
 
 /// Send one Git request without the discovery that precedes it.
-async fn post(remote: &str, service: &str, body: String) -> reqwest::Response {
+async fn post(remote: &str, service: &str, body: impl Into<reqwest::Body>) -> reqwest::Response {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let request = http
         .post(format!("{remote}/{service}"))

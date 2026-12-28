@@ -1,5 +1,6 @@
 use cellar::sdk::{
     Application, Cell, Context, HandlerFuture, Invocation, Output, Registry, Storage,
+    clone::{self, Object, StructuredValue},
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -163,6 +164,74 @@ impl<'a> Transaction<'a> {
         .map_err(Error::sdk)
     }
 
+    /// Store bytes, which take less space than a document that spells them out.
+    ///
+    /// Keep them under a prefix of their own, because no document read accepts them.
+    pub(in crate::cells) fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        let buffer = Object::ArrayBuffer {
+            bytes,
+            max_length: None,
+            immutable: false,
+        };
+        let value = StructuredValue {
+            root: clone::Value::Reference(0),
+            objects: vec![buffer],
+        };
+        self.storage.put_clone(key, &value).map_err(Error::sdk)
+    }
+
+    /// Stored bytes with their keys, the latest key first.
+    ///
+    /// This reads one row at a time. Finish with it before listing other bytes,
+    /// which would end it.
+    pub(in crate::cells) fn bytes(
+        &self,
+        prefix: &str,
+    ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
+        self.byte_rows(cellar::sdk::storage::ListOptions {
+            prefix: Some(prefix.to_owned()),
+            reverse: true,
+            ..Default::default()
+        })
+    }
+
+    /// Like [`Self::bytes`], but in ascending order and only what follows a key.
+    pub(in crate::cells) fn bytes_after(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
+        self.byte_rows(cellar::sdk::storage::ListOptions {
+            prefix: Some(prefix.to_owned()),
+            start_after: after,
+            ..Default::default()
+        })
+    }
+
+    /// Every key with a prefix, whatever it holds.
+    #[cfg(test)]
+    pub(in crate::cells) fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let options = cellar::sdk::storage::ListOptions {
+            prefix: Some(prefix.to_owned()),
+            ..Default::default()
+        };
+        let values = self.storage.list(&options).map_err(Error::sdk)?;
+        Ok(values.into_iter().map(|(key, _)| key).collect())
+    }
+
+    fn byte_rows(
+        &self,
+        options: cellar::sdk::storage::ListOptions,
+    ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
+        #[cfg(test)]
+        READ_CALLS.set(READ_CALLS.get() + 1);
+        let rows = self.storage.list_cursor(&options).map_err(Error::sdk)?;
+        Ok(rows.map(|row| {
+            let (key, value) = row.map_err(Error::sdk)?;
+            Ok((key, decode_bytes(value)?))
+        }))
+    }
+
     pub(crate) fn documents<T: DeserializeOwned>(
         &self,
         prefix: &str,
@@ -313,6 +382,17 @@ fn decode_document<T: DeserializeOwned>(value: cellar::storage::StoredValue) -> 
         return Err(Error::Invalid("Cell document exceeds its byte limit"));
     }
     serde_json::from_str(&json).map_err(Error::sdk)
+}
+
+fn decode_bytes(value: cellar::storage::StoredValue) -> Result<Vec<u8>> {
+    let cellar::storage::StoredValue::Structured(value) = value else {
+        return Err(Error::Invalid("Cell value is a document"));
+    };
+    let mut value = clone::decode(&value).map_err(Error::sdk)?;
+    match value.objects.pop() {
+        Some(Object::ArrayBuffer { bytes, .. }) => Ok(bytes),
+        _ => Err(Error::Invalid("Cell value holds no bytes")),
+    }
 }
 
 pub(crate) trait Mutation {

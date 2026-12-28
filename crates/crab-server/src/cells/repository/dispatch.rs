@@ -120,9 +120,7 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         git_log::Append::ID => invoke_mutation::<git_log::Append>(context, input),
         #[cfg(test)]
-        git_log::tests::AppendLater::ID => {
-            invoke_mutation::<git_log::tests::AppendLater>(context, input)
-        }
+        git_log::tests::Exercise::ID => invoke_mutation::<git_log::tests::Exercise>(context, input),
         git_log::Settle::ID => invoke_mutation::<git_log::Settle>(context, input),
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
@@ -571,7 +569,6 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<git_publication::ReservedRoot>(context, input)
         }
         git_log::Load::ID => invoke_read::<git_log::Load>(context, input),
-        git_log::Leaf::ID => invoke_read::<git_log::Leaf>(context, input),
         git_log::FindRequest::ID => invoke_read::<git_log::FindRequest>(context, input),
         stars::Get::ID => invoke_read::<stars::Get>(context, input),
         recent_pushes::List::ID => invoke_read::<recent_pushes::List>(context, input),

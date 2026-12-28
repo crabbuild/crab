@@ -8,7 +8,6 @@ use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use crab_remote::publication::LogPin;
 use crab_remote_git::RepositoryIdentity;
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
-use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -17,7 +16,7 @@ use super::{Accepted, KeptRun, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, l
 use crate::{
     cells::{
         CellClient,
-        repository::git_log::{self, Entry, Leaf, LeafInput, Load, Mark, Settle},
+        repository::git_log::{Entry, Leaf, Load, Logged, Mark, Settle},
     },
     git::receive::{
         ReceiveError, Result,
@@ -43,8 +42,6 @@ const RETRY: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// Shutdown leaves the rest of the log to the next owner.
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
-/// Leaves that recovery reads from the Cell at a time.
-const LEAF_READS: usize = 8;
 
 /// Writes log entries to the origin for one owner epoch.
 pub(super) struct Installer {
@@ -99,11 +96,11 @@ impl Installer {
         loop {
             let query = self.client.query::<Load>(self.repository, None, after);
             let page = query.await.map_err(authority)?.output;
-            let foreign = |(_, entry): &(u64, Entry)| entry.placement != self.placement;
+            let foreign = |(_, entry, _): &Logged| entry.placement != self.placement;
             if page.epoch != self.epoch || page.entries.iter().any(foreign) {
                 return Err(unavailable());
             }
-            let Some(&(last, _)) = page.entries.last() else {
+            let Some(&(last, ..)) = page.entries.last() else {
                 self.install(root.record().root(), &entries).await?;
                 entries.clear();
                 if self.end_session(after).await? {
@@ -112,16 +109,10 @@ impl Installer {
                 // An append committed after this page was read.
                 continue;
             };
-            let installer = &*self;
-            let leaves = page
-                .entries
-                .into_iter()
-                .map(|(sequence, entry)| async move {
-                    let leaf = installer.leaf(sequence, &entry).await?;
-                    Ok::<_, ReceiveError>(Accepted { entry, leaf })
-                });
-            let leaves = stream::iter(leaves.collect::<Vec<_>>()).buffered(LEAF_READS);
-            entries.extend(leaves.try_collect::<Vec<_>>().await?);
+            let logged = page.entries.into_iter();
+            let logged = logged.map(|(_, entry, leaf)| accepted(entry, leaf));
+            let decoded = tokio::task::spawn_blocking(|| logged.collect::<Result<Vec<_>>>());
+            entries.extend(decoded.await??);
             after = last;
         }
     }
@@ -145,26 +136,6 @@ impl Installer {
         }
     }
 
-    async fn leaf(&self, sequence: u64, entry: &Entry) -> Result<Option<KeptRun>> {
-        if entry.chunks == 0 {
-            return Ok(None);
-        }
-        let mut chunks = Vec::with_capacity(entry.chunks);
-        while chunks.len() < entry.chunks {
-            let skip = chunks.len();
-            let input = LeafInput { sequence, skip };
-            let query = self.client.query::<Leaf>(self.repository, None, input);
-            chunks.extend(query.await.map_err(authority)?.output);
-            if chunks.len() == skip {
-                return Err(unavailable());
-            }
-        }
-        let bytes = git_log::decode_leaf(&entry.accepted.leaf, &chunks).map_err(authority)?;
-        let leaf = bytes.clone();
-        let run = tokio::task::spawn_blocking(move || CapsuleRun::decode(leaf)).await??;
-        Ok(Some(KeptRun { run, bytes }))
-    }
-
     /// Show successive entries at the origin.
     async fn install(
         &mut self,
@@ -179,6 +150,17 @@ impl Installer {
         install_logged(&self.log.origin, root, &entries, &mut self.heads).await?;
         Ok(())
     }
+}
+
+/// Restore what the log stored of one push.
+fn accepted(entry: Entry, leaf: Option<Leaf>) -> Result<Accepted> {
+    let leaf = leaf.map(|leaf| {
+        let bytes = leaf.unpack(&entry.accepted.leaf).map_err(authority)?;
+        let run = CapsuleRun::decode(bytes.clone())?;
+        Ok::<_, ReceiveError>(KeptRun { run, bytes })
+    });
+    let leaf = leaf.transpose()?;
+    Ok(Accepted { entry, leaf })
 }
 
 /// Backoff between failed attempts to write the origin.

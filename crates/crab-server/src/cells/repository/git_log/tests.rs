@@ -1,17 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use crab_metadata::capsule_protocol::{
-    Capsule, CapsuleGitPack, CapsuleRefEdit, CapsuleRefHead, RootSnapshot,
+    Capsule, CapsuleGitPack, CapsulePointer, CapsuleRefEdit, CapsuleRefHead, RootSnapshot,
 };
 use crab_storage::{Store, StoreLayout};
+use serde_json::json;
 
-use super::*;
+use super::{
+    record::{RECEIPT_LEAST_MS, RECEIPT_TTL_MS, RECEIPTS_KEPT, position},
+    *,
+};
 use crate::{
     cells::{
         MutationIdentity, RepositoryCell,
+        directory::IdentityKey,
         repository::{
             CreateIssueInput, ListDiscussions, ReplaceRepositoryLifecycle,
             ReplaceRepositoryLifecycleInput, RepositoryAuthor, SearchInput, issues,
+            push_attribution, recent_pushes,
         },
     },
     server::Server,
@@ -37,6 +45,37 @@ fn request(plan: u8) -> String {
 
 fn oid(value: u8) -> String {
     format!("{value:040x}")
+}
+
+/// Does to the log what only time or another version of the server does.
+pub(in crate::cells::repository) struct Exercise;
+
+#[derive(Default, Deserialize, Serialize)]
+pub(in crate::cells::repository) struct Steps {
+    /// Documents to store.
+    documents: Vec<(String, serde_json::Value)>,
+    /// Time that passes before the log is settled.
+    wait_ms: i64,
+    settle: Option<Mark>,
+}
+
+impl Mutation for Exercise {
+    const CLASS: &'static str = Append::CLASS;
+    const ID: u32 = 65_506;
+    type Input = Steps;
+    /// Keys of the log afterwards.
+    type Output = Vec<String>;
+
+    fn execute(context: &mut Transaction<'_>, steps: Steps) -> Result<MutationResult<Vec<String>>> {
+        for (key, document) in steps.documents {
+            context.put_document(&key, &document)?;
+        }
+        context.wait(steps.wait_ms);
+        if let Some(mark) = steps.settle {
+            Settle::execute(context, mark)?;
+        }
+        Ok(MutationResult::Success(context.keys("git/log/")?))
+    }
 }
 
 /// The answer to a push of a repository without webhooks.
@@ -143,8 +182,12 @@ impl Owner {
             edits,
         )
         .unwrap();
+        // No bytes of it repeat, as in a real pack.
+        let mut content = vec![0; padding];
+        let mut seed = blake3::Hasher::new();
+        seed.update(&[plan]).finalize_xof().fill(&mut content);
         let pack = CapsuleGitPack::new(
-            Bytes::from(vec![plan; padding]),
+            Bytes::from(content),
             Bytes::from_static(b"index"),
             Bytes::from_static(b"reverse"),
             Bytes::from_static(b"locator"),
@@ -163,19 +206,18 @@ impl Owner {
         .await
         .unwrap();
         let bytes = logged.leaf.bytes().clone();
-        let leaf = encode_leaf(&bytes);
         let submission = Submission {
             authority: Authority::begin(),
             request: request(plan),
+            seen: self.seen,
             events: Default::default(),
             replaces: false,
             transaction,
             entry: Entry {
                 placement: 1,
                 accepted: logged.accepted,
-                chunks: leaf.len(),
             },
-            leaf,
+            leaf: Some(Leaf::pack(&bytes).unwrap()),
             hints: Hints::default(),
             closure: None,
             webhooks: None,
@@ -194,7 +236,6 @@ impl Owner {
             },
             auto_merge: false,
             applied: self.applied,
-            seen: self.seen,
             pushes,
         }
     }
@@ -239,17 +280,27 @@ impl Owner {
         sequence
     }
 
-    /// Leaf documents that the log still has for one entry.
-    async fn leaf(&self, sequence: u64) -> Vec<String> {
-        let mut chunks = Vec::new();
-        loop {
-            let skip = chunks.len();
-            let page = self.read::<Leaf>(LeafInput { sequence, skip }).await;
-            if page.is_empty() {
-                return chunks;
-            }
-            chunks.extend(page);
-        }
+    /// Positions of the pushes that wait to be filed.
+    async fn unfiled(&self) -> Vec<u64> {
+        let keys = self.write::<Exercise>(Steps::default()).await;
+        let positions = keys.iter().map(|key| position("git/log/record/", key));
+        positions.filter_map(Result::ok).collect()
+    }
+
+    /// Transaction that committed a request, as far as the log knows.
+    async fn committed(&self, plan: u8) -> Option<String> {
+        self.read::<FindRequest>(request(plan)).await
+    }
+
+    /// Settle the log once some time has passed. Returns the keys that it still has.
+    async fn settle_after(&self, wait_ms: i64, applied: u64) -> Vec<String> {
+        let epoch = self.epoch;
+        let steps = Steps {
+            wait_ms,
+            settle: Some(Mark { epoch, applied }),
+            ..Default::default()
+        };
+        self.write::<Exercise>(steps).await
     }
 
     async fn settle(&self, epoch: u64, applied: u64) -> Option<State> {
@@ -418,67 +469,130 @@ async fn an_append_replay_before_installation_charges_the_workflow_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_accepted_entry_keeps_its_exact_leaf_until_the_origin_has_it() {
     let owner = Owner::start().await;
-    // More than one page of leaf documents.
-    let (push, leaf) = owner.prepare(1, (CHUNKS_PER_PAGE + 1) * CHUNK).await;
-    let Entry {
-        accepted, chunks, ..
-    } = push.pushes[0].entry.clone();
-    assert!(chunks > CHUNKS_PER_PAGE);
+    let (push, leaf) = owner.prepare(1, 300 * 1024).await;
+    let accepted = push.pushes[0].entry.accepted.clone();
     assert_eq!(owner.append(push).await, accepted_at(1));
 
     let page = owner.load(0).await;
     assert!(!page.state.is_settled());
-    let [(1, entry)] = page.entries.as_slice() else {
-        panic!("expected the accepted entry");
+    let [(1, entry, Some(stored))] = page.entries.as_slice() else {
+        panic!("expected the accepted entry and its leaf");
     };
     assert_eq!(entry.accepted, accepted);
-    let stored = owner.leaf(1).await;
-    assert_eq!(stored.len(), chunks);
-    assert_eq!(decode_leaf(&accepted.leaf, &stored).unwrap(), leaf);
+    assert_eq!(stored.unpack(&accepted.leaf).unwrap(), leaf);
 
     assert!(owner.settle(owner.epoch, 1).await.unwrap().has_ended());
     assert!(owner.load(0).await.entries.is_empty());
-    assert!(owner.leaf(1).await.is_empty());
+    assert!(owner.unfiled().await.is_empty());
     fixtures::close(&owner._server).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_append_deletes_only_a_few_installed_entries() {
+async fn appends_file_installed_pushes_in_batches() {
     let mut owner = Owner::start().await;
-    let installed = 2 * APPEND_TRIM + 1;
+    let installed = 2 * APPEND_WORK;
     for sequence in 1..=installed {
         assert_eq!(owner.create().await, sequence);
     }
     owner.applied = installed;
-    for deleted in [APPEND_TRIM, 2 * APPEND_TRIM, installed] {
+    let mut first = 1;
+    // A batch takes half as many pushes again as came since the last one.
+    for filed in [APPEND_WORK * 3 / 2, installed] {
+        for _ in 1..APPEND_WORK {
+            owner.create().await;
+        }
+        assert_eq!(owner.unfiled().await[0], first);
         let last = owner.create().await;
-        assert!(owner.leaf(deleted).await.is_empty());
-        let kept = owner.leaf(deleted + 1).await;
-        assert!(!kept.is_empty(), "entry {}", deleted + 1);
-        // Waiting for deletion does not make an installed entry pending again.
+        first = filed + 1;
+        assert!(owner.unfiled().await.into_iter().eq(first..=last));
+        // Waiting for that does not make an installed push pending again.
         let page = owner.load(0).await;
-        let pending = page.entries.iter().map(|(sequence, _)| *sequence);
+        let pending = page.entries.iter().map(|(sequence, ..)| *sequence);
         assert!(pending.eq(installed + 1..=last));
     }
-    let state = owner.settle(owner.epoch, installed + 3).await.unwrap();
-    assert!(state.has_ended());
     fixtures::close(&owner._server).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_ends_only_after_its_last_entry_is_deleted() {
+async fn a_session_ends_only_after_its_last_entry_is_filed() {
     let mut owner = Owner::start().await;
-    let last = SETTLE_TRIM + 1;
-    for sequence in 1..=last {
-        assert_eq!(owner.create().await, sequence);
+    // Each of these is as much work as one call does.
+    let names = (0..SETTLE_WORK).map(|number| format!("refs/heads/topic-{number}"));
+    let names = names.collect::<Vec<_>>();
+    for value in 1..=2 {
+        let refs = names.iter().map(|name| (name.as_str(), Some(value)));
+        let push = owner.change(value, &refs.collect::<Vec<_>>()).await;
+        owner.commit(push).await;
     }
-    let state = owner.settle(owner.epoch, last).await.unwrap();
+    let state = owner.settle(owner.epoch, 2).await.unwrap();
     assert!(state.is_settled() && !state.has_ended());
     assert_eq!(state.session, owner.session);
-    assert!(!owner.leaf(last).await.is_empty());
-    let state = owner.settle(owner.epoch, last).await.unwrap();
+    assert_eq!(owner.unfiled().await, [2]);
+    // Readers could miss the hints of that push behind those of a direct one.
+    assert!(!owner.decide(None).await);
+    let state = owner.settle(owner.epoch, 2).await.unwrap();
     assert!(state.has_ended());
-    assert!(owner.leaf(last).await.is_empty());
+    assert!(owner.unfiled().await.is_empty());
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readers_find_the_hints_of_a_push_before_and_after_it_is_filed() {
+    let mut owner = Owner::start().await;
+    let actor = IdentityKey {
+        issuer: "issuer".into(),
+        subject: "subject".into(),
+    };
+    let merges = push_attribution::Authority {
+        repository: owner.cell.target,
+        ownership_epoch: 1,
+    };
+    let version = |transaction: &String| push_attribution::RefVersion {
+        epoch: "epoch".into(),
+        transaction: transaction.clone(),
+    };
+    let mut transactions = Vec::<String>::new();
+    for plan in 1..=3 {
+        let (mut group, _) = owner.prepare(plan, 64).await;
+        let push = &mut group.pushes[0];
+        let transaction = push.transaction.id().unwrap();
+        push.hints.recent = Some(recent_pushes::RecordInput {
+            actor: actor.clone(),
+            intent: recent_pushes::Intent {
+                plan: push.transaction.plan_id().unwrap().into(),
+                branches: vec![recent_pushes::Branch {
+                    name: MAIN.into(),
+                    oid: oid(plan),
+                }],
+                transaction: None,
+            },
+        });
+        push.hints.attribution = Some(push_attribution::Attribution {
+            publication: version(&transaction),
+            authority: Some(merges),
+            actor: [plan; 32],
+            predecessors: BTreeMap::from([(MAIN.into(), transactions.last().cloned())]),
+        });
+        transactions.push(transaction);
+        owner.commit(group).await;
+    }
+    // What a user pushed lately, and whether each push followed the one before.
+    let mut answers = Vec::new();
+    for filed in 0..=3 {
+        owner.settle(owner.epoch, filed).await.unwrap();
+        let recent = owner.read::<recent_pushes::List>(actor.clone()).await;
+        let recent = recent.into_iter().filter_map(|push| push.transaction);
+        let chain = push_attribution::VerifyInput {
+            reference: MAIN.into(),
+            authority: merges,
+            previous: version(&transactions[0]),
+            visible: version(&transactions[2]),
+        };
+        let follows = owner.read::<push_attribution::Verify>(chain).await;
+        answers.push((recent.collect::<Vec<_>>(), follows));
+    }
+    transactions.reverse();
+    assert_eq!(answers, vec![(transactions, true); 4]);
     fixtures::close(&owner._server).await;
 }
 
@@ -493,7 +607,7 @@ async fn an_entry_changes_several_refs_together() {
     owner.commit(mixed).await;
 
     let page = owner.load(0).await;
-    let [(1, first), (2, second)] = page.entries.as_slice() else {
+    let [(1, first, _), (2, second, _)] = page.entries.as_slice() else {
         panic!("expected both entries");
     };
     let first = first.accepted.transaction_id().unwrap();
@@ -544,30 +658,31 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
 async fn a_page_holds_the_largest_entries_that_the_log_takes() {
     let owner = Owner::start().await;
     // A push that moves as many refs as it can, with every field of an entry in use.
-    let largest = async |plan: u8, fill: &str| {
+    let largest = async |plan: u8, fill: &str, padding: usize| {
         let edits = (0..MAX_REFS).map(|number| {
             let name = format!("refs/tags/{plan:03}/{number:03}{}", fill.repeat(108));
             assert_eq!(name.len(), 125);
             CapsuleRefEdit::new(name, None, Some(oid(1)), Some(oid(2)))
         });
-        let (mut group, _) = owner.prepare_edits(plan, edits.collect(), 64).await;
+        let (mut group, leaf) = owner.prepare_edits(plan, edits.collect(), padding).await;
         for moved in &mut group.pushes[0].entry.accepted.refs {
             moved.predecessor = Some("a".repeat(64));
             moved.lender = Some(moved.name.clone());
         }
-        group
+        (group, leaf)
     };
-    for plan in 0..=PAGE as u8 {
-        let push = largest(plan, "n").await;
-        assert!(push.pushes[0].entry.fits());
-        let sequence = u64::from(plan) + 1;
-        assert_eq!(owner.append(push).await, accepted_at(sequence));
+    // Four of them almost make up a page. The next one has the largest leaf too.
+    let (_, small) = largest(5, "n", 64).await;
+    let room = MAX_LEAF - small.len();
+    for (plan, padding) in [(1, 64), (2, 64), (3, 64), (4, 64), (5, room), (6, 64)] {
+        let (push, leaf) = largest(plan, "n", padding).await;
+        assert!(push.pushes[0].entry.fits() && leaf.len() <= MAX_LEAF);
+        assert_eq!(owner.append(push).await, accepted_at(plan.into()));
     }
-    let page = owner.load(0).await;
-    assert_eq!(page.entries.len(), PAGE);
-    assert_eq!(owner.load(PAGE as u64).await.entries.len(), 1);
+    assert_eq!(owner.load(0).await.entries.len(), 5);
+    assert_eq!(owner.load(5).await.entries.len(), 1);
     // JSON needs two bytes for a quote, so such a push has to go to the origin directly.
-    assert!(!largest(0, "\"").await.pushes[0].entry.fits());
+    assert!(!largest(0, "\"", 64).await.0.pushes[0].entry.fits());
     fixtures::close(&owner._server).await;
 }
 
@@ -576,19 +691,19 @@ async fn a_repeated_request_finds_its_latest_transaction() {
     let mut owner = Owner::start().await;
     let topic = "refs/heads/topic";
     let create = owner.change(1, &[(topic, Some(1))]).await;
-    let first = create.pushes[0].transaction.clone();
+    let first = create.pushes[0].transaction.id().unwrap();
     owner.commit(create).await;
-    assert_eq!(owner.read::<FindRequest>(request(1)).await, Some(first));
+    assert_eq!(owner.committed(1).await, Some(first));
     let delete = owner.change(2, &[(topic, None)]).await;
     owner.commit(delete).await;
     // The same bytes from the client are a new push once the branch is gone.
     let again = owner.change(1, &[(topic, Some(1))]).await;
-    let latest = again.pushes[0].transaction.clone();
+    let latest = again.pushes[0].transaction.id().unwrap();
     assert_eq!(owner.commit(again).await, 3);
     // The receipt outlives the entry that it names.
     owner.settle(owner.epoch, 3).await.unwrap();
-    assert_eq!(owner.read::<FindRequest>(request(1)).await, Some(latest));
-    assert_eq!(owner.read::<FindRequest>(request(3)).await, None);
+    assert_eq!(owner.committed(1).await, Some(latest));
+    assert_eq!(owner.committed(3).await, None);
     fixtures::close(&owner._server).await;
 }
 
@@ -611,6 +726,35 @@ async fn a_repeated_group_commits_nothing_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_goes_alone_finds_what_its_group_committed() {
+    let mut owner = Owner::start().await;
+    let one = owner.change(1, &[("refs/heads/one", Some(1))]).await;
+    let bytes = serde_json::to_vec(&one).unwrap();
+    let two = owner.change(2, &[("refs/heads/two", Some(1))]).await;
+    let pushes = one.pushes.into_iter().chain(two.pushes);
+    let outcomes = owner.write::<Append>(owner.group(pushes.collect())).await;
+    assert_eq!(outcomes, [1, 2].map(accepted_at));
+    let other = owner.change(3, &[("refs/heads/other", Some(1))]).await;
+    owner.commit(other).await;
+    // Its owner lost that answer and knows the last push by now.
+    let alone = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(owner.append(alone).await, accepted_at(1));
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repetition_finds_its_push_after_it_was_filed() {
+    let mut owner = Owner::start().await;
+    let (push, _) = owner.prepare(1, 64).await;
+    let bytes = serde_json::to_vec(&push).unwrap();
+    owner.commit(push).await;
+    assert!(owner.settle(owner.epoch, 1).await.unwrap().has_ended());
+    let late = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(owner.append(late).await, accepted_at(1));
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_repetition_that_arrives_after_its_refs_moved_commits_nothing() {
     let mut owner = Owner::start().await;
     let topic = "refs/heads/topic";
@@ -626,40 +770,105 @@ async fn a_repetition_that_arrives_after_its_refs_moved_commits_nothing() {
     fixtures::close(&owner._server).await;
 }
 
-/// Append pushes once every receipt so far has expired.
-pub(in crate::cells::repository) struct AppendLater;
-
-impl Mutation for AppendLater {
-    const CLASS: &'static str = Append::CLASS;
-    const ID: u32 = 65_506;
-    type Input = Group;
-    type Output = Vec<Outcome>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        group: Group,
-    ) -> Result<MutationResult<Vec<Outcome>>> {
-        context.wait(RECEIPT_TTL_MS + 1);
-        Append::execute(context, group)
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn a_push_deletes_the_two_oldest_expired_receipts() {
+async fn filing_deletes_the_two_oldest_expired_receipts() {
     let mut owner = Owner::start().await;
     for plan in 1..=5 {
-        owner.accept(plan).await;
+        let last = owner.accept(plan).await;
+        owner.settle(owner.epoch, last).await.unwrap();
+        owner.reopen().await;
     }
-    let (mut push, _) = owner.prepare(6, 64).await;
-    push.pushes[0].authority = Authority::begin();
-    owner.write::<AppendLater>(push).await;
+    let last = owner.accept(6).await;
+    owner.settle_after(RECEIPT_TTL_MS, last).await;
     let mut left = Vec::new();
     for plan in 1..=6 {
-        if owner.read::<FindRequest>(request(plan)).await.is_some() {
+        if owner.committed(plan).await.is_some() {
             left.push(plan);
         }
     }
     assert_eq!(left, [3, 4, 5, 6]);
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_go_earlier_after_very_many_pushes() {
+    let mut owner = Owner::start().await;
+    let first = owner.accept(1).await;
+    let mut state = owner.settle(owner.epoch, first).await.unwrap();
+    // Skip the positions of those pushes.
+    state.next += RECEIPTS_KEPT;
+    (state.applied, state.trimmed) = (state.next - 1, state.next - 1);
+    let steps = Steps {
+        documents: vec![(STATE.into(), json!(state))],
+        ..Default::default()
+    };
+    owner.write::<Exercise>(steps).await;
+    let mut is_found = Vec::new();
+    for (plan, wait_ms) in [(2, 0), (3, RECEIPT_LEAST_MS)] {
+        owner.reopen().await;
+        let last = owner.accept(plan).await;
+        owner.settle_after(wait_ms, last).await;
+        is_found.push(owner.committed(1).await.is_some());
+    }
+    assert_eq!(is_found, [true, false]);
+    fixtures::close(&owner._server).await;
+}
+
+/// An owner of v2.0.0-alpha.3 or v2.0.0-alpha.4 that crashed left such documents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_of_a_released_version_is_loaded_and_deleted() {
+    let mut owner = Owner::start().await;
+    let state = json!({"session": Uuid::now_v7(), "next": 3, "applied": 0, "trimmed": 0});
+    let mut documents = vec![("git/log/state".to_owned(), state)];
+    let mut accepted = Vec::new();
+    let expires = crate::cells::unix_now_ms().unwrap() + 3_600_000;
+    for (plan, padding) in [(1, 64), (2, 200 * 1024)] {
+        let name = format!("refs/heads/topic-{plan}");
+        let create = CapsuleRefEdit::new(name, None, Some(oid(plan)), None);
+        let (mut group, leaf) = owner.prepare_edits(plan, vec![create], padding).await;
+        let push = group.pushes.remove(0);
+        let chunks = leaf.chunks(90 * 1024).map(|chunk| STANDARD.encode(chunk));
+        let chunks = chunks.collect::<Vec<_>>();
+        let entry = json!({
+            "placement": 1,
+            "accepted": push.entry.accepted,
+            "chunks": chunks.len(),
+        });
+        let receipt = json!({"sequence": plan, "transaction": push.transaction});
+        let expiry = json!({"at_ms": expires, "request": push.request});
+        documents.extend([
+            (format!("git/log/entry/{plan:020}"), entry),
+            (format!("git/log/request/{}", push.request), receipt),
+            (format!("git/log/expiry/{plan:020}"), expiry),
+        ]);
+        let chunks = chunks.into_iter().enumerate();
+        documents.extend(chunks.map(|(chunk, text)| {
+            let key = format!("git/log/leaf/{plan:020}/{chunk:04}");
+            (key, json!(text))
+        }));
+        accepted.push((u64::from(plan), push.entry.accepted, leaf));
+    }
+    let steps = Steps {
+        documents,
+        ..Default::default()
+    };
+    owner.write::<Exercise>(steps).await;
+
+    let page = owner.load(0).await;
+    let loaded = page.entries.into_iter().map(|(sequence, entry, leaf)| {
+        let leaf = leaf.unwrap().unpack(&entry.accepted.leaf).unwrap();
+        (sequence, entry.accepted, leaf)
+    });
+    let latest = accepted[1].1.transaction_id().unwrap().to_owned();
+    assert_eq!(loaded.collect::<Vec<_>>(), accepted);
+    assert!(owner.settle(owner.epoch, 2).await.unwrap().has_ended());
+    // A client can still repeat what it sent to that owner.
+    assert_eq!(owner.committed(2).await, Some(latest));
+    owner.reopen().await;
+    let last = owner.accept(3).await;
+    let left = owner.settle_after(RECEIPT_TTL_MS, last).await;
+    let receipts = format!("git/log/receipts/{last:020}");
+    assert_eq!(left, [receipts, "git/log/state".to_owned()]);
     fixtures::close(&owner._server).await;
 }
 
@@ -782,16 +991,11 @@ async fn a_group_commits_every_push_that_is_still_authorized() {
 
     let page = owner.load(0).await;
     let entries = page.entries.iter();
-    let entries = entries.map(|(sequence, entry)| (*sequence, &*entry.accepted.refs[0].name));
+    let entries = entries.map(|(sequence, entry, _)| (*sequence, &*entry.accepted.refs[0].name));
     assert!(entries.eq([(1, "refs/heads/one"), (2, "refs/heads/two")]));
-    for sequence in 1..=2 {
-        assert_eq!(owner.leaf(sequence).await.len(), 1);
-    }
-    // The next group deletes both, and a later session continues behind them.
+    // A later session continues behind them.
     owner.reopen().await;
-    owner.applied = 2;
     assert_eq!(owner.create().await, 3);
-    assert!(owner.leaf(1).await.is_empty() && owner.leaf(2).await.is_empty());
     fixtures::close(&owner._server).await;
 }
 
@@ -954,23 +1158,29 @@ async fn created_and_deleted_refs_queue_their_own_events() {
 
 #[test]
 fn a_leaf_must_match_its_pointer() {
-    // Chunks must differ, or their order would not matter.
-    let mut leaf = vec![7; CHUNK];
-    leaf.push(8);
-    let leaf = Bytes::from(leaf);
-    let pointer = CapsulePointer::new(
-        blake3::hash(&leaf).to_hex().to_string(),
-        leaf.len() as u64,
-        1,
-        leaf.len() as u64 - 1,
-        "3".repeat(64),
-        0,
-        vec!["2".repeat(64)],
-        "1".repeat(64),
-    )
-    .unwrap();
-    let mut chunks = encode_leaf(&leaf);
-    assert_eq!(decode_leaf(&pointer, &chunks).unwrap(), leaf);
-    chunks.swap(0, 1);
-    assert!(decode_leaf(&pointer, &chunks).is_err());
+    let unpacks = |stored: &[u8], named: &[u8]| {
+        let size = named.len() as u64;
+        let pointer = CapsulePointer::new(
+            blake3::hash(named).to_hex().to_string(),
+            size,
+            1,
+            size - 1,
+            "3".repeat(64),
+            0,
+            vec!["2".repeat(64)],
+            "1".repeat(64),
+        );
+        let leaf = Leaf::pack(stored).unwrap().unpack(&pointer.unwrap());
+        leaf.is_ok_and(|leaf| leaf == stored)
+    };
+    let leaf = [7; 1000];
+    let too_large = vec![7; MAX_LEAF + 1];
+    let results = [
+        unpacks(&leaf, &leaf),
+        unpacks(&leaf, &[8; 1000]),
+        unpacks(&leaf, &leaf[1..]),
+        unpacks(&leaf[1..], &leaf),
+        unpacks(&too_large, &too_large),
+    ];
+    assert_eq!(results, [true, false, false, false, false]);
 }

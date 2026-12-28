@@ -9,6 +9,7 @@ use std::{
 use crab_coordination::LFS_LOCKS_RESOURCE;
 use crab_git::receive_wire;
 use crab_lfs::LfsLockManager;
+use crab_metadata::capsule_protocol::VisibilityReconciliation;
 use crab_read::{dependency_proof::DependencyProofLimits, pointer_proof::PointerProofLimits};
 use crab_remote::publication::{GcWriters, LeaseOptions};
 use crab_remote_git::RepositoryOptions;
@@ -1402,6 +1403,7 @@ async fn publish_attempt(
         && request.updates.iter().any(|update| {
             view.refs().get(&update.name).cloned() != update.old.map(|oid| oid.to_string())
         })
+        && may_have_committed(&view, &request.updates).await?
         && committed_request(server, entry, &request.updates, plan).await?
     {
         let trigger = maintenance_after(entry, &request.updates, logged);
@@ -2216,6 +2218,25 @@ async fn committed_transaction(
     Ok(Some(receipt.transaction().id()?))
 }
 
+/// Whether the repository can know every new tip of these updates.
+///
+/// Most pushes that find other refs than they expect lost a race, and their commits
+/// are unknown here. None of them has to search for an earlier attempt.
+async fn may_have_committed(
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    updates: &[crab_git::receive_plan::RefUpdate],
+) -> Result<bool> {
+    let tips = updates.iter().filter_map(|update| update.new);
+    let tips = tips.map(|tip| <[u8; 20]>::try_from(tip.as_bytes()));
+    let tips = tips.collect::<std::result::Result<Vec<_>, _>>();
+    match (tips, view.git_visibility().await?) {
+        (Ok(tips), VisibilityReconciliation::Paged(closures)) => {
+            Ok(!closures.may_hold(&tips).await?.contains(&false))
+        }
+        _ => Ok(true),
+    }
+}
+
 /// Whether an earlier attempt at this wire request committed, in the log or directly.
 async fn committed_request(
     server: &Server,
@@ -2223,10 +2244,8 @@ async fn committed_request(
     updates: &[crab_git::receive_plan::RefUpdate],
     original: &str,
 ) -> Result<bool> {
-    match push_log::find_request(server, entry, original).await? {
-        Some(transaction) => matches_transaction(updates, transaction.edits().iter()),
-        None => committed_plan(entry, updates, original).await,
-    }
+    let logged = push_log::find_request(server, entry, original).await?;
+    Ok(logged.is_some() || committed_plan(entry, updates, original).await?)
 }
 
 fn matches_transaction<'a>(

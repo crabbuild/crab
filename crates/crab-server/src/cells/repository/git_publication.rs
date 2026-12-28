@@ -217,11 +217,11 @@ impl Hints {
         })
     }
 
-    /// Apply the advisory indexes in the durable command that first accepts the
-    /// publication. Readers still require the visible transaction or receipt.
-    pub(super) fn record(self, context: &mut Transaction<'_>) {
+    /// Apply the advisory indexes of a publication that was accepted at `accepted_at`.
+    /// Readers still require the visible transaction or receipt.
+    pub(super) fn record(self, context: &mut Transaction<'_>, accepted_at: i64) {
         if let Some(recent) = self.recent
-            && let Err(error) = super::recent_pushes::Record::execute(context, recent)
+            && let Err(error) = super::recent_pushes::record(context, recent, accepted_at)
         {
             tracing::debug!(?error, "Recent push hint was not recorded");
         }
@@ -474,8 +474,9 @@ fn decide(
     }
     super::actions::publication::decided(context, members[0].attempt, &continuity)?;
     save(context, &members)?;
+    let accepted_at = context.now_ms();
     for hint in hints {
-        hint.record(context);
+        hint.record(context, accepted_at);
     }
     // Everything above took time too, and only the commit makes it count.
     if granted.is_some_and(|granted| !granted.is_current()) {
