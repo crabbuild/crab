@@ -1506,11 +1506,14 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
             r#"(() => {
         const buttons = [...document.querySelectorAll("button")];
         if (buttons.some(b => b.textContent.trim() === "View result")) return true;
-        if (document.querySelector("details li strong")?.textContent === "running")
+        if (document.querySelector('[aria-label="SQL workbench"] li [data-state="running"]'))
             buttons.find(b => b.textContent.trim() === "Refresh history")?.click();
         return false;
     })()"#,
         ])
+        .await;
+    browser
+        .run(&["eval", "performance.clearResourceTimings()"])
         .await;
     browser
         .run(&[
@@ -1523,7 +1526,20 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
             "--exact",
         ])
         .await;
-    browser.run(&["wait","--fn",r#"Array.from(document.querySelectorAll('details .data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#]).await;
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            r#"(() => {
+                const rows = document.querySelectorAll('[aria-label="SQL workbench"] li .data-grid tbody tr');
+                const reads = performance.getEntriesByType("resource")
+                    .map(r => new URL(r.name))
+                    .filter(u => u.pathname.endsWith("/tables/queries") && u.searchParams.has("result"));
+                return Array.from(rows, r => r.cells[1].textContent).sort().join(",") === "41,42,43"
+                    && reads.length === 1 && reads[0].searchParams.get("page") === "first";
+            })()"#,
+        ])
+        .await;
     drop(browser);
     h.close().await;
 }
