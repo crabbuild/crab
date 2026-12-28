@@ -1,3 +1,4 @@
+import { workflow } from "./quality-workflow";
 import { useDuplicates, Contract } from "./quality-checks";
 import type { Repository } from "@/lib/api";
 import { useState } from "react";
@@ -65,11 +66,13 @@ export function qualityReport(
 }
 
 export function QualityReport({
+  files,
   data,
   repo,
   columnHref,
 }: {
   data: Ready;
+  files: string[];
   repo: Repository;
   columnHref: (index: number) => string;
 }) {
@@ -79,19 +82,6 @@ export function QualityReport({
   const issues = report.fields
     .filter((f) => f.findings.length)
     .sort((a, b) => b.missing - a.missing);
-  function download() {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(
-      new Blob([JSON.stringify(report, null, 2) + "\n"], {
-        type: "application/json",
-      }),
-    );
-    a.download =
-      ["quality", data.config, data.split, short(data.commit)].join("-") +
-      ".json";
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-  }
   return (
     <Disclosure
       className="border-b bg-muted/20 px-4 py-3 text-sm"
@@ -129,7 +119,15 @@ export function QualityReport({
             size="sm"
             variant="outline"
             disabled={scan.blocked}
-            onClick={download}
+            onClick={() =>
+              download(
+                ["quality", data.config, data.split, short(data.commit)].join(
+                  "-",
+                ) + ".json",
+                JSON.stringify(report, null, 2) + "\n",
+                "application/json",
+              )
+            }
           >
             <DownloadIcon />
             Download report
@@ -149,6 +147,9 @@ export function QualityReport({
         </p>
         {scan.controls}
         <Contract current={report} />
+        <Disclosure summary="Require a quality check">
+          <Workflow report={report} files={files} blocked={scan.blocked} />
+        </Disclosure>
         {!data.rows && (
           <p>Check source files and split paths before training.</p>
         )}
@@ -185,5 +186,93 @@ export function QualityReport({
         )}
       </section>
     </Disclosure>
+  );
+}
+
+function download(name: string, content: string, type: string) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([content], { type }));
+  a.download = name;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+function Workflow({
+  report,
+  files,
+  blocked,
+}: {
+  report: ReturnType<typeof qualityReport>;
+  files: string[];
+  blocked: boolean;
+}) {
+  const [cadence, setCadence] = useState("daily");
+  const [tolerance, setTolerance] = useState("0");
+  let source;
+  try {
+    source = workflow(report, files, cadence, Number(tolerance));
+  } catch (error) {
+    return (
+      <p role="alert">
+        {error instanceof Error
+          ? error.message
+          : "Cannot generate this contract."}
+      </p>
+    );
+  }
+  return (
+    <div className="grid gap-3 text-sm">
+      <p>
+        Check schema and missing values on pull requests and on a schedule.{" "}
+        {report.uniqueness
+          ? "Uniqueness required."
+          : "Run a duplicate scan first to require uniqueness."}{" "}
+        Covers only these {files.length} pinned paths. Regenerate when files
+        change.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        Monitor at 05:30 UTC
+        <FieldSelect
+          label="Drift schedule"
+          value={cadence}
+          onValueChange={setCadence}
+          options={[
+            { value: "daily", label: "Daily" },
+            { value: "weekly", label: "Mondays" },
+          ]}
+        />
+        Allowed missing increase
+        <FieldSelect
+          label="Workflow missing increase"
+          value={tolerance}
+          onValueChange={setTolerance}
+          options={["0", "1", "5", "10", "25"].map((value) => ({
+            value,
+            label: value + " pp",
+          }))}
+        />
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={blocked}
+          onClick={() =>
+            download("dataset-quality.yml", source, "application/yaml")
+          }
+        >
+          <DownloadIcon />
+          Download workflow
+        </Button>
+      </div>
+      <p className="text-muted-foreground">
+        Save in <code>.github/workflows/</code>. Have an operator approve PRs
+        with updates and the schedule. Require the workflow in branch
+        protection. Check drift in Actions. The runner needs Python 3 and
+        materialized files
+        {files.some((path) => path.endsWith(".parquet"))
+          ? " with PyArrow installed"
+          : ""}
+        .
+      </p>
+    </div>
   );
 }

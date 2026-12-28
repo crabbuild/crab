@@ -15264,6 +15264,15 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
   await page.goto(`/team/project/datasets/${oid}?panel=profile`);
   await page.getByRole("button", { name: "Quality report" }).click();
   const report = page.getByRole("region", { name: "Dataset quality report" });
+  await report.getByText("Require a quality check").click();
+  await report.getByRole("combobox", { name: "Drift schedule" }).click();
+  await page.getByRole("option", { name: "Mondays" }).click();
+  const workflow = page.waitForEvent("download");
+  await report.getByText("Download workflow").click();
+  const yaml = await readFile(await (await workflow).path(), "utf8");
+  expect(yaml).toContain("30 5 * * 1");
+  expect(yaml).toContain("opened, synchronize, reopened");
+  expect(yaml).not.toContain("sensitive");
   await report.getByRole("combobox", { name: "Match duplicates by" }).click();
   await page.getByRole("option", { name: "id", exact: true }).click();
   expect(reads).toBe(0);
@@ -15281,6 +15290,8 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
   expect(await readFile(file, "utf8")).not.toContain("sensitive");
   await report.getByLabel("Baseline quality report").setInputFiles(file);
   await expect(report.getByText(/Schema gate failed/)).toBeVisible();
+  await expect(report.getByText(/Resolve duplicate keys/)).toBeVisible();
+  await expect(report.getByText("Download workflow")).toHaveCount(0);
   await report.getByText("Clear scan").click();
   await expect(report.getByText(/Run the same duplicate scan/)).toBeVisible();
   expect(reads).toBe(1);

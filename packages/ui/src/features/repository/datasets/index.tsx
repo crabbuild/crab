@@ -702,6 +702,7 @@ function DatasetSplits({
             />
           ) : showingProfile ? (
             <SplitProfile
+              files={split.files}
               key={key}
               repo={repo}
               rev={rev}
