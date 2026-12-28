@@ -10,6 +10,7 @@ pub(crate) enum InputKind {
     Iceberg,
     Compare,
     BackgroundIceberg,
+    BackgroundCompare,
     Dataset,
     FullDataset { rows: u64 },
 }

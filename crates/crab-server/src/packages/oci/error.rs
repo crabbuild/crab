@@ -135,6 +135,12 @@ impl IntoResponse for OciError {
             "docker-distribution-api-version",
             axum::http::HeaderValue::from_static("registry/2.0"),
         );
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
         if let Some(challenge) = self.challenge
             && let Ok(value) = axum::http::HeaderValue::from_str(&challenge)
         {
@@ -166,6 +172,9 @@ impl From<crate::packages::PackageError> for OciError {
                 Self::new(OciErrorCode::BlobUploadInvalid, msg)
             }
             crate::packages::PackageError::Storage(err) => err.into(),
+            crate::packages::PackageError::Cell(crate::cells::Error::AccessDenied) => {
+                Self::denied("registry write access was revoked")
+            }
             crate::packages::PackageError::Unavailable | crate::packages::PackageError::Cell(_) => {
                 Self::new(OciErrorCode::Unavailable, "package registry unavailable")
             }
@@ -188,7 +197,10 @@ impl From<crate::packages::storage::PackageStorageError> for OciError {
 }
 
 impl From<crate::cells::Error> for OciError {
-    fn from(_: crate::cells::Error) -> Self {
+    fn from(error: crate::cells::Error) -> Self {
+        if matches!(error, crate::cells::Error::AccessDenied) {
+            return Self::denied("registry write access was revoked");
+        }
         Self::new(OciErrorCode::Unavailable, "registry metadata unavailable")
     }
 }

@@ -5,6 +5,7 @@ import {
   endpoint,
   parentHex,
   request,
+  requestExactIntegers,
   startGitImport,
 } from "./api";
 
@@ -344,4 +345,21 @@ it("does not subscribe a remounted root to a disposed producer with the same sig
     await expect(first).rejects.toThrow("earlier view or sign-in");
     await expect(fresh).resolves.toMatchObject({ data: { fresh: true } });
   }
+});
+
+it("isolates lossless row reads from concurrent ordinary JSON readers", async () => {
+  const url = "/api/repos/team/project/datasets/rows";
+  const signal = new AbortController().signal;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response('{"id":9007199254740993}')),
+  );
+  const [plain, exact] = await Promise.all([
+    request(url, signal, repo.id, "account"),
+    requestExactIntegers(url, signal, repo.id, "account"),
+  ]);
+  expect([plain.data, exact.data]).toEqual([
+    { id: 2 ** 53 },
+    { id: 9007199254740993n },
+  ]);
 });

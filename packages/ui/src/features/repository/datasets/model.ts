@@ -2,6 +2,21 @@ export const MANIFEST_PATH = "crab-datasets.json";
 export type FilterKind = "text" | "boolean" | "number" | "null";
 export type FilterSeed = { column: string; kind: FilterKind };
 
+export function classNameFor(
+  classes: Record<string, string[]> | undefined,
+  column: string,
+  value: unknown,
+) {
+  if (
+    !classes ||
+    !Object.hasOwn(classes, column) ||
+    typeof value !== "number" ||
+    !Number.isInteger(value)
+  )
+    return;
+  return value === -1 ? "Unlabeled" : classes[column][value];
+}
+
 export type DatasetSplit = {
   config: string;
   split: string;
@@ -11,6 +26,7 @@ export type DatasetSplit = {
 };
 
 export type DatasetManifest = {
+  tags?: string[];
   commit: string;
   card: string | null;
   definition: "manifest" | "readme" | "layout";

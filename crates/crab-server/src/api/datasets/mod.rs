@@ -21,12 +21,16 @@ use crate::{app, auth::Principal, repository::Repository, server::Server};
 mod discovery;
 mod exports;
 mod external;
+pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;
 mod queries;
 mod rows;
 mod sharded;
-pub(crate) use index::{IndexService, run};
+pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
+// Hub router tests prepare Splits the way the worker does.
+#[cfg(test)]
+pub(crate) use index::prepare_due;
 #[cfg(test)]
 mod qualification;
 #[cfg(test)]
@@ -49,20 +53,25 @@ enum Definition {
 struct Manifest {
     #[serde(skip)]
     definition: Definition,
+    #[serde(skip)]
+    readme: Option<String>,
     version: u64,
     card: Option<String>,
     configurations: Vec<Configuration>,
 }
 
 #[derive(Deserialize)]
-struct Configuration {
-    name: String,
-    splits: Vec<Split>,
+pub(crate) struct Configuration {
+    pub(crate) name: String,
+    /// Builder_Options with the Dataset_Card keys. Manifests may omit them.
+    #[serde(default)]
+    options: serde_yaml::Mapping,
+    pub(crate) splits: Vec<Split>,
 }
 
 #[derive(Deserialize)]
-struct Split {
-    name: String,
+pub(crate) struct Split {
+    pub(crate) name: String,
     #[serde(flatten)]
     source: Source,
 }
@@ -80,7 +89,7 @@ struct Inline {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum Problem {
+pub(crate) enum Problem {
     #[error(transparent)]
     Api(Box<ApiError>),
     #[error(transparent)]
@@ -101,6 +110,8 @@ enum Problem {
     Unsupported,
     #[error("This dataset capability is unavailable for the selected split")]
     Capability,
+    #[error(transparent)]
+    Builder(#[from] index::OptionError),
     #[error("Prepare this split in Data Studio before loading its Parquet conversion")]
     ParquetPending,
     #[error("{0}")]
@@ -138,11 +149,11 @@ impl IntoResponse for Problem {
             Self::Manifest(_) | Self::Layout(_) | Self::Card(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest")
             }
-            Self::Unsupported => (
+            Self::Unsupported | Self::Index(index::Error::Features(_)) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "unsupported_dataset_format",
             ),
-            Self::Capability => (
+            Self::Capability | Self::Builder(_) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_capability_unavailable",
             ),
@@ -233,8 +244,10 @@ impl Manifest {
                         let files = &inline.files;
                         if files.is_empty()
                             || files.len() > 128
-                            || files.iter().collect::<HashSet<_>>().len() != files.len()
-                            || files.len() > 1 && !files.iter().all(|file| parquet_path(file))
+                            // HF patterns preserve repeated matches in order.
+                            // Only a hand-authored Crab manifest requires distinct paths.
+                            || (matches!(manifest.definition, Definition::Manifest)
+                                && files.iter().collect::<HashSet<_>>().len() != files.len())
                         {
                             return Err(Problem::Manifest(None));
                         }
@@ -252,9 +265,37 @@ impl Manifest {
         Ok(manifest)
     }
 
+    fn builders(&self) -> Vec<&'static str> {
+        self.configurations
+            .iter()
+            .flat_map(|config| &config.splits)
+            .filter_map(|split| match &split.source {
+                Source::Inventory(_) => Some("parquet"),
+                Source::Inline(inline) => {
+                    index::format(&inline.files)
+                        .ok()
+                        .map(|(format, _)| match format {
+                            index::Format::Parquet => "parquet",
+                            index::Format::Delimited(_) => "csv",
+                            index::Format::Json | index::Format::JsonLines => "json",
+                            index::Format::Text => "text",
+                            index::Format::Arrow => "arrow",
+                        })
+                }
+            })
+            .collect()
+    }
+
+    fn tags(&self) -> Vec<String> {
+        crate::huggingface::card::discovery_tags(self.readme.as_deref(), &self.builders())
+    }
+
     fn splits(&self) -> impl Iterator<Item = SplitView<'_>> {
         self.configurations.iter().flat_map(|config| {
-            config.splits.iter().map(|split| {
+            // Splits with unsupported options stay listed without the viewer, so
+            // the worker never admits them and selection reports the key.
+            let supported = index::Options::parse(&config.options).is_ok();
+            config.splits.iter().map(move |split| {
                 let (files, inventory) = match &split.source {
                     Source::Inline(inline) => (inline.files.as_slice(), None),
                     Source::Inventory(declaration) => (&[][..], Some(declaration)),
@@ -262,10 +303,11 @@ impl Manifest {
                 SplitView {
                     config: &config.name,
                     split: &split.name,
-                    viewer: inventory.is_some() || index::format(files).is_some(),
+                    viewer: supported && (inventory.is_some() || index::format(files).is_ok()),
                     files,
                     sharded: inventory.map(|_| true),
                     inventory,
+                    options: &config.options,
                 }
             })
         })
@@ -282,6 +324,14 @@ struct SplitView<'a> {
     sharded: Option<bool>,
     #[serde(skip_serializing)]
     inventory: Option<&'a sharded::Declaration>,
+    #[serde(skip_serializing)]
+    options: &'a serde_yaml::Mapping,
+}
+
+impl SplitView<'_> {
+    fn options(&self) -> Result<index::Options, Problem> {
+        Ok(index::Options::parse(self.options)?)
+    }
 }
 
 struct Dataset {
@@ -291,7 +341,7 @@ struct Dataset {
     state_digest: String,
 }
 
-use crate::cells::repository::dataset_jobs::Artifact;
+use crate::cells::repository::dataset_jobs::{self, Artifact};
 
 async fn open(
     server: &Server,
@@ -384,6 +434,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 #[serde(deny_unknown_fields)]
 struct RevisionQuery {
     rev: String,
+    summary_offset: Option<usize>,
 }
 
 async fn splits(
@@ -401,6 +452,31 @@ async fn splits(
     let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
         let data = open(&server, &repo, Some(revision), &cancel).await?;
+        if let Some(offset) = parameters.summary_offset {
+            data.operation.finish(Ok(())).await?;
+            let commit = data.snapshot.commit_oid();
+            let splits = data
+                .manifest
+                .splits()
+                .skip(offset)
+                .take(dataset_jobs::SUMMARY_LIMIT)
+                .map(|split| dataset_jobs::Split {
+                    commit: commit.to_string(),
+                    config: split.config.to_owned(),
+                    split: split.split.to_owned(),
+                })
+                .collect();
+            let cell = app::repository_cell(&server, &repo)?;
+            let page = cell
+                .client
+                .query::<dataset_jobs::Summaries>(cell.target, None, (index::scope(&repo), splits))
+                .await
+                .map_err(app::Error::Cell)?;
+            app::membership(&server, &principal, &repo).await?;
+            return Ok(no_store(Json(json!({
+                "commit": commit.to_string(), "offset": offset, "summaries": page.output,
+            }))));
+        }
         let provenance = data
             .snapshot
             .entry(&dataset_path("huggingface-source.json")?, &data.operation)
@@ -411,6 +487,7 @@ async fn splits(
         Ok::<_, Problem>(no_store(Json(json!({
             "commit": data.snapshot.commit_oid().to_string(),
             "card": data.manifest.card,
+            "tags": data.manifest.tags(),
             "definition": data.manifest.definition,
             "imported": imported,
             "splits": data.manifest.splits().collect::<Vec<_>>(),
@@ -424,12 +501,14 @@ async fn splits(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiscoveryQuery {
+    tag: Option<String>,
     q: Option<String>,
     after: Option<String>,
 }
 
 #[derive(Serialize)]
 struct CatalogItem {
+    tags: Vec<String>,
     id: uuid::Uuid,
     owner: String,
     name: String,
@@ -439,7 +518,36 @@ struct CatalogItem {
     splits: usize,
 }
 
-fn missing_manifest(problem: &Problem) -> bool {
+/// The root Dataset_Card and resolved layout of a pinned snapshot, for Hub
+/// repository info.
+pub(crate) struct Card {
+    /// The root README.md, when it is an ordinary UTF-8 blob within the
+    /// inline text limit.
+    pub(crate) readme: Option<String>,
+    /// The `datasets` builder of each resolved Split with one supported
+    /// format, in layout order. `None` when no Configuration resolves.
+    pub(crate) builders: Option<Vec<&'static str>>,
+}
+
+/// Reads the card and resolves the layout of `snapshot`, reading README.md
+/// once. A layout the Discovery_Resolver rejects or cannot find sets
+/// `builders` to `None`; storage failures return the error.
+pub(crate) async fn card(
+    snapshot: &crab_remote_git::RemoteGitSnapshot,
+    op: &OperationContext,
+) -> Result<Card, Problem> {
+    let (readme, manifest) = discovery::with_card(snapshot, op).await?;
+    let manifest = match manifest {
+        Ok(manifest) => Some(manifest),
+        Err(Problem::Manifest(_) | Problem::Card(_) | Problem::Layout(_)) => None,
+        Err(problem) if missing_manifest(&problem) => None,
+        Err(problem) => return Err(problem),
+    };
+    let builders = manifest.as_ref().map(Manifest::builders);
+    Ok(Card { readme, builders })
+}
+
+pub(crate) fn missing_manifest(problem: &Problem) -> bool {
     let Problem::Api(api) = problem else {
         return false;
     };
@@ -459,7 +567,9 @@ async fn discover(
     Query(query): Query<DiscoveryQuery>,
 ) -> Result<Response, Problem> {
     let term = query.q.as_deref().unwrap_or("").trim();
-    if term.chars().count() > 200
+    if query.tag.as_ref().is_some_and(|tag| {
+        tag.len() > 128 || !tag.contains(':') || tag.chars().any(char::is_control)
+    }) || term.chars().count() > 200
         || term.chars().any(char::is_control)
         || query
             .after
@@ -510,6 +620,7 @@ async fn discover(
                         Err(error) => return Err(error.into()),
                     }
                     Ok(Some(CatalogItem {
+                        tags: data.manifest.tags(),
                         id: repo.id,
                         owner: repo.config.owner.clone(),
                         name: repo.config.name.clone(),
@@ -524,10 +635,21 @@ async fn discover(
             .collect::<Vec<Result<_, Problem>>>()
             .await;
         let mut unavailable = 0;
+        // Compute choices only from this authorized window. Filtering never
+        // expands the scan, even when a whole page has no matches.
+        let mut facets = std::collections::BTreeSet::new();
         let items: Vec<_> = checked
             .into_iter()
             .filter_map(|result| match result {
-                Ok(item) => item,
+                Ok(Some(item)) => {
+                    facets.extend(item.tags.iter().cloned());
+                    query
+                        .tag
+                        .as_ref()
+                        .is_none_or(|tag| item.tags.contains(tag))
+                        .then_some(item)
+                }
+                Ok(None) => None,
                 Err(_) => {
                     unavailable += 1;
                     None
@@ -535,7 +657,7 @@ async fn discover(
             })
             .collect();
         Ok::<_, Problem>(no_store(Json(
-            json!({ "items": items, "next": next, "unavailable": unavailable }),
+            json!({ "items": items, "facets": facets, "next": next, "unavailable": unavailable }),
         )))
     })
     .await

@@ -155,8 +155,8 @@ impl Catalog {
         if placement.ownership_epoch != self.repository.ownership_epoch
             || placement.placement_generation != self.repository.identity.placement_generation()
         {
-            return Err(CatalogError::CommitFailed(
-                "The table repository moved".into(),
+            return Err(CatalogError::Unavailable(
+                "The table repository moved. Retry without changing the request or its ID".into(),
             ));
         }
         let binding = commands::Binding {
@@ -191,8 +191,9 @@ impl Catalog {
                 .map_err(ledger_error)?
                 .output,
         )?;
-        let saved = if saved.iceberg_artifact.is_some() {
-            saved
+        let (saved, artifact) = if let Some(hash) = &saved.iceberg_artifact {
+            let artifact = self.load_artifact(hash).await?;
+            (saved, artifact)
         } else {
             let artifact = match build.await {
                 Ok(built) => Artifact::Built {
@@ -214,10 +215,10 @@ impl Catalog {
                 }),
                 _ => None,
             };
-            let artifact = self.save_artifact(&artifact).await?;
+            let hash = self.save_artifact(&artifact).await?;
             // Freeze the exact pack and result before the first publish attempt. Another
             // owner can recover these bytes even if this process never reaches Git CAS.
-            record(
+            let frozen = record(
                 cell.client
                     .command::<commands::FreezeIceberg>(
                         &cell.target,
@@ -225,16 +226,28 @@ impl Catalog {
                         commands::FreezeIcebergInput {
                             binding: saved.binding,
                             intended,
-                            artifact,
+                            artifact: hash.clone(),
                             rejects_publication: false,
                         },
                     )
                     .await
                     .map_err(ledger_error)?
                     .output,
-            )?
+            )?;
+            // The immutable PUT already verified these bytes. A concurrent
+            // owner may have frozen a different plan for the same request.
+            let winner = frozen
+                .iceberg_artifact
+                .as_deref()
+                .ok_or_else(invalid_artifact)?;
+            let artifact = if winner == hash {
+                artifact
+            } else {
+                self.load_artifact(winner).await?
+            };
+            (frozen, artifact)
         };
-        self.resume_artifact(&cell, *saved).await
+        self.resume_artifact(&cell, *saved, artifact).await
     }
 
     async fn save_artifact(&self, artifact: &Artifact) -> Result<String, CatalogError> {
@@ -277,12 +290,9 @@ impl Catalog {
         &self,
         cell: &crate::cells::RepositoryCell,
         record: commands::Record,
+        artifact: Artifact,
     ) -> Result<Outcome, CatalogError> {
-        let hash = record
-            .iceberg_artifact
-            .as_deref()
-            .ok_or_else(invalid_artifact)?;
-        let (commit, outcome) = match self.load_artifact(hash).await? {
+        let (commit, outcome) = match artifact {
             Artifact::Rejected(error) => return Err(error),
             Artifact::Built { commit, outcome } => (commit, outcome),
         };
@@ -295,15 +305,18 @@ impl Catalog {
         if intended.old.as_deref() != Some(&commit.head) || intended.new != commit.id {
             return Err(invalid_artifact());
         }
-        if receive::file_command_committed(
-            &self.server,
-            &self.principal,
-            &self.repository,
-            &record.binding,
-            &intended,
-        )
-        .await
-        .map_err(|error| publication_failure(&error))?
+        let committed = || {
+            receive::file_command_committed(
+                &self.server,
+                &self.principal,
+                &self.repository,
+                &record.binding,
+                &intended,
+            )
+        };
+        if committed()
+            .await
+            .map_err(|error| publication_failure(&error))?
         {
             return Ok(outcome);
         }
@@ -349,6 +362,17 @@ impl Catalog {
             Ok(()) => Ok(outcome),
             Err(error) => {
                 let error = publication_failure(&error);
+                // A prior owner can publish after the first receipt lookup.
+                // Resolve that exact plan before recording a stale-head rejection.
+                if matches!(
+                    error,
+                    CatalogError::CommitFailed(_) | CatalogError::StateUnknown(_)
+                ) && committed()
+                    .await
+                    .map_err(|error| publication_failure(&error))?
+                {
+                    return Ok(outcome);
+                }
                 if !error.replayable() {
                     return Err(error);
                 }

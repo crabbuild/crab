@@ -86,7 +86,7 @@ needed for the estimate. Editing the price runs entirely in the browser.
 `POST /api/repos/{owner}/{name}/tables/compare` takes a UUIDv7 `request_id`,
 namespace components, a table name, `from` and `to` versions, and an ordered
 array of key field IDs in `keys`. Each version specifies a full Git commit
-and an optional decimal snapshot string. One foreground lease covers both
+and an optional decimal snapshot string. One query lease covers both
 read pins. The server checks the Iceberg table UUID before scanning.
 
 The [worker](../../../crates/crab-server/src/sql_worker/compare.rs) sorts
@@ -96,23 +96,45 @@ columns appear in the schema diff. The worker returns complete changes
 or a limit error. There is no sampling or distributed join.
 
 Budget two full projected scans, including manifest and delete planning.
-The local limit is 16,384 logical reads and 1 GiB per side. Sorting uses
+The per-side limit is 16,384 logical reads and 1 GiB in the foreground or 4 GiB in the background. Sorting uses
 the existing worker memory and spill budgets. A replica holds at most four
 active comparisons or cached results. Each result allows 250,000 changes,
 16 MiB of encoded data, 64 KiB per row and two 32-bit offsets per change.
 
 Use GET with `id` for progress or add a zero-based `page` and optional
-`filter` (`Added`, `Removed` or `Modified`) for 25 changes. The browser
-polls only while the POST is running. Status, pages and DELETE recheck
-compute and repository access. They perform no additional table object
-reads or writes. DELETE cancels the request or releases its result. The
-owner drops pages after five minutes, on restart or at shutdown.
+`filter` (`Added`, `Removed` or `Modified`) for 25 changes. For foreground
+jobs the browser polls while the POST is running. Status, pages and DELETE
+recheck compute and repository access. They perform no additional table object
+reads or writes. DELETE cancels the request or releases its result. Foreground
+results and in-memory indexes expire after five minutes or a restart.
+
+Set `background: true` in the comparison POST body to retain the result.
+The server returns HTTP 202 with the private run ID after admission.
+Poll the comparison URL with `id=<request_id>&run=<run_id>`. Use the same
+pair for pagination. A completed run returns counts. The UI retries a lost
+status read twice with the same IDs. An interrupted run needs explicit
+resubmission with a new UUID and the original inputs. DELETE cancels on
+the executing replica or closes a cached index. Remove the private history
+entry to discard a saved result.
+A cold reopen reads retained blocks once to rebuild the index. Cached pages
+still require a current receipt. An expired grant or deleted run denies access.
+
+Add `download=true` for all changes as newline-delimited JSON. Each line is
+`[kind, key_values, [[field_id, before, after], ...]]`. Kinds 0, 1 and 2
+mean added, removed and modified. Keys follow the submitted field order.
+The UI checks the media type, final newline and total change count before
+saving. No export request reruns a scan.
 
 ### Background requests and retention
 
-Append `?background=true` to the same POST. HTTP 202 returns `{"id":"…"}`
+Append `?background=true` to the SQL query POST. HTTP 202 returns `{"id":"…"}`
 once the Repository Cell commits a run ID and Git binding together.
 Accepted work continues after the HTTP client leaves.
+
+If the admission response is lost, the browser looks up the request UUID
+in private history up to three times. These metadata reads omit statements
+and do not read table objects or submit more work. They apply to both
+background SQL and row comparisons.
 
 Use the same
 UUIDv7 and body to retry a lost acknowledgement. A changed statement, actor,
@@ -120,8 +142,8 @@ mode or repository generation conflicts. A retry can return an ID whose
 result has already rotated out. Start a new request for a fresh execution.
 
 - GET `/api/repos/{owner}/{name}/tables/queries` lists the caller's runs,
-  newest first, inside the repository's 24-entry window. Active attempts
-  survive rollover. The response includes statement digests, timestamps,
+  newest first, inside a 24-entry window per account and repository.
+  Active attempts and up to six favorites survive rollover. The response includes statement digests, timestamps,
   execution status and successful input profiles. SQL text stays out of
   the default response. Distributed checkpoints can contain the original request.
 - POST with `recover=true` to retain the original SQL, including literals,
@@ -136,23 +158,32 @@ result has already rotated out. Start a new request for a fresh execution.
   stream with the original commit and input headers. Both reads recheck
   compute and repository access. An inaccessible or rotated result returns
   404 to an otherwise authorized reader. Removing compute blocks both reads.
-- Results over 64 KiB get status `result_too_large` with the measured size.
+- Background queries retain up to 4 MiB of Arrow IPC. Use PUT on the history
+  URL with `?result=<id>&favorite=true` or `false` to change a favorite.
+  DELETE with `?result=<id>` removes one finished run and its stored data.
   Foreground output stays ephemeral. An admission evicts the oldest inactive
-  entry and deletes its result atomically when full. Idle repositories keep
+  non-favorite entry and deletes its result atomically when full. Idle repositories keep
   these records indefinitely. This window cannot serve as a compliance log.
 - A lost local attempt becomes interrupted after its lease. Once a distributed
   plan is registered, a replacement coordinator can finish under a new lease
   and publish to the original ID. The receipt outlives the 15-minute retry
   window by one lease for recovery. Shutdown can cancel a running attempt.
 
-For a single local query, admission and completion still use two Cell mutations.
-Each touches one metadata page. Completion adds at most one encoded result
-document. The per-repository live result budget is 1.5 MiB raw or about 2 MiB
-base64 plus a metadata document bounded by 128 KiB. Recovery adds one
-document per opted-in run, up to 64 KiB encoded or 1.5 MiB per repository.
-It is written on admission and deleted with the receipt. A statement list
-reads one extra Cell document per matching recoverable run, at most 24.
-Ordinary lists and result downloads do not load these documents.
+Admission and completion use two Cell mutations. Each touches the private
+metadata page. One run-to-owner record supports lease recovery. The first
+write splits any shared history into private pages without changing run IDs.
+Statement recovery stores a separate document per opted-in run (up to
+64 KiB each). Only explicit statement lists read these, at most 24 per call.
+
+Results up to 72 KiB fit one document. Larger results use 72 KiB blocks,
+eight per staging command or read. A 4 MiB SQL result needs eight staging
+commands and 57 blocks. A 16 MiB comparison needs 29 commands and 228
+blocks. Only the current lease can stage. Completion publishes the receipt
+after all blocks arrive. Rollover and deletion remove the blocks in the
+receipt transaction. Interrupted attempts can retain unpublished blocks
+until deletion or rollover. Budget at most 384 MiB raw result data per
+account and repository if every entry holds a maximum comparison, about
+512 MiB base64 before journal, backup and replica overhead.
 
 The worker traces output positions through the validated DataFusion plan
 before sum widening. Arrow schema metadata `crab.lineage` lists direct
@@ -161,10 +192,7 @@ joins, grouping and sorting. A literal or row count has no direct column.
 Omit the graph if unresolved or larger than 32 KiB. Metadata counts against
 the existing Arrow result limits.
 
-This excludes Cell
-replication, journal and backup overhead. Opening history makes one HTTP
-request and reads no table files. An explicit result download reads one
-result document. There is no idle polling, table LIST, HEAD or GET for
+Opening history makes one HTTP request and reads no table files. There is no idle polling, table LIST, HEAD or GET for
 history or result reads. Object storage costs for Cell persistence depend
 on the deployment and compaction schedule.
 
@@ -387,7 +415,7 @@ while the operation is outstanding. No timer runs when the node is idle.
 History and saved result requests use the 32-slot catalog admission
 limit. They wait up to two seconds for a general read permit, held through
 response delivery. A poll reads up to 24 receipts. A download reads one
-retained result of at most 64 KiB. Neither requires a scan worker or bulk
+retained result of at most 4 MiB for SQL or 16 MiB for a comparison. Neither requires a scan worker or bulk
 read permit, so scans can occupy every bulk slot while polling continues.
 Compute grants and repository ownership are rechecked before delivery.
 
@@ -967,6 +995,9 @@ cargo test --locked -p crab-server --lib \
 
 The original loopback RustFS run passed both failures in 292.5 seconds.
 The batched admission build repeated both in 355.32 seconds in isolation.
+The [RustFS workflow](../../../.github/workflows/architecture.yml) now runs
+the test alongside the release checks. A local rerun with two Crab Server
+processes passed in 269.15 seconds including both fixed waits.
 An earlier attempt alongside a storage benchmark timed out creating the
 namespace, before fault injection. Failure recovery under simultaneous
 storage saturation remains unqualified.

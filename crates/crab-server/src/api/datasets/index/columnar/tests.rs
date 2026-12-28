@@ -2,6 +2,22 @@ use super::*;
 use arrow_array::{ArrayRef, Int64Array};
 
 #[test]
+fn columnar_profiles_only_label_ids_with_a_consistent_mapping() {
+    let class = |names: [&str; 2]| Stats {
+        rows: 1,
+        class_names: BTreeMap::from([("label".into(), names.map(String::from).to_vec())]),
+        ..Stats::default()
+    };
+    let mut merged = Stats::default();
+    merged.merge(class(["a", "b"])).unwrap();
+    merged.merge(class(["a", "b"])).unwrap();
+    assert_eq!(merged.class_names["label"], ["a", "b"]);
+    merged.merge(class(["b", "a"])).unwrap();
+    merged.merge(class(["a", "b"])).unwrap();
+    assert!(merged.class_names.is_empty());
+}
+
+#[test]
 fn explicit_nulls_and_missing_fields_merge_without_partial_frequency_tables() {
     let mut stats = Stats::default();
     let first = RecordBatch::try_from_iter(vec![(

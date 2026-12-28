@@ -42,6 +42,9 @@ on:
       - "crates/**"
       - "packages/ui/src/lib/contracts.ts"
       - "packages/ui/scripts/contracts.mjs"
+      - "packages/ui/tests/qualification/package-*.mjs"
+      - "crab/scripts/e2e/qualify_registry_storage.py"
+      - "crab/scripts/e2e/run_concurrent_push_smoke.py"
       - "packages/ui/package.json"
   pull_request:
     paths:
@@ -83,6 +86,9 @@ on:
       - "crates/**"
       - "packages/ui/src/lib/contracts.ts"
       - "packages/ui/scripts/contracts.mjs"
+      - "packages/ui/tests/qualification/package-*.mjs"
+      - "crab/scripts/e2e/qualify_registry_storage.py"
+      - "crab/scripts/e2e/run_concurrent_push_smoke.py"
       - "packages/ui/package.json"
   workflow_dispatch:
     inputs:
@@ -230,6 +236,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Include the PR merge commit's base parent for registry cutovers.
+          fetch-depth: 2
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -295,6 +304,61 @@ jobs:
           done
           docker logs cell-runtime-rustfs >&2 || true
           exit 1
+
+      - name: Qualify package clients and registry recovery
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/package-clients"
+          python3 -m venv "$tools"
+          "$tools/bin/pip" install --no-cache-dir twine==6.2.0
+          curl -fsSL --retry 3 https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz -o "$tools/oras.tar.gz"
+          echo "6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64  $tools/oras.tar.gz" | sha256sum --check
+          tar -xzf "$tools/oras.tar.gz" -C "$tools/bin" oras
+          spec=a139cc423184af6078077b9b7ee336eddbd03f8f # distribution-spec v1.1.1
+          git clone --quiet --depth 1 --branch v1.1.1 https://github.com/opencontainers/distribution-spec "$tools/oci"
+          test "$(git -C "$tools/oci" rev-parse HEAD)" = "$spec"
+          (cd "$tools/oci/conformance" && go test -mod=readonly -c -o "$tools/bin/conformance.test")
+          export PATH="$tools/bin:$PATH"
+          if ! command -v bundle >/dev/null; then
+            gem install --no-document --install-dir "$tools/gems" --bindir "$tools/bin" bundler -v 2.5.23
+            GEM_PATH="$tools/gems:$(gem env gempath)"
+            export GEM_PATH
+          fi
+          evidence="$RUNNER_TEMP/crab-registry.log"
+          {
+            git rev-parse HEAD
+            node --version
+            npm --version
+            docker --version
+            docker buildx version
+            helm version --short
+            oras version
+            echo "OCI distribution-spec $spec"
+            twine --version
+            python3 -m pip --version
+            cargo --version
+            mvn --version
+            gradle --version
+            dotnet --version
+            gem --version
+            bundle --version
+          } | tee "$evidence"
+          for test in \
+            packages::protocols::tests::embedded_registry_browser_round_trip \
+            packages::oci::tests::live_docker_login_push_pull_end_to_end \
+            server::peer_e2e_tests::package_registry::rustfs_registry_handoff_preserves_bytes_and_authorization \
+            packages::protocols::tests::registry_concurrent_publishes_and_reads_preserve_bytes_and_request_budgets
+          do
+            result="$RUNNER_TEMP/registry-result.log"
+            cargo test -p crab-server --locked --lib "$test" -- --exact --ignored --nocapture 2>&1 | tee "$result" | tee -a "$evidence"
+            grep -q 'test result: ok. 1 passed; 0 failed;' "$result"
+          done
+
+          binary=$(cargo test -p crab-server --locked --lib --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "crab_server" and .executable != null) | .executable')
+          test -x "$binary"
+          python3 -B crab/scripts/e2e/qualify_registry_storage.py "$binary" 2>&1 | tee -a "$evidence"
+          echo "REGISTRY_TEST_BINARY=$binary" >> "$GITHUB_ENV"
 
       - name: Verify native recovery, credential revocation, and protected merges
         run: |
@@ -395,6 +459,12 @@ jobs:
             -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
           grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
           cargo test -p crab-server --locked --lib \
+            server::peer_e2e_tests::iceberg::rustfs_iceberg_query_coordinator_loss \
+            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
+          cargo test -p crab-server --locked --lib \
+            server::peer_e2e_tests::iceberg::rustfs_iceberg_mixed_compaction_failover \
+            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
+          cargo test -p crab-server --locked --lib \
             iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access \
             -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
           cargo test -p crab-server --locked --lib \
@@ -412,7 +482,7 @@ jobs:
           CRAB_HTTP_CELL_TEST_BUCKET="$versioned_bucket" cargo test -p crab-server --locked --lib \
             iceberg::tests::preview::index::versioned_rustfs_rechecks_both_objects_before_reusing_a_projection \
             -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          test "$(grep -Ec '^test result: ok[.] 1 passed; 0 failed;' "$evidence")" -eq 5
+          test "$(grep -Ec '^test result: ok[.] 1 passed; 0 failed;' "$evidence")" -eq 7
 
       - name: Verify pinned Hugging Face clients through two replicas and TLS
         env:
@@ -466,6 +536,9 @@ jobs:
             grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
           }
 
+          RUST_MIN_STACK=8388608 PATH="$apps/bin:$PATH" run_hub_test \
+            "${RUNNER_TEMP}/crab-huggingface-stock-dataset.log" \
+            huggingface::tests::hub_clients::stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commit
           PATH="$apps/bin:$PATH" run_hub_test \
             "${RUNNER_TEMP}/crab-huggingface-stock-copy.log" \
             huggingface::tests::hub_clients::hub_clients_upload_download_and_deduplicate_through_crab
@@ -504,6 +577,42 @@ jobs:
           python3 crates/crab-server/tests/qualify_cellar_process.py \
             --binary "$CARGO_TARGET_DIR/debug/crab-server" \
             --artifacts "${RUNNER_TEMP}/crab-cellar-process-proof"
+
+      # Run last because the base build replaces the server in the shared target.
+      - name: Verify registry upgrade and rollback against the PR base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          AWS_ALLOW_HTTP: "true"
+          AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+        run: |
+          set -euo pipefail
+          git cat-file -e "$BASE_SHA^{commit}"
+          if git diff --quiet "$BASE_SHA" HEAD -- \
+            crates/crab-server/src/packages/ crates/crab-server/src/api/packages.rs \
+            'crates/crab-server/src/cells/package_registry*' \
+            crates/crab-server/src/server/peer_e2e_tests/package_registry.rs; then
+            exit 0
+          fi
+          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          export CRAB_HTTP_CELL_TEST_BINARY="$RUNNER_TEMP/registry-candidate"
+          export CRAB_HTTP_CELL_TEST_PREVIOUS_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
+          cp "$CARGO_TARGET_DIR/debug/crab-server" "$CRAB_HTTP_CELL_TEST_BINARY"
+          git worktree add --detach "$RUNNER_TEMP/registry-base" "$BASE_SHA"
+          (
+            cd "$RUNNER_TEMP/registry-base"
+            npm ci --prefix packages/ui
+            npm run build --prefix packages/ui
+            cargo build -j 1 -p crab-server --locked --bin crab-server
+          )
+          evidence="$RUNNER_TEMP/crab-registry.log"
+          printf 'Registry base %s and candidate %s\n' "$BASE_SHA" "$GITHUB_SHA" | tee -a "$evidence"
+          sha256sum "$CRAB_HTTP_CELL_TEST_PREVIOUS_BINARY" "$CRAB_HTTP_CELL_TEST_BINARY" | tee -a "$evidence"
+          "$REGISTRY_TEST_BINARY" --exact --ignored --nocapture \
+            server::peer_e2e_tests::package_registry::rustfs_coordinated_registry_upgrade_and_rollback \
+            2>&1 | tee "$RUNNER_TEMP/cutover.log" | tee -a "$evidence"
+          grep -q 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cutover.log"
+
       - name: Retain RustFS storage timing
         if: always()
         run: |
@@ -539,6 +648,7 @@ jobs:
             ${{ runner.temp }}/crab-huggingface-*.log
             ${{ runner.temp }}/crab-rustfs-storage-timing.jsonl
             ${{ runner.temp }}/crab-iceberg.log
+            ${{ runner.temp }}/crab-registry.log
           if-no-files-found: warn
 
   binary-contracts:

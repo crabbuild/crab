@@ -2,14 +2,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CLASS, ConfigureRegistry, ConfigureRegistryInput, RegistryVisibility,
+    CLASS, ConfigureRegistry, ConfigureRegistryInput, ListSummariesInput, RegistryVisibility,
     artifacts::{
         GetPackageDetail, GetPackageDetailInput, GetPackageUsage, ListPackageFiles,
-        ListPackageFilesInput, ListPackageNames, ListPackageSummaries, ListPackageSummariesInput,
-        ListPackageTags, ListPackageTagsInput, ListPackageVersions, ListPackageVersionsInput,
-        ListRegistryVersions, ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput,
-        ListVersionSummaries, ListVersionSummariesInput, PackageVersionActionInput,
-        PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
+        ListPackageFilesInput, ListPackageNames, ListPackageSummaries, ListPackageTags,
+        ListPackageTagsInput, ListPackageVersions, ListPackageVersionsInput, ListRegistryVersions,
+        ListRegistryVersionsInput, ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
+        ListVersionSummariesInput, PackageVersionActionInput, PublishPackageAsset,
+        PublishPackageAssetInput, PublishPackageOutcome, ResolvePackageAsset,
         ResolvePackageAssetInput, SetPackageTag, SetPackageTagInput, SetPackageYank,
         SetPackageYankInput, SetPackageYankOutcome, SoftDeletePackageVersion,
     },
@@ -18,10 +18,9 @@ use super::{
     },
     manifests::{
         ChildKind, DeleteManifestOrTag, DeleteManifestOrTagInput, DeleteOutcome, GetImageUsage,
-        ListImageSummaries, ListImageSummariesInput, ManifestEdgeInput, PutManifest,
-        PutManifestInput, PutManifestOutcome, ResolveManifest, ResolveManifestInput,
-        RestoreManifest, RestoreManifestInput, RestoreOutcome, SetAliasOutcome, SetTagAlias,
-        SetTagAliasInput,
+        ListImageSummaries, ManifestEdgeInput, PutManifest, PutManifestInput, PutManifestOutcome,
+        ResolveManifest, ResolveManifestInput, RestoreManifest, RestoreManifestInput,
+        RestoreOutcome, SetAliasOutcome, SetTagAlias, SetTagAliasInput,
     },
     tokens::{
         CreateToken, CreateTokenInput, RevokeToken, RevokeTokenInput, TokenScope, VerifyToken,
@@ -70,6 +69,9 @@ impl Mutation for ExpireUpload {
 pub(super) enum StateIndexProbe {
     /// Leaves the registry as one created before the index.
     Drop,
+    /// Simulates an existing registry before cursor and recovery support.
+    DropRegistryAdditions,
+    RegistryAdditions,
     /// Plans a join from tags to live versions.
     PlanTagJoin,
 }
@@ -92,6 +94,26 @@ impl Mutation for InspectStateIndex {
                 context.install_schema("DROP INDEX pkg_versions_state;")?;
                 Vec::new()
             }
+            StateIndexProbe::DropRegistryAdditions => {
+                context.install_schema(
+                    "DROP INDEX registry_tokens_by_creation;
+                    DROP INDEX pkg_versions_deleted;
+                    DROP INDEX oci_manifests_deleted;
+                    DROP TABLE pkg_restores;",
+                )?;
+                Vec::new()
+            }
+            StateIndexProbe::RegistryAdditions => context
+                .query(
+                    "SELECT name FROM sqlite_master WHERE name IN (
+                    'registry_tokens_by_creation', 'pkg_versions_deleted',
+                    'oci_manifests_deleted', 'pkg_restores') ORDER BY name",
+                    &[],
+                )?
+                .rows
+                .iter()
+                .map(|row| super::req_text(&row[0]))
+                .collect::<Result<_>>()?,
             StateIndexProbe::PlanTagJoin => context
                 .query(
                     "EXPLAIN QUERY PLAN
@@ -251,6 +273,8 @@ async fn catalog_two_phase_reservation_retirement_and_reuse() {
             ListOwnerRegistriesInput {
                 owner: "acme".into(),
                 after_slug: None,
+                ecosystem: None,
+                prefix: String::new(),
                 limit: 10,
             },
         )
@@ -398,6 +422,41 @@ async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore()
             .output
             .is_none()
     );
+
+    let original = client
+        .query::<super::tokens::ListTokensV1>(addr, None, ())
+        .await
+        .unwrap()
+        .output;
+    let paged = client
+        .query::<super::tokens::ListTokens>(
+            addr,
+            None,
+            super::tokens::ListTokensInput {
+                before: None,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(original, paged.tokens);
+    assert!(original[0].revoked_at_ms.is_some());
+    let denied = client
+        .command::<CommitDirectBlob>(
+            addr,
+            id(),
+            CommitDirectBlobInput {
+                image: "app".into(),
+                digest: format!("sha256:{}", "ab".repeat(32)),
+                size: 32,
+                locator_id: Uuid::now_v7(),
+                storage_kind: BlobStorageKind::Whole,
+                actor: format!("token:{tok_id}"),
+            },
+        )
+        .await;
+    assert!(matches!(denied, Err(crate::cells::Error::AccessDenied)));
 
     // Upload offset tracking and mismatch rejection.
     let upload_id = Uuid::now_v7();
@@ -994,6 +1053,51 @@ async fn older_registries_gain_the_version_state_index() {
     shutdown(node).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_an_existing_registry_adds_recovery_state_without_republishing() {
+    let original = asset("tool", "1");
+    let (local, node, addr) = registry_with("generic", vec![original.clone()]).await;
+    node.client
+        .command::<InspectStateIndex>(addr, id(), StateIndexProbe::DropRegistryAdditions)
+        .await
+        .unwrap();
+    shutdown(node).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let additions = node
+        .client
+        .command::<InspectStateIndex>(addr, id(), StateIndexProbe::RegistryAdditions)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        additions,
+        [
+            "oci_manifests_deleted",
+            "pkg_restores",
+            "pkg_versions_deleted",
+            "registry_tokens_by_creation"
+        ]
+    );
+    let restored = node
+        .client
+        .query::<ResolvePackageAsset>(
+            addr,
+            None,
+            ResolvePackageAssetInput {
+                package: Some(original.package),
+                version: Some(original.version),
+                filename: Some(original.filename),
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(restored.blob.locator_id, original.locator_id);
+    shutdown(node).await;
+}
+
 /// A yank reason cannot grow a version past what one index page holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn yanking_refuses_a_reason_that_would_overflow_an_index_page() {
@@ -1124,6 +1228,41 @@ async fn soft_delete(node: &runtime::RunningCells, addr: Address, version: &str)
         )
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_versions_page_across_the_last_live_release() {
+    let versions: Vec<_> = (0..55).map(|n| format!("1.0.{n:03}")).collect();
+    let assets = versions.iter().map(|v| asset("crab", v)).collect();
+    let (local, node, addr) = registry_with("generic", assets).await;
+    for version in &versions {
+        soft_delete(&node, addr, version).await;
+    }
+    shutdown(node).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let mut before = None;
+    let mut listed = Vec::new();
+    loop {
+        let page = node
+            .client
+            .query::<super::deleted::ListDeleted>(addr, None, before)
+            .await
+            .unwrap()
+            .output;
+        let last = page.items.last().unwrap();
+        before = Some((
+            last.deleted_at_ms as i64,
+            last.package.clone(),
+            last.version.clone(),
+        ));
+        listed.extend(page.items.into_iter().map(|item| item.version));
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(listed, versions.into_iter().rev().collect::<Vec<_>>());
+    shutdown(node).await;
 }
 
 /// The package page lists every version, newest first and deleted ones
@@ -1370,7 +1509,8 @@ async fn package_reads_cover_every_package_past_one_page() {
             .query::<ListPackageSummaries>(
                 addr,
                 None,
-                ListPackageSummariesInput {
+                ListSummariesInput {
+                    after: None,
                     name_contains: String::new(),
                     skip: listed.len() as u64,
                     limit: 100,
@@ -1412,7 +1552,7 @@ async fn package_reads_cover_every_package_past_one_page() {
             usage.package_count,
             usage.asset_count
         ),
-        (names.clone(), 501, names, 501, 501)
+        (names.clone(), Some(501), names, 501, 501)
     );
     shutdown(node).await;
 }
@@ -1434,7 +1574,8 @@ async fn package_search_ignores_case_in_names_and_display_names() {
         .query::<ListPackageSummaries>(
             addr,
             None,
-            ListPackageSummariesInput {
+            ListSummariesInput {
+                after: None,
                 name_contains: "SERDE".into(),
                 skip: 0,
                 limit: 10,
@@ -1446,7 +1587,7 @@ async fn package_search_ignores_case_in_names_and_display_names() {
     let found: Vec<String> = page.packages.into_iter().map(|s| s.package).collect();
     assert_eq!(
         (found, page.total),
-        (vec!["extra".into(), "serde-lite".into()], 2)
+        (vec!["extra".into(), "serde-lite".into()], Some(2))
     );
     shutdown(node).await;
 }
@@ -1633,7 +1774,8 @@ async fn image_reads_cover_every_image_past_one_page() {
     for name in &names {
         push_image(&node, addr, name, None, &config, 10).await;
     }
-    let page = |name_contains: &str, skip: usize| ListImageSummariesInput {
+    let page = |name_contains: &str, skip: usize| ListSummariesInput {
+        after: None,
         name_contains: name_contains.into(),
         skip: skip as u64,
         limit: 100,
@@ -1672,7 +1814,7 @@ async fn image_reads_cover_every_image_past_one_page() {
             (searched.summaries.len(), searched.total),
             (usage.image_count, usage.total_size_bytes)
         ),
-        (names, 501, (10, 10), (501, 5010))
+        (names, Some(501), (10, Some(10)), (501, 5010))
     );
     shutdown(node).await;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChartNoAxesColumnIcon, PlayIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { FieldSelect } from "@/components/ui/field-select";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { sqlIdentifier } from "./files/previews/data/query";
 import {
@@ -139,23 +140,21 @@ export default function ColumnProfile(
         </h3>
         {fields.length > 0 && (
           <>
-            <select
-              className="h-9 min-w-0 rounded-md border bg-background px-2 text-sm max-sm:flex-[1_1_9rem] sm:max-w-xs"
-              aria-label="Column to profile"
+            <FieldSelect
+              className="max-sm:flex-[1_1_9rem] sm:max-w-xs"
+              label="Column to profile"
               value={field}
-              onChange={(e) => {
+              onValueChange={(value) => {
                 cancel();
-                setField(e.target.value);
+                setField(value);
                 setQuality(undefined);
                 setError("");
               }}
-            >
-              {fields.map((f) => (
-                <option key={f.name} value={f.name}>
-                  {f.name} · {f.type}
-                </option>
-              ))}
-            </select>
+              options={fields.map((f) => ({
+                value: f.name,
+                label: f.name + " · " + f.type,
+              }))}
+            />
             {status ? (
               <Button variant="outline" onClick={cancel}>
                 Cancel

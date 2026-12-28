@@ -28,6 +28,11 @@ const libraries = [
     browser: "datasets",
   },
   {
+    name: "Dataset Viewer API",
+    package: "",
+    example: "",
+  },
+  {
     name: "pandas",
     package: "pandas",
     example: 'frame = data.with_format("pandas")[:1000]',
@@ -173,10 +178,41 @@ function snippet(
   ].join("\n");
 }
 
+function viewerExample({ repo, rev, config, split }: Selection, hub: string) {
+  const url = new URL(hub.replace(/\/$/, "") + "/first-rows");
+  url.search = new URLSearchParams({
+    dataset: repo.owner + "/" + repo.name,
+    config,
+    split,
+    revision: rev,
+  }).toString();
+  return [
+    "import json",
+    ...(repo.visibility === "private" ? ["import os"] : []),
+    "from urllib.request import Request, urlopen",
+    "",
+    "request = Request(" + JSON.stringify(url.href) + ")",
+    ...(repo.visibility === "private"
+      ? [
+          'request.add_header("Authorization", "Bearer " + os.environ["HF_TOKEN"])',
+        ]
+      : []),
+    "with urlopen(request, timeout=30) as response:",
+    '    print("Commit", response.headers["X-Crab-Commit"])',
+    "    preview = json.load(response)",
+    'for item in preview["rows"]:',
+    '    print(item["row"])',
+  ].join("\n");
+}
+
 export function UseDatasetWith({
+  readme,
   onOpenExample,
   ...selection
-}: Selection & { onOpenExample: (file: ProjectFile) => void }) {
+}: Selection & {
+  readme: boolean;
+  onOpenExample: (file: ProjectFile) => void;
+}) {
   const [library, setLibrary] = useState<Library | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
@@ -184,7 +220,9 @@ export function UseDatasetWith({
     library && "browser" in library ? browserExamples[library.browser] : null;
   const openingExample = useRef(false);
   const { repo, rev, config, split, hub } = selection;
-  const hubClient = library?.name === "Hugging Face Datasets" && hub;
+  const viewer = library?.name === "Dataset Viewer API";
+  const hubClient =
+    (viewer || (readme && library?.name === "Hugging Face Datasets")) && hub;
   const source = new URL(endpoint(repo, "datasets"), window.location.origin);
   source.search = "";
   const privateRepo = repo.visibility === "private";
@@ -201,26 +239,28 @@ export function UseDatasetWith({
   );
   const page = files.data;
   const invalid = page && (page.commit !== rev || !page.files.length);
-  const code =
-    hubClient && !insecure
-      ? [
-          "import os",
-          `os.environ["HF_ENDPOINT"] = ${JSON.stringify(hub)}`,
-          "from datasets import load_dataset",
-          "",
-          "data = load_dataset(",
-          `    ${JSON.stringify(repo.owner + "/" + repo.name)}, name=${JSON.stringify(config)},`,
-          `    revision=${JSON.stringify(rev)}, split=${JSON.stringify(split)},`,
-          privateRepo
-            ? '    token=os.environ["HF_TOKEN"], streaming=True,'
-            : "    token=False, streaming=True,",
-          ")",
-          "for row in data.take(5):",
-          "    print(row)",
-        ].join("\n")
-      : library && page && !invalid && !insecure
-        ? snippet(selection, library, source, page)
-        : "";
+  let code = "";
+  if (!insecure && hubClient && viewer) {
+    code = viewerExample(selection, hubClient);
+  } else if (!insecure && hubClient) {
+    code = [
+      "import os",
+      `os.environ["HF_ENDPOINT"] = ${JSON.stringify(hub)}`,
+      "from datasets import load_dataset",
+      "",
+      "data = load_dataset(",
+      `    ${JSON.stringify(repo.owner + "/" + repo.name)}, name=${JSON.stringify(config)},`,
+      `    revision=${JSON.stringify(rev)}, split=${JSON.stringify(split)},`,
+      privateRepo
+        ? '    token=os.environ["HF_TOKEN"], streaming=True,'
+        : "    token=False, streaming=True,",
+      ")",
+      "for row in data.take(5):",
+      "    print(row)",
+    ].join("\n");
+  } else if (!insecure && library && page && !invalid) {
+    code = snippet(selection, library, source, page);
+  }
   return (
     <>
       <DropdownMenu modal={false}>
@@ -236,17 +276,19 @@ export function UseDatasetWith({
             if (library) event.preventDefault();
           }}
         >
-          {libraries.map((item) => (
-            <DropdownMenuItem
-              key={item.name}
-              onSelect={() => {
-                setCopyStatus("");
-                setLibrary(item);
-              }}
-            >
-              {item.name}
-            </DropdownMenuItem>
-          ))}
+          {libraries
+            .filter((item) => hub || item.name !== "Dataset Viewer API")
+            .map((item) => (
+              <DropdownMenuItem
+                key={item.name}
+                onSelect={() => {
+                  setCopyStatus("");
+                  setLibrary(item);
+                }}
+              >
+                {item.name}
+              </DropdownMenuItem>
+            ))}
         </DropdownMenuContent>
       </DropdownMenu>
       <Dialog
@@ -266,11 +308,22 @@ export function UseDatasetWith({
             <DialogDescription>
               {hubClient ? (
                 <>
-                  Install <code>datasets</code> and run in a fresh Python
-                  process.{" "}
+                  {viewer ? (
+                    <>
+                      Preview {config} / {split} at commit {rev.slice(0, 10)}{" "}
+                      using Python’s standard library. The preview may truncate
+                      large values. If preparation is pending, retry after the
+                      split is ready.{" "}
+                    </>
+                  ) : (
+                    <>
+                      Install <code>datasets</code> and run in a fresh Python
+                      process. Streams the selected split at commit{" "}
+                      {rev.slice(0, 10)}.{" "}
+                    </>
+                  )}
                   {privateRepo &&
-                    "Set HF_TOKEN to a Crab personal access token with repo scope. "}
-                  Streams the selected split at commit {rev.slice(0, 10)}.
+                    "Set HF_TOKEN to a Crab personal access token with repo scope."}
                 </>
               ) : (
                 <>

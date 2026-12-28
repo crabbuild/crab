@@ -7,7 +7,10 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Disclosure } from "@/components/ui/collapsible";
+import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
 import { CopyButton } from "@/features/packages/copy-button";
@@ -67,6 +70,7 @@ export function CommitFile({
   tab,
   inputs,
   dashboard = false,
+  checks,
 }: {
   repo: Repository;
   branch: string;
@@ -74,6 +78,7 @@ export function CommitFile({
   tab: Draft;
   inputs: Source[];
   dashboard?: boolean;
+  checks?: { oid?: string };
 }) {
   const commands = useFileCommands();
   const capture = useRequestLifetime({ route: true });
@@ -82,9 +87,11 @@ export function CommitFile({
     sql: string;
     file: string;
   }>();
-  const file = dashboard
-    ? `queries/${tab.name.trim()}.dashboard.json`
-    : `queries/${tab.name.trim().replace(/\.sql$/i, "")}.sql`;
+  const file = checks
+    ? `queries/${tab.name}.checks.json`
+    : dashboard
+      ? `queries/${tab.name.trim()}.dashboard.json`
+      : `queries/${tab.name.trim().replace(/\.sql$/i, "")}.sql`;
   if (saved && saved.sql === tab.sql && saved.file === file)
     return (
       <div className="flex items-center gap-2">
@@ -97,7 +104,19 @@ export function CommitFile({
         <CopyButton
           label="Copy shared link"
           size="icon-sm"
-          value={link(repo, saved.commit, inputs, file)}
+          value={
+            checks
+              ? new URL(
+                  repoHref(repo, {
+                    view: "code",
+                    kind: "Blob",
+                    rev: saved.commit,
+                    path: encodePath(file),
+                  }),
+                  window.location.href,
+                ).href
+              : link(repo, saved.commit, inputs, file)
+          }
         />
       </div>
     );
@@ -115,13 +134,14 @@ export function CommitFile({
           const lifetime = capture();
           const result = await commands.text(
             repo,
-            "POST",
+            checks?.oid ? "PATCH" : "POST",
             {
               branch,
               expected_head: commit,
+              expected_blob: checks?.oid,
               path_hex: encodePath(file),
               content: tab.sql,
-              message: `Add ${file}`,
+              message: `${checks?.oid ? "Update" : "Add"} ${file}`,
             },
             lifetime.current,
           );
@@ -129,7 +149,13 @@ export function CommitFile({
             setSaved({ commit: result.commit, sql: tab.sql, file });
         }}
       >
-        {dashboard ? "Commit dashboard" : "Commit new SQL file"}
+        {checks
+          ? checks.oid
+            ? "Commit updated rules"
+            : "Commit new rules"
+          : dashboard
+            ? "Commit dashboard"
+            : "Commit new SQL file"}
       </Button>
       <code className="wrap-anywhere text-muted-foreground">{file}</code>
       {commands.error && <span role="alert">{commands.error}</span>}
@@ -219,7 +245,7 @@ function CreateDashboard(props: Props) {
       </p>
       {props.tabs.map((t) => (
         <div key={t.id} className="flex items-center gap-2">
-          <label className="flex min-w-0 flex-1 items-center gap-2">
+          <Label className="flex min-w-0 flex-1 items-center gap-2">
             <Checkbox
               checked={!!views[t.id]}
               onCheckedChange={(v) =>
@@ -227,22 +253,19 @@ function CreateDashboard(props: Props) {
               }
             />
             <span className="truncate">{t.name || "Untitled"}</span>
-          </label>
+          </Label>
           {views[t.id] && (
-            <select
-              className="h-8 rounded border bg-background px-2"
-              aria-label={"Display " + t.name}
+            <FieldSelect
+              label={"Display " + t.name}
               value={views[t.id]}
-              onChange={(e) =>
+              onValueChange={(value) =>
                 setViews({
                   ...views,
-                  [t.id]: e.target.value === "chart" ? "chart" : "table",
+                  [t.id]: value === "chart" ? "chart" : "table",
                 })
               }
-            >
-              <option value="table">Table</option>
-              <option value="chart">Chart</option>
-            </select>
+              options={{ table: "Table", chart: "Chart" }}
+            />
           )}
         </div>
       ))}
@@ -297,15 +320,18 @@ export function TeamLibrary(props: Props) {
       encodePath(e.path) === e.path_hex,
   );
   return (
-    <details
+    <Disclosure
       className="min-w-0 border-b px-4 py-3 text-xs max-sm:px-2"
-      open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      expanded={open}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary={
+        <>
+          <FolderGit2Icon className="size-4 text-info" /> Team library
+          <span className="max-sm:hidden"> · Queries and dashboards</span>
+        </>
+      }
     >
-      <summary className="cursor-pointer font-medium">
-        <FolderGit2Icon className="mx-1 inline size-4 text-info" /> Team library
-        <span className="max-sm:hidden"> · Queries and dashboards</span>
-      </summary>
       {open && (
         <div className="mt-3 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -455,7 +481,7 @@ export function TeamLibrary(props: Props) {
           )}
         </div>
       )}
-    </details>
+    </Disclosure>
   );
 }
 
@@ -559,14 +585,15 @@ function Dashboard({
                 Edit in tab
               </Button>
             </div>
-            <details className="border-y p-3">
-              <summary className="cursor-pointer text-muted-foreground">
-                View SQL
-              </summary>
+            <Disclosure
+              className="border-y p-3"
+              summaryClassName="text-muted-foreground"
+              summary="View SQL"
+            >
               <pre className="mt-2 whitespace-pre-wrap wrap-anywhere">
                 {panel.sql}
               </pre>
-            </details>
+            </Disclosure>
             {results[i] && <PanelResult panel={panel} result={results[i]} />}
           </section>
         ))}

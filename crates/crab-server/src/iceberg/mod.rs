@@ -14,6 +14,7 @@
 //! receipt. Table storage accepts create-only writes, including multipart.
 //! Snapshot expiration retains immutable files for earlier Git revisions.
 
+mod append;
 pub(crate) mod browser;
 mod commit;
 mod dependencies;
@@ -31,6 +32,7 @@ pub(crate) mod query;
 mod replay;
 pub(crate) mod scan_plan;
 pub(crate) mod scheduler;
+mod search;
 mod snapshot;
 pub(crate) mod tree;
 mod views;
@@ -45,7 +47,7 @@ use axum::{
     Router,
     extract::Request,
     http::Uri,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use bytes::Bytes;
 use crab_remote_git::{
@@ -87,7 +89,7 @@ const MAX_LISTED: usize = 10_000;
 const LIST_PAGE: usize = 1_000;
 
 /// Each branch's commit turn, by repository and branch.
-type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<()>>>;
+type Turns = HashMap<(Uuid, String), Arc<tokio::sync::Mutex<Option<commit::Published>>>>;
 
 /// Catalog state shared by every request.
 pub(crate) struct State {
@@ -95,6 +97,8 @@ pub(crate) struct State {
     /// One catalog commit at a time per branch, so commits to one branch
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
+    append_turns: append::Turns,
+    catalogs: search::Catalogs,
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
     comparisons: query::compare::Registry,
@@ -116,6 +120,8 @@ impl State {
         Self {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
+            append_turns: append::Turns::default(),
+            catalogs: Default::default(),
             batches: Default::default(),
             coordinators: Default::default(),
             comparisons: Default::default(),
@@ -141,7 +147,8 @@ impl State {
         &self,
         repository: Uuid,
         branch: &str,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, CatalogError> {
+        keyed: bool,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Option<commit::Published>>, CatalogError> {
         let turn = {
             let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
             // An entry only this map holds has no commit running or waiting.
@@ -151,6 +158,13 @@ impl State {
         tokio::time::timeout(TURN_WAIT, turn.lock_owned())
             .await
             .map_err(|_| {
+                // A timeout says nothing about a previous attempt with this key.
+                // A 409 would invite a new write before checking its receipt.
+                if keyed {
+                    return CatalogError::Unavailable(
+                        "Branch busy. Retry without changing the request or its ID".into(),
+                    );
+                }
                 CatalogError::CommitFailed(
                     "Other commits kept this branch busy; reload the table and retry".to_owned(),
                 )
@@ -194,6 +208,14 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         .route(
             "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials",
             get(load_credentials),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns",
+            post(append::acquire),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns/{id}",
+            delete(append::release),
         )
         .route("/api/iceberg/v1/{prefix}/tables/rename", post(rename_table))
         .route(

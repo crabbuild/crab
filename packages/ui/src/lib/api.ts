@@ -1,3 +1,4 @@
+import { parseExactJson } from "./exact-json";
 import {
   RequestIdentity,
   RequestSession,
@@ -294,13 +295,26 @@ function withAbort<T>(
   });
 }
 
-export async function request<T>(
+type RequestArgs = [
   url: string,
   signal: AbortSignal,
   repositoryId?: string,
   identity?: string | null,
   session?: RequestSessionOwner | null,
   current?: () => boolean,
+];
+
+export function request<T>(...args: RequestArgs) {
+  return readJson<T>(false, ...args);
+}
+
+export function requestExactIntegers<T>(...args: RequestArgs) {
+  return readJson<T>(true, ...args);
+}
+
+async function readJson<T>(
+  exactIntegers: boolean,
+  ...[url, signal, repositoryId, identity, session, current]: RequestArgs
 ): Promise<{ data: T; timing: Timing }> {
   if (signal.aborted) return Promise.reject(abortReason(signal));
   if ((session && !session.current()) || (current && !current()))
@@ -325,6 +339,7 @@ export async function request<T>(
       ? Symbol()
       : JSON.stringify([
           requestKey(url),
+          exactIntegers,
           requested ?? null,
           identity,
           session?.key,
@@ -357,6 +372,7 @@ export async function request<T>(
         response,
         controller.signal,
         currentOwner,
+        exactIntegers,
       );
       return {
         data: body,
@@ -410,6 +426,7 @@ async function parseResponse<T>(
   response: Response,
   signal?: AbortSignal,
   current?: () => boolean,
+  exactIntegers = false,
 ): Promise<T> {
   const check = () => {
     signal?.throwIfAborted();
@@ -422,8 +439,10 @@ async function parseResponse<T>(
   check();
   let body: unknown;
   try {
-    body = JSON.parse(text);
-  } catch {
+    body =
+      exactIntegers && response.ok ? parseExactJson(text) : JSON.parse(text);
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
     if (!response.ok) {
       const message = text.trim().slice(0, 512);
       throw new RequestFailure(

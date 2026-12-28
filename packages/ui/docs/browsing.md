@@ -265,12 +265,42 @@ with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-list
 
 ## Check Iceberg Tables
 
+**Filter names on this page** narrows the visible catalog. Use **Find tables**
+to search across namespaces at the selected commit. Each **Search** or
+**Continue** makes one request for up to 100 matches. A partial response
+can contain zero matches. **Cancel** preserves earlier results. Narrow the
+search locally or submit a new term for a different result set. Open a
+match and verify the URL uses the displayed commit.
+
+**Connect** offers copyable settings and PyIceberg and PySpark examples.
+Choose **Pin to commit** to keep a branch or tag from moving under a read.
+Selecting a historical snapshot pins it automatically. With the S3 listener
+configured, set your Crab S3 credentials in the client environment. Run the
+example to list namespaces or preview up to ten rows from the selected table.
+The row limit does not cap bytes scanned.
+
+Open **Table maintenance** from the catalog. Verify the target branch,
+next run and recent outcomes. Filter failed runs and copy a run ID for
+investigation. Administrators can schedule compaction and snapshot expiry
+on one branch. Changing an enabled schedule makes it due immediately when
+idle. Clearing both tasks stops future runs. An active run keeps its policy.
+
+Choose **Storage trends** in **History**. Switch between reported size,
+data files and delete files. Missing values should appear as a dash. Open
+a bar to see the pinned snapshot. Changing metrics reads no table rows.
+
 Open **Compare** on a table or choose **Compare** beside an older snapshot
 in **History**. Pick a branch, tag or commit for each side, then optionally
 pick a retained snapshot within that revision. **Copy link** pins both
 commits and any explicit snapshot IDs. Opening a link reads only metadata.
 
 **Schema** matches top-level fields by Iceberg ID, including renamed fields.
+Open **Migration preview** and filter to **Needs review**. Check the SQL
+aliases against the original field names. A dropped ID prevents copying a
+projection even when a new column has the same name. Choose **Copy SQL**
+and **Open target in SQL**. Verify the new tab matches the **To** commit
+and snapshot before pasting and running the query.
+
 **Rows** needs a unique, non-null key. Combine columns if necessary. Matched
 rows show changes in shared columns. Added and removed columns appear in
 the schema diff.
@@ -279,7 +309,20 @@ With compute access, **Rows** defaults to **Server**. **Compare rows**
 starts a foreground scan. Watch row groups and bytes processed, or choose
 **Cancel** to stop. Use the arrows or enter a page number to load 25
 changes at a time. Filter by change type without repeating the scan.
-Server pages expire after five minutes and are released by **New comparison**.
+Foreground pages expire after five minutes. Select **Run in background**
+to retain the comparison. Navigate away, reopen **Saved comparisons** and
+verify the last page and **Download changes** without a second scan.
+The download includes every change, even when a filter is active. Retry a
+truncated download from the same result. After a worker interruption, check
+the pinned versions and ordered key before selecting **Retry comparison**.
+This creates a new run and keeps the interrupted receipt.
+
+In a PR, expand **Iceberg table changes** to check field IDs, renames and
+snapshot totals. Choose **Check impact** to inspect the team library. Choose
+**Quality** to check row count, null rate and non-null uniqueness on a pinned
+target. The [server guide](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+describes Git rules and CI setup. **Schedule checks** prepares rules and a
+cron entry for a [trusted runner](../../../crates/crab-server/docs/checks.md#schedule-a-table-monitor).
 See the [server limits](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench).
 
 **Browser** downloads both snapshots, including deleted records still
@@ -308,7 +351,9 @@ Search **Query history** by SQL, table, run ID, status, commit or snapshot.
 **This commit** limits the list and totals to the displayed Git revision.
 With statement recovery enabled, run SQL, reload and choose **Reopen**.
 Edit the new tab and rerun to see a fresh result. The original tab stays
-intact. SQL literals remain in private history until the receipt rotates.
+intact. SQL literals remain in private history until deletion or rollover.
+Mark a run as a favorite, then filter by **Favorites**. Delete the finished
+run and confirm that a reload no longer offers the result or statement.
 
 Open **Column lineage** on a result to inspect sources. Use **Profile**
 to check a field's completeness and most common values. **Team library**

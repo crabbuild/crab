@@ -760,6 +760,12 @@ impl Scan {
         Ok(scan)
     }
 
+    pub(in crate::iceberg) fn comparison_limit(&self) {
+        // Each side has a separate stream. Keep the request, memory and
+        // spill caps while allowing a longer background scan.
+        self.budget.scan_limit.store(4 << 30, Ordering::Relaxed);
+    }
+
     pub(in crate::iceberg) fn background_limit(&self, count: usize) {
         // At maximum width a 1 TiB projected scan has 64 GiB per slot.
         // Leave room for footers, frame headers and uneven file placement.

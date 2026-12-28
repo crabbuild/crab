@@ -175,6 +175,84 @@ async fn browser_pages_stay_pinned_when_a_namespace_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn catalog_search_reuses_pinned_names_and_scopes_continuations() {
+    use std::sync::Arc;
+
+    use crab_storage::{Store, test_support::CountingObjectStore};
+
+    let store = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::with_ci_key_store("iceberg-find", Store::new(store.clone())).await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    for levels in [vec!["analytics"], vec!["analytics", "archive"]] {
+        let folder = levels.join("%1F");
+        let (status, answer) = call(
+            &h,
+            &key,
+            Method::POST,
+            &namespaces,
+            Some(json!({"namespace": levels})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let tables = format!("{namespaces}/{folder}/tables");
+        let (status, answer) = call(&h, &key, Method::POST, &tables, Some(create("events"))).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    let path = "/api/repos/team/private/tables";
+    let head = h.json(&format!("{path}?rev=dev"), &alice).await;
+    let commit = head["commit"].as_str().unwrap();
+    let search = format!("{path}?rev={commit}&find=EVENT&limit=1");
+    store.reset();
+    let first = h.json(&search, &alice).await;
+    assert_eq!(first["tables"], json!(["analytics.events"]));
+    let repeat = h.json(&search, &alice).await;
+    assert_eq!(repeat, first);
+    // Search indexes Git names. Even a cold index must skip table metadata,
+    // manifests and data files.
+    assert!(
+        store
+            .requests()
+            .iter()
+            .all(|r| !r.location.contains("/tables/"))
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let tables = format!("{namespaces}/analytics/tables");
+    let (status, answer) = call(&h, &key, Method::POST, &tables, Some(create("event_log"))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let last = h.json(&format!("{search}&cursor={cursor}"), &alice).await;
+    assert_eq!(last["tables"], json!(["analytics.archive.events"]));
+    assert!(last["next_cursor"].is_null());
+    let new_head = h.json(&format!("{path}?rev=dev"), &alice).await;
+    let next = new_head["commit"].as_str().unwrap();
+    let latest = h
+        .json(&format!("{path}?rev={next}&find=event"), &alice)
+        .await;
+    assert_eq!(latest["tables"].as_array().unwrap().len(), 3);
+    for params in [
+        format!("rev={commit}&find=log&cursor={cursor}"),
+        format!("rev={next}&find=event&cursor={cursor}"),
+        format!("rev={commit}&find=event&namespace=analytics"),
+        "rev=dev&find=event".into(),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}{path}?{params}", h.origin))
+            .header(reqwest::header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn registration_adopts_only_verified_managed_metadata() {
     let h = Harness::with_ci_key("iceberg").await;
     let alice = h.login().await;
@@ -504,9 +582,144 @@ async fn history(h: &Harness, cookie: &str, branch: &str) -> Vec<String> {
         .collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn timed_out_replays_never_report_a_definite_commit_conflict() {
+    use axum::response::IntoResponse;
+
+    let state = super::State::new(
+        std::path::Path::new("."),
+        &crate::server::capacity::for_test(),
+    );
+    let id = Uuid::now_v7();
+    let branch = "refs/heads/dev";
+    let _active = state.turn(id, branch, true).await.unwrap();
+    let retry = state
+        .turn(id, branch, true)
+        .await
+        .unwrap_err()
+        .into_response();
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry.headers()["retry-after"], "1");
+    let new = state
+        .turn(id, branch, false)
+        .await
+        .unwrap_err()
+        .into_response();
+    assert_eq!(new.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_appends_publish_once_and_later_requests_revalidate_the_snapshot() {
+    use crab_storage::{Store, test_support::CountingObjectStore};
+    use std::sync::Arc;
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::with_ci_key_store("iceberg-queue", Store::new(counter.clone())).await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let prefix = catalog(&h, &s3, &key, "dev").await;
+    let namespaces = format!("{prefix}/namespaces");
+    let tables = format!("{namespaces}/analytics/tables");
+    let path = format!("{tables}/events");
+    let (status, _) = call(
+        &h,
+        &key,
+        Method::POST,
+        &namespaces,
+        Some(json!({"namespace":["analytics"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mut table) = call(&h, &key, Method::POST, &tables, Some(create("events"))).await;
+    assert_eq!(status, StatusCode::OK);
+    table["identifier"] = json!({"namespace":["analytics"],"name":"events"});
+    let first = append(&table, 1, None);
+    upload_manifests(&h, &s3, &key, &first).await;
+    let id = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap()
+        .id;
+    let state = &h.server.iceberg;
+    let branch = "refs/heads/dev";
+    let gate = state.turn(id, branch, false).await.unwrap();
+    // Keep the queue alive for the later request as well.
+    let queue = state.turns.lock().unwrap()[&(id, branch.to_owned())].clone();
+    let baseline = Arc::strong_count(&queue);
+    let release = async {
+        // Queue both signed requests before either can publish.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while Arc::strong_count(&queue) < baseline + 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(gate);
+    };
+    let submit = || call(&h, &key, Method::POST, &path, Some(first.clone()));
+    let (a, b, ()) = tokio::join!(submit(), submit(), release);
+    let (ok, conflict) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(ok.0, StatusCode::OK, "{ok:?}");
+    assert_eq!(conflict.0, StatusCode::CONFLICT, "{conflict:?}");
+    assert!(
+        conflict.1["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Concurrent commit"),
+        "{conflict:?}"
+    );
+    let file = ok.1["metadata-location"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap();
+    let reads = || {
+        counter
+            .requests()
+            .iter()
+            .filter(|r| r.location.ends_with(file))
+            .count()
+    };
+    let before = reads();
+    let (status, _) = submit().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        reads() > before,
+        "a later request must revalidate the current head"
+    );
+    assert_eq!(
+        history(&h, &alice, "dev")
+            .await
+            .iter()
+            .filter(|m| m.starts_with("Append to"))
+            .count(),
+        1
+    );
+    h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn idempotency_replays_the_published_response_after_the_branch_advances() {
-    let h = Harness::with_ci_key("iceberg").await;
+    use crab_storage::{
+        Store,
+        test_support::{CountingObjectStore, ObjectReadKind},
+    };
+    use object_store::ObjectStoreExt;
+    use std::sync::Arc;
+
+    let raw = Arc::new(object_store::memory::InMemory::new());
+    let counter = Arc::new(CountingObjectStore::new(raw.clone()));
+    let h = Harness::with_ci_key_store("iceberg", Store::new(counter.clone())).await;
     let alice = h.login().await;
     let key = create_key(&h, &alice, "write").await;
     let s3 = serve(&h).await;
@@ -532,14 +745,19 @@ async fn idempotency_replays_the_published_response_after_the_branch_advances() 
         (b, a)
     };
     assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    let artifacts = counter
+        .requests()
+        .into_iter()
+        .filter(|r| r.location.contains("/table-catalog-replay/") && r.kind != ObjectReadKind::Head)
+        .collect::<Vec<_>>();
+    // One verified PUT readback and at most one GET by the duplicate request.
+    assert!((1..=2).contains(&artifacts.len()), "{artifacts:?}");
     if concurrent.0.is_success() {
         assert_eq!(first, concurrent);
     } else {
-        assert!(
-            matches!(
-                concurrent.0,
-                StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
-            ),
+        assert_eq!(
+            concurrent.0,
+            StatusCode::SERVICE_UNAVAILABLE,
             "{concurrent:?}"
         );
     }
@@ -556,6 +774,14 @@ async fn idempotency_replays_the_published_response_after_the_branch_advances() 
     assert_eq!(
         text(request(br#"{"namespace":["changed"]}"#)).await.0,
         StatusCode::BAD_REQUEST
+    );
+    // A replacement owner cannot trust a damaged replay file or rebuild
+    // the original mutation against the new head.
+    let path = object_store::path::Path::from(artifacts[0].location.as_str());
+    raw.put(&path, "corrupt".into()).await.unwrap();
+    assert_eq!(
+        text(request(body)).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
     );
     assert_eq!(
         history(&h, &alice, "dev").await[..3],
@@ -997,5 +1223,62 @@ async fn demo(h: Harness) {
             println!("  {message}");
         }
     }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_turns_require_write_access_and_isolate_branches_and_tables() {
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let reader = create_key(&h, &alice, "read").await;
+    let s3 = serve(&h).await;
+    let dev = catalog(&h, &s3, &key, "dev").await;
+    let staging = catalog(&h, &s3, &key, "staging").await;
+    let path = |prefix: &str, table: &str| {
+        format!("{prefix}/namespaces/analytics/tables/{table}/append-turns")
+    };
+    let events = path(&dev, "events");
+    assert_eq!(
+        call(&h, &reader, Method::POST, &events, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, result) = call(&h, &key, Method::POST, &events, None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let id = result["turn"].as_str().unwrap();
+    let release = format!("{events}/{id}");
+    {
+        use std::time::Duration;
+        let blocked = call(&h, &key, Method::POST, &events, None);
+        tokio::pin!(blocked);
+        let verify = async {
+            for other in [path(&staging, "events"), path(&dev, "visits")] {
+                assert_eq!(
+                    call(&h, &key, Method::POST, &other, None).await.0,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    call(&h, &key, Method::DELETE, &format!("{other}/{id}"), None)
+                        .await
+                        .0,
+                    StatusCode::NO_CONTENT
+                );
+            }
+        };
+        tokio::select! {
+            reply = &mut blocked => panic!("another scope released the turn: {reply:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), verify) => result.unwrap(),
+        }
+        assert_eq!(
+            call(&h, &key, Method::DELETE, &release, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, next) = tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(next["turn"], id);
+    }
+    drop(s3);
     h.close().await;
 }

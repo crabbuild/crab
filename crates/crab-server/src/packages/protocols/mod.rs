@@ -28,6 +28,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
+    api::read_admission,
     auth::personal_tokens::Scope as PatScope,
     cells::{
         Address,
@@ -35,13 +36,13 @@ use crate::{
         organization::Role as OrgRole,
         package_registry::RegistryVisibility,
         package_registry::{
-            RegistryRecord,
+            ListSummariesInput, RegistryRecord,
             artifacts::{
                 IndexedFile, IndexedVersion, ListPackageFiles, ListPackageFilesInput,
-                ListPackageNames, ListPackageSummaries, ListPackageSummariesInput,
-                ListRegistryVersions, ListRegistryVersionsInput, MAX_FILE_BYTES, MAX_VERSION_BYTES,
-                PackageSummaryPage, PublishPackageAsset, PublishPackageAssetInput,
-                PublishPackageOutcome, SetPackageYankOutcome,
+                ListPackageNames, ListPackageSummaries, ListRegistryVersions,
+                ListRegistryVersionsInput, MAX_FILE_BYTES, MAX_VERSION_BYTES, PackageSummaryPage,
+                PublishPackageAsset, PublishPackageAssetInput, PublishPackageOutcome,
+                SetPackageYankOutcome,
             },
             blobs::BlobRecord,
             tokens::TokenScope,
@@ -49,8 +50,10 @@ use crate::{
     },
     huggingface::WriteRefusal,
     packages::{
-        PackageError, cell_identity, cells, get_registry_by_id, oci::auth::owner_role,
-        package_storage, parse_token_secret, resolve_registry, verify_registry_token,
+        PackageError, cell_identity, cells,
+        oci::auth::{PublishGrant, owner_role},
+        package_storage, parse_token_secret, registry_for_route, resolve_registry,
+        verify_registry_token,
     },
     server::{Server, http::is_local_host},
 };
@@ -123,8 +126,8 @@ pub(crate) enum ProtocolAction {
     Delete,
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct AuthorizedProtocol {
+    pub grant: PublishGrant,
     pub registry: RegistryRecord,
     pub actor: String,
 }
@@ -226,6 +229,9 @@ impl From<PackageError> for ProtocolError {
             PackageError::Invalid(msg) => Self::bad_request(msg),
             PackageError::NotFound => Self::not_found("package registry or artifact not found"),
             PackageError::Conflict(msg) => Self::conflict(msg),
+            PackageError::Cell(crate::cells::Error::AccessDenied) => {
+                Self::forbidden("registry write access was revoked")
+            }
             PackageError::Unavailable | PackageError::Cell(_) | PackageError::Storage(_) => {
                 Self::unavailable("package registry service temporarily unavailable")
             }
@@ -275,10 +281,10 @@ pub(crate) async fn authorize_protocol(
     action: ProtocolAction,
 ) -> Result<AuthorizedProtocol, ProtocolError> {
     let registry = match resolve_registry(server, owner, registry_slug).await? {
-        Some(route) => get_registry_by_id(server, route.registry_id)
-            .await?
-            .filter(|registry| registry.ecosystem == expected_ecosystem),
-        None => None,
+        Some(route) if route.ecosystem == expected_ecosystem => {
+            registry_for_route(server, &route).await?
+        }
+        _ => None,
     };
     // Unknown registries answer exactly like ones the caller cannot read, so a
     // response never reveals whether a private registry exists.
@@ -291,6 +297,7 @@ pub(crate) async fn authorize_protocol(
                 Ok(AuthorizedProtocol {
                     registry,
                     actor: "anonymous".into(),
+                    grant: PublishGrant::Anonymous,
                 })
             }
             _ => Err(ProtocolError::unauthorized(
@@ -314,6 +321,7 @@ pub(crate) async fn authorize_protocol(
         return Ok(AuthorizedProtocol {
             registry,
             actor: format!("token:{}", verified.token_id),
+            grant: PublishGrant::Registry,
         });
     }
     let Some(principal) = (match &server.auth {
@@ -355,7 +363,11 @@ pub(crate) async fn authorize_protocol(
             "account permissions are insufficient for this organization registry",
         ));
     }
+    let pat = principal
+        .personal_token()
+        .ok_or_else(|| ProtocolError::unauthorized("invalid package credential"))?;
     Ok(AuthorizedProtocol {
+        grant: PublishGrant::Personal(pat.grant_identity().0),
         registry,
         actor: format!("{}:{}", identity.issuer, identity.subject),
     })
@@ -517,35 +529,46 @@ pub(crate) async fn stage_and_commit_asset(
         .await
         .map_err(|err| ProtocolError::from(PackageError::Storage(err)))?;
 
-    let outcome = cells(server)?
-        .command::<PublishPackageAsset>(
-            Address::PackageRegistry(auth.registry.id),
-            cell_identity()?,
-            PublishPackageAssetInput {
-                package: params.package,
-                display_name: params.display_name,
-                version: params.version,
-                summary: params.summary,
-                description: params.description,
-                license: params.license,
-                author: params.author,
-                homepage: params.homepage,
-                metadata_json: params.metadata_json,
-                filename: params.filename,
-                digest: staged.digest.clone(),
-                sha1: (!digests.sha1.is_empty()).then(|| digests.sha1.clone()),
-                sha512_sri: Some(digests.sha512_sri.clone()),
-                md5: Some(digests.md5.clone()),
-                media_type: params.media_type,
-                size: staged.size,
-                locator_id: staged.locator_id,
-                storage_generation: auth.registry.storage_generation,
-                storage_kind: staged.storage_kind,
-                asset_metadata_json: params.asset_metadata_json,
-                tags: params.tags,
-                allow_multi_asset: params.allow_multi_asset,
-                actor: auth.actor.clone(),
-            },
+    let outcome = auth
+        .grant
+        .commit(
+            server,
+            &auth.registry,
+            cells(server)?.command::<PublishPackageAsset>(
+                Address::PackageRegistry(auth.registry.id),
+                cell_identity()?,
+                PublishPackageAssetInput {
+                    package: params.package,
+                    display_name: params.display_name,
+                    version: params.version,
+                    summary: params.summary,
+                    description: params.description,
+                    license: params.license,
+                    author: params.author,
+                    homepage: params.homepage,
+                    metadata_json: params.metadata_json,
+                    filename: params.filename,
+                    digest: staged.digest.clone(),
+                    sha1: (!digests.sha1.is_empty()).then(|| digests.sha1.clone()),
+                    sha512_sri: Some(digests.sha512_sri.clone()),
+                    md5: Some(digests.md5.clone()),
+                    media_type: params.media_type,
+                    size: staged.size,
+                    locator_id: staged.locator_id,
+                    storage_generation: auth.registry.storage_generation,
+                    storage_kind: staged.storage_kind,
+                    asset_metadata_json: params.asset_metadata_json,
+                    tags: params.tags,
+                    allow_multi_asset: params.allow_multi_asset,
+                    actor: auth.actor.clone(),
+                },
+            ),
+            storage.delete_blob_best_effort(
+                auth.registry.id,
+                auth.registry.storage_generation,
+                staged.locator_id,
+                staged.storage_kind,
+            ),
         )
         .await?
         .output;
@@ -667,16 +690,20 @@ pub(crate) async fn matching_packages(
             .query::<ListPackageSummaries>(
                 Address::PackageRegistry(auth.registry.id),
                 None,
-                ListPackageSummariesInput {
+                ListSummariesInput {
+                    // Only the first read pays the protocol's offset and count.
+                    after: found.packages.last().map(|item| item.package.clone()),
                     name_contains: text.to_owned(),
-                    skip: skip.saturating_add(listed as u64),
+                    skip: if listed == 0 { skip } else { 0 },
                     limit: limit - listed,
                 },
             )
             .await?
             .output;
-        found.total = page.total;
-        let exhausted = page.packages.is_empty();
+        if listed == 0 {
+            found.total = page.total;
+        }
+        let exhausted = !page.more || page.packages.is_empty();
         found.packages.extend(page.packages);
         found.packages.truncate(limit);
         if exhausted || found.packages.len() >= limit {
@@ -771,6 +798,11 @@ pub(crate) async fn stream_blob_response(
         set_blob_headers(&mut response, media_type, &blob.digest, blob.size, None)?;
         return Ok(response);
     }
+    // Keep the bulk slot through the last transmitted bytes. The management
+    // middleware releases its permit as soon as the response is constructed.
+    let transfer = read_admission::acquire_registry(server)
+        .await
+        .map_err(|_| ProtocolError::unavailable("package downloads are busy"))?;
     let storage = package_storage(server)?;
     let (total, actual_range, stream) = storage
         .read_blob(
@@ -796,7 +828,7 @@ pub(crate) async fn stream_blob_response(
         total,
         range.map(|_| actual_range),
     )?;
-    Ok(response)
+    Ok(read_admission::retain(response, transfer))
 }
 
 fn parse_single_range(

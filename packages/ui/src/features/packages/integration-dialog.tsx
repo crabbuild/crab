@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  type RegistryVisibility,
   buildEcosystemSnippets,
   buildIntegrationSnippets,
   ecosystemInfo,
@@ -16,7 +17,7 @@ import {
 } from "./api";
 import { CopyButton } from "./copy-button";
 
-function CommandBlock({
+export function CommandBlock({
   title,
   description,
   code,
@@ -36,7 +37,7 @@ function CommandBlock({
         </div>
         <CopyButton value={code} label="Copy" size="xs" />
       </div>
-      <pre className="m-0 overflow-x-auto p-3 font-mono text-xs leading-relaxed text-foreground">
+      <pre className="m-0 overflow-x-auto p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap wrap-anywhere text-foreground">
         <code>{code}</code>
       </pre>
     </div>
@@ -52,6 +53,8 @@ export function IntegrationDialog({
   image,
   reference = "latest",
   packageName,
+  filename,
+  visibility,
   version = "1.0.0",
   helmChart = false,
   onManageTokens,
@@ -64,6 +67,8 @@ export function IntegrationDialog({
   image?: string;
   reference?: string;
   packageName?: string;
+  filename?: string;
+  visibility?: RegistryVisibility;
   version?: string;
   /** Opens on the Helm commands for a chart rather than Docker's. */
   helmChart?: boolean;
@@ -79,12 +84,14 @@ export function IntegrationDialog({
       owner,
       registrySlug,
       packageName,
+      filename,
+      visibility,
       version,
     });
     const firstTab = ecoSnippets.tabs[0]?.key ?? "cli";
     return (
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-2xl">
+        <DialogContent className="max-h-[88vh] grid-cols-1 overflow-y-auto wrap-anywhere sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base">
               <TerminalIcon className="size-4 text-muted-foreground" />
@@ -97,17 +104,14 @@ export function IntegrationDialog({
               <code className="rounded bg-muted px-1 py-0.5 text-xs">
                 {ecoSnippets.endpointUrl}
               </code>
-              . Authenticate with a scoped{" "}
-              <code className="rounded bg-muted px-1 py-0.5 text-xs">
-                crab_pkg_
-              </code>{" "}
-              token (large uploads ≥ 16 MiB use Xet deduplication).
+              . Set <code>CRAB_PKG_TOKEN</code> in your environment. Use a read
+              token to install or a write token to publish.
             </DialogDescription>
           </DialogHeader>
 
           <Tabs defaultValue={firstTab} className="min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <TabsList>
+              <TabsList className="max-w-full flex-wrap group-data-[orientation=horizontal]/tabs:h-auto [&>button]:h-7">
                 {ecoSnippets.tabs.map((tab) => (
                   <TabsTrigger key={tab.key} value={tab.key}>
                     {tab.label}
@@ -162,27 +166,23 @@ export function IntegrationDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent className="max-h-[88vh] grid-cols-1 overflow-y-auto wrap-anywhere sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <TerminalIcon className="size-4 text-muted-foreground" />
             <span>Integrate {snippets.repoPath}</span>
           </DialogTitle>
           <DialogDescription>
-            OCI Distribution v1.1.1 endpoint powered by Xet chunk deduplication.
-            Authenticate with username{" "}
+            OCI registry for images, Helm charts and artifacts. Authenticate
+            with username{" "}
             <code className="rounded bg-muted px-1 py-0.5 text-xs">crab</code>{" "}
-            and a scoped{" "}
-            <code className="rounded bg-muted px-1 py-0.5 text-xs">
-              crab_pkg_
-            </code>{" "}
-            token.
+            and set <code>CRAB_PKG_TOKEN</code> to a scoped token.
           </DialogDescription>
         </DialogHeader>
 
         <Tabs defaultValue={helmChart ? "helm" : "docker"} className="min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <TabsList>
+            <TabsList className="max-w-full flex-wrap group-data-[orientation=horizontal]/tabs:h-auto [&>button]:h-7">
               <TabsTrigger value="docker">Docker CLI</TabsTrigger>
               <TabsTrigger value="helm">Helm</TabsTrigger>
               <TabsTrigger value="gha">GitHub Actions</TabsTrigger>
@@ -212,8 +212,8 @@ export function IntegrationDialog({
               code={snippets.dockerLogin}
             />
             <CommandBlock
-              title="2. Build & Push (Xet CDC automatically deduplicates shared chunks)"
-              description="Push once, or update a base layer to send only changed chunks."
+              title="2. Build & Push"
+              description="Push the image to this registry using a write token."
               code={snippets.dockerBuildPush}
             />
             <CommandBlock title="3. Pull Image" code={snippets.dockerPull} />

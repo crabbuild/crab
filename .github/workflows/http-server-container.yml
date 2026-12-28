@@ -458,7 +458,8 @@ jobs:
           docker run --rm --entrypoint /bin/promtool --workdir /rules \
             --volume "${rules_file}:/rules/billing.rules.yaml:ro" \
             --volume "${PWD}/${chart}/qualification/billing-alerts.test.yaml:/rules/billing-alerts.test.yaml:ro" \
-            "${prometheus_image}" test rules billing-alerts.test.yaml
+            --volume "${PWD}/${chart}/qualification/registry-alerts.test.yaml:/rules/registry-alerts.test.yaml:ro" \
+            "${prometheus_image}" test rules billing-alerts.test.yaml registry-alerts.test.yaml
 
           default_rendered="${RUNNER_TEMP}/crab-server-default.yaml"
           docker run --rm --volume "${PWD}:/src:ro" --workdir /src \

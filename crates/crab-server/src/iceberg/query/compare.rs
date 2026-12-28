@@ -1,4 +1,4 @@
-//! Owner-local, short-lived pages for one foreground comparison.
+//! Owner-local comparison indexes over foreground or retained background results.
 use super::*;
 use crate::iceberg::scan_plan::{DIFF_ROW_BYTES, DIFF_ROWS, InputKind};
 use axum::{extract::Query, http::Method};
@@ -13,6 +13,8 @@ const DIFF_PAGE: usize = 25;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::iceberg) struct Start {
+    #[serde(default)]
+    background: bool,
     request_id: Uuid,
     namespace: Vec<String>,
     table: String,
@@ -28,7 +30,7 @@ struct Version {
     snapshot: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Spec {
     base: String,
     keys: Vec<i32>,
@@ -68,7 +70,7 @@ pub(in crate::iceberg) async fn start(
     };
     let request = Request {
         request_id: start.request_id,
-        background: false,
+        background: start.background,
         rev: start.to.commit,
         inputs: vec![
             source("before", start.from.snapshot),
@@ -100,6 +102,7 @@ pub(super) struct Session {
     owner: String,
     id: Uuid,
     spec: Spec,
+    retained: Option<Uuid>,
     pub(super) stop: CancellationToken,
     stage: AtomicU8,
     bytes: AtomicU64,
@@ -114,6 +117,7 @@ impl Registry {
         owner: String,
         id: Uuid,
         spec: Spec,
+        retained: Option<Uuid>,
     ) -> Result<Arc<Session>, CatalogError> {
         let mut slots = self.0.lock().map_err(|_| busy())?;
         slots.retain(|s| s.strong_count() > 0);
@@ -135,6 +139,7 @@ impl Registry {
             owner,
             id,
             spec,
+            retained,
             stop: server.cancellation.child_token(),
             stage: AtomicU8::new(0),
             bytes: AtomicU64::new(0),
@@ -165,6 +170,7 @@ impl Session {
         request: &Request,
         cancel: &CancellationToken,
         deadline: tokio::time::Instant,
+        lease: Attempt,
     ) -> Result<(String, String, Vec<u8>), CatalogError> {
         self.stage.store(1, Ordering::Relaxed);
         let timeout = || {
@@ -175,7 +181,7 @@ impl Session {
         let base = tokio::select! {
             _ = cancel.cancelled() => Err(busy()),
             _ = tokio::time::sleep_until(deadline) => Err(timeout()),
-            result = Pinned::at(catalog, &self.spec.base, false) => result,
+            result = Pinned::at(catalog, &self.spec.base, request.background) => result,
         };
         let base = match base {
             Ok(base) => base,
@@ -185,6 +191,7 @@ impl Session {
             biased;
             _ = cancel.cancelled() => Err(busy().into()),
             _ = tokio::time::sleep_until(deadline) => Err(timeout().into()),
+            error = scheduler::maintain(catalog,lease,true), if request.background => Err(error.into()),
             error = base.expired() => Err(error.into()),
             error = target.expired() => Err(error.into()),
             output = self.compare(catalog, &base, &target, request) => output,
@@ -216,8 +223,12 @@ impl Session {
             .into());
         }
         let keys = serde_json::to_string(&self.spec.keys).map_err(|_| busy())?;
-        let statement =
-            super::super::tree::canonical(&(keys, ["before", "after"], InputKind::Compare))?;
+        let kind = if request.background {
+            InputKind::BackgroundCompare
+        } else {
+            InputKind::Compare
+        };
+        let statement = super::super::tree::canonical(&(keys, ["before", "after"], kind))?;
         let schemas = [left.schema_bytes()?, right.schema_bytes()?];
         let plans = worker.prepare(&statement, &schemas).await?;
         authorize(catalog).await?;
@@ -225,6 +236,11 @@ impl Session {
             base.scan(left, &plans[0], None).await?,
             target.scan(right, &plans[1], None).await?,
         ];
+        if request.background {
+            for input in &inputs {
+                input.scan.comparison_limit();
+            }
+        }
         self.stage.store(2, Ordering::Relaxed);
         let bytes = worker
             .execute_with_progress(catalog, &mut inputs, Operation::Execute, Some(self))
@@ -358,6 +374,9 @@ pub(in crate::iceberg) struct Selection {
     id: Uuid,
     page: Option<usize>,
     filter: Option<String>,
+    run: Option<Uuid>,
+    #[serde(default)]
+    download: bool,
 }
 
 pub(in crate::iceberg) async fn read(
@@ -375,7 +394,7 @@ pub(in crate::iceberg) async fn read(
     let principal = access::require(&server, &repo, &principal).await?;
     let actor = app::actor(&principal).map_err(super::super::app_failure)?;
     let owner = history::owner(&repo, &actor)?;
-    let session = server
+    let cached = server
         .iceberg
         .comparisons
         .0
@@ -383,16 +402,108 @@ pub(in crate::iceberg) async fn read(
         .map_err(|_| busy())?
         .iter()
         .filter_map(Weak::upgrade)
-        .find(|s| s.id == selection.id && s.owner == owner && !s.stop.is_cancelled())
-        .ok_or_else(|| CatalogError::NotFound("This comparison expired. Run it again.".into()))?;
+        .find(|s| {
+            s.id == selection.id
+                && s.owner == owner
+                && !s.stop.is_cancelled()
+                && (s.retained == selection.run
+                    || (method == Method::DELETE && selection.run.is_none()))
+        });
+    let missing = || CatalogError::NotFound("This comparison expired. Run it again.".into());
+    let session = if let Some(run) = selection.run {
+        // A retained index must never outlive deletion or rollover. Check
+        // the caller's receipt even when the page is already in memory.
+        use crate::cells::repository::iceberg_history::{History, State as RunState};
+        let (runs, ipc) =
+            super::read::<History>(&server, &repo, (owner.clone(), Some(run), false)).await?;
+        let entry = runs
+            .first()
+            .filter(|r| r.request_id == selection.id && r.comparison.is_some())
+            .ok_or_else(missing)?;
+        if method != Method::DELETE && entry.state != RunState::Completed {
+            if entry.state != RunState::Running {
+                let message = match entry.state {
+                    RunState::Cancelled => "Comparison cancelled.",
+                    RunState::Interrupted => {
+                        "Comparison interrupted. Run it again with the same revisions."
+                    }
+                    _ => {
+                        "Comparison failed. Check that keys are unique and non-null and that the inputs fit the scan limits."
+                    }
+                };
+                return Err(CatalogError::BadRequest(message.into()));
+            }
+            if cached.is_none() {
+                return Ok(reply(
+                    json!({"id":selection.id,"stage":"queued","bytes":0,"groups":0}),
+                ));
+            }
+        }
+        match cached {
+            Some(session) => session,
+            None if method == Method::DELETE => return Err(missing()),
+            None => {
+                let (spec, _): (Spec, Request) =
+                    serde_json::from_str(entry.comparison.as_deref().ok_or_else(missing)?)
+                        .map_err(|_| busy())?;
+                let session = server.iceberg.comparisons.register(
+                    &server,
+                    owner.clone(),
+                    selection.id,
+                    spec,
+                    Some(run),
+                )?;
+                let data = history::load(&server, &repo, &owner, entry, ipc).await?;
+                let bytes = entry
+                    .inputs
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
+                    .map(|v| {
+                        v.iter()
+                            .filter_map(|i| i["scan"]["read_bytes"].as_u64())
+                            .sum()
+                    })
+                    .unwrap_or_default();
+                session.bytes.store(bytes, Ordering::Relaxed);
+                let _ = session.clone().publish(&server, data)?;
+                session
+            }
+        }
+    } else {
+        cached.ok_or_else(missing)?
+    };
     if method == Method::DELETE {
         session.stop.cancel();
         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
     }
-    let response = if let Some(index) = selection.page {
+    let response = if selection.download {
+        let pages = session.pages.get().ok_or_else(busy)?;
+        let end = pages
+            .data
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/x-ndjson"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=changes.ndjson",
+                ),
+            ],
+            pages.data[..end].to_vec(),
+        )
+            .into_response()
+    } else if let Some(index) = selection.page {
         let pages = session.pages.get().ok_or_else(busy)?;
         let rows = pages.page(index, selection.filter.as_deref())?;
         reply(json!({"id":session.id,"page":index,"rows":rows}))
+    } else if let Some(pages) = session.pages.get() {
+        let counts = json!({"Added":pages.offsets[0].len(),"Removed":pages.offsets[1].len(),"Modified":pages.offsets[2].len(),"Unchanged":pages.unchanged});
+        reply(
+            json!({"id":session.id,"counts":counts,"bytes":session.bytes.load(Ordering::Relaxed)}),
+        )
     } else {
         let stage = match session.stage.load(Ordering::Relaxed) {
             0 => "queued",

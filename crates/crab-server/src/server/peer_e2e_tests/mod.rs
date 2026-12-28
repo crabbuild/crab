@@ -22,6 +22,7 @@ mod flow_audit;
 mod git_publication;
 mod huggingface;
 mod iceberg;
+mod package_registry;
 mod pending_credentials;
 mod process;
 mod protected_pull;

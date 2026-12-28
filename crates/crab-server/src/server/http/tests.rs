@@ -16,6 +16,29 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn package_protocols_reject_overflow_then_readmit_after_release() {
+    let server = crate::tests::server::fixture_without_cells().await;
+    let slots = Arc::new(Semaphore::new(1));
+    let app = Router::new()
+        .route("/v2/", get(|| async { StatusCode::OK }))
+        .route_layer(middleware::from_fn_with_state(
+            (slots.clone(), server.clone()),
+            admit_protocol,
+        ));
+    let request = || {
+        app.clone()
+            .oneshot(Request::builder().uri("/v2/").body(Body::empty()).unwrap())
+    };
+    let permit = slots.acquire().await.unwrap();
+    let busy = request().await.unwrap();
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(busy.headers()["retry-after"], "1");
+    drop(permit);
+    assert_eq!(request().await.unwrap().status(), StatusCode::OK);
+    crate::tests::server::close(&server).await;
+}
+
+#[tokio::test]
 async fn read_timeout_recovery_does_not_claim_an_unconfirmed_write() {
     let server = crate::tests::server::fixture_without_cells().await;
     async fn stalled() -> StatusCode {

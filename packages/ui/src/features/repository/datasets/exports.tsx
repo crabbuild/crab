@@ -1,3 +1,5 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { Label } from "@/components/ui/label";
 import { useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
@@ -98,13 +100,12 @@ export function Exports({
     }
   }
   return (
-    <details
+    <Disclosure
       className="border-b px-3 py-2 text-sm"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="Export source rows · JSONL"
     >
-      <summary className="cursor-pointer font-medium">
-        Export source rows · JSONL
-      </summary>
       <p className="my-2 text-xs text-muted-foreground">
         In source order, ignoring filters and sorting. Up to 10,000 rows and 16
         MiB. Only you can download with current admin access for 24 hours.
@@ -128,7 +129,7 @@ export function Exports({
           }
         }}
       >
-        <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-44">
+        <Label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-44">
           First row
           <Input
             type="number"
@@ -138,8 +139,8 @@ export function Exports({
             value={first || ""}
             onChange={(e) => setFirst(e.target.valueAsNumber)}
           />
-        </label>
-        <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-44">
+        </Label>
+        <Label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-44">
           Row count
           <Input
             type="number"
@@ -149,7 +150,7 @@ export function Exports({
             value={count || ""}
             onChange={(e) => setCount(e.target.valueAsNumber)}
           />
-        </label>
+        </Label>
         <Button type="submit" disabled={!rows || mutation.pending}>
           Queue export
         </Button>
@@ -233,6 +234,6 @@ export function Exports({
           </li>
         ))}
       </ul>
-    </details>
+    </Disclosure>
   );
 }

@@ -25,11 +25,12 @@ use super::{
 };
 use crate::{app, auth::Principal, server::Server};
 
-const BROWSE_PAGE_SIZE: usize = 100;
+const BROWSE_PAGE_SIZE: usize = super::search::PAGE_SIZE;
 const SNAPSHOT_LIMIT: usize = 50;
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 const QUERY: &str = "/api/repos/{owner}/{name}/tables/query";
+const HISTORY: &str = "/api/repos/{owner}/{name}/tables/queries";
 const COMPARE: &str = "/api/repos/{owner}/{name}/tables/compare";
 
 pub(crate) fn is_query(request: &Request) -> bool {
@@ -39,6 +40,10 @@ pub(crate) fn is_query(request: &Request) -> bool {
         .is_some_and(|path| {
             (request.method() == axum::http::Method::POST
                 && matches!(path.as_str(), QUERY | COMPARE))
+                || (matches!(
+                    *request.method(),
+                    axum::http::Method::PUT | axum::http::Method::DELETE
+                ) && path.as_str() == HISTORY)
                 || (request.method() == axum::http::Method::DELETE && path.as_str() == COMPARE)
         })
 }
@@ -62,8 +67,10 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         get(super::query::access::manage).put(super::query::access::manage),
     );
     let routes = routes.route(
-        "/api/repos/{owner}/{name}/tables/queries",
-        get(super::query::history::read),
+        HISTORY,
+        get(super::query::history::read)
+            .put(super::query::history::read)
+            .delete(super::query::history::read),
     );
     routes.layer(DefaultBodyLimit::max(64 * 1024))
 }
@@ -228,6 +235,7 @@ async fn apply(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
+    find: Option<String>,
     rev: Option<String>,
     namespace: Option<String>,
     table: Option<String>,
@@ -465,7 +473,21 @@ async fn browse_view(
         principal: membership.principal,
         reference: connection_ref,
     };
-    if let Some(name) = selection.table.as_deref() {
+    if let Some(query) = selection.find {
+        if namespace.is_some() || selection.table.is_some() || selection.rev.is_none() {
+            return Err(
+                CatalogError::BadRequest("Search the catalog at a full commit ID".into()).into(),
+            );
+        }
+        let limit = selection
+            .limit
+            .unwrap_or(BROWSE_PAGE_SIZE)
+            .min(BROWSE_PAGE_SIZE);
+        (view.tables, view.next_cursor) = catalog
+            .find_tables(&query, selection.cursor.as_deref(), limit)
+            .await?;
+        view.commit = Some(catalog.reference.clone());
+    } else if let Some(name) = selection.table.as_deref() {
         let namespace =
             namespace.ok_or_else(|| CatalogError::BadRequest("Choose a table namespace".into()))?;
         let table = TableName::new(namespace, name)?;

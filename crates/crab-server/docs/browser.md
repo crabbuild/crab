@@ -417,6 +417,14 @@ name or object type. **Connect** shows the REST catalog and S3 settings for
 the selected Git revision. Open **Table maintenance** in the catalog to see
 its schedule and latest runs. Closing it stops status polling.
 
+**Find tables** searches fully qualified names at a pinned commit. Each
+request returns up to 100 matches and indexes up to eight new catalog
+pages. Choose **Continue** while results are partial, even if a page has
+no matches. Each server reuses up to four in-memory indexes with an 8 MiB
+accounting budget per repository and commit pair. After eviction or failover,
+restart the search if the continuation expires. For a catalog over budget,
+browse a namespace directly.
+
 Choose a table to inspect it. The URL records the active panel. Switching
 panels keeps your SQL editor and loaded rows in memory for that table version.
 
@@ -443,14 +451,46 @@ panels keeps your SQL editor and loaded rows in memory for that table version.
   **Server** requires compute access and compares two versions of the same
   Iceberg table. **Browser** downloads both snapshots for local processing.
 
-Server comparisons run in the foreground with a 45-second deadline, up to
-1 GiB of reads per version and the native worker memory and spill limits.
+Server comparisons default to a 45-second deadline and 1 GiB of reads per
+version. **Run in background** allows 12 minutes and 4 GiB per version with
+the same native worker memory and spill limits. After admission, leave the
+page and use **Saved comparisons** to track progress or open a result.
+If the server becomes unreachable, Tables retries the status read twice.
+If a worker was interrupted, **Retry comparison** starts a new background
+scan with the original commits, snapshots and ordered key. Review these
+inputs before retrying. The earlier receipt stays in history.
 Results must fit 250,000 changes, 16 MiB total and 64 KiB per change.
 Exceeding a limit fails the comparison without publishing partial counts.
-**Cancel** stops the scan. Keep **Compare** open to review results.
-Filtered pages contain up to 25 changes each. They expire after five minutes
-or when the repository owner changes or restarts. **New comparison**
-releases the result immediately.
+**Cancel** requests cancellation. Keep **Compare** open for foreground work.
+Filtered pages contain up to 25 changes each. Foreground results expire
+after five minutes or a restart. **New comparison** releases the foreground
+result. **Download changes** saves [all changes as NDJSON](../../../crab/docs/architecture/iceberg-query.md#server-row-comparison).
+An incomplete download can be retried without running another scan.
+
+In **History**, **Storage trends** compares the newest and oldest snapshot
+on the displayed page. Totals come from writer summaries. They cannot
+tell you how much physical space deletion or compaction would reclaim.
+
+Expand **Iceberg table changes** in a file diff to inspect schema changes.
+**Migration preview** also works in **Compare**. Its advisory checks cover
+top-level fields. If every original ID survives, choose **Copy SQL** and
+**Open target in SQL**. Paste the projection in the new tab, pinned to the
+target commit and any selected snapshot. It restores original names and
+order while retaining target types and nullability. Review nested types
+and consumers separately.
+Same-repository PRs with compute access also offer **Rows** and **Quality**.
+**Check impact** inspects up to 20 SQL and dashboard files under `queries/`
+at the target commit. SQL matches are lexical hints. Dashboard matches
+identify a table binding, not proof that a changed column is used.
+
+**Quality checks** compares one column across the selected revisions using
+up to two server scans. The target must meet the row minimum, null rate
+and optional uniqueness rules. A missing base field shows a dash. Empty
+targets fail the null-rate check. On a writable branch, **Commit new rules**
+creates `queries/<namespace>.<table>.checks.json`. Select **Load rules from Git**
+before editing existing rules. **Commit updated rules** checks the branch head
+and file version so another writer's changes cannot be overwritten.
+See [required quality checks](checks.md#require-a-crab-tables-quality-check).
 
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
@@ -474,11 +514,14 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   includes network transfer and decoding. Chart the result or export CSV or
   JSON. **Stop query** aborts the request. A retry starts a fresh execution.
 - **Run in background** submits the same pinned inputs. You can leave the
-  page after acknowledgement. Open **Query history** and choose **Refresh
-  history** to see status, commit, input snapshots, scan bytes and retained
-  size. **View result** opens a completed background result up to 64 KiB.
-  Reduce larger outputs or run them interactively. History shows your own
-  runs from the repository's 24-entry window. Active runs keep their slots.
+  page after acknowledgement. If the reply is lost, Tables checks private
+  history for the original SQL or comparison request. Check for the run
+  before resubmitting an unconfirmed request. Open **Query history** and choose
+  **Refresh history** to see status, commit, input snapshots, scan bytes and retained
+  size. **View result** opens a completed background result up to 4 MiB.
+  History keeps up to 24 runs per account and repository. Active runs
+  and up to six favorites keep their slots. **Delete run** removes a
+  finished receipt, its saved SQL and retained results.
   **Reopen** copies a retained statement into a fresh tab. For a different
   binding, use **Open original revision** first. Edit and run explicitly.
   SQL includes literal values. Clear **Keep SQL in my private server history**
@@ -501,15 +544,29 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 
 ## Data Studio
 
+Open **Browse datasets** in the repository catalog or visit `/-/datasets`
+to search repositories by name or description. Select a
+format, modality, language, license, task or size from the current page to
+filter results. The filter stays active across pages, including empty ones.
+Open a result to inspect its pinned revision. Expand the configuration and
+split counts to read the description, reveal metadata on mobile or jump to
+another split. Select a metadata chip to find
+other datasets with the same tag.
+
+In **Rows**, expand **Dataset overview** to see the selected split's row
+count and converted Parquet size when available. Follow a field to its
+profile at the same commit. A shortened profile counts only the fields
+shown. Converted size excludes the original files and index.
+
+The comparison lists up to 16 splits at a time. **Refresh** updates the
+other splits. **Unknown** means there is no confirmed status in the
+comparison. Open that split to check directly. **Files only** means the
+split has no row viewer. A dash indicates an unavailable measurement.
+
 Open **Datasets** in a repository to browse and query data. The revision
 picker switches branches and tags. The adjacent commit link pins the selected
 file or split to an exact Git commit for sharing. Private datasets use the
 same repository access checks as the file browser.
-
-Open **Browse datasets** in the repositories catalog or go to `/-/datasets`
-to discover datasets across repositories you can read. Search by repository
-name or description. Results point to the commit discovered on each
-repository's default branch.
 
 A [Hugging Face push](huggingface.md#push-and-stream-a-dataset) can supply
 configurations and splits through the YAML header in `README.md`. Crab resolves
@@ -518,9 +575,28 @@ splits. Open **Dataset card** for the rendered description. **Import provenance*
 opens the committed `huggingface-source.json` when present. Its upstream
 revisions can differ from the local Git commit.
 
+While Crab prepares a split, check its revision, attempt and verified
+shard count. A retrying worker resumes automatically. After cancellation
+or failure, writers can **Retry preparation** at the same commit and reuse
+verified checkpoints. For a source error, fix the files on a branch and
+select the new commit. Readers can use **Check status** at any time.
+
+**Rows** and the browser Python sample preserve large JSON integer IDs,
+including nested IDs. If your browser lacks exact JSON support, update it
+before opening these rows. Cell edits accept only safe numeric literals.
+
+In **Rows**, declared class labels show a name and the stored numeric ID.
+Select a class in its column header to filter by ID. Copying a cell and
+exporting JSONL keep the raw value. A missing or inconsistent class dictionary
+leaves IDs visible. Open a repository image, audio clip or video in its cell
+to load it at the selected commit. Inspect a row to expand structured fields,
+read conversations and compare the original row JSON.
+
 Without README mappings, Crab recognizes conventional names such as
 `data/train-00000-of-00002.parquet`, `validation.jsonl`, and `test/data.csv`.
-If no split names match, loose Parquet files form a single train split.
+If no split names match, discoverable files form a single train split.
+Discovery examines at most 32 directories and 5,000 entries. For larger trees,
+use explicit paths in a manifest.
 Use the file browser for individual files. To override discovery, commit a
 root `crab-datasets.json`. Its optional `card` names a committed file.
 
@@ -544,9 +620,9 @@ root `crab-datasets.json`. Its optional `card` names a committed file.
 }
 ```
 
-Each version-1 split can use one supported file or up to 128 distinct Parquet shards.
-Paths are exact repository-relative UTF-8 names. Crab resolves every file at
-the selected commit.
+For version 1, list up to 128 distinct files of the same format and compression
+per split. Use exact repository-relative UTF-8 paths. Crab resolves every file
+at the selected commit. A single SQLite file opens in the browser only.
 
 For larger collections, use a [version-2 inventory](repository-apis.md#browse-sharded-parquet).
 It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
@@ -584,7 +660,9 @@ split row counts, observed types, missing values, ranges and top categories.
 Checks highlight empty splits, mixed types, missing values and increases in
 the missing rate.
 
-They are advisory and cover profiled fields only.
+For columns with class names in both profiles, expand the changed IDs to
+see each old and new label. A dictionary on only one side leaves the mapping
+unknown. Checks are advisory and cover profiled fields only.
 **Dataset changes** on a pull request loads both commits on demand. Open a
 profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with
@@ -621,10 +699,16 @@ observed column types, see which values are null or absent, and inspect
 numeric distributions and top values. **Filter rows** opens the row filter
 with the selected column and an observed type filled in.
 
-In the workbench, DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
-Arrow IPC as `data`. A Parquet split reads all its shards through the same view,
-matching columns by name and filling missing columns with NULL. SQLite opens
-its existing tables and views.
+In **Browser SQL**, query `data` to read the whole split. DuckDB reads native
+Parquet shards by column name and fills missing columns with NULL. For CSV,
+TSV, JSON, JSON Lines, text and Arrow IPC, wait for preparation. Check the
+row and file counts above the editor or select **Download Parquet** to save
+the same conversion that SQL reads. SQLite opens its existing tables and views.
+
+For a single unindexed file supported by the browser, **Source file only**
+opens the raw file without applying card settings. For a mixed or unsupported
+split, expand **Source files** to check its paths. Select **Browse files**
+to inspect individual files.
 
 Use the schema browser, query editor, column profiles, or result charts to
 explore the split. Workbench search and sorting apply to loaded results. Use a
@@ -759,7 +843,11 @@ or Spark, then select **Copy Python**. For a README configuration on a server
 with a configured Hub URL, the Hugging Face example uses the repository ID,
 configuration, split and full commit hash.
 
-Install `datasets` first and run in
+For a version-1 split on a server with a Hub URL, choose **Dataset Viewer API**
+to preview the selected commit with the Python standard library. The example
+prints the resolved commit before the rows. Large previews may be truncated.
+
+For Hugging Face Datasets, install `datasets` first and run in
 a fresh Python process. Supply a Crab personal access token through `HF_TOKEN`
 for private data. The other examples install dependencies and load Parquet
 from the pinned source API.

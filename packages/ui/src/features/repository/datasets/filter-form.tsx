@@ -1,3 +1,4 @@
+import { Label } from "@/components/ui/label";
 import { useId, useState } from "react";
 import { CheckIcon } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
@@ -25,9 +26,9 @@ function Comparison({
   const id = useId();
   return (
     <div className="grid min-w-36 flex-1 gap-1.5">
-      <label htmlFor={id} className="text-xs font-medium">
+      <Label htmlFor={id} className="text-xs font-medium">
         Comparison
-      </label>
+      </Label>
       <Select
         value={op}
         onValueChange={(next) => {
@@ -100,7 +101,7 @@ export function FilterForm({
         onApply({ action: "filter", conditions: [{ column, op, value }] });
       }}
     >
-      <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
+      <Label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
         Column
         <Input
           name="column"
@@ -115,11 +116,11 @@ export function FilterForm({
             <option key={column} value={column} />
           ))}
         </datalist>
-      </label>
+      </Label>
       <div className="grid min-w-28 flex-1 gap-1.5">
-        <label htmlFor={`${filterId}-type`} className="text-xs font-medium">
+        <Label htmlFor={`${filterId}-type`} className="text-xs font-medium">
           Type
-        </label>
+        </Label>
         <Select
           value={kind}
           onValueChange={(type) => {
@@ -154,9 +155,9 @@ export function FilterForm({
       {kind !== "null" &&
         (kind === "boolean" ? (
           <div className="grid min-w-28 flex-1 gap-1.5">
-            <label htmlFor={`${filterId}-bool`} className="text-xs font-medium">
+            <Label htmlFor={`${filterId}-bool`} className="text-xs font-medium">
               Value
-            </label>
+            </Label>
             <Select
               value={boolValue}
               onValueChange={(next) => {
@@ -179,7 +180,7 @@ export function FilterForm({
             </Select>
           </div>
         ) : (
-          <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
+          <Label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium">
             Value
             <Input
               key={kind}
@@ -189,7 +190,7 @@ export function FilterForm({
               required={kind === "number"}
               aria-invalid={!!error}
             />
-          </label>
+          </Label>
         ))}
       <Button type="submit" variant="secondary" className="max-sm:w-full">
         <CheckIcon /> Apply filter
@@ -237,7 +238,7 @@ export function IntegerFilterForm({
       }}
     >
       <Comparison op={op} setOp={setOp} />
-      <label className="grid min-w-44 flex-1 gap-1.5 text-xs font-medium wrap-anywhere">
+      <Label className="grid min-w-44 flex-1 gap-1.5 text-xs font-medium wrap-anywhere">
         {column} {OPERATORS.find(([value]) => value === op)?.[1].toLowerCase()}
         <Input
           name="value"
@@ -248,7 +249,7 @@ export function IntegerFilterForm({
           aria-describedby={error ? errorId : undefined}
           onChange={() => setError("")}
         />
-      </label>
+      </Label>
       <Button type="submit" variant="secondary" className="max-sm:w-full">
         <CheckIcon /> Apply filter
       </Button>

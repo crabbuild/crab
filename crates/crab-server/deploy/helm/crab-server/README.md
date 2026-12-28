@@ -682,6 +682,8 @@ labels must independently match its `ruleSelector`. The rules alert on missing
 metrics, sustained catalog failure, repeated catalog refresh failures,
 replicas without a free push or transfer slot, repeated transfer
 rejections, and a five-percent 5xx rate after a minimum traffic floor.
+[Registry alerts](../../../docs/packages.md#monitor-and-qualify-capacity)
+cover queue waits, overload, metadata retries and retention failures.
 
 They are
 disabled by default because the `PrometheusRule` custom
@@ -697,8 +699,8 @@ To test alert evaluation, render this chart with the example team values in
 the `billing-test` namespace under release name `billing`. Enable the
 `PodMonitor` and `PrometheusRule` as above and leave `runbookUrl` empty.
 Save the rendered `PrometheusRule.spec` as `billing.rules.yaml` beside a
-copy of `qualification/billing-alerts.test.yaml` in your evidence directory.
-Run `promtool test rules billing-alerts.test.yaml` there.
+copy of both alert test files from `qualification/` in your evidence directory.
+Run `promtool test rules billing-alerts.test.yaml registry-alerts.test.yaml` there.
 
 ### Configure managed billing in Stripe test mode
 

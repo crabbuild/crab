@@ -1,3 +1,5 @@
+import type { IcebergRun, IcebergQuery } from "@/lib/contracts";
+import { repoHref } from "@/lib/repository-route";
 import { endpoint } from "@/lib/api";
 import type { RequestLifetime } from "@/lib/request-lifetime";
 import type { Version } from "./table-compare";
@@ -9,7 +11,7 @@ import {
   type Shared,
   type compareRows,
 } from "./table-diff";
-import { queryId } from "./table-query";
+import { confirmBackground, queryId } from "./table-query";
 import type { TableSource } from "./table-rows";
 
 export const stages = {
@@ -22,6 +24,7 @@ export type Progress = {
   stage: keyof typeof stages;
   groups: number;
   bytes: number;
+  reconnecting?: boolean;
 };
 type Row = [number, string[], [number, string | null, string | null][]];
 const kinds = ["Added", "Removed", "Modified"] as const;
@@ -38,6 +41,42 @@ async function body(response: Response, lifetime: RequestLifetime) {
   return payload;
 }
 
+export function savedComparison(run: IcebergRun) {
+  if (!run.comparison) return;
+  const [spec, request] = JSON.parse(run.comparison) as [
+    { base: string; keys: number[] },
+    IcebergQuery,
+  ];
+  const [a, b] = request.inputs;
+  return {
+    id: run.request_id,
+    run: run.id,
+    state: run.state,
+    keys: spec.keys,
+    table: a.table,
+    namespace: a.namespace.join("."),
+    from: { commit: spec.base, snapshot: a.snapshot ?? undefined },
+    to: { commit: request.rev, snapshot: b.snapshot ?? undefined },
+  };
+}
+export function comparisonHref(
+  repo: Pick<TableSource["repo"], "owner" | "name">,
+  job: NonNullable<ReturnType<typeof savedComparison>>,
+) {
+  return repoHref(repo, {
+    view: "tables",
+    rev: job.to.commit,
+    namespace: job.namespace,
+    table: job.table,
+    panel: "compare",
+    from_commit: job.from.commit,
+    from_snapshot: job.from.snapshot,
+    to_commit: job.to.commit,
+    to_snapshot: job.to.snapshot,
+    comparison: job.run,
+  });
+}
+
 export async function serverComparison(
   source: TableSource,
   from: Version,
@@ -48,33 +87,41 @@ export async function serverComparison(
   signal: AbortSignal,
   progress: (p: Progress) => void,
   stopped: (confirmed: boolean) => void,
+  background: boolean,
+  saved?: ReturnType<typeof savedComparison>,
 ) {
   const { repo, csrf, namespace, table } = source;
-  const id = queryId();
+  const id = saved?.id ?? queryId();
+  let run = saved?.run;
   const path = endpoint(repo, "tables/compare");
-  const job = endpoint(repo, "tables/compare", { id });
+  const job = () => endpoint(repo, "tables/compare", { id, run });
   const headers = { "X-Crab-Repository-Id": repo.id };
   const writeHeaders = { ...headers, "X-CSRF-Token": csrf };
+  let completed = false;
   const release = () => {
+    // Keep an unfinished background job alive. After completion DELETE
+    // releases only the in-memory index, leaving the private receipt intact.
+    if (background && !completed && signal.reason !== "cancel") return;
     // The POST may have disconnected behind a proxy. Explicitly cancel the
     // owner task or release its cached pages even when this view unmounts.
-    const acknowledged = fetch(job, {
+    const acknowledged = fetch(job(), {
       method: "DELETE",
       headers: writeHeaders,
       keepalive: true,
       signal: AbortSignal.timeout(5000),
     }).then(
-      (response) => response.ok || response.status === 404,
+      // A background job may still be running on a different replica.
+      (response) => response.ok || (!background && response.status === 404),
       () => false,
     );
     if (signal.reason === "cancel") void acknowledged.then(stopped);
   };
   signal.addEventListener("abort", release, { once: true });
   const status = new AbortController();
-  let timer: number;
+  let timer: number | undefined;
   async function poll() {
     try {
-      const response = await lifetime.fetch(job, {
+      const response = await lifetime.fetch(job(), {
         signal: AbortSignal.any([signal, status.signal]),
         headers,
       });
@@ -96,23 +143,72 @@ export async function serverComparison(
         timer = window.setTimeout(poll, 1500);
     }
   }
-  timer = window.setTimeout(poll, 750);
+  if (!background) timer = window.setTimeout(poll, 750);
   const start = performance.now();
   try {
-    const response = await lifetime.fetch(path, {
-      method: "POST",
-      signal,
-      headers: { ...writeHeaders, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        request_id: id,
-        namespace: namespace.split("."),
-        table,
-        from,
-        to,
-        keys: keys.map((k) => k.id),
-      }),
-    });
-    const result = await body(response, lifetime);
+    let result;
+    if (!saved) {
+      const pending = lifetime.fetch(path, {
+        method: "POST",
+        signal,
+        headers: { ...writeHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          background: background || undefined,
+          request_id: id,
+          namespace: namespace.split("."),
+          table,
+          from,
+          to,
+          keys: keys.map((k) => k.id),
+        }),
+      });
+      if (background)
+        run = await confirmBackground(
+          "Comparison",
+          repo,
+          id,
+          pending,
+          signal,
+          lifetime,
+        );
+      else result = await body(await pending, lifetime);
+    }
+    if (background) {
+      let misses = 0;
+      let last: Progress = { stage: "queued", groups: 0, bytes: 0 };
+      while (true) {
+        signal.throwIfAborted();
+        const response = await lifetime
+          .fetch(job(), { signal, headers })
+          .catch(() => undefined);
+        signal.throwIfAborted();
+        lifetime.check();
+        if (!response || response.status >= 500) {
+          if (++misses > 2)
+            throw new Error(
+              "Lost contact with the server. Open Saved comparisons to check this run before starting another.",
+            );
+          progress({ ...last, reconnecting: true });
+          await new Promise((resolve) =>
+            window.setTimeout(resolve, 1500 * misses),
+          );
+          continue;
+        }
+        misses = 0;
+        result = await body(response, lifetime);
+        if (result?.id !== id) throw new Error("Unexpected comparison ID.");
+        if (result.counts) break;
+        if (
+          !Object.hasOwn(stages, result.stage) ||
+          !valid(result.bytes) ||
+          !valid(result.groups)
+        )
+          throw new Error("Invalid comparison progress.");
+        last = result;
+        progress(last);
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      }
+    }
     const counts: Counts = result?.counts;
     if (
       result?.id !== id ||
@@ -131,6 +227,7 @@ export async function serverComparison(
     ) {
       const url = endpoint(repo, "tables/compare", {
         id,
+        run,
         page: String(index),
         filter,
       });
@@ -170,11 +267,46 @@ export async function serverComparison(
         return { change, key, columns };
       });
     }
+    async function download() {
+      const response = await lifetime.fetch(
+        endpoint(repo, "tables/compare", { id, run, download: "true" }),
+        { headers, signal },
+      );
+      if (
+        !response.ok ||
+        response.headers.get("content-type")?.split(";")[0] !==
+          "application/x-ndjson"
+      )
+        throw new Error(
+          "Download unavailable. Reopen the comparison and try again.",
+        );
+      // Each change ends with a newline, even the last one. A proxy can
+      // truncate an export at a row boundary and still return valid NDJSON.
+      const bytes = new Uint8Array(
+        await lifetime.read(() => response.arrayBuffer()),
+      );
+      let lines = 0;
+      for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lines++;
+      if (
+        lines !== counts.Added + counts.Removed + counts.Modified ||
+        (bytes.length && bytes.at(-1) !== 10)
+      )
+        throw new Error("Incomplete comparison export. Retry the download.");
+      const blob = new Blob([bytes], { type: "application/x-ndjson" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = table + "-changes.ndjson";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    }
+    completed = true;
     return {
+      download,
+      retained: !!run,
       counts,
       page,
       bytes: result.bytes as number,
-      elapsed: performance.now() - start,
+      elapsed: saved ? undefined : performance.now() - start,
     };
   } catch (error) {
     signal.removeEventListener("abort", release);

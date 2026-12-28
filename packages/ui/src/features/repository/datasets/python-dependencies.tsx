@@ -1,3 +1,4 @@
+import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { OverlayContainer } from "@/components/ui/overlay-container";
@@ -138,9 +139,9 @@ export function PythonDependencies({
             );
           }}
         >
-          <label htmlFor={id} className="text-xs font-medium">
+          <Label htmlFor={id} className="text-xs font-medium">
             Package requirement
-          </label>
+          </Label>
           <PythonPackageInput
             input={input}
             id={id}

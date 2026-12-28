@@ -1550,6 +1550,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
             digest: "digest".into(),
             commit: Some("pin".into()),
             submission: Submission {
+                comparison: None,
                 background: true,
                 statement: None,
                 owner: "actor".into(),
@@ -1614,6 +1615,104 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn finished_results_are_private_pinned_and_deleted_with_their_blocks() {
+    use crate::{
+        cells::repository::{
+            iceberg_history::{BLOCK, Completion, History, ResultBlocks, State, Submission},
+            iceberg_query::{Action, Attempt},
+        },
+        iceberg::query::{change, read},
+    };
+    let h = Harness::with_ci_key("iceberg-private-results").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let submit = |attempt, action| change(&h.server, &repo, attempt, action);
+    let first = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let block = "A".repeat(BLOCK / 3 * 4);
+    let read_blocks =
+        |owner: &str| read::<ResultBlocks>(&h.server, &repo, (owner.to_owned(), first.lease, 0));
+    let edit = |owner: &str, favorite| Action::EditHistory {
+        owner: owner.to_owned(),
+        favorite,
+    };
+    for i in 0..=25 {
+        let attempt = if i == 0 {
+            first
+        } else {
+            Attempt {
+                request: Uuid::now_v7(),
+                lease: Uuid::now_v7(),
+            }
+        };
+        let owner = if i == 1 { "another" } else { "actor" };
+        submit(
+            attempt,
+            Action::Begin {
+                digest: i.to_string(),
+                commit: Some("pin".into()),
+                submission: Submission {
+                    background: true,
+                    comparison: None,
+                    statement: None,
+                    owner: owner.into(),
+                    statement_hash: "hash".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        if i == 0 {
+            let stage = || Action::StageResult {
+                start: 0,
+                blocks: vec![block.clone(), "YQ==".into()],
+            };
+            assert!(
+                submit(
+                    Attempt {
+                        lease: Uuid::now_v7(),
+                        ..attempt
+                    },
+                    stage()
+                )
+                .await
+                .is_err()
+            );
+            submit(attempt, stage()).await.unwrap();
+            assert!(read_blocks("actor").await.unwrap().is_empty());
+            assert!(submit(attempt, edit("actor", None)).await.is_err());
+        }
+        let done = Completion {
+            state: State::Completed,
+            inputs: Some("[]".into()),
+            result_bytes: if i == 0 { BLOCK + 1 } else { 1 },
+            ipc: (i != 0).then(|| "YQ==".into()),
+        };
+        submit(attempt, Action::Finish { done, defer: false })
+            .await
+            .unwrap();
+        if i == 0 {
+            submit(first, edit("actor", Some(true))).await.unwrap();
+        }
+    }
+    let (other, _) = read::<History>(&h.server, &repo, ("another".into(), None, false))
+        .await
+        .unwrap();
+    assert_eq!(other.len(), 1);
+    assert!(read_blocks("another").await.unwrap().is_empty());
+    assert!(submit(first, edit("another", None)).await.is_err());
+    assert_eq!(read_blocks("actor").await.unwrap(), [block, "YQ==".into()]);
+    submit(first, edit("actor", None)).await.unwrap();
+    assert!(read_blocks("actor").await.unwrap().is_empty());
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() {
     use crate::{
         app,
@@ -1653,6 +1752,7 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
                 digest: "digest".into(),
                 commit: Some("pin".into()),
                 submission: Submission {
+                    comparison: None,
                     owner: "actor".into(),
                     statement: Some(statement),
                     background: false,

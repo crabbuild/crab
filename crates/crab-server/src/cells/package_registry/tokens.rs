@@ -196,25 +196,71 @@ impl Mutation for RevokeToken {
     }
 }
 
-pub(crate) struct ListTokens;
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListTokensInput {
+    pub before: Option<(u64, Uuid)>,
+    pub limit: usize,
+}
 
-impl Read for ListTokens {
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenPage {
+    pub tokens: Vec<TokenSummary>,
+    pub more: bool,
+}
+
+// During a coordinated upgrade, draining callers still send null to operation
+// 12 and decode a bare array. A page must never be sent on that wire contract.
+pub(super) struct ListTokensV1;
+
+impl Read for ListTokensV1 {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 12;
     type Input = ();
     type Output = Vec<TokenSummary>;
 
     fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
-        let _ = require_active_metadata(context)?;
+        let first = ListTokensInput {
+            before: None,
+            limit: 200,
+        };
+        Ok(ListTokens::execute(context, first)?.tokens)
+    }
+}
+
+pub(crate) struct ListTokens;
+
+impl Read for ListTokens {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 14;
+    type Input = ListTokensInput;
+    type Output = TokenPage;
+
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        require_active_metadata(context)?;
+        let limit = input.limit.clamp(1, 200);
+        // The token ID breaks ties when a batch shares its creation millisecond.
+        let (at, id) = input.before.unwrap_or((i64::MAX as u64, Uuid::max()));
         let rows = context.query(
             "SELECT token_id, name, scope, created_by, created_at_ms, expires_at_ms, revoked_at_ms
              FROM registry_tokens
+             WHERE (created_at_ms, token_id) < (?, ?)
              ORDER BY created_at_ms DESC, token_id DESC
-             LIMIT 200",
-            &[],
+             LIMIT ?",
+            &[
+                SqlValue::Integer(
+                    i64::try_from(at).map_err(|_| Error::Invalid("invalid token cursor"))?,
+                ),
+                SqlValue::Blob(id.as_bytes().to_vec()),
+                SqlValue::Integer((limit + 1) as i64),
+            ],
         )?;
-        rows.rows
+        let more = rows.rows.len() > limit;
+        let tokens = rows
+            .rows
             .iter()
+            .take(limit)
             .map(|row| {
                 let [
                     token_id,
@@ -238,7 +284,8 @@ impl Read for ListTokens {
                     revoked_at_ms: opt_u64(revoked_at_ms)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TokenPage { tokens, more })
     }
 }
 
@@ -319,4 +366,27 @@ impl Read for VerifyToken {
             policy_revision: metadata.policy_revision,
         }))
     }
+}
+
+// Protocol authentication binds the actor before reading the body. Recheck
+// the registry-owned grant in the transaction that makes the write visible.
+// Account grants live outside this Cell and are checked by the HTTP caller.
+pub(super) fn require_writer(context: &Transaction<'_>, actor: &str) -> Result<()> {
+    let Some(id) = actor.strip_prefix("token:") else {
+        return Ok(());
+    };
+    let token = Uuid::parse_str(id).map_err(|_| Error::AccessDenied)?;
+    let active = context.query(
+        "SELECT 1 FROM registry_tokens WHERE token_id = ?
+         AND scope IN ('write', 'admin') AND revoked_at_ms IS NULL
+         AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
+        &[
+            SqlValue::Blob(token.as_bytes().to_vec()),
+            SqlValue::Integer(context.now_ms()),
+        ],
+    )?;
+    if active.rows.is_empty() {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
 }

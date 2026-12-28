@@ -569,8 +569,8 @@ other request and answers:
   virtual-hosted addressing needs wildcard DNS, and `defaults.client.region`
   is `us-east-1`, the region every Crab bucket reports. These are defaults, so
   a client on a private network can set its own endpoint.
-- `endpoints`: exactly the routes below, so clients never assume the
-  specification's default set.
+- `endpoints` lists the supported standard Iceberg routes. Crab's optional
+  append turns use separate extension routes.
 - `idempotency-key-lifetime`: `PT30M`. Iceberg Java sends `Idempotency-Key`
   only to a server that advertises this
   ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java)).
@@ -608,6 +608,56 @@ defaults. Iceberg Java, PyIceberg, and Trino default the signing name to
 `execute-api`. DuckDB's documentation does not say whether its SigV4 mode
 works against a self-hosted catalog address. Milestone 2 qualifies it.
 
+### Concurrent PyIceberg appends
+
+For multiple producers in one ingestion process, share a
+[TableAppender](../../../crates/crab-server/deploy/iceberg_append.py) per
+identity, Git branch and table. Add `crates/crab-server/deploy` to
+`PYTHONPATH`. With PyIceberg 0.12 and the catalog above, prepare nonempty
+Arrow batches before calling the writer.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from iceberg_append import TableAppender
+
+writer = TableAppender(catalog.load_table("analytics.events"))
+with ThreadPoolExecutor(max_workers=8) as pool:
+    snapshot_ids = list(pool.map(writer.append, batches))
+```
+
+Give the writer exclusive use of its table handle. It serializes file writes
+and commits for that table, using each commit's metadata for the next batch.
+Other tables can proceed in parallel. For independent ingestion processes,
+opt in on each producer with PyIceberg 0.12 and a Crab REST catalog.
+
+```python
+writer = TableAppender(catalog.load_table("analytics.events"), server_coordinated=True)
+snapshot_id = writer.append(batch)
+```
+
+The [repository owner](../../../crates/crab-server/src/iceberg/append.rs)
+queues participating clients by repository, branch and table. The producer
+refreshes the table **after** acquiring a turn and releases it after the
+append. This adds two signed catalog requests and one table refresh per
+batch. No background polling is required. Use prepared batches small enough
+to finish within the 60-second turn.
+
+Turns are advisory. Owner loss or expiry can let another producer proceed.
+Git pushes, maintenance and engines that skip the queue can still advance
+the table. Iceberg requirements and Git publication checks always apply.
+The server admits up to 128 waiting requests and tracks up to 128 table
+queues. A full queue or a wait over 120 seconds returns HTTP 503 before
+the client writes files. A failed release leaves the turn to expire.
+
+After a confirmed conflict or validation rejection, the writer refreshes
+and returns the error without resubmitting the batch. After a lost commit
+reply the writer refreshes once. It accepts the current
+snapshot only when its `crab.append-id` matches the batch. An unresolved
+failure blocks further appends. Record `writer.pending_id`, check that branch's
+snapshot history and resolve the original request before starting a new
+writer. Blindly retrying can duplicate rows. The writer keeps no durable
+record across process restarts.
+
 ### Endpoints
 
 | Route | Milestone |
@@ -622,6 +672,8 @@ works against a self-hosted catalog address. Milestone 2 qualifies it.
 | `POST /v1/{prefix}/transactions/commit` | 2 |
 | `POST /v1/{prefix}/namespaces/{namespace}/register` | Register a managed table |
 | `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials` | Refresh table-scoped S3 credentials |
+| `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns` | Crab extension. Acquire a write turn and return `turn` and `lifetime-ms` |
+| `DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns/{id}` | Crab extension. Release the calling account's matching turn |
 | `GET, POST /v1/{prefix}/namespaces/{namespace}/views` | List and create views |
 | `GET, HEAD, POST, DELETE /v1/{prefix}/namespaces/{namespace}/views/{view}` | Load, check, replace, and drop views |
 | `POST /v1/{prefix}/views/rename` and `POST /v1/{prefix}/namespaces/{namespace}/register-view` | Rename and register views |
@@ -902,12 +954,12 @@ supplies access to referenced tables.
 | Condition | Status | Iceberg error |
 | --- | --- | --- |
 | An unsigned request, an unknown key, or a bad signature | 401 | `NotAuthorizedException` |
-| A requirement failed, or the branch stayed busy: the wait for a turn expired, or the branch kept moving after four rebuilds | 409 | `CommitFailedException` |
+| A requirement failed, an unkeyed writer timed out in the queue, or the branch kept moving after four attempts | 409 | `CommitFailedException` |
 | A namespace or table already exists, or a namespace is not empty | 409 | `AlreadyExistsException` or `NamespaceNotEmptyException` |
 | The warehouse, branch, namespace, or table is missing, or the account cannot read the repository | 404 | `NoSuchNamespaceException` or `NoSuchTableException` |
 | A write to a tag or commit ID, a protected branch, a ruleset, an archived repository, or a mirror; a write with a read-scoped key; or an organization with S3 turned off | 403 | `ForbiddenException`, with the policy's reason |
 | An invalid name, location, reserved property, or unsupported update; a request or metadata file over its limit; or an idempotency key reused with a different request | 400 | `BadRequestException` |
-| The server cannot admit the request: it is draining or at capacity, the repository's owner is changing, or its Actions queue is full | 503 with `Retry-After` | `ServiceUnavailableException` |
+| Admission failed due to draining, capacity, owner changes, a keyed queue timeout or a full Actions queue | 503 with `Retry-After` | `ServiceUnavailableException` |
 | Publication may have happened before a failure | 500 | `CommitStateUnknownException`. A client that sent an idempotency key retries with it. |
 
 A commit that Crab knows it did not publish never answers 5xx after it is
@@ -916,9 +968,10 @@ unknown commit state
 ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/ErrorHandlers.java)),
 which fails the job and leaves its files in place.
 
-Branch contention
-therefore answers 409, which clients retry after they reload the table. A 503
-is sent only before admission and always carries `Retry-After`, which Iceberg
+A confirmed conflict answers 409. Reload the table before submitting a new
+attempt. If a keyed request times out in the branch queue, an earlier attempt
+may still commit. On 503 retry the **same key and request**. Crab includes
+`Retry-After`, which Iceberg
 Java's HTTP layer retries on its own
 ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/ExponentialHttpRequestRetryStrategy.java)).
 
@@ -940,27 +993,27 @@ and `transactions/commit` share one path:
 1. **Admit.** Verify the signature, resolve the prefix to a repository and
    ref, and require write access, capped by the key's scope. Tags and commit
    IDs are read-only.
-2. **Reserve.** With an `Idempotency-Key`, read or create the Repository Cell
-   reservation for it, bound to the key, repository, ref, account, and request
-   digest. A key reused with a different request answers 400. The reservation
-   holds metadata only, as browser file reservations do
-   ([browser file command persistence](../../../crates/crab-server/CELLAR.md#browser-file-command-persistence)):
-   the binding, the frozen publication plan, and the digest of an immutable
-   replay object in repository storage. The replay object carries the exact
-   commit objects and result, or the terminal rejection.
-   - A recorded rejection is replayed.
-   - A frozen plan is resolved from the publication receipt
-     (`crates/crab-server/src/git/receive/publish.rs:1605`). If the plan
-     committed, the replay object supplies the original answer. Otherwise
-     native receive retries the frozen attempt.
-3. **Take a turn.** The owning replica runs catalog commits to one branch one
-   at a time, in arrival order. A commit that waits longer than a bound
-   answers 409. The turn is an in-memory queue that is taken before any
-   publication lease, so it adds no lease ordering. It is not what makes
-   commits safe; the compare-and-swap in step 8 is. Without it, writers to
-   different tables would race for the branch head and use up their four
-   attempts under modest concurrency. A retry that arrives while its first
-   attempt is running waits behind it and then finds the reservation resolved.
+2. **Take a turn.** The owner serializes catalog commits per branch before
+   acquiring the storage writer lease. The queue waits up to 30 seconds.
+   An unkeyed request times out with 409. A keyed request gets 503 so the
+   client can check the original publication with the same key.
+   - If an unkeyed single-table writer was already waiting when another
+     unkeyed publication began, that publication can prove a conflict.
+     A successful commit to the same table with a different `main` snapshot
+     than the waiter requires saves the waiter a lease and metadata read.
+   - The queue never approves a write. Later requests revalidate against
+     Git, even if the queue still remembers an earlier snapshot. Keyed
+     retries always go through the reservation path after admission.
+3. **Reserve.** Bind the `Idempotency-Key` to the repository, ref, account
+   and request digest in the Repository Cell. Reusing the key with a
+   different request returns 400. The [reservation](../../../crates/crab-server/CELLAR.md#browser-file-command-persistence)
+   holds the binding, frozen plan and digest of the immutable replay object.
+   - A retry reads and verifies the stored object. The native receipt
+     settles a committed plan even if the branch has since moved. Otherwise
+     the server returns the recorded rejection or retries the frozen plan.
+   - A new submission can reuse the verified upload when its digest matches
+     the Cell's selected object. This saves one bounded artifact read.
+     If another owner won, load and verify that owner's object instead.
 4. **Read.** Open the current repository, take the branch head `H`, read each
    affected pointer and namespace marker at `H`, and load each current
    metadata file. Metadata files are immutable, so they are cached by
@@ -988,7 +1041,9 @@ and `transactions/commit` share one path:
    is rebuilt. A table whose pointer changed repeats step 5 against the new
    metadata. Stop after four attempts, as S3 writes do
    (`crates/crab-server/src/s3/writes.rs:48`), and answer 409. A keyed request
-   returns 409 for the frozen attempt that lost the race.
+   rechecks the native receipt after a conflict or uncertain publication
+   in case another owner committed the plan during the attempt. A confirmed
+   lost race returns 409. An unresolved publication stays uncertain.
 10. **Answer.** Return the new `metadata-location` and metadata. Nothing more
     is recorded, because the receipt already proves the publication.
 

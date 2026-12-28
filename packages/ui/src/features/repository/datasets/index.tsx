@@ -1,3 +1,5 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { Label } from "@/components/ui/label";
 import { ReportIssue } from "@/features/issues/source";
 import type { CodeThemes } from "@/lib/code-theme";
 import { RepositoryMarkdown } from "../files/markdown";
@@ -55,9 +57,10 @@ import {
 } from "@/components/ui/select";
 import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
+import { DatasetOverview } from "./overview";
 import { Lineage } from "./lineage";
 import { loadManifest } from "./manifest";
-import { IndexedRows } from "./indexed-rows";
+import { IndexedRows, useSplitIndex } from "./indexed-rows";
 import { DatasetWorkbench, SplitSql } from "./sql";
 import { SplitProfile } from "./profile";
 import type { ProjectFile } from "./python-project";
@@ -103,10 +106,13 @@ function DatasetFiles({
   const selectedFiles = useMemo(() => (file ? [file] : []), [file]);
   return (
     <>
-      <details open={!file} key={file ?? folder} className="rounded-lg border">
-        <summary className="cursor-pointer px-4 py-3 font-medium wrap-anywhere">
-          {folder ? displayHex(folder) : "Repository data files"}
-        </summary>
+      <Disclosure
+        expanded={!file}
+        key={file ?? folder}
+        className="rounded-lg border"
+        summaryClassName="px-4 py-3 font-medium wrap-anywhere"
+        summary={folder ? displayHex(folder) : "Repository data files"}
+      >
         <Result state={tree} timingLabel="Repository files">
           {(page) => {
             const entries = page.items.filter(
@@ -188,7 +194,7 @@ function DatasetFiles({
             );
           }}
         </Result>
-      </details>
+      </Disclosure>
       {file && (
         <section className="min-w-0 space-y-3" aria-label="Selected data file">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -317,6 +323,11 @@ function DatasetSplits({
           (requestedPanel === "card" && manifest.card)
         ? requestedPanel
         : undefined;
+  const indexState = useSplitIndex(
+    repo,
+    rev,
+    !panel && split?.viewer ? split : undefined,
+  );
   const showingSql = panel === "sql" || !split?.viewer;
   const showingProfile = panel === "profile" && !showingSql;
   const filterColumn = params.get("filter_column");
@@ -337,12 +348,12 @@ function DatasetSplits({
   const selectionControls = (
     <>
       <div className="flex min-w-0 items-center gap-1.5 max-sm:flex-[1_0_6rem] max-sm:flex-col max-sm:items-start">
-        <label
+        <Label
           htmlFor={`${controlId}-config`}
           className="text-xs font-medium text-muted-foreground"
         >
           Configuration
-        </label>
+        </Label>
         <Select
           value={splits.length ? config : ""}
           onValueChange={(value) => {
@@ -379,12 +390,12 @@ function DatasetSplits({
         </Select>
       </div>
       <div className="flex min-w-0 items-center gap-1.5 max-sm:flex-[1_0_6rem] max-sm:flex-col max-sm:items-start">
-        <label
+        <Label
           htmlFor={`${controlId}-split`}
           className="text-xs font-medium text-muted-foreground"
         >
           Split
-        </label>
+        </Label>
         <Select
           disabled={!splits.length}
           value={split?.split ?? ""}
@@ -425,6 +436,15 @@ function DatasetSplits({
   );
   return (
     <>
+      {split && (!panel || panel === "card") && (
+        <DatasetOverview
+          key={key}
+          indexState={indexState}
+          repo={repo}
+          manifest={manifest}
+          selected={split}
+        />
+      )}
       {panel === "python" && split ? (
         <header className="min-w-0 border-b">
           <h1 className="sr-only">Data Studio</h1>
@@ -603,11 +623,8 @@ function DatasetSplits({
             )}
             {split?.viewer && (
               <UseDatasetWith
-                hub={
-                  manifest.definition === "readme"
-                    ? repo.huggingface_endpoint
-                    : undefined
-                }
+                hub={split.sharded ? undefined : repo.huggingface_endpoint}
+                readme={manifest.definition === "readme"}
                 key={key}
                 repo={repo}
                 rev={rev}
@@ -710,6 +727,7 @@ function DatasetSplits({
             />
           ) : (
             <IndexedRows
+              indexState={indexState}
               edit={
                 branch &&
                 repo.access === "write" &&

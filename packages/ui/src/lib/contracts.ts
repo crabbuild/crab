@@ -59,7 +59,7 @@ export type IcebergCompute = { revision: string, subjects: Array<string>, };
 export type IcebergRunState = "running" | "completed" | "failed" | "cancelled" | "interrupted" | "result_too_large";
 
 // prettier-ignore
-export type IcebergRun = { statement?: IcebergQuery, id: string, request_id: string, commit: string | null, started_ms: number, finished_ms: number | null, state: IcebergRunState, background: boolean, statement_hash: string, inputs: string | null, result_bytes: number, };
+export type IcebergRun = { comparison?: string, favorite: boolean, statement?: IcebergQuery, id: string, request_id: string, commit: string | null, started_ms: number, finished_ms: number | null, state: IcebergRunState, background: boolean, statement_hash: string, inputs: string | null, result_bytes: number, };
 
 // prettier-ignore
 export type IcebergSource = { alias: string, namespace: Array<string>, table: string, snapshot: string | null, };
@@ -200,7 +200,7 @@ export type Reinstatement = { version: number, role: OrganizationRole, };
 export type InvitationView = { organization: Organization | null, invitation: Invitation | null, reinstatement?: Reinstatement, };
 
 // prettier-ignore
-export type OrganizationView = { organization: Organization, actor: string, role: OrganizationRole, can_create: boolean, };
+export type OrganizationView = { organization: Organization, actor: string, role: OrganizationRole, can_create: boolean, package_registries: boolean, };
 
 // prettier-ignore
 export type OrganizationPage<T> = { items: Array<T>, next: string | null, revision: number, };

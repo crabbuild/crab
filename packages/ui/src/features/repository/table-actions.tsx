@@ -9,16 +9,9 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { useRef, useState, type FormEvent } from "react";
-import { useMutation } from "@/components/discussion/mutations";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -27,7 +20,18 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
+import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { useMutation } from "@/components/discussion/mutations";
 import { endpoint, type Repository } from "@/lib/api";
 import type { IcebergSnapshot } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
@@ -55,7 +59,7 @@ const types = [
   "timestamptz",
   "binary",
   "uuid",
-];
+].map((value) => ({ value, label: value }));
 
 type Props = {
   repo: Repository;
@@ -164,6 +168,7 @@ function TableCommand({
   const dropping = action === "drop_table";
   const restoring = action === "restore_snapshot";
   const confirmName = dropping || restoring;
+  const snapshotId = useId();
   const [snapshot, setSnapshot] = useState("");
   const target = snapshots?.find((item) => item.id === snapshot);
   const branch = reference.replace(/^refs\/heads\//, "");
@@ -281,31 +286,34 @@ function TableCommand({
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={(event) => void submit(event)} className="space-y-4">
-          <fieldset disabled={mutation.pending} className="min-w-0 space-y-4">
+          <FieldSet disabled={mutation.pending} className="min-w-0">
             {restoring && (
-              <label className="block space-y-1.5">
-                <span className="block font-medium">Snapshot to restore</span>
-                <select
-                  className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor={snapshotId}>
+                  Snapshot to restore
+                </FieldLabel>
+                <FieldSelect
+                  id={snapshotId}
                   required
+                  disabled={mutation.pending}
                   value={snapshot}
-                  onChange={(event) => setSnapshot(event.currentTarget.value)}
-                >
-                  <option value="">Choose a snapshot</option>
-                  {snapshots?.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.id} · {item.operation}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={setSnapshot}
+                  options={[
+                    { value: "", label: "Choose a snapshot", disabled: true },
+                    ...(snapshots ?? []).map((item) => ({
+                      value: item.id,
+                      label: item.id + " · " + item.operation,
+                    })),
+                  ]}
+                />
                 {target && (
                   <span className="block text-xs text-muted-foreground">
                     {new Date(target.timestamp_ms).toLocaleString()}
                   </span>
                 )}
-              </label>
+              </Field>
             )}
-            <label className="block space-y-1.5">
+            <Label className="block space-y-1.5">
               <span className="block font-medium">
                 {confirmName
                   ? `Type ${table} to confirm`
@@ -324,7 +332,7 @@ function TableCommand({
                 value={name}
                 onChange={(event) => setName(event.currentTarget.value)}
               />
-            </label>
+            </Label>
             {!confirmName && (
               <p className="-mt-2 text-xs text-muted-foreground">
                 Use lowercase letters and numbers. Underscores are allowed
@@ -344,7 +352,7 @@ function TableCommand({
                     key={column.id}
                     className="grid grid-cols-2 items-center gap-x-3 gap-y-1 max-sm:rounded-md max-sm:border max-sm:bg-muted/50 max-sm:p-2 sm:grid-cols-[minmax(0,1fr)_8rem_auto_auto]"
                   >
-                    <label className="space-y-1">
+                    <Label className="block min-w-0">
                       <span className="sr-only">Column {index + 1} name</span>
                       <Input
                         required
@@ -356,35 +364,26 @@ function TableCommand({
                           })
                         }
                       />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="sr-only">Column {index + 1} type</span>
-                      <select
-                        className="h-8 w-full rounded-md border border-input bg-background px-2"
-                        value={column.type}
-                        onChange={(event) =>
-                          updateColumn(column.id, {
-                            type: event.currentTarget.value,
-                          })
-                        }
-                      >
-                        {types.map((type) => (
-                          <option key={type}>{type}</option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="flex h-8 items-center gap-1.5">
-                      <input
-                        type="checkbox"
+                    </Label>
+                    <FieldSelect
+                      className="w-full"
+                      label={`Column ${index + 1} type`}
+                      value={column.type}
+                      disabled={mutation.pending}
+                      onValueChange={(type) =>
+                        updateColumn(column.id, { type })
+                      }
+                      options={types}
+                    />
+                    <Label className="flex h-8 items-center gap-1.5">
+                      <Checkbox
                         checked={column.required}
-                        onChange={(event) =>
-                          updateColumn(column.id, {
-                            required: event.currentTarget.checked,
-                          })
+                        onCheckedChange={(value) =>
+                          updateColumn(column.id, { required: value === true })
                         }
                       />
                       Required
-                    </label>
+                    </Label>
                     <Button
                       type="button"
                       size="icon"
@@ -418,7 +417,7 @@ function TableCommand({
                 </Button>
               </div>
             )}
-          </fieldset>
+          </FieldSet>
           {mutation.error && (
             <p role="alert" className="text-destructive">
               {mutation.error}

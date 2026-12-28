@@ -563,7 +563,11 @@ export function DiffView({
             descriptor={asset}
           />
         ) : (
-          <TableFileDiff repo={repo} file={state.data} />
+          <TableFileDiff
+            access={review?.tableAccess}
+            repo={repo}
+            file={state.data}
+          />
         ))}
       {isCollapsed ? null : load ? (
         <Result state={state}>

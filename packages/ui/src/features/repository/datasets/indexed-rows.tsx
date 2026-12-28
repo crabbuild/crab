@@ -1,3 +1,5 @@
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import { useGrid } from "../files/previews/data/grid-controls";
 import { Exports } from "./exports";
 import type { EditTarget } from "./edit";
@@ -29,7 +31,7 @@ import {
 } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { endpoint, useRequest } from "@/lib/api";
+import { endpoint, requestExactIntegers, useRequest } from "@/lib/api";
 import { formatCount } from "@/lib/format";
 import {
   ChevronLeftIcon,
@@ -48,7 +50,7 @@ import {
   type ChartSelection,
   type DatasetRow,
 } from "./chart-data";
-import type { FilterSeed } from "./model";
+import { classNameFor, type DatasetSplit, type FilterSeed } from "./model";
 import {
   IndexPreparing,
   preparationPoll,
@@ -65,6 +67,7 @@ export type Index =
       commit: string;
       rows: number;
       converted_parquet: boolean;
+      converted_bytes?: number;
       sharded?: boolean;
       columnar?: boolean;
       equality_field?: number | null;
@@ -94,6 +97,7 @@ const POLL = {
     "state" in data && data.state === "pending" ? preparationPoll(data) : null,
 };
 function RowBrowser({
+  profile,
   initialSelection,
   account,
   params,
@@ -106,6 +110,7 @@ function RowBrowser({
   seed,
   edit,
 }: Address & {
+  profile?: Ready;
   initialSelection: Selection;
   index: Extract<Index, { state: "ready" }>;
   csrf: string;
@@ -153,17 +158,6 @@ function RowBrowser({
   const filterControls = useId();
   const { action, ...predicate } = rowRequest(selection, sort);
   const selectors = { rev, config, split };
-  const { data: summary } = useRequest<Ready | PendingPreparation>(
-    endpoint(repo, "datasets/profile", selectors),
-    repo.id,
-  );
-  const profile =
-    summary?.state === "ready" &&
-    summary.commit === rev &&
-    summary.config === config &&
-    summary.split === split
-      ? summary
-      : undefined;
   const projection = projected.length ? projected.join(",") : undefined;
   const indexed =
     index.columns?.filter((c) => c.indexed).map((c) => c.name) ?? [];
@@ -177,7 +171,7 @@ function RowBrowser({
       length: String(PAGE_SIZE),
     }),
     repo.id,
-    undefined,
+    requestExactIntegers<Page>,
     POLL,
   );
   const data = state.data;
@@ -380,26 +374,25 @@ function RowBrowser({
                     Columns to read
                   </legend>
                   {index.columns.map(({ id, name }) => (
-                    <label
+                    <Label
                       key={id}
                       className="flex items-start gap-2 break-all text-sm"
                     >
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 size-4 accent-primary"
+                      <Checkbox
+                        className="mt-0.5"
                         checked={projected.includes(id)}
                         disabled={projected.length === 1 && projected[0] === id}
-                        onChange={() => {
+                        onCheckedChange={(checked) => {
                           setProjected((current) =>
-                            current.includes(id)
-                              ? current.filter((column) => column !== id)
-                              : [...current, id],
+                            checked === true
+                              ? [...current, id]
+                              : current.filter((column) => column !== id),
                           );
                           setOffsets(FIRST_PAGE);
                         }}
                       />
                       {name}
-                    </label>
+                    </Label>
                   ))}
                 </fieldset>
               </PopoverContent>
@@ -520,7 +513,11 @@ function RowBrowser({
                   {OPERATORS.find(
                     ([operator]) => operator === c.op,
                   )?.[1].toLowerCase()}{" "}
-                  {c.value}
+                  {classNameFor(
+                    profile?.class_names,
+                    c.column,
+                    Number(c.value),
+                  ) ?? c.value}
                   <Button
                     size="icon-xs"
                     variant="ghost"
@@ -767,7 +764,36 @@ function RowBrowser({
   );
 }
 
+export function useSplitIndex(
+  repo: StudioView["repo"],
+  rev: string,
+  selected?: DatasetSplit,
+) {
+  const { config, split } = selected ?? {};
+  const selectors = { rev, config, split };
+  const state = useRequest<Index>(
+    selected ? endpoint(repo, "datasets/index", selectors) : null,
+    repo.id,
+    undefined,
+    POLL,
+  );
+  const ready = state.data?.state === "ready" && state.data.commit === rev;
+  const { data: summary } = useRequest<Ready | PendingPreparation>(
+    ready ? endpoint(repo, "datasets/profile", selectors) : null,
+    repo.id,
+  );
+  const profile =
+    summary?.state === "ready" &&
+    summary.commit === rev &&
+    summary.config === config &&
+    summary.split === split
+      ? summary
+      : undefined;
+  return { state, profile };
+}
+
 export function IndexedRows({
+  indexState: { state, profile },
   account,
   params,
   repo,
@@ -777,13 +803,11 @@ export function IndexedRows({
   csrf,
   seed,
   edit,
-}: Address & { csrf: string; seed?: FilterSeed }) {
-  const state = useRequest<Index>(
-    endpoint(repo, "datasets/index", { rev, config, split }),
-    repo.id,
-    undefined,
-    POLL,
-  );
+}: Address & {
+  csrf: string;
+  seed?: FilterSeed;
+  indexState: ReturnType<typeof useSplitIndex>;
+}) {
   let initialSelection: Selection;
   try {
     initialSelection = restored(params);
@@ -817,6 +841,7 @@ export function IndexedRows({
           />
         ) : index.commit === rev ? (
           <RowBrowser
+            profile={profile}
             edit={edit}
             initialSelection={initialSelection}
             account={account}

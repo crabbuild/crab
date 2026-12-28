@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Disclosure } from "@/components/ui/collapsible";
 import { Result } from "@/components/request/result";
 import { useMutation } from "@/components/discussion/mutations";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -21,13 +22,12 @@ export function ComputeAccess({
   );
   const mutation = useMutation(csrf, repo);
   return (
-    <details
+    <Disclosure
       className="min-w-0 rounded-lg border p-3 text-sm"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="SQL compute access"
     >
-      <summary className="cursor-pointer font-medium">
-        SQL compute access
-      </summary>
       <p className="my-2 text-muted-foreground">
         Admins can run server SQL. Grant compute to direct members without
         changing their repository role. Grants require current membership and
@@ -103,6 +103,6 @@ export function ComputeAccess({
           </Button>
         </div>
       )}
-    </details>
+    </Disclosure>
   );
 }

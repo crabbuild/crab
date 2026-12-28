@@ -23,6 +23,9 @@ ON package_registry_routes(registry_id);
 CREATE INDEX package_registry_routes_by_owner_state
 ON package_registry_routes(owner, state, slug);
 
+CREATE INDEX IF NOT EXISTS package_registry_routes_by_ecosystem
+ON package_registry_routes(owner, state, ecosystem, slug);
+
 CREATE TABLE package_registry_catalog_command_receipts (
     request_id BLOB PRIMARY KEY CHECK (length(request_id) = 16),
     digest BLOB NOT NULL CHECK (length(digest) = 32),

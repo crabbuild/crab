@@ -11,7 +11,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crab_coordination::{GcFenceHeartbeat, GcFenceLease};
@@ -86,6 +86,35 @@ pub(super) struct TableCommit {
     pub(super) table: TableName,
     pub(super) requirements: Vec<Requirement>,
     pub(super) updates: Vec<Update>,
+}
+
+/// A successful single-table publication witnessed by this branch's queue.
+#[derive(Debug)]
+pub(super) struct Published {
+    started: Instant,
+    table: TableName,
+    snapshot: Option<i64>,
+}
+
+impl Published {
+    fn conflicts(&self, queued: Instant, change: &Change) -> bool {
+        // Only an overlapping publication proves a conflict. A later caller
+        // could be looking at a Git reset, even while this queue is busy.
+        if queued >= self.started {
+            return false;
+        }
+        let Change::Commit(commits) = change else {
+            return false;
+        };
+        let [commit] = commits.as_slice() else {
+            return false;
+        };
+        self.table == commit.table
+            && commit.requirements.iter().any(|requirement| {
+                matches!(requirement, Requirement::AssertRefSnapshotId { reference, snapshot_id }
+                if reference == "main" && *snapshot_id != self.snapshot)
+            })
+    }
 }
 
 /// A table at one metadata file.
@@ -199,11 +228,20 @@ impl Catalog {
         let actor = crate::app::actor(&self.principal).map_err(|_| {
             CatalogError::Forbidden("Use an account to publish table changes".to_owned())
         })?;
-        let _turn = self
+        let queued = Instant::now();
+        let mut turn = self
             .server
             .iceberg
-            .turn(self.repository.id, &branch)
+            .turn(self.repository.id, &branch, replay.is_some())
             .await?;
+        // A keyed retry must resolve its receipt even if its original
+        // snapshot is now stale. The queue can only reject, never approve.
+        if replay.is_none() && turn.as_ref().is_some_and(|p| p.conflicts(queued, &change)) {
+            self.audit("catalog_change", None, false);
+            return Err(CatalogError::CommitFailed(
+                "Concurrent commit changed the main snapshot. Reload the table and retry".into(),
+            ));
+        }
         let lease = GcFenceLease::acquire_writer(
             self.repository.store.inner(),
             self.repository.layout.repo_prefix(),
@@ -221,7 +259,7 @@ impl Catalog {
             () = cancelled.cancelled() => Err(CatalogError::StateUnknown(
                 "Table publication admission ended; check the branch before retrying".into(),
             )),
-            result = self.publish_admitted(&change, replay, expected, branch, &actor) => result,
+            result = self.publish_admitted(&change, replay, expected, branch, &actor, &mut turn) => result,
         };
         heartbeat.stop().await;
         if let Err(error) = lease.release().await {
@@ -249,6 +287,7 @@ impl Catalog {
         expected: Option<ObjectId>,
         branch: String,
         actor: &Identity,
+        published: &mut Option<Published>,
     ) -> Result<Outcome, CatalogError> {
         let key = (
             self.repository.config.owner.clone(),
@@ -280,6 +319,7 @@ impl Catalog {
                 old: Some(head),
                 new: Some(id),
             };
+            let started = Instant::now();
             match receive::publish_objects(
                 Arc::clone(&self.server),
                 self.principal.clone(),
@@ -291,7 +331,19 @@ impl Catalog {
             )
             .await
             {
-                Ok(()) => return Ok(built.outcome),
+                Ok(()) => {
+                    if let (Change::Commit(commits), Outcome::Tables(tables)) =
+                        (change, &built.outcome)
+                        && let ([commit], [table]) = (commits.as_slice(), tables.as_slice())
+                    {
+                        *published = Some(Published {
+                            started,
+                            table: commit.table.clone(),
+                            snapshot: table.metadata.refs.get("main").map(|r| r.snapshot_id),
+                        });
+                    }
+                    return Ok(built.outcome);
+                }
                 Err(error) if error.branch_moved() && attempt < PUBLISH_ATTEMPTS => continue,
                 Err(error) => return Err(publication_failure(&error)),
             }
