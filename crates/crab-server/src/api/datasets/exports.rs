@@ -2,8 +2,8 @@
 use super::*;
 use crate::cells::repository::{
     dataset_exports::{
-        Action, Change, Format, Inspect, Job, MAX_BYTES, MAX_ROWS, Outcome, Plan,
-        State as ExportState, VIEW_BYTES, VIEW_ROWS, View,
+        Action, Change, Format, Inspect, Job, MAX_BYTES, MAX_ROWS, Outcome, PART_ROWS,
+        PARTITIONED_ROWS, Plan, State as ExportState, VIEW_BYTES, VIEW_ROWS, View,
     },
     dataset_jobs::{Artifact, Receipt, Status},
 };
@@ -82,7 +82,14 @@ async fn history(
         .into_iter()
         .rev()
         .map(|job| {
+            let parts=if job.state==ExportState::Ready{
+              job.parts.iter().enumerate().filter_map(|(index,part)|{
+                let artifact=part.artifact.as_ref().filter(|a|a.bytes>0)?;
+                Some(json!({"number":index+1,"matched":part.matched,"bytes":artifact.bytes,"blake3":blake3::Hash::from_bytes(artifact.digest).to_string()}))
+              }).collect::<Vec<_>>()
+            }else{Vec::new()};
             json!({
+                "part_count":job.parts.len(),"completed":job.parts.iter().filter(|p|p.artifact.is_some()).count(),"parts":parts,
                 "id": job.id, "source": job.plan.target.split,
                 "offset": job.plan.offset, "count": job.plan.count,
                 "format": format(&job), "selection":job.plan.view.is_some(),"matched":job.matched,
@@ -134,7 +141,16 @@ async fn submit(
             }) {
                 return Err(input("Pass comma-separated dataset field IDs"));
             }
-            (0, VIEW_ROWS)
+            if view.partitioned {
+                if rows == 0 || rows > PARTITIONED_ROWS as u64 || view.sort.is_some() {
+                    return Err(input(
+                        "Partitioned views require source order and 1 to 800,000 source rows",
+                    ));
+                }
+                (0, rows as usize)
+            } else {
+                (0, VIEW_ROWS)
+            }
         }
         (None, Some(offset), Some(count))
             if (1..=MAX_ROWS).contains(&count)
@@ -189,11 +205,12 @@ fn limit(job: &Job) -> u64 {
     }
 }
 
-fn path(repo: &Repository, job: &Job) -> object_store::path::Path {
+fn path(repo: &Repository, job: &Job, part: Option<usize>) -> object_store::path::Path {
     repo.layout.repo_path(&format!(
-        "v2/derived/dataset-exports-v1/{}/{}.{}",
+        "v2/derived/dataset-exports-v1/{}/{}{}.{}",
         repo.id,
         job.object,
+        part.map(|i| format!("-part-{}", i + 1)).unwrap_or_default(),
         match format(job) {
             Format::Jsonl => "jsonl",
             Format::Csv => "csv",
@@ -219,7 +236,14 @@ async fn revoke(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Download {
+    part: Option<usize>,
+}
+
 async fn download(
+    Query(request): Query<Download>,
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, id)): Path<(String, String, Uuid)>,
@@ -230,7 +254,16 @@ async fn download(
         .into_iter()
         .find(|j| j.id == id && j.state == ExportState::Ready)
         .ok_or(app::Error::NotFound)?;
-    let artifact = job.artifact.as_ref().ok_or(index::Error::Invalid)?;
+    let part = match (job.parts.is_empty(), request.part) {
+        (true, None) => None,
+        (false, Some(n)) if n > 0 && n <= job.parts.len() => Some(n - 1),
+        _ => return Err(input("Select a valid export part")),
+    };
+    let artifact = match part {
+        Some(i) => job.parts[i].artifact.as_ref().filter(|a| a.bytes > 0),
+        None => job.artifact.as_ref(),
+    }
+    .ok_or(app::Error::NotFound)?;
     let Ok(permit) = read_admission::acquire_bulk(&server) else {
         return Err(Problem::Busy);
     };
@@ -246,7 +279,7 @@ async fn download(
     }
     let body = repo
         .store
-        .get_immutable_bounded(&path(&repo, &job), limit(&job))
+        .get_immutable_bounded(&path(&repo, &job, part), limit(&job))
         .await
         .map_err(index::Error::from)?;
     if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest {
@@ -295,6 +328,7 @@ async fn produce(
     server: &Server,
     repo: &Repository,
     job: &Job,
+    part: Option<usize>,
     cancel: &CancellationToken,
 ) -> Result<(Artifact, usize), Problem> {
     let principal = if job.plan.local && server.auth.is_none() {
@@ -312,7 +346,9 @@ async fn produce(
         let reader =
             sharded::Reader::new(server, &principal, repo, &data, cancel, &projections, None);
         let mut body = Vec::new();
-        let mut offset = job.plan.offset;
+        let mut offset = part.map_or(job.plan.offset, |i| (i * PART_ROWS) as u64);
+        let end = part.map(|i| ((i + 1) * PART_ROWS).min(job.plan.count) as u64);
+        let mut previous = None;
         let mut cursor = None;
         let mut matched = 0;
         let view = job.plan.view.as_ref();
@@ -341,7 +377,18 @@ async fn produce(
             else {
                 return Err(Problem::Busy);
             };
+            // Partition boundaries are absolute source ordinals. A sparse
+            // filtered page may already contain matches in the next part.
             for row in rows {
+                if let Some(end) = end {
+                    if row.row_idx >= end {
+                        return Ok((body, matched));
+                    }
+                    if row.row_idx < offset || previous.is_some_and(|i| i >= row.row_idx) {
+                        return Err(index::Error::Invalid.into());
+                    }
+                    previous = Some(row.row_idx);
+                }
                 if view.is_none() && row.row_idx != job.plan.offset + matched as u64 {
                     return Err(index::Error::Invalid.into());
                 }
@@ -351,6 +398,9 @@ async fn produce(
                 if body.len() as u64 > limit(job) || matched > job.plan.count {
                     return Err(Problem::Budget);
                 }
+            }
+            if end.is_some_and(|stop| next_offset.is_some_and(|next| next >= stop)) {
+                return Ok((body, matched));
             }
             if view.is_none() && matched == job.plan.count {
                 return Ok((body, matched));
@@ -367,6 +417,16 @@ async fn produce(
     .await;
     data.operation.finish(Ok(())).await?;
     let (body, matched) = result?;
+    if part.is_some() && matched == 0 {
+        queries::actor(server, repo, &principal).await?;
+        return Ok((
+            Artifact {
+                bytes: 0,
+                digest: *blake3::hash(&[]).as_bytes(),
+            },
+            0,
+        ));
+    }
     let output = format(job);
     let body = if output == Format::Jsonl {
         body
@@ -389,7 +449,7 @@ async fn produce(
         bytes: body.len() as u64,
         digest: *blake3::hash(&body).as_bytes(),
     };
-    let path = path(repo, job);
+    let path = path(repo, job, part);
     match repo.store.create_strict(&path, body).await {
         Ok(()) => {}
         Err(StorageError::StateConflict { .. }) => {
@@ -409,15 +469,17 @@ async fn produce(
 
 pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<bool, Problem> {
     let lease = Uuid::now_v7();
-    let Outcome::Task(job) = change(server, repo, id, Action::Claim(lease)).await? else {
-        return Ok(false);
+    let job = match change(server, repo, id, Action::Claim(lease)).await? {
+        Outcome::Task(job) => job,
+        Outcome::Accepted => return Ok(true),
+        _ => return Ok(false),
     };
     let action = if job.state == ExportState::Running {
         let cancel = server.cancellation.child_token();
         let _guard = cancel.clone().drop_guard();
         match tokio::time::timeout(
             Duration::from_secs(150),
-            produce(server, repo, &job, &cancel),
+            produce(server, repo, &job, job.partition(lease), &cancel),
         )
         .await
         {
@@ -431,9 +493,12 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
             }
         }
     } else {
-        match repo.store.delete(&path(repo, &job)).await {
-            Ok(()) | Err(StorageError::NotFound { .. }) => {}
-            Err(error) => return Err(index::Error::from(error).into()),
+        for i in 0..job.parts.len().max(1) {
+            let part = (!job.parts.is_empty()).then_some(i);
+            match repo.store.delete(&path(repo, &job, part)).await {
+                Ok(()) | Err(StorageError::NotFound { .. }) => {}
+                Err(error) => return Err(index::Error::from(error).into()),
+            }
         }
         Action::Remove(lease)
     };

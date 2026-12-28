@@ -262,19 +262,22 @@ try {
   await studio.getByRole("button", { name: "Analyze & export" }).click();
 
   await analysis.getByText("Background export · All matches").click();
+  await analysis
+    .getByRole("checkbox", { name: /Partition by source row/ })
+    .check();
   await analysis.getByRole("combobox", { name: "Background format" }).click();
   await page.getByRole("option", { name: "Parquet" }).click();
   await analysis.getByText("Queue all matches").click();
   const artifact = page.waitForEvent("download", { timeout: 45000 });
   await analysis
-    .getByText("Download matches · PARQUET")
+    .getByText("Download part 1 · PARQUET")
     .click({ timeout: 40000 });
   const parquetBytes = await readFile(await (await artifact).path());
   assert.equal(parquetBytes.subarray(0, 4).toString(), "PAR1");
   assert.equal(parquetBytes.subarray(-4).toString(), "PAR1");
   await expect(analysis.getByText(/1 matched/)).toBeVisible();
   await analysis.getByRole("button", { name: "Revoke", exact: true }).click();
-  await expect(analysis.getByText("Download matches · PARQUET")).toHaveCount(0);
+  await expect(analysis.getByText("Download part 1 · PARQUET")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await studio.getByRole("button", { name: "Remove condition 1" }).click();
   await studio

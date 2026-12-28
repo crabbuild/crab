@@ -12496,6 +12496,108 @@ for (const unsaved of [false, true])
       ).toContainText("Newer authored draft");
   });
 
+test("Data Studio queues partitioned views and downloads only complete parts", async ({
+  page,
+}) => {
+  const source = { commit: oid, config: "default", split: "train" };
+  let status = "empty";
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...source, files: ["train.jsonl"], viewer: true }],
+        },
+      });
+    if (pathname.endsWith("/profile") || pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          ...source,
+          state: "ready",
+          rows: 110000,
+          columns: pathname.endsWith("/profile") ? [] : undefined,
+        },
+      });
+    if (pathname.endsWith("/exports/one")) {
+      expect(searchParams.get("part")).toBe("3");
+      return route.fulfill({
+        contentType: "application/x-ndjson",
+        body: '{"id":109999}\n',
+      });
+    }
+    if (pathname.endsWith("/exports")) {
+      if (route.request().method() === "POST") {
+        expect(route.request().postDataJSON().view).toMatchObject({
+          partitioned: true,
+          format: "jsonl",
+          conditions: '[{"column":"id","op":"ge","value":12}]',
+        });
+        status = "running";
+        return route.fulfill({ status: 202, json: { id: "one" } });
+      }
+      return route.fulfill({
+        json: {
+          items:
+            status === "empty"
+              ? []
+              : [
+                  {
+                    id: "one",
+                    source,
+                    state: status,
+                    matched: status === "ready" ? 109988 : null,
+                    selection: true,
+                    format: "jsonl",
+                    part_count: 3,
+                    completed: status === "ready" ? 3 : 1,
+                    created: 0,
+                    expires: 90000,
+                    bytes: null,
+                    releases: 0,
+                    attempts: 3,
+                    parts: [1, 2, 3].map((number) => ({
+                      number,
+                      matched:
+                        number === 3 ? 10000 : number === 1 ? 49988 : 50000,
+                      bytes: 44000,
+                      blake3: "a".repeat(64),
+                    })),
+                  },
+                ],
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ...source,
+        rows: [{ row_idx: 12, row: { id: 12 } }],
+        next_offset: 13,
+      },
+    });
+  });
+  const criteria = JSON.stringify([{ column: "id", op: "ge", value: "12" }]);
+  await page.goto(
+    "/team/project/datasets/main?criteria=" + encodeURIComponent(criteria),
+  );
+  await page.getByText("Analyze & export").click();
+  const dialog = page.getByRole("dialog", { name: "Analyze & export" });
+  await dialog.getByText("Background export · All matches").click();
+  await dialog
+    .getByRole("checkbox", { name: /Partition by source row/ })
+    .check();
+  await dialog.getByText("Queue all matches").click();
+  await expect(dialog.getByText("1 of 3 parts complete")).toBeVisible();
+  await expect(dialog.getByText(/Download part/)).toHaveCount(0);
+  status = "ready";
+  await dialog.getByText("Refresh history").click();
+  const pending = page.waitForEvent("download");
+  await dialog.getByText("Download part 3 · JSONL").click();
+  const file = await pending;
+  expect(file.suggestedFilename()).toBe("dataset-one-part-3.jsonl");
+  expect(await readFile(await file.path(), "utf8")).toBe('{"id":109999}\n');
+});
+
 test("Data Studio projects sharded columns and keeps paging and filters revision-pinned", async ({
   page,
 }) => {

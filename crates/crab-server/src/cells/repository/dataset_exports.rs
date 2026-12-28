@@ -16,6 +16,8 @@ const RETENTION_MS: i64 = 86_400_000;
 const LEASE_MS: i64 = 180_000;
 pub(crate) const MAX_BYTES: u64 = 16 << 20;
 pub(crate) const MAX_ROWS: usize = 10_000;
+pub(crate) const PART_ROWS: usize = 50_000;
+pub(crate) const PARTITIONED_ROWS: usize = 16 * PART_ROWS;
 pub(crate) const VIEW_ROWS: usize = 100_000;
 pub(crate) const VIEW_BYTES: u64 = 64 << 20;
 
@@ -30,6 +32,8 @@ pub(crate) enum Format {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct View {
+    #[serde(default)]
+    pub partitioned: bool,
     pub format: Format,
     pub query: Option<String>,
     pub conditions: Option<String>,
@@ -61,6 +65,14 @@ pub(crate) enum State {
     Removed,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Part {
+    pub artifact: Option<Artifact>,
+    pub matched: usize,
+    attempts: u8,
+    lease: Option<(Uuid, i64)>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Job {
     pub id: Uuid,
@@ -69,6 +81,8 @@ pub(crate) struct Job {
     pub created: i64,
     pub expires: i64,
     pub state: State,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
     pub artifact: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched: Option<usize>,
@@ -80,10 +94,98 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    fn due(&self, now: i64) -> bool {
-        self.state != State::Removed
-            && self.lease.is_none_or(|(_, until)| until <= now)
-            && (self.expires <= now || !matches!(self.state, State::Ready))
+    pub(crate) fn partition(&self, lease: Uuid) -> Option<usize> {
+        self.parts
+            .iter()
+            .position(|part| part.lease.is_some_and(|(key, _)| key == lease))
+    }
+
+    fn next(&self, now: i64) -> Option<usize> {
+        self.parts.iter().position(|part| {
+            part.artifact.is_none() && part.lease.is_none_or(|(_, until)| until <= now)
+        })
+    }
+
+    fn due(&self, now: i64, current: bool) -> bool {
+        if self.state == State::Removed || self.lease.is_some_and(|(_, until)| until > now) {
+            return false;
+        }
+        let active = self
+            .parts
+            .iter()
+            .filter(|part| part.lease.is_some_and(|(_, until)| until > now))
+            .count();
+        // Cleanup must wait for expired, revoked or failed writers to stop
+        // before deleting every possible object for the job.
+        if !current
+            || self.expires <= now
+            || matches!(self.state, State::Revoked | State::Failed | State::Expired)
+        {
+            return active == 0;
+        }
+        self.state != State::Ready
+            && (self.parts.is_empty() || active < 3 && self.next(now).is_some())
+    }
+
+    fn claim(&mut self, lease: Uuid, now: i64, current: bool) -> Outcome {
+        if !current || self.expires <= now {
+            self.state = State::Expired;
+        }
+        if matches!(self.state, State::Queued | State::Running) {
+            if let Some(index) = self.next(now) {
+                let part = &mut self.parts[index];
+                if part.attempts >= 3 {
+                    self.state = State::Failed;
+                    return Outcome::Accepted;
+                }
+                part.attempts += 1;
+                part.lease = Some((lease, now + LEASE_MS));
+                self.attempts += 1;
+                self.state = State::Running;
+                return Outcome::Task(Box::new(self.clone()));
+            }
+            if self.attempts >= 3 {
+                self.state = State::Failed;
+            } else {
+                self.attempts += 1;
+                self.state = State::Running;
+            }
+        }
+        self.lease = Some((lease, now + LEASE_MS));
+        Outcome::Task(Box::new(self.clone()))
+    }
+
+    fn finish_part(
+        &mut self,
+        lease: Uuid,
+        now: i64,
+        result: Option<(Artifact, usize)>,
+    ) -> Result<Outcome> {
+        let Some(index) = self.partition(lease) else {
+            return Ok(Outcome::Unavailable);
+        };
+        let part = &mut self.parts[index];
+        if part.lease.is_none_or(|(_, until)| until <= now) {
+            return Ok(Outcome::Unavailable);
+        }
+        part.lease = None;
+        let Some((artifact, matched)) = result else {
+            self.state = State::Failed;
+            return Ok(Outcome::Accepted);
+        };
+        if artifact.bytes > VIEW_BYTES
+            || matched > (self.plan.count - index * PART_ROWS).min(PART_ROWS)
+            || (matched == 0) != (artifact.bytes == 0)
+        {
+            return Err(Error::Invalid("Invalid export part"));
+        }
+        part.artifact = Some(artifact);
+        part.matched = matched;
+        if self.parts.iter().all(|p| p.artifact.is_some()) {
+            self.state = State::Ready;
+            self.matched = Some(self.parts.iter().map(|p| p.matched).sum());
+        }
+        Ok(Outcome::Accepted)
     }
 
     fn owned(&self, actor: &Identity) -> bool {
@@ -114,12 +216,7 @@ pub(super) fn pending(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Work>
     let jobs = cx.document::<Vec<Job>>(KEY)?.unwrap_or_default();
     Ok(jobs
         .into_iter()
-        .find(|j| {
-            j.due(cx.now_ms())
-                || (j.plan.target.scope != scope
-                    && j.state != State::Removed
-                    && j.lease.is_none_or(|(_, end)| end <= cx.now_ms()))
-        })
+        .find(|j| j.due(cx.now_ms(), j.plan.target.scope == scope))
         .map(|j| Work {
             target: Target {
                 scope,
@@ -172,7 +269,11 @@ impl Mutation for Change {
             let plan = *plan;
             plan.target.key()?;
             if plan.target.scope != scope
-                || if plan.view.is_some() {
+                || if plan.view.as_ref().is_some_and(|v| v.partitioned) {
+                    plan.offset != 0
+                        || !(1..=PARTITIONED_ROWS).contains(&plan.count)
+                        || plan.view.as_ref().is_some_and(|v| v.sort.is_some())
+                } else if plan.view.is_some() {
                     plan.offset != 0 || plan.count != VIEW_ROWS
                 } else {
                     !(1..=MAX_ROWS).contains(&plan.count)
@@ -201,7 +302,13 @@ impl Mutation for Change {
                 };
                 jobs.remove(pos);
             }
+            let parts = if plan.view.as_ref().is_some_and(|v| v.partitioned) {
+                vec![Part::default(); plan.count.div_ceil(PART_ROWS)]
+            } else {
+                Vec::new()
+            };
             jobs.push(Job {
+                parts,
                 id,
                 object,
                 plan,
@@ -227,25 +334,18 @@ impl Mutation for Change {
                     .is_some_and(|(key, until)| key == lease && now < until)
             };
             match action {
-                Action::Claim(lease)
-                    if job.due(now)
-                        || (!current
-                            && job.state != State::Removed
-                            && job.lease.is_none_or(|(_, end)| end <= now)) =>
+                Action::Claim(lease) if job.due(now, current) => job.claim(lease, now, current),
+                Action::Finish(lease, result)
+                    if current
+                        && !job.parts.is_empty()
+                        && job.state == State::Running
+                        && now < job.expires =>
                 {
-                    if !current || job.expires <= now {
-                        job.state = State::Expired;
+                    let outcome = job.finish_part(lease, now, result)?;
+                    if matches!(&outcome, Outcome::Unavailable) {
+                        return reject(outcome);
                     }
-                    if matches!(job.state, State::Queued | State::Running) {
-                        if job.attempts >= 3 {
-                            job.state = State::Failed;
-                        } else {
-                            job.attempts += 1;
-                            job.state = State::Running;
-                        }
-                    }
-                    job.lease = Some((lease, now + LEASE_MS));
-                    Outcome::Task(Box::new(job.clone()))
+                    outcome
                 }
                 Action::Finish(lease, artifact)
                     if current
@@ -280,6 +380,7 @@ impl Mutation for Change {
                         && matches!(job.state, State::Expired | State::Failed | State::Revoked) =>
                 {
                     job.lease = None;
+                    job.parts.clear();
                     job.state = State::Removed;
                     Outcome::Accepted
                 }
