@@ -1276,8 +1276,6 @@ async fn assert_closures(host: &Host, repo: &Repository, path: &Path) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn branches_from_commits_inside_the_first_push_store_only_what_they_change() {
-    /// Far below the list of every object, which takes 20 bytes for each.
-    const SMALL: u64 = 12 * 1024;
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
     let host = fleet.start("owner", &requests).await;
@@ -1286,6 +1284,8 @@ async fn branches_from_commits_inside_the_first_push_store_only_what_they_change
     let maintenance = pause_maintenance(&host, &repo).await;
     import_history(&path, 1_500, 600);
     push(&path, &url(&host), ["main".to_owned()]).await;
+    let objects = ["rev-list", "--objects", "--no-object-names", "main"];
+    let objects = success(&path, &objects).await.lines().count() as u64;
 
     let mut leaves = Vec::new();
     let mut branch = async |behind: usize| {
@@ -1315,7 +1315,13 @@ async fn branches_from_commits_inside_the_first_push_store_only_what_they_change
     for behind in [6, 101] {
         branch(behind).await;
     }
-    assert!(leaves.iter().all(|(_, bytes)| *bytes < SMALL), "{leaves:?}");
+    // A list of every object would take 20 bytes for each. A leaf names the few that
+    // each commit behind changed, next to the parts that every leaf has.
+    let is_small = |bytes: u64| bytes * 3 < objects * 20;
+    assert!(
+        leaves.iter().all(|(_, bytes)| is_small(*bytes)),
+        "{leaves:?} for {objects} objects"
+    );
     assert_closures(&host, &repo, &path).await;
     let clone = fleet.local.path().join("clone");
     let args = ["clone", "--mirror", &url(&host), clone.to_str().unwrap()];
