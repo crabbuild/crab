@@ -26,6 +26,11 @@ if sys.argv[1] == "push":
         "test": Dataset.from_dict({"id": [3, 4]}),
     }).push_to_hub(name, private=True)
     commit.write_text(result.oid)
+    api.create_repo("alice/published", repo_type="dataset", private=True)
+    api.upload_file(
+        repo_id="alice/published", repo_type="dataset", path_in_repo="README.md",
+        path_or_fileobj=b"# Original documentation\n",
+    )
     api.create_repo("alice/typed", repo_type="dataset", private=True)
     card = b"""---
 language: [en, fr]
@@ -166,5 +171,13 @@ elif sys.argv[1] == "stream":
         assert response.headers["X-Repo-Commit"] == old
     data = load_dataset(name, name="default", split="test", revision=commit.read_text(), streaming=True)
     assert list(data) == [{"id": 3}, {"id": 4}]
+    published = api.dataset_info("alice/published")
+    assert published.private and published.sha
+    for split in ("train", "test"):
+        rows = load_dataset(
+            "alice/published", name="default", split=split,
+            revision=published.sha, streaming=True,
+        )
+        assert list(rows) == [{"text": "wizard " + split}]
 else:
     raise ValueError(f"Unknown dataset qualification phase {sys.argv[1]}")

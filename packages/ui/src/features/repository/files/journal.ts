@@ -47,6 +47,9 @@ export interface UploadIntent extends OwnedIntent {
   kind: "upload";
   body: FileMetadata;
   files: UploadManifest[];
+  // A generated companion file has no original on disk to reselect after
+  // reload. Keep its exact text and expected blob with the upload receipt.
+  generated?: ProjectEdit;
   wire_sha256: string;
 }
 export interface ProjectIntent extends OwnedIntent {
@@ -216,6 +219,7 @@ export const fileJournal = submissionJournal<FileIntent>(
           "body",
           "files",
           "wire_sha256",
+          "generated",
         ])
       )
         throw invalid();
@@ -244,6 +248,18 @@ export const fileJournal = submissionJournal<FileIntent>(
         paths.add(f.path_hex.toLowerCase());
         if (!f.lfs) total += f.size;
       }
+      if (value.generated !== undefined) {
+        const generated = value.generated;
+        if (
+          !object(generated) ||
+          typeof generated.content !== "string" ||
+          !validProjectEdits([generated]) ||
+          value.files.length >= maxFiles ||
+          paths.has(String(generated.path_hex).toLowerCase())
+        )
+          throw invalid();
+        total += new TextEncoder().encode(generated.content).length;
+      }
       if (total > maxInlineTotal) throw invalid();
     } else if (value.kind === "project") {
       if (
@@ -270,9 +286,12 @@ export function matchesFileResult(result: FileResult, intent: FileIntent) {
       : Array.isArray(result.paths_hex) &&
         JSON.stringify(result.paths_hex) ===
           JSON.stringify(
-            (intent.kind === "project" ? intent.body.files : intent.files).map(
-              (f) => f.path_hex.toLowerCase(),
-            ),
+            (intent.kind === "project"
+              ? intent.body.files
+              : intent.generated
+                ? [...intent.files, intent.generated]
+                : intent.files
+            ).map((f) => f.path_hex.toLowerCase()),
           ))
   );
 }

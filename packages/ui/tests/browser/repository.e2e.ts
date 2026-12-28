@@ -9543,6 +9543,228 @@ test("file-tree add menu commits a file and keeps GitHub control spacing", async
     .toBe("Hello, team!");
 });
 
+test("Data Studio creates the first dataset on mobile in one commit", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.route(
+    (url) => url.pathname.endsWith("/refs"),
+    (r) =>
+      r.fulfill({
+        json: {
+          head: null,
+          unborn_head: "refs/heads/main",
+          refs: [],
+          generation: 1,
+        },
+      }),
+  );
+  const requests: string[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    (r) => {
+      requests.push(r.request().postData()!);
+      const body = r.request().postDataJSON();
+      return r.fulfill({
+        status: 201,
+        json: {
+          repository_id: "00000000-0000-4000-8000-000000000099",
+          request_id: body.request_id,
+          branch: body.branch,
+          commit: "2".repeat(40),
+          paths_hex: body.files.map((f: { path_hex: string }) => f.path_hex),
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/datasets/main?scenario=protected");
+  await page.getByRole("button", { name: "Create dataset" }).click();
+  const wizard = page.getByRole("dialog", { name: "Create dataset" });
+  await wizard.getByLabel("Dataset title").fill("My corpus");
+  await wizard.getByLabel("Language codes").fill("en, fr");
+  await wizard.getByRole("button", { name: "Choose data" }).click();
+  const pick = wizard.getByLabel("Choose files to upload");
+  const file = {
+    name: "train.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("id,text\n1,train\n"),
+  };
+  await pick.setInputFiles({ ...file, name: "sample.exe" });
+  await expect(wizard.getByRole("alert")).toContainText("Choose CSV");
+  await pick.setInputFiles([file, { ...file, name: "test.csv" }]);
+  const split = wizard.getByLabel("Split for test.csv");
+  await expect(split).toHaveValue("test");
+  await split.fill("all");
+  const review = wizard.getByRole("button", { name: "Review dataset" });
+  await review.click();
+  await expect(wizard.getByRole("alert")).toContainText("reserved");
+  await split.fill("validation");
+  await wizard.getByRole("button", { name: "Back" }).click();
+  await expect(wizard.getByLabel("Dataset title")).toHaveValue("My corpus");
+  await wizard.getByRole("button", { name: "Choose data" }).click();
+  await review.click();
+  await expect(wizard.getByText("First commit on main")).toBeVisible();
+  await wizard.getByText("Create README.md").click();
+  const card = await wizard.locator("pre").textContent();
+  expect(card).toContain('language: ["en","fr"]');
+  expect(card).toContain('split: "validation"');
+  expect(card).toContain("# My corpus");
+  expect(requests).toHaveLength(0);
+  expect(
+    await wizard.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await expectNoAccessibilityViolations(page);
+  await wizard
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  await expect(
+    page.getByRole("link", { name: "Open dataset", exact: true }),
+  ).toHaveAttribute("href", /\/datasets\/2{40}.*split=train/);
+  expect(requests).toHaveLength(1);
+  expect(JSON.parse(requests[0])).toMatchObject({
+    expected_head: "0".repeat(40),
+    branch: "refs/heads/main",
+    files: [
+      ...["train.csv", "test.csv"].map((name) => ({
+        path_hex: pathHex("data/" + name),
+        content_base64: file.buffer.toString("base64"),
+      })),
+      { path_hex: pathHex("README.md"), content: card },
+    ],
+  });
+});
+
+test("Data Studio publishes on a protected branch and recovers the exact card with original files", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/datasets/splits"),
+    (r) => r.fulfill({ status: 404, json: { message: "No dataset" } }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/file-preview"),
+    (r) =>
+      r.fulfill({
+        json: {
+          mode: "100644",
+          commit: oid,
+          oid: "6".repeat(40),
+          classification: "OrdinaryGit",
+          preview: { state: "inline", text: "# Keep me\n" },
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    (r) => {
+      requests.push(r.request().postData()!);
+      if (requests.length === 1) return r.abort("failed");
+      const body = r.request().postDataJSON();
+      return r.fulfill({
+        status: 201,
+        json: {
+          repository_id: "00000000-0000-4000-8000-000000000099",
+          request_id: body.request_id,
+          branch: "refs/heads/" + body.new_branch,
+          commit: "8".repeat(40),
+          paths_hex: body.files.map((f: { path_hex: string }) => f.path_hex),
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/datasets/main?scenario=protected");
+  await page.getByRole("button", { name: "Create dataset" }).click();
+  const wizard = page.getByRole("dialog", { name: "Create dataset" });
+  await wizard.getByRole("button", { name: "Choose data" }).click();
+  const original = {
+    name: "train.jsonl",
+    mimeType: "application/x-ndjson",
+    buffer: Buffer.from('{"id":7}\n'),
+  };
+  await wizard.getByLabel("Choose files to upload").setInputFiles(original);
+  await wizard.getByRole("button", { name: "Review dataset" }).click();
+  await wizard.getByLabel("New branch name").fill("dataset-proposal");
+  await wizard.getByRole("button", { name: "Propose changes" }).click();
+  await expect.poll(() => requests.length).toBe(1);
+  const body = JSON.parse(requests[0]);
+  expect(body).toMatchObject({
+    expected_head: oid,
+    new_branch: "dataset-proposal",
+  });
+  expect(body.files[1]).toMatchObject({
+    expected_blob: "6".repeat(40),
+    content: expect.stringContaining("# Keep me\n"),
+  });
+  await page.reload();
+  const recovery = await openRecovery(page, "Saved file command");
+  await recovery
+    .getByLabel("Reselect original upload files")
+    .setInputFiles(original);
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText("8".repeat(40));
+  expect(requests).toEqual([requests[0], requests[0]]);
+});
+test("Data Studio preserves existing card metadata and hides creation on a pinned commit", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname.endsWith("/datasets/splits"),
+    (r) => r.fulfill({ status: 404, json: { message: "No dataset" } }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/file-preview"),
+    (r) =>
+      r.fulfill({
+        json: {
+          mode: "100644",
+          commit: oid,
+          oid: pathOid,
+          classification: "OrdinaryGit",
+          preview: {
+            state: "inline",
+            text: "---\nlicense: mit\n---\n# Project\n",
+          },
+        },
+      }),
+  );
+  let uploads = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    (r) => {
+      uploads++;
+      return r.abort();
+    },
+  );
+  const create = page.getByRole("button", { name: "Create dataset" });
+  await page.goto("/team/project/datasets/" + oid);
+  await expect(page.getByRole("region", { name: "Data Studio" })).toBeVisible();
+  await expect(create).toHaveCount(0);
+  await page.goto("/team/project/datasets/main");
+  await create.click();
+  const wizard = page.getByRole("dialog", { name: "Create dataset" });
+  await wizard.getByLabel("Language codes").fill("invalid code");
+  const choose = wizard.getByRole("button", { name: "Choose data" });
+  await expect(choose).toBeDisabled();
+  await wizard.getByLabel("Language codes").fill("en");
+  await choose.click();
+  await wizard.getByLabel("Choose files to upload").setInputFiles({
+    name: "data.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("id\n1\n"),
+  });
+  await wizard.getByRole("button", { name: "Review dataset" }).click();
+  await expect(wizard.getByRole("alert")).toContainText(
+    "already has front matter",
+  );
+  await expect(
+    wizard.getByRole("button", { name: "Commit changes" }),
+  ).toHaveCount(0);
+  expect(uploads).toEqual(0);
+});
+
 test("file-tree add menu uploads text and binary files in one commit", async ({
   page,
 }) => {

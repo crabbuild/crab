@@ -549,6 +549,28 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 
 ## Data Studio
 
+### Publish a dataset
+
+1. Open **Datasets** on a writable branch with no detected dataset, or in
+   an empty repository. Select **Create dataset**. Visibility stays unchanged.
+2. Enter a title and configuration. Optionally add a description, language
+   codes and a license. Select **Choose data**.
+3. Choose up to 128 nonempty files in one format (CSV, JSONL, Parquet,
+   Arrow or TXT) with lowercase extensions. Check each suggested split.
+   Paths stay under `data/` with up to 30 subfolders in total.
+4. Select **Review dataset**. Check the Git and Git LFS destinations and the
+   generated README. Existing plain README text stays below the card. If it
+   already contains front matter, edit its metadata in the file editor.
+5. Commit the files and card together or propose changes on a new branch.
+   Select **Open dataset** to check preparation and inspect the committed rows.
+   For a proposal, use **Review changes** to open the pull request form.
+
+If the reply is lost, open **Saved file command** in the same tab. Reselect
+the original files or folders. The saved command includes the generated card.
+Retry the original request after checking the paths.
+
+### Find a dataset
+
 Open **Browse datasets** in the repository catalog or visit `/-/datasets`
 to search repositories by name or description. Select **Filters** to combine
 formats, modalities, languages, licenses, tasks and sizes. Choosing French
