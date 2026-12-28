@@ -42,6 +42,7 @@ const DURING_SCAN: u8 = 3;
 const STORAGE_UNAVAILABLE: u8 = 4;
 const COMPACTION_OUTPUT: u8 = 5;
 const COMPACTION_PUBLISH: u8 = 6;
+const REPLAY_MISSING: u8 = 7;
 
 struct StorageGate {
     upstream: String,
@@ -54,6 +55,12 @@ async fn proxy(State(gate): State<Arc<StorageGate>>, request: Request) -> Respon
     if gate.pause.load(Ordering::Acquire) == STORAGE_UNAVAILABLE {
         gate.hit.notify_one();
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if gate.pause.load(Ordering::Acquire) == REPLAY_MISSING
+        && request.method() == Method::GET
+        && request.uri().path().contains("/table-catalog-replay/")
+    {
+        return StatusCode::NOT_FOUND.into_response();
     }
     let (parts, body) = request.into_parts();
     let target = parts
@@ -407,19 +414,37 @@ finally:
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a built Crab Server, isolated RustFS, and the pinned Iceberg engines"]
 async fn rustfs_iceberg_release_gate() {
-    iceberg_gate(Scenario::Release).await;
+    iceberg_gate(Gate::Engines).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated RustFS, the Iceberg OpenAPI document, PyIceberg and DuckDB"]
+async fn rustfs_iceberg_catalog_contract() {
+    iceberg_gate(Gate::Catalog("contract")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated RustFS and the pinned Apache REST Compatibility Kit"]
+async fn rustfs_iceberg_apache_compatibility() {
+    iceberg_gate(Gate::Catalog("compatibility")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a built Crab Server and isolated RustFS"]
+async fn rustfs_iceberg_transaction_recovery() {
+    iceberg_gate(Gate::Recovery).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated RustFS, PyIceberg and the native query binaries"]
 async fn rustfs_iceberg_query_coordinator_loss() {
-    iceberg_gate(Scenario::Query).await;
+    iceberg_gate(Gate::Query).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated RustFS, PyIceberg and a built Crab Server"]
 async fn rustfs_iceberg_mixed_compaction_failover() {
-    iceberg_gate(Scenario::Mixed).await;
+    iceberg_gate(Gate::Mixed).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -646,13 +671,125 @@ async fn storage_gate() -> (
     (gate, endpoint, handle)
 }
 
-enum Scenario {
-    Release,
+async fn transaction_recovery(
+    fixture: &ProcessFixture,
+    gate: &Arc<StorageGate>,
+    key: &Key,
+    prefix: &str,
+    token: &str,
+) {
+    let a = fixture.first.origin.as_str();
+    let b = fixture.second.origin.as_str();
+    let mut owner = fixture.start(&fixture.first).await;
+    let peer = fixture.start(&fixture.second).await;
+    let tables = [("orders", Uuid::now_v7()), ("refunds", Uuid::now_v7())];
+    let changes = tables.map(|(name, uuid)| {
+        json!({
+            "identifier":{"namespace":["recovery"],"name":name},
+            "requirements":[{"type":"assert-create"}],
+            "updates":[
+                {"action":"assign-uuid","uuid":uuid},
+                {"action":"add-schema","schema":{"type":"struct","schema-id":0,
+                    "fields":[{"id":1,"name":"id","type":"long","required":true}]}},
+                {"action":"set-current-schema","schema-id":-1},
+                {"action":"add-spec","spec":{"spec-id":0,"fields":[]}},
+                {"action":"set-default-spec","spec-id":-1},
+                {"action":"add-sort-order","sort-order":{"order-id":0,"fields":[]}},
+                {"action":"set-default-sort-order","sort-order-id":-1}
+            ]
+        })
+    });
+    let body = serde_json::to_vec(&json!({"table-changes":changes})).unwrap();
+    let id = Uuid::now_v7().to_string();
+    let submit = |origin: &str, body: &[u8]| {
+        signed_client(
+            &fixture.client,
+            "execute-api",
+            Method::POST,
+            &format!("{origin}/api/iceberg/v1/{prefix}/transactions/commit"),
+            body,
+            key,
+            &[("idempotency-key", &id)],
+        )
+    };
+    let lost = hold_publication(gate, submit(a, &body), AFTER_PUBLISH).await;
+    owner.kill().await.unwrap();
+    assert!(lost.await.unwrap().is_err());
+
+    // Advance the branch on the new owner. Rebuilding either assert-create
+    // against this head would conflict, even though both pointers landed.
+    retry_table(&fixture.client, key, b, prefix, &Uuid::now_v7().to_string(),
+        br#"{"name":"later","schema":{"type":"struct","fields":[{"id":1,"name":"id","type":"long","required":true}]}}"#,
+    ).await;
+    gate.pause.store(REPLAY_MISSING, Ordering::Release);
+    let missing = submit(b, &body).send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        missing.json::<Value>().await.unwrap()["error"]["type"],
+        "CommitStateUnknownException"
+    );
+    gate.pause.store(0, Ordering::Release);
+
+    let recovered = fixture.start(&fixture.first).await;
+    let (left, right) = tokio::join!(submit(a, &body).send(), submit(b, &body).send());
+    for response in [left, right] {
+        assert_eq!(response.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+    let changed = serde_json::to_vec(&json!({"table-changes":[changes[0]]})).unwrap();
+    let conflict = submit(b, &changed).send().await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    let checkout = fixture.local.path().join("transaction");
+    run(git_authenticated(token)
+        .args([
+            "clone",
+            "--branch",
+            "dev",
+            &format!("{b}/git/team/private.git"),
+        ])
+        .arg(&checkout))
+    .await;
+    // Seed, namespace, both table creations together, then the later write.
+    assert_eq!(
+        local_git(&checkout, &["rev-list", "--count", "HEAD"]).await,
+        "4"
+    );
+    for (name, uuid) in tables {
+        let path = format!("HEAD^:.iceberg/recovery/{name}.json");
+        let pointer: Value =
+            serde_json::from_str(&local_git(&checkout, &["show", &path]).await).unwrap();
+        assert_eq!(pointer["table-uuid"], uuid.to_string());
+        let loaded = signed_client(
+            &fixture.client,
+            "execute-api",
+            Method::GET,
+            &format!("{b}/api/iceberg/v1/{prefix}/namespaces/recovery/tables/{name}"),
+            b"",
+            key,
+            &[],
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+        assert_eq!(pointer["metadata-location"], loaded["metadata-location"]);
+    }
+    stop(recovered).await;
+    stop(peer).await;
+}
+
+enum Gate {
+    Catalog(&'static str),
+    Engines,
+    Recovery,
     Query,
     Mixed,
 }
 
-async fn iceberg_gate(scenario: Scenario) {
+async fn iceberg_gate(scenario: Gate) {
     let (gate, endpoint, _proxy) = storage_gate().await;
     let mut fixture = ProcessFixture::new("iceberg-release").await;
     let listeners: [TcpListener; 2] =
@@ -733,6 +870,11 @@ async fn iceberg_gate(scenario: Scenario) {
         "HEAD:refs/heads/maintenance",
     ]))
     .await;
+    if let Gate::Catalog(phase) = scenario {
+        engine_phase(&fixture, &key, a, &s3_a, &s3_b, phase).await;
+        stop(first).await;
+        return;
+    }
     let config: Value = signed_client(
         &fixture.client,
         "execute-api",
@@ -766,7 +908,7 @@ async fn iceberg_gate(scenario: Scenario) {
     .error_for_status()
     .unwrap();
     stop(first).await;
-    if !matches!(scenario, Scenario::Release) {
+    if matches!(scenario, Gate::Query | Gate::Mixed) {
         let raw = std::fs::read_to_string(&fixture.second.config).unwrap();
         std::fs::write(
             &fixture.second.config,
@@ -778,7 +920,7 @@ async fn iceberg_gate(scenario: Scenario) {
         .unwrap();
         fixture.storage_endpoint = endpoint;
         let mut owner = fixture.start(&fixture.first).await;
-        if matches!(scenario, Scenario::Mixed) {
+        if matches!(scenario, Gate::Mixed) {
             engine_phase(&fixture, &key, a, &s3_a, &s3_b, "prepare-maintenance").await;
             let branch = "refs/heads/maintenance";
             run(git_authenticated(token)
@@ -968,6 +1110,10 @@ async fn iceberg_gate(scenario: Scenario) {
         return;
     }
     fixture.storage_endpoint = endpoint;
+    if matches!(scenario, Gate::Recovery) {
+        transaction_recovery(&fixture, &gate, &key, prefix, token).await;
+        return;
+    }
     let mut first = fixture.start(&fixture.first).await;
     let mut second = fixture.start(&fixture.second).await;
 

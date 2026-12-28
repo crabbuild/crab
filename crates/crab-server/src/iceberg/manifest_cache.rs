@@ -173,12 +173,12 @@ pub(super) fn lookup<T: DeserializeOwned>(db: &Connection, key: &[u8; 32]) -> Op
     serde_json::from_slice(&bytes).ok()
 }
 
-pub(super) fn save(db: &mut Connection, key: &[u8; 32], value: &impl Serialize) {
+pub(super) fn save(db: &mut Connection, key: &[u8; 32], value: &impl Serialize) -> bool {
     let Ok(bytes) = serde_json::to_vec(value) else {
-        return;
+        return false;
     };
     if bytes.len() > 4 * 1024 * 1024 {
-        return;
+        return false;
     }
     let digest = blake3::keyed_hash(key, &bytes);
     if db
@@ -192,7 +192,9 @@ pub(super) fn save(db: &mut Connection, key: &[u8; 32], value: &impl Serialize) 
             "DELETE FROM manifests WHERE id IN (SELECT id FROM manifests ORDER BY id LIMIT 128)",
             [],
         );
+        return false;
     }
+    true
 }
 
 #[cfg(test)]

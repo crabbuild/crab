@@ -17,6 +17,7 @@ use super::{Index, Record, Store, indexed};
 #[derive(Debug, PartialEq)]
 enum Mode {
     All,
+    Native,
     TableData,
     NativeTableData,
     Shuffle,
@@ -30,6 +31,7 @@ pub(in crate::iceberg) struct Provider {
     read_delay: std::time::Duration,
     gets: AtomicUsize,
     heads: AtomicUsize,
+    lists: AtomicUsize,
     suspended: AtomicBool,
     pub(super) gate: Option<tokio::sync::Semaphore>,
 }
@@ -43,6 +45,7 @@ impl Default for Provider {
             read_delay: std::time::Duration::ZERO,
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
             suspended: AtomicBool::new(false),
             gate: None,
         }
@@ -59,6 +62,14 @@ impl Provider {
             physical: Some(store),
             read_delay,
             mode: Mode::NativeTableData,
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::iceberg) fn native(origin: &Store) -> Self {
+        Self {
+            mode: Mode::Native,
+            inner: origin.inner().clone(),
             ..Default::default()
         }
     }
@@ -91,6 +102,10 @@ impl Provider {
         }
     }
 
+    pub(in crate::iceberg) fn take_lists(&self) -> usize {
+        self.lists.swap(0, Ordering::Relaxed)
+    }
+
     pub(in crate::iceberg) fn take_requests(&self) -> (usize, usize) {
         (
             self.gets.swap(0, Ordering::Relaxed),
@@ -110,7 +125,7 @@ impl ObjectStore for Provider {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         // Leave metadata CAS and all non-data traffic on the native fixture.
         let tracked = match self.mode {
-            Mode::All => true,
+            Mode::All | Mode::Native => true,
             Mode::Shuffle => path.as_ref().contains("/table-uploads/shuffle-v1/"),
             _ => path.as_ref().contains("/tables/") && path.as_ref().contains("/data/"),
         };
@@ -131,7 +146,10 @@ impl ObjectStore for Provider {
         let mut result = source.get_opts(path, opts).await?;
         // In provider qualification the wrapper only counts requests.
         // Preserve the backend's own version, range metadata and payload.
-        if matches!(self.mode, Mode::NativeTableData | Mode::Shuffle) {
+        if matches!(
+            self.mode,
+            Mode::Native | Mode::NativeTableData | Mode::Shuffle
+        ) {
             return Ok(result);
         }
         result.meta.version = if self.suspended.load(Ordering::Relaxed) {
@@ -164,6 +182,7 @@ impl ObjectStore for Provider {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.lists.fetch_add(1, Ordering::Relaxed);
         let objects = self.inner.list(prefix);
         if let Some(disk) = &self.physical {
             use futures_util::StreamExt;

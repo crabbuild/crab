@@ -38,6 +38,7 @@ to see what stays fixed during a read. Then compare
 | [Package registry design](crab-package-registry.md) | OCI and package ecosystem parity, registry authority, object storage, access, and release gates |
 | [S3 gateway design](crab-s3-gateway.md) | Logical crabfs URIs, S3 protocol, durable multipart design, phased implementation and acceptance gates |
 | [Iceberg Tables on Crab Repositories](iceberg-tables.md) | Iceberg REST catalog with Git-ref commits and rename-stable table storage: preview status, design, cleanup, and delivery milestones |
+| [Native Iceberg production plan](iceberg-production.md) | Implementation order and release gates for compatibility, scale, access, maintenance, retention, recovery and managed billing |
 | [Server-side SQL production plan](iceberg-sql-production.md) | Durable jobs, Arrow results, resource isolation, compute workers, distributed execution, SQL correctness and release gates |
 | [Storage Layer](storage-layer.md) | Object store abstraction, S3 layout, xorb format, retry/multipart |
 | [Engine: Chunking & Dedup](engine-chunking-dedup.md) | CDC algorithm, dedup tiers, xorb packing, staging area |
