@@ -2421,6 +2421,80 @@ async fn imported_manifest_takes_priority_over_upstream_readme_mappings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn split_summaries_page_private_jobs_without_probing_missing_receipts() {
+    use crate::tests::auth_state::DelayedAuth;
+    use crab_storage::{Store, test_support::CountingObjectStore};
+
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(DelayedAuth::default())));
+    let h = Harness::new_with_store(false, false, Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let limit = super::dataset_jobs::SUMMARY_LIMIT;
+    let splits = (0..=limit)
+        .map(|i| json!({"name": format!("s{i}"), "files":["data.jsonl"]}))
+        .collect::<Vec<_>>();
+    let manifest =
+        json!({"version":1, "configurations":[{"name":"default", "splits":splits}]}).to_string();
+    let history = git::history_with_entries(&[
+        (super::MANIFEST, 0o100644, manifest.as_bytes()),
+        ("data.jsonl", 0o100644, b"{\"id\":1}\n"),
+    ]);
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let url = format!("{root}/splits?rev={commit}&summary_offset=");
+    let denied = h
+        .http
+        .get(format!("{}{url}0", h.origin))
+        .send()
+        .await
+        .unwrap();
+    assert!(denied.status().is_client_error());
+    let params = format!("rev={commit}&config=default&split=s0");
+    request_preparation(&h, root, &params, &cookie)
+        .await
+        .error_for_status()
+        .unwrap();
+    counter.reset();
+    let first = h.json(&format!("{url}0"), &cookie).await;
+    assert_eq!(first["commit"], commit.to_string());
+    assert_eq!(first["summaries"].as_array().unwrap().len(), limit);
+    assert_eq!(first["summaries"][0]["state"], "queued");
+    assert_eq!(
+        first["summaries"][1],
+        json!({"state":null, "rows":null, "converted_bytes":null, "config":"default", "split":"s1"})
+    );
+    let last = h.json(&format!("{url}{limit}"), &cookie).await;
+    assert_eq!(last["summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(last["summaries"][0]["split"], format!("s{limit}"));
+    assert!(
+        counter
+            .requests()
+            .iter()
+            .all(|request| !request.location.ends_with("ready.json"))
+    );
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let index = ready(&h, root, &params, &cookie).await;
+    let done = h.json(&format!("{url}0"), &cookie).await;
+    assert_eq!(
+        done["summaries"][0],
+        json!({"state":"ready","rows":1,"converted_bytes":index["converted_bytes"],"config":"default","split":"s0"})
+    );
+    worker.abort();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn layout_prepares_without_a_manifest_and_sorts_filtered_source_ordinals() {
     let h = Harness::new(false).await;
     let repo = h

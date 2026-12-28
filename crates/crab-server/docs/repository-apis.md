@@ -1333,12 +1333,19 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 | Endpoint | Additional query parameters | Result |
 | --- | --- | --- |
 | `GET /splits` | None | Commit, `definition` (manifest, readme or layout), `imported` indicating a provenance file, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
+| `GET /splits` | `summary_offset` | A comparison page with `commit`, zero-based `offset` and up to 16 `summaries` in split listing order |
 | `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, `converted_parquet` and, when converted, the file size in `converted_bytes` |
 | `GET /profile` | `config`, `split` | Whole-split column summaries for the exact commit |
 | `GET /rows` | `config`, `split`, optional `offset` and `length` | Rows in manifest shard order |
 | `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in indexed string values |
 | `GET /filter` | Same as rows plus `column`, `op`, and `value` or `conditions`, optional `sort` and `descending` | Typed scalar comparisons. Operators are `eq`, `ne`, `lt`, `le`, `gt`, and `ge` |
 | `GET /parquet` | `config`, `split` | Download the converted Parquet file, with HTTP byte ranges. Existing Parquet shards keep their repository file URLs |
+
+Each split summary includes `config`, `split`, job `state`, `rows` and
+`converted_bytes`. The last three are nullable. Comparisons read only
+current repository job records. A null state leaves readiness unknown,
+including for older receipts. Use `GET /index` for an individual split.
+Advance by the number of summaries returned. An empty page ends the list.
 
 Pass `conditions` as a URL-encoded JSON array of up to eight comparisons
 (4,096 bytes decoded), for example

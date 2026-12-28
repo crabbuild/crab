@@ -34,6 +34,22 @@ try {
       }),
     ).toBeVisible({ timeout: 45000 });
   }
+  const overview = studio.getByRole("region", { name: "Dataset overview" });
+  const toggleOverview = overview.getByRole("button", {
+    name: /configuration/,
+  });
+  await toggleOverview.click();
+  const comparison = overview.getByRole("table", { name: "Dataset splits" });
+  for (const split of ["train", "test"]) {
+    const row = comparison
+      .getByRole("row")
+      .filter({ hasText: "default / " + split });
+    await expect(
+      row.getByRole("cell", { name: "2", exact: true }),
+    ).toBeVisible();
+    await expect(row).toContainText(/ready/i);
+  }
+  await toggleOverview.click();
   await studio
     .getByRole("button", { name: "Inspect row 2", exact: true })
     .click();
@@ -83,7 +99,7 @@ try {
   const pinned = await typed.getAttribute("href");
   assert(pinned?.match(/\/datasets\/[0-9a-f]{40}\?/));
   await typed.click();
-  const overview = studio.getByRole("region", { name: "Dataset overview" });
+
   await expect(overview.getByText("License · mit")).toBeVisible();
   await expect(overview.getByText("Format · CSV")).toBeVisible();
   await overview.getByRole("button", { name: /configuration/ }).click();
@@ -94,6 +110,18 @@ try {
   await expect(rows.getByRole("cell", { name: "pos · 1" })).toBeVisible({
     timeout: 45000,
   });
+  await expect(overview.getByText("2 rows", { exact: true })).toBeVisible();
+  await expect(overview.getByText("3 fields", { exact: true })).toBeVisible();
+  await expect(
+    overview.getByRole("link", { name: /label · 2 labels/ }),
+  ).toHaveAttribute(
+    "href",
+    new RegExp(
+      "/datasets/" +
+        new URL(pinned, base).pathname.split("/").pop() +
+        "\\?.*panel=profile",
+    ),
+  );
   await rows.getByRole("combobox", { name: "Filter label by class" }).click();
   await page.getByRole("option", { name: "neg", exact: true }).click();
   await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();

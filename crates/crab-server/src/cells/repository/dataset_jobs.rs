@@ -471,6 +471,67 @@ fn new_job(target: Target) -> Job {
     }
 }
 
+pub(crate) const SUMMARY_LIMIT: usize = 16;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Summary {
+    config: String,
+    split: String,
+    state: Option<DatasetJobState>,
+    rows: Option<u64>,
+    converted_bytes: Option<u64>,
+}
+
+pub(crate) struct Summaries;
+
+impl Read for Summaries {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 528;
+    type Input = (Scope, Vec<Split>);
+    type Output = Vec<Summary>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        (scope, splits): Self::Input,
+    ) -> Result<Self::Output> {
+        scope.validate(context)?;
+        if splits.len() > SUMMARY_LIMIT {
+            return Err(Error::Invalid("Too many dataset split summaries"));
+        }
+        // A missing job can still have a legacy receipt. Leave it unknown here
+        // so a comparison never probes object storage for individual splits.
+        splits
+            .into_iter()
+            .map(|split| {
+                let target = Target { scope, split };
+                let key = target.key()?;
+                let job = load(context, &key)?;
+                let state = job
+                    .as_ref()
+                    .map(|job| job.view(context, &key))
+                    .transpose()?
+                    .map(|job| job.state);
+                let (rows, converted_bytes) = match job.map(|job| job.state) {
+                    Some(State::Complete(Receipt::Ready { rows, parquet, .. })) => {
+                        (Some(rows), parquet.map(|file| file.artifact.bytes))
+                    }
+                    Some(State::Complete(
+                        Receipt::Columnar { rows, .. } | Receipt::Sharded { rows, .. },
+                    )) => (Some(rows), None),
+                    _ => (None, None),
+                };
+                Ok(Summary {
+                    config: target.split.config,
+                    split: target.split.split,
+                    state,
+                    rows,
+                    converted_bytes,
+                })
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct Get;
 
 impl Read for Get {

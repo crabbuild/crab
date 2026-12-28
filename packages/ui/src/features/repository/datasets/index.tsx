@@ -60,7 +60,7 @@ import { RevisionPicker } from "../refs/picker";
 import { DatasetOverview } from "./overview";
 import { Lineage } from "./lineage";
 import { loadManifest } from "./manifest";
-import { IndexedRows } from "./indexed-rows";
+import { IndexedRows, useSplitIndex } from "./indexed-rows";
 import { DatasetWorkbench, SplitSql } from "./sql";
 import { SplitProfile } from "./profile";
 import type { ProjectFile } from "./python-project";
@@ -323,6 +323,11 @@ function DatasetSplits({
           (requestedPanel === "card" && manifest.card)
         ? requestedPanel
         : undefined;
+  const indexState = useSplitIndex(
+    repo,
+    rev,
+    !panel && split?.viewer ? split : undefined,
+  );
   const showingSql = panel === "sql" || !split?.viewer;
   const showingProfile = panel === "profile" && !showingSql;
   const filterColumn = params.get("filter_column");
@@ -433,10 +438,11 @@ function DatasetSplits({
     <>
       {split && (!panel || panel === "card") && (
         <DatasetOverview
+          key={key}
+          indexState={indexState}
           repo={repo}
           manifest={manifest}
           selected={split}
-          href={href}
         />
       )}
       {panel === "python" && split ? (
@@ -721,6 +727,7 @@ function DatasetSplits({
             />
           ) : (
             <IndexedRows
+              indexState={indexState}
               edit={
                 branch &&
                 repo.access === "write" &&

@@ -811,6 +811,7 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<iceberg_maintenance::Status>(context, input)
         }
         dataset_jobs::Get::ID => invoke_read::<dataset_jobs::Get>(context, input),
+        dataset_jobs::Summaries::ID => invoke_read::<dataset_jobs::Summaries>(context, input),
         dataset_jobs::Assistance::ID => invoke_read::<dataset_jobs::Assistance>(context, input),
         dataset_jobs::Due::ID => invoke_read::<dataset_jobs::Due>(context, input),
         dataset_jobs::Checkpoints::ID => invoke_read::<dataset_jobs::Checkpoints>(context, input),
