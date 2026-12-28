@@ -37,6 +37,9 @@ const RECORDED_OBJECTS: u64 = 256 * 1024;
 const HELD_CLOSURES: usize = 16;
 /// Objects that one read keeps in memory, unless less of it is free.
 const READ_OBJECTS: usize = 256;
+/// Commits that a walk may read for each have inside of a recorded change. Every such
+/// have saves at least one commit with its content, which costs far more to send.
+const SHORTENING_COMMITS: usize = 16;
 /// Commits that the walk passes at once, newest first.
 const WALK_COMMITS: usize = 32;
 /// How often the walk goes on although only commits of the client are left.
@@ -285,10 +288,9 @@ impl<'a> FetchNegotiation<'a> {
     }
 
     /// Drop the objects that any of some known closures holds.
-    async fn without(&self, closures: &[Closure], mut oids: Vec<Oid>) -> Result<Vec<Oid>> {
-        let mut held = self.holds(closures, &oids).await?.into_iter();
-        oids.retain(|_| !held.next().unwrap_or_default());
-        Ok(oids)
+    async fn without(&self, closures: &[Closure], oids: Vec<Oid>) -> Result<Vec<Oid>> {
+        let held = self.holds(closures, &oids).await?;
+        Ok(without(oids, held))
     }
 
     /// Select what the client lacks of the wants' closures.
@@ -360,13 +362,17 @@ impl<'a> FetchNegotiation<'a> {
             self.recall(&open).await?;
             open = self.recorded(open, &mut planned, &mut selected).await?;
         }
+        if self.shorten(operation, &mut selected).await? {
+            strategy = "shortened_changes";
+        }
         if !open.is_empty() {
             strategy = "commit_walk";
             let (held, others) = self.held(&[]).await?;
             let walk = Walk {
                 negotiation: &*self,
                 operation,
-                held: &held,
+                held: Held::Closures(&held),
+                commits: NATIVE_FETCH_COMMITS,
             };
             if !walk.run(&open, &others, &mut selected).await? {
                 if !others.is_empty() || !open.iter().all(|want| self.known.contains_key(want)) {
@@ -445,6 +451,30 @@ impl<'a> FetchNegotiation<'a> {
             planned.push(closure);
         }
         Ok(open)
+    }
+
+    /// Drop what the client has of the recorded changes, if few commits tell it.
+    ///
+    /// These changes start from an older tip that the client named. Its newer commits
+    /// lie inside of them unless someone pushed exactly those.
+    async fn shorten(&self, operation: &OperationContext, selected: &mut Selected) -> Result<bool> {
+        let haves = self.common().filter(|have| selected.contains(have));
+        let haves = haves.collect::<Vec<_>>();
+        if haves.is_empty() {
+            return Ok(false);
+        }
+        let walk = Walk {
+            negotiation: self,
+            operation,
+            held: Held::AllBut(&*selected),
+            commits: NATIVE_FETCH_COMMITS.min(SHORTENING_COMMITS * haves.len()),
+        };
+        let mut lacked = Selected::default();
+        let is_short = walk.run(&self.wants, &haves, &mut lacked).await?;
+        if is_short {
+            *selected = lacked;
+        }
+        Ok(is_short)
     }
 
     /// List the closures of those common haves that are known tips.
@@ -631,25 +661,34 @@ impl Selected {
     }
 }
 
-/// A walk from wants without recorded changes back to what the client has.
+/// What the client has with all that it reaches.
+enum Held<'a> {
+    /// The objects of these closures.
+    Closures(&'a [Closure]),
+    /// All that the walk can reach but these objects, which recorded changes name.
+    AllBut(&'a Selected),
+}
+
+/// A walk from wants back to what the client has.
 ///
 /// What an earlier plan selected ends it too: the client gets that closure.
 struct Walk<'a> {
     negotiation: &'a FetchNegotiation<'a>,
     operation: &'a OperationContext,
-    /// Closures that the client has.
-    held: &'a [Closure],
+    held: Held<'a>,
+    /// Commits that this walk may read.
+    commits: usize,
 }
 
 impl Walk<'_> {
-    /// Select what `wants` reach beyond the held closures and beyond `haves`,
+    /// Select what `wants` reach beyond the held objects and beyond `haves`,
     /// whose own closures are not known. Returns false if that is too much to walk.
     async fn run(&self, wants: &[Oid], haves: &[Oid], selected: &mut Selected) -> Result<bool> {
         let (mut starts, mut trees, mut blobs) = (Vec::new(), Vec::new(), BTreeSet::new());
         let mut open = wants.to_vec();
         while !open.is_empty() {
             open.retain(|oid| !selected.contains(oid));
-            open = self.negotiation.without(self.held, open).await?;
+            open = self.lacked(open).await?;
             let mut nested = Vec::new();
             let read = self.read(&open, |oid, object| {
                 match object.kind {
@@ -680,8 +719,21 @@ impl Walk<'_> {
         }
         blobs.retain(|oid| !selected.contains(oid));
         let blobs = blobs.into_iter().collect();
-        selected.extend(self.negotiation.without(self.held, blobs).await?);
+        selected.extend(self.lacked(blobs).await?);
         Ok(true)
+    }
+
+    /// Drop the objects that are held.
+    async fn lacked(&self, oids: Vec<Oid>) -> Result<Vec<Oid>> {
+        let held = self.holds(&oids).await?;
+        Ok(without(oids, held))
+    }
+
+    async fn holds(&self, oids: &[Oid]) -> Result<Vec<bool>> {
+        match self.held {
+            Held::Closures(closures) => self.negotiation.holds(closures, oids).await,
+            Held::AllBut(objects) => Ok(oids.iter().map(|oid| !objects.contains(oid)).collect()),
+        }
     }
 
     async fn read(
@@ -714,7 +766,7 @@ impl Walk<'_> {
         let mut past = 0;
         loop {
             // The walk ends at these commits, so it need not read them.
-            let found = self.negotiation.holds(self.held, &open).await?;
+            let found = self.holds(&open).await?;
             let mut found = found.into_iter();
             open.retain(|oid| {
                 let is_held = found.next().unwrap_or_default() || selected.contains(oid);
@@ -723,7 +775,7 @@ impl Walk<'_> {
                 }
                 !is_held
             });
-            if commits.len() + open.len() > NATIVE_FETCH_COMMITS {
+            if commits.len() + open.len() > self.commits {
                 return Ok(None);
             }
             let read = self.read(&open, |oid, object| {
@@ -832,7 +884,7 @@ impl Walk<'_> {
         while !level.is_empty() {
             level.retain(|candidate| !selected.contains(&candidate.tree));
             let trees = level.iter().map(|candidate| candidate.tree).collect();
-            let trees = self.negotiation.without(self.held, trees).await?;
+            let trees = self.lacked(trees).await?;
             new.extend(&trees);
             let trees = trees.into_iter().collect::<HashSet<_>>();
             level.retain(|candidate| trees.contains(&candidate.tree));
@@ -1009,6 +1061,12 @@ fn unique(oids: impl IntoIterator<Item = ObjectId>) -> Result<Vec<Oid>> {
         }
     }
     Ok(unique)
+}
+
+fn without(mut oids: Vec<Oid>, held: Vec<bool>) -> Vec<Oid> {
+    let mut held = held.into_iter();
+    oids.retain(|_| !held.next().unwrap_or_default());
+    oids
 }
 
 fn raw(oid: &gix_hash::oid) -> Result<Oid> {

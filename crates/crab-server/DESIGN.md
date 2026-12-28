@@ -770,6 +770,8 @@ What does the wanted commit reach beyond that?
   └─ More are missing                    → compare the complete closures
 ```
 
+A recorded step can bring many commits, for example all that one push brought. If the client already has some of them, a walk over the others leaves out what it has. The walk ends early if the client lacks far more commits than it named, because it would cost more than it saves.
+
 | Rule | Reason |
 | --- | --- |
 | Only visible refs decide what the client shares | The answer must not confirm a hidden commit |

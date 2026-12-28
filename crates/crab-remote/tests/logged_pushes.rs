@@ -1309,6 +1309,31 @@ async fn a_fetch_reads_only_what_its_client_lacks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_leaves_out_what_its_client_has_of_one_push() {
+    let directory = tempfile::tempdir().unwrap();
+    let (base, commits) = history(directory.path(), 200, 1, 12);
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let mut old = None;
+    for new in [base, commits[11]] {
+        let name = MAIN.to_owned();
+        let new = Some(new);
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        old = new;
+    }
+    // Git names the newest commits of the client first, here back to the only recorded one.
+    let haves = commits[..10].iter().rev().chain([&base]);
+    let haves = haves.copied().collect::<Vec<_>>();
+    let (objects, ..) = plan_fetch(&session, &reads, commits[11], &haves).await;
+    // Two commits, each with its three trees and its file.
+    assert_eq!(objects, 10);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_of_large_directories_shares_its_memory() {
     const COMMITS: usize = 64;
     let directory = tempfile::tempdir().unwrap();
