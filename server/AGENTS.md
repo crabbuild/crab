@@ -400,7 +400,7 @@ submissions before HTTP effects.
 | `api/pulls/head_branch/` | Manual and automatic head branch deletion, through the shared publication boundary. |
 | `head_branch/stacked/` | Reuses the base change transaction for stacked pulls. |
 | `api/catalog_browse/` | Filters, sorts, and pages catalog matches. |
-| `api/agents/` | [Ask source preview](docs/repository-apis.md#preview-crab-agent-sources). Check the original login, actor, grant, ownership, profile and queue before and after each bounded source read. |
+| `api/agents/` | [Ask source preview](docs/repository-apis.md#preview-crab-agent-sources). Check the original login, actor, grant, ownership, profile and queue before and after each bounded source read. [Profile selection](docs/repository-apis.md#restrict-agent-profiles) requires current admin access. Commit restrictions and grant revocations together in the repository queue. |
 | `api/code_search/` | Searches authorized Git snapshots under bulk read admission. |
 | `api/code_search/qualifiers.rs` | The bounded Boolean grammar, term predicates, and regex compilation. |
 | `code_search/evaluate.rs` | Evaluates the same query at repository, path, index, and verified Git boundaries. |

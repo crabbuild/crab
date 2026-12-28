@@ -290,6 +290,40 @@ credential reference names a nonempty regular file up to 4096 bytes. It
 does not read or authenticate its contents. Without an execution table this profile stays in source preview mode.
 Tool charges are enforced immediately and shared across all tabs.
 
+### Restrict Agent profiles
+
+The operator approves profiles for a repository and ownership epoch.
+Until an administrator saves a selection, all matching profiles are
+eligible. Readiness, budgets and operator drain still apply.
+
+**Removing a profile revokes its sessions.** Authors lose access to
+those conversations. Restoring the profile cannot reopen them, refund
+usage or recall data already sent. Existing branches and PRs remain.
+
+1. As a repository admin, open **Agents** and select **Agent profiles**.
+   Check each model, destination, retention statement, limit and tool list.
+2. Keep the profiles writers may use. Clear all to disable Agent.
+   Choose **Save profiles** and confirm any removal.
+3. Reopen the settings to verify the saved selection. If the response
+   was lost, choose **Check saved profiles**. This only reads the policy.
+
+Use the [repository mutation headers](architecture.md#bind-browser-mutations-to-repository-identity)
+with the `/api/repos/{owner}/{name}/agents` prefix. Both endpoints
+require a signed-in administrator. Neither returns session identities.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /admin/profiles` | Operator options, selected IDs, opaque `catalog` and current `revision`. The first revision is null. |
+| `POST /admin/profiles` | Send a fresh UUID `request_id`, the observed `catalog` and `revision`, and `selected` with up to 64 distinct IDs. A 204 sets the revision to the request ID. |
+
+An identical retry succeeds while that revision is current. A stale
+selection, changed catalog or pending publication on a removed profile
+returns 409. Check the latest selection and reconcile outstanding
+[publication receipts](#review-private-text-changes) before trying again.
+New and changed profiles require fresh selection after the first save.
+When no ready profile is selected, `GET /capabilities` can return
+`repository_policy`. A saved selection cannot enable a missing worker.
+
 ### Browser request sequence
 
 Use `/api/repos/{owner}/{name}/agents` as the prefix. Use the

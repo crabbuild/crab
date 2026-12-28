@@ -626,6 +626,8 @@ the wire.
 | Method and suffix | Contract |
 | --- | --- |
 | `GET /capabilities` | Available modes, approved profile labels, data destinations, effective limits and disabled reasons |
+| `GET /admin/profiles` | Current admin selection, eligible operator options, catalog fingerprint and selection revision |
+| `POST /admin/profiles` | Select an operator-approved subset at the observed revision and revoke grants for removed profiles atomically |
 | `GET /issues/{number}?version=…` | Writer-only preview of the selected issue title and bounded body available to `read_issue` |
 | `POST /selection` | Writer-only preview of a file range, PR comparison, published review or rendered failed job page at the displayed branch tip |
 | `POST /sessions` | Capture input and return the durable reservation, session ID and state |
@@ -881,6 +883,23 @@ cancellation. An author can exercise one bounded reader through
 `POST /sessions/{id}/context`. This additional preview route never accepts
 a worker decision or grants provider access. The [HTTP tests](../../../crates/crab-server/src/api/agents/tests.rs)
 exercise logout, grant changes and cancellation during a read.
+
+**2026-12-28, repository profile selection.** At `d6a13749b`, a repository
+administrator used [Agent profiles](../../../crates/crab-server/docs/repository-apis.md#restrict-agent-profiles)
+to disable the last profile. The [embedded Chromium test](../../../packages/ui/scripts/smoke-agent.mjs)
+dropped the save reply. Checking the saved revision confirmed the change
+without resubmission. A second tab cleared the private answer. Restoring
+the profile left that conversation inaccessible. The loopback
+provider received only the two requests for the original answer. The [queue test](../../../crates/crab-server/src/cells/repository/agents_tests.rs)
+kept the allowed profile active and rejected a change during publication.
+
+The [HTTP fixture](../../../crates/crab-server/src/api/agents/tests.rs)
+on one macOS ARM64 host measured 6 GET, 3 HEAD and 1,646 bytes read to
+open the settings. Two concurrent identical saves, including two browser
+session reads, produced one revision with 18 GET, 6 HEAD and 4,938
+bytes read. Neither sample issued range reads, LIST, PUT or DELETE to
+the fixture store. The Repository Cell recorded the policy and receipt
+locally. Production replication costs remain unmeasured.
 
 The [execution pilot](../../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation)
 adds a separately enabled [Pi supervisor](../../../crates/crab-server/src/api/agents/worker.rs),

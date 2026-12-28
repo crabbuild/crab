@@ -946,6 +946,16 @@ Preparation alone allows no Agent submissions. The
 also requires an explicit operator profile. Enabling it sends no model
 traffic and allocates no sandbox.
 
+Before enabling [repository profile selection](docs/repository-apis.md#restrict-agent-profiles),
+[drain existing sessions](#drain-the-agent-pilot) and update every peer.
+The first selection moves the queue to format 2. A format 1 peer cannot
+operate that queue safely. Rollback requires restoring a matching complete
+backup and reconciling publication and spending. Sessions predating the
+per-session profile digest lose their grants on the first selection.
+The Repository retains a private receipt for each accepted selection
+with the administrator, time, ownership epoch, previous revision, request
+ID and allowed profile digests. Profile selection never lifts a drain.
+
 The [Repository queue](src/cells/repository/agents.rs) holds up to four
 submissions. Only a start can initialize an [AgentSession](src/cells/agents/mod.rs).
 The sender records a 30-second retry before delivery and drops the temporary

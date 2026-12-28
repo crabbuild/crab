@@ -55,6 +55,12 @@ See [manual workflows](../../../server/docs/checks.md#browse-native-runs).
 
 ## Crab Agent conversations
 
+Repository admins can open [Agent profiles](../../../crates/crab-server/docs/repository-apis.md#restrict-agent-profiles)
+from the conversation list. Removing a profile closes its sessions
+permanently. After a lost reply, choose **Check saved profiles** to read
+the latest selection. If another admin changed it, review the checkboxes
+again before saving.
+
 Return to **Agents** with the same account. Opening a conversation or
 returning to its tab checks access again. If the live stream skips an event
 or cuts off mid-message, Crab tries twice to read from the last complete
