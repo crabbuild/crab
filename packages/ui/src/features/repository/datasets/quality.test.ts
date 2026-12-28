@@ -96,6 +96,49 @@ it("flags mixed types and empty fields regardless of the missing limit", () => {
 });
 
 const baseline = qualityReport(data, "repo", 0);
+
+it("reads list and mapped class names in ID order and rejects ambiguous IDs", () => {
+  const script = `
+import runpy
+labels = runpy.run_path("src/features/repository/datasets/check-split.py")["labels"]
+def read(names):
+    return labels([{"name": "x", "dtype": {"class_label": {"names": names}}}])
+for names in [["cat", "dog"], {1: "dog", 0: "cat"}, {"1": "dog", "0": "cat"}]:
+    assert read(names) == {"x": ["cat", "dog"]}
+for invalid in [{0: "cat", "0": "dog"}, {"1": "dog"}, {True: "cat"}, "cat"]:
+    try:
+        read(invalid)
+    except SystemExit:
+        continue
+    raise AssertionError(invalid)
+`;
+  const result = spawnSync("python3", ["-I", "-c", script], {
+    encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+});
+
+it("rejects class ID remapping even when every observed value stays the same", () => {
+  const typed = (names: string[]) =>
+    qualityReport(
+      {
+        ...data,
+        class_names: { x: names },
+        columns: [
+          { ...field, types: { ...field.types, text: 0, number: 100 } },
+        ],
+      },
+      "repo",
+      0,
+    );
+  const approved = typed(["cat", "dog"]);
+  expect(qualityGate(approved, typed(["cat", "dog"]), data.commit).passed).toBe(
+    true,
+  );
+  expect(
+    qualityGate(approved, typed(["dog", "cat"]), data.commit).failures,
+  ).toEqual(["x · class labels changed"]);
+});
 it("detects added, removed and retyped fields and enforces the missing pp boundary", () => {
   const current = qualityReport(
     {
@@ -175,7 +218,26 @@ it("runs the exact approved step against candidate files and blocks drift", () =
   const dir = mkdtempSync(join(tmpdir(), "dataset-check-"));
   try {
     const file = "train's ${{ github.sha }}.jsonl";
-    const report = qualityReport(data, "repo", 0);
+    const report = qualityReport(
+      {
+        ...data,
+        rows: 4,
+        columns: [{ ...field, types: { ...field.types, text: 4 } }],
+      },
+      "repo",
+      0,
+    );
+    const manifest = (files: string[]) =>
+      writeFileSync(
+        join(dir, "crab-datasets.json"),
+        JSON.stringify({
+          version: 1,
+          configurations: [
+            { name: "default", splits: [{ name: "train", files }] },
+          ],
+        }),
+      );
+    manifest([file]);
     const run = (rows: unknown[], unique = false) => {
       writeFileSync(
         join(dir, file),
@@ -189,6 +251,8 @@ it("runs the exact approved step against candidate files and blocks drift", () =
         [file],
         "daily",
         25,
+        "manifest",
+        50,
       );
       expect(source).not.toContain(file);
       const script = source.split("run: |\n")[1].replace(/^ {10}/gm, "");
@@ -207,12 +271,20 @@ it("runs the exact approved step against candidate files and blocks drift", () =
       rows: 4,
       drift: [],
     });
+    expect(run([item, item]).status).toBe(0);
     expect(run([item, {}]).status).toBe(1);
     expect(run([{ x: 1 }]).status).toBe(1);
     const duplicate = run([item, item], true);
     expect(duplicate.status).toBe(1);
     expect(JSON.parse(duplicate.stdout).duplicates).toBe(1);
     expect(duplicate.stdout).not.toContain("private");
+    expect(JSON.parse(run([item]).stdout).drift).toContainEqual([
+      "rows",
+      "decrease",
+      1,
+    ]);
+    manifest([file, "extra.jsonl"]);
+    expect(run([item, item]).stderr).toContain("Split membership");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

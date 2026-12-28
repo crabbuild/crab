@@ -61,10 +61,11 @@ Status limits include 1,000 submissions per commit, 128 retained contexts, 140 d
    For uniqueness, run **Check duplicates** first and resolve duplicates.
 2. Expand **Require a quality check**. Choose daily or Monday runs at
    05:30 UTC and an allowed increase in missing values in percentage
-   points. Download the workflow and review it before committing it to
+   points. Choose the maximum percentage decrease in rows (default 0%).
+   Inspect the approved files in order. Download the workflow and review it before committing it to
    `.github/workflows/dataset-quality.yml` on the default branch.
-3. Use an approved Linux runner with Python 3, SQLite and materialized
-   files. Parquet needs PyArrow. Preview the [pull request](#pull-request-openings)
+3. Use an approved Linux runner with Python 3, SQLite, `datasets==5.2.0`
+   and PyArrow. Use a clean checkout with materialized files and no symlinks. Preview the [pull request](#pull-request-openings)
    and [schedule](#scheduled-runs) plans. Sign the PR plan with updates
    enabled and approve the selected cron line. Only trusted same-repository
    branches can run the PR check.
@@ -74,11 +75,13 @@ Status limits include 1,000 submissions per commit, 128 retained contexts, 140 d
    after the next run to inspect drift at the latest approved branch tip.
 
 The inline contract pins the baseline commit, observed types, missing
-counts, optional uniqueness rule and file paths. The runner reads candidate
-files directly. A missing file, unsupported value, linked path, unreadable
-pointer or failed check fails the job. The contract covers only the named
-paths. Review manifest changes and regenerate and reapprove the workflow
-when adding shards or changing split membership. The contract is limited
+counts, class names, row decrease limit, optional uniqueness rule and file
+order. The runner resolves the checked-out split from a version 1 Crab
+manifest without builder options, README configs or inferred local paths.
+A changed definition, path list, class mapping, unsupported option or
+unreadable pointer fails the job. Review and reapprove changes to membership
+or labels. The check compares top-level types and class names. It does not
+certify nested schemas or data distributions. The contract is limited
 to 6,000 bytes before encoding. Scheduled runs report drift in Actions.
 Only the PR run supplies required merge evidence.
 

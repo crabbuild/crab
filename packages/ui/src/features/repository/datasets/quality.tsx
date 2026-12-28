@@ -51,6 +51,7 @@ export function qualityReport(
         : "No findings";
   return {
     version: 1,
+    class_names: data.class_names ?? {},
     uniqueness,
     repository_id: repositoryId,
     commit,
@@ -66,12 +67,14 @@ export function qualityReport(
 }
 
 export function QualityReport({
+  definition,
   files,
   data,
   repo,
   columnHref,
 }: {
   data: Ready;
+  definition: import("./model").DatasetManifest["definition"];
   files: string[];
   repo: Repository;
   columnHref: (index: number) => string;
@@ -148,7 +151,12 @@ export function QualityReport({
         {scan.controls}
         <Contract current={report} />
         <Disclosure summary="Require a quality check">
-          <Workflow report={report} files={files} blocked={scan.blocked} />
+          <Workflow
+            report={report}
+            definition={definition}
+            files={files}
+            blocked={scan.blocked}
+          />
         </Disclosure>
         {!data.rows && (
           <p>Check source files and split paths before training.</p>
@@ -199,18 +207,28 @@ function download(name: string, content: string, type: string) {
 
 function Workflow({
   report,
+  definition,
   files,
   blocked,
 }: {
   report: ReturnType<typeof qualityReport>;
+  definition: import("./model").DatasetManifest["definition"];
   files: string[];
   blocked: boolean;
 }) {
+  const [shrink, setShrink] = useState("0");
   const [cadence, setCadence] = useState("daily");
   const [tolerance, setTolerance] = useState("0");
   let source;
   try {
-    source = workflow(report, files, cadence, Number(tolerance));
+    source = workflow(
+      report,
+      files,
+      cadence,
+      Number(tolerance),
+      definition,
+      Number(shrink),
+    );
   } catch (error) {
     return (
       <p role="alert">
@@ -227,9 +245,18 @@ function Workflow({
         {report.uniqueness
           ? "Uniqueness required."
           : "Run a duplicate scan first to require uniqueness."}{" "}
-        Covers only these {files.length} pinned paths. Regenerate when files
-        change.
+        Changes to split membership, file order or class labels require a new
+        approved workflow.
       </p>
+      <Disclosure
+        summary={`Approved split · ${formatCount(files.length, "file")} · ${report.rows} rows`}
+      >
+        <ul className="max-h-40 overflow-auto font-mono text-xs wrap-anywhere">
+          {files.map((path) => (
+            <li key={path}>{path}</li>
+          ))}
+        </ul>
+      </Disclosure>
       <div className="flex flex-wrap items-center gap-2">
         Monitor at 05:30 UTC
         <FieldSelect
@@ -251,6 +278,16 @@ function Workflow({
             label: value + " pp",
           }))}
         />
+        Allowed row decrease
+        <FieldSelect
+          label="Allowed row decrease"
+          value={shrink}
+          onValueChange={setShrink}
+          options={["0", "1", "5", "10", "25", "100"].map((value) => ({
+            value,
+            label: value + "%",
+          }))}
+        />
         <Button
           size="sm"
           variant="outline"
@@ -266,8 +303,8 @@ function Workflow({
       <p className="text-muted-foreground">
         Save in <code>.github/workflows/</code>. Have an operator approve PRs
         with updates and the schedule. Require the workflow in branch
-        protection. Check drift in Actions. The runner needs Python 3 and
-        materialized files
+        protection. Check drift in Actions. The runner needs Python 3, datasets
+        5.2.0 and a clean checkout of materialized files
         {files.some((path) => path.endsWith(".parquet"))
           ? " with PyArrow installed"
           : ""}

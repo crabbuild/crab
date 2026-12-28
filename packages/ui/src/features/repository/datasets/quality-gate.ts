@@ -74,6 +74,16 @@ export function qualityGate(
   if (!count(tolerance) || tolerance > 100)
     throw new Error("Use a whole percentage point tolerance from 0 to 100.");
   const failures: string[] = [];
+  const labels = new Set([
+    ...Object.keys(baseline.class_names ?? {}),
+    ...Object.keys(current.class_names ?? {}),
+  ]);
+  for (const name of labels)
+    if (
+      JSON.stringify(baseline.class_names?.[name]) !==
+      JSON.stringify(current.class_names?.[name])
+    )
+      failures.push(name + " · class labels changed");
   for (const [name, from] of a) {
     const to = b.get(name);
     if (!to) {
