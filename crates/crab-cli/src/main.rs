@@ -2950,7 +2950,17 @@ fn run(
 
     let cancel = CancellationToken::new();
 
-    let worker_threads = if is_remote_helper || direct.is_some() {
+    let worker_threads = if matches!(
+        command,
+        Some(Cmd::Hosted(crab::cmd::hosted::Command::Auth {
+            action: crab::cmd::hosted::Auth::GitCredential { .. },
+            ..
+        }))
+    ) {
+        // Each HTTPS client starts a helper for a synchronous login lookup.
+        // Keep the multithread runtime for block_in_place without a pool per CPU.
+        1
+    } else if is_remote_helper || direct.is_some() {
         // Each push or Git helper owns its process. Pack and visibility work use
         // blocking workers; bound async workers to avoid multiplying CPU-sized pools.
         2
