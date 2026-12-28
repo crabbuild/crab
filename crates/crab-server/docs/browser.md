@@ -525,6 +525,12 @@ Reloading the page or leaving the table can discard them. If another
 administrator saves first, choose **Review saved settings** before
 discarding the draft. **Audit** shows the last 20 policy changes.
 
+On save, the server checks that the selected column still exists in the
+branch's current schema. A missing column leaves the previous policy and
+schedule intact. Refresh the branch, select a current column and save again.
+Checks follow the column by name. Review the schedule after schema changes,
+including replacing a column under the same name.
+
 Each enabled save schedules a SQL scan under the saving administrator.
 The repository owner runs one due check per maintenance pass. Hourly,
 daily and weekly intervals start at completion. A repository can monitor

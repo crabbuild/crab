@@ -66,16 +66,34 @@ async fn commit(
     id: Uuid,
     folder: &str,
     table: &str,
+    scheduled_column: Option<&str>,
 ) -> Result<String, CatalogError> {
     let name = TableName::new(namespace(folder)?, table)?;
     let _permit = catalog.server.iceberg.admit()?;
     let reader = catalog.read().await?;
     let result = async {
         reader.namespace(&name.namespace).await?;
-        if reader.table(&name).await?.table_uuid != id {
+        let pointer = reader.table(&name).await?;
+        if pointer.table_uuid != id {
             return Err(
                 CatalogError::CommitFailed("The selected table has been replaced".into()).into(),
             );
+        }
+        // A schema-only commit can rename a column without advancing the snapshot.
+        // Validate the current schema on the same Git read as the UUID check.
+        if let Some(column) = scheduled_column {
+            let metadata = catalog.metadata(&pointer).await?;
+            let present = metadata
+                .schemas
+                .iter()
+                .find(|schema| schema["schema-id"] == metadata.current_schema_id)
+                .and_then(|schema| schema["fields"].as_array())
+                .is_some_and(|fields| fields.iter().any(|field| field["name"] == column));
+            if !present {
+                return Err(CatalogError::BadRequest(
+                    "The scheduled column is missing on this branch. Refresh the branch and select a current column.".into(),
+                ).into());
+            }
         }
         Ok(reader.snapshot.commit_oid().to_string())
     }
@@ -159,7 +177,19 @@ pub(super) async fn configure(
         principal,
         reference,
     };
-    commit(&catalog, target.id, &request.namespace, &request.table).await?;
+    let column = request
+        .policy
+        .rule
+        .as_ref()
+        .map(|rule| rule.column.as_str());
+    commit(
+        &catalog,
+        target.id,
+        &request.namespace,
+        &request.table,
+        column,
+    )
+    .await?;
     writable(&server, &catalog.principal, &repo).await?;
     let update = Update::Save {
         revision: request.revision,
@@ -223,8 +253,9 @@ async fn evaluate(
         principal,
         reference: rule.reference.clone(),
     };
-    // Bind the name to its original UUID before issuing SQL against that exact commit.
-    let rev = commit(&catalog, run.id, &rule.namespace, &rule.table)
+    // The SQL planner already binds the column at this exact commit. Avoid a
+    // second metadata GET on every scheduled run.
+    let rev = commit(&catalog, run.id, &rule.namespace, &rule.table, None)
         .await
         .map_err(|_| "Cannot open the original table. Check the branch and table identity.")?;
     check.commit = Some(rev.clone());

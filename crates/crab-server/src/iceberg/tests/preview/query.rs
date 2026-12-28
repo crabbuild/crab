@@ -2827,6 +2827,79 @@ async fn sql_alarm_refuses_a_reader_with_an_unacknowledged_provider_revision() {
 }
 
 #[cfg(unix)]
+fn monitor_settings() -> Value {
+    json!({"revision":Uuid::nil(),"rev":"refs/heads/dev","namespace":"analytics","table":"first","policy":{
+        "owner":"Data","classification":"internal","share_results":false,"admin_sql_only":true,
+        "rule":{"reference":"refs/heads/dev","namespace":"analytics","table":"first","column":"id","min_rows":5,"max_null_percent":0,"unique":true,"hours":24}
+    }})
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn monitor_save_uses_the_current_schema_after_a_column_rename() {
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-monitor-schema", store).await).await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 3]]).await;
+    let url = format!("{path}/first");
+    let (_, table) = call(&h, &key, Method::GET, &url, None).await;
+    let id = table["metadata"]["table-uuid"].as_str().unwrap();
+    let controls = format!("/api/repos/team/private/tables/controls?id={id}");
+    let mut settings = monitor_settings();
+    h.write(Method::PUT, &controls, &alice, settings.clone())
+        .await
+        .error_for_status()
+        .unwrap();
+    let before = h.json(&controls, &alice).await;
+    settings["revision"] = before["revision"].clone();
+
+    let mut schema = table["metadata"]["schemas"][0].clone();
+    schema["schema-id"] = json!(1);
+    schema["fields"][0]["name"] = json!("event_id");
+    let (status, answer) = call(
+        &h,
+        &key,
+        Method::POST,
+        &url,
+        Some(json!({"updates":[
+            {"action":"add-schema","schema":schema}, {"action":"set-current-schema","schema-id":-1}
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    provider.take_requests();
+    let response = h
+        .write(Method::PUT, &controls, &alice, settings.clone())
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("scheduled column is missing")
+    );
+    assert_eq!(h.json(&controls, &alice).await, before);
+
+    settings["policy"]["rule"]["column"] = json!("event_id");
+    h.write(Method::PUT, &controls, &alice, settings)
+        .await
+        .error_for_status()
+        .unwrap();
+    let saved = h.json(&controls, &alice).await;
+    assert_eq!(saved["policy"]["rule"]["column"], "event_id");
+    assert_eq!(
+        provider.take_requests(),
+        (0, 0),
+        "policy changes read table data"
+    );
+    h.close().await;
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the native SQL worker"]
 async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
@@ -2852,10 +2925,7 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     let commit = table["commit"].as_str().unwrap();
     let id = table["table"]["uuid"].as_str().unwrap();
     let path = format!("{base}/controls?id={id}");
-    let mut settings = json!({"revision":Uuid::nil(),"rev":"refs/heads/dev","namespace":"analytics","table":"first","policy":{
-        "owner":"Data","classification":"internal","share_results":false,"admin_sql_only":true,
-        "rule":{"reference":"refs/heads/dev","namespace":"analytics","table":"first","column":"id","min_rows":5,"max_null_percent":0,"unique":true,"hours":24}
-    }});
+    let mut settings = monitor_settings();
     h.write(Method::PUT, &path, &alice, settings.clone())
         .await
         .error_for_status()
