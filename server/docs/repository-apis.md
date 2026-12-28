@@ -871,7 +871,16 @@ and set `browser_preview = true` under `[agent_profiles.execution]`. Both
 the catalog and the pinned profile must opt in. A new conversation is
 required. For the session author, `GET /changes` reports `browser_preview`
 on a completed, unapproved Develop session. The [review pane](../../../packages/ui/docs/previews.md#preview-agent-changes)
-offers this action for changed HTML files. Scripts run inside the guest.
+offers this action for a nonempty set of changes. Scripts run inside the guest.
+
+Choose a changed HTML file or an existing page such as `public/index.html`
+for a script or stylesheet change. On open, a saved edit takes precedence.
+A deletion blocks the page. An unchanged page must pass the same bounded
+text and disclosure checks as `read_workspace` at the retained commit.
+Use an ordinary UTF-8 `.html` or `.htm` file up to 20 KiB, with no hidden
+path components. The check neither sends the page to Pi nor adds a tool
+call. A rejected path does not spend a view. The UI keeps the path in
+memory so the author can correct it.
 
 Use a fresh UUID for `{view}` under
 `/api/repos/{owner}/{name}/agents/sessions/{id}/previews/{view}`.
@@ -884,7 +893,7 @@ uses the unchanged conversation revision and an action object, for example
 
 | Action | Required fields | Behavior |
 | --- | --- | --- |
-| `open` | `path`, `workspace_revision` | Start one offline guest for a saved HTML change. At most three views per conversation. |
+| `open` | `path`, `workspace_revision` | Start one offline guest for the selected HTML page at the reviewed revision. At most three views per conversation. |
 | `click` | `step`, `x`, `y` | Use the next step from 1 to 12 and zero-based coordinates in the 768 × 480 image. Repeat only the same coordinates for a retry. |
 | `close` | None | Disable this view and schedule retirement of its allocation. |
 

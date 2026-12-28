@@ -1615,6 +1615,40 @@ fetches at most one stored chunk on initial attachment. The saved text
 must expire before the underlying log. The [HTML preview](../../../packages/ui/docs/previews.md#preview-agent-changes)
 shows a saved document with scripts disabled by default.
 
+An approved [offline browser](../../../crates/crab-server/docs/repository-apis.md#inspect-a-running-html-change)
+can also load an unchanged HTML page to exercise a script or stylesheet
+change. The author chooses a path after loading the complete review.
+[Admission](../../../crates/crab-server/src/api/agents/preview.rs)
+requires a completed, unapproved workspace and both observed revisions.
+Saved edits override Git, including deletions. Only untouched pages need
+a bounded workspace read at the private pin. Recheck the grant before
+recording the view. A missing or withheld page consumes no start.
+
+The normal workspace lookup limits apply to each such open, including
+retries. Allow up to 128 storage requests and 16 MiB fetched by the Git
+operation, plus access checks and journal reads. Frame polling does not
+repeat the lookup. The path goes to the guest with the manifest. The
+review digest, edit list and model history stay unchanged. Browser-enabled
+profiles include the admission policy in their digest.
+
+**2026-12-28, pinned HTML selection at `b4e429fb7`.** The
+[Pi fixture](../../../crates/crab-server/src/api/agents/tests.rs)
+added a stylesheet and deleted a page. After the branch moved, the HTTP
+API refused the deletion, a symlink, screened content, an invalid path,
+a non-HTML file and a stale revision. [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
+could not open a page found only on the new tip. Selecting the original
+page returned 202. The review digest and file list remained unchanged.
+
+The browser interval including sign-in and both page selections recorded
+356 and 365 local store requests in two runs, with 168,884 and 172,415
+response bytes against a budget of 2,048 requests and 8 MiB. The counters
+reported 259 and 268 full GETs respectively. Each run used 24 range GETs,
+59 HEADs, six PUTs and eight other operations. A separate
+[renderer](../../../crates/crab-server/src/cells/agents/preview.cjs)
+check kept a nested HTML page unchanged and observed blue then green
+text as its stylesheet changed. Neither check exercised signed dispatch
+for the unchanged entry.
+
 **2026-12-27, attachment preview.** The [HTTP fixture](../../../crates/crab-server/src/api/agents/tests.rs)
 requested one line through `POST /selection` before creating a session.
 Each preview used three HEADs and two LISTs with zero PUTs or DELETEs.

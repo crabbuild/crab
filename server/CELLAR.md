@@ -1356,6 +1356,20 @@ For a synthetic check of the [offline resource policy](src/cells/agents/preview.
 without Docker, run `node --test crates/crab-server/tests/agent_browser/preview.test.cjs`
 from the repository root with the UI Playwright browser installed.
 
+The offline browser profile digest includes the entry page policy. Drain
+browser-enabled sessions and reapprove changed digests before upgrading.
+To check selection after a branch move, build the UI and install the
+[worker dependencies](../../packages/agent-worker/README.md#run-the-server-integration-tests).
+From the repository root run the following test. It uses a loopback model
+and stops at admission without a runner.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib pi_preview_admits_an_unchanged_page_only_from_the_retained_workspace -- --ignored --nocapture
+```
+
+Expect Chromium to see a refusal for the new tip's page, then a 202 for
+the original page. The approved files and review digest stay unchanged.
+
 ### Restore a private source preview
 
 Use the [process trial](tests/qualify_agent_restore.py) to check the

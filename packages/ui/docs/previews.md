@@ -156,13 +156,18 @@ and require a new read on return.
    [review pane](../src/features/agents/review.tsx) scroll separately on
    wide screens. On smaller screens choose **Review changes**. Return to
    **Conversation** to keep typing the same draft.
-2. For a saved HTML change, choose **Preview app**. Select the file, try
+2. Choose **Preview app**. For a saved HTML change, select the file, try
    its native controls, switch to phone width or reset the view.
-3. If **Run in offline browser** appears, choose it to run JavaScript on a
-   disposable guest. Click the image or move the marker with the arrow keys
-   and press Enter. Shift moves one pixel at a time. Each click requests a
-   fresh screenshot. **Close live preview** returns to the saved document.
-4. Choose **Back to changes**. Check the exact contents, command exits and
+3. With offline browser access, you can also preview changes to scripts
+   or styles using an existing page. Choose **Other page in checkout**
+   if the file selector appears. Enter a repository-relative HTML path
+   such as `public/index.html`. Crab checks the page at the session's
+   original commit and applies the reviewed changes.
+4. Choose **Run in offline browser** to run JavaScript on a disposable
+   guest. Click the image or move the marker with the arrow keys and press
+   Enter. Shift moves one pixel at a time. Each click requests a fresh
+   screenshot. **Close live preview** returns to the page selection.
+5. Choose **Back to changes**. Check the exact contents, command exits and
    draft PR text before approving publication. Opening a preview clears
    the approval checkbox.
 
@@ -176,7 +181,7 @@ Opening checks session access and revision. An open preview rechecks every
 15 seconds, up to four session reads per minute including the initial check.
 Changing the viewport or resetting the frame makes no model or Git request.
 
-The [offline browser](../src/features/agents/live-preview.tsx) runs the saved
+The [offline browser](../src/features/agents/live-preview.tsx) runs the chosen
 page and its local assets without a build or a backend. It can read files in
 the captured checkout. Use only the approved synthetic repository. Avoid
 entering secrets. Only pixels cross back to the review pane. The preview
