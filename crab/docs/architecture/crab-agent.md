@@ -1053,11 +1053,22 @@ DELETEs in the fixture store. This includes the browser session lookup,
 authorization and Git reads. The local test Cells do not measure fleet
 durability traffic. Larger trees still need qualification.
 
-Replaying five sealed pages and the active tail over six authenticated
-browser requests used 74 GETs, 23 HEADs and 95,074 bytes read in the
+Before batching, replaying five sealed pages and the active tail over
+six authenticated requests used 74 GETs, 23 HEADs and 95,074 bytes read in the
 fixture. No PUT, LIST or DELETE was needed during that read. After a lost
 DELETE reply the private history held one repository slot even with zero
 active sessions. The next alarm reconciled the missing key and released it.
+
+The [event handler](../../../crates/crab-server/src/api/agents/conversation.rs)
+now appends the in-memory tail to the last sealed page when it fits in
+the 32 KiB JSON response. The same replay took five requests, 65 GETs,
+20 HEADs and 92,577 bytes read, with no writes. Each request still reads
+at most one sealed page. Streaming still checks access between events.
+In the [validation trial](#full-development-scenario), the first cold
+checkpoint read after a lost draft receipt on the 1,200-folder fleet
+exceeded the 128-read limit. With batching, full GETs fell from 134 to
+113. Both runs also made three range reads and two HEADs (139 to 118
+reads overall). The limit stayed fixed.
 
 With Pi and the loopback provider, submitting the same one-file question,
 reading the file and streaming the first answer used 147 GETs (10 ranges),
@@ -1997,6 +2008,69 @@ observed behavior and policy compliance independently of the model's wording.
    check must block merge. Confirm the correct revision can qualify through
    normal policy. Expire the session and verify that the PR survives while
    private payloads, source root and compute charges are released.
+
+**2026-12-27, validation form.** The [small private fixture](../../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix)
+used Pi 1.4.0, Node 24.15.0 and Cellar 0.4.0 on one macOS arm64 host.
+Chromium selected **Implement with Agent** on issue 1. Seven loopback
+model calls cost 14 simulated microdollars including recovery. The owner
+reviewed two replacements and a new Rust test. The [independent verifier](../../../crates/crab-server/tests/agent_validation.py)
+compiled only exact fixture bytes with Rust 1.100.1 and Vite. At the base,
+the regression exited 101 and the [React form](../../../crates/crab-server/tests/agent_validation.mjs)
+hid the 422 response. Both the reviewed files and the fetched Git commit
+passed the regression, displayed **Name is required** and cleared it
+after a valid save.
+
+With zero and 1,200 unrelated folders, two single-process trials on
+`824e72210` restored a waiting session from a stopped root. Main stayed
+at `bb1fc652f52f` and `bab70dc1a3c8` respectively. The private history,
+source pin and slot retired 31.17 and 31.18 seconds after the ten-minute
+deadline. Drafts at `ae82a7d42712` and `c05d22f08e0c` survived expiry
+and profile removal. A separate writer reported failure on the head and
+success on the base. Merge returned 409 until the writer reported success
+on the tested head. Neither trial merged the PR.
+
+The browser stayed closed during the wait. Including deployment-wide
+maintenance, the two idle intervals used 2,882 and 2,905 full GETs,
+zero and six ranges, 255 and 256 HEADs, 824 and 828 LISTs, 391 and 401
+PUTs, four POSTs and six DELETEs each. The server sent 372,192 and
+807,883 bytes and received 1,918,022 and 2,820,452 bytes. These totals
+cannot isolate the cost of a single session.
+
+Separate trials lost the branch or draft reply and restored the committed
+effect before the private receipt. Only a missing draft required an explicit
+retry. Each submission produced one direct child of the pinned commit and
+one linked draft. These trials deleted the session after recovery.
+
+The table shows object-store traffic during the first three-peer
+lost-draft trial after batching (test peer SHA-256
+`f2e6b8967ad272ef1d681487a9b035d8ff47dc2019c8bf031855761cc2b7527b`).
+Counts include sign-in and background maintenance. GET
+excludes ranges. Bytes are relative to the server. The two browser steps
+allow 1,600 reads each, the checkpoint 128 and recovery 1,024.
+
+| Step | Extra folders | GET / range / HEAD | LIST / PUT / POST / DELETE | Bytes sent / received |
+| --- | ---: | --- | --- | --- |
+| Issue to review | 0 | 919 / 5 / 26 | 107 / 145 / 2 / 27 | 400,267 / 552,979 |
+| Issue to review | 1,200 | 866 / 7 / 26 | 99 / 131 / 2 / 27 | 840,522 / 1,283,600 |
+| Approve and publish | 0 | 999 / 5 / 22 | 66 / 105 / 2 / 13 | 289,328 / 738,040 |
+| Approve and publish | 1,200 | 1,026 / 27 / 23 | 73 / 99 / 2 / 13 | 478,902 / 2,763,134 |
+| Cold checkpoint | 0 | 119 / 1 / 2 | 7 / 0 / 0 / 0 | 0 / 107,921 |
+| Cold checkpoint | 1,200 | 113 / 3 / 2 | 7 / 0 / 0 / 0 | 0 / 181,162 |
+| Recover publication | 0 | 685 / 3 / 8 | 43 / 25 / 0 / 2 | 7,765 / 591,465 |
+| Recover publication | 1,200 | 646 / 32 / 7 | 45 / 19 / 0 / 2 | 5,639 / 763,514 |
+
+After rebasing onto `8bea8c2e9`, the peer built at `824e72210` (SHA-256
+`858319b260090bc7cf44918bd5110577d10a0cf64b5ebb71ae0cf23614a2f9f3`)
+restored both sizes from `ca1214b90` after a lost branch reply. Checkpoint
+reads took 93 and 92 requests. The draft retries reused commits
+`924cdc0d929a` and `91280a95e4df`. A repeat of the three-peer trial on
+the rebased build recovered drafts at `57a2cb139e04` and `050b6898a007`
+without retrying publication. Checkpoint reads took 125 and 122 requests.
+The setup server, CLI and Pi worker stayed fixed across the peer change.
+
+This exercise used the ordinary status API. Running the full Crab checkout
+with an approved live model, signed guest commands, independent Actions
+checks and separate failure domains remains a release gate.
 
 ### Fault and regression matrix
 
