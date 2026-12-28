@@ -652,7 +652,9 @@ pub(super) async fn resolve(
         return Manifest::parse(&raw);
     }
     let readme = text(snapshot, README, op).await?;
-    from_readme(snapshot, op, readme.as_deref()).await
+    let mut manifest = from_readme(snapshot, op, readme.as_deref()).await?;
+    manifest.readme = readme;
+    Ok(manifest)
 }
 
 /// The root README.md, read once, and the layout this snapshot resolves.
@@ -750,6 +752,7 @@ async fn from_readme(
         .map(|p| p.resolve(&paths, explicit))
         .collect::<Result<_, _>>()?;
     Manifest {
+        readme: None,
         version: 1,
         card: readme.map(|_| README.to_owned()),
         configurations,

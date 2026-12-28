@@ -501,15 +501,18 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 
 ## Data Studio
 
+Open **Browse datasets** in the repository catalog or visit `/-/datasets`
+to search repositories by name or description. Select a
+format, modality, language, license, task or size from the current page to
+filter results. The filter stays active across pages, including empty ones.
+Open a result to inspect its pinned revision. Expand the configuration and
+split counts to jump to another split. Select a metadata chip to find
+other datasets with the same tag.
+
 Open **Datasets** in a repository to browse and query data. The revision
 picker switches branches and tags. The adjacent commit link pins the selected
 file or split to an exact Git commit for sharing. Private datasets use the
 same repository access checks as the file browser.
-
-Open **Browse datasets** in the repositories catalog or go to `/-/datasets`
-to discover datasets across repositories you can read. Search by repository
-name or description. Results point to the commit discovered on each
-repository's default branch.
 
 A [Hugging Face push](huggingface.md#push-and-stream-a-dataset) can supply
 configurations and splits through the YAML header in `README.md`. Crab resolves

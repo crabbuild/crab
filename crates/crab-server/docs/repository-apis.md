@@ -1296,7 +1296,14 @@ head through the upstream's configured connection.
 read by case-insensitive repository address or description. Repositories with a
 valid dataset descriptor on their default branch appear in `items`. Each item
 contains repository `id`, `owner`, `name`, `description`, the exact `commit`, and counts for
-`configurations` and `splits`.
+`configurations` and `splits`. Each item and the pinned split listing include
+`tags` for supported formats, inferred modality and available README license,
+language, task and size categories. Crab uses the resolved layout for
+explicit manifests without fetching a separate card.
+
+Add `tag=language%3Afr` to match one exact tag alongside the search.
+`facets` lists available choices in the authorized window before the tag
+filter. It can change on the next page.
 
 Discovery checks a window of up to 16 matching
 repositories in address order. Pass the returned `next` as `after` until it is

@@ -11,6 +11,7 @@ export type DatasetSplit = {
 };
 
 export type DatasetManifest = {
+  tags?: string[];
   commit: string;
   card: string | null;
   definition: "manifest" | "readme" | "layout";

@@ -10,10 +10,12 @@ import {
   GitCommitIcon,
   SearchIcon,
 } from "@primer/octicons-react";
-import { useState } from "react";
+import { DatasetTags, tagLabel } from "./overview";
 
 type DatasetPage = {
+  facets?: string[];
   items: {
+    tags?: string[];
     id: string;
     owner: string;
     name: string;
@@ -26,18 +28,23 @@ type DatasetPage = {
   unavailable: number;
 };
 
-function address(path: string, query: string, after?: string) {
+function address(path: string, query: string, tag: string, after?: string) {
   const params = new URLSearchParams();
   if (query) params.set("q", query);
+  if (tag) params.set("tag", tag);
   if (after) params.set("after", after);
   return params.size ? `${path}?${params}` : path;
 }
 
 export default function DatasetCatalog({ url }: { url: URL }) {
   const query = url.searchParams.get("q") ?? "";
+  const tag = url.searchParams.get("tag") ?? "";
   const after = url.searchParams.get("after") ?? undefined;
-  const state = useRequest<DatasetPage>(address("/api/datasets", query, after));
-  const [search, setSearch] = useState(query);
+  const state = useRequest<DatasetPage>(
+    address("/api/datasets", query, tag, after),
+  );
+  const choices = new Set(state.data?.facets);
+  if (tag) choices.add(tag);
   return (
     <section className="catalog min-w-0" aria-label="Dataset catalog">
       <header className="section-heading">
@@ -51,10 +58,11 @@ export default function DatasetCatalog({ url }: { url: URL }) {
       <form
         role="search"
         aria-label="Dataset catalog search"
-        className="mb-4 flex max-w-xl flex-wrap gap-2"
+        className="mb-4 flex min-w-0 flex-wrap gap-2"
         onSubmit={(event) => {
           event.preventDefault();
-          navigate(address("/-/datasets", search.trim()));
+          const form = new FormData(event.currentTarget);
+          navigate(address("/-/datasets", String(form.get("q")).trim(), tag));
         }}
       >
         <Input
@@ -62,16 +70,33 @@ export default function DatasetCatalog({ url }: { url: URL }) {
           aria-label="Search datasets"
           placeholder="Repository name or description"
           maxLength={200}
-          value={search}
+          name="q"
+          defaultValue={query}
           className="min-w-40 flex-1"
-          onChange={(event) => setSearch(event.target.value)}
         />
         <Button type="submit">
           <SearchIcon /> Search
         </Button>
-        {query && (
+        {choices.size > 0 && (
+          <select
+            aria-label="Filter datasets"
+            className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2 text-sm sm:max-w-72"
+            value={tag}
+            onChange={(event) =>
+              navigate(address("/-/datasets", query, event.target.value))
+            }
+          >
+            <option value="">All metadata</option>
+            {[...choices].map((value) => (
+              <option key={value} value={value}>
+                {tagLabel(value)}
+              </option>
+            ))}
+          </select>
+        )}
+        {(query || tag) && (
           <Button variant="ghost" asChild>
-            <Link href="/-/datasets">Clear search</Link>
+            <Link href="/-/datasets">Clear filters</Link>
           </Button>
         )}
       </form>
@@ -79,15 +104,15 @@ export default function DatasetCatalog({ url }: { url: URL }) {
         {({ items, next, unavailable }) => (
           <>
             {items.length ? (
-              <ul className="divide-y rounded-lg border">
+              <ul className="grid gap-3 lg:grid-cols-2">
                 {items.map((dataset) => (
                   <li
                     key={`${dataset.owner}/${dataset.name}`}
-                    className="grid gap-2 px-4 py-4 sm:grid-cols-[1fr_auto]"
+                    className="flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-4 shadow-xs transition-colors hover:border-muted-foreground/60"
                   >
                     <div className="min-w-0">
                       <Link
-                        className="inline-flex items-center gap-2 break-all font-semibold"
+                        className="inline-flex max-w-full items-center gap-2 break-all font-semibold hover:underline"
                         href={repoHref(dataset, {
                           view: "datasets",
                           rev: dataset.commit,
@@ -100,12 +125,13 @@ export default function DatasetCatalog({ url }: { url: URL }) {
                         </span>
                       </Link>
                       {dataset.description && (
-                        <p className="mt-1 break-words text-sm text-muted-foreground">
+                        <p className="mt-1 line-clamp-3 break-words text-sm text-muted-foreground">
                           {dataset.description}
                         </p>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                    <DatasetTags tags={dataset.tags} query={query} />
+                    <div className="mt-auto flex flex-wrap items-center gap-3 border-t pt-3 text-xs text-muted-foreground">
                       <span>
                         {dataset.configurations}{" "}
                         {dataset.configurations === 1
@@ -128,9 +154,11 @@ export default function DatasetCatalog({ url }: { url: URL }) {
               <p className="notice" role="status">
                 {next || after || unavailable
                   ? "No datasets on this page."
-                  : query
-                    ? `No datasets match “${query}”.`
-                    : "No repositories with dataset manifests were found."}
+                  : tag
+                    ? "No datasets match this filter."
+                    : query
+                      ? `No datasets match “${query}”.`
+                      : "No datasets found. Add a README with dataset configurations or upload supported data files to a repository."}
               </p>
             )}
             {unavailable > 0 && (
@@ -157,12 +185,14 @@ export default function DatasetCatalog({ url }: { url: URL }) {
               >
                 {after && (
                   <Button asChild size="sm" variant="outline">
-                    <Link href={address("/-/datasets", query)}>First page</Link>
+                    <Link href={address("/-/datasets", query, tag)}>
+                      First page
+                    </Link>
                   </Button>
                 )}
                 {next && (
                   <Button asChild size="sm" variant="outline">
-                    <Link href={address("/-/datasets", query, next)}>
+                    <Link href={address("/-/datasets", query, tag, next)}>
                       Next page
                     </Link>
                   </Button>

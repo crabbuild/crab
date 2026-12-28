@@ -61,7 +61,27 @@ try {
   assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
 
   // Both compressed shards and their declared types must reach DuckDB.
-  await page.goto("/alice/typed/datasets/main?panel=sql");
+  await page.goto("/-/datasets");
+  const catalog = page.getByRole("region", { name: "Dataset catalog" });
+  await catalog
+    .getByRole("combobox", { name: "Filter datasets" })
+    .selectOption("language:fr");
+  await expect(
+    catalog.getByRole("link", { name: "alice/reviews" }),
+  ).toHaveCount(0);
+  const typed = catalog.getByRole("link", { name: "alice/typed" });
+  const pinned = await typed.getAttribute("href");
+  assert(pinned?.match(/\/datasets\/[0-9a-f]{40}\?/));
+  await typed.click();
+  const overview = studio.getByRole("region", { name: "Dataset overview" });
+  await expect(overview.getByText("License · mit")).toBeVisible();
+  await expect(overview.getByText("Format · CSV")).toBeVisible();
+  await overview.locator("summary").click();
+  await expect(
+    overview.getByRole("link", { name: /default \/ train/ }),
+  ).toHaveAttribute("aria-current", "page");
+  await studio.getByRole("link", { name: "SQL workbench" }).click();
+  assert.equal(new URL(page.url()).pathname, new URL(pinned, base).pathname);
   const sql = studio.getByRole("region", { name: "SQL workbench" });
   await expect(sql.getByText("2 rows across 2 files")).toBeVisible();
   await expect(sql.getByRole("cell", { name: "green pear" })).toBeVisible({
@@ -98,11 +118,17 @@ try {
   await studio.getByRole("button", { name: "Commit and review" }).click();
   const response = await write;
   assert(response.ok(), "Cell commit returned " + response.status());
-  const edit = await response.json();
-  assert.equal(edit.branch, "refs/heads/data/review");
+  // Navigation can discard the PATCH response body. Resolve the published
+  // branch independently and verify its committed bytes and PR preview.
+  const refs = await page.request.get("/api/repos/alice/edits/refs");
+  assert(refs.ok());
+  const edit = (await refs.json()).refs.find(
+    (ref) => ref.name === "refs/heads/data/review",
+  );
+  assert(edit);
   const path = Buffer.from("train.jsonl").toString("hex");
   const blob = await page.request.get(
-    "/api/repos/alice/edits/blob?rev=" + edit.commit + "&path_hex=" + path,
+    "/api/repos/alice/edits/blob?rev=" + edit.oid + "&path_hex=" + path,
   );
   assert.equal(await blob.text(), '{"label":"after","id":9007199254740993}\n');
   await expect(page).toHaveURL(/\/compare\//);
@@ -114,7 +140,7 @@ try {
   await expect(
     page
       .getByRole("link", { name: /Selected / })
-      .filter({ hasText: edit.commit.slice(0, 7) }),
+      .filter({ hasText: edit.oid.slice(0, 7) }),
   ).toBeVisible();
   await page.goto("/alice/edits/datasets/main");
   await studio.getByText("Lineage, quality and releases").click();

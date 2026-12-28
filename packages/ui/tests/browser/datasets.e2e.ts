@@ -53,3 +53,67 @@ test("signed-out readers search the dataset catalog and follow a pinned result",
   await expect(result).toBeVisible();
   await expect(page).toHaveURL(/q=movie&after=lab%2Farchive$/);
 });
+
+test("catalog filters persist across empty windows and reset from mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "oidc" } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/datasets",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const filtered = params.get("tag") === "language:fr";
+      const empty = filtered && !params.has("after");
+      return route.fulfill({
+        json: {
+          items: empty
+            ? []
+            : [
+                {
+                  id: repositoryId,
+                  owner: "lab",
+                  name: "reviews",
+                  description: "French reviews",
+                  commit,
+                  configurations: 1,
+                  splits: 2,
+                  tags: ["language:fr", "license:mit"],
+                },
+              ],
+          facets: ["language:fr", "license:mit"],
+          next: empty ? "lab/archive" : null,
+          unavailable: 0,
+        },
+      });
+    },
+  );
+  await page.goto("/-/datasets?q=reviews");
+  const catalog = page.getByRole("region", { name: "Dataset catalog" });
+  await catalog
+    .getByRole("link", { name: "Find datasets · Language · fr" })
+    .click();
+  await expect(catalog.getByText("No datasets on this page.")).toBeVisible();
+  await catalog.getByRole("link", { name: "Next page" }).click();
+  await expect(page).toHaveURL(
+    /q=reviews&tag=language%3Afr&after=lab%2Farchive/,
+  );
+  await page.reload();
+  await expect(
+    catalog.getByRole("combobox", { name: "Filter datasets" }),
+  ).toHaveValue("language:fr");
+  await expect(
+    catalog.getByRole("link", { name: "lab/reviews" }),
+  ).toHaveAttribute(
+    "href",
+    "/lab/reviews/datasets/" + commit + "?repository_id=" + repositoryId,
+  );
+  expect(await catalog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await catalog.getByRole("link", { name: "Clear filters" }).click();
+  await expect(page).toHaveURL(/\/-\/datasets$/);
+  await expect(catalog.getByRole("searchbox")).toHaveValue("");
+});
