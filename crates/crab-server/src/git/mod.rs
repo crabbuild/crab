@@ -890,12 +890,11 @@ async fn plan_completely(
         filter: request.filter.clone(),
     };
     let native = native_fetch(repository, &visibility, &names, &semantic, cancel).await?;
-    Ok(match native {
-        Some(selection) => FetchSelection::Native(selection),
-        None => FetchSelection::Planned(
-            plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?,
-        ),
-    })
+    if let Some(selection) = native {
+        return Ok(FetchSelection::Native(selection));
+    }
+    let plan = plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?;
+    Ok(FetchSelection::Planned(Box::new(plan)))
 }
 
 /// Build the pack that a plan selected.

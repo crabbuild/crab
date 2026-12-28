@@ -20,7 +20,7 @@ fn history() -> (Vec<(Kind, Vec<u8>)>, ObjectId) {
         (state >> 33) % below
     };
     // Only a pack with this many bytes stays as it came.
-    let large = [b'x', b'y'].map(|byte| add(Kind::Blob, vec![byte; 600 * 1024]));
+    let large = b"xy".map(|byte| add(Kind::Blob, vec![byte; 600 * 1024]));
     let start = add(Kind::Blob, b"start".to_vec());
     let name = |n: u64| format!("file{n:03}");
     // Git compares a directory as if its name ended in a slash.

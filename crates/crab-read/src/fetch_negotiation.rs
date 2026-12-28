@@ -77,7 +77,7 @@ struct Have {
 /// How a fetch response's pack is produced.
 #[derive(Debug)]
 pub enum FetchSelection {
-    Planned(PackPlan),
+    Planned(Box<PackPlan>),
     /// Git negotiates the response over local pinned packs.
     Native(NativeFetch),
 }
@@ -398,7 +398,7 @@ impl<'a> FetchNegotiation<'a> {
             shallow: Vec::new(),
             unshallow: Vec::new(),
         };
-        Ok(Some((FetchSelection::Planned(plan), strategy)))
+        Ok(Some((FetchSelection::Planned(Box::new(plan)), strategy)))
     }
 
     /// Select what recorded changes put between each want and what the client has

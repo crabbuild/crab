@@ -802,7 +802,7 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
     let selection = negotiation.plan(&repository, include_tags).await.unwrap();
     assert_eq!(selection.is_none(), common.is_empty(), "{step}");
     let plan = match selection {
-        Some(FetchSelection::Planned(plan)) => plan,
+        Some(FetchSelection::Planned(plan)) => *plan,
         Some(FetchSelection::Native(_)) => panic!("{step}: no history here is long"),
         None => return Fetched::default(),
     };
