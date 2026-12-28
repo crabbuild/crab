@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
 
-const [base, revision] = process.argv.slice(2);
+const [base, revision, workflowPath] = process.argv.slice(2);
 const origin = new URL(base);
 assert.equal(origin.hostname, "127.0.0.1");
 const browser = await chromium.launch();
@@ -64,7 +64,7 @@ try {
   await studio
     .getByRole("button", { name: "Download JSONL" })
     .click({ timeout: 40000 });
-  const { readFile } = await import("node:fs/promises");
+  const { readFile, writeFile } = await import("node:fs/promises");
   assert.equal(
     await readFile(await (await download).path(), "utf8"),
     '{"id":3}\n{"id":4}\n',
@@ -96,6 +96,19 @@ try {
     .getByLabel("Baseline quality report")
     .setInputFiles(await (await reportDownload).path());
   await expect(studio.getByText(/Schema gate passed/).first()).toBeVisible();
+
+  await studio.getByText("Require a quality check").click();
+  const workflowFile = page.waitForEvent("download");
+  await studio.getByText("Download workflow").click();
+  const yaml = await readFile(await (await workflowFile).path(), "utf8");
+  assert(yaml.includes("30 5 * * *"));
+  const contract = JSON.parse(
+    Buffer.from(yaml.match(/python3 -I - '([^']+)'/)[1], "base64").toString(),
+  );
+  assert.equal(contract.commit, revision);
+  assert.equal(contract.unique, null);
+  assert(contract.files[0].endsWith(".parquet"));
+  await writeFile(workflowPath, yaml);
 
   // Both compressed shards and their declared types must reach DuckDB.
   await page.goto("/alice/typed/datasets/other-labels");

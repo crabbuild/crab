@@ -1,3 +1,8 @@
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { workflow } from "./quality-workflow";
 import { expect, it } from "vitest";
 import type { Ready, Column } from "./profile";
 import { qualityGate } from "./quality-gate";
@@ -164,4 +169,51 @@ it("counts duplicates across reordered object fields without conflating large ID
     examples: [{ first: 1, repeat: 2 }],
   });
   expect(duplicates(rows, "id").count).toBe(2);
+});
+
+it("runs the exact approved step against candidate files and blocks drift", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dataset-check-"));
+  try {
+    const file = "train's ${{ github.sha }}.jsonl";
+    const report = qualityReport(data, "repo", 0);
+    const run = (rows: unknown[], unique = false) => {
+      writeFileSync(
+        join(dir, file),
+        rows.map((row) => JSON.stringify(row)).join("\n"),
+      );
+      const source = workflow(
+        {
+          ...report,
+          uniqueness: unique ? { field: "x", duplicates: 0 } : undefined,
+        },
+        [file],
+        "daily",
+        25,
+      );
+      expect(source).not.toContain(file);
+      const script = source.split("run: |\n")[1].replace(/^ {10}/gm, "");
+      return spawnSync("sh", ["-e", "-c", script], {
+        cwd: dir,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, GITHUB_SHA: "b".repeat(40) },
+      });
+    };
+    const item = { x: "private" };
+    const ok = run([item, item, item, {}]);
+    expect(ok.stderr).toBe("");
+    expect(ok.status).toBe(0);
+    expect(JSON.parse(ok.stdout)).toMatchObject({
+      commit: "b".repeat(40),
+      rows: 4,
+      drift: [],
+    });
+    expect(run([item, {}]).status).toBe(1);
+    expect(run([{ x: 1 }]).status).toBe(1);
+    const duplicate = run([item, item], true);
+    expect(duplicate.status).toBe(1);
+    expect(JSON.parse(duplicate.stdout).duplicates).toBe(1);
+    expect(duplicate.stdout).not.toContain("private");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

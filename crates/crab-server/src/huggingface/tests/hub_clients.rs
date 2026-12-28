@@ -469,6 +469,7 @@ async fn stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commi
         .arg(script)
         .arg(&h.origin)
         .arg(&rev)
+        .arg(work.path().join("dataset-quality.yml"))
         .env("CRAB_TEST_SESSION", &cookie)
         .status()
         .await
@@ -477,6 +478,18 @@ async fn stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commi
         status.success(),
         "Data Studio did not show the pushed split"
     );
+    use crate::actions::plan::{Event, fixture_event};
+    let yaml = std::fs::read_to_string(work.path().join("dataset-quality.yml")).unwrap();
+    let events = ["opened", "synchronize", "reopened"].map(|activity| Event::PullRequest {
+        base: "main".into(),
+        activity: activity.into(),
+        changed_paths: None,
+    });
+    for event in events.into_iter().chain([Event::Schedule {
+        cron: Some("30 5 * * *".into()),
+    }]) {
+        assert!(fixture_event(&yaml, event).unwrap().supports_executor());
+    }
     phase("stream", work.path(), &listener.endpoint, &token).await;
     worker.abort();
     h.close().await;

@@ -750,6 +750,10 @@ rates in percentage points. PR comparisons run this schema check against
 the base profile with zero tolerance. It is advisory in the browser.
 Class label changes are reviewed separately.
 
+For a repository rule and scheduled monitoring, [require a dataset quality
+check](checks.md#require-a-dataset-quality-check). Downloading the workflow
+leaves repository settings unchanged.
+
 For CI, use trusted reports from the same repository and split. Run with
 Node 24 from the repository root, substituting the candidate commit for
 `$HEAD_SHA` and the allowed increase for `1`.

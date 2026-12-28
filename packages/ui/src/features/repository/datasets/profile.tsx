@@ -219,6 +219,7 @@ function ColumnDetails({
 }
 
 function ProfileView({
+  files,
   repo,
   data,
   selected,
@@ -227,6 +228,7 @@ function ProfileView({
 }: {
   data: Ready;
   repo: Repository;
+  files: string[];
   selected: string | null;
   columnHref: (index: number) => string;
   filterHref: (name: string, kind: FilterKind) => string;
@@ -262,6 +264,7 @@ function ProfileView({
         )}
       </header>
       <QualityReport
+        files={files}
         data={data}
         key={JSON.stringify([repo.id, data.commit, data.config, data.split])}
         repo={repo}
@@ -343,6 +346,7 @@ function ProfileView({
 }
 
 export function SplitProfile({
+  files,
   repo,
   rev,
   config,
@@ -356,6 +360,7 @@ export function SplitProfile({
   rev: string;
   config: string;
   split: string;
+  files: string[];
   selected: string | null;
   csrf: string;
   columnHref: (index: number) => string;
@@ -388,6 +393,7 @@ export function SplitProfile({
           data.config === config &&
           data.split === split ? (
           <ProfileView
+            files={files}
             repo={repo}
             data={data}
             selected={selected}

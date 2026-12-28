@@ -54,6 +54,34 @@ still apply to writes.
 
 Status limits include 1,000 submissions per commit, 128 retained contexts, 140 description characters, a 2 KiB target URL, and an 8 KiB request body. Target URLs require HTTPS, except loopback HTTP during local development.
 
+## Require a dataset quality check
+
+1. Open **Datasets → Profile → Quality report** at a trusted commit.
+   Use a complete, non-empty profile with explicit JSONL or Parquet paths.
+   For uniqueness, run **Check duplicates** first and resolve duplicates.
+2. Expand **Require a quality check**. Choose daily or Monday runs at
+   05:30 UTC and an allowed increase in missing values in percentage
+   points. Download the workflow and review it before committing it to
+   `.github/workflows/dataset-quality.yml` on the default branch.
+3. Use an approved Linux runner with Python 3, SQLite and materialized
+   files. Parquet needs PyArrow. Preview the [pull request](#pull-request-openings)
+   and [schedule](#scheduled-runs) plans. Sign the PR plan with updates
+   enabled and approve the selected cron line. Only trusted same-repository
+   branches can run the PR check.
+4. Require the approved workflow by UUID in branch protection. Open a PR
+   that removes a field. Check that merging is blocked. Restore the field
+   and check that the new comparison passes. Open **Actions → Schedule**
+   after the next run to inspect drift at the latest approved branch tip.
+
+The inline contract pins the baseline commit, observed types, missing
+counts, optional uniqueness rule and file paths. The runner reads candidate
+files directly. A missing file, unsupported value, linked path, unreadable
+pointer or failed check fails the job. The contract covers only the named
+paths. Review manifest changes and regenerate and reapprove the workflow
+when adding shards or changing split membership. The contract is limited
+to 6,000 bytes before encoding. Scheduled runs report drift in Actions.
+Only the PR run supplies required merge evidence.
+
 ## Require a Crab Tables quality check
 
 For scheduled checks and in-app alerts, use [native table monitoring](browser.md#monitor-a-table).
