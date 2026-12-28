@@ -11,7 +11,9 @@ use serde_json::Value;
 
 fn worker_error(error: CatalogError) -> Problem {
     match error {
-        CatalogError::BadRequest(_) => input("Unsupported SELECT or SQL worker limit exceeded"),
+        CatalogError::BadRequest(_) | CatalogError::Worker(_) => {
+            input("Unsupported SELECT or SQL worker limit exceeded")
+        }
         _ => Problem::Busy,
     }
 }
@@ -227,7 +229,7 @@ pub(in crate::api::datasets) async fn reductions(
     if root.rows != rows {
         return Err(Error::Invalid.into());
     }
-    let mut worker = Worker::spawn(None).map_err(worker_error)?;
+    let mut worker = Worker::spawn(None).await.map_err(worker_error)?;
     let plan = bind(&mut worker, sql, &root.schema, InputKind::Dataset).await?;
     if plan.reductions.is_empty() || plan.join {
         return Err(input(
@@ -306,7 +308,7 @@ async fn scan(
     } else {
         None
     };
-    let mut worker = Worker::spawn(scratch).map_err(worker_error)?;
+    let mut worker = Worker::spawn(scratch).await.map_err(worker_error)?;
     let plan = bind(&mut worker, sql, &root.schema, kind).await?;
     if task.is_some_and(|t| {
         root.rows != t.plan.rows

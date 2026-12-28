@@ -156,6 +156,70 @@ async fn one_retained_view_survives_a_drop_between_table_lookups() {
     h.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
+async fn rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows() {
+    use datafusion::arrow::{array::Float64Array, ipc::reader::StreamReader};
+
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-sql-diagnostic", store).await).await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 3], [2, 6, 9]]).await;
+    let submit = async |sql: &str| {
+        let body = json!({
+            "request_id": Uuid::now_v7(), "rev": "dev",
+            "inputs": [{"alias":"t","namespace":["analytics"],"table":"first"}],
+            "sql": sql
+        });
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/tables/query",
+            &alice,
+            body,
+        )
+        .await
+    };
+    provider.take_requests();
+    let response = submit("SELECT avg(DISTINCT id) AS private_label FROM t").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["reason"], "UNSUPPORTED_SQL");
+    assert!(!body.to_string().contains("private_label"));
+    assert_eq!(provider.take_requests(), (0, 0));
+
+    let response = submit("SELECT avg(id) FROM t WHERE id > 2").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.bytes().await.unwrap();
+    let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+    let row = rows.next().unwrap().unwrap();
+    let average = row
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(average.value(0), 6.0);
+    assert!(rows.next().is_none());
+    let report = h.server.metrics.render(Default::default());
+    assert!(!report.contains("private_label"));
+    for (phase, outcome, count) in [
+        ("planning", "error", 1),
+        ("planning", "ok", 1),
+        ("execution", "error", 1),
+        ("execution", "ok", 1),
+        ("publication", "ok", 2),
+    ] {
+        let expected = format!(
+            r#"crab_iceberg_sql_phase_seconds_count{{phase="{phase}",outcome="{outcome}"}} {count}"#
+        );
+        assert!(report.lines().any(|line| line == expected), "{expected}");
+    }
+    h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug crab-server binary first"]
 async fn native_join_replays_the_pinned_revision_after_a_drop() {
@@ -317,7 +381,7 @@ async fn native_join_replays_the_pinned_revision_after_a_drop() {
 #[ignore = "build the debug crab-server binary first"]
 async fn two_replicas_reduce_once_after_losing_a_completed_task() {
     use datafusion::arrow::{
-        array::{Decimal128Array, Int64Array},
+        array::{Decimal128Array, Float64Array, Int64Array},
         ipc::reader::StreamReader,
     };
     use std::sync::atomic::Ordering;
@@ -332,53 +396,76 @@ async fn two_replicas_reduce_once_after_losing_a_completed_task() {
             .repositories
             .get(&("team".into(), "private".into()))
             .unwrap();
-        let request = json!({
-            "request_id": Uuid::now_v7(),
-            "rev": "dev",
-            "inputs": [{"alias": "t", "namespace": ["analytics"], "table": "first"}],
-            "sql": "SELECT count(*) AS n, sum(id) AS s FROM t WHERE id > 2"
-        });
-        for (busy, lost) in [(false, false), (true, false), (false, true), (false, false)] {
-            let permit = busy.then(|| peer.iceberg.queries.clone().try_acquire_owned().unwrap());
-            lose.store(lost, Ordering::Release);
-            let response = h
-                .http
-                .post(format!("{}/api/repos/team/private/tables/query", h.origin))
-                .header("cookie", &alice)
-                .header("origin", &h.origin)
-                .header("x-csrf-token", session["csrf"].as_str().unwrap())
-                .header("x-crab-repository-id", repo.id.to_string())
-                .json(&request)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let inputs: Value =
-                serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+        for (sql, expected, average) in [
+            (
+                "SELECT count(*) AS n, sum(id) AS s FROM t WHERE id > 2",
+                (4, 26),
+                None,
+            ),
+            (
+                "SELECT count(*) AS n, sum(id) AS s, avg(id) AS a FROM t WHERE id >= 2",
+                (5, 28),
+                Some(28.0 / 5.0),
+            ),
+        ] {
+            let request = json!({
+                "request_id": Uuid::now_v7(),
+                "rev": "dev",
+                "inputs": [{"alias": "t", "namespace": ["analytics"], "table": "first"}],
+                "sql": sql
+            });
+            for (busy, lost) in [(false, false), (true, false), (false, true), (false, false)] {
+                let permit =
+                    busy.then(|| peer.iceberg.queries.clone().try_acquire_owned().unwrap());
+                lose.store(lost, Ordering::Release);
+                let response = h
+                    .http
+                    .post(format!("{}/api/repos/team/private/tables/query", h.origin))
+                    .header("cookie", &alice)
+                    .header("origin", &h.origin)
+                    .header("x-csrf-token", session["csrf"].as_str().unwrap())
+                    .header("x-crab-repository-id", repo.id.to_string())
+                    .json(&request)
+                    .send()
+                    .await
                     .unwrap();
-            let scan = &inputs[0]["scan"];
-            assert_eq!(scan["remote_groups"], u64::from(!busy && !lost), "{scan}");
-            assert_eq!(scan["task_replays"], u64::from(busy || lost), "{scan}");
-            assert_eq!(scan["reads"], 2, "{scan}");
-            assert!(!lose.load(Ordering::Acquire));
-            let bytes = response.bytes().await.unwrap();
-            let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
-            let row = rows.next().unwrap().unwrap();
-            let n = row
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0);
-            let sum = row
-                .column(1)
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .unwrap()
-                .value(0);
-            assert_eq!((row.num_rows(), n, sum), (1, 4, 26));
-            assert!(rows.next().is_none());
-            drop(permit);
+                assert_eq!(response.status(), StatusCode::OK);
+                let inputs: Value =
+                    serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+                        .unwrap();
+                let scan = &inputs[0]["scan"];
+                assert_eq!(scan["remote_groups"], u64::from(!busy && !lost), "{scan}");
+                assert_eq!(scan["task_replays"], u64::from(busy || lost), "{scan}");
+                assert_eq!(scan["reads"], 2, "{scan}");
+                assert!(!lose.load(Ordering::Acquire));
+                let bytes = response.bytes().await.unwrap();
+                let mut rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+                let row = rows.next().unwrap().unwrap();
+                let n = row
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0);
+                let sum = row
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .value(0);
+                assert_eq!((row.num_rows(), n, sum), (1, expected.0, expected.1));
+                if let Some(value) = average {
+                    // One file contributes three rows, the other only two.
+                    let avg = row
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    assert_eq!(avg.value(0), value);
+                }
+                assert!(rows.next().is_none());
+                drop(permit);
+            }
         }
         h.close().await;
     })
@@ -669,7 +756,13 @@ async fn three_replicas_exchange_rows_and_resume_a_stopped_coordinator() {
         )
         .await;
         stopped.stop(cellar::sdk::ShutdownMode::Preserve).await;
-        let survivor = hosts[0].server.as_ref().unwrap().clone();
+        // Only the Repository owner scans this ledger during maintenance.
+        // The HTTP harness holds that Cell while the other peer runs tasks.
+        let survivor = h.server.clone();
+        assert!(survivor.local_repository_owner(&repo).await.unwrap());
+        survivor
+            .node_healthy
+            .store(true, std::sync::atomic::Ordering::Release);
         let recovery = tokio::spawn(crate::iceberg::maintenance::run(survivor.clone()));
         tokio::time::sleep(Duration::from_secs(108)).await;
         let response = submit(&request).await.unwrap();
@@ -1400,6 +1493,244 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the native SQL worker"]
+async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-paged-sql", store).await).await;
+    let ids = (0..9_501_i64).collect::<Vec<_>>();
+    publish_files(
+        &h,
+        &s3,
+        &key,
+        &format!("{path}/first"),
+        vec![parquet_rows(&ids)],
+        9501,
+        1,
+    )
+    .await;
+    let root = "/api/repos/team/private/tables";
+    let ack = h.write(Method::POST,&format!("{root}/query?background=true"),&alice,json!({
+        "request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT id FROM t ORDER BY id"
+    })).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+    let id = ack["id"].as_str().unwrap();
+    let run = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        loop {
+            let run = h.json(&format!("{root}/queries/{id}"), &alice).await;
+            if run["state"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["state"], "completed", "{run}");
+    assert!(run["result_bytes"].as_u64().unwrap() > 64 << 10);
+    let (status, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    provider.take_requests();
+    let fetch = async |suffix: &str| {
+        h.http
+            .get(format!("{}{root}/queries?result={id}{suffix}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap()
+    };
+    let export = fetch("")
+        .await
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let schema = StreamReader::try_new(export.as_ref(), None)
+        .unwrap()
+        .schema();
+    let decode = |data: &[u8]| {
+        let reader = StreamReader::try_new(data, None).unwrap();
+        assert_eq!(reader.schema(), schema);
+        reader
+            .flat_map(|row| {
+                row.unwrap()
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decode(&export), ids);
+    let mut page = "first".to_owned();
+    let mut rows = Vec::new();
+    for n in 0..10 {
+        let suffix = format!("&page={page}");
+        let response = fetch(&suffix).await.error_for_status().unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let next = response
+            .headers()
+            .get("x-crab-next-page")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = response.bytes().await.unwrap();
+        if n == 1 {
+            assert_eq!(fetch(&suffix).await.bytes().await.unwrap(), bytes);
+            let mut bad = page.clone().into_bytes();
+            bad[5] = if bad[5] == b'A' { b'B' } else { b'A' };
+            assert_eq!(
+                fetch(&format!("&page={}", String::from_utf8(bad).unwrap()))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let values = decode(&bytes);
+        assert_eq!(values.len(), if n == 9 { 501 } else { 1000 });
+        rows.extend(values);
+        if n == 9 {
+            assert!(next.is_none());
+        } else {
+            page = next.unwrap();
+        }
+    }
+    assert_eq!(rows, ids);
+    assert_eq!(provider.take_requests(), (0, 0));
+    let deleted = h
+        .write(
+            Method::DELETE,
+            &format!("{root}/queries?result={id}"),
+            &alice,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        fetch(&format!("&page={page}")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native worker and the real 90-second lease"]
+async fn sql_alarm_reopens_the_accepted_commit_after_coordinator_loss() {
+    use datafusion::arrow::{array::Float64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+
+    let (mut h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 9]]).await;
+    // The HTTP harness skips serve's readiness transition. Recovery only
+    // admits work after the local Cell host has started serving.
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(h.server.accepts_new_cells());
+    let recovery = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    h.server
+        .iceberg
+        .stop_after_sql_acceptance
+        .store(true, std::sync::atomic::Ordering::Release);
+    let root = "/api/repos/team/private/tables";
+    let url = format!("{root}/query?background=true&recover=true");
+    let body = json!({"request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT avg(id) FROM t"});
+    let submit = async || {
+        let response = h.write(Method::POST, &url, &alice, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()
+    };
+    let ack = submit().await;
+    let id = ack["id"].as_str().unwrap();
+    let status = format!("{root}/queries/{id}");
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let active = async || {
+        let objects = repo
+            .store
+            .list_prefix(&repo.layout.read_retention_prefix())
+            .await
+            .unwrap();
+        crab_remote::repository_gc::reader_claims(&repo.layout, &objects, None)
+            .await
+            .unwrap()
+    };
+    let accepted = h.json(&status, &alice).await;
+    assert_eq!(accepted["state"], "running");
+    let (removed, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    assert_eq!(submit().await, ack);
+    // Both process-local readers are gone. Only the private durable capture
+    // may still protect the dropped table during the coordinator outage.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let claims = active().await;
+    assert_eq!(claims.len(), 1);
+    tokio::time::sleep(Duration::from_secs(83)).await;
+    let done = tokio::time::timeout(Duration::from_secs(31), async {
+        loop {
+            let run = h.json(&status, &alice).await;
+            if run["state"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["commit"], accepted["commit"]);
+    let response = h
+        .http
+        .get(format!("{}{root}/queries?result={id}", h.origin))
+        .header("cookie", &alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-crab-commit"],
+        accepted["commit"].as_str().unwrap()
+    );
+    let bytes = response.bytes().await.unwrap();
+    let row = StreamReader::try_new(bytes.as_ref(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        4.0
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !active().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.server.cancellation.cancel();
+    recovery.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
 async fn background_retries_keep_one_private_result_and_recheck_access() {
     use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
     let (h, s3, key, alice, path) = setup().await;
@@ -1486,6 +1817,14 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
         download(&alice).await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+    let page = |cookie: &str| {
+        h.http
+            .get(format!("{result_url}&page=first"))
+            .header("cookie", cookie)
+            .send()
+    };
+    assert_eq!(page(&alice).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(page(&bob).await.unwrap().bytes().await.unwrap(), bytes);
     let mut changed = body;
     changed["sql"] = json!("SELECT id FROM data");
     assert_eq!(
@@ -1501,6 +1840,7 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
     .await
     .error_for_status()
     .unwrap();
+    assert_eq!(page(&bob).await.unwrap().status(), StatusCode::FORBIDDEN);
     assert_eq!(
         download(&bob).await.unwrap().status(),
         StatusCode::FORBIDDEN
@@ -1525,7 +1865,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
         auth::Identity,
         cells::repository::{
             iceberg_history::{Completion, History, State, Submission},
-            iceberg_query::{Action, Attempt, Job, Outcome},
+            iceberg_query::{Action, Attempt, Job, Outcome, Restart},
         },
         iceberg::query::change,
     };
@@ -1551,8 +1891,24 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
             commit: Some("pin".into()),
             submission: Submission {
                 comparison: None,
+                restart: Some(Restart {
+                    reader: None,
+                    actor: Identity {
+                        issuer: "test".into(),
+                        subject: "actor".into(),
+                        name: "Actor".into(),
+                    },
+                    ownership: 1,
+                    placement: 1,
+                }),
                 background: true,
-                statement: None,
+                statement: Some(
+                    serde_json::from_value(json!({
+                        "request_id": original.request, "rev": "dev", "sql": "SELECT id FROM data",
+                        "inputs": [{"alias":"data","namespace":["sales"],"table":"orders"}]
+                    }))
+                    .unwrap(),
+                ),
                 owner: "actor".into(),
                 statement_hash: "hash".into(),
             },
@@ -1560,8 +1916,30 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     )
     .await
     .unwrap();
+    submit(original, Action::Defer).await.unwrap();
+    let replacement = Attempt {
+        lease: Uuid::now_v7(),
+        ..original
+    };
+    let Outcome::Restart {
+        scope,
+        commit,
+        statement,
+        remaining_ms,
+    } = submit(replacement, Action::Resume).await.unwrap()
+    else {
+        panic!("expected recovery before plan registration");
+    };
+    assert_eq!(scope.actor.subject, "actor");
+    assert_eq!(commit, "pin");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&statement).unwrap()["request_id"],
+        original.request.to_string()
+    );
+    assert!((1..=720_000).contains(&remaining_ms));
+    assert!(submit(original, Action::Renew).await.is_err());
     submit(
-        original,
+        replacement,
         Action::Start(Job {
             background: true,
             actor: Identity {
@@ -1581,7 +1959,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     )
     .await
     .unwrap();
-    submit(original, Action::Defer).await.unwrap();
+    submit(replacement, Action::Defer).await.unwrap();
     assert!(matches!(
         submit(successor, Action::Resume).await.unwrap(),
         Outcome::RecoverBackground(_)
@@ -1589,6 +1967,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     let publish = |ipc: &str| Action::Finish {
         defer: false,
         done: Completion {
+            pages: Vec::new(),
             state: State::Completed,
             inputs: Some("[]".into()),
             result_bytes: 1,
@@ -1658,6 +2037,7 @@ async fn finished_results_are_private_pinned_and_deleted_with_their_blocks() {
                 commit: Some("pin".into()),
                 submission: Submission {
                     background: true,
+                    restart: None,
                     comparison: None,
                     statement: None,
                     owner: owner.into(),
@@ -1688,6 +2068,7 @@ async fn finished_results_are_private_pinned_and_deleted_with_their_blocks() {
             assert!(submit(attempt, edit("actor", None)).await.is_err());
         }
         let done = Completion {
+            pages: Vec::new(),
             state: State::Completed,
             inputs: Some("[]".into()),
             result_bytes: if i == 0 { BLOCK + 1 } else { 1 },
@@ -1753,6 +2134,7 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
                 commit: Some("pin".into()),
                 submission: Submission {
                     comparison: None,
+                    restart: None,
                     owner: "actor".into(),
                     statement: Some(statement),
                     background: false,
@@ -1766,6 +2148,7 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
         action: Action::Finish {
             defer: false,
             done: Completion {
+                pages: Vec::new(),
                 state: State::Completed,
                 inputs: None,
                 result_bytes: 0,
@@ -2038,5 +2421,65 @@ async fn successive_compactions_preserve_every_row_across_the_file_limit() {
             .error_for_status()
             .unwrap();
     }
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_alarm_refuses_a_reader_with_an_unacknowledged_provider_revision() {
+    use crate::{
+        cells::repository::iceberg_query::{Action, Attempt, Reader},
+        iceberg::query::{change, read, recover},
+    };
+    use crab_coordination::read_retention::ReadRetentionLease;
+    let (h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 9]]).await;
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    h.server
+        .iceberg
+        .stop_after_sql_acceptance
+        .store(true, std::sync::atomic::Ordering::Release);
+    let root = "/api/repos/team/private/tables";
+    let request = Uuid::now_v7();
+    let ack = h.write(Method::POST, &format!("{root}/query?background=true&recover=true"), &alice,
+        json!({"request_id":request,"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT id FROM t"}))
+        .await.error_for_status().unwrap().json::<Value>().await.unwrap();
+    let lease = Uuid::parse_str(ack["id"].as_str().unwrap()).unwrap();
+    let attempt = Attempt { request, lease };
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let claim = read::<Reader>(&h.server, &repo, attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    // A successful CAS followed by owner loss leaves the provider ahead of
+    // the Cell. Recovery cannot adopt that version or release its successor.
+    let layout = &repo.layout;
+    let renewed = ReadRetentionLease::renew_acknowledged(
+        Arc::clone(layout.store().inner()),
+        layout.read_retention_claim_path(&claim.owner),
+        layout.repo_prefix(),
+        &claim.revision,
+    )
+    .await
+    .unwrap();
+    change(&h.server, &repo, attempt, Action::Defer)
+        .await
+        .unwrap();
+    recover(&h.server, &repo, request).await;
+    let status = h.json(&format!("{root}/queries/{lease}"), &alice).await;
+    assert_eq!(status["state"], "failed", "{status}");
+    ReadRetentionLease::release_acknowledged(
+        Arc::clone(layout.store().inner()),
+        layout.read_retention_claim_path(&claim.owner),
+        &renewed.revision().unwrap(),
+    )
+    .await
+    .unwrap();
     h.close().await;
 }

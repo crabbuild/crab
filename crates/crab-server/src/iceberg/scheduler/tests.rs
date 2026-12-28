@@ -126,3 +126,36 @@ async fn overlapping_schedulers_share_only_the_current_observation() {
     fleet.peers().await;
     assert_eq!(counter.0.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test]
+async fn shrinking_fleet_reuses_only_successful_peers_for_pending_slots() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let replies = super::assign_pending(&[1, 3, 4, 6], 2, |slot, peer| {
+        calls.borrow_mut().push((slot, peer));
+        std::future::ready(peer != 0)
+    })
+    .await;
+    assert_eq!(calls.into_inner(), [(1, 0), (3, 1), (4, 1), (6, 1)]);
+    assert_eq!(replies, [false, true, true, true]);
+}
+
+#[tokio::test]
+async fn peer_failures_leave_unassigned_slots_for_checkpoint_reconciliation() {
+    let replies = super::assign_pending(&[1, 2, 3], 1, |_, _| std::future::ready(false)).await;
+    assert_eq!(replies, [false]);
+}
+
+#[test]
+fn only_fresh_attempts_retry_distributed_worker_limits_locally() {
+    for (failure, retry) in [
+        (WorkerFailure::SpillLimit, true),
+        (WorkerFailure::ResourceLimit, true),
+        (WorkerFailure::ResultLimit, true),
+        (WorkerFailure::UnsupportedSql, false),
+        (WorkerFailure::ExecutionFailed, false),
+    ] {
+        let error = CatalogError::Worker(failure);
+        assert_eq!(retry_locally(&error, false), retry, "{failure:?}");
+        assert!(!retry_locally(&error, true), "{failure:?}");
+    }
+}

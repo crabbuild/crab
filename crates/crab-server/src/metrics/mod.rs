@@ -69,7 +69,46 @@ pub(crate) struct Metrics {
     inner: Arc<MetricsInner>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SqlPhase {
+    Admission,
+    Planning,
+    Execution,
+    Publication,
+    Recovery,
+}
+
+const SQL_PHASE_LABELS: [&str; 5] = [
+    "admission",
+    "planning",
+    "execution",
+    "publication",
+    "recovery",
+];
+
+#[must_use]
+pub(crate) struct SqlObservation<'a> {
+    seconds: &'a [Histogram; 2],
+    start: Instant,
+    ok: bool,
+}
+
+impl SqlObservation<'_> {
+    pub(crate) fn finish(mut self, ok: bool) {
+        self.ok = ok;
+    }
+}
+
+impl Drop for SqlObservation<'_> {
+    fn drop(&mut self) {
+        // A deadline or disconnect can drop a phase future before it
+        // returns an error. Count that attempt exactly once as a failure.
+        self.seconds[usize::from(self.ok)].record(self.start.elapsed().as_secs_f64());
+    }
+}
+
 struct MetricsInner {
+    sql_seconds: [[Histogram; 2]; SQL_PHASE_LABELS.len()],
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
@@ -137,6 +176,17 @@ impl Metrics {
         Ok(Self {
             inner: Arc::new(MetricsInner {
                 handle: recorder.handle(),
+                sql_seconds: SQL_PHASE_LABELS.map(|phase| {
+                    ["error", "ok"].map(|outcome| {
+                        recorder.register_histogram(
+                            &key(
+                                "crab_iceberg_sql_phase_seconds",
+                                &[("phase", phase), ("outcome", outcome)],
+                            ),
+                            &METADATA,
+                        )
+                    })
+                }),
                 git: git::GitReadMetrics::new(&recorder),
                 webhooks: webhooks::WebhookMetrics::new(&recorder),
                 billing: BillingMetrics::new(&recorder),
@@ -258,6 +308,14 @@ impl Metrics {
                 }),
             }),
         })
+    }
+
+    pub(crate) fn start_sql(&self, phase: SqlPhase) -> SqlObservation<'_> {
+        SqlObservation {
+            seconds: &self.inner.sql_seconds[phase as usize],
+            start: Instant::now(),
+            ok: false,
+        }
     }
 
     pub(crate) fn datasets(&self) -> &DatasetMetrics {
@@ -644,6 +702,11 @@ impl Drop for ObservedBody {
 }
 
 fn describe_metrics(recorder: &impl Recorder) {
+    recorder.describe_histogram(
+        KeyName::from_const_str("crab_iceberg_sql_phase_seconds"),
+        Some(Unit::Seconds),
+        "Iceberg SQL phase duration by phase and outcome, including failed attempts.".into(),
+    );
     describe_counter(
         recorder,
         "crab_registry_cell_retries_total",
