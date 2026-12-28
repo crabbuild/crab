@@ -591,6 +591,7 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
               profile: "pilot",
               model_execution: true,
               tool_calls: interrupted ? 2 : develop ? 4 : 1,
+              remaining_turns: scenario === "retryDraft" ? 0 : 19,
               revision,
               last_seq: revision,
               resumable: interrupted,
@@ -821,7 +822,13 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
               { seq: 6, type: "assistant", text: "It runs once.", usage },
               { seq: 7, type: "completed" },
             );
-            if (detail) detail = { ...detail, revision: 7, last_seq: 7 };
+            if (detail)
+              detail = {
+                ...detail,
+                revision: 7,
+                last_seq: 7,
+                remaining_turns: 18,
+              };
             return json({ session_id: session, revision: 5 }, 202);
           }
           if (path.endsWith("/events")) {
@@ -1042,6 +1049,8 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
         await expect(result.locator("img")).toHaveCount(0);
         await expect(button).toBeDisabled();
         if (scenario === "retryDraft") {
+          await expect(page.getByText("Turn limit reached")).toBeVisible();
+          await expect(page.getByLabel("Follow-up")).toHaveCount(0);
           previewUnavailable = true;
           await page.reload();
           await expect(
@@ -1180,6 +1189,7 @@ async function previewSession(
     status: "completed",
     model_execution: true,
     tool_calls: 3,
+    remaining_turns: 19,
     source: {
       develop: true,
       branch: "refs/heads/main",
@@ -1410,6 +1420,7 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
     status: "running",
     model_execution: true,
     tool_calls: 0,
+    remaining_turns: 19,
     source: {
       develop: false,
       branch: "refs/heads/main",
@@ -1526,7 +1537,7 @@ test("review and conversation scroll independently and keep a mobile draft", asy
     page.locator("time").filter({ hasText: "Expires" }),
   ).toHaveAttribute("datetime", new Date(expires).toISOString());
   await expect(page.getByText(/Remaining in this conversation/)).toContainText(
-    "15,590 input tokens · 1,923 output tokens · $0.000968 USD",
+    "19 turns · 15,590 input tokens · 1,923 output tokens · $0.000968 USD",
   );
   await limits.click();
   await draft.fill("Keep this draft");
@@ -1611,6 +1622,7 @@ test("a running command keeps its progress and stop action while activity is col
     status: "running",
     model_execution: true,
     tool_calls: 1,
+    remaining_turns: 19,
     source: {
       develop: true,
       branch: "refs/heads/main",
@@ -1679,6 +1691,7 @@ test("only uncertain provider usage shows a separate maximum after reload", asyn
     status: "interrupted",
     model_execution: true,
     tool_calls: 0,
+    remaining_turns: 19,
     source: {
       develop: false,
       branch: "refs/heads/main",
@@ -1766,6 +1779,7 @@ test("clarifications wait offline and retry only the exact choice shown", async 
     status: "waiting",
     model_execution: true,
     tool_calls: 1,
+    remaining_turns: 19,
     source: {
       develop: false,
       branch: "refs/heads/main",
@@ -1905,6 +1919,7 @@ test("Develop copies only a confirmed Ask answer on its original branch", async 
     profile: "pilot",
     model_execution: true,
     tool_calls: 1,
+    remaining_turns: 18,
     status: "completed",
     title: "Private question",
     revision: 6,

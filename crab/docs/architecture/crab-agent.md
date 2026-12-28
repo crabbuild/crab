@@ -631,7 +631,7 @@ the wire.
 | `POST /sessions` | Capture input and return the durable reservation, session ID and state |
 | `GET /submissions/{request_id}` | Recover an author-scoped admission after a lost response |
 | `GET /sessions` | Author's repository sessions by descending activity with an opaque cursor |
-| `GET /sessions/{id}` | Current revision, state, source, usage, charged tool attempts, proposal, permitted actions and last durable event sequence |
+| `GET /sessions/{id}` | Current revision, state, source, usage, remaining turns, charged tool attempts, proposal, permitted actions and last durable event sequence |
 | `POST /sessions/{id}/turns` | Start a new turn on an idle session or revise a proposal |
 | `POST /sessions/{id}/resume` | Answer a pending question or explicitly retry an interrupted operation at the observed checkpoint |
 | `POST /sessions/{id}/cancel` | Revoke the author's execution permit |
@@ -1030,6 +1030,21 @@ a result. The new owner charges a second attempt to retry that read.
 Replaying an existing receipt uses no additional slot. The browser
 shows attempts left only at a completed turn or a clarification prompt
 after it catches up to the saved revision.
+
+**2026-12-27, turn limit.** The [journal](../../../crates/crab-server/src/cells/agents/journal.rs)
+counts the sealed prompt receipts and inline prompts in one snapshot.
+Admission and the browser use the same remaining turn count. No archived
+pages need to be fetched to calculate it. The journal resolves a replay
+before checking the limit so a lost response to the last follow-up can
+still be recovered. The limit applies only to a new prompt.
+
+The [Pi integration test](../../../crates/crab-server/src/api/agents/tests.rs)
+sealed the opening prompt and completed 19 follow-ups. An exact retry
+of the last submission returned 202. A new turn returned 409. The local
+provider received 21 requests in total, one for a read and 20 for answers.
+Embedded Chromium showed 18 turns left after the first follow-up.
+The [browser fixture](../../../packages/ui/tests/browser/agents.e2e.ts)
+at zero hid the composer and kept publication recovery available.
 
 For one session-bound `POST /sessions/{id}/context` file read, the HTTP
 fixture observed 21 GETs including four ranges, four HEADs, two LISTs

@@ -965,7 +965,9 @@ export default function Agents({
                     ? "Waiting for your answer"
                     : changes.data?.request_id
                       ? "Conversation closed for edits"
-                      : "Ready for a follow-up"
+                      : detail?.remaining_turns === 0
+                        ? "Turn limit reached"
+                        : "Ready for a follow-up"
               }
             />
           )}
@@ -1058,6 +1060,12 @@ export default function Agents({
                 {settled && usage && (
                   <p>
                     Remaining in this conversation ·{" "}
+                    {!changes.data?.request_id && (
+                      <>
+                        {detail.remaining_turns}{" "}
+                        {detail.remaining_turns === 1 ? "turn" : "turns"} ·{" "}
+                      </>
+                    )}
                     {(limits.input_tokens - usage.input).toLocaleString()} input
                     tokens ·{" "}
                     {(limits.output_tokens - usage.output).toLocaleString()}{" "}
@@ -1146,6 +1154,7 @@ export default function Agents({
           {((!id && !draining) ||
             (caughtUp &&
               detail.status === "completed" &&
+              detail.remaining_turns > 0 &&
               (!develop || (changes.data && !changes.data.request_id)))) && (
             <form
               className="sticky bottom-2 grid min-w-0 shrink-0 gap-2 rounded-xl border bg-background p-2 shadow-sm"

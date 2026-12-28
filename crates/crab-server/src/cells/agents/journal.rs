@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) const LOG: &str = "agents/v1/journal";
 const LEASE_MS: i64 = 60_000;
+const MAX_TURNS: usize = 20;
 
 // Cellar discovers cold alarms by minute. A scan just before the expiry
 // minute can otherwise leave a handed-off turn asleep for another scan.
@@ -182,6 +183,17 @@ impl Journal {
 
     pub fn revision(&self) -> usize {
         self.archive.offset() + self.records.len()
+    }
+
+    pub fn remaining_turns(&self) -> usize {
+        // A sealed prompt moves to the receipt index. Answering a question
+        // or resuming a worker continues the current turn.
+        let inline = self
+            .records
+            .iter()
+            .filter(|record| matches!(record, Record::Prompt { .. }))
+            .count();
+        MAX_TURNS.saturating_sub(self.archive.prompts.len() + inline)
     }
 
     pub fn status(&self) -> &'static str {
@@ -391,7 +403,6 @@ impl Mutation for Update {
         let owner = log.lease.is_some_and(|(id, _)| id == input.attempt);
         match input.change {
             Change::Continue { request_id, prompt } => {
-                let mut turns = log.archive.prompts.len();
                 for (id, i, digest) in &log.archive.prompts {
                     if *id == request_id {
                         return Ok(
@@ -412,21 +423,19 @@ impl Mutation for Update {
                         request_id: id,
                         prompt: original,
                     } = r
+                        && *id == request_id
                     {
-                        turns += 1;
-                        if *id == request_id {
-                            return Ok(if i > 0 && i == input.revision && *original == prompt {
-                                MutationResult::Success(Some(i + 1))
-                            } else {
-                                reject
-                            });
-                        }
+                        return Ok(if i > 0 && i == input.revision && *original == prompt {
+                            MutationResult::Success(Some(i + 1))
+                        } else {
+                            reject
+                        });
                     }
                 }
                 if !current
                     || log.status() != "completed"
                     || log.approval.is_some()
-                    || turns >= 20
+                    || log.remaining_turns() == 0
                     || request_id.is_nil()
                     || prompt.trim().is_empty()
                     || prompt.len() > 16384

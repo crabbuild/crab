@@ -495,6 +495,9 @@ try {
       ).toHaveAttribute("datetime", new Date(expires_ms).toISOString());
       await expect(
         page.getByText(/Remaining in this conversation/),
+      ).toContainText("18 turns");
+      await expect(
+        page.getByText(/Remaining in this conversation/),
       ).toContainText("$0.000994 USD");
     }
 

@@ -71,6 +71,7 @@ pub(crate) struct AgentSessionView {
     resumable: bool,
     usage: Usage,
     tool_calls: u8,
+    remaining_turns: usize,
     source: AgentSource,
     pub updated_ms: i64,
     expires_ms: i64,
@@ -97,6 +98,7 @@ impl AgentSessionView {
             resumable: log.resumable(),
             usage: log.usage(),
             tool_calls: permit.tool_calls,
+            remaining_turns: log.remaining_turns(),
             source: AgentSource {
                 develop: source.capture.is_some(),
                 branch: source.branch,

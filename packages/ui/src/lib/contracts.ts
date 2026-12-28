@@ -23,7 +23,7 @@ export type AgentIssue = { number: number, version: number, title: string, body:
 export type AgentSource = { develop: boolean, branch: string, commit: string, issue: number | null, issue_version: number | null, };
 
 // prettier-ignore
-export type AgentSessionView = { session_id: string, profile: string, model_execution: boolean, title: string, status: string, revision: number, last_seq: number, resumable: boolean, usage: AgentUsage, tool_calls: number, source: AgentSource, updated_ms: number, expires_ms: number, };
+export type AgentSessionView = { session_id: string, profile: string, model_execution: boolean, title: string, status: string, revision: number, last_seq: number, resumable: boolean, usage: AgentUsage, tool_calls: number, remaining_turns: number, source: AgentSource, updated_ms: number, expires_ms: number, };
 
 // prettier-ignore
 export type AgentCitation = { label: string, url: string, };

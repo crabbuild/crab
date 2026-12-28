@@ -350,7 +350,9 @@ repository_spend_microusd = 2000
         attempts = 4 if interrupt else 2 if crash else 3
         if initial != peer:
             detail.setdefault("tool_calls", attempts)
+            detail.setdefault("remaining_turns", 19)
         assert detail["tool_calls"] == attempts
+        assert detail["remaining_turns"] == 19
         assert saved["admission"]["private_histories"] == saved["admission"]["source_pins"] == 1
         assert saved["admission"]["spend_epoch"] == identity["owner_epoch"]
         assert saved["admission"]["open_reservations_microusd"] == (239 if crash else 0)

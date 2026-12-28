@@ -437,9 +437,17 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
 The pilot keeps the original ten-minute expiry for the entire conversation
 and accepts up to 20 turns. Open **Limits** to check the exact local expiry
 time. After a completed turn or while waiting for your answer, the UI shows
-the unused input, output, tool and spend allowances for this conversation.
-A shared budget may still prevent a new request. Token, tool and spend
-ceilings apply cumulatively across turns. Each turn allows 32 decisions.
+the unused turn, input, output, tool and spend allowances for this conversation.
+A shared budget may still prevent a new request.
+
+The session list and detail return `remaining_turns`. The opening prompt and
+each accepted follow-up use one turn. Clarifications, resumes and retries of
+the same submission use none. At zero, finish the current turn and review
+or publish its changes as usual. A fresh follow-up returns 409. The UI
+shows **Turn limit reached** when the last turn completes.
+
+Token, tool and spend ceilings apply cumulatively across turns.
+Each turn allows 32 decisions.
 A decision can request one tool or return text. Crab reserves remaining input
 capacity and up to 2048 output tokens, rounding each charge up to a microdollar.
 The Repository serializes actor and repository spend for the ownership epoch.

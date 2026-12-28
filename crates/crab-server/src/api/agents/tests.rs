@@ -846,6 +846,54 @@ async fn stream(h: &Harness, alice: &str, path: &str, after: usize) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
+async fn pi_counts_archived_turns_and_replays_the_last_submission_at_the_limit() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    p.max_input_tokens = 64000;
+    let (tx, rx) = tokio::sync::mpsc::channel(24);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    // Move the first prompt into a sealed page before adding follow-ups.
+    input["prompt"] = json!("Find the needle. ".repeat(800));
+    let path = submit(&h, &alice, input).await;
+    let send = |body| async {
+        h.write(Method::POST, &format!("{path}/turns"), &alice, body)
+            .await
+            .status()
+    };
+    let mut after = 0;
+    let mut last = Value::Null;
+    for remaining in (0..20).rev() {
+        let events = stream(&h, &alice, &path, after).await;
+        assert!(
+            events.contains("completed"),
+            "expected {remaining} turns remaining"
+        );
+        let detail = h.json(&path, &alice).await;
+        assert_eq!(detail["remaining_turns"], remaining);
+        after = detail["revision"].as_u64().unwrap() as usize;
+        let next = json!({"request_id":Uuid::now_v7(),"revision":after,"prompt":"What else?"});
+        if remaining == 0 {
+            assert_eq!(send(last).await, StatusCode::ACCEPTED);
+            assert_eq!(send(next).await, StatusCode::CONFLICT);
+            break;
+        }
+        assert_eq!(send(next.clone()).await, StatusCode::ACCEPTED);
+        last = next;
+    }
+    // One read and twenty answers, with no dispatch for either replay or refusal.
+    assert_eq!(rx.len(), 21);
+    let first = h.json(&format!("{path}/events?after=0"), &alice).await;
+    assert_eq!(first["next"], 1);
+    h.close().await;
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and npm ci --prefix packages/agent-worker --ignore-scripts"]
 async fn pi_replays_saved_tools_and_streams_only_committed_turns() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_file, mut p) = profile();
@@ -927,6 +975,7 @@ async fn pi_replays_saved_tools_and_streams_only_committed_turns() {
     let replayed = h.json(&path, &alice).await;
     assert_eq!(replayed["usage"]["microusd"], 6);
     assert_eq!(replayed["tool_calls"], 1);
+    assert_eq!(replayed["remaining_turns"], 18);
     assert!(rx.try_recv().is_err());
     // Two claims, three new decisions, one tool. Reconstructing context
     // in the second worker must not report the original work again.
@@ -1287,6 +1336,7 @@ async fn pi_waits_for_one_revision_bound_answer_and_replays_its_archived_receipt
     let answered = h.json(&path, &alice).await;
     assert_eq!(answered["usage"]["microusd"], 4);
     assert_eq!(answered["tool_calls"], 1);
+    assert_eq!(answered["remaining_turns"], 19);
     assert_eq!(rx.len(), 2);
     h.close().await;
     task.abort();
