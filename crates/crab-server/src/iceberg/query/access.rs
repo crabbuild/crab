@@ -16,7 +16,7 @@ use crate::{
     iceberg::app_failure,
 };
 
-fn scope(repo: &Repository, issuer: &str) -> String {
+pub(super) fn scope(repo: &Repository, issuer: &str) -> String {
     format!(
         "{}-{}-{}-{}",
         repo.id,
@@ -86,6 +86,7 @@ pub(in crate::iceberg) struct Update {
     revision: String,
     subject: String,
     grant: bool,
+    weight: Option<u8>,
 }
 
 pub(in crate::iceberg) async fn manage(
@@ -114,6 +115,14 @@ pub(in crate::iceberg) async fn manage(
     let grants = if method == Method::PUT {
         let Json(change) = update
             .ok_or_else(|| CatalogError::BadRequest("Supply a compute access change".into()))?;
+        if change
+            .weight
+            .is_some_and(|w| !change.grant || !(1..=8).contains(&w))
+        {
+            return Err(CatalogError::BadRequest(
+                "Choose a compute weight between 1 and 8 when granting access".into(),
+            ));
+        }
         if change.grant && RepositoryMember::access_for(&current.members, &change.subject).is_none()
         {
             return Err(CatalogError::BadRequest(
@@ -127,6 +136,7 @@ pub(in crate::iceberg) async fn manage(
             change.subject,
             change.grant,
             Uuid::now_v7(),
+            change.weight,
         );
         app::command_output(
             cell.client

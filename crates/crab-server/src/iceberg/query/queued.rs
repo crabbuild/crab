@@ -2,6 +2,7 @@
 //! before touching worker capacity. Alarm delivery repeats until admission.
 use super::*;
 use crate::cells::repository::iceberg_history::Submission;
+use crate::cells::repository::{iceberg_compute, iceberg_queue::Share};
 use tokio::sync::oneshot;
 
 pub(super) async fn submit(
@@ -25,6 +26,14 @@ pub(super) async fn submit(
     if let Outcome::Existing(id) = accepted(prior)? {
         return Ok(acknowledgement(id));
     }
+    let actor = app::actor(&catalog.principal).map_err(super::super::app_failure)?;
+    let grants =
+        read::<iceberg_compute::Get>(server, repo, access::scope(repo, &actor.issuer)).await?;
+    let share = Share {
+        weight: grants.weights.get(&actor.subject).copied().unwrap_or(1),
+        inputs: submission.statement.as_ref().ok_or_else(busy)?.inputs.len() as u8,
+        submitted: crate::cells::unix_now_ms().map_err(|_| busy())?,
+    };
     let bulk = read_admission::acquire_query(server)
         .await
         .map_err(|_| busy())?;
@@ -41,6 +50,7 @@ pub(super) async fn submit(
         .and_then(|s| s.reader.clone())
         .ok_or_else(busy)?;
     let command = Action::Enqueue {
+        share,
         account,
         digest,
         commit: pin.commit(),
@@ -73,7 +83,7 @@ pub(super) async fn submit(
     let host = server.clone();
     let repository = repo.clone();
     server.receives.spawn(async move {
-        start(&host, &repository, attempt, account, Some(tx)).await;
+        start(&host, &repository, attempt, account, share, Some(tx)).await;
     });
     // Give an immediately available slot a chance to publish running status.
     // Waiting on the fleet quota must not delay acknowledgement indefinitely.
@@ -86,6 +96,7 @@ pub(super) async fn start(
     repo: &Arc<Repository>,
     attempt: Attempt,
     account: [u8; 32],
+    share: Share,
     ack: Option<oneshot::Sender<()>>,
 ) {
     if !server.accepts_query_work()
@@ -95,9 +106,26 @@ pub(super) async fn start(
     {
         return;
     }
-    let Ok(_class) = server.iceberg.background.clone().try_acquire_owned() else {
+    let state = &server.iceberg;
+    if ack.is_some() && state.background.available_permits() == 0 {
+        return;
+    }
+    let Some(mut turn) = state
+        .fair
+        .acquire(
+            &state.background,
+            repo.organization,
+            account,
+            attempt.lease,
+            share,
+        )
+        .await
+    else {
         return;
     };
+    if !server.accepts_query_work() || state.pressure.stalled() || state.pressure.local_only() {
+        return;
+    }
     let Ok(_slot) = server.iceberg.queries.clone().try_acquire_owned() else {
         return;
     };
@@ -113,6 +141,7 @@ pub(super) async fn start(
     };
     let _ = quota::run(server, ticket, async {
         let outcome = change(server, repo, attempt, Action::Admit).await?;
+        turn.started();
         let cancel = server.cancellation.child_token();
         let _guard = server.iceberg.jobs.track(attempt.lease, &cancel);
         if let Some(tx) = ack {

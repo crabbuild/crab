@@ -95,6 +95,7 @@ struct Work {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
     Enqueue {
+        share: queue::Share,
         digest: String,
         commit: String,
         submission: history::Submission,
@@ -102,9 +103,11 @@ pub(crate) enum Action {
     },
     Admit,
     ReserveOutput {
+        part: usize,
         bytes: usize,
     },
     RemovedOutput {
+        part: usize,
         run: Uuid,
     },
     EditHistory {
@@ -756,6 +759,7 @@ fn claim(
     let previous = cx.document::<Binding>(&pin)?;
     let (action, waiting) = match action {
         Action::Enqueue {
+            share,
             digest,
             commit,
             submission,
@@ -774,7 +778,7 @@ fn claim(
                     commit: Some(commit),
                     submission,
                 },
-                Some(account),
+                Some((account, share)),
             )
         }
         other => (other, None),
@@ -824,9 +828,15 @@ fn claim(
     if !matches!(outcome, Outcome::Claimed(_) | Outcome::Resumed(_)) {
         return Ok(MutationResult::Rejected(outcome));
     }
-    if let Some(account) = waiting {
+    if let Some((account, share)) = waiting {
         let expires = ledger.binding.as_ref().ok_or(Error::Unavailable)?.expires;
-        if !queue::enqueue(cx, attempt, account, expires.min(now + queue::WAIT_MS))? {
+        if !queue::enqueue(
+            cx,
+            attempt,
+            account,
+            expires.min(now + queue::WAIT_MS),
+            share,
+        )? {
             return Ok(MutationResult::Rejected(Outcome::QueueFull));
         }
     } else if !make_room(cx, &mut active)? {
@@ -944,8 +954,8 @@ fn change(
     history: &mut history::Page,
 ) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
-    if let Action::RemovedOutput { run } = action {
-        super::iceberg_outputs::acknowledge(cx, run, attempt.lease)?;
+    if let Action::RemovedOutput { run, part } = action {
+        super::iceberg_outputs::acknowledge(cx, run, attempt.lease, part)?;
         return Ok(MutationResult::Success(Outcome::Accepted));
     }
     if let Action::EditHistory { owner, favorite } = action {
@@ -1003,9 +1013,9 @@ fn change(
             history.stage(cx, run, start, blocks)?;
             return Ok(MutationResult::Success(Outcome::Accepted));
         }
-        if let Action::ReserveOutput { bytes } = action {
+        if let Action::ReserveOutput { bytes, part } = action {
             return Ok(
-                if super::iceberg_outputs::reserve(cx, run, attempt.lease, bytes)? {
+                if super::iceberg_outputs::reserve(cx, run, attempt.lease, part, bytes)? {
                     MutationResult::Success(Outcome::Reserved(run))
                 } else {
                     MutationResult::Rejected(Outcome::OutputFull)

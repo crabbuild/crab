@@ -45,7 +45,7 @@ pub(super) fn update(cx: &Transaction<'_>, request: Uuid, at: Option<i64>) -> Re
 #[derive(Default)]
 pub(crate) struct Work {
     pub requests: Vec<Uuid>,
-    pub cleanup: Vec<(Uuid, Uuid)>,
+    pub cleanup: Vec<(Uuid, Uuid, usize)>,
     pub queued: Vec<super::iceberg_queue::Entry>,
 }
 

@@ -2064,6 +2064,8 @@ def main():
         table.append(rows(1, 2, 3))
         table.append(rows(4, 5, 6))
         assert len(list(table.scan().plan_files())) == 2
+        export = tables.create_table("recovery.export_rows", schema=SCHEMA)
+        export.append(pa.table({"id": range(300001)}, schema=SCHEMA))
         return
     if phase == "advance":
         tables.load_table("qualification.events").append(rows(4))

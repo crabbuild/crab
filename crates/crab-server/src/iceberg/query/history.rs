@@ -26,18 +26,21 @@ pub(super) fn owner(
 pub(super) async fn stage(
     catalog: &Catalog,
     lease: Attempt,
-    bytes: &[u8],
+    payload: Payload,
     cancel: &CancellationToken,
     comparison: bool,
-) -> Result<Option<Manifest>, CatalogError> {
+) -> Result<(Vec<u8>, Option<Manifest>), CatalogError> {
+    authorize(catalog).await?;
+    let bytes = match payload {
+        Payload::Stored(manifest) => return Ok((Vec::new(), Some(manifest))),
+        Payload::Buffered(bytes) => bytes,
+    };
     if !comparison {
-        if bytes.len() > MAX_BACKGROUND_BYTES {
-            return Ok(None);
-        }
-        return output::store(catalog, lease, bytes, cancel).await.map(Some);
+        let object = output::store(catalog, lease, &bytes, cancel).await?;
+        return Ok((bytes, Some(object)));
     }
     if bytes.len() <= BLOCK {
-        return Ok(None);
+        return Ok((bytes, None));
     }
     let mut blocks = bytes.chunks(BLOCK);
     let mut start = 0;
@@ -69,7 +72,7 @@ pub(super) async fn stage(
     if start > 0 {
         authorize(catalog).await?;
     }
-    Ok(None)
+    Ok((bytes, None))
 }
 
 pub(super) fn check_result(run: &IcebergRun) -> Result<(), CatalogError> {
@@ -139,6 +142,11 @@ pub(super) fn completion(
                 } else {
                     MAX_BACKGROUND_BYTES
                 };
+        let result_bytes = object
+            .as_ref()
+            .and_then(|m| m.index.as_ref())
+            .and_then(|i| i.export_bytes())
+            .unwrap_or(bytes.len());
         return Completion {
             object,
             state: if large {
@@ -147,7 +155,7 @@ pub(super) fn completion(
                 RunState::Completed
             },
             inputs: Some(inputs.clone()),
-            result_bytes: bytes.len(),
+            result_bytes,
             ipc: (comparison && background && !large && bytes.len() <= BLOCK)
                 .then(|| STANDARD.encode(bytes)),
         };
@@ -155,6 +163,13 @@ pub(super) fn completion(
     Completion {
         state: if cancelled {
             RunState::Cancelled
+        } else if background
+            && matches!(
+                result,
+                Err(CatalogError::Worker(WorkerFailure::ResultLimit))
+            )
+        {
+            RunState::ResultTooLarge
         } else {
             RunState::Failed
         },
@@ -239,6 +254,12 @@ pub(in crate::iceberg) async fn read(
         (key.clone(), selection.result, selection.statements),
     )
     .await?;
+    let catalog = Arc::new(Catalog {
+        server: server.clone(),
+        repository: repo.clone(),
+        principal,
+        reference: String::new(),
+    });
     let mut next = None;
     let payload = if selection.result.is_some() {
         let run = runs
@@ -250,26 +271,36 @@ pub(in crate::iceberg) async fn read(
                 )
             })?;
         check_result(run)?;
-        let data = if let Some(token) = &selection.page {
+        let (data, size) = if let Some(token) = &selection.page {
             let (data, cursor) =
                 result_pages::load_page(&server, &repo, &key, run, ipc, token).await?;
             next = cursor;
-            data
+            let len = data.len();
+            (axum::body::Body::from(data), len)
+        } else if matches!(&ipc,Some(Stored::Object(m)) if m.index.is_some()) {
+            let Some(Stored::Object(m)) = ipc else {
+                return Err(busy());
+            };
+            if m.run != run.id
+                || m.index.as_ref().and_then(|i| i.export_bytes()) != Some(run.result_bytes)
+            {
+                return Err(busy());
+            }
+            (
+                streaming::export(catalog.clone(), key, m)?,
+                run.result_bytes,
+            )
         } else {
-            load(&server, &repo, &key, run, ipc).await?
+            let data = load(&server, &repo, &key, run, ipc).await?;
+            let len = data.len();
+            (axum::body::Body::from(data), len)
         };
-        Some((run, data))
+        Some((run, data, size))
     } else {
         None
     };
     let loaded = std::time::Instant::now();
-    authorize(&Catalog {
-        server,
-        repository: repo,
-        principal,
-        reference: String::new(),
-    })
-    .await?;
+    authorize(&catalog).await?;
     let finished = std::time::Instant::now();
     let timing = format!(
         "admit;dur={:.3},access;dur={:.3},history;dur={:.3},authorize;dur={:.3}",
@@ -288,12 +319,12 @@ pub(in crate::iceberg) async fn read(
         read_admission::retain(response, permit)
     };
     let no_store = (header::CACHE_CONTROL, "no-store");
-    let Some((run, bytes)) = payload else {
+    let Some((run, bytes, size)) = payload else {
         return Ok(deliver(([no_store], Json(runs)).into_response()));
     };
     // Expiry can race a multi-window read or the final access check.
     check_result(run)?;
-    let size = bytes.len().to_string();
+    let size = size.to_string();
     let mut response = deliver(
         (
             [
@@ -303,6 +334,7 @@ pub(in crate::iceberg) async fn read(
                     "application/vnd.apache.arrow.stream",
                 ),
                 ("x-crab-result-bytes", size.as_str()),
+                ("content-length", size.as_str()),
                 ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
                 (
                     "x-crab-table-inputs",

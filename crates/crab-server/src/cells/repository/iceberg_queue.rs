@@ -10,10 +10,29 @@ const LIMIT: usize = 8;
 // Leave time to renew the five-minute retained capture after handoff.
 pub(super) const WAIT_MS: i64 = 120_000;
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Share {
+    pub weight: u8,
+    pub inputs: u8,
+    pub submitted: i64,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            weight: 1,
+            inputs: 1,
+            submitted: 0,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
     pub attempt: Attempt,
     pub account: [u8; 32],
+    #[serde(default)]
+    pub share: Share,
     until: i64,
     next: i64,
 }
@@ -52,6 +71,7 @@ pub(super) fn enqueue(
     attempt: Attempt,
     account: [u8; 32],
     until: i64,
+    share: Share,
 ) -> Result<bool> {
     let mut queue = entries(cx)?;
     if saturated(&queue, account) {
@@ -60,6 +80,7 @@ pub(super) fn enqueue(
     queue.push(Entry {
         attempt,
         account,
+        share,
         until,
         next: cx.now_ms() + 10_000,
     });
@@ -91,6 +112,9 @@ pub(super) fn take_due(cx: &Transaction<'_>) -> Result<Vec<Entry>> {
     let mut history = history::Page::default();
     let mut ready = Vec::new();
     let mut changed = false;
+    // Rank every eligible account together. Otherwise the first timer
+    // can occupy the only slot before later accounts enter arbitration.
+    let dispatch = queue.iter().any(|e| e.next <= now);
     let mut i = 0;
     while i < queue.len() {
         if queue[i].until <= now {
@@ -102,13 +126,11 @@ pub(super) fn take_due(cx: &Transaction<'_>) -> Result<Vec<Entry>> {
             changed = true;
             continue;
         }
-        if queue[i].next <= now && !queue[..i].iter().any(|e| e.account == queue[i].account) {
-            let entry = &mut queue[i];
-            entry.next = now + 10_000;
-            ready.push(Entry { ..*entry });
-            changed = true;
-        } else if queue[i].next <= now {
+        if dispatch {
             queue[i].next = now + 10_000;
+            if !queue[..i].iter().any(|e| e.account == queue[i].account) {
+                ready.push(Entry { ..queue[i] });
+            }
             changed = true;
         }
         i += 1;

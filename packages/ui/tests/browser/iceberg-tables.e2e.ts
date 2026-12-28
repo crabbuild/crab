@@ -1707,14 +1707,19 @@ test("admins grant and revoke compute independently of membership", async ({
         );
         expect(request.postDataJSON()).toEqual({
           revision: String(revision),
-          grant: !granted,
+          grant: revision !== 2,
+          ...(revision === 1 ? { weight: 3 } : {}),
           subject: "bob",
         });
-        granted = !granted;
+        granted = revision !== 2;
         revision++;
       }
       return route.fulfill({
-        json: { revision: String(revision), subjects: granted ? ["bob"] : [] },
+        json: {
+          revision: String(revision),
+          subjects: granted ? ["bob"] : [],
+          weights: revision === 2 ? { bob: 3 } : {},
+        },
       });
     },
   );
@@ -1722,15 +1727,19 @@ test("admins grant and revoke compute independently of membership", async ({
   await page.getByText("SQL compute access", { exact: true }).click();
   const grant = page.getByRole("button", { name: "Grant compute" });
   await grant.click();
+  const weight = page.getByLabel("SQL weight for bob");
+  await weight.selectOption("3");
+  await expect(weight).toHaveValue("3");
   await page.getByRole("button", { name: "Revoke grant" }).click();
   await expect(grant).toBeVisible();
-  expect(revision).toBe(2);
+  expect(revision).toBe(3);
 });
 
 async function backgroundHistory(
   page: Page,
   cancelled = false,
   initial = "running",
+  large = false,
 ) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route("**/api/session", (route) =>
@@ -1767,7 +1776,7 @@ async function backgroundHistory(
     background: true,
     state: "completed",
     inputs,
-    result_bytes: body.byteLength,
+    result_bytes: large ? 24 * 1024 * 1024 : body.byteLength,
     statement_hash: "fingerprint",
   };
   const counts = { lists: 0, downloads: 0, submitted: 0, cancellations: 0 };
@@ -1884,6 +1893,29 @@ async function backgroundHistory(
   await expect(bench.getByText(initial, { exact: true })).toBeVisible();
   return { bench, counts };
 }
+
+test("background history offers a direct Arrow download for a large result", async ({
+  page,
+}) => {
+  const { bench, counts } = await backgroundHistory(
+    page,
+    false,
+    "running",
+    true,
+  );
+  await bench.getByRole("button", { name: "Refresh history" }).click();
+  await bench.getByRole("button", { name: "View result" }).click();
+  const download = bench.getByRole("link", { name: /Download Arrow/ });
+  await expect(download).toHaveAttribute(
+    "href",
+    /tables\/queries\?result=019a4aad/,
+  );
+  await expect(download).toHaveAttribute("download", /\.arrow$/);
+  await expect(
+    bench.getByRole("button", { name: /Load all rows/ }),
+  ).toHaveCount(0);
+  expect(counts.downloads).toBe(1);
+});
 
 test("background history allows queued cancellation before a worker starts", async ({
   page,
