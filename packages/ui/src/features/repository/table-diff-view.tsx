@@ -67,6 +67,7 @@ const colors = {
 const icons = { Added: PlusIcon, Removed: MinusIcon, Modified: ArrowRightIcon };
 const savedStates = {
   completed: { label: "Open result", tone: "success" },
+  queued: { label: "Track progress", tone: "info" },
   running: { label: "Track progress", tone: "info" },
   interrupted: { label: "Retry comparison", tone: "warning" },
   cancelled: { label: "Reuse key", tone: "secondary" },

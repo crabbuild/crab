@@ -392,6 +392,7 @@ jobs:
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
             iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
             iceberg::tests::preview::query::comparison_pages_changes_beyond_preview_limit_and_releases_results \
+            iceberg::tests::preview::query::durable_sql_queue_runs_the_pinned_commit_after_capacity_returns \
             iceberg::tests::preview::query::arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
             iceberg::tests::preview::query::sql_alarm_reopens_the_accepted_commit_after_coordinator_loss \
             iceberg::tests::preview::query::background_retries_keep_one_private_result_and_recheck_access \

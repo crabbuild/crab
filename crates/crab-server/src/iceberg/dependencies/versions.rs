@@ -29,6 +29,8 @@ pub(in crate::iceberg) struct Provider {
     inner: Arc<dyn ObjectStore>,
     physical: Option<Arc<dyn ObjectStore>>,
     read_delay: std::time::Duration,
+    output_puts: AtomicUsize,
+    output_gets: AtomicUsize,
     gets: AtomicUsize,
     heads: AtomicUsize,
     lists: AtomicUsize,
@@ -43,6 +45,8 @@ impl Default for Provider {
             inner: Arc::new(InMemory::new()),
             physical: None,
             read_delay: std::time::Duration::ZERO,
+            output_puts: AtomicUsize::new(0),
+            output_gets: AtomicUsize::new(0),
             gets: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
@@ -106,6 +110,13 @@ impl Provider {
         self.lists.swap(0, Ordering::Relaxed)
     }
 
+    pub(in crate::iceberg) fn take_output_requests(&self) -> (usize, usize) {
+        (
+            self.output_puts.swap(0, Ordering::Relaxed),
+            self.output_gets.swap(0, Ordering::Relaxed),
+        )
+    }
+
     pub(in crate::iceberg) fn take_requests(&self) -> (usize, usize) {
         (
             self.gets.swap(0, Ordering::Relaxed),
@@ -123,6 +134,9 @@ impl std::fmt::Display for Provider {
 #[async_trait::async_trait]
 impl ObjectStore for Provider {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        if path.as_ref().contains("/sql-results/v1/") {
+            self.output_gets.fetch_add(1, Ordering::Relaxed);
+        }
         // Leave metadata CAS and all non-data traffic on the native fixture.
         let tracked = match self.mode {
             Mode::All | Mode::Native => true,
@@ -163,6 +177,9 @@ impl ObjectStore for Provider {
     }
 
     async fn put_opts(&self, path: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        if path.as_ref().contains("/sql-results/v1/") {
+            self.output_puts.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.put_opts(path, body, opts).await
     }
 

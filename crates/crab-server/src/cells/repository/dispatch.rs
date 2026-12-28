@@ -825,6 +825,7 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<iceberg_history::ResultBlocks>(context, input)
         }
         iceberg_results::Fetch::ID => invoke_read::<iceberg_results::Fetch>(context, input),
+        iceberg_query::Admission::ID => invoke_read::<iceberg_query::Admission>(context, input),
         iceberg_query::Reader::ID => invoke_read::<iceberg_query::Reader>(context, input),
         iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
         iceberg_maintenance::Status::ID => {

@@ -1060,6 +1060,59 @@ async fn iceberg_gate(scenario: Gate) {
             })
             .await
             .expect("the live peer did not accept a query partition");
+            // Publish through the durable queue. The next owner must serve
+            // the exact sealed IPC stream after the writer process is gone.
+            let mut background = submit(coordinator, Uuid::now_v7());
+            background
+                .url_mut()
+                .set_query(Some("background=true&recover=true"));
+            let accepted = fixture.client.execute(background).await.unwrap();
+            assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+            let job = accepted.json::<Value>().await.unwrap();
+            let run = job["id"].as_str().unwrap();
+            let read = |origin: &str, suffix: &str| {
+                fixture
+                    .client
+                    .get(format!("{origin}{REPOSITORY}/tables/queries{suffix}"))
+                    .header(header::HOST, a.strip_prefix("http://").unwrap())
+                    .header(header::COOKIE, &cookie)
+            };
+            tokio::time::timeout(Duration::from_secs(90), async {
+                loop {
+                    let status = read(coordinator, &format!("/{run}"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json::<Value>()
+                        .await
+                        .unwrap();
+                    match status["state"].as_str() {
+                        Some("queued" | "running") => {
+                            tokio::time::sleep(Duration::from_secs(2)).await
+                        }
+                        _ => {
+                            assert_eq!(status["state"], "completed", "{status}");
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let export = async |origin: &str| {
+                let reply = read(origin, &format!("?result={run}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                assert_eq!(reply.headers()["x-crab-commit"], ready);
+                reply.bytes().await.unwrap()
+            };
+            let sealed = export(coordinator).await;
+            assert!(!sealed.is_empty());
             let id = Uuid::now_v7();
             gate.pause.store(DURING_SCAN, Ordering::Release);
             let http = fixture.client.clone();
@@ -1080,6 +1133,7 @@ async fn iceberg_gate(scenario: Gate) {
                 serde_json::from_slice(reply.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
             assert_eq!(inputs[0]["scan"]["reused_tasks"], 2, "{inputs}");
             let bytes = reply.bytes().await.unwrap();
+            assert_eq!(export(survivor).await, sealed);
             use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
             let rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
             let mut values = Vec::new();

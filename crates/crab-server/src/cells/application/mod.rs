@@ -537,10 +537,10 @@ async fn sql_alarm(context: &Context, host: Option<&RepositoryHost>) -> Result<(
     use repository::iceberg_wakes::{Wake, take_due};
     let storage = context.storage().map_err(Error::sdk)?;
     let now = super::unix_now_ms()?;
-    let requests = storage
+    let work = storage
         .transaction_sync(|s| Ok(take_due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
-    if requests.is_empty() {
+    if work.empty() {
         return Ok(());
     }
     let Some(host) = host else { return Ok(()) };
@@ -552,14 +552,7 @@ async fn sql_alarm(context: &Context, host: Option<&RepositoryHost>) -> Result<(
     // The dispatcher claims the lease from this same Cell. Never await
     // channel capacity or the claim inside its alarm callback.
     storage.sync().await.map_err(Error::sdk)?;
-    if host
-        .sql_work
-        .try_send(Wake {
-            repository,
-            requests,
-        })
-        .is_err()
-    {
+    if host.sql_work.try_send(Wake { repository, work }).is_err() {
         tracing::debug!(%repository, "SQL recovery wake deferred");
     }
     Ok(())
