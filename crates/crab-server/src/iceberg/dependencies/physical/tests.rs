@@ -160,3 +160,50 @@ async fn stored_lineage_is_checked_by_field_id_and_nulls_inherit() {
         assert_eq!(result.is_ok(), valid, "{id} {sequence}: {result:?}");
     }
 }
+
+#[tokio::test]
+async fn parquet_rejects_ambiguous_ids_across_groups_and_unprojected_columns() {
+    for (nested, leaf, valid) in [(2, 3, true), (1, 3, false), (2, 1, false), (2, 2, false)] {
+        let schema = parse_message_type(&format!(
+            "message table {{ REQUIRED INT64 id = 1; REQUIRED group nested = {nested} {{ REQUIRED INT64 key = {leaf}; }} }}"
+        )).unwrap();
+        let mut writer =
+            SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        while let Some(mut column) = group.next_column().unwrap() {
+            column
+                .typed::<Int64Type>()
+                .write_batch(&[7], None, None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        group.close().unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let store = Store::new(Arc::new(InMemory::new()));
+        let path = Path::from("nested.parquet");
+        let claim = Claim {
+            format: Format::Parquet,
+            rows: 1,
+            size: bytes.len() as u64,
+            file_sequence: 1,
+            content: 0,
+        };
+        store.put(&path, bytes.into()).await.unwrap();
+        let object = Source::new(&store, path.clone(), claim.size);
+        let result = verify(
+            &store,
+            &object,
+            path.as_ref(),
+            claim,
+            1,
+            Rows::default(),
+            Default::default(),
+        )
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "group {nested}, leaf {leaf}: {result:?}"
+        );
+    }
+}

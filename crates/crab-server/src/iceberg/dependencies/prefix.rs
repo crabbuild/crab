@@ -6,9 +6,22 @@ use super::*;
 pub(super) struct Prefix {
     pub count: usize,
     digest: [u8; 32],
+    pages: Vec<[u8; 32]>,
+    tail: Page,
+    #[serde(skip)]
+    retained: Page,
+}
+
+// Small histories fit in the root. Larger ones keep the last partial page
+// inline, so an append can reuse unchanged full pages.
+const PAGE_SIZE: usize = 512;
+const MAX_ENTRIES: usize = 16_384;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Page {
     versions: Vec<(String, u64, String)>,
-    pub manifests: BTreeMap<String, Manifest>,
-    pub files: Files,
+    manifests: BTreeMap<String, Manifest>,
+    files: Files,
 }
 
 impl Prefix {
@@ -25,16 +38,19 @@ impl Prefix {
             .store()
             .read_prefix_target_identity(&prefix)
             .filter(|_| {
-                cache.enabled() && table.format_version == 2 && !table.snapshots.is_empty()
+                cache.enabled()
+                    && table.format_version == 2
+                    && (1..=MAX_ENTRIES).contains(&table.snapshots.len())
             })
         else {
             return Ok((None, Self::default()));
         };
-        let id = manifest_cache::key(b"v2-history", (target, root, prefix.as_ref())).ok();
-        let Ok(Some(mut receipt)) = cache
-            .run(move |db| manifest_cache::lookup::<Self>(db?, &id?))
-            .await
-        else {
+        let id = manifest_cache::key(
+            b"v2-history-pages-v1",
+            (repository, target, root, prefix.as_ref()),
+        )
+        .ok();
+        let Ok(Some(receipt)) = cache.run(move |db| Self::restore(db?, &id?)).await else {
             return Ok((id, Self::default()));
         };
         if table
@@ -45,36 +61,122 @@ impl Prefix {
         {
             return Ok((id, Self::default()));
         }
-        let mut checks = stream::iter(std::mem::take(&mut receipt.versions))
+        let valid = stream::iter(&receipt.retained.versions)
             .map(|(path, size, version)| async move {
-                let object = key(repository, layout, root, &path)?;
+                let object = key(repository, layout, root, path)?;
                 let current = layout
                     .store()
                     .head(&object)
                     .await
-                    .map_err(|e| load_error(&path, e))?;
-                let valid = current.size == size && current.version.as_ref() == Some(&version);
-                Ok::<_, CatalogError>(valid.then_some((path, size, version)))
+                    .map_err(|e| load_error(path, e))?;
+                Ok::<_, CatalogError>(
+                    current.size == *size && current.version.as_ref() == Some(version),
+                )
             })
-            .buffer_unordered(HEAD_CONCURRENCY);
-        while let Some(check) = checks.try_next().await? {
-            let Some(version) = check else {
-                return Ok((id, Self::default()));
-            };
-            receipt.versions.push(version);
+            .buffer_unordered(HEAD_CONCURRENCY)
+            .try_all(std::future::ready)
+            .await?;
+        if !valid {
+            return Ok((id, Self::default()));
         }
-        Ok((id, receipt))
+        // Even a suffix that only reuses old manifests can exceed the
+        // receipt budget. Use the verified prefix without extending it.
+        let total =
+            table.snapshots.len() + receipt.retained.manifests.len() + receipt.retained.files.len();
+        Ok((id.filter(|_| total <= MAX_ENTRIES), receipt))
+    }
+
+    pub fn take_inventory(&mut self) -> (Files, BTreeMap<String, Manifest>) {
+        let retained = std::mem::take(&mut self.retained);
+        (retained.files, retained.manifests)
+    }
+
+    fn restore(db: &rusqlite::Connection, id: &[u8; 32]) -> Option<Self> {
+        let mut receipt: Self = manifest_cache::lookup(db, id)?;
+        // Keep the inline tail for the next append. Full pages are read for
+        // verification but never serialized again, even if new paths sort first.
+        receipt.retained = receipt.tail.clone();
+        for key in &receipt.pages {
+            // Missing or damaged pages invalidate the entire prefix.
+            let page: Page = manifest_cache::lookup(db, key)?;
+            receipt.retained.versions.extend(page.versions);
+            receipt.retained.files.extend(page.files);
+            receipt.retained.manifests.extend(page.manifests);
+        }
+        Some(receipt)
+    }
+
+    fn persist(mut self, db: &mut rusqlite::Connection, id: &[u8; 32]) {
+        if self.tail.versions.len() <= PAGE_SIZE
+            && self.tail.files.len() <= PAGE_SIZE
+            && self.tail.manifests.len() <= PAGE_SIZE
+        {
+            manifest_cache::save(db, id, &self);
+            return;
+        }
+        let mut versions = self.tail.versions.into_iter();
+        let mut files = self.tail.files.into_iter();
+        let mut manifests = self.tail.manifests.into_iter();
+        while versions.len().max(files.len()).max(manifests.len()) > PAGE_SIZE {
+            let page = Page {
+                versions: versions.by_ref().take(PAGE_SIZE).collect(),
+                files: files.by_ref().take(PAGE_SIZE).collect(),
+                manifests: manifests.by_ref().take(PAGE_SIZE).collect(),
+            };
+            let Ok(key) = manifest_cache::key(id, &page) else {
+                return;
+            };
+            if !manifest_cache::save(db, &key, &page) {
+                return;
+            }
+            self.pages.push(key);
+        }
+        self.tail = Page {
+            versions: versions.collect(),
+            files: files.collect(),
+            manifests: manifests.collect(),
+        };
+        manifest_cache::save(db, id, &self);
     }
 
     pub fn observe(&mut self, id: &mut Option<[u8; 32]>, location: &str, refs: &mut References) {
         if id.is_some() {
             if let Some(version) = refs.version.take() {
-                self.versions
+                self.tail
+                    .versions
                     .push((location.to_owned(), refs.encoded_bytes, version));
             } else {
                 *id = None;
             }
         }
+    }
+
+    // Bound the optional receipt separately from publication limits. A
+    // reference already in the inventory still gets its size checked by insert.
+    pub fn extend(
+        &mut self,
+        path: &str,
+        descriptor: Manifest,
+        descriptors: usize,
+        files: &Files,
+        additions: &Files,
+    ) -> bool {
+        let mut total = descriptors + files.len();
+        if total > MAX_ENTRIES {
+            return false;
+        }
+        self.tail.manifests.insert(path.to_owned(), descriptor);
+        for (path, &size) in additions {
+            if files.contains_key(path) {
+                continue;
+            }
+            total += 1;
+            if total > MAX_ENTRIES {
+                return false;
+            }
+            self.tail.files.insert(path.clone(), size);
+        }
+        true
     }
 
     pub async fn save(mut self, cache: &Index, id: [u8; 32], table: &TableMetadata) {
@@ -86,7 +188,7 @@ impl Prefix {
         let _ = cache
             .run(move |db| {
                 if let Some(db) = db {
-                    manifest_cache::save(db, &id, &self);
+                    self.persist(db, &id);
                 }
             })
             .await;
