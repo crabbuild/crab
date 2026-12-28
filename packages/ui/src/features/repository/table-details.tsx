@@ -42,6 +42,8 @@ import type {
 } from "@/lib/contracts";
 import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
+import { TableControls } from "./table-controls";
+import { FileAnalysis } from "./table-optimization";
 import { StorageTrends } from "./table-storage";
 import { TableRows, topLevelColumns, type TableSource } from "./table-rows";
 
@@ -123,9 +125,22 @@ export function TableDetails(props: Props) {
               size="icon-xs"
             />
           </div>
-          <Badge variant="info">Iceberg v{detail.format_version}</Badge>
+          <Badge variant="info">
+            <span className="max-sm:sr-only">Iceberg </span>v
+            {detail.format_version}
+          </Badge>
         </div>
-        {actions}
+        <div className="flex shrink-0 items-center gap-1">
+          {(canCompute || detail.sql_restricted) && (
+            <TableControls
+              {...props}
+              id={detail.uuid}
+              initialAlerts={detail.alerts}
+              cols={schema.map((c) => c.name)}
+            />
+          )}
+          {actions}
+        </div>
       </div>
       {snapshot !== undefined && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-info/30 bg-info/5 px-3 py-2 text-sm">
@@ -265,7 +280,9 @@ export function TableDetails(props: Props) {
             </Suspense>
           ) : (
             <p className="rounded-md border p-4 text-muted-foreground">
-              Server SQL requires a signed-in account with compute access.
+              {detail.sql_restricted
+                ? "This table limits new server SQL runs to administrators."
+                : "Server SQL requires a signed-in account with compute access."}{" "}
               Contact a repository administrator or open Preview to query
               locally.
             </p>
@@ -577,6 +594,7 @@ function History({
   detail,
   commit,
   snapshot,
+  canCompute,
   snapshotLink,
 }: Props & { snapshotLink: (id: string) => string }) {
   const [offset, setOffset] = useState(0);
@@ -712,6 +730,16 @@ function History({
     <section className="min-w-0 space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="my-0 mr-auto font-semibold">Snapshots</h3>
+        {canCompute && (
+          <FileAnalysis
+            repo={repo}
+            commit={commit}
+            namespace={namespace}
+            table={table}
+            snapshot={snapshot}
+            current={detail.current_snapshot}
+          />
+        )}
         <StorageTrends
           key={offset}
           snapshots={page}
