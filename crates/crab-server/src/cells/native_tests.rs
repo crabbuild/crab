@@ -35,6 +35,7 @@ async fn owner_lookups_can_overlap_64_outstanding_repository_calls() {
     };
     let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
+        sql_work: tokio::sync::mpsc::channel(1).0,
         publications: Default::default(),
         executor: None,
         local: application::LocalOwner::new(owner.clone()),
@@ -197,6 +198,86 @@ async fn stop(node: cellar::sdk::Node) {
             && !report.drain_timed_out,
         "{report:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repository_alarm_recovers_sql_after_restart_without_maintenance() {
+    use iceberg_query::{Action, Attempt, Change, Input, Job, Outcome};
+    let local = tempfile::TempDir::new().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let repository = Uuid::now_v7();
+    let started = runtime::test_node(local.path(), public.local_addr().unwrap()).await;
+    let cell = started.client.repository(repository).unwrap();
+    cell.client.initialize(repository).await.unwrap();
+    let attempt = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let job = Job {
+        actor: crate::auth::Identity {
+            issuer: "issuer".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
+        background: false,
+        ownership: 1,
+        placement: 1,
+        request: "{}".into(),
+        commit: "original".into(),
+        partitions: 2,
+        exchange: None,
+        pages: Vec::new(),
+        fingerprint: "0".repeat(64),
+    };
+    let inputs = [
+        Action::Claim {
+            digest: "digest".into(),
+            commit: Some(job.commit.clone()),
+        },
+        Action::Start(job.clone()),
+        Action::Defer,
+    ]
+    .into_iter()
+    .map(|action| Input { attempt, action })
+    .collect();
+    let saved = cell
+        .client
+        .command::<Change>(&repository, identity(), inputs)
+        .await
+        .unwrap();
+    assert_eq!(
+        saved.output,
+        [
+            Outcome::Claimed(Some(job.commit.clone())),
+            Outcome::Accepted,
+            Outcome::Accepted
+        ]
+    );
+    stop(started.node).await;
+    let mut restored = runtime::test_node(local.path(), public.local_addr().unwrap()).await;
+    let cell = restored.client.repository(repository).unwrap();
+    restored.client.initialize(repository).await.unwrap();
+    let message =
+        tokio::time::timeout(std::time::Duration::from_secs(30), restored.sql_work.recv()).await;
+    let wake = message.unwrap().unwrap();
+    assert_eq!(
+        (wake.repository, wake.requests),
+        (repository, vec![attempt.request])
+    );
+    let input = Input {
+        attempt: Attempt {
+            lease: Uuid::now_v7(),
+            ..attempt
+        },
+        action: Action::Resume,
+    };
+    let claimed = cell
+        .client
+        .command::<Change>(&repository, identity(), vec![input])
+        .await
+        .unwrap();
+    assert_eq!(claimed.output, [Outcome::Resumed(job)]);
+    stop(restored.node).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1249,6 +1330,7 @@ fn watch_opens(
 ) -> Arc<dyn cellar::sdk::Application> {
     let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
+        sql_work: tokio::sync::mpsc::channel(1).0,
         publications: Default::default(),
         executor: Some(executor),
         local: application::LocalOwner::new(application::OwnerNode {

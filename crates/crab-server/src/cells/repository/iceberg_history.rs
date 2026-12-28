@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-use super::{CLASS, Read, Transaction, iceberg_query::Attempt};
+use super::{
+    CLASS, Mutation, MutationResult, Read, Transaction, iceberg_query::Attempt, iceberg_results,
+};
 use crate::cells::{Error, Result};
 use crate::iceberg::query::Request;
 
@@ -17,6 +19,8 @@ const MAX_SAVED: usize = 6;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Submission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<super::iceberg_query::Restart>,
     #[serde(default)]
     pub comparison: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,7 +30,7 @@ pub(crate) struct Submission {
     pub statement_hash: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(rename = "IcebergRunState"))]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
@@ -38,7 +42,7 @@ pub(crate) enum State {
     ResultTooLarge,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +78,8 @@ struct Receipt {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Completion {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<iceberg_results::Stream>,
     pub state: State,
     pub inputs: Option<String>,
     pub result_bytes: usize,
@@ -84,7 +90,7 @@ fn result_key(id: Uuid) -> String {
     format!("iceberg-result/{id}")
 }
 
-fn statement_key(id: Uuid) -> String {
+pub(super) fn statement_key(id: Uuid) -> String {
     format!("iceberg-statement/{id}")
 }
 
@@ -96,7 +102,7 @@ fn page_key(owner: &str) -> String {
     format!("{KEY}/{owner}")
 }
 
-fn block_key(id: Uuid, i: usize) -> String {
+pub(super) fn block_key(id: Uuid, i: usize) -> String {
     format!("iceberg-block/{id}/{i}")
 }
 
@@ -108,6 +114,7 @@ fn remove(cx: &Transaction<'_>, entry: Receipt) -> Result<()> {
     }
     if entry.run.background {
         cx.delete_document(&result_key(id))?;
+        cx.delete_document(&iceberg_results::key(id))?;
         for i in 0..entry.blocks {
             cx.delete_document(&block_key(id, i))?;
         }
@@ -332,10 +339,27 @@ impl Page {
         let run = &mut entry.run;
         let complete = run.background && done.state == State::Completed;
         let chunked = complete && done.result_bytes > BLOCK;
-        if chunked && entry.blocks != done.result_bytes.div_ceil(BLOCK) {
+        let mut blocks = if chunked {
+            done.result_bytes.div_ceil(BLOCK)
+        } else {
+            0
+        };
+        if !done.pages.is_empty() {
+            if !complete || run.comparison.is_some() || !(2..=10).contains(&done.pages.len()) {
+                return Err(Error::Invalid("Invalid SQL result pages"));
+            }
+            for page in &done.pages {
+                if page.bytes == 0 || page.bytes > 16 << 20 || page.digest.len() != 64 {
+                    return Err(Error::Invalid("Invalid SQL page size or digest"));
+                }
+                blocks += page.bytes.div_ceil(BLOCK);
+            }
+            cx.put_document(&iceberg_results::key(run.id), &done.pages)?;
+        }
+        if blocks > 0 && entry.blocks != blocks {
             return Err(Error::Invalid("Incomplete query result"));
         }
-        if !chunked {
+        if blocks == 0 {
             for i in 0..entry.blocks {
                 cx.delete_document(&block_key(run.id, i))?;
             }
@@ -414,8 +438,74 @@ impl Read for ResultBlocks {
         }) else {
             return Ok(vec![]);
         };
-        (start..entry.blocks.min(start.saturating_add(WINDOW)))
+        // Appended pages cannot leak into the original export.
+        let export = entry.run.result_bytes.div_ceil(BLOCK);
+        (start..entry.blocks.min(export).min(start.saturating_add(WINDOW)))
             .map(|i| cx.document(&block_key(id, i))?.ok_or(Error::Unavailable))
             .collect()
+    }
+}
+
+pub(crate) struct Status;
+
+pub(crate) struct Cancel;
+
+impl Read for Status {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 529;
+    type Input = (String, Uuid);
+    type Output = Option<IcebergRun>;
+
+    fn execute(cx: &mut Transaction<'_>, (owner, id): Self::Input) -> Result<Self::Output> {
+        if let Some(entry) = receipts(cx, &owner)?
+            .into_iter()
+            .find(|e| e.run.id == id && e.owner == owner && e.run.background)
+        {
+            return Ok(Some(entry.run));
+        }
+        Ok(None)
+    }
+}
+
+impl Mutation for Cancel {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 529;
+    type Input = (String, Uuid);
+    type Output = (
+        Option<IcebergRun>,
+        Option<(Uuid, super::iceberg_query::Outcome)>,
+    );
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (owner, id): Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        let mut history = Page::default();
+        let page = history.entries(cx, owner.clone())?;
+        let Some(index) = page
+            .iter()
+            .position(|e| e.run.id == id && e.owner == owner && e.run.background)
+        else {
+            return Ok(MutationResult::Rejected((None, None)));
+        };
+        let run = &mut page[index].run;
+        if run.state != State::Running {
+            return Ok(MutationResult::Rejected((
+                Some(page.swap_remove(index).run),
+                None,
+            )));
+        }
+        // The terminal receipt and lease revocation must commit together.
+        // Keep the retry pin so a lost DELETE or POST cannot start a new run.
+        let cleanup = super::iceberg_query::cancel(cx, run)?;
+        run.state = State::Cancelled;
+        run.finished_ms = Some(cx.now_ms());
+        for i in 0..page[index].blocks {
+            cx.delete_document(&block_key(id, i))?;
+        }
+        page[index].blocks = 0;
+        let run = page[index].run.clone();
+        history.flush(cx)?;
+        Ok(MutationResult::Success((Some(run), Some(cleanup))))
     }
 }

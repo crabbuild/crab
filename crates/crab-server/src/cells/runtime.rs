@@ -29,6 +29,7 @@ const INGRESS_CAPACITY: usize = 128;
 
 pub(crate) struct RunningCells {
     pub executor: Option<Arc<super::enrollment::Enrollment>>,
+    pub sql_work: tokio::sync::mpsc::Receiver<repository::iceberg_wakes::Wake>,
     pub source_work: tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
     pub node: Node,
     pub client: Arc<CellClient>,
@@ -344,6 +345,7 @@ pub(crate) async fn start_with_buckets(
         metrics: None,
     };
     let local = application::LocalOwner::new(owner.clone());
+    let (sql_sender, sql_work) = tokio::sync::mpsc::channel(128);
     let (sender, source_work) = tokio::sync::mpsc::channel(32);
     let publications = Arc::new(super::loaded::Publications::new(max_resident));
     let executor = match &config.cells.actions_executor {
@@ -357,6 +359,7 @@ pub(crate) async fn start_with_buckets(
         Some(application) => application,
         None => application::compiled(Some(Arc::new(application::RepositoryHost {
             local: local.clone(),
+            sql_work: sql_sender,
             source_work: sender,
             executor: executor.clone(),
             publications: publications.clone(),
@@ -382,6 +385,7 @@ pub(crate) async fn start_with_buckets(
         .map_err(Error::sdk)?;
     Ok(RunningCells {
         executor,
+        sql_work,
         source_work,
         fleet,
         node,
@@ -568,6 +572,7 @@ impl TestRuntime {
     ) -> (
         Arc<Self>,
         tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
+        tokio::sync::mpsc::Receiver<repository::iceberg_wakes::Wake>,
     ) {
         Self::start_limited(public_address, executor, None).await
     }
@@ -579,6 +584,7 @@ impl TestRuntime {
     ) -> (
         Arc<Self>,
         tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
+        tokio::sync::mpsc::Receiver<repository::iceberg_wakes::Wake>,
     ) {
         let directory = tempfile::TempDir::new().unwrap();
         #[cfg(target_os = "linux")]
@@ -604,6 +610,7 @@ impl TestRuntime {
                 closed: std::sync::atomic::AtomicBool::new(false),
             }),
             started.source_work,
+            started.sql_work,
         )
     }
 

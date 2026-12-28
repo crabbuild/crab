@@ -31,6 +31,7 @@ const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
 const QUERY: &str = "/api/repos/{owner}/{name}/tables/query";
 const HISTORY: &str = "/api/repos/{owner}/{name}/tables/queries";
+const JOB: &str = "/api/repos/{owner}/{name}/tables/queries/{id}";
 const COMPARE: &str = "/api/repos/{owner}/{name}/tables/compare";
 
 pub(crate) fn is_query(request: &Request) -> bool {
@@ -44,7 +45,8 @@ pub(crate) fn is_query(request: &Request) -> bool {
                     *request.method(),
                     axum::http::Method::PUT | axum::http::Method::DELETE
                 ) && path.as_str() == HISTORY)
-                || (request.method() == axum::http::Method::DELETE && path.as_str() == COMPARE)
+                || (request.method() == axum::http::Method::DELETE
+                    && matches!(path.as_str(), COMPARE | JOB))
         })
 }
 
@@ -71,6 +73,10 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         get(super::query::history::read)
             .put(super::query::history::read)
             .delete(super::query::history::read),
+    );
+    let routes = routes.route(
+        JOB,
+        get(super::query::jobs::handle).delete(super::query::jobs::handle),
     );
     routes.layer(DefaultBodyLimit::max(64 * 1024))
 }

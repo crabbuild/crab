@@ -5,6 +5,10 @@ pub(super) mod batch;
 pub(super) mod compare;
 mod explain;
 pub(super) mod history;
+pub(super) mod jobs;
+mod quota;
+mod result_pages;
+pub(super) mod retention;
 pub(super) mod timing;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -26,7 +30,7 @@ use uuid::Uuid;
 
 use super::{
     Catalog, CatalogError, Failure, Namespace, TableName,
-    scan_plan::{BOUNDS, DONE, Operation, ScanPlan},
+    scan_plan::{BOUNDS, DONE, Operation, ScanPlan, WORKER_HELLO, WorkerFailure},
     scheduler,
     snapshot::{Bound, InputScan, Pinned},
 };
@@ -34,7 +38,9 @@ use crate::{
     api::read_admission,
     app,
     auth::Principal,
+    cells::directory::sql_quota::Reservation,
     cells::repository::iceberg_query::{Action, Attempt, Change, Input, Job, Outcome, Part},
+    metrics::SqlPhase,
     repository::Repository,
     server::Server,
 };
@@ -170,7 +176,15 @@ async fn submit(
     }
     request.tables()?;
     let account = blake3::hash(&super::tree::canonical(&(&actor.issuer, &actor.subject))?);
-    let submission = crate::cells::repository::iceberg_history::Submission {
+    let mut submission = crate::cells::repository::iceberg_history::Submission {
+        restart: (background && recover).then(|| {
+            crate::cells::repository::iceberg_query::Restart {
+                reader: None,
+                actor: actor.clone(),
+                ownership: repository.ownership_epoch,
+                placement: repository.identity.placement_generation(),
+            }
+        }),
         comparison: comparison
             .as_ref()
             .filter(|_| background)
@@ -238,11 +252,11 @@ async fn submit(
         || server.cancellation.child_token(),
         |c| c.stop.child_token(),
     );
-    let (permit, bulk) = tokio::select! {
-        _ = cancel.cancelled() => return Err(busy()),
-        result = ticket.acquire(&server, background) => result?,
+    let reservation = Reservation {
+        account: *account.as_bytes(),
+        organization: repository.organization,
+        attempt: lease.lease,
     };
-    ticket.opening(repository.id)?;
     let catalog = Catalog {
         server: Arc::clone(&server),
         repository,
@@ -253,14 +267,25 @@ async fn submit(
     let (ack, accepted) = tokio::sync::oneshot::channel();
     // Keep cleanup tracked after a client disconnect. The Cell lease bounds
     // recovery if the process dies before it can release its attempt.
-    let task = server.receives.spawn(timing::scope(started, async move {
+    let host = server.clone();
+    let work = timing::scope(started, async move {
+        let queued = catalog.server.metrics.start_sql(SqlPhase::Admission);
+        let admission = tokio::select! {
+            _ = cancel.cancelled() => Err(busy()),
+            result = ticket.acquire(&catalog.server, background) => result,
+        };
+        let (permit, bulk, class) = admission?;
+        ticket.opening(catalog.repository.id)?;
+        queued.finish(true);
+
         Phase::Admit.end();
         let _bulk = bulk;
+        let _class = class;
         let deadline = request.deadline();
         let candidate = tokio::select! {
             _ = cancel.cancelled() => return Err(busy()),
             _ = tokio::time::sleep_until(deadline) => return Err(busy()),
-            opened = Pinned::at(&catalog, &catalog.reference, background) => opened,
+            opened = Pinned::acquire(&catalog, &catalog.reference, background, submission.restart.as_mut()) => opened,
         };
         if explain {
             // Planning is a foreground read. It must never claim a run ID,
@@ -274,6 +299,7 @@ async fn submit(
         // Resolve first so admission and commit binding share one Cell
         // transaction. No table lookup can precede the winning binding.
         let commit = candidate.as_ref().ok().map(Pinned::commit);
+        let pending_reader = submission.restart.as_ref().and_then(|s| s.reader.clone());
         let input = Input {
             attempt: lease,
             action: Action::Begin {
@@ -282,6 +308,8 @@ async fn submit(
                 submission,
             },
         };
+        // Register before the Cell makes this run visible to DELETE.
+        let _active = background.then(|| catalog.server.iceberg.jobs.track(lease.lease, &cancel));
         let shared = candidate.as_ref().is_ok_and(Pinned::shared);
         let claimed = batch::submit(&catalog.server, &catalog.repository, input, || {
             Ok(batch::Window::claim(
@@ -304,6 +332,9 @@ async fn submit(
                     reader.finish(Ok(())).await?;
                 }
                 if let Ok((Outcome::Existing(id), _)) = other {
+                    if let Some(reader) = pending_reader {
+                        retention::release(&catalog.repository, reader).await;
+                    }
                     let _ = ack.send(id);
                     return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
                 }
@@ -313,6 +344,19 @@ async fn submit(
         // A 202 is safe only after the Cell has atomically pinned the
         // revision and recorded this actor's run. Lost replies reuse its ID.
         let _ = ack.send(lease.lease);
+        #[cfg(test)]
+        if background
+            && catalog
+                .server
+                .iceberg
+                .stop_after_sql_acceptance
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            // Simulate coordinator loss before plan registration. Release
+            // the local reader but leave the accepted Cell lease untouched.
+            candidate?.finish(Ok(())).await?;
+            return Err(busy());
+        }
         let result = async {
             let reader = match bound {
                 Some(commit) if !candidate.as_ref().is_ok_and(|view| view.commit() == commit) => {
@@ -338,11 +382,19 @@ async fn submit(
         let result = async {
             // Preserve a distributed job on transient storage or capacity
             // failures. Explicit disconnects still discard the attempt.
+            let mut pages = Vec::new();
             let result = match result {
                 Ok(output) if background => {
                     async {
                         authorize(&catalog).await?;
-                        history::stage(&catalog, lease, &output.2, &cancel).await?;
+                        pages = history::stage(
+                            &catalog,
+                            lease,
+                            &output.2,
+                            &cancel,
+                            comparison.is_some(),
+                        )
+                        .await?;
                         Ok(output)
                     }
                     .await
@@ -358,6 +410,7 @@ async fn submit(
                 background,
                 cancel.is_cancelled(),
                 comparison.is_some(),
+                pages,
             );
             let input = Input {
                 attempt: lease,
@@ -368,6 +421,7 @@ async fn submit(
             } else {
                 batch::Window::default()
             };
+            let publication = catalog.server.metrics.start_sql(SqlPhase::Publication);
             let (outcome, _) =
                 batch::submit(&catalog.server, &catalog.repository, input, || Ok(window)).await?;
             if scheduler::shuffle::reclaim(&catalog.repository, lease.request, outcome).await
@@ -375,6 +429,7 @@ async fn submit(
             {
                 return Err(busy());
             }
+            publication.finish(true);
             let output = result?;
             if !background {
                 authorize(&catalog).await?;
@@ -412,7 +467,10 @@ async fn submit(
             super::snapshot::body(bytes, permit),
         )
             .into_response())
-    }));
+    });
+    let task = server
+        .receives
+        .spawn(async move { quota::run(&host, reservation, work).await });
     if background && let Ok(id) = accepted.await {
         return Ok((
             axum::http::StatusCode::ACCEPTED,
@@ -519,6 +577,7 @@ async fn run(
     lease: Attempt,
     resume: Option<Job>,
 ) -> Result<(String, String, Vec<u8>), CatalogError> {
+    let execution = catalog.server.metrics.start_sql(SqlPhase::Execution);
     let commit = reader.commit();
     let result = tokio::select! {
         biased;
@@ -531,7 +590,9 @@ async fn run(
         error = scheduler::maintain(catalog,lease,true), if request.background => Err(error.into()),
         error = reader.expired() => Err(error.into()),
         result = async {
+            let planning = catalog.server.metrics.start_sql(SqlPhase::Planning);
             let prepared = Prepared::open(catalog, &reader, request).await?;
+            planning.finish(true);
             let inputs = prepared.inputs.iter().map(|i| (i.table, i.schema, i.snapshot)).collect::<Vec<_>>();
             let (metrics, bytes) = scheduler::execute(catalog, &reader, request, lease, resume, prepared).await?;
             Phase::Execute.end();
@@ -540,7 +601,9 @@ async fn run(
     };
     // A decoder may pull another group until the worker finishes. Drop
     // the read pin only after the worker exits or is cancelled.
-    let (rows, bytes) = reader.finish(result).await?;
+    let output = reader.finish(result).await;
+    execution.finish(output.is_ok());
+    let (rows, bytes) = output?;
     let inputs = request
         .inputs
         .iter()
@@ -565,37 +628,100 @@ pub(super) async fn persisted(
     repo: &Arc<Repository>,
     job: &Job,
 ) -> Result<(Catalog, Request), CatalogError> {
+    let catalog = restore_catalog(
+        server,
+        repo,
+        &job.actor,
+        job.ownership,
+        job.placement,
+        &job.commit,
+    )
+    .await?;
+    let mut request: Request = serde_json::from_str(&job.request).map_err(|_| busy())?;
+    request.background = job.background;
+    Ok((catalog, request))
+}
+
+async fn restore_catalog(
+    server: &Arc<Server>,
+    repo: &Arc<Repository>,
+    identity: &crate::auth::Identity,
+    ownership: u32,
+    placement: u64,
+    commit: &str,
+) -> Result<Catalog, CatalogError> {
     if server.s3.is_none()
-        || repo.ownership_epoch != job.ownership
-        || repo.identity.placement_generation() != job.placement
+        || repo.ownership_epoch != ownership
+        || repo.identity.placement_generation() != placement
     {
         return Err(busy());
     }
     // Peer and recovery work must recheck the durable grant without borrowing
     // the scheduling browser session or the maintenance worker's write ceiling.
-    let actor = Principal::table_query(repo.id, job.actor.clone());
+    let actor = Principal::table_query(repo.id, identity.clone());
     let principal = access::require(server, repo, &actor).await?;
-    let mut request: Request = serde_json::from_str(&job.request).map_err(|_| busy())?;
-    request.background = job.background;
-    Ok((
-        Catalog {
-            server: server.clone(),
-            repository: repo.clone(),
-            principal,
-            reference: job.commit.clone(),
-        },
-        request,
-    ))
+    Ok(Catalog {
+        server: server.clone(),
+        repository: repo.clone(),
+        principal,
+        reference: commit.to_owned(),
+    })
+}
+
+pub(crate) async fn dispatch(
+    server: Arc<Server>,
+    mut wakes: tokio::sync::mpsc::Receiver<crate::cells::repository::iceberg_wakes::Wake>,
+) -> crate::Result<()> {
+    use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+    use std::collections::HashSet;
+
+    let mut active = HashSet::new();
+    let mut pending = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = server.cancellation.cancelled() => break,
+            Some((repo, requests)) = pending.next(), if !pending.is_empty() => {
+                for request in requests {
+                    active.remove(&(repo, request));
+                }
+            }
+            message = wakes.recv(), if pending.len() < 4 => {
+                let Some(wake) = message else { break };
+                let Some(repo) = server.repositories.by_id(wake.repository) else { continue };
+                // Coalesce duplicate jobs without blocking a later expired
+                // lease in the same repository behind a long recovery.
+                let requests: Vec<_> = wake.requests.into_iter().filter(|&id| active.insert((repo.id, id))).collect();
+                if requests.is_empty() {
+                    continue;
+                }
+                let server = &server;
+                pending.push(async move {
+                    // Delivery can outlive the owner. A successful lookup
+                    // still needs a fenced Resume for each expired lease.
+                    if matches!(server.local_repository_owner(&repo).await, Ok(true)) {
+                        join_all(requests.iter().map(|&id| recover(server, &repo, id))).await;
+                    }
+                    (repo.id, requests)
+                });
+            }
+        }
+    }
+    // Let cancelled attempts release their pins and settle the ledger.
+    while pending.next().await.is_some() {}
+    Ok(())
 }
 
 pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, request: Uuid) {
     if server.iceberg.pressure.stalled()
-        || server.iceberg.fleet.is_none()
         || !server.accepts_new_cells()
         || !scheduler::has_capacity(server)
     {
         return;
     }
+    let Ok(_class) = server.iceberg.background.clone().try_acquire_owned() else {
+        return;
+    };
     let Ok(_permit) = server.iceberg.queries.clone().try_acquire_owned() else {
         return;
     };
@@ -606,44 +732,102 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         request,
         lease: Uuid::now_v7(),
     };
-    let (job, background) = match change(server, repo, lease, Action::Resume).await {
-        Ok(Outcome::Resumed(job)) => (job, false),
-        Ok(Outcome::RecoverBackground(job)) => (job, true),
-        _ => return,
+    let cancel = server.cancellation.child_token();
+    let _active = server.iceberg.jobs.track(lease.lease, &cancel);
+    let Ok(outcome) = change(server, repo, lease, Action::Resume).await else {
+        return;
     };
+    // Resume can also sweep an expired job. Only a lease takeover
+    // starts a recovery attempt.
+    if !matches!(
+        outcome,
+        Outcome::Resumed(_) | Outcome::RecoverBackground(_) | Outcome::Restart { .. }
+    ) {
+        return;
+    }
+    let recovery = server.metrics.start_sql(SqlPhase::Recovery);
+    let background = !matches!(outcome, Outcome::Resumed(_));
+    let mut pages = Vec::new();
     let result = async {
-        let (catalog, request) = persisted(server, repo, &job).await?;
-        let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
-        let deadline = request.deadline();
-        let output = run(
-            &catalog,
-            reader,
-            &request,
-            &server.cancellation,
-            deadline,
-            lease,
-            Some(job),
-        )
-        .await?;
-        authorize(&catalog).await?;
-        if background {
-            history::stage(&catalog, lease, &output.2, &server.cancellation).await?;
-        }
-        Ok(output)
+        let (catalog, request, resume, deadline) = match outcome {
+            Outcome::Restart {
+                scope,
+                commit,
+                statement,
+                remaining_ms,
+            } => {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
+                let catalog = restore_catalog(
+                    server,
+                    repo,
+                    &scope.actor,
+                    scope.ownership,
+                    scope.placement,
+                    &commit,
+                )
+                .await?;
+                let mut input: Request = serde_json::from_str(&statement).map_err(|_| busy())?;
+                if input.request_id != request {
+                    return Err(CatalogError::Internal(
+                        "SQL restart binding mismatch".into(),
+                    ));
+                }
+                input.background = true;
+                (catalog, input, None, deadline)
+            }
+            Outcome::Resumed(job) | Outcome::RecoverBackground(job) => {
+                let (catalog, input) = persisted(server, repo, &job).await?;
+                let deadline = input.deadline();
+                (catalog, input, Some(job), deadline)
+            }
+            _ => return Ok(None),
+        };
+        let actor = app::actor(&catalog.principal).map_err(super::app_failure)?;
+        let account = blake3::hash(&super::tree::canonical(&(&actor.issuer, &actor.subject))?);
+        let reservation = Reservation {
+            account: *account.as_bytes(),
+            organization: repo.organization,
+            attempt: lease.lease,
+        };
+        quota::run(server, reservation, async {
+            if request.background {
+                retention::renew(&catalog, lease).await?;
+            }
+            let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
+            let output = run(&catalog, reader, &request, &cancel, deadline, lease, resume).await?;
+            authorize(&catalog).await?;
+            if background {
+                pages = history::stage(&catalog, lease, &output.2, &cancel, false).await?;
+            }
+            Ok(Some(output))
+        })
+        .await
     }
     .await;
+    let result = match result {
+        Ok(None) => return,
+        Ok(Some(output)) => Ok(output),
+        Err(error) => Err(error),
+    };
     let action = match &result {
-        Err(CatalogError::Unavailable(_)) => Action::Defer,
+        Err(CatalogError::Unavailable(_) | CatalogError::QuotaExceeded) => Action::Defer,
         _ if background => Action::Finish {
-            done: history::completion(&result, true, false, false),
+            done: history::completion(&result, true, false, false, pages),
             defer: false,
         },
         Ok(_) => Action::Seal,
         Err(_) => Action::Release,
     };
-    let finished = change(server, repo, lease, action).await;
-    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && finished.is_ok(),
-        deferred=matches!(result, Err(CatalogError::Unavailable(_))) && finished.is_ok(), "Iceberg query recovery");
+    let publication = server.metrics.start_sql(SqlPhase::Publication);
+    // A successful RPC can still report a fenced attempt.
+    let accepted = matches!(
+        change(server, repo, lease, action).await,
+        Ok(Outcome::Accepted)
+    );
+    publication.finish(accepted);
+    recovery.finish(result.is_ok() && accepted);
+    tracing::info!(repository=%repo.id,request=%request,success=result.is_ok() && accepted,
+        deferred=matches!(result, Err(CatalogError::Unavailable(_) | CatalogError::QuotaExceeded)) && accepted, "Iceberg query recovery");
 }
 
 pub(super) struct Prepared {
@@ -735,7 +919,7 @@ impl Prepared {
             right.scan.join_limit(&left.scan);
         }
         if let [input] = inputs.as_mut_slice()
-            && plan.plans[0].additive
+            && plan.plans[0].scalar()
             && plan.plans[0].exchange.is_none()
             && catalog.server.iceberg.fleet.is_some()
         {
@@ -782,10 +966,10 @@ impl Worker {
             .create(super::scan_plan::SPILL_BYTES, &server.cancellation)
             .await
             .map_err(|_| busy())?;
-        Self::spawn(Some(scratch))
+        Self::spawn(Some(scratch)).await
     }
 
-    pub(crate) fn spawn(
+    pub(crate) async fn spawn(
         scratch: Option<crate::local_disk::StagingDirectory>,
     ) -> Result<Self, CatalogError> {
         #[cfg(test)]
@@ -815,7 +999,17 @@ impl Worker {
                 busy()
             })?;
         let stdin = child.stdin.take().ok_or_else(busy)?;
-        let stdout = child.stdout.take().ok_or_else(busy)?;
+        let mut stdout = child.stdout.take().ok_or_else(busy)?;
+        let mut hello = [0; WORKER_HELLO.len()];
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_exact(&mut hello))
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        if &hello != WORKER_HELLO {
+            return Err(CatalogError::Unavailable(
+                "Incompatible SQL worker protocol".into(),
+            ));
+        }
         Ok(Self {
             child,
             stdin,
@@ -833,13 +1027,26 @@ impl Worker {
     }
 
     async fn exit(&mut self) -> Result<(), CatalogError> {
-        match self.child.wait().await.map_err(|_| busy())?.code() {
-            Some(0) => Ok(()),
-            Some(2) => Err(CatalogError::BadRequest(
-                "Unsupported SQL, table projection or query limit exceeded".into(),
-            )),
-            _ => Err(busy()),
+        let status = self.child.wait().await.map_err(|_| busy())?;
+        if status.success() {
+            return Ok(());
         }
+        let failures = [
+            WorkerFailure::UnsupportedSql,
+            WorkerFailure::ResultLimit,
+            WorkerFailure::ResourceLimit,
+            WorkerFailure::SpillLimit,
+            WorkerFailure::ExecutionFailed,
+        ];
+        if let Some(reason) = failures
+            .into_iter()
+            .find(|reason| status.code() == Some(*reason as i32))
+        {
+            tracing::debug!(?reason, "SQL worker rejected execution");
+            return Err(CatalogError::Worker(reason));
+        }
+        tracing::warn!(%status, "SQL worker exited unexpectedly");
+        Err(CatalogError::Unavailable("SQL worker was lost".into()))
     }
 
     pub(super) async fn plans(&mut self) -> Result<Vec<ScanPlan>, CatalogError> {
@@ -977,7 +1184,11 @@ impl Worker {
     }
 
     pub(super) async fn control(&mut self, expected: u8) -> Result<(), CatalogError> {
-        if self.stdout.read_u8().await.map_err(|_| busy())? != expected {
+        let Ok(control) = self.stdout.read_u8().await else {
+            self.exit().await?;
+            return Err(busy());
+        };
+        if control != expected {
             return Err(busy());
         }
         Ok(())

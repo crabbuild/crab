@@ -14,6 +14,7 @@ const COLUMNS: &str = "p.id, p.handle, p.name, p.version, p.created_at_ms, p.upd
 
 mod accounts;
 pub(crate) mod security_audit;
+pub(crate) mod sql_quota;
 pub(crate) use accounts::RegisterAccounts;
 pub(crate) mod avatar;
 mod migration;
@@ -341,6 +342,7 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match id {
+        sql_quota::Change::ID => invoke_mutation::<sql_quota::Change>(context, input),
         security_audit::Prepare::ID => invoke_mutation::<security_audit::Prepare>(context, input),
         security_audit::Append::ID => invoke_mutation::<security_audit::Append>(context, input),
         #[cfg(test)]
