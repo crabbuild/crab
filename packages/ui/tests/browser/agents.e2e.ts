@@ -1534,9 +1534,23 @@ test("returning to an idle conversation rechecks access before showing the saved
   expect(history).toEqual([]);
 });
 
-test("a gap in live events resumes after the confirmed prefix and a denied write clears it", async ({
-  page,
-}) => {
+for (const failure of [
+  "gap",
+  "truncated frame",
+  "capacity delay",
+  "capacity limit",
+] as const) {
+  test(`conversation recovery handles a live ${failure} without repeating writes`, async ({
+    page,
+  }) => {
+    await recoverLiveEvents(page, failure);
+  });
+}
+
+async function recoverLiveEvents(
+  page: Page,
+  failure: "gap" | "truncated frame" | "capacity delay" | "capacity limit",
+) {
   const { root, session, lifecycle } = await setup(page);
   const usage = { input: 10, output: 2, microusd: 3 };
   const events: AgentEvent[] = [
@@ -1569,6 +1583,7 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
   };
   let writes = 0;
   const reads: string[] = [];
+  const busyAt: number[] = [];
   await page.route(
     (u) => u.pathname.startsWith(root),
     (route) => {
@@ -1588,6 +1603,13 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
       }
       if (path.endsWith("/events")) {
         const after = Number(url.searchParams.get("after"));
+        if (failure === "capacity limit") {
+          busyAt.push(performance.now());
+          return route.fulfill({
+            status: 429,
+            headers: { "retry-after": "1" },
+          });
+        }
         if (req.headers().accept === "application/json") {
           reads.push("page " + after);
           return json({
@@ -1602,17 +1624,37 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
           last_seq: 4,
           status: "completed",
         });
+        if (failure === "capacity delay") {
+          busyAt.push(performance.now());
+          return route.fulfill({
+            status: 429,
+            headers: { "retry-after": "1" },
+          });
+        }
         return route.fulfill({
           contentType: "text/event-stream",
-          body: [events[1], events[3]]
-            .map((event) => "data: " + JSON.stringify(event) + "\n\n")
-            .join(""),
+          body:
+            "id: 2\ndata: " +
+            JSON.stringify(events[1]) +
+            "\n\n" +
+            (failure === "gap"
+              ? "id: 4\ndata: " + JSON.stringify(events[3]) + "\n\n"
+              : "id: 3\ndata: " + JSON.stringify(events[2]) + "\n"),
         });
       }
       return route.fulfill({ status: 404 });
     },
   );
   await page.goto("/team/project/agents/" + session);
+  if (failure === "capacity limit") {
+    await expect(page.getByRole("alert")).toContainText("server is busy");
+    expect(busyAt).toHaveLength(3);
+    expect(busyAt[1] - busyAt[0]).toBeGreaterThanOrEqual(1000);
+    expect(busyAt[2] - busyAt[1]).toBeGreaterThanOrEqual(1000);
+    expect(writes).toBe(0);
+    await expect(page.getByText("Private title")).toHaveCount(0);
+    return;
+  }
   const answer = page.getByText("Saved answer.");
   await expect(answer).toBeVisible();
   await expect(
@@ -1623,7 +1665,7 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
     "page 0",
     "stream 1",
     "authorize",
-    "page 2",
+    failure === "capacity delay" ? "page 1" : "page 2",
   ]);
   await page.getByLabel("Follow-up", { exact: true }).fill("Second question");
   await page.getByRole("button", { name: "Send question" }).click();
@@ -1631,7 +1673,7 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
   await expect(answer).toHaveCount(0);
   await expect(page.getByText("Private title")).toHaveCount(0);
   expect(writes).toBe(1);
-});
+}
 
 test("review and conversation scroll independently and keep a mobile draft", async ({
   page,

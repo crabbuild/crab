@@ -31,7 +31,7 @@ pub(super) const NAMESPACE: &str = "AGENT_SESSIONS";
 const STATE: &str = "agents/v1/session";
 pub(crate) const QUEUE_MS: i64 = 10 * 60 * 1000;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Key {
     pub repository: Uuid,

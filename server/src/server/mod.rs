@@ -159,6 +159,7 @@ pub(crate) struct Server {
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
     pub(crate) agent_profiles: Vec<crate::AgentProfile>,
+    pub(crate) agent_events: crate::api::agents::EventSignals,
     pub(crate) pipelines: crate::api::Pipelines,
     /// Changes when an operator replaces an approval.
     pub(crate) actions_approvals: tokio::sync::watch::Receiver<Arc<Approvals>>,
@@ -254,6 +255,7 @@ impl Server {
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
             agent_profiles: Vec::new(),
+            agent_events: Default::default(),
             pipelines: Default::default(),
             actions_approvals: tokio::sync::watch::channel(Default::default()).1,
             webhook_sender: None,
@@ -995,6 +997,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         package_storage,
         oci_token_key,
         agent_profiles,
+        agent_events: Default::default(),
         pipelines,
         actions_approvals: match &started.executor {
             Some(executor) => executor.approvals.subscribe(),

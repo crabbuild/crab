@@ -12,6 +12,24 @@ const unavailable =
 const expired = "This conversation expired or access was revoked.";
 const changed = "Conversation changed. Reconnect to reload.";
 
+class Busy extends Error {
+  constructor(readonly delay: number) {
+    super(
+      "The server is busy. Reconnect to continue reading this conversation.",
+    );
+  }
+}
+
+function checkCapacity(response: Response) {
+  if (response.status !== 429) return;
+  // Crab returns Retry-After in seconds. A missing or excessive delay
+  // requires explicit recovery instead of a loop against a saturated owner.
+  const seconds = Number(response.headers.get("retry-after"));
+  if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > 60)
+    throw new Error(unavailable);
+  throw new Busy(seconds * 1000);
+}
+
 function endsStream(event?: AgentEvent) {
   return (
     event?.type === "completed" ||
@@ -72,6 +90,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
         signal,
         headers: { "X-Crab-Repository-Id": repo.id },
       });
+      checkCapacity(response);
       if (response.status === 503) throw new Error(unavailable);
       if (!response.ok) throw new Error(expired);
       const value: Detail = await lifetime.read(() => response.json());
@@ -116,12 +135,17 @@ export function useConversation(repo: Repository, id: string | undefined) {
             journal.events = [...journal.events, ...batch];
             setEvents(journal.events);
           };
-          const fetchEvents = (accept: string) => {
+          const fetchEvents = async (accept: string) => {
             const after = String(journal.events.length);
-            return lifetime.fetch(endpoint(repo, path + "/events", { after }), {
-              signal,
-              headers: { "X-Crab-Repository-Id": repo.id, Accept: accept },
-            });
+            const response = await lifetime.fetch(
+              endpoint(repo, path + "/events", { after }),
+              {
+                signal,
+                headers: { "X-Crab-Repository-Id": repo.id, Accept: accept },
+              },
+            );
+            checkCapacity(response);
+            return response;
           };
           // Replay saved history in bounded pages. Live events need a fresh
           // authorization per delivery, which is costly on long transcripts.
@@ -170,16 +194,17 @@ export function useConversation(repo: Repository, id: string | undefined) {
         }
       } catch (cause) {
         if (!lifetime.current()) return;
-        // Only retry interrupted reads. A missing durable page or a denial
-        // requires explicit recovery, never a replay of the original write.
-        if (
+        // Busy reads and broken streams share one retry budget. Reauthorize
+        // the confirmed prefix before showing it. Never repeat a write.
+        const broken =
           streaming &&
-          (cause instanceof StreamGap || cause instanceof TypeError) &&
-          failures < 2
-        ) {
+          (cause instanceof StreamGap || cause instanceof TypeError);
+        if (failures < 2 && (broken || cause instanceof Busy)) {
+          failures++;
           setSnapshot(undefined);
           setEvents([]);
-          timer = window.setTimeout(connect, 700 * ++failures);
+          const delay = cause instanceof Busy ? cause.delay : 700 * failures;
+          timer = window.setTimeout(connect, delay);
           return;
         }
         fail(

@@ -1223,24 +1223,59 @@ async fn revoke_during_inference(remove_grant: bool) {
     tokio::time::timeout(Duration::from_secs(25), started.notified())
         .await
         .unwrap();
+    use crate::cells::{agents::History, application::Read};
+    let cells = h.server.cells().unwrap();
+    let reads = || {
+        cells
+            .sent()
+            .iter()
+            .filter(|call| {
+                matches!(call.target, Address::AgentSession(_))
+                    && !call.is_mutation
+                    && call.operation == History::ID
+            })
+            .count()
+    };
+    let baseline = reads();
+    let slots = h.server.bulk_reads.available_permits();
     let url = format!("{}{path}/events", h.origin);
-    let mut events = h
-        .http
-        .get(&url)
-        .header(reqwest::header::COOKIE, &alice)
-        .header("accept", "text/event-stream")
+    let subscribe = || {
+        h.http
+            .get(&url)
+            .header(reqwest::header::COOKIE, &alice)
+            .header("accept", "text/event-stream")
+            .header("last-event-id", "1")
+    };
+    {
+        let _busy = h.server.bulk_reads.try_acquire_many(slots as u32).unwrap();
+        let refused = subscribe().send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["retry-after"], "1");
+        assert_eq!(reads(), baseline);
+    }
+    let mut events = subscribe()
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    assert!(events.chunk().await.unwrap().is_some());
+    assert_eq!(events.headers()["cache-control"], "no-store, no-transform");
+    assert_eq!(events.headers()["x-accel-buffering"], "no");
+    assert_eq!(h.server.bulk_reads.available_permits(), slots - 1);
+    let first = events.chunk().await.unwrap().unwrap();
+    assert!(first.starts_with(b"id: 2\n"));
+    // No duplicate snapshot after replay, or one-second polling while the
+    // loopback provider is deliberately stalled.
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    assert_eq!(reads() - baseline, 1);
     revoke(&h, &alice, &path, remove_grant).await;
-    let rest = tokio::time::timeout(Duration::from_secs(10), events.text())
+    let timeout = if remove_grant { 10 } else { 2 };
+    let rest = tokio::time::timeout(Duration::from_secs(timeout), events.text())
         .await
         .unwrap()
         .unwrap();
     assert!(!rest.contains("assistant"));
+    assert_eq!(h.server.bulk_reads.available_permits(), slots);
     let revoked = h
         .http
         .get(url)

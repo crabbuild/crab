@@ -2,8 +2,8 @@ import type { AgentEvent } from "@/lib/contracts";
 
 export class StreamGap extends Error {}
 
-// The server sends one JSON data line per durable event. A missing sequence
-// requires a fresh snapshot, never a jump past an unseen tool or message.
+// Crab emits one JSON line and an optional cursor per SSE frame. Only the
+// terminating blank line confirms delivery, even when a chunk ends in JSON.
 export async function readEvents(
   stream: ReadableStream<Uint8Array>,
   after: number,
@@ -11,30 +11,50 @@ export async function readEvents(
 ) {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  let pending = "";
+  const frame = new Uint8Array(32 * 1024);
+  let length = 0;
+  let start = 0;
+  let data: string | undefined;
+  let id: string | undefined;
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) {
-        decoder.decode();
-        break;
-      }
-      const lines = (pending + decoder.decode(value, { stream: true })).split(
-        "\n",
-      );
-      pending = lines.pop() ?? "";
-      if (pending.length > 65536)
-        throw new Error("Event exceeds the page limit.");
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue;
-        const event: AgentEvent = JSON.parse(line.slice(5));
-        if (event.seq !== after + 1)
-          throw new StreamGap("Conversation changed. Reconnect to reload.");
-        after = event.seq;
-        onEvent(event);
+      if (done) break;
+      for (const byte of value) {
+        if (length === frame.length)
+          throw new Error("Event exceeds the page limit.");
+        frame[length++] = byte;
+        if (byte !== 10) continue;
+        const line = decoder
+          .decode(frame.subarray(start, length - 1))
+          .replace(/\r$/, "");
+        start = length;
+        if (line.startsWith(":")) continue;
+        if (line.startsWith("id:") && id === undefined) {
+          id = line.slice(3).trim();
+          continue;
+        }
+        if (line.startsWith("data:") && data === undefined) {
+          data = line.slice(5);
+          continue;
+        }
+        if (line || (id !== undefined && data === undefined))
+          throw new StreamGap("Unexpected event frame.");
+        if (data !== undefined) {
+          const event: AgentEvent = JSON.parse(data);
+          if (
+            event.seq !== after + 1 ||
+            (id !== undefined && id !== String(event.seq))
+          )
+            throw new StreamGap("Conversation changed. Reconnect to reload.");
+          after = event.seq;
+          onEvent(event);
+        }
+        length = start = 0;
+        id = data = undefined;
       }
     }
-    if (pending) throw new StreamGap("Incomplete event.");
+    if (length) throw new StreamGap("Incomplete event.");
     return after;
   } finally {
     await reader.cancel().catch(() => {});

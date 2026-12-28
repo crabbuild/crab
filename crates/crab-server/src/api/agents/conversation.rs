@@ -1,12 +1,6 @@
-use super::views::{AgentEvent, AgentSessionView};
+use super::views::AgentSessionView;
 use super::*;
-use crate::cells::agents::{Change, Erase, History, Journal, Record, Update};
-use axum::{
-    extract::Query,
-    http::{HeaderMap, header},
-    response::{Sse, sse::Event},
-};
-use std::{convert::Infallible, time::Duration};
+use crate::cells::agents::{Change, Erase, History, Journal, Update};
 
 impl Writer<'_> {
     pub(super) fn key(&self, session: Uuid) -> Key {
@@ -45,13 +39,18 @@ impl Writer<'_> {
             revision,
             change,
         };
-        app::command_output(
+        let next = app::command_output(
             self.cell
                 .client
                 .command::<Update>(Address::AgentSession(key), app::mutation_identity()?, input)
                 .await,
         )?
-        .ok_or(Error::Conflict)
+        .ok_or(Error::Conflict)?;
+        // A lease renewal uses revision zero and writes no journal event.
+        if revision != 0 && next > revision {
+            self.server.agent_events.notify(key);
+        }
+        Ok(next)
     }
 
     async fn submit(&self, id: Uuid, revision: usize, change: Change) -> Result<Response> {
@@ -71,31 +70,6 @@ impl Writer<'_> {
             Json(json!({"session_id":id,"revision":revision})),
         )
             .into_response())
-    }
-
-    pub(super) async fn records_after(
-        &self,
-        id: Uuid,
-        source: &Source,
-        log: Journal,
-        after: usize,
-    ) -> Result<std::iter::Skip<std::vec::IntoIter<Record>>> {
-        let offset = log.archive.offset();
-        let (start, records) = if after < offset {
-            let page = log
-                .archive
-                .pages
-                .iter()
-                .find(|p| p.start <= after && p.end > after)
-                .ok_or(Error::CellUnavailable)?;
-            (
-                page.start,
-                self.read_page(id, source, log.deadline, page).await?,
-            )
-        } else {
-            (offset, log.records)
-        };
-        Ok(records.into_iter().skip(after - start))
     }
 
     pub(super) async fn conversation(&self, id: Uuid, source: &Source) -> Result<Journal> {
@@ -222,123 +196,4 @@ pub(super) async fn delete(
             .await,
     )?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-pub(super) struct Cursor {
-    #[serde(default)]
-    after: usize,
-}
-
-pub(super) async fn events(
-    State(server): State<Arc<Server>>,
-    Extension(principal): Extension<Principal>,
-    Path((owner, name, id)): Path<(String, String, Uuid)>,
-    Query(cursor): Query<Cursor>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let writer = Writer::open(&server, &principal, owner.clone(), name.clone()).await?;
-    writer.active(id).await?;
-    let source = writer.source(id).await?;
-    let mut log = writer.conversation(id, &source).await?;
-    let mut after = cursor.after;
-    if let Some(last) = headers.get("last-event-id") {
-        after = after.max(
-            last.to_str()
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .ok_or(Error::Invalid("Invalid event cursor"))?,
-        );
-    }
-    if after > log.revision() {
-        return Err(Error::Conflict);
-    }
-    let stream = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == "text/event-stream"));
-    let Ok(admission) = super::super::read_admission::acquire_metadata(&server) else {
-        return Ok(super::super::read_admission::busy());
-    };
-    let revision = log.revision();
-    // The journal already contains the inline tail. Only the final sealed
-    // page is contiguous with it. SSE retains just its current page and
-    // revalidates access between events.
-    let tail = if !stream
-        && log
-            .archive
-            .pages
-            .last()
-            .is_some_and(|p| p.start <= after && after < p.end)
-    {
-        std::mem::take(&mut log.records)
-    } else {
-        Vec::new()
-    };
-    let records = writer.records_after(id, &source, log, after).await?;
-    if !stream {
-        let mut page = Vec::new();
-        let mut remaining = 32 * 1024 - 256;
-        for (i, r) in records.chain(tail).enumerate() {
-            let item = AgentEvent::project(after + i + 1, &r)?;
-            let size = serde_json::to_vec(&item)?.len() + 1;
-            if size > remaining {
-                break;
-            }
-            page.push(item);
-            remaining -= size;
-        }
-        return Ok(
-            Json(json!({"events":page,"next":after+page.len(),"last_seq":revision}))
-                .into_response(),
-        );
-    }
-    // Hold at most one verified page per admitted stream. Revalidate the
-    // delegation before every event, including buffered ones.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let stream = futures_util::stream::unfold(
-        (after, records, server, principal, owner, name, source),
-        move |(after, mut records, server, principal, owner, name, source)| async move {
-            loop {
-                let next = async {
-                    let writer = Writer::open(&server, &principal, owner.clone(), name.clone())
-                        .await
-                        .ok()?;
-                    if records.len() == 0 {
-                        let log = writer.conversation(id, &source).await.ok()?;
-                        if after > log.revision()
-                            || (after == log.revision()
-                                && matches!(log.status(), "completed" | "interrupted" | "waiting"))
-                        {
-                            return None;
-                        }
-                        records = writer.records_after(id, &source, log, after).await.ok()?;
-                    } else {
-                        writer.permit(id, &source).await.ok()?;
-                    }
-                    Some(records.next())
-                };
-                let record = tokio::select! {
-                    ()=server.cancellation.cancelled()=>return None,
-                    result=tokio::time::timeout_at(deadline,next)=>result.ok()??,
-                };
-                if let Some(r) = record {
-                    let seq = after + 1;
-                    let msg = Event::default()
-                        .id(seq.to_string())
-                        .json_data(AgentEvent::project(seq, &r).ok()?)
-                        .ok()?;
-                    return Some((
-                        Ok::<_, Infallible>(msg),
-                        (seq, records, server, principal, owner, name, source),
-                    ));
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        },
-    );
-    let response = Sse::new(stream)
-        .keep_alive(Default::default())
-        .into_response();
-    Ok(super::super::read_admission::retain(response, admission))
 }

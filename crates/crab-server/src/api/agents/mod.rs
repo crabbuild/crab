@@ -29,6 +29,8 @@ mod attachment;
 mod capture;
 mod conversation;
 mod disclosure;
+mod events;
+pub(crate) use events::EventSignals;
 mod gateway;
 mod payload;
 mod preview;
@@ -89,7 +91,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         )
         .route(
             "/api/repos/{owner}/{name}/agents/sessions/{id}/events",
-            get(conversation::events),
+            get(events::read),
         )
         .route(
             "/api/repos/{owner}/{name}/agents/sessions/{id}/changes",
@@ -202,13 +204,18 @@ impl<'a> Writer<'a> {
     }
 
     async fn control(&self, session: Uuid, change: queue::Control) -> Result<bool> {
+        let revoke = matches!(change, queue::Control::Revoke | queue::Control::AdminRevoke);
         let input = (self.access(session), change);
-        app::command_output(
+        let accepted = app::command_output(
             self.cell
                 .client
                 .command::<queue::Control>(self.repo.id, app::mutation_identity()?, input)
                 .await,
-        )
+        )?;
+        if revoke && accepted {
+            self.server.agent_events.notify(self.key(session));
+        }
+        Ok(accepted)
     }
 
     async fn issue(&self, number: u64) -> Result<IssueRecord> {
