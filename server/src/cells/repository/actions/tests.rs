@@ -2541,7 +2541,7 @@ async fn a_publication_that_keeps_the_workflows_needs_no_look_at_its_commit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_session_retry_preserves_action_and_transfer_deadlines() {
+async fn agent_session_retry_preserves_action_sql_and_transfer_deadlines() {
     exercise(Case::AgentSession).await;
 }
 

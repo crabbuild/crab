@@ -1,6 +1,7 @@
 use super::*;
 use crate::cells::{
-    directory::IdentityKey, repository::issues::transfer::recovery::schedule_test_transfer,
+    directory::IdentityKey,
+    repository::{iceberg_wakes, issues::transfer::recovery::schedule_test_transfer},
 };
 
 pub(in crate::cells::repository) fn exercise(
@@ -35,6 +36,8 @@ pub(in crate::cells::repository) fn exercise(
     Prepare::execute(ctx, PrepareLifecycleInput { version: 0 })?;
     assert_eq!(GetState::execute(ctx, ())?, LifecycleStatus::Ready);
     let now = ctx.now_ms();
+    let sql = Uuid::now_v7();
+    iceberg_wakes::update(ctx, sql, Some(now + 20_000))?;
     schedule_test_transfer(ctx, Some(10_000))?;
     let MutationResult::Success(Admission::Accepted(key)) = Admit::execute(ctx, ask.clone())?
     else {
@@ -47,9 +50,13 @@ pub(in crate::cells::repository) fn exercise(
     assert_eq!(ctx.alarm_deadline()?, Some(now + 15_000));
     ctx.delete_document(action)?;
     schedule(ctx)?;
+    assert_eq!(ctx.alarm_deadline()?, Some(now + 20_000));
+    ctx.wait(20_000);
+    assert_eq!(iceberg_wakes::take_due(ctx)?, [sql]);
+    iceberg_wakes::update(ctx, sql, None)?;
     assert_eq!(ctx.alarm_deadline()?, Some(now + RETRY_MS));
 
-    ctx.wait(RETRY_MS);
+    ctx.wait(RETRY_MS - 20_000);
     let (_, second) = due(ctx)?.unwrap();
     acknowledge(ctx, key, first)?;
     let input = outbox(key.session);

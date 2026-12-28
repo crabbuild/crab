@@ -104,8 +104,8 @@ atomically. Lost replies reuse the original intent. A different actor,
 payload, commit or conflicting confirmed transaction cannot replace it.
 A pending capture remains charged until confirmed.
 
-The single Repository alarm selects the earliest issue-transfer, Actions
-or Agent deadline. Each wake rotates the first domain and gives each one
+The single Repository alarm selects the earliest issue-transfer, Actions,
+SQL or Agent deadline. Each wake rotates the first domain and gives each one
 a bounded turn. Each delivery writes a retry
 before contacting another Cell. An identical start can recover a lost
 reply without replacing the original plan or resetting its deadlines.
@@ -892,7 +892,8 @@ deletion receipt. Retry a deleting run by its original ID to reconcile
 the Capsule plan.
 
 Terminal delivery writes an ordered expiry key in the Repository. The
-shared alarm picks the earliest transfer, delivery or source deadline.
+shared alarm compares that deadline with pending Actions deliveries,
+issue transfers, SQL and Agent work.
 It rearms one due cleanup for an hour later before sending its run key
 to the server's bounded channel. A single worker starts after repository
 verification, rechecks the current owner and runs the same publication
