@@ -21,6 +21,7 @@ import {
   type FileMethod,
   type FileRequest,
   type FileResult,
+  type ProjectEdit,
   type ProjectRequest,
   type UploadIntent,
   type UploadManifest,
@@ -59,6 +60,7 @@ async function prepareUpload(
   signal: AbortSignal,
   current: () => boolean,
   progress: (message: string) => void,
+  generated?: ProjectEdit,
   original?: UploadIntent,
 ) {
   progress("Checking file contents…");
@@ -75,7 +77,10 @@ async function prepareUpload(
     },
   );
   if (!current()) return;
-  const large = lfsPaths(files);
+  const large = lfsPaths(
+    files,
+    new TextEncoder().encode(generated?.content).length,
+  );
   const rows = [];
   const objects = new Map<string, File>();
   const manifest: UploadManifest[] = [];
@@ -98,6 +103,7 @@ async function prepareUpload(
     }
     manifest.push(entry);
   }
+  if (generated) rows.push(generated);
   const prepared = JSON.stringify({ ...body, files: rows });
   const wire_sha256 = await hashFile(
     new File([prepared], "file-command.json"),
@@ -133,6 +139,7 @@ interface Commands {
     body: Omit<FileMetadata, "request_id">,
     files: (SelectedFile & { path_hex: string })[],
     current: () => boolean,
+    generated?: ProjectEdit & { content: string },
   ) => Promise<FileResult | undefined>;
   project: (
     repo: Repository,
@@ -377,6 +384,7 @@ export function FileCommandsProvider({
               signal,
               current,
               setProgress,
+              intent.generated,
               intent,
             );
             if (upload)
@@ -427,7 +435,7 @@ export function FileCommandsProvider({
             return send(intent, JSON.stringify(intent.body), current);
           });
         },
-        upload: (repo, body, files, ownerCurrent) => {
+        upload: (repo, body, files, ownerCurrent, generated) => {
           if (!available() || !account || !ownerCurrent())
             return Promise.resolve(undefined);
           return run(async (signal, current) => {
@@ -439,6 +447,7 @@ export function FileCommandsProvider({
               signal,
               active,
               setProgress,
+              generated,
             );
             if (!upload || !active()) return;
             const intent: UploadIntent = {
@@ -447,6 +456,7 @@ export function FileCommandsProvider({
               kind: "upload",
               body: request,
               files: upload.manifest,
+              generated,
               wire_sha256: upload.wire_sha256,
             };
             remember(intent);

@@ -178,6 +178,9 @@ edit, a pull request preview and a release tag. The test checks that editing a l
 preserves the image path, conversation and 64-bit identifier.
 A third repository checks all eleven Viewer routes, anonymous download
 denial and named class labels across two compressed CSV files.
+In another private repository, Chromium publishes two JSONL splits with
+the creation wizard and checks both in Data Studio. The stock Python client
+streams both splits from the resulting commit.
 Chromium compares the train and test row counts on the pushed dataset.
 It combines language, license and format filters, reloads the list view,
 checks the typed dataset’s pinned field links

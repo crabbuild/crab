@@ -293,6 +293,50 @@ try {
     response.request().postDataJSON().expected_head,
   );
   assert(release.body.includes(release.target_oid));
+
+  // Publish through the same UI a writer uses. The stock Python client reads
+  // both splits from this private repository after Chromium exits.
+  await page.goto("/alice/published/datasets/main");
+  await page.getByRole("button", { name: "Create dataset" }).click();
+  const wizard = page.getByRole("dialog", { name: "Create dataset" });
+  await wizard.getByLabel("Dataset title").fill("Wizard qualification");
+  await wizard.getByRole("button", { name: "Choose data" }).click();
+  await wizard.getByLabel("Choose files to upload").setInputFiles(
+    ["train", "test"].map((split) => ({
+      name: split + ".jsonl",
+      mimeType: "application/x-ndjson",
+      buffer: Buffer.from(JSON.stringify({ text: "wizard " + split }) + "\n"),
+    })),
+  );
+  await wizard.getByRole("button", { name: "Review dataset" }).click();
+  await wizard.getByText(/Update README.md/).click();
+  await expect(wizard.locator("pre")).toContainText("# Original documentation");
+  await wizard
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const openDataset = page.getByRole("link", {
+    name: "Open dataset",
+    exact: true,
+  });
+  await expect(openDataset).toHaveAttribute(
+    "href",
+    /\/datasets\/[a-f0-9]{40}/,
+    { timeout: 45000 },
+  );
+  await openDataset.click();
+  for (const split of ["train", "test"]) {
+    if (split === "test") {
+      await select.click();
+      await page.getByRole("option", { name: split, exact: true }).click();
+    }
+    const cell = studio.getByRole("cell", {
+      name: "wizard " + split,
+      exact: true,
+    });
+    await expect(prepare.or(cell)).toBeVisible({ timeout: 45000 });
+    if (await prepare.isVisible()) await prepare.click();
+    await expect(cell).toBeVisible({ timeout: 45000 });
+  }
 } finally {
   await browser.close();
 }

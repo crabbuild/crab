@@ -78,6 +78,12 @@ function FileCommandRecovery({ repositories }: { repositories: Repository[] }) {
                   will be sent. Names, paths, sizes, content hashes and original
                   request bytes must match before any upload is sent.
                 </p>
+                {intent.generated && (
+                  <p>
+                    The generated README.md is saved with this command. Reselect
+                    only the original data files.
+                  </p>
+                )}
                 <ul className="max-h-64 overflow-auto wrap-anywhere">
                   {intent.files.map((f) => (
                     <li key={f.path_hex}>
