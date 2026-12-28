@@ -133,27 +133,10 @@ pub(super) fn decode_layer(
     {
         return corrupt_at(path, "layer content identity mismatch");
     }
-    let mut names = Vec::new();
-    if let Some(root) = &reference.pages.names {
-        let rows = audit.scan(bytes, root, Kind::Names, path)?;
-        let mut ordered = BTreeMap::new();
-        for (key, value) in rows {
-            let (ordinal, name) = decode_name(&key, &value, path)?;
-            if ordered.insert(ordinal, Arc::<[u8]>::from(name)).is_some() {
-                return corrupt_at(path, "duplicate component ordinal");
-            }
-        }
-        for (index, (ordinal, name)) in ordered.into_iter().enumerate() {
-            if ordinal as usize != index
-                || names
-                    .last()
-                    .is_some_and(|previous: &Arc<[u8]>| previous.as_ref() >= name.as_ref())
-            {
-                return corrupt_at(path, "component ordinals are incomplete or unordered");
-            }
-            names.push(name);
-        }
-    }
+    let names = match &reference.pages.names {
+        Some(root) => decode_names(audit.scan(bytes, root, Kind::Names, path)?, path)?,
+        None => Vec::new(),
+    };
     let records = audit
         .scan(bytes, &reference.pages.records, Kind::Records, path)?
         .into_iter()
@@ -166,17 +149,9 @@ pub(super) fn decode_layer(
         let mut entries = BTreeMap::new();
         if let Some(root) = children {
             for (key, value) in audit.scan(bytes, &root, Kind::Children, path)? {
-                let ordinal = u32::from_be_bytes(
-                    key.as_slice()
-                        .try_into()
-                        .map_err(|_| corruption("invalid component key"))?,
-                ) as usize;
-                let name = names
-                    .get(ordinal)
-                    .ok_or_else(|| corruption("component ordinal is out of bounds"))?;
+                let (ordinal, name, child) = decode_named_child(&key, &value, &names, path)?;
                 used[ordinal] = true;
-                let child = decode_child(&value, path)?;
-                entries.insert(Arc::clone(name), child);
+                entries.insert(name, child);
             }
         }
         nodes.push(PathStateNode {
@@ -264,6 +239,44 @@ pub(super) fn decode_name<'a>(key: &[u8], bytes: &'a [u8], path: &str) -> Result
         return corrupt_at(path, "component identity mismatch");
     }
     Ok((ordinal, name))
+}
+
+/// Order the rows of a component directory by the ordinals that child maps use.
+#[cfg(any(feature = "storage", test))]
+pub(super) fn decode_names(rows: paged::Rows, path: &str) -> Result<Vec<Arc<[u8]>>> {
+    let mut ordered = BTreeMap::new();
+    for (key, value) in rows {
+        let (ordinal, name) = decode_name(&key, &value, path)?;
+        if ordered.insert(ordinal, Arc::<[u8]>::from(name)).is_some() {
+            return corrupt_at(path, "duplicate component ordinal");
+        }
+    }
+    let mut names = Vec::<Arc<[u8]>>::with_capacity(ordered.len());
+    for (index, (ordinal, name)) in ordered.into_iter().enumerate() {
+        if ordinal as usize != index || names.last().is_some_and(|previous| *previous >= name) {
+            return corrupt_at(path, "component ordinals are incomplete or unordered");
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// Decode one row of a child map with the component that its key names.
+#[cfg(any(feature = "storage", test))]
+pub(super) fn decode_named_child(
+    key: &[u8],
+    bytes: &[u8],
+    names: &[Arc<[u8]>],
+    path: &str,
+) -> Result<(usize, Arc<[u8]>, PathStateNodeRef)> {
+    let ordinal = u32::from_be_bytes(
+        key.try_into()
+            .map_err(|_| corruption("invalid component key"))?,
+    ) as usize;
+    let name = names
+        .get(ordinal)
+        .ok_or_else(|| corruption("component ordinal is out of bounds"))?;
+    Ok((ordinal, Arc::clone(name), decode_child(bytes, path)?))
 }
 
 #[cfg(any(feature = "storage", test))]

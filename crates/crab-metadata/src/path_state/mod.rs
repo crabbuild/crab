@@ -14,6 +14,8 @@ mod codec;
 use crate::pages as paged;
 #[cfg(feature = "storage")]
 mod reader;
+#[cfg(feature = "storage")]
+mod resume;
 pub use crate::PageRef;
 
 /// Bounded page roots committed by an immutable layer descriptor.
@@ -35,8 +37,9 @@ use codec::decode_layer;
 use codec::encode_layer;
 #[cfg(feature = "storage")]
 pub use storage::{
-    load_path_state, load_path_state_checkpoint, load_path_state_checkpoint_record,
-    load_path_state_descriptor, publish_path_state_checkpoint, upload_path_state,
+    load_path_state, load_path_state_checkpoint_record, load_path_state_descriptor,
+    open_path_state, open_path_state_checkpoint, publish_path_state_checkpoint, upload_path_state,
+    verify_path_state,
 };
 
 // Whole-layer predecessors are unreleased derived data. Rebuild them before
@@ -168,11 +171,56 @@ pub struct PathStateCheckpoint {
     pub descriptor_hash: String,
 }
 
-/// Complete validated persistent path-state index.
+/// Validated persistent path-state index, as far as this process has read it.
+///
+/// A loaded index holds every layer. An opened one holds its descriptor, and
+/// what `PathStateBuild::read_stored` added for the next append.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathStateIndex {
     descriptor: PathStateDescriptor,
-    layers: Vec<PathStateLayer>,
+    layers: Vec<LayerState>,
+    /// Commits in the graph whose order the descriptor's digest pins.
+    graph_commits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LayerState {
+    Whole(PathStateLayer),
+    #[cfg(feature = "storage")]
+    Stored(StoredLayer),
+}
+
+/// Parts of a stored layer by their index in it.
+#[cfg(feature = "storage")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StoredLayer {
+    /// Every component name in stored order, once a node needed them.
+    names: Vec<Arc<[u8]>>,
+    records: BTreeMap<u32, PathStateRecord>,
+    nodes: BTreeMap<u32, PathStateNode>,
+}
+
+impl LayerState {
+    #[cfg(feature = "storage")]
+    fn is_stored(&self) -> bool {
+        matches!(self, Self::Stored(_))
+    }
+
+    fn record(&self, index: u32) -> Option<&PathStateRecord> {
+        match self {
+            Self::Whole(layer) => layer.records.get(index as usize),
+            #[cfg(feature = "storage")]
+            Self::Stored(layer) => layer.records.get(&index),
+        }
+    }
+
+    fn node(&self, index: u32) -> Option<&PathStateNode> {
+        match self {
+            Self::Whole(layer) => layer.nodes.get(index as usize),
+            #[cfg(feature = "storage")]
+            Self::Stored(layer) => layer.nodes.get(&index),
+        }
+    }
 }
 
 /// One encoded immutable layer.
@@ -212,31 +260,9 @@ impl PathStateIndex {
         &self.descriptor
     }
 
-    /// Return the validated immutable layers.
-    #[must_use]
-    pub fn layers(&self) -> &[PathStateLayer] {
-        &self.layers
-    }
-
-    /// Validate decoded layers against one exact positional commit graph.
-    pub fn new(
-        descriptor: PathStateDescriptor,
-        layers: Vec<PathStateLayer>,
-        graph: &SplitCommitGraph,
-    ) -> Result<Self> {
-        if descriptor.commit_count != graph.descriptor.commit_count {
-            return corrupt("path-state descriptor is not complete");
-        }
-        Self::new_prefix(descriptor, layers, graph)
-    }
-
-    /// Validate a construction checkpoint against a commit-graph prefix.
-    pub fn new_prefix(
-        descriptor: PathStateDescriptor,
-        layers: Vec<PathStateLayer>,
-        graph: &SplitCommitGraph,
-    ) -> Result<Self> {
-        validate_descriptor(&descriptor, &layers)?;
+    /// Bind a validated descriptor to its commit graph before reading any layer.
+    #[cfg(feature = "storage")]
+    fn open(descriptor: PathStateDescriptor, graph: &SplitCommitGraph) -> Result<Self> {
         if descriptor.generation != graph.descriptor.generation
             || descriptor.pack_index_hash != graph.descriptor.pack_index_hash
             || descriptor.git_validation_digest != graph.descriptor.git_validation_digest
@@ -245,33 +271,18 @@ impl PathStateIndex {
         {
             return corrupt("path-state descriptor does not match its commit graph");
         }
-        let index = Self { descriptor, layers };
-        for ordinal in 0..index.descriptor.commit_count {
-            let record = index
-                .record(ordinal)
-                .ok_or_else(|| corruption("path-state record is missing"))?;
-            let commit = graph
-                .record(ordinal)
-                .ok_or_else(|| corruption("commit graph record is missing"))?;
-            if record.oid != commit.oid || record.first_parent != commit.parents.first().copied() {
-                return corrupt("path-state record does not match its commit ordinal");
-            }
-        }
-        Ok(index)
+        Ok(Self {
+            layers: vec![LayerState::Stored(StoredLayer::default()); descriptor.layers.len()],
+            descriptor,
+            graph_commits: graph.descriptor.commit_count,
+        })
     }
 
-    /// Return one positional record.
+    /// Return one positional record that this index holds.
     #[must_use]
     pub fn record(&self, ordinal: u32) -> Option<&PathStateRecord> {
-        let layer_index = self
-            .descriptor
-            .layers
-            .partition_point(|layer| layer.base_ordinal <= ordinal)
-            .checked_sub(1)?;
-        let reference = &self.descriptor.layers[layer_index];
-        self.layers[layer_index]
-            .records
-            .get(ordinal.checked_sub(reference.base_ordinal)? as usize)
+        let layer = self.descriptor.layer_of(ordinal)?;
+        self.layers[layer].record(ordinal - self.descriptor.layers[layer].base_ordinal)
     }
 
     /// Resolve the exact last-change commit for each raw path at one commit.
@@ -329,10 +340,44 @@ impl PathStateIndex {
     }
 
     fn node(&self, reference: PathStateNodeRef) -> Result<&PathStateNode> {
-        self.layers
-            .get(reference.layer as usize)
-            .and_then(|layer| layer.nodes.get(reference.index as usize))
+        self.held_node(reference)
             .ok_or_else(|| corruption("path-state node reference is out of bounds"))
+    }
+
+    fn held_node(&self, reference: PathStateNodeRef) -> Option<&PathStateNode> {
+        self.layers
+            .get(reference.layer as usize)?
+            .node(reference.index)
+    }
+}
+
+impl PathStateDescriptor {
+    /// Position of the layer that holds one commit's record.
+    fn layer_of(&self, ordinal: u32) -> Option<usize> {
+        if ordinal >= self.commit_count {
+            return None;
+        }
+        self.layers
+            .partition_point(|layer| layer.base_ordinal <= ordinal)
+            .checked_sub(1)
+    }
+
+    /// Check that a stored reference names a node, written before its parent.
+    #[cfg(any(feature = "storage", test))]
+    fn validate_node(
+        &self,
+        node: PathStateNodeRef,
+        parent: Option<PathStateNodeRef>,
+    ) -> Result<()> {
+        if self
+            .layers
+            .get(node.layer as usize)
+            .is_none_or(|layer| node.index >= layer.node_count)
+            || parent.is_some_and(|parent| node >= parent)
+        {
+            return corrupt("path-state node reference is out of bounds or cyclic");
+        }
+        Ok(())
     }
 }
 
@@ -386,22 +431,15 @@ fn append_bound_path_state(
     if base_count > graph.descriptor.commit_count {
         return corrupt("path-state base exceeds the commit graph");
     }
+    // A graph only ever grows at its end, so the digest that bound the base to
+    // its own graph also proves that this graph starts with the same commits.
     if let Some(base) = &base
         && base.descriptor.commit_ordinal_digest != build.ordinal_digest
+        && graph
+            .prefix_digest(base.graph_commits)
+            .is_none_or(|digest| digest != base.descriptor.commit_ordinal_digest)
     {
-        for ordinal in 0..base_count {
-            let record = base
-                .record(ordinal)
-                .ok_or_else(|| corruption("path-state base record is missing"))?;
-            let graph_record = graph
-                .record(ordinal)
-                .ok_or_else(|| corruption("path-state base commit is missing"))?;
-            if record.oid != graph_record.oid
-                || record.first_parent != graph_record.parents.first().copied()
-            {
-                return corrupt("path-state base does not match the commit graph prefix");
-            }
-        }
+        return corrupt("path-state base does not match the commit graph prefix");
     }
 
     let mut by_oid = BTreeMap::new();
@@ -439,11 +477,11 @@ fn append_bound_path_state(
             return corrupt("path-state input first parent does not match the graph");
         }
 
-        let parent_root = first_parent
-            .and_then(|parent| record_from_parts(base.as_ref(), &records, base_count, parent))
-            .map(|record| record.root);
-        let mut root = match parent_root {
-            Some(root) => {
+        let mut root = match first_parent {
+            Some(parent) => {
+                let root = record_from_parts(base.as_ref(), &records, base_count, parent)
+                    .ok_or_else(|| unread("record"))?
+                    .root;
                 WorkingNode::from_node(node_from_parts(base.as_ref(), &nodes, layer_ordinal, root)?)
             }
             None => WorkingNode::default(),
@@ -484,28 +522,9 @@ fn append_bound_path_state(
             records,
             nodes,
         };
-        let mut first = layers.len();
-        let mut commits = layer.records.len();
-        // Carry a suffix of similar sizes. References into earlier layers stay
-        // stable, so small appends never rewrite a much larger historical layer.
-        while let Some(start) = first.checked_sub(COMPACTION_FAN_IN - 1) {
-            if layers[start..first]
-                .iter()
-                .any(|previous| previous.records.len().ilog2() > commits.ilog2())
-            {
-                break;
-            }
-            commits += layers[start..first]
-                .iter()
-                .map(|previous| previous.records.len())
-                .sum::<usize>();
-            first = start;
-        }
-        first = first.min(MAX_LAYERS_BEFORE_COMPACTION - 1);
+        let first = compaction_start(&references, target_count - base_count);
         if first < layers.len() {
-            layers.push(layer);
-            layer = compact_layers(&layers, first)?;
-            layers.truncate(first);
+            layer = compact_layers(layers.split_off(first), layer, first)?;
             references.truncate(first);
         }
         let encoded = encode_layer(&layer)?;
@@ -524,7 +543,7 @@ fn append_bound_path_state(
         };
         references.push(reference.clone());
         objects.push(PathStateLayerObject { reference, bytes });
-        layers.push(layer);
+        layers.push(LayerState::Whole(layer));
     }
     let descriptor = PathStateDescriptor {
         version: DESCRIPTOR_VERSION,
@@ -536,12 +555,14 @@ fn append_bound_path_state(
         layers: references,
     };
     validate_descriptor_shape(&descriptor)?;
-    // The base is immutable and was fully verified on construction/load. New
-    // records and trie references are built from checked inputs above; scanning
-    // every retained edge on each checkpoint makes construction quadratic.
+    // The base is immutable, and whatever it holds was verified when it was
+    // read or built. New records and trie references are built from checked
+    // inputs above; scanning every retained edge on each checkpoint makes
+    // construction quadratic.
     let index = PathStateIndex {
         descriptor: descriptor.clone(),
         layers,
+        graph_commits: graph.descriptor.commit_count,
     };
     let descriptor_bytes = serde_json::to_vec(&descriptor).map_err(|source| {
         MetadataError::Internal(format!("path-state descriptor encode: {source}"))
@@ -557,23 +578,67 @@ fn append_bound_path_state(
     })
 }
 
-fn compact_layers(layers: &[PathStateLayer], first: usize) -> Result<PathStateLayer> {
-    let mut remapped = layers[first..]
+/// First layer that an append of `added` commits merges into its own.
+///
+/// It carries a suffix of similar sizes. References into earlier layers stay
+/// stable, so small appends never rewrite a much larger historical layer.
+fn compaction_start(layers: &[PathStateLayerRef], added: u32) -> usize {
+    let mut first = layers.len();
+    let mut commits = added;
+    while let Some(start) = first.checked_sub(COMPACTION_FAN_IN - 1) {
+        let group = &layers[start..first];
+        if group
+            .iter()
+            .any(|previous| previous.commit_count.ilog2() > commits.ilog2())
+        {
+            break;
+        }
+        commits += group
+            .iter()
+            .map(|previous| previous.commit_count)
+            .sum::<u32>();
+        first = start;
+    }
+    first.min(MAX_LAYERS_BEFORE_COMPACTION - 1)
+}
+
+/// Merge the layers from position `first` on with the commits that follow them.
+fn compact_layers(
+    stored: Vec<LayerState>,
+    added: PathStateLayer,
+    first: usize,
+) -> Result<PathStateLayer> {
+    let mut layers = stored
+        .into_iter()
+        .map(|layer| match layer {
+            LayerState::Whole(layer) => Ok(layer),
+            #[cfg(feature = "storage")]
+            LayerState::Stored(_) => Err(unread("layer")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let base_ordinal = layers.first().unwrap_or(&added).base_ordinal;
+    layers.push(added);
+    let mut remapped = layers
         .iter()
         .map(|layer| vec![None; layer.nodes.len()])
         .collect::<Vec<_>>();
     let mut nodes = Vec::new();
     let mut records = Vec::new();
-    for layer in &layers[first..] {
+    for layer in &layers {
         for record in &layer.records {
             let mut record = record.clone();
-            record.root =
-                copy_compacted_node(record.root, layers, first as u32, &mut remapped, &mut nodes)?;
+            record.root = copy_compacted_node(
+                record.root,
+                &layers,
+                first as u32,
+                &mut remapped,
+                &mut nodes,
+            )?;
             records.push(record);
         }
     }
     Ok(PathStateLayer {
-        base_ordinal: layers[first].base_ordinal,
+        base_ordinal,
         records,
         nodes,
     })
@@ -592,7 +657,7 @@ fn copy_compacted_node(
     let slot = (source.layer - first) as usize;
     let index = source.index as usize;
     let node = layers
-        .get(source.layer as usize)
+        .get(slot)
         .and_then(|layer| layer.nodes.get(index))
         .ok_or_else(|| corruption("path-state compaction source node is missing"))?;
     if let Some(index) = remapped[slot][index] {
@@ -643,9 +708,8 @@ fn node_from_parts<'a>(
             .get(reference.index as usize)
             .ok_or_else(|| corruption("path-state current-layer node is missing"));
     }
-    base.and_then(|index| index.layers.get(reference.layer as usize))
-        .and_then(|layer| layer.nodes.get(reference.index as usize))
-        .ok_or_else(|| corruption("path-state base node is missing"))
+    base.and_then(|index| index.held_node(reference))
+        .ok_or_else(|| unread("node"))
 }
 
 #[derive(Debug, Default)]
@@ -830,60 +894,59 @@ fn validate_path(path: &[u8], allow_root: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_descriptor(descriptor: &PathStateDescriptor, layers: &[PathStateLayer]) -> Result<()> {
-    validate_descriptor_shape(descriptor)?;
-    if descriptor.layers.len() != layers.len() {
-        return corrupt("path-state descriptor layer count does not match loaded layers");
-    }
-    for (layer_ordinal, (reference, layer)) in descriptor.layers.iter().zip(layers).enumerate() {
-        if reference.base_ordinal != layer.base_ordinal
-            || reference.commit_count as usize != layer.records.len()
-            || reference.node_count as usize != layer.nodes.len()
-        {
-            return corrupt("path-state layer does not match its descriptor reference");
-        }
-        for record in &layer.records {
-            validate_node_ref(record.root, layer_ordinal, layers)?;
-            if record.author.len() > MAX_AUTHOR_BYTES || record.message.len() > MAX_MESSAGE_BYTES {
-                return corrupt("path-state record exceeds its summary limits");
-            }
-        }
-        for (node_index, node) in layer.nodes.iter().enumerate() {
-            if node
-                .value
-                .into_iter()
-                .chain(node.reset)
-                .any(|value| value >= descriptor.commit_count)
-                || node.children.len() > MAX_CHILDREN_PER_NODE
-            {
-                return corrupt("path-state node exceeds its limits");
-            }
-            for (name, child) in &node.children {
-                if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
-                    return corrupt("path-state node has an invalid child name");
-                }
-                validate_node_ref(*child, layer_ordinal, layers)?;
-                if child.layer == layer_ordinal as u32 && child.index as usize >= node_index {
-                    return corrupt("path-state node graph is not acyclic");
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_node_ref(
-    reference: PathStateNodeRef,
-    maximum_layer: usize,
-    layers: &[PathStateLayer],
+/// Check one decoded layer against its descriptor and the commits it covers.
+#[cfg(any(feature = "storage", test))]
+fn validate_layer(
+    descriptor: &PathStateDescriptor,
+    position: usize,
+    layer: &PathStateLayer,
+    graph: &SplitCommitGraph,
 ) -> Result<()> {
-    if reference.layer as usize > maximum_layer
-        || layers
-            .get(reference.layer as usize)
-            .and_then(|layer| layer.nodes.get(reference.index as usize))
-            .is_none()
+    let reference = descriptor
+        .layers
+        .get(position)
+        .ok_or_else(|| corruption("path-state layer is absent from its descriptor"))?;
+    if reference.base_ordinal != layer.base_ordinal
+        || reference.commit_count as usize != layer.records.len()
+        || reference.node_count as usize != layer.nodes.len()
     {
-        return corrupt("path-state node reference is out of bounds");
+        return corrupt("path-state layer does not match its descriptor reference");
+    }
+    for (ordinal, record) in (layer.base_ordinal..).zip(&layer.records) {
+        let commit = graph
+            .record(ordinal)
+            .ok_or_else(|| corruption("commit graph record is missing"))?;
+        if record.oid != commit.oid || record.first_parent != commit.parents.first().copied() {
+            return corrupt("path-state record does not match its commit ordinal");
+        }
+        descriptor.validate_node(record.root, None)?;
+        if record.root.layer as usize > position {
+            return corrupt("path-state record root points to a future layer");
+        }
+        if record.author.len() > MAX_AUTHOR_BYTES || record.message.len() > MAX_MESSAGE_BYTES {
+            return corrupt("path-state record exceeds its summary limits");
+        }
+    }
+    for (index, node) in (0..).zip(&layer.nodes) {
+        if node
+            .value
+            .into_iter()
+            .chain(node.reset)
+            .any(|value| value >= descriptor.commit_count)
+            || node.children.len() > MAX_CHILDREN_PER_NODE
+        {
+            return corrupt("path-state node exceeds its limits");
+        }
+        let parent = PathStateNodeRef {
+            layer: position as u32,
+            index,
+        };
+        for (name, child) in &node.children {
+            if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
+                return corrupt("path-state node has an invalid child name");
+            }
+            descriptor.validate_node(*child, Some(parent))?;
+        }
     }
     Ok(())
 }
@@ -973,6 +1036,14 @@ fn corruption(reason: &str) -> MetadataError {
 
 fn corrupt<T>(reason: &str) -> Result<T> {
     Err(corruption(reason))
+}
+
+// Only `PathStateBuild::read_stored` knows what an append visits, so a missing
+// part means that a caller skipped it. That is no reason to rebuild the index.
+fn unread(part: &str) -> MetadataError {
+    MetadataError::Internal(format!(
+        "path-state append needs a stored {part} that was not read"
+    ))
 }
 
 #[cfg(any(feature = "storage", test))]

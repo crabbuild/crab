@@ -123,6 +123,20 @@ capsule graph reader.
 Its carry rule caps the layer directory at 32 entries even for decreasing
 append batch sizes; internal page directories remain bounded.
 
+### Continue a stored graph
+
+An append writes the same bytes whichever way the graph before it was read.
+
+| Function | Proves | Use it to |
+| --- | --- | --- |
+| `load_split_commit_graph` | Every page, the physical coverage and that all ancestor sets follow from the commits | Read, check or repair a graph |
+| `open_split_commit_graph` | The hash of every layer, all commits and the positional digest | Append to a graph that an earlier pass stored |
+
+The append to an opened graph builds the ancestor sets of the new commits only.
+It decodes the stored pages that these sets refer to and fails if a set is
+missing. A merge takes over the stored rows of the layers that it replaces.
+So a small push no longer pays for the sets of the whole history.
+
 ### Read graph layers
 
 `CommitGraphReader` loads only the descriptor and dependency ranges, preserves duplicate query
@@ -182,15 +196,29 @@ authenticated directories. Raw components are stored once per layer, with
 checked component ordinals on edges.
 
 `PathStateReader` fetches only the pages required by a point/batch query.
-Maintenance loads complete layers instead, which verifies their hashes and
+`load_path_state` reads complete layers instead, which verifies their hashes and
 physical page coverage.
+
+### Append without loading every layer
+
+`open_path_state` reads the descriptor and keeps all layers in the store.
+`PathStateBuild::read_stored` then prepares one append.
+
+1. It follows the changed paths through the stored nodes and reads their pages.
+   Each page proves its hash.
+2. It reads a layer whole if the append merges that layer.
+3. `append` builds the same layers as after a complete load. It fails if a part
+   that it needs was not read.
+
+`verify_path_state` proves the layers of an opened index, one at a time.
+[Captured browse indexes](../../crab-write/docs/maintenance.md#continue-from-the-last-pass)
+tells which passes do that.
 
 Checkpoint construction carries similarly sized layers and keeps older layer
 references stable during smaller compactions.
 
-No release tag contains a path-state format; maintenance rebuilds
-unshipped derived indexes rather than
-reading retired versions.
+`v2.0.0-alpha.2` and later releases write this format. Maintenance rebuilds an
+index that it cannot read instead of converting it.
 
 Validated index descriptors/layers expose only immutable
 accessors, so checkpoint append reuses the verified prefix instead of rescanning

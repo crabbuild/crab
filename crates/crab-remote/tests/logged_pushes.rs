@@ -18,12 +18,19 @@ use crab_git::{
     incoming_pack::{ReceiveLimits, ScratchSpace},
     receive_plan::{GraphLimits, RefPolicy, RefUpdate},
 };
-use crab_metadata::capsule_protocol::{MAX_CAPSULES_PER_RUN, VisibilityReconciliation};
+use crab_metadata::{
+    capsule_protocol::{
+        BrowseIndexes, MAX_CAPSULES_PER_RUN, VisibilityReconciliation, load_retained_browse_indexes,
+    },
+    path_state::{PathStateIndex, load_path_state},
+    split_commit_graph::{SplitCommitGraph, load_split_commit_graph},
+};
 use crab_read::{
     FetchNegotiation, FetchSelection,
     capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
 };
 use crab_remote::{
+    browse_indexes,
     checkpoint::{Publisher, maintain_capsule_repository_observed},
     prepare::BranchHistory,
 };
@@ -34,6 +41,7 @@ use crab_remote_git::{
 use crab_storage::{
     PendingObjects, StorageObservation, StorageObserver, StorageOperation, Store, StoreLayout,
     VerifiedReadCache,
+    test_support::{CountingObjectStore, ObjectReadKind},
 };
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, LoggedPublication, install_logged};
 use futures_util::FutureExt;
@@ -419,21 +427,29 @@ impl Session {
     }
 }
 
-async fn repository(
-    layout: &StoreLayout<Store>,
-    runtime: &Arc<RemoteGitRuntime>,
-    view: &CapsuleRepositoryView,
-) -> RemoteGitRepository {
+fn identity() -> RepositoryIdentity {
+    RepositoryIdentity::new("memory", "push-cost", 1).unwrap()
+}
+
+fn options() -> RepositoryOptions {
     let limits = OperationLimits {
         max_logical_objects: 100_000_000,
         max_storage_requests: 1_000_000,
         ..OperationLimits::default()
     };
+    RepositoryOptions::new(ObjectLimits::default(), limits).unwrap()
+}
+
+async fn repository(
+    layout: &StoreLayout<Store>,
+    runtime: &Arc<RemoteGitRuntime>,
+    view: &CapsuleRepositoryView,
+) -> RemoteGitRepository {
     view.git_repository_from_store(
         layout.clone(),
-        RepositoryIdentity::new("memory", "push-cost", 1).unwrap(),
+        identity(),
         Arc::clone(runtime),
-        RepositoryOptions::new(ObjectLimits::default(), limits).unwrap(),
+        options(),
         LIMIT,
         &CancellationToken::new(),
         None,
@@ -2003,6 +2019,222 @@ async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
     }
     runtime.shutdown().await;
     session.runtime.shutdown().await;
+}
+
+/// A repository whose browse indexes follow its pushes, as in the server's background.
+struct Browsed {
+    directory: tempfile::TempDir,
+    objects: Arc<CountingObjectStore>,
+    session: Session,
+    commits: Vec<ObjectId>,
+    tip: Option<ObjectId>,
+}
+
+impl Browsed {
+    /// Write a history without pushing any of it.
+    async fn new(files: usize, commits: usize) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, commits) = history(directory.path(), files, 1, commits);
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        let objects = Arc::new(CountingObjectStore::new(objects));
+        Self {
+            directory,
+            session: Session::new(Store::new(objects.clone())).await,
+            objects,
+            commits,
+            tip: None,
+        }
+    }
+
+    /// Move the default branch to one of the commits, at the origin too.
+    async fn push(&mut self, position: usize) {
+        let new = Some(self.commits[position]);
+        let update = RefUpdate {
+            name: MAIN.to_owned(),
+            old: self.tip,
+            new,
+        };
+        let directory = self.directory.path();
+        self.session.push(directory, vec![update]).await;
+        self.session.install().await;
+        self.tip = new;
+    }
+
+    async fn try_index(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<BrowseIndexes>, browse_indexes::Error> {
+        // Nothing that an earlier pass read helps this one.
+        let runtime = Arc::new(RemoteGitRuntime::default());
+        let layout = &self.session.layout;
+        let (identity, runs) = (identity(), Arc::clone(&runtime));
+        let built = browse_indexes::ensure(layout, &identity, runs, options(), LIMIT, None, cancel);
+        let built = built.await;
+        runtime.shutdown().await;
+        built
+    }
+
+    async fn index(&self) -> BrowseIndexes {
+        let built = self.try_index(&CancellationToken::new()).await;
+        built.unwrap().unwrap()
+    }
+
+    /// Read a complete index whole, which finds any damage in it.
+    async fn load(
+        &self,
+        indexes: &BrowseIndexes,
+    ) -> Result<(SplitCommitGraph, PathStateIndex), crab_metadata::error::MetadataError> {
+        let layout = &self.session.layout;
+        let store = layout.store();
+        let hash = indexes.commit_graph_hash();
+        let graph = load_split_commit_graph(store, layout, hash, LIMIT).await?;
+        let hash = indexes.path_state_hash().unwrap();
+        let paths = load_path_state(store, layout, hash, &graph, LIMIT).await?;
+        Ok((graph, paths))
+    }
+
+    /// Compare the last change of every path in a complete index with what Git tells.
+    async fn assert_attribution(&self, indexes: &BrowseIndexes) -> PathStateIndex {
+        let (graph, paths) = self.load(indexes).await.unwrap();
+        let tip = self.tip.unwrap();
+        let revision = tip.to_string();
+        let args = ["log", "--first-parent", "--no-renames", "--name-only"];
+        let args = [&args[..], &["--format=:%H", &revision]].concat();
+        let log = String::from_utf8(git(self.directory.path(), &args, b"")).unwrap();
+        let mut latest = BTreeMap::new();
+        let mut commit = "";
+        for line in log.lines().filter(|line| !line.is_empty()) {
+            if let Some(oid) = line.strip_prefix(':') {
+                commit = oid;
+                continue;
+            }
+            // A change of a file is one of its directories too.
+            let ends = line.match_indices('/').map(|(end, _)| end);
+            for end in ends.chain([line.len()]) {
+                latest.entry(&line[..end]).or_insert(commit);
+            }
+        }
+        let names = latest.keys().map(|path| path.as_bytes());
+        let names = names.collect::<Vec<_>>();
+        let start = tip.as_bytes().try_into().unwrap();
+        let found = paths.latest(&graph, start, &names).unwrap();
+        let found = found.iter().map(|commit| ObjectId::from(commit.oid));
+        let found = found.map(|commit| commit.to_string()).collect::<Vec<_>>();
+        assert_eq!(found, latest.into_values().collect::<Vec<_>>());
+        paths
+    }
+
+    /// Overwrite stored layers of an index with other bytes, or with too few.
+    async fn damage(&self, paths: &PathStateIndex, layers: std::ops::RangeTo<usize>, is_cut: bool) {
+        let layout = &self.session.layout;
+        for layer in &paths.descriptor().layers[layers] {
+            let path = layout.repo_path(&layer.path);
+            let length = if is_cut { layer.bytes / 2 } else { layer.bytes };
+            let bytes = bytes::Bytes::from(vec![0; length as usize]);
+            layout.store().put_overwrite(&path, bytes).await.unwrap();
+        }
+    }
+
+    async fn published_records(&self) -> usize {
+        let records = load_retained_browse_indexes(&self.session.layout).await;
+        records.unwrap().len()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_pass_after_a_small_push_reads_little_of_what_is_stored() {
+    // The last of these layers is long, because a pass reads a short one whole.
+    let mut browsed = Browsed::new(20_000, 1_056).await;
+    browsed.push(1_054).await;
+    browsed.session.checkpoint().await;
+    let first = browsed.index().await;
+    let paths = browsed.assert_attribution(&first).await;
+    let layers = &paths.descriptor().layers;
+    let stored: u64 = layers.iter().map(|layer| layer.bytes).sum();
+    let layout = browsed.session.layout.clone();
+    let layers = layers.iter().map(|layer| layout.repo_path(&layer.path));
+    let layers = layers.collect::<Vec<_>>();
+    browsed.push(1_055).await;
+    let records = browsed.published_records().await;
+    let directory = layout.repo_path("metadata/path-state/layers");
+    browsed.objects.meter_prefix(directory);
+    browsed.objects.reset();
+    let next = browsed.index().await;
+    let (requests, puts) = (browsed.objects.requests(), browsed.objects.put_requests());
+    let bytes = browsed.objects.metered_response_bytes();
+    let total = browsed.objects.response_bytes();
+    println!(
+        "{} reads of {total} bytes and {puts} writes; {bytes} of {stored} bytes of path state",
+        requests.len(),
+    );
+    for request in &requests {
+        println!("{:?} {}", request.kind, request.location);
+    }
+    let is_stored = |location: &str| layers.iter().any(|path| path.as_ref() == location);
+    let whole = requests.iter().filter(|request| {
+        request.kind == ObjectReadKind::Full && is_stored(request.location.as_ref())
+    });
+    assert_eq!(whole.count(), 0);
+    assert!(bytes * 10 < stored, "{bytes} of {stored} bytes");
+    // No reader needs a record without path state shortly before the complete one.
+    assert_eq!(browsed.published_records().await, records + 1);
+    browsed.assert_attribution(&next).await;
+    browsed.session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_pass_that_meets_damage_builds_its_index_anew() {
+    for is_cut in [false, true] {
+        let mut browsed = Browsed::new(4, 42).await;
+        browsed.push(40).await;
+        let first = browsed.index().await;
+        let paths = browsed.assert_attribution(&first).await;
+        let all = ..paths.descriptor().layers.len();
+        browsed.damage(&paths, all, is_cut).await;
+        browsed.push(41).await;
+        let next = browsed.index().await;
+        browsed.assert_attribution(&next).await;
+        browsed.session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_pass_without_a_push_repairs_damage_that_no_push_met() {
+    // The second push adds a commit, or removes all but a few.
+    for moved in [41, 5] {
+        let mut browsed = Browsed::new(4, 42).await;
+        browsed.push(40).await;
+        let first = browsed.index().await;
+        let paths = browsed.assert_attribution(&first).await;
+        browsed.damage(&paths, ..1, false).await;
+        browsed.push(moved).await;
+        // The last layer holds all that this push builds on.
+        let next = browsed.index().await;
+        assert!(browsed.load(&next).await.is_err());
+        let repaired = browsed.index().await;
+        browsed.assert_attribution(&repaired).await;
+        browsed.session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_during_the_first_index_build_continues_what_it_stored() {
+    let mut browsed = Browsed::new(4, 42).await;
+    browsed.push(40).await;
+    // This build ends after its first checkpoint, as when the server stops.
+    let stopped = CancellationToken::new();
+    let checkpoints = browsed.session.layout.repo_path("metadata/path-state/work");
+    browsed
+        .objects
+        .cancel_after_put(checkpoints, stopped.clone());
+    assert!(browsed.try_index(&stopped).await.is_err());
+    assert_eq!(browsed.published_records().await, 1);
+    browsed.push(41).await;
+    let indexes = browsed.index().await;
+    browsed.assert_attribution(&indexes).await;
+    // A build from the start would have published its graph first.
+    assert_eq!(browsed.published_records().await, 2);
+    browsed.session.runtime.shutdown().await;
 }
 
 /// Run with `FILES`, `BRANCHES` and `PUSHES` to change the repository.

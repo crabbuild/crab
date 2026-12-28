@@ -78,6 +78,11 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
   readiness. Generation maintenance has no live v1 manifest/journal path.
   Sources: `crates/crab-write/src/generation/browse.rs`,
   `crates/crab-remote/src/browse_indexes.rs`.
+- A browse build trusts stored indexes only as far as it read them. Changed refs
+  open them, and an append verifies the parts that it needs. Unchanged refs load
+  and verify them whole. Keep that pass complete, because no other one finds
+  damage that readers met. `WriteError::StoredIndex` asks for a build without the
+  last record. Source: `crates/crab-write/src/generation/browse.rs`.
 - Namespace changes need a fresh final-ref-set check under the namespace lease; individual ref locks do not prevent parent/child name conflicts.
   Source: `crates/crab-write/src/namespace.rs`.
 

@@ -50,6 +50,11 @@ Trace one path: `crates/crab-write/src/journal.rs` → `commit_ref_transaction` 
   Source: `crates/crab-metadata/src/capsule_protocol/captured_visibility.rs`.
 - Evidence can start from the closure of another ref's tip (`GitVisibilityEdit::borrowed_base`). It must then set `borrows`, because release v2.0.0-alpha.2 misreads such evidence and only refuses it for the unknown field. Readers that apply controls in order call `keep_bases` first, so the closure survives when that ref moves within the same capture, and `drop_bases` at the end. A base that no captured ref shows is an error, never an empty closure. The refs of one transaction can build on each other, so readers apply them in `evidence_order` and not by name.
   Source: `crates/crab-metadata/src/git_visibility/mod.rs`.
+- `open_split_commit_graph` and `open_path_state` prove only what they read. Append
+  to such an index, but never call it intact. An append must give the same bytes as
+  one to a completely loaded index, so test both ways against each other.
+  Sources: `crates/crab-metadata/src/split_commit_graph/mod.rs`,
+  `crates/crab-metadata/src/path_state/storage.rs`.
 - Remote index writers reject entries for unopened indexes before buffering either batch. A successful write is not durable until close.
   Source: `crates/crab-metadata/src/remote_index.rs`.
 - Shared lookup initialization must not serialize its first lookup. Both point

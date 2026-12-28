@@ -1048,6 +1048,7 @@ impl From<CapsuleRepositoryView> for CapsuleRefView {
 pub struct CapsuleRepositoryActivity {
     state_digest: String,
     capsule_count: u64,
+    frontier_bytes: u64,
     ref_count: u64,
 }
 
@@ -1062,6 +1063,12 @@ impl CapsuleRepositoryActivity {
     #[must_use]
     pub const fn capsule_count(&self) -> u64 {
         self.capsule_count
+    }
+
+    /// Return the physical bytes of all runs that the checkpoint does not hold.
+    #[must_use]
+    pub const fn frontier_bytes(&self) -> u64 {
+        self.frontier_bytes
     }
 
     /// Return the number of refs in the transaction-consistent view.
@@ -1466,7 +1473,8 @@ impl CapsuleRepositoryView {
 
     /// Construct complete physical lookup pages from the captured source inventory.
     ///
-    /// The caller holds generation/GC ownership and validates full readback before readiness.
+    /// The caller holds generation/GC ownership and publishes readiness only after the upload,
+    /// which proves the stored bytes.
     pub async fn build_object_index(
         &self,
         layout: &StoreLayout<Store>,
@@ -1480,7 +1488,8 @@ impl CapsuleRepositoryView {
 
     /// Construct physical lookup pages and return commit candidates in pack order.
     ///
-    /// The caller holds generation/GC ownership and validates full readback before readiness.
+    /// The caller holds generation/GC ownership and publishes readiness only after the upload,
+    /// which proves the stored bytes.
     pub async fn build_object_index_with_commits(
         &self,
         layout: &StoreLayout<Store>,
@@ -4737,6 +4746,11 @@ fn captured_activity(
     Ok(CapsuleRepositoryActivity {
         state_digest: state_digest(snapshot.record(), &visible.transactions),
         capsule_count: visible.capsule_count,
+        // No reader admits a sum that overflows, so an inexact one is enough.
+        frontier_bytes: visible
+            .pointers
+            .iter()
+            .fold(0, |total, pointer| total.saturating_add(pointer.size())),
         ref_count: u64::try_from(visible.refs.len())
             .map_err(|_| ReadError::internal("capsule ref count overflowed"))?,
     })

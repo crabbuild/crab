@@ -242,20 +242,28 @@ pub(super) fn graph_with_commits(count: u8) -> SplitCommitGraph {
 fn decode_write(write: &PathStateWrite, graph: &SplitCommitGraph) -> PathStateIndex {
     let descriptor: PathStateDescriptor =
         serde_json::from_slice(&write.descriptor_bytes).expect("descriptor");
+    validate_descriptor_shape(&descriptor).expect("descriptor shape");
     let layers = write
         .layers
         .iter()
-        .map(|layer| {
-            decode_layer(
-                &layer.bytes,
-                &layer.reference,
+        .enumerate()
+        .map(|(position, object)| {
+            let layer = decode_layer(
+                &object.bytes,
+                &object.reference,
                 "layer",
                 &mut crate::pages::PageAudit::new(u64::MAX),
             )
-            .expect("layer")
+            .expect("layer");
+            validate_layer(&descriptor, position, &layer, graph).expect("valid layer");
+            LayerState::Whole(layer)
         })
         .collect();
-    PathStateIndex::new(descriptor, layers, graph).expect("index")
+    PathStateIndex {
+        descriptor,
+        layers,
+        graph_commits: graph.descriptor.commit_count,
+    }
 }
 
 #[test]
@@ -383,7 +391,7 @@ fn checkpoint_append_and_compaction_preserve_all_historical_path_values() {
         base = Some(index);
     }
     let resumed = base.unwrap();
-    assert!(resumed.layers().len() < 40);
+    assert!(resumed.layers.len() < 40);
     for n in 1..=40 {
         let paths = [b"tree/\xff".as_slice(), b"tree/stable".as_slice()];
         assert_eq!(
@@ -499,9 +507,9 @@ async fn checkpoint_round_trip_resumes_a_verified_graph_prefix() {
     .await
     .expect("publish checkpoint");
 
-    let resumed = load_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
+    let resumed = open_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
         .await
-        .expect("load checkpoint")
+        .expect("open checkpoint")
         .expect("checkpoint exists");
 
     assert_eq!(resumed.descriptor.commit_count, 1);
@@ -575,7 +583,7 @@ async fn cached_checkpoint_version_cannot_overwrite_newer_progress() {
         .publish_checkpoint(&store, &layout, &hashes[1], 2, None)
         .await
         .unwrap();
-    let resumed = load_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
+    let resumed = open_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
         .await
         .unwrap()
         .unwrap();

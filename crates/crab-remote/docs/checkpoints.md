@@ -97,6 +97,15 @@ drop the entry of an object when its last ref moves on. A push can start while a
 branch shows an object, reuse it without packing it again, and commit after a
 checkpoint that saw it in no ref. The next checkpoint then needs that entry.
 
+## Decide whether anything is due
+
+A background pass reads the root and the ref heads, which name every pending
+run and its size. If too few runs and bytes wait for a checkpoint, the pass
+reads the checkpoint's footer and asks which packs it would merge.
+
+It opens the object lists of the checkpoint and the run controls only for work.
+So a pass without work costs the same however much the repository holds.
+
 ## Pin the published checkpoint
 
 Background owners then pin the published checkpoint and merge its packs without folding

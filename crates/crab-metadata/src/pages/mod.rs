@@ -1,4 +1,6 @@
 //! Authenticated bounded pages shared by immutable metadata indexes.
+use std::collections::btree_map::Entry;
+
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(feature = "storage", test))]
@@ -588,6 +590,61 @@ fn scan_pages(
         return corrupt_at(path, "tree row count mismatch");
     }
     Ok(rows)
+}
+
+/// Pages of one verified layer in memory, each decoded at its first use.
+pub(crate) struct HeldPages {
+    source: bytes::Bytes,
+    path: String,
+    decoded: std::collections::BTreeMap<u64, Page>,
+}
+
+impl HeldPages {
+    pub(crate) fn new(source: bytes::Bytes, path: String) -> Self {
+        Self {
+            source,
+            path,
+            decoded: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Return the value that the tree at `root` has for `key`.
+    pub(crate) fn find(
+        &mut self,
+        root: &PageRef,
+        kind: Kind,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let mut reference = root.clone();
+        loop {
+            let page = match self.decoded.entry(reference.offset) {
+                Entry::Occupied(page) => page.into_mut(),
+                Entry::Vacant(page) => {
+                    let bytes = page_bytes(&self.source, &reference, &self.path)?;
+                    let source_bytes = self.source.len() as u64;
+                    page.insert(decode(bytes, &reference, kind, source_bytes, &self.path)?)
+                }
+            };
+            match page {
+                Page::Leaf(rows) => {
+                    let found = rows.binary_search_by(|row| row.0.as_slice().cmp(key));
+                    return Ok(found.ok().map(|index| rows[index].1.clone()));
+                }
+                Page::Branch(children) => {
+                    let index = children.partition_point(|child| child.last.as_slice() < key);
+                    match children.get(index) {
+                        Some(child) if child.first.as_slice() <= key => reference = child.clone(),
+                        _ => return Ok(None),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return all rows of the tree at `root`.
+    pub(crate) fn rows(&self, root: &PageRef, kind: Kind) -> Result<Rows> {
+        scan_pages(&self.source, root, kind, &self.path, |_| Ok(()))
+    }
 }
 
 pub(crate) fn page_bytes<'a>(

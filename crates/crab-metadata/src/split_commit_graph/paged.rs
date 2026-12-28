@@ -56,31 +56,12 @@ pub(super) fn encode_layer(
     }
     let records = writer.tree(Kind::CommitRecords, records)?;
     let oids = writer.tree(Kind::CommitOids, oids.into_iter().collect())?;
-    let end = layer
-        .base_ordinal
-        .checked_add(layer.records.len() as u32)
-        .ok_or_else(|| crate::validation::corrupt_object("ancestry", "ordinal range overflows"))?;
-    let roots = ancestry
-        .roots
-        .get(layer.base_ordinal as usize..end as usize)
-        .ok_or_else(|| crate::validation::corrupt_object("ancestry", "layer roots are absent"))?;
-    let ancestry_roots = writer.tree(
-        Kind::CommitAncestryRoots,
-        roots
-            .iter()
-            .enumerate()
-            .map(|(index, root)| {
-                (
-                    (layer.base_ordinal + index as u32).to_be_bytes().to_vec(),
-                    root.encode(),
-                )
-            })
-            .collect(),
-    )?;
-    let ancestry_nodes = writer.tree(
-        Kind::CommitAncestryNodes,
-        ancestry.rows(layer.base_ordinal, layer.records.len() as u32)?,
-    )?;
+    let (roots, nodes) = ancestry.rows(layer.base_ordinal, layer.records.len() as u32)?;
+    if roots.len() != layer.records.len() {
+        return corrupt_at("ancestry", "layer roots are absent");
+    }
+    let ancestry_roots = writer.tree(Kind::CommitAncestryRoots, roots)?;
+    let ancestry_nodes = writer.tree(Kind::CommitAncestryNodes, nodes)?;
     Ok((
         writer.bytes,
         CommitGraphLayerPages {
@@ -160,6 +141,28 @@ pub(super) struct DecodedLayer {
     pub(super) nodes: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
+/// Decode the commits of a layer without its OID directory and ancestor sets.
+#[cfg(feature = "storage")]
+pub(super) fn decode_records(
+    bytes: &[u8],
+    reference: &CommitGraphLayerRef,
+    roots: &CommitGraphLayerPages,
+    path: &str,
+    audit: &mut pages::PageAudit,
+) -> Result<CommitGraphLayer> {
+    validate_roots(reference, roots, path)?;
+    let rows = audit.scan(bytes, &roots.records, Kind::CommitRecords, path)?;
+    // Coverage of a positional tree proves that its keys are exactly the ordinals.
+    let records = (reference.base_ordinal..)
+        .zip(rows)
+        .map(|(ordinal, (_, value))| record(&value, ordinal, path))
+        .collect::<Result<_>>()?;
+    Ok(CommitGraphLayer {
+        base_ordinal: reference.base_ordinal,
+        records,
+    })
+}
+
 #[cfg(feature = "storage")]
 pub(super) fn decode_layer(
     bytes: &[u8],
@@ -168,23 +171,15 @@ pub(super) fn decode_layer(
     path: &str,
     audit: &mut pages::PageAudit,
 ) -> Result<DecodedLayer> {
-    validate_roots(reference, roots, path)?;
-    let rows = audit.scan(bytes, &roots.records, Kind::CommitRecords, path)?;
+    let graph = decode_records(bytes, reference, roots, path, audit)?;
     let mut expected_oids = BTreeMap::new();
-    let mut records = Vec::with_capacity(rows.len());
-    for (key, value) in rows {
-        let ordinal =
-            u32::from_be_bytes(key.as_slice().try_into().map_err(|_| {
-                crate::validation::corrupt_object(path, "invalid graph ordinal key")
-            })?);
-        let record = record(&value, ordinal, path)?;
+    for (ordinal, record) in (graph.base_ordinal..).zip(&graph.records) {
         if expected_oids
             .insert(record.oid.to_vec(), ordinal.to_le_bytes().to_vec())
             .is_some()
         {
             return corrupt_at(path, "duplicate graph OID");
         }
-        records.push(record);
     }
     let actual_oids = audit.scan(bytes, &roots.oids, Kind::CommitOids, path)?;
     if actual_oids != expected_oids.into_iter().collect::<Vec<_>>() {
@@ -220,10 +215,7 @@ pub(super) fn decode_layer(
     }
     audit.finish_layer(bytes.len() as u64, path)?;
     Ok(DecodedLayer {
-        graph: CommitGraphLayer {
-            base_ordinal: reference.base_ordinal,
-            records,
-        },
+        graph,
         roots: ancestry_roots,
         nodes: ancestry_nodes,
     })

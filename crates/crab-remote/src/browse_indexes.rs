@@ -5,12 +5,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crab_metadata::capsule_protocol::{
-    self as protocol, BrowseIndexes, MAX_BROWSE_INDEXES_BYTES, load_first_page, load_root,
-    retain_browse_indexes, store_first_page,
+use crab_metadata::{
+    capsule_protocol::{
+        self as protocol, BrowseIndexes, MAX_BROWSE_INDEXES_BYTES, load_first_page, load_root,
+        retain_browse_indexes, store_first_page,
+    },
+    manifest_store::RepositorySnapshot,
 };
 use crab_read::capsule_protocol::{
-    CapsuleReadLimits, open_view_from_root_with_metadata, read_activity_from_root,
+    CapsuleReadLimits, CapsuleRepositoryView, open_git_view_from_root,
+    open_view_from_root_with_metadata, read_activity_from_root,
 };
 use crab_remote_git::{
     CommitSummary, EntryMode, GitPath, OperationKind, OperationLimits, PageRequest,
@@ -179,138 +183,145 @@ pub async fn ensure(
                 max_capsule_bytes: max_bytes,
                 max_frontier_bytes: max_bytes,
             };
-            let view = open_view_from_root_with_metadata(layout, root, limits).await?;
+            // Only a first build looks up most objects of the repository. Later
+            // ones look up what a push changed, and pages answer that without
+            // the visibility of the whole repository.
+            let view = if previous.is_some() {
+                open_git_view_from_root(layout, root, limits).await?
+            } else {
+                open_view_from_root_with_metadata(layout, root, limits).await?
+            };
             let snapshot = view.git_snapshot()?;
             if snapshot.manifest.refs.is_empty() {
                 return Ok(());
             }
             tracing::debug!(target: "crab_remote::index_build", phase = "capture", elapsed_us = captures_started.elapsed().as_micros() as u64);
             let physical_started = Instant::now();
-            let previous_physical = previous.as_ref()
-                .filter(|previous| previous.state_digest() == snapshot.manifest_etag)
-                .and_then(BrowseIndexes::object_index_hash);
-            let (physical_hash, commits) = if let Some(hash) = previous_physical
-                && verify_object_index(layout, &snapshot, hash, max_bytes, options, cancel).await?
-            {
-                (hash.to_owned(), Default::default())
-            } else {
-                let (write, commits) = view.build_object_index_with_commits(layout, max_bytes, cancel).await?;
-                let hash = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(crab_read::ReadError::Cancelled.into()),
-                    result = write.upload(layout.store(), layout) => result?,
-                };
-                let reader = crab_metadata::git_object_locator::PagedGitObjectIndex::load(
-                    layout.store(), layout, &hash, &snapshot.manifest_etag, &snapshot.manifest,
-                    options.object_limits().max_pack_index_bytes,
-                ).await?;
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(crab_read::ReadError::Cancelled.into()),
-                    result = reader.verify_complete(layout.store(), &snapshot.manifest, max_bytes) => result?,
-                }
-                (hash, commits)
-            };
+            let unchanged = previous
+                .as_ref()
+                .filter(|previous| previous.state_digest() == snapshot.manifest_etag);
+            let (object_index, commits) =
+                object_index(layout, &view, &snapshot, unchanged, options, max_bytes, cancel)
+                    .await?;
             tracing::debug!(target: "crab_remote::index_build", phase = "physical", elapsed_us = physical_started.elapsed().as_micros() as u64);
-            let graph_started = Instant::now();
             let repository = view
                 .git_repository_from_store(
                     layout.clone(), identity.clone(), runtime, options, max_bytes, cancel, None,
                 )
                 .await?;
-            let built = crab_write::generation::browse::build_graph_with_candidates(
+            let pass = Pass {
                 layout,
-                &repository,
-                &snapshot,
-                previous.as_ref(),
-                &commits,
+                view,
+                snapshot,
+                repository,
+                object_index,
+                commits,
                 options,
                 cancel,
-            )
-            .await?
-            .with_object_index(physical_hash)?;
-            tracing::debug!(target: "crab_remote::index_build", phase = "graph", elapsed_us = graph_started.elapsed().as_micros() as u64);
-            let indexes = built.indexes();
-            // Lifetime publication precedes query readiness. If the later CAS
-            // loses, extra retained data is safe; the opposite order can strand readers.
-            retain_browse_indexes(
-                layout, indexes, snapshot.manifest.generation, view.layered_checkpoint(),
-                view.capsule_run_pointers(),
-            ).await?;
-            if previous.as_ref() == Some(indexes) && indexes.path_state_hash().is_some() {
-                ready = Some(indexes.clone());
-                return Ok(());
-            }
-            let etag = if previous.as_ref() == Some(indexes) {
-                etag
-            } else {
-                match publish_current(layout, indexes, etag, cancel).await? {
-                    Some(etag) => Some(etag),
-                    None => return Ok(()),
-                }
             };
+            let mut published = Published {
+                record: previous.clone(),
+                etag,
+            };
+            let first_page = first_page.as_ref();
+            ready = match pass.build(previous.as_ref(), first_page, &mut published).await {
+                // An append met damage in what it continued. Nothing that an
+                // earlier pass left is trusted now without a complete check.
+                Err(Error::Write(crab_write::WriteError::StoredIndex(error)))
+                    if previous.is_some() =>
+                {
+                    tracing::warn!(error = %error, "stored browse indexes are rebuilt");
+                    pass.build(None, first_page, &mut published).await?
+                }
+                built => built?,
+            };
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(ready)
+}
+
+/// The record that readers find, as far as this pass has seen or written it.
+struct Published {
+    record: Option<BrowseIndexes>,
+    etag: Option<ETag>,
+}
+
+/// One captured repository state and what each build over it shares.
+struct Pass<'a> {
+    layout: &'a StoreLayout<Store>,
+    view: CapsuleRepositoryView,
+    snapshot: RepositorySnapshot,
+    repository: RemoteGitRepository,
+    object_index: String,
+    /// Commits of all packs in physical order, if this pass has listed them.
+    commits: Vec<[u8; 20]>,
+    options: RepositoryOptions,
+    cancel: &'a CancellationToken,
+}
+
+impl Pass<'_> {
+    /// Build and publish the indexes, continuing those of `reuse`.
+    ///
+    /// Nothing is returned if the refs moved on meanwhile.
+    async fn build(
+        &self,
+        reuse: Option<&BrowseIndexes>,
+        first_page: Option<&FirstPage<'_>>,
+        published: &mut Published,
+    ) -> Result<Option<BrowseIndexes>, Error> {
+        let started = Instant::now();
+        let built = crab_write::generation::browse::build_graph_with_candidates(
+            self.layout,
+            &self.repository,
+            &self.snapshot,
+            reuse,
+            &self.commits,
+            self.options,
+            self.cancel,
+        )
+        .await?
+        .with_object_index(self.object_index.clone())?;
+        tracing::debug!(target: "crab_remote::index_build", phase = "graph", elapsed_us = started.elapsed().as_micros() as u64);
+        let indexes = built.indexes();
+        if indexes.path_state_hash().is_some() {
+            let is_current = self.publish(indexes, published).await?;
+            return Ok(is_current.then(|| indexes.clone()));
+        }
+        // Attribution consumes the same capture, graph and verified Git reader.
+        let complete = built.build_path_state(
+            self.layout,
+            &self.repository,
+            &self.snapshot,
+            self.options,
+            self.cancel,
+        );
+        let complete = if built.completes_soon() {
+            complete.await?
+        } else {
+            // Physical readiness serves foreground readers independently.
+            if !self.publish(indexes, published).await? {
+                return Ok(None);
+            }
             // Replaying every commit can take minutes after an import. A bounded
             // walk answers the default root meanwhile, beside path state rather
             // than ahead of it, so complete readiness does not wait for the walk.
             // Reused path state finishes an incremental pass sooner than the walk,
             // and a resumed pass keeps the page its capture already published.
-            let walk = cancel.child_token();
+            let first_page = first_page.filter(|_| {
+                indexes.first_page_hash().is_none()
+                    && reuse.and_then(BrowseIndexes::path_state_hash).is_none()
+            });
+            let walk = self.cancel.child_token();
             let early = async {
-                let first_page = first_page.as_ref().filter(|_| {
-                    indexes.first_page_hash().is_none()
-                        && previous.as_ref().and_then(BrowseIndexes::path_state_hash).is_none()
-                })?;
-                let started = Instant::now();
-                let page = match root_page(&repository, indexes, first_page.limit, options, &walk).await {
-                    Ok(page) => page,
-                    // Cancelled means path state finished first, or shutdown,
-                    // which path state reports.
-                    Err(crab_remote_git::Error::Cancelled) => None,
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "crab_remote::index_build",
-                            error = %error,
-                            "first-page attribution waits for complete path state"
-                        );
-                        None
-                    }
-                };
-                tracing::debug!(target: "crab_remote::index_build", phase = "first_page", elapsed_us = started.elapsed().as_micros() as u64);
-                // Complete path state answers every page, so a page proven after
-                // it would only add a record that no reader needs.
-                let page = page.filter(|_| !walk.is_cancelled())?;
-                let published = async {
-                    let hash = store_first_page(layout, &page.record()?).await?;
-                    let record = indexes.clone().with_first_page(hash)?;
-                    retain_browse_indexes(
-                        layout, &record, snapshot.manifest.generation, view.layered_checkpoint(),
-                        view.capsule_run_pointers(),
-                    ).await?;
-                    publish_current(layout, &record, etag.clone(), cancel).await
-                }
-                .await;
-                match published {
-                    Ok(Some(etag)) => {
-                        (first_page.published)();
-                        Some(etag)
-                    }
-                    Ok(None) => None,
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "crab_remote::index_build",
-                            error = %error,
-                            "first-page publication failed; complete path state still publishes"
-                        );
-                        None
-                    }
+                if let Some(first_page) = first_page {
+                    self.publish_first_page(first_page, indexes, &walk, published)
+                        .await;
                 }
             };
-            // Attribution consumes the same capture, graph and verified Git
-            // reader. Physical readiness serves foreground readers independently.
             let complete = async {
-                let complete = built
-                    .build_path_state(layout, &repository, &snapshot, options, cancel)
-                    .await;
+                let complete = complete.await;
                 // Complete path state answers every page, so an unfinished walk
                 // is moot. After a failure the walk still serves its page.
                 if complete.is_ok() {
@@ -318,26 +329,128 @@ pub async fn ensure(
                 }
                 complete
             };
-            let (early, complete) = tokio::join!(early, complete);
-            let complete = complete?;
-            retain_browse_indexes(
-                layout, &complete, snapshot.manifest.generation, view.layered_checkpoint(),
-                view.capsule_run_pointers(),
-            ).await?;
-            // A published page advanced the record's CAS token. A failed or
-            // uncertain page publication keeps the old token, so this CAS
-            // fails closed rather than replace a record it has not seen.
-            if publish_current(layout, &complete, early.or(etag), cancel)
-                .await?
-                .is_some()
-            {
-                ready = Some(complete);
+            tokio::join!(early, complete).1?
+        };
+        let is_current = self.publish(&complete, published).await?;
+        Ok(is_current.then_some(complete))
+    }
+
+    /// Publish the default branch's first root page if a bounded walk proves it.
+    async fn publish_first_page(
+        &self,
+        first_page: &FirstPage<'_>,
+        indexes: &BrowseIndexes,
+        walk: &CancellationToken,
+        published: &mut Published,
+    ) {
+        let started = Instant::now();
+        let page = root_page(
+            &self.repository,
+            indexes,
+            first_page.limit,
+            self.options,
+            walk,
+        );
+        let page = match page.await {
+            Ok(page) => page,
+            // Cancelled means path state finished first, or shutdown,
+            // which path state reports.
+            Err(crab_remote_git::Error::Cancelled) => None,
+            Err(error) => {
+                tracing::debug!(
+                    target: "crab_remote::index_build",
+                    error = %error,
+                    "first-page attribution waits for complete path state"
+                );
+                None
             }
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(ready)
+        };
+        tracing::debug!(target: "crab_remote::index_build", phase = "first_page", elapsed_us = started.elapsed().as_micros() as u64);
+        // Complete path state answers every page, so a page proven after
+        // it would only add a record that no reader needs.
+        let Some(page) = page.filter(|_| !walk.is_cancelled()) else {
+            return;
+        };
+        let stored = async {
+            let hash = store_first_page(self.layout, &page.record()?).await?;
+            let record = indexes.clone().with_first_page(hash)?;
+            self.publish(&record, published).await
+        };
+        match stored.await {
+            Ok(true) => (first_page.published)(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "crab_remote::index_build",
+                    error = %error,
+                    "first-page publication failed; complete path state still publishes"
+                );
+            }
+        }
+    }
+
+    /// Make a record current and retain what it names, unless the refs moved on.
+    async fn publish(
+        &self,
+        indexes: &BrowseIndexes,
+        published: &mut Published,
+    ) -> Result<bool, Error> {
+        // Lifetime publication precedes query readiness. If the later CAS
+        // loses, extra retained data is safe; the opposite order can strand readers.
+        retain_browse_indexes(
+            self.layout,
+            indexes,
+            self.snapshot.manifest.generation,
+            self.view.layered_checkpoint(),
+            self.view.capsule_run_pointers(),
+        )
+        .await?;
+        if published.record.as_ref() == Some(indexes) {
+            return Ok(true);
+        }
+        // A failed or uncertain publication keeps the old token, so the next CAS
+        // fails closed rather than replace a record it has not seen.
+        let etag = published.etag.clone();
+        let Some(etag) = publish_current(self.layout, indexes, etag, self.cancel).await? else {
+            return Ok(false);
+        };
+        *published = Published {
+            record: Some(indexes.clone()),
+            etag: Some(etag),
+        };
+        Ok(true)
+    }
+}
+
+/// Find or build the lookup pages for every packed object of a capture.
+///
+/// `unchanged` is the record of this very capture. A rebuild also lists the
+/// commits that the packs hold, in physical order.
+async fn object_index(
+    layout: &StoreLayout<Store>,
+    view: &CapsuleRepositoryView,
+    snapshot: &RepositorySnapshot,
+    unchanged: Option<&BrowseIndexes>,
+    options: RepositoryOptions,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<(String, Vec<[u8; 20]>), Error> {
+    if let Some(hash) = unchanged.and_then(BrowseIndexes::object_index_hash)
+        && verify_object_index(layout, snapshot, hash, max_bytes, options, cancel).await?
+    {
+        return Ok((hash.to_owned(), Vec::new()));
+    }
+    let (write, commits) = view
+        .build_object_index_with_commits(layout, max_bytes, cancel)
+        .await?;
+    // The writer covers every verified pack entry, and the upload proves that
+    // storage holds its bytes. So this pass does not read them back.
+    let hash = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(crab_read::ReadError::Cancelled.into()),
+        result = write.upload(layout.store(), layout) => result?,
+    };
+    Ok((hash, commits))
 }
 
 /// Attribute the default branch's first root page from the just-published graph.
@@ -421,7 +534,7 @@ async fn publish_current(
 
 async fn verify_object_index(
     layout: &StoreLayout<Store>,
-    snapshot: &crab_metadata::manifest_store::RepositorySnapshot,
+    snapshot: &RepositorySnapshot,
     hash: &str,
     max_bytes: u64,
     options: RepositoryOptions,

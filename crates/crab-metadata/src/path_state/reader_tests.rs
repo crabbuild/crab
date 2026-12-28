@@ -210,10 +210,11 @@ async fn cache_identity_includes_the_page_kind() {
     )
     .await
     .unwrap();
-    let layer = &reader.descriptor.layers[1];
-    let (path, records) = (&reader.paths[1], &layer.pages.records);
+    let layers = &reader.layers;
+    let layer = &layers.descriptor.layers[1];
+    let (path, records) = (&layers.paths[1], &layer.pages.records);
     let fetch = |kind| {
-        reader
+        layers
             .cache
             .fetch(&store, path, 1, 0..layer.bytes, records, kind)
     };

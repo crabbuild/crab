@@ -12,7 +12,8 @@ use crab_git::pack::VerifiedPackIdentity;
 use crab_git::repack::{GeometricRepackedPack, RepackSource};
 use crab_metadata::capsule_protocol::{
     CapsuleGitPack, CatalogInput, LayeredCheckpoint, LayeredObjectMember,
-    LayeredVisibilitySnapshot, PackLayer, PackSourceDescriptor, source_catalog_digest,
+    LayeredVisibilitySnapshot, PackLayer, PackSourceDescriptor, load_layered_checkpoint_control,
+    source_catalog_digest,
 };
 #[cfg(test)]
 use crab_metadata::capsule_protocol::{PackMemberDescriptor, PackRange, PackSourceKind};
@@ -86,6 +87,22 @@ impl CheckpointOutcome {
                 .checked_add(next.pack_bytes_written)
                 .ok_or(CheckpointError::AccountingOverflow)?,
         })
+    }
+}
+
+/// Pending publications that background maintenance folds into a checkpoint.
+#[derive(Clone, Copy)]
+struct Due {
+    threshold: u32,
+    bytes: u64,
+}
+
+impl Due {
+    fn is_met(self, publications: u64, bytes: u64, has_checkpoint: bool) -> bool {
+        if publications == 0 {
+            return self.threshold == 0 && !has_checkpoint;
+        }
+        publications >= u64::from(self.threshold) || bytes >= self.bytes
     }
 }
 
@@ -328,10 +345,13 @@ pub async fn maintain_capsule_repository(
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
+    let due = Due {
+        threshold,
+        bytes: u64::MAX,
+    };
     maintain_repository(
         layout,
-        threshold,
-        u64::MAX,
+        due,
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
@@ -352,10 +372,13 @@ pub async fn maintain_capsule_repository_observed(
     cancel: &CancellationToken,
     publisher: Publisher<'_>,
 ) -> Result<CheckpointOutcome, CheckpointError> {
+    let due = Due {
+        threshold,
+        bytes: due_bytes,
+    };
     maintain_repository(
         layout,
-        threshold,
-        due_bytes,
+        due,
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
@@ -366,8 +389,7 @@ pub async fn maintain_capsule_repository_observed(
 
 async fn maintain_repository(
     layout: &StoreLayout<Store>,
-    threshold: u32,
-    due_bytes: u64,
+    due: Due,
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
@@ -375,20 +397,44 @@ async fn maintain_repository(
 ) -> Result<CheckpointOutcome, CheckpointError> {
     check_cancelled(cancel)?;
     let root = crab_write::capsule_protocol::open_root(layout).await?;
-    let view = crab_read::capsule_protocol::open_view_from_root_with_metadata(
-        layout,
-        root,
-        crab_read::capsule_protocol::CapsuleReadLimits {
+    let stored = root.record().root().checkpoint().cloned();
+    let capture =
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(layout.clone(), root)
+            .await?;
+    check_cancelled(cancel)?;
+    let activity = capture.activity()?;
+    let logical_due = publisher.history.is_some()
+        || due.is_met(
+            activity.capsule_count(),
+            activity.frontier_bytes(),
+            stored.is_some(),
+        );
+    // Most passes have nothing to do, which refs and the checkpoint's footer
+    // tell. Complete metadata lists every object that a ref reaches, so to open
+    // it first would cost more after each push than the push itself.
+    if !logical_due {
+        let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES);
+        let merge = match &stored {
+            Some(pointer) => {
+                let checkpoint = load_layered_checkpoint_control(layout, pointer).await?;
+                maintenance_merge(checkpoint.sources(), limit)?
+            }
+            None => None,
+        };
+        if merge.is_none() {
+            return Ok(CheckpointOutcome::default());
+        }
+    }
+    let view = capture
+        .metadata_view(crab_read::capsule_protocol::CapsuleReadLimits {
             max_capsule_bytes: maximum_bytes,
             max_frontier_bytes: maximum_bytes,
-        },
-    )
-    .await?;
+        })
+        .await?;
     let outcome = maintain_from_view(
         layout,
         &view,
-        threshold,
-        due_bytes,
+        due,
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
@@ -410,11 +456,14 @@ pub async fn maintain_capsule_repository_from_view(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
+    let due = Due {
+        threshold,
+        bytes: u64::MAX,
+    };
     maintain_from_view(
         layout,
         view,
-        threshold,
-        u64::MAX,
+        due,
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
@@ -426,22 +475,19 @@ pub async fn maintain_capsule_repository_from_view(
 async fn maintain_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-    threshold: u32,
-    due_bytes: u64,
+    due: Due,
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
     publisher: Publisher<'_>,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
     check_cancelled(cancel)?;
-    let count = view.capsule_count()?;
-    let logical_due = if publisher.history.is_some() {
-        true
-    } else if count > 0 {
-        count >= u64::from(threshold) || view.frontier_bytes() >= due_bytes
-    } else {
-        threshold == 0 && view.layered_checkpoint().is_none()
-    };
+    let logical_due = publisher.history.is_some()
+        || due.is_met(
+            view.capsule_count()?,
+            view.frontier_bytes(),
+            view.layered_checkpoint().is_some(),
+        );
     let logical = if logical_due {
         publish_checkpoint(
             layout,
