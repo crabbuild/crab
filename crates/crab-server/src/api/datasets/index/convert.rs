@@ -508,16 +508,16 @@ impl Column {
     }
 }
 
-fn columns(db: &Connection, cancel: &CancellationToken) -> Result<BTreeMap<String, Column>, Error> {
+fn columns(
+    source: impl Iterator<Item = Result<impl AsRef<str>, Error>>,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, Column>, Error> {
     let mut columns = BTreeMap::<String, Column>::new();
-    let mut statement = db.prepare("SELECT json FROM rows ORDER BY ordinal")?;
-    let mut source = statement.query([])?;
-    while let Some(row) = source.next()? {
+    for row in source {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        for (name, value) in serde_json::from_str::<Map<String, Value>>(&row.get::<_, String>(0)?)?
-        {
+        for (name, value) in serde_json::from_str::<Map<String, Value>>(row?.as_ref())? {
             if name.is_empty() || name.contains('\0') || name.len() > 256 {
                 return Err(Error::Input(
                     "Parquet conversion requires nonempty column names",
@@ -542,8 +542,7 @@ fn columns(db: &Connection, cancel: &CancellationToken) -> Result<BTreeMap<Strin
 /// Arrow schema, writer options and the columns stored as JSON text.
 type Plan = (Arc<Schema>, ArrowWriterOptions, Vec<String>);
 
-fn plan(db: &Connection, cancel: &CancellationToken) -> Result<Plan, Error> {
-    let columns = columns(db, cancel)?;
+fn plan(columns: BTreeMap<String, Column>) -> Result<Plan, Error> {
     let schema = Schema::new(
         columns
             .iter()
@@ -569,13 +568,13 @@ fn plan(db: &Connection, cancel: &CancellationToken) -> Result<Plan, Error> {
     Ok((Arc::new(schema), options, json))
 }
 
-struct Output(std::fs::File, u64);
+struct Output<W = std::fs::File>(W, u64);
 
-impl Write for Output {
+impl<W: Write> Write for Output<W> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         if buffer.len() as u64 > self.1 {
             return Err(std::io::Error::other(
-                "Parquet output exceeds its staging limit",
+                "Dataset output exceeds its staging limit",
             ));
         }
         let written = self.0.write(buffer)?;
@@ -619,6 +618,18 @@ fn writer(
     schema: Arc<Schema>,
     options: ArrowWriterOptions,
 ) -> Result<ArrowWriter<Output>, Error> {
+    parquet_writer(
+        Output(std::fs::File::create(path)?, PARQUET_BYTES),
+        schema,
+        options,
+    )
+}
+
+fn parquet_writer<W: Write + Send>(
+    output: Output<W>,
+    schema: Arc<Schema>,
+    options: ArrowWriterOptions,
+) -> Result<ArrowWriter<Output<W>>, Error> {
     // `datasets` reads the `huggingface` key from the file metadata as well as
     // from the embedded Arrow schema.
     let metadata = schema
@@ -631,7 +642,7 @@ fn writer(
         .set_key_value_metadata((!metadata.is_empty()).then_some(metadata))
         .build();
     Ok(ArrowWriter::try_new_with_options(
-        Output(std::fs::File::create(path)?, PARQUET_BYTES),
+        output,
         schema,
         options.with_properties(properties),
     )?)
@@ -790,24 +801,119 @@ pub(super) fn write(
     path: PathBuf,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let (schema, options, json) = plan(db, cancel)?;
-    let mut output = writer(path, schema.clone(), options)?;
+    let mut statement = db.prepare("SELECT json FROM rows ORDER BY ordinal")?;
+    let read = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
+    let columns = columns(
+        statement
+            .query_map([], read)?
+            .map(|r| r.map_err(Error::from)),
+        cancel,
+    )?;
+    let source = statement
+        .query_map([], read)?
+        .map(|r| r.map_err(Error::from));
+    write_rows(
+        source,
+        columns,
+        Output(std::fs::File::create(path)?, PARQUET_BYTES),
+        cancel,
+    )
+}
+
+pub(in crate::api::datasets) fn export_csv(
+    text: &str,
+    limit: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    let mut fields = BTreeSet::new();
+    let rows = || text.lines().map(serde_json::from_str::<Map<String, Value>>);
+    for row in rows() {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        fields.extend(row?.into_iter().map(|(key, _)| key));
+        if fields.len() > 1024 {
+            return Err(Error::Input("Too many CSV columns"));
+        }
+    }
+    if fields.is_empty() || fields.len().saturating_mul(text.lines().count()) > 8_000_000 {
+        return Err(Error::Input("Select a nonempty, narrower view"));
+    }
+    // Match the local CSV download for spreadsheet-sensitive strings,
+    // including untrusted column headers. Negative numbers remain numbers.
+    let escape = |s: &str| {
+        if s.trim_start().starts_with(['=', '+', '@', '-']) || s.starts_with(['\t', '\r', '\n']) {
+            format!("'{s}")
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut bytes = Vec::new();
+    let mut writer = csv::Writer::from_writer(Output(&mut bytes, limit));
+    writer.write_record(fields.iter().map(|name| escape(name)))?;
+    for row in rows() {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let row = row?;
+        for field in &fields {
+            let value = match row.get(field) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => escape(s),
+                Some(value) => value.to_string(),
+            };
+            writer.write_field(value)?;
+        }
+        writer.write_record(None::<&[u8]>)?;
+    }
+    writer.flush()?;
+    drop(writer);
+    Ok(bytes)
+}
+
+// Use the index conversion schema, including JSON annotations and exact
+// integer types, for a filtered stream in its selected order.
+pub(in crate::api::datasets) fn export_parquet(
+    text: &str,
+    limit: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    let columns = columns(text.lines().map(Ok), cancel)?;
+    if columns.len().saturating_mul(text.lines().count()) > 8_000_000 {
+        return Err(Error::Input("Too many projected cells"));
+    }
+    let mut out = Vec::new();
+    write_rows(
+        text.lines().map(Ok),
+        columns,
+        Output(&mut out, limit),
+        cancel,
+    )?;
+    Ok(out)
+}
+
+fn write_rows(
+    mut source: impl Iterator<Item = Result<impl AsRef<str>, Error>>,
+    columns: BTreeMap<String, Column>,
+    output: Output<impl Write + Send>,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let (schema, options, json) = plan(columns)?;
+    let mut output = parquet_writer(output, schema.clone(), options)?;
     let mut decoder = arrow_json::ReaderBuilder::new(schema)
         .with_strict_mode(true)
         .build_decoder()?;
-    let mut statement = db.prepare("SELECT json FROM rows ORDER BY ordinal")?;
-    let mut source = statement.query([])?;
     loop {
         let mut batch = Vec::new();
         let mut bytes = 0;
         while batch.len() < 4096 && bytes < 8 * 1024 * 1024 {
-            let Some(row) = source.next()? else { break };
+            let Some(row) = source.next() else { break };
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let text: String = row.get(0)?;
-            bytes += text.len();
-            let mut row = serde_json::from_str::<Map<String, Value>>(&text)?;
+            let text = row?;
+            bytes += text.as_ref().len();
+            let mut row = serde_json::from_str::<Map<String, Value>>(text.as_ref())?;
             for name in &json {
                 if let Some(value) = row.get_mut(name).filter(|value| !value.is_null()) {
                     *value = Value::String(value.to_string());

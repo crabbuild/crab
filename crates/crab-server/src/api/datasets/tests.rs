@@ -2896,3 +2896,148 @@ async fn selected_shard_categories_skip_unrelated_shards_and_keep_display_names(
     h.close().await;
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_exports_keep_all_sorted_matches_and_exact_ids() {
+    use crab_storage::test_support::CountingObjectStore;
+    use reqwest::{Method, StatusCode};
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let start = 9_007_199_254_740_993_u64;
+    let body = (0..10_003)
+        .map(|i| format!("{}\n", json!({"id":start+i,"label":"=test"})))
+        .collect::<String>();
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&[("train.jsonl", 0o100644, body.as_bytes())]),
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    ready(
+        &h,
+        root,
+        &format!("rev={commit}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let exports = format!("{root}/exports");
+    let request = |view: Value| json!({"request_id":uuid::Uuid::now_v7(),"rev":commit,"config":"default","split":"train","view":view});
+    let invalid = request(json!({"format":"csv","conditions":"[]","query":"test"}));
+    assert!(
+        h.write(Method::POST, &exports, &cookie, invalid)
+            .await
+            .status()
+            .is_client_error()
+    );
+    let conditions=json!([{"column":"id","op":"gt","value":start},{"column":"id","op":"lt","value":start+10002}]).to_string();
+    for format in ["jsonl", "csv", "parquet"] {
+        let plan =
+            request(json!({"format":format,"conditions":conditions,"sort":"id","descending":true}));
+        counter.reset();
+        let res = h.write(Method::POST, &exports, &cookie, plan.clone()).await;
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let url = format!("{exports}/{}", plan["request_id"].as_str().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let history = h.json(&exports, &cookie).await;
+                let job = &history["items"][0];
+                match job["state"].as_str() {
+                    Some("ready") => {
+                        assert_eq!(job["matched"], 10001);
+                        assert_eq!(job["format"], format);
+                        assert!(job.get("conditions").is_none());
+                        break;
+                    }
+                    Some("queued" | "running") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await
+                    }
+                    _ => panic!("unexpected job: {job}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let response = h.write(Method::POST, &url, &cookie, json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.bytes().await.unwrap();
+        let ids: Vec<u64> = match format {
+            "jsonl" => std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|s| {
+                    serde_json::from_str::<Value>(s).unwrap()["id"]
+                        .as_u64()
+                        .unwrap()
+                })
+                .collect(),
+            "csv" => csv::Reader::from_reader(bytes.as_ref())
+                .records()
+                .map(|r| {
+                    let r = r.unwrap();
+                    assert_eq!(&r[1], "'=test");
+                    r[0].parse().unwrap()
+                })
+                .collect(),
+            _ => {
+                use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+                ParquetRecordBatchReaderBuilder::try_new(bytes)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .flat_map(|batch| {
+                        let batch = batch.unwrap();
+                        let col = batch
+                            .column_by_name("id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<arrow_array::Int64Array>()
+                            .unwrap();
+                        col.values().iter().map(|&id| id as u64).collect::<Vec<_>>()
+                    })
+                    .collect()
+            }
+        };
+        assert_eq!(ids.len(), 10001);
+        assert!(ids.into_iter().eq((start + 1..=start + 10001).rev()));
+        assert_eq!(
+            counter
+                .requests()
+                .iter()
+                .filter(|r| r.location.contains("dataset-exports-v1/"))
+                .count(),
+            1
+        );
+        eprintln!(
+            "{format} export: {:?}, {} PUTs, {} response bytes",
+            counter.counts(),
+            counter.put_requests(),
+            counter.response_bytes()
+        );
+        assert_eq!(
+            h.write(Method::DELETE, &url, &cookie, json!({}))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            h.write(Method::POST, &url, &cookie, json!({}))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}

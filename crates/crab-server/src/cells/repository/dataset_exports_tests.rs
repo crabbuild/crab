@@ -30,6 +30,7 @@ async fn export_ledger_is_private_and_fences_revoked_leases_after_restart() {
         actor: actor.clone(),
         local: false,
         count: 1,
+        view: None,
         offset: 0,
         target: Target {
             scope,
@@ -49,7 +50,7 @@ async fn export_ledger_is_private_and_fences_revoked_leases_after_restart() {
         )
     };
     assert!(matches!(
-        send(Action::Submit(plan, Uuid::now_v7()))
+        send(Action::Submit(Box::new(plan), Uuid::now_v7()))
             .await
             .unwrap()
             .output,
@@ -80,10 +81,13 @@ async fn export_ledger_is_private_and_fences_revoked_leases_after_restart() {
     let node = runtime::test_node(local.path(), address).await;
     let late = Action::Finish(
         lease,
-        Some(Artifact {
-            bytes: 42,
-            digest: [1; 32],
-        }),
+        Some((
+            Artifact {
+                bytes: 42,
+                digest: [1; 32],
+            },
+            1,
+        )),
     );
     let result = node
         .client
