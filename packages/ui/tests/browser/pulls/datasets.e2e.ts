@@ -187,3 +187,81 @@ test("dataset review flags ID remapping despite equal numeric profiles and disti
     await expect(table.getByText(label, { exact: true })).toBeVisible();
   }
 });
+
+test("dataset review compares pinned row windows and refuses incomplete pairs on mobile", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const { base_oid, head_oid } = fixture.pull();
+  const reads: string[] = [];
+  let mismatch = true;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    const commit = url.searchParams.get("rev");
+    const head = commit === head_oid;
+    expect([base_oid, head_oid]).toContain(commit);
+    const split = { config: "default", split: "train" };
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit,
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (url.pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: { ...split, commit, state: "ready", columns: [], rows: 2 },
+      });
+    expect(url.searchParams.get("length")).toBe("10");
+    const offset = Number(url.searchParams.get("offset"));
+    reads.push(commit + "@" + offset);
+    const rows =
+      offset === 0
+        ? [
+            {
+              row_idx: 0,
+              row: { label: head ? "after" : "before", id: "ID_LITERAL" },
+            },
+          ]
+        : head
+          ? [{ row_idx: 1, row: { label: null } }]
+          : [];
+    return route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...split,
+        commit: head && mismatch ? base_oid : commit,
+        rows,
+        next_offset: offset === 0 ? 1 : null,
+      }).replace(
+        '"ID_LITERAL"',
+        head ? "9007199254740993" : "9007199254740992",
+      ),
+    });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/team/project/pull/1");
+  await page.getByText("Dataset changes", { exact: true }).click();
+  const review = page.getByRole("region", { name: "Dataset row review" });
+  await expect(review).toBeVisible();
+  expect(reads).toHaveLength(0);
+  await review.getByRole("button", { name: "Compare rows" }).click();
+  await expect(review.getByRole("alert")).toContainText("Cannot compare");
+  await expect(review.getByText('"before"')).toHaveCount(0);
+  mismatch = false;
+  await review.getByRole("button", { name: "Retry row comparison" }).click();
+  await expect(review.getByText("2 fields changed")).toBeVisible();
+  await expect(review.getByText("9007199254740993")).toBeVisible();
+  await expect(review.getByText("9007199254740992")).toBeVisible();
+  expect(
+    await review.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await review.getByRole("button", { name: "Next rows" }).click();
+  await expect(review.getByText("Head only")).toBeVisible();
+  await expect(
+    review.getByRole("link", { name: /Head row 2/ }),
+  ).toHaveAttribute("href", new RegExp(head_oid + ".*row=2"));
+  await expect(review.getByText("null", { exact: true })).toBeVisible();
+  await expect(review.getByText("Absent", { exact: true })).toBeVisible();
+  expect(reads).toHaveLength(6);
+});

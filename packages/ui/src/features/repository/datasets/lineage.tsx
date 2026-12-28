@@ -117,6 +117,28 @@ export function Lineage({
                 Draft dataset release tag
               </Button>
             )}
+            {account &&
+              branch &&
+              repo.access === "write" &&
+              !repo.archived &&
+              refs.head?.name.startsWith("refs/heads/") &&
+              refs.head.name !== branch &&
+              refs.head.oid !== rev && (
+                <Button asChild size="sm" variant="outline">
+                  <a
+                    href={repoHref(repo, {
+                      view: "pulls",
+                      pull: "new",
+                      base: refs.head.name,
+                      head: branch,
+                      title:
+                        "Update dataset " + split.config + " / " + split.split,
+                    })}
+                  >
+                    Open dataset pull request
+                  </a>
+                </Button>
+              )}
             <FieldSelect
               label="Compare with revision"
               value={comparison?.name ?? ""}

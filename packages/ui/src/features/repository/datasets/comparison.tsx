@@ -1,3 +1,4 @@
+import { RowReview } from "./row-review";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Label } from "@/components/ui/label";
@@ -392,6 +393,11 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
           <p>No datasets detected at either commit.</p>
         ) : (
           <>
+            <p className="mt-2 text-xs text-muted-foreground">
+              {formatCount(keys.length, "split")} across revisions ·{" "}
+              {keys.filter((k) => !a.has(k)).length} added ·{" "}
+              {keys.filter((k) => !b.has(k)).length} removed
+            </p>
             <FieldSelect
               className="my-2"
               label="Compare dataset split"
@@ -413,6 +419,17 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
                 };
               })}
             />
+            {a.get(selection)?.viewer &&
+              b.get(selection)?.viewer &&
+              !a.get(selection)?.sharded &&
+              !b.get(selection)?.sharded && (
+                <RowReview
+                  key={selection}
+                  before={before}
+                  after={after}
+                  split={split}
+                />
+              )}
             <ProfileComparison
               before={a.has(selection) ? before : undefined}
               after={b.has(selection) ? after : undefined}

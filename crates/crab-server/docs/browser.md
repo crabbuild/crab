@@ -709,7 +709,16 @@ the missing rate.
 For columns with class names in both profiles, expand the changed IDs to
 see each old and new label. A dictionary on only one side leaves the mapping
 unknown. Checks are advisory and cover profiled fields only.
-**Dataset changes** on a pull request loads both commits on demand. Open a
+On a writable topic branch, use **Open dataset pull request** under
+**Lineage, quality and releases** to review the branch against the default
+branch before submitting.
+
+**Dataset changes** on a pull request lists splits across both commits.
+For a shared, non-sharded split with a viewer, enter a one-based starting
+row and choose **Compare rows**. The review reads up to ten source positions
+on each side. Reordering can shift records. Follow a base or head link to
+inspect the original row. A matching window says nothing about later rows.
+Open a
 profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with
 the selected commit and training reference. Review the tag and publish there.
