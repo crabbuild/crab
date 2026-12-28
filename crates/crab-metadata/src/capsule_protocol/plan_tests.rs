@@ -22,16 +22,37 @@ async fn fixture() -> (Store, StoreLayout<Store>, CapsulePlanReceipt) {
 }
 
 #[tokio::test]
+async fn a_plan_of_a_thousand_long_refs_can_be_read_again() {
+    let (store, layout, _) = fixture().await;
+    let plan = "d".repeat(64);
+    let edits = (0..1_024).map(|index| {
+        super::super::CapsuleRefEdit::new(
+            format!("refs/heads/{index}-{}", "x".repeat(900)),
+            Some("1".repeat(40)),
+            Some("2".repeat(40)),
+            None,
+        )
+    });
+    let transaction =
+        CapsuleTransaction::for_plan(&"a".repeat(64), &plan, edits.collect()).unwrap();
+    let intent = prepare_capsule_plan(&store, &layout, &transaction, &"c".repeat(64))
+        .await
+        .unwrap();
+    let read = read_capsule_plan_intent(&store, &layout, &plan).await;
+    assert_eq!(read.unwrap(), Some(intent));
+}
+
+#[tokio::test]
 async fn oversized_intent_is_rejected_before_it_becomes_durable() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
     let layout = StoreLayout::new(store.clone(), "repository".to_owned());
     let transaction = CapsuleTransaction::for_plan(
         &"a".repeat(64),
         &"b".repeat(64),
-        (0..600)
+        (0..9_000)
             .map(|index| {
                 super::super::CapsuleRefEdit::new(
-                    format!("refs/tags/{index}-{}", "x".repeat(128)),
+                    format!("refs/tags/{index}-{}", "x".repeat(1_000)),
                     None,
                     Some("1".repeat(40)),
                     None,
