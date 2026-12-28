@@ -1,5 +1,5 @@
 // A fresh sign-in must resume the saved question and recover the approved draft.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const { chromium, expect } = createRequire(
@@ -34,6 +34,10 @@ try {
     await page
       .getByLabel("Development request", { exact: true })
       .fill(task.prompt);
+    const isEvents = (req) => new URL(req.url()).pathname.endsWith("/events");
+    const streaming = page.waitForRequest(
+      (req) => isEvents(req) && req.headers().accept === "text/event-stream",
+    );
     const response = page.waitForResponse(
       (r) =>
         r.request().method() === "POST" &&
@@ -53,13 +57,33 @@ try {
     });
     expect(created.request().postData()).not.toContain(task.issue.body);
     const accepted = await created.json();
+    const live = await streaming;
+    expect(new URL(live.url()).pathname).toBe(
+      "/api/repos/alice/restore/agents/sessions/" +
+        accepted.session_id +
+        "/events",
+    );
+    // Release one tool decision after the original snapshot. A buffered
+    // stream cannot deliver the activity until the second request returns.
+    const retries = [];
+    page.on("request", (req) => {
+      if (isEvents(req)) retries.push(req.method());
+    });
+    const released = performance.now();
+    writeSync(task.progress, "S");
+    await expect(
+      page.getByText("Tool activity · 1 call", { exact: true }),
+    ).toBeVisible({ timeout: 20000 });
+    expect(retries).toEqual([]);
+    const tool_ms = Math.round(performance.now() - released);
+    writeSync(task.progress, "T");
     await expect(page.getByText(task.question, { exact: true })).toBeVisible({
       timeout: 45000,
     });
     await expect(page).toHaveURL(
       new RegExp("/agents/" + accepted.session_id + "$"),
     );
-    console.log(JSON.stringify({ request, accepted }));
+    console.log(JSON.stringify({ request, accepted, tool_ms }));
   } else if (id === "repository") {
     const tabs = page.getByRole("navigation", {
       name: "Repository",

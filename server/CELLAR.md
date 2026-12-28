@@ -1407,8 +1407,11 @@ unverified model output. Repository commands require the
    HTTP 422 response.
 2. Chromium opens **Implement with Agent** on issue 1 and sends exactly
    16 KiB of text that fills the 30 KiB JSON string limit. Verify the
-   original prompt on replay before and after recovery. The local model
-   reads the pinned Rust and React files and the selected issue. It
+   original prompt on replay before and after recovery. Expect `streamed_tool`
+   with elapsed milliseconds from releasing the first decision to seeing
+   one tool call through the HTTPS proxy. The fixture holds back the next
+   decision until the activity appears without a second event request.
+   The local model reads the pinned Rust and React files and the selected issue. It
    submits both changes and a regression test in one edit. Expect
    `review` to report Rust exit 0, an alert and a successful valid save.
 3. Restore the stopped root, answer the question and approve the three

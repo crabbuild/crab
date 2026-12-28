@@ -103,6 +103,8 @@ class Model(BaseHTTPRequestHandler):
             return
         self.server.calls += 1
         message = decision(self.server.calls, json.loads(self.rfile.read(length)), self.server.task)
+        if self.server.task.validation and self.server.calls <= 2:
+            assert self.server.progress.recv(1) == (b"S" if self.server.calls == 1 else b"T")
         if self.server.crash and self.server.calls == 3:
             # The edit receipt has entered the next request. Withhold every
             # response byte until the test observes the gateway's socket close.

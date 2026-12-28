@@ -413,9 +413,12 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
 4. Read session detail for the revision, source, status and recorded usage.
    Once delivery leaves `starting`, read `GET /sessions/{id}/events?after=0`.
    JSON returns `events`, `next` and `last_seq`. Request `Accept: text/event-stream`
-   for committed events with sequence IDs. Resume from the last received ID
+   for committed events with sequence IDs. Confirm a sequence only after the
+   blank line terminating its frame. Resume from the last confirmed ID
    using `after` or `Last-Event-ID`. Streams close when a turn finishes,
    pauses for input or reaches 60 seconds. A future cursor returns 409.
+   Disable proxy buffering for this route. An open stream uses a bulk
+   read slot. If capacity is exhausted, honor `Retry-After` on HTTP 429.
 5. If the last event is `waiting`, show its `question` and `choices` as
    plain text. Wait for the author to choose. Send `POST /sessions/{id}/resume`
    with a fresh `request_id`, the event's `seq` as `revision`, and the

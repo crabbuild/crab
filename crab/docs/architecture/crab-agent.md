@@ -913,8 +913,22 @@ Claiming work replaces that retry with a 60-second lease. A check at
 healthy renewal moves that check forward. If the check fires early it
 arms the exact expiry without granting another attempt. After expiry a
 new attempt can replay the saved journal without an open browser.
-Provider calls return complete decisions. SSE reads the durable sequence on
-demand with a one-second wait when caught up. It has no token deltas.
+Provider calls return complete decisions. The pilot streams committed
+events without token deltas. The [SSE handler](../../../crates/crab-server/src/api/agents/events.rs)
+subscribes before reading the journal. Each active session on this process
+shares a change signal. A confirmed append or revocation wakes its readers.
+Many changes collapse into one pending wake per reader. The signal carries
+no text, credentials or cursor. Each reader keeps at most one replay page,
+checks the original delegation for each event and resumes at its own
+confirmed sequence.
+
+A remote worker, a lost reply or a catalog change can leave the local
+signal quiet. A caught-up reader rechecks the journal and access after
+three seconds. No Cell call stays open during the wait. A completed,
+interrupted or waiting turn closes the stream after the last saved event.
+A new turn or a new connection starts with another authorized snapshot.
+Long streams use bulk read admission to preserve the metadata reserve.
+
 The [Agents UI](../../../packages/ui/src/features/agents/index.tsx) uses
 generated browser types, an author-only list, deletion, issue selection and
 saved submission IDs for recovery. Repository administrators can revoke
@@ -925,8 +939,11 @@ The [browser reader](../../../packages/ui/src/features/agents/conversation.ts)
 retains a consecutive event prefix in memory for the active route and
 sign-in. After a follow-up or tab activation it checks the authorized
 snapshot, pinned commit, profile, deadline and sequence before reuse.
-A broken live stream or sequence gap gets up to two read retries. A
-rollback, denied read or damaged history clears the transcript. The session
+A complete event needs a terminating blank line, a consecutive sequence
+and a matching ID when present. The browser limits each frame to 32 KiB
+of UTF-8, including delimiters. A broken stream, sequence gap or HTTP 429
+with a retry delay of 1–60 seconds shares a budget of two read retries.
+A rollback, denied read or damaged history clears the transcript. The session
 deadline also retires idle views and titles without polling. Open tabs in
 the same browser signal cancellation and deletion over BroadcastChannel.
 Each receiving tab obtains its own authorization from the server.
@@ -1088,7 +1105,7 @@ fixture. No PUT, LIST or DELETE was needed during that read. After a lost
 DELETE reply the private history held one repository slot even with zero
 active sessions. The next alarm reconciled the missing key and released it.
 
-The [event handler](../../../crates/crab-server/src/api/agents/conversation.rs)
+The [event handler](../../../crates/crab-server/src/api/agents/events.rs)
 now appends the in-memory tail to the last sealed page when it fits in
 the 32 KiB JSON response. The same replay took five requests, 65 GETs,
 20 HEADs and 92,577 bytes read, with no writes. Each request still reads
@@ -1107,6 +1124,33 @@ caps GET plus HEAD at 512, LIST at 64, PUT at 48 and read bytes at 8 MiB.
 Repeated session and grant checks contribute to these counts. Slow inference
 can add polls. This measurement excludes independent Cellar replication and
 does not qualify cloud costs for large repositories.
+
+**Live delivery, 2026-12-28.** With the same one-file question, the
+per-session signal at `b2e583586` used 135 GETs (10 ranges), 38 HEADs,
+eight LISTs and 59,314 bytes read. No PUTs or DELETEs occurred. The
+[stalled provider test](../../../crates/crab-server/src/api/agents/tests.rs)
+observed one history read across initial replay and a 1.25-second wait.
+The full bulk pool returned 429 before any history read. Stop closed the
+open stream within two seconds. Removing the grant closed it within ten.
+
+The [proxy test](../../../crates/crab-server/tests/agent_develop.mjs)
+held the first decision until Chromium requested SSE. It withheld the
+next reply until one tool appeared without a second event request.
+These single-process trials used local HTTPS through Caddy 2.11.9,
+the installed Crab CLI 2.0.0-alpha.1 for setup and macOS ARM64 test peer
+`a1e17ddcf2b5d4420b90e2e1838611353e30953e04be3ccbad9e825b150008dc`.
+The times include worker and browser scheduling and do not establish
+a fleet latency target.
+
+| Unrelated folders | Decision release to visible tool | Cold checkpoint GET | LIST | Received bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 842 ms | 92 | 2 | 123,491 |
+| 1,200 | 845 ms | 92 | 3 | 123,942 |
+
+The cold read intervals included no range requests, HEADs or writes.
+The peer test separately checks cursor replay after an owner change.
+Signals stay local. A different process reads committed events through
+the private Cell client on the timed recheck.
 
 1. Add the session address, class registration, typed commands, record format,
    private preparation and Repository deadline integration. Cover lost starts,

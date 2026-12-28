@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -123,10 +124,10 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
         assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 1024
         assert requests["LIST"] <= 128 and requests["PUT"] <= 128 and requests["out_bytes"] <= 8 << 20
 
-    def run(*args, data=None, raw=False):
+    def run(*args, data=None, raw=False, pass_fds=()):
         try:
             output = subprocess.run(args, cwd=home, env=client, input=data, capture_output=True,
-                                    check=True, timeout=120).stdout
+                                    pass_fds=pass_fds, check=True, timeout=120).stdout
         except subprocess.CalledProcessError as error:
             # Browser diagnostics can contain private text or signed URLs.
             # Only expose the failing assertion location from our driver.
@@ -258,9 +259,10 @@ repository_spend_microusd = 2000
     if model:
         model.task = task
         body.update(mode="develop", prompt=task.prompt)
-        browser_task = json.dumps(dict(issue=app.ISSUE if validation else None, prompt=task.prompt,
-                                       question=task.question, title=task.title, before=task.before,
-                                       after=task.after, attempts=len(task.tools))).encode()
+        view = dict(issue=app.ISSUE if validation else None, prompt=task.prompt,
+                    question=task.question, title=task.title, before=task.before,
+                    after=task.after, attempts=len(task.tools))
+        browser_task = json.dumps(view).encode()
     if crash:
         # Same pinned repository, profile, topology and observation period,
         # with no active turn. Exclude startup from the idle allowance.
@@ -271,7 +273,16 @@ repository_spend_microusd = 2000
     if validation:
         post("/api/repos/" + REPO + "/issues", dict(request_id=str(uuid.uuid4()), **app.ISSUE))
         before = traffic.counts.copy()
-        started = json.loads(open_browser("repository", "start", data=browser_task))
+        # Keep the provider blocked until Chromium sees the public stream and
+        # its first tool. The private test socket carries two signals, no data.
+        reader, sender = socket.socketpair()
+        with reader, sender:
+            reader.settimeout(30)
+            model.progress = reader
+            fd = sender.fileno()
+            start = json.dumps(dict(view, progress=fd)).encode()
+            started = json.loads(open_browser("repository", "start", data=start, pass_fds=(fd,)))
+        print(json.dumps(dict(phase="streamed_tool", tool_ms=started["tool_ms"])), flush=True)
         body, accepted = started["request"], started["accepted"]
         assert body["expected_head"] == head and body["branch"] == "refs/heads/main"
         browser_costs("issue_to_review", before)

@@ -56,9 +56,11 @@ See [manual workflows](../../../server/docs/checks.md#browse-native-runs).
 ## Crab Agent conversations
 
 Return to **Agents** with the same account. Opening a conversation or
-returning to its tab checks access again. If the live stream skips an event,
-Crab tries twice to read from the last confirmed event. **Reconnect** loads
-the saved history again. Neither action resends a prompt or an answer.
+returning to its tab checks access again. If the live stream skips an event
+or cuts off mid-message, Crab tries twice to read from the last complete
+event. If the server is busy, the same two retries respect the delay
+it requests, up to a minute. **Reconnect** loads the saved history
+again. Neither action resends a prompt or an answer.
 
 **Starting conversation** means Crab accepted the request and is delivering
 it to the session. **Queued for a worker** means the session has saved
