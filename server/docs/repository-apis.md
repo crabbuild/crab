@@ -491,8 +491,10 @@ Crab seals committed history in encrypted repository objects at decision
 boundaries once the inline records reach 12 KiB. Each session can store
 64 pages. The active journal, including its index and the next record,
 must fit in 63 KiB. A single large observation can still exhaust this limit.
-Always use the returned `next` cursor until it reaches `last_seq`. A short
-response can end at a sealed page boundary.
+Each JSON response can contain events from one sealed page. After
+the final sealed page it also includes newer inline events that fit
+the 32 KiB response limit. Always use the returned `next` cursor until
+it reaches `last_seq`, even after a short page.
 
 After a stream break, read the session again. For the same authorized
 session, resume with `after` equal to the last consecutive sequence you

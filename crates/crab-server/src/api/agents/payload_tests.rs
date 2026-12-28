@@ -137,7 +137,15 @@ async fn pi_replays_sealed_turns_once_and_retires_their_private_pages() {
     }
     let cost = std::mem::take(&mut *store.requests.lock().unwrap());
     eprintln!("Archived transcript fixture {cost:?}");
-    assert_eq!(starts.len(), 6);
+    // Each response reads one archive object. The last one also carries
+    // the remaining inline events under the same response limit.
+    assert_eq!(starts.len(), 5);
+    for start in &starts {
+        repo.store
+            .head(&page_path(&repo, id, *start))
+            .await
+            .unwrap();
+    }
     assert!(
         cost.gets + cost.heads <= 256 && cost.lists <= 32 && cost.read_bytes <= 4 << 20,
         "{cost:?}"
@@ -190,7 +198,7 @@ async fn pi_replays_sealed_turns_once_and_retires_their_private_pages() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(h.json(SESSIONS, &alice).await, json!([]));
-    // Retirement removes newest first. The final cursor names the inline tail.
+    // Retirement removes newest first, finishing with the first page.
     tokio::time::timeout(Duration::from_secs(20), async {
         while repo.store.head(&first).await.is_ok() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -198,7 +206,7 @@ async fn pi_replays_sealed_turns_once_and_retires_their_private_pages() {
     })
     .await
     .unwrap();
-    for start in &starts[..5] {
+    for start in &starts {
         assert!(matches!(
             repo.store.head(&page_path(&repo, id, *start)).await,
             Err(crab_storage::StorageError::NotFound { .. })

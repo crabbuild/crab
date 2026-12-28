@@ -248,7 +248,7 @@ pub(super) async fn events(
     let writer = Writer::open(&server, &principal, owner.clone(), name.clone()).await?;
     writer.active(id).await?;
     let source = writer.source(id).await?;
-    let log = writer.conversation(id, &source).await?;
+    let mut log = writer.conversation(id, &source).await?;
     let mut after = cursor.after;
     if let Some(last) = headers.get("last-event-id") {
         after = after.max(
@@ -269,11 +269,25 @@ pub(super) async fn events(
         return Ok(super::super::read_admission::busy());
     };
     let revision = log.revision();
+    // The journal already contains the inline tail. Only the final sealed
+    // page is contiguous with it. SSE retains just its current page and
+    // revalidates access between events.
+    let tail = if !stream
+        && log
+            .archive
+            .pages
+            .last()
+            .is_some_and(|p| p.start <= after && after < p.end)
+    {
+        std::mem::take(&mut log.records)
+    } else {
+        Vec::new()
+    };
     let records = writer.records_after(id, &source, log, after).await?;
     if !stream {
         let mut page = Vec::new();
         let mut remaining = 32 * 1024 - 256;
-        for (i, r) in records.enumerate() {
+        for (i, r) in records.chain(tail).enumerate() {
             let item = AgentEvent::project(after + i + 1, &r)?;
             let size = serde_json::to_vec(&item)?.len() + 1;
             if size > remaining {

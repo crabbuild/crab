@@ -875,7 +875,14 @@ async fn pi_counts_archived_turns_and_replays_the_last_submission_at_the_limit()
         let detail = h.json(&path, &alice).await;
         assert_eq!(detail["remaining_turns"], remaining);
         after = detail["revision"].as_u64().unwrap() as usize;
-        let next = json!({"request_id":Uuid::now_v7(),"revision":after,"prompt":"What else?"});
+        // A second sealed prompt must separate the first page from the
+        // inline tail. Joining across it would skip an entire turn.
+        let prompt = if remaining == 19 {
+            "What else? ".repeat(1200)
+        } else {
+            "What else?".into()
+        };
+        let next = json!({"request_id":Uuid::now_v7(),"revision":after,"prompt":prompt});
         if remaining == 0 {
             assert_eq!(send(last).await, StatusCode::ACCEPTED);
             assert_eq!(send(next).await, StatusCode::CONFLICT);
@@ -2721,7 +2728,13 @@ async fn signed_session(trial: Trial) {
     .unwrap();
     let mut events = h.json(&format!("{path}/events?after=0"), &alice).await;
     if trial == Trial::Import {
-        assert_eq!(events["next"], 1);
+        // A JSON response may now include inline events after the sealed
+        // prompt. Verify the private object itself before reviewing.
+        let repo = h.server.repositories.values()[0].clone();
+        let id = path.rsplit('/').next().unwrap().parse().unwrap();
+        let page = crate::cells::agents::page_path(&repo, id, 0);
+        repo.store.head(&page).await.unwrap();
+        assert_eq!(events["events"][0]["text"], input["prompt"]);
     }
     while events["next"] != detail["last_seq"] {
         let after = events["next"].as_u64().unwrap();
