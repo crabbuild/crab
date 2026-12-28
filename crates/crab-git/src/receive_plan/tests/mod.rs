@@ -134,7 +134,7 @@ fn incoming_deltas(
         &ScratchSpace::new(&std::env::temp_dir(), 64_u64 * 1024 * 1024),
         ReceiveLimits {
             max_pack_bytes: 16 * 1024 * 1024,
-            max_objects: 1000,
+            max_objects: 4000,
             max_object_bytes: 1024 * 1024,
             max_inflated_bytes: 16 * 1024 * 1024,
             max_delta_depth: 32,
