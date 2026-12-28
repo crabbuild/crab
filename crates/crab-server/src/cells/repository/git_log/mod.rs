@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crab_git::receive_wire::MAX_COMMANDS;
 use crab_metadata::capsule_protocol::{
     AcceptedPublication, AcceptedRef, CapsuleRefEdit, CapsuleTransaction,
 };
@@ -29,9 +30,7 @@ use super::{
 };
 use crate::cells::{
     Error, Result,
-    application::{
-        MAX_DOCUMENT_BYTES, MAX_RESULT_BYTES, Mutation, MutationResult, Read, Transaction,
-    },
+    application::{MAX_RESULT_BYTES, Mutation, MutationResult, Read, Transaction},
 };
 pub(crate) use record::Leaf;
 pub(super) use record::unfiled;
@@ -46,11 +45,8 @@ pub(crate) const MAX_PENDING: u64 = 2048;
 /// Refs of new pushes after which an append files older ones. Pushes that are filed
 /// together share the pages that they change, but hold up every push behind them.
 const APPEND_WORK: u64 = 32;
-/// Refs of installed pushes that one [`Settle`] files.
+/// Refs of installed pushes that one [`Settle`] files, unless a single push has more.
 const SETTLE_WORK: u64 = 256;
-/// Refs that one entry can change. The entry then fits into a document even with the
-/// longest names that the origin can hold, unless [`Entry::fits`] finds many quotes.
-pub(crate) const MAX_REFS: usize = 256;
 /// Pushes that one [`Append`] can commit. This bounds how long it holds up the Cell.
 pub(crate) const MAX_GROUP: usize = 32;
 /// How long a push may rely on the access and organization policy that it read.
@@ -183,7 +179,7 @@ impl State {
         Ok(())
     }
 
-    /// File installed entries, the oldest first, until `work` is done.
+    /// File installed entries, the oldest first, for at most `work` unless one takes more.
     fn file(&mut self, context: &mut Transaction<'_>, work: u64) -> Result<()> {
         if self.trimmed == self.applied {
             return Ok(());
@@ -206,9 +202,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// Whether this entry stays below the size that the log and its pages allow.
-    pub(crate) fn fits(&self) -> bool {
-        serde_json::to_vec(self).is_ok_and(|json| json.len() <= MAX_DOCUMENT_BYTES)
+    /// Whether the log can hold this entry together with its leaf.
+    pub(crate) fn fits(&self, leaf: Option<&Leaf>) -> bool {
+        let leaf = leaf.map_or(0, Leaf::text_len);
+        serde_json::to_vec(self).is_ok_and(|json| json.len() + leaf <= ENTRY_TEXT)
     }
 }
 
@@ -314,7 +311,7 @@ fn validate(input: &Submission) -> Result<Names> {
         // The leaf commits to this exact plan and these exact refs.
         || accepted.transaction_id().ok() != Some(transaction.as_str())
         || accepted.leaf.newest_base_root_digest() != input.transaction.base_root_digest()
-        || !(1..=MAX_REFS).contains(&edits.len())
+        || !(1..=MAX_COMMANDS).contains(&edits.len())
         || edits.len() != accepted.refs.len()
         || !edits.iter().zip(&accepted.refs).all(moves)
         || !input.hints.describe(&input.transaction)
@@ -339,8 +336,13 @@ fn validate(input: &Submission) -> Result<Names> {
 }
 
 impl Submission {
-    fn publish_actions(&self, context: &mut Transaction<'_>) -> Result<bool> {
+    /// Reserve what this push starts. Returns false if only a direct publication can.
+    fn publish_events(&self, context: &mut Transaction<'_>) -> Result<bool> {
         use super::actions::{lines, publication, push, refresh};
+        let changes = self.transaction.edits().len();
+        if self.webhooks.is_some() && !webhooks::can_deliver(context, changes)? {
+            return Ok(false);
+        }
         let observed = &self.events.observed;
         let branch = self.events.push.as_deref();
         let events = branch.into_iter().chain(&observed.tags);
@@ -517,6 +519,14 @@ impl Mutation for Append {
             return refuse(Outcome::Policy);
         }
         state.advance(group.applied)?;
+        // An earlier push of many refs can take longer to file than an authority lasts.
+        // So do this before looking at any, and keep it if all of them have ended.
+        let files = state.owed >= APPEND_WORK;
+        if files {
+            // More than new pushes added, so that a log that fell behind catches up.
+            state.file(context, state.owed + state.owed / 2)?;
+            state.owed = 0;
+        }
         let mut outcomes = Vec::with_capacity(count);
         // Earliest end of an authority that an accepted push relies on.
         let mut granted: Option<Authority> = None;
@@ -531,7 +541,7 @@ impl Mutation for Append {
                 granted = Some(granted.map_or(authority, |earlier| earlier.min(authority)));
                 // A direct retry settles the log first. Roll back the whole
                 // group, including reservations made by earlier members.
-                if !push.publish_actions(context)? {
+                if !push.publish_events(context)? {
                     return refuse(Outcome::Busy);
                 }
                 Outcome::Accepted {
@@ -540,13 +550,8 @@ impl Mutation for Append {
                 }
             });
         }
-        let Some(granted) = granted else {
+        if granted.is_none() && !files {
             return Ok(MutationResult::Rejected(outcomes));
-        };
-        if state.owed >= APPEND_WORK {
-            // More than new pushes added, so that a log that fell behind catches up.
-            state.file(context, state.owed + state.owed / 2)?;
-            state.owed = 0;
         }
         context.put_document(STATE, &state)?;
         // Asking the Cell after each push would delay the next append.
@@ -557,7 +562,7 @@ impl Mutation for Append {
             }
         }
         // Storing them took time too, and only the commit makes them count.
-        if !granted.is_current() {
+        if granted.is_some_and(|granted| !granted.is_current()) {
             return refuse(Outcome::Expired);
         }
         Ok(MutationResult::Success(outcomes))
@@ -617,10 +622,9 @@ pub(crate) struct Load;
 
 /// Text of the entries that complete a page.
 const PAGE: usize = 512 * 1024;
-/// Text of the largest leaf, which can grow a little if nothing in it repeats.
-const LEAF_TEXT: usize = (MAX_LEAF + MAX_LEAF / 256).div_ceil(3) * 4;
-// A result has to hold any entry behind the others, or nobody can recover the log.
-const _: () = assert!(PAGE + MAX_DOCUMENT_BYTES + LEAF_TEXT < MAX_RESULT_BYTES);
+/// Text of the largest entry with its leaf. A result has to hold it behind the others,
+/// or nobody can recover the log.
+const ENTRY_TEXT: usize = MAX_RESULT_BYTES - PAGE - 32 * 1024;
 
 /// Take the first entries that make up a page.
 fn page(entries: impl Iterator<Item = Result<Logged>>) -> Result<Vec<Logged>> {

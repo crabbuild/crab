@@ -1171,20 +1171,53 @@ async fn one_push_can_create_move_and_delete_every_branch_that_it_can_name() {
     let requests = Arc::new(Requests::default());
     let host = fleet.start("owner", &requests).await;
     let (repo, path) = fleet.repository(&host).await;
-    let names = (0..MAX_COMMANDS).map(|number| format!("refs/heads/team/{number}"));
+    let names = (2..MAX_COMMANDS).map(|number| format!("refs/heads/team/{number}"));
     let names = names.collect::<Vec<_>>();
-    let push_all = async |source: &str| {
-        let updates = names.iter().map(|name| format!("{source}:{name}"));
+    // The log takes only branches and tags, so these make the pushes direct.
+    let notes = ["refs/notes/first", "refs/notes/second"].map(str::to_owned);
+    let push_all = async |source: &str, notes: &[String]| {
+        let names = names.iter().chain(notes);
+        let updates = names.map(|name| format!("{source}:{name}"));
         push(&path, &url(&host), updates).await;
     };
-    push_all("HEAD").await;
+    push_all("HEAD", &notes[..1]).await;
     let second = commit(&path, "second").await;
-    push_all("HEAD").await;
+    push_all("HEAD", &notes[1..]).await;
     let moved = requests.refs(&repo).await;
     assert!(names.iter().all(|name| moved.get(name) == Some(&second)));
-    push_all("").await;
+    push_all("", &notes).await;
     let left = requests.refs(&repo).await.into_keys();
     assert_eq!(left.collect::<Vec<_>>(), ["refs/heads/main"]);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_of_every_branch_that_it_can_name_waits_for_no_head() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let names = (0..MAX_COMMANDS).map(|number| format!("refs/heads/team/{number}"));
+    let names = names.collect::<Vec<_>>();
+    let tip = commit(&path, "second").await;
+    // Git has its reply before the origin shows any of them.
+    requests.hold(HEADS);
+    push(
+        &path,
+        &url(&host),
+        names.iter().map(|name| format!("HEAD:{name}")),
+    )
+    .await;
+    let listed = success(&path, &["ls-remote", &url(&host), "refs/heads/team/*"]).await;
+    assert_eq!(
+        listed.lines().filter(|line| line.starts_with(&tip)).count(),
+        MAX_COMMANDS
+    );
+    requests.release();
+    wait_for_origin(&requests, &repo, &names[0], &tip).await;
+    // The refs of one push become visible together.
+    let shown = requests.refs(&repo).await;
+    assert!(names.iter().all(|name| shown.get(name) == Some(&tip)));
     host.stop(ShutdownMode::Preserve).await;
 }
 

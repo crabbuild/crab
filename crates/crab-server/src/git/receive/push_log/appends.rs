@@ -5,6 +5,7 @@
 
 use std::sync::Mutex;
 
+use crab_git::receive_wire::MAX_COMMANDS;
 use tokio::sync::{
     Semaphore,
     oneshot::{self, error::RecvError},
@@ -13,7 +14,7 @@ use tokio::sync::{
 use super::lock;
 use crate::cells::{
     Error, Result,
-    repository::git_log::{MAX_GROUP, MAX_REFS, Outcome},
+    repository::git_log::{MAX_GROUP, Outcome},
 };
 
 /// Requests of a session on their way at a time. A push that finds all of them taken
@@ -21,9 +22,10 @@ use crate::cells::{
 const REQUESTS: usize = 4;
 /// Leaf text of one group. A Cell takes requests of up to 4 MiB.
 const GROUP_BYTES: usize = 2 * 1024 * 1024;
-/// What a ref counts beside the leaf text of its push. A group then changes no more refs
-/// than one push can, and holds up the Cell no longer.
-pub(super) const REF_BYTES: usize = GROUP_BYTES / MAX_REFS;
+/// What a ref counts beside the leaf text of its push, which is more than its names and
+/// object IDs take. A group then changes no more refs than one push can, and holds up the
+/// Cell no longer.
+pub(super) const REF_BYTES: usize = GROUP_BYTES / MAX_COMMANDS;
 
 pub(super) struct Appends<T> {
     requests: Semaphore,

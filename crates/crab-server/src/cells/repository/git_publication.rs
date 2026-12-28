@@ -203,9 +203,11 @@ impl Hints {
         let (Some(plan), Ok(id)) = (transaction.plan_id(), transaction.id()) else {
             return false;
         };
+        // A transaction keeps its edits in the order of their names.
+        let edits = transaction.edits();
         let tip = |name: &str| {
-            let mut edits = transaction.edits().iter();
-            edits.find(|edit| edit.ref_name() == name)?.new_oid()
+            let edit = edits.binary_search_by(|edit| edit.ref_name().cmp(name));
+            edits[edit.ok()?].new_oid()
         };
         self.attribution.as_ref().is_none_or(|hint| {
             let mut branches = hint.predecessors.keys();

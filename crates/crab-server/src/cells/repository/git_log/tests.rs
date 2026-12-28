@@ -270,10 +270,9 @@ impl Owner {
         }
     }
 
-    /// Append one push.
+    /// Append one push, however long the test took to prepare it.
     async fn append(&self, mut group: Group) -> Outcome {
-        // Tests may prepare an entry long before they append it.
-        group.pushes[0].authority = Authority::begin();
+        group.pushes[0].authority = Authority::after(Duration::from_secs(60));
         let outcomes = self.write::<Append>(group).await;
         let [outcome] = outcomes.as_slice() else {
             panic!("expected one outcome: {outcomes:?}");
@@ -308,6 +307,19 @@ impl Owner {
             self.heads.insert(moved.name.clone(), head);
         }
         sequence
+    }
+
+    /// Let a webhook receive some events of the repository.
+    async fn subscribe(&self, mut events: serde_json::Value) {
+        let destination = "d".repeat(64);
+        events["id"] = json!(Uuid::now_v7());
+        events["destination"] = json!(&destination);
+        let hook = webhooks::ConfigureInput {
+            destination,
+            expected: None,
+            subscription: serde_json::from_value(events).unwrap(),
+        };
+        assert!(self.write::<webhooks::Configure>(hook).await);
     }
 
     /// Positions of the pushes that wait to be filed.
@@ -528,9 +540,6 @@ async fn appends_file_installed_pushes_in_batches() {
     let mut first = 1;
     // A batch takes half as many pushes again as came since the last one.
     for filed in [APPEND_WORK * 3 / 2, installed] {
-        for _ in 1..APPEND_WORK {
-            owner.create().await;
-        }
         assert_eq!(owner.unfiled().await[0], first);
         let last = owner.create().await;
         first = filed + 1;
@@ -539,7 +548,48 @@ async fn appends_file_installed_pushes_in_batches() {
         let page = owner.load(0).await;
         let pending = page.entries.iter().map(|(sequence, ..)| *sequence);
         assert!(pending.eq(installed + 1..=last));
+        for _ in 1..APPEND_WORK {
+            owner.create().await;
+        }
     }
+    fixtures::close(&owner._server).await;
+}
+
+/// Filing one push of many refs can take longer than the authority of the next lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_keeps_what_it_filed_even_if_its_own_push_expired() {
+    let mut owner = Owner::start().await;
+    for _ in 0..APPEND_WORK {
+        owner.create().await;
+    }
+    owner.applied = APPEND_WORK;
+    let mut late = owner.change(1, &[("refs/heads/late", Some(1))]).await;
+    late.pushes[0].authority = Authority::after(GROUP_TIME / 2);
+    let outcomes = owner.write::<Append>(late).await;
+    assert_eq!(
+        (outcomes, owner.unfiled().await),
+        (vec![Outcome::Expired], vec![])
+    );
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_of_many_refs_is_filed_alone() {
+    let mut owner = Owner::start().await;
+    let names = (0..SETTLE_WORK).map(|number| format!("refs/heads/topic-{number}"));
+    let names = names.collect::<Vec<_>>();
+    let refs = names.iter().map(|name| (name.as_str(), Some(1)));
+    let refs = refs.collect::<Vec<_>>();
+    owner.accept(1).await;
+    let many = owner.change(2, &refs).await;
+    owner.commit(many).await;
+    owner.accept(3).await;
+    let mut unfiled = Vec::new();
+    for _ in 0..3 {
+        owner.settle(owner.epoch, 3).await.unwrap();
+        unfiled.push(owner.unfiled().await);
+    }
+    assert_eq!(unfiled, [vec![2, 3], vec![3], vec![]]);
     fixtures::close(&owner._server).await;
 }
 
@@ -665,7 +715,7 @@ async fn an_entry_changes_several_refs_together() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_entry_must_describe_exactly_its_own_refs() {
     let owner = Owner::start().await;
-    let names: Vec<_> = (0..=MAX_REFS)
+    let names: Vec<_> = (0..=MAX_COMMANDS)
         .map(|n| format!("refs/heads/topic-{n}"))
         .collect();
     let refs: Vec<_> = names.iter().map(|name| (name.as_str(), Some(1))).collect();
@@ -686,7 +736,7 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
         assert!(command.await.is_err());
     }
     assert!(owner.load(0).await.state.is_settled());
-    let allowed = owner.change(1, &refs[..MAX_REFS]).await;
+    let allowed = owner.change(1, &refs[..MAX_COMMANDS]).await;
     assert_eq!(owner.append(allowed).await, accepted_at(1));
     fixtures::close(&owner._server).await;
 }
@@ -695,31 +745,67 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
 async fn a_page_holds_the_largest_entries_that_the_log_takes() {
     let owner = Owner::start().await;
     // A push that moves as many refs as it can, with every field of an entry in use.
-    let largest = async |plan: u8, fill: &str, padding: usize| {
-        let edits = (0..MAX_REFS).map(|number| {
-            let name = format!("refs/tags/{plan:03}/{number:03}{}", fill.repeat(108));
-            assert_eq!(name.len(), 125);
+    let largest = async |padding: usize| {
+        let edits = (0..MAX_COMMANDS).map(|number| {
+            let name = format!("refs/tags/{number:04}{}", "n".repeat(padding));
             CapsuleRefEdit::new(name, None, Some(oid(1)), Some(oid(2)))
         });
-        let (mut group, leaf) = owner.prepare_edits(plan, edits.collect(), padding).await;
-        for moved in &mut group.pushes[0].entry.accepted.refs {
+        let (mut group, _) = owner.prepare_edits(2, edits.collect(), 64).await;
+        let push = &mut group.pushes[0];
+        // The owner stores a leaf with so many long names itself.
+        push.leaf = None;
+        for moved in &mut push.entry.accepted.refs {
             moved.predecessor = Some("a".repeat(64));
             moved.lender = Some(moved.name.clone());
         }
-        (group, leaf)
+        group
     };
-    // Four of them almost make up a page. The next one has the largest leaf too.
-    let (_, small) = largest(5, "n", 64).await;
-    let room = MAX_LEAF - small.len();
-    for (plan, padding) in [(1, 64), (2, 64), (3, 64), (4, 64), (5, room), (6, 64)] {
-        let (push, leaf) = largest(plan, "n", padding).await;
-        assert!(push.pushes[0].entry.fits() && leaf.len() <= MAX_LEAF);
-        assert_eq!(owner.append(push).await, accepted_at(plan.into()));
+    let text = |push: &Group| {
+        let Submission { entry, leaf, .. } = &push.pushes[0];
+        serde_json::to_vec(entry).unwrap().len() + leaf.as_ref().map_or(0, Leaf::text_len)
+    };
+    let fits = |push: &Group| {
+        let push = &push.pushes[0];
+        push.entry.fits(push.leaf.as_ref())
+    };
+    // The first push almost makes up a page. The next one is as large as an entry can be.
+    let room = PAGE - text(&owner.prepare(1, 64).await.0);
+    let (first, _) = owner.prepare(1, room / 4 * 3 - 1024).await;
+    assert!((PAGE - PAGE / 64..PAGE).contains(&text(&first)));
+    let longest = (ENTRY_TEXT - text(&largest(0).await)) / (2 * MAX_COMMANDS);
+    assert!(!fits(&largest(longest + 1).await));
+    let second = largest(longest).await;
+    let third = owner.change(3, &[("refs/heads/topic", Some(1))]).await;
+    for (sequence, push) in (1..).zip([first, second, third]) {
+        assert!(fits(&push));
+        assert_eq!(owner.append(push).await, accepted_at(sequence));
     }
-    assert_eq!(owner.load(0).await.entries.len(), 5);
-    assert_eq!(owner.load(5).await.entries.len(), 1);
-    // JSON needs two bytes for a quote, so such a push has to go to the origin directly.
-    assert!(!largest(0, "\"", 64).await.0.pushes[0].entry.fits());
+    assert_eq!(owner.load(0).await.entries.len(), 2);
+    assert_eq!(owner.load(2).await.entries.len(), 1);
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deliveries_of_too_many_refs_need_a_direct_publication() {
+    let owner = Owner::start().await;
+    let events = json!({ "push": true, "pull_request": true });
+    owner.subscribe(events).await;
+    // JSON needs two bytes for a quote.
+    let names = (0..257).map(|number| format!("refs/heads/{number:03}{}", "\"".repeat(111)));
+    let names = names.collect::<Vec<_>>();
+    let refs = names.iter().map(|name| (name.as_str(), Some(1)));
+    let refs = refs.collect::<Vec<_>>();
+    let mut outcomes = Vec::new();
+    for refs in [&refs[..], &refs[1..]] {
+        let mut push = owner.change(1, refs).await;
+        push.pushes[0].webhooks = Some(Vec::new());
+        outcomes.push(owner.append(push).await);
+    }
+    let accepted = Outcome::Accepted {
+        sequence: 1,
+        delivers: true,
+    };
+    assert_eq!(outcomes, [Outcome::Busy, accepted]);
     fixtures::close(&owner._server).await;
 }
 
@@ -1078,16 +1164,8 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
         body: String::new(),
     };
     owner.write::<issues::CreateIssue>(issue).await;
-    let destination = "d".repeat(64);
-    let subscription = serde_json::json!({
-        "id": Uuid::now_v7(), "destination": &destination, "push": true, "pull_request": false,
-    });
-    let hook = webhooks::ConfigureInput {
-        destination,
-        expected: None,
-        subscription: serde_json::from_value(subscription).unwrap(),
-    };
-    assert!(owner.write::<webhooks::Configure>(hook).await);
+    let events = json!({ "push": true, "pull_request": false });
+    owner.subscribe(events).await;
     let push = async || {
         let (mut group, _) = owner.prepare(1, 64).await;
         let push = &mut group.pushes[0];
@@ -1146,17 +1224,8 @@ async fn deliveries_and_issue_closures_commit_only_with_their_push() {
 #[tokio::test(flavor = "multi_thread")]
 async fn created_and_deleted_refs_queue_their_own_events() {
     let mut owner = Owner::start().await;
-    let destination = "d".repeat(64);
-    let subscription = serde_json::json!({
-        "id": Uuid::now_v7(), "destination": &destination, "push": false, "pull_request": false,
-        "create": true, "delete": true,
-    });
-    let hook = webhooks::ConfigureInput {
-        destination,
-        expected: None,
-        subscription: serde_json::from_value(subscription).unwrap(),
-    };
-    assert!(owner.write::<webhooks::Configure>(hook).await);
+    let events = json!({ "push": false, "pull_request": false, "create": true, "delete": true });
+    owner.subscribe(events).await;
     let (topic, tag) = ("refs/heads/topic", "refs/tags/v1");
     for (plan, refs) in [
         (1, [(topic, Some(1)), (tag, Some(1))]),

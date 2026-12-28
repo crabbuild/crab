@@ -147,6 +147,9 @@ impl Mutation for Record {
                 None => 0,
             };
             context.put_document(&format!("{prefix}{next:020}"), &link)?;
+            if next < MAX_TRANSITIONS {
+                continue;
+            }
             for (key, old) in context.documents_after::<Transition>(&prefix, None, 2)? {
                 let expired = sequence(&prefix, &key)?.saturating_add(MAX_TRANSITIONS) <= next;
                 // Failed attempts must not evict the last proven publication.

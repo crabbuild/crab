@@ -1091,8 +1091,9 @@ before the reply. Only Cellar's own durability remains.
 
 | Publication | Path |
 | --- | --- |
-| Git pushes that change up to 256 branches or tags | Log |
-| Other ref namespaces, more than 256 refs, ref names above 125 bytes, a first branch that has to become the default one | Direct |
+| Git pushes of branches and tags | Log |
+| Other ref namespaces, ref names above 125 bytes, a first branch that has to become the default one | Direct |
+| More than 256 refs in a repository with webhooks, whose deliveries then name a receipt instead of the refs | Direct |
 | Merges, browser edits, ref APIs and S3 or Hub writes | Direct |
 | Forks, mirrors, imports and organizations under billing | Direct |
 | Deletions that retarget stacked pull requests, issue closures in other repositories | Direct |
@@ -1156,8 +1157,8 @@ which list what a push packs and what its refs show. See
 A Cell runs one request after another, and each has to become durable. The owner
 keeps up to four [appends](src/git/receive/push_log/appends.rs) on their way.
 Pushes that find all four taken go together in the next one, up to 32 pushes and
-2 MiB. Each ref counts as 8 KiB beside the leaves, so an append changes at most
-256 refs.
+2 MiB. Each ref counts as 2 KiB beside the leaves, so an append changes at most
+1,024 refs, which is what one push can name.
 
 | In one append | What happens |
 | --- | --- |
@@ -1183,6 +1184,8 @@ git push                             later, for 32 or more pushes at once
 
 Later appends file the installed pushes, the oldest first. A log that ends its
 session files the rest, so nothing is left in it when a direct publication starts.
+Filing a push of many refs can outlast the access check of the pushes that wait
+behind it. They are then checked again, but the append keeps what it filed.
 
 | Reader | Finds a push that is not filed yet |
 | --- | --- |

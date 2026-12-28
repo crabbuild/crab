@@ -213,12 +213,13 @@ pub(super) fn find<T>(
     Ok(None)
 }
 
-/// File pushes up to position `last`, the oldest first, until `limit` work is done.
+/// File pushes up to position `last`, the oldest first. They take at most `limit` work
+/// together, unless the first one takes more.
 ///
 /// This stores their hints where readers look for them and turns the rows into
 /// receipts. Returns the last position that needs no more filing.
 pub(super) fn file(context: &mut Transaction<'_>, last: u64, limit: u64) -> Result<u64> {
-    let mut pushes = Vec::new();
+    let mut pushes = Vec::<(u64, _, _)>::new();
     let mut done = 0;
     let mut filed = last;
     for record in after(context, 0)? {
@@ -227,11 +228,13 @@ pub(super) fn file(context: &mut Transaction<'_>, last: u64, limit: u64) -> Resu
             break;
         }
         done += record.work();
-        pushes.push((sequence, record.names, record.header));
-        if done >= limit {
-            filed = sequence;
+        if done > limit
+            && let Some((latest, ..)) = pushes.last()
+        {
+            filed = *latest;
             break;
         }
+        pushes.push((sequence, record.names, record.header));
     }
     let mut receipts = Vec::with_capacity(8 + pushes.len() * (8 + Names::SIZE));
     receipts.extend_from_slice(&context.now_ms().to_le_bytes());

@@ -97,7 +97,7 @@ const MAX_LOGGED_NAME: usize = (255 - ".json".len()) / 2;
 /// The origin must be able to take whatever the log accepts. The direct path tells
 /// the client if it cannot.
 fn fits_push_log(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
-    (1..=crate::cells::repository::git_log::MAX_REFS).contains(&updates.len())
+    !updates.is_empty()
         && updates.iter().all(|update| {
             webhooks::is_public_ref(&update.name)
                 && update.name.len() <= MAX_LOGGED_NAME

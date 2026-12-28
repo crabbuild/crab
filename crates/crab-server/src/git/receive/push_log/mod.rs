@@ -1447,7 +1447,7 @@ impl Turn {
             placement: self.session.placement,
             accepted,
         };
-        if !entry.fits() {
+        if !entry.fits(packed.as_ref()) {
             return Ok(Commit::Direct);
         }
         let lenders = entry.accepted.refs.iter();
