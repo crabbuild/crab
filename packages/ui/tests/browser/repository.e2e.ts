@@ -13062,6 +13062,177 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
   ).toBeVisible();
 });
 
+test("Data Studio gallery limits thumbnails, opens pinned media and restores saved column settings", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const rows = Array.from({ length: 7 }, (_, i) => ({
+    row_idx: i,
+    row: {
+      photo: "photo" + i + ".png",
+      label: i % 2,
+      details: { nested: { note: "see me" } },
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Look here" },
+            { type: "image", path: "photo0.png" },
+          ],
+        },
+      ],
+      remote: "https://example.org/skip.png",
+    },
+  }));
+  await routePreviewFiles(
+    page,
+    Object.fromEntries(
+      rows.map(({ row }, i) => [
+        row.photo,
+        { text: null, bytes: png, size: i === 4 ? 3145728 : png.length },
+      ]),
+    ),
+  );
+  const previews: string[] = [],
+    blobs: string[] = [];
+  page.on("request", (r) => {
+    const url = new URL(r.url());
+    if (url.hostname === "example.org")
+      throw new Error("Remote image requested");
+    if (
+      !url.pathname.endsWith("/file-preview") &&
+      !url.pathname.endsWith("/blob")
+    )
+      return;
+    expect(url.searchParams.get("rev")).toBe(oid);
+    (url.pathname.endsWith("/file-preview") ? previews : blobs).push(
+      url.searchParams.get("path_hex")!,
+    );
+  });
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname } = new URL(route.request().url());
+    const split = { config: "default", split: "train" };
+    const ready = { commit: oid, ...split, state: "ready", rows: rows.length };
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...split, files: ["train.jsonl"], viewer: true }],
+        },
+      });
+    if (pathname.endsWith("/index")) return route.fulfill({ json: ready });
+    if (pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...ready,
+          columns: [],
+          class_names: { label: ["Apple", "Pear"] },
+        },
+      });
+    return route.fulfill({ json: { ...ready, next_offset: null, rows } });
+  });
+  await page.goto("/team/project/datasets/main");
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  const grid = studio.getByRole("table", { name: "Dataset rows" });
+  await grid
+    .getByRole("separator", { name: "Resize label" })
+    .press("ArrowRight");
+  const width = await grid
+    .getByRole("separator", { name: "Resize label" })
+    .getAttribute("aria-valuenow");
+  await studio.getByRole("button", { name: "Grid settings" }).click();
+  await page.getByRole("checkbox", { name: "remote", exact: true }).uncheck();
+  await page.getByRole("checkbox", { name: "Compact rows" }).check();
+  await page.getByRole("button", { name: "Pin label", exact: true }).click();
+  await page.getByRole("button", { name: "Save layout" }).click();
+  await page.reload();
+  await expect(grid).toHaveClass(/compact-grid/);
+  await expect(
+    grid.getByRole("separator", { name: "Resize label" }),
+  ).toHaveAttribute("aria-valuenow", width!);
+  await expect(grid.getByRole("columnheader").nth(1)).toContainText("label");
+  await expect(
+    grid.getByRole("separator", { name: "Resize remote" }),
+  ).toHaveCount(0);
+  await grid
+    .getByRole("button", { name: /Class distribution for label/ })
+    .click();
+  await expect(
+    grid.getByRole("button", { name: /Apple · ID 0 · 4 rows/ }),
+  ).toBeVisible();
+  expect(previews).toHaveLength(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await studio.getByRole("button", { name: "Gallery", exact: true }).click();
+  const gallery = studio.getByRole("region", { name: "Media gallery" });
+  await expect(gallery.getByRole("img")).toHaveCount(5);
+  expect(previews).toHaveLength(6);
+  expect(blobs).toHaveLength(5);
+  expect(blobs).not.toContain(pathHex("photo4.png"));
+  await expectNoAccessibilityViolations(page);
+  await gallery
+    .getByRole("button", { name: "Open image photo0.png from row 1" })
+    .click();
+  const modal = page.getByRole("dialog", { name: "photo0.png" });
+  await expect(
+    modal.getByRole("img", { name: "Preview of photo0.png" }),
+  ).toBeVisible();
+  await modal.getByRole("slider", { name: "Image zoom" }).press("ArrowRight");
+  await expect(modal.getByText("125%")).toBeVisible();
+  await modal.getByRole("button", { name: "Next", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "photo1.png" })
+    .getByRole("button", { name: "Copy row link" })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toContain(oid + "?");
+  expect(
+    new URL(
+      await page.evaluate(() => navigator.clipboard.readText()),
+    ).searchParams.get("row"),
+  ).toBe("2");
+  await page.keyboard.press("Escape");
+  await expect(
+    gallery.getByRole("button", { name: "Open image photo0.png from row 1" }),
+  ).toBeFocused();
+  await gallery.getByRole("button", { name: "Next media" }).click();
+  await expect(gallery.getByRole("img", { name: "photo6.png" })).toBeVisible();
+  await studio.getByRole("button", { name: "Table", exact: true }).click();
+  await grid
+    .getByRole("button", { name: "Inspect row 1", exact: true })
+    .click();
+  const inspector = page.getByRole("dialog", { name: "Row 1" });
+  await expect(inspector.getByLabel("messages timeline")).toContainText(
+    "Look here",
+  );
+  await inspector
+    .getByRole("button", { name: "Show image · photo0.png" })
+    .click();
+  await expect(
+    inspector.getByRole("img", { name: "photo0.png" }),
+  ).toBeVisible();
+  await inspector.getByRole("button", { name: "1 field", exact: true }).click();
+  await inspector.getByRole("button", { name: "Explore nested" }).click();
+  await expect(inspector.getByText("/nested", { exact: true })).toBeVisible();
+  await inspector.getByRole("button", { name: "Up one level" }).click();
+  await expect(
+    inspector.getByRole("button", { name: "Explore nested" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await studio.getByRole("button", { name: "Grid settings" }).click();
+  await page.getByRole("button", { name: "Reset layout" }).click();
+  await page.reload();
+  await expect(
+    grid.getByRole("separator", { name: "Resize remote" }),
+  ).toHaveCount(1);
+  await expect(grid).not.toHaveClass(/compact-grid/);
+});
+
 test("Data Studio plays repository audio and video after switching splits on mobile", async ({
   page,
 }) => {
@@ -13127,6 +13298,10 @@ test("Data Studio plays repository audio and video after switching splits on mob
   ]) {
     await studio.getByText("Preview " + kind, { exact: true }).click();
     const player = studio.getByRole("region", { name });
+    if (kind === "audio")
+      await expect(
+        player.getByRole("slider", { name: "Seek on waveform" }),
+      ).toBeVisible();
     await player.getByRole("button", { name: "Play", exact: true }).click();
     await expect
       .poll(() =>

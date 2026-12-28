@@ -11,6 +11,7 @@ import {
   matchesChart,
   readChartSelection,
 } from "../files/previews/data/sql-chart";
+import { MediaGallery, media } from "./media";
 import { RowsTable } from "./grid";
 import {
   OPERATORS,
@@ -151,7 +152,7 @@ function RowBrowser({
   );
   const [searchError, setSearchError] = useState("");
   const [filterOpen, setFilterOpen] = useState(!!seed);
-  const [requested, setView] = useState<"table" | "charts">();
+  const [requested, setView] = useState<"table" | "charts" | "gallery">();
   const [incoming] = useState(() => readChartSelection(params));
   const [chart, setChart] = useState<ChartSelection>(incoming ?? {});
   const searchHelp = useId();
@@ -196,7 +197,18 @@ function RowBrowser({
     () => columns.slice(0, MAX_COLUMNS),
     [columns],
   );
-  const grid = useGrid(visibleColumns, 88);
+  const grid = useGrid(
+    visibleColumns,
+    88,
+    JSON.stringify(["crab:dataset-grid", account, repo.id, rev, config, split]),
+  );
+  const assets = useMemo(
+    () =>
+      page?.rows.some(({ row }) =>
+        visibleColumns.some((column) => media(row[column])),
+      ),
+    [page, visibleColumns],
+  );
   const settings = useMemo(
     () =>
       (requested === "charts" || (!requested && incoming)) && page
@@ -287,7 +299,11 @@ function RowBrowser({
             spacing={0}
             value={view}
             onValueChange={(value) => {
-              if (value === "table" || value === "charts") {
+              if (
+                value === "table" ||
+                value === "charts" ||
+                value === "gallery"
+              ) {
                 if (invalid) setChart({});
                 setView(value);
               }
@@ -309,6 +325,16 @@ function RowBrowser({
             >
               <GraphIcon /> Charts
             </ToggleGroupItem>
+            {(assets || view === "gallery") && (
+              <ToggleGroupItem
+                role="button"
+                aria-checked={undefined}
+                aria-pressed={view === "gallery"}
+                value="gallery"
+              >
+                Gallery
+              </ToggleGroupItem>
+            )}
           </ToggleGroup>
           <p className="m-0 text-xs text-muted-foreground tabular-nums sm:text-sm">
             {formatCount(index.rows, "row")} in this split
@@ -590,7 +616,15 @@ function RowBrowser({
           page ? (
             <>
               {page.rows.length ? (
-                view === "charts" ? (
+                view === "gallery" ? (
+                  <MediaGallery
+                    key={JSON.stringify([selection, offset, projection, sort])}
+                    rows={page.rows}
+                    columns={visibleColumns}
+                    projection={projection}
+                    view={studio}
+                  />
+                ) : view === "charts" ? (
                   <Suspense
                     fallback={
                       <Skeleton
