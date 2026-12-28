@@ -29,11 +29,8 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
     api::read_admission,
-    auth::personal_tokens::Scope as PatScope,
     cells::{
         Address,
-        directory::IdentityKey,
-        organization::Role as OrgRole,
         package_registry::RegistryVisibility,
         package_registry::{
             ListSummariesInput, RegistryRecord,
@@ -51,7 +48,7 @@ use crate::{
     huggingface::WriteRefusal,
     packages::{
         PackageError, cell_identity, cells,
-        oci::auth::{OciAction, PublishGrant, owner_role},
+        oci::auth::{OciAction, PublishGrant, pat_allowed_actions},
         package_storage, parse_token_secret, registry_for_route, resolve_registry,
         verify_registry_token,
     },
@@ -358,32 +355,21 @@ async fn verify_access(
     let Some(identity) = principal.identity() else {
         return Err(ProtocolError::unauthorized("invalid credential"));
     };
-    let key = IdentityKey {
-        issuer: identity.issuer.clone(),
-        subject: identity.subject.clone(),
-    };
-    let role = match &registry {
-        Some(registry) => owner_role(server, &key, &registry.owner)
-            .await
-            .map_err(|_| ProtocolError::unavailable("failed to verify membership"))?,
-        None => None,
-    };
-    let has_repo = principal
-        .personal_token()
-        .is_some_and(|pat| pat.has(PatScope::Repo));
-    let member = has_repo && role.is_some();
-    let Some(registry) =
-        registry.filter(|registry| member || registry.visibility == RegistryVisibility::Public)
-    else {
+    let Some(registry) = registry else {
         return Err(ProtocolError::not_found("package registry not found"));
     };
-    let allowed = match action {
-        ProtocolAction::Read => true,
-        ProtocolAction::Write => member,
-        // Deleting is registry administration, as in the management API.
-        ProtocolAction::Delete => has_repo && role == Some(OrgRole::Owner),
+    let action = match action {
+        ProtocolAction::Read => OciAction::Pull,
+        ProtocolAction::Write => OciAction::Push,
+        ProtocolAction::Delete => OciAction::Delete,
     };
-    if !allowed {
+    let allowed = pat_allowed_actions(server, &principal, &registry, &[OciAction::Pull, action])
+        .await
+        .map_err(|_| ProtocolError::unavailable("failed to verify membership"))?;
+    if !allowed.contains(&OciAction::Pull) {
+        return Err(ProtocolError::not_found("package registry not found"));
+    }
+    if !allowed.contains(&action) {
         return Err(ProtocolError::forbidden(
             "account permissions are insufficient for this organization registry",
         ));
@@ -392,14 +378,7 @@ async fn verify_access(
         .personal_token()
         .ok_or_else(|| ProtocolError::unauthorized("invalid package credential"))?;
     Ok(AuthorizedProtocol {
-        grant: PublishGrant::Personal(
-            pat.grant_identity().0,
-            match action {
-                ProtocolAction::Read => OciAction::Pull,
-                ProtocolAction::Write => OciAction::Push,
-                ProtocolAction::Delete => OciAction::Delete,
-            },
-        ),
+        grant: PublishGrant::Personal(pat.grant_identity().0, action),
         registry,
         actor: format!("{}:{}", identity.issuer, identity.subject),
     })

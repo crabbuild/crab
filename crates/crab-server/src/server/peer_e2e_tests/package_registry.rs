@@ -95,6 +95,11 @@ impl Proof {
             .unwrap()
             .unwrap();
         assert!(registry.writes_paused);
+        assert!(registry.short_lived_writers);
+        assert_eq!(
+            (registry.stored_bytes, registry.quota_bytes),
+            (16384, 16384)
+        );
         let tags = packages::package_tags(host.server.as_ref().unwrap(), self.registry, "tool")
             .await
             .unwrap();
@@ -154,7 +159,7 @@ async fn handoff(first: Host, second: Host) -> Proof {
         reg.id,
         "publisher".into(),
         TokenScope::Write,
-        None,
+        Some(crate::cells::unix_now_ms().unwrap() as u64 + 900_000),
         "local",
     )
     .await
@@ -175,6 +180,9 @@ async fn handoff(first: Host, second: Host) -> Proof {
     let policy = |expected_policy_revision, writes_paused| UpdateRegistryPolicyInput {
         expected_policy_revision,
         writes_paused: Some(writes_paused),
+        quota_bytes: Some(16384),
+        publisher_teams: None,
+        short_lived_writers: Some(true),
         display_name: None,
         description: None,
         visibility: None,

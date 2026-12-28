@@ -12,9 +12,8 @@ use crate::cells::{
 };
 
 const UPLOAD_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-// Expired sessions each new session closes. Abandoned pushes are rare, so a
-// small batch keeps up without a background scan.
-const EXPIRED_UPLOADS_PER_START: i64 = 4;
+const EXPIRY_BATCH: i64 = 4;
+pub(crate) const DELETE_BATCH: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -93,7 +92,7 @@ impl Mutation for StartUpload {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         if input.upload_id.is_nil() || input.image.is_empty() {
             return Err(Error::Invalid("invalid upload initiation input"));
         }
@@ -146,23 +145,35 @@ fn close_expired_uploads(context: &Transaction<'_>, now: u64) -> Result<Vec<Stri
          LIMIT ?",
         &[
             SqlValue::Integer(now as i64),
-            SqlValue::Integer(EXPIRED_UPLOADS_PER_START),
+            SqlValue::Integer(EXPIRY_BATCH),
         ],
     )?;
     let mut keys = Vec::new();
     for row in expired.rows {
         let upload_id = SqlValue::Blob(req_uuid(&row[0])?.as_bytes().to_vec());
+        // Cap the metadata transaction as well as provider deletes. An
+        // expired session cannot accept writes while its remaining parts
+        // wait for a later pass.
         let parts = context.query(
-            "SELECT object_key FROM oci_upload_parts WHERE upload_id = ?",
-            std::slice::from_ref(&upload_id),
+            "DELETE FROM oci_upload_parts WHERE upload_id = ?1 AND part_seq IN (
+                 SELECT part_seq FROM oci_upload_parts WHERE upload_id = ?1 ORDER BY part_seq LIMIT ?2
+             ) RETURNING object_key",
+            &[upload_id.clone(), SqlValue::Integer((DELETE_BATCH - keys.len()) as i64)],
         )?;
         for part in parts.rows {
             keys.push(req_text(&part[0])?);
         }
-        context.query(
-            "DELETE FROM oci_upload_parts WHERE upload_id = ?",
-            std::slice::from_ref(&upload_id),
-        )?;
+        if keys.len() == DELETE_BATCH
+            && !context
+                .query(
+                    "SELECT 1 FROM oci_upload_parts WHERE upload_id = ? LIMIT 1",
+                    std::slice::from_ref(&upload_id),
+                )?
+                .rows
+                .is_empty()
+        {
+            break;
+        }
         context.query(
             "UPDATE oci_uploads
              SET state = 'cancelled', revision = revision + 1, updated_at_ms = ?
@@ -193,7 +204,10 @@ impl Read for GetUpload {
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(None);
         };
-        if upload.image != input.image {
+        if upload.image != input.image
+            || (upload.state == UploadState::Active
+                && now_u64(context.now_ms())? >= upload.expires_at_ms)
+        {
             return Ok(None);
         }
         Ok(Some(upload))
@@ -232,14 +246,14 @@ impl Mutation for AppendUploadPart {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
+        let metadata = require_writable_metadata(context)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(AppendPartOutcome::NotFound));
         };
         if upload.image != input.image {
             return Ok(MutationResult::Rejected(AppendPartOutcome::NotFound));
         }
-        super::tokens::require_writer(context, &upload.actor)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &upload.actor)?;
         let now = now_u64(context.now_ms())?;
         if upload.state != UploadState::Active || now >= upload.expires_at_ms {
             return Ok(MutationResult::Rejected(AppendPartOutcome::Closed));
@@ -301,6 +315,7 @@ impl Mutation for AppendUploadPart {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompleteUploadInput {
+    pub expected_revision: u64,
     pub upload_id: Uuid,
     pub image: String,
     pub digest: String,
@@ -321,6 +336,9 @@ pub(crate) enum CompleteUploadOutcome {
     },
     NotFound,
     Closed,
+    Changed {
+        committed_offset: u64,
+    },
 }
 
 pub(crate) struct CompleteUpload;
@@ -336,7 +354,7 @@ impl Mutation for CompleteUpload {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(CompleteUploadOutcome::NotFound));
         };
@@ -358,12 +376,19 @@ impl Mutation for CompleteUpload {
         if upload.state != UploadState::Active || now >= upload.expires_at_ms {
             return Ok(MutationResult::Rejected(CompleteUploadOutcome::Closed));
         }
+        // A PATCH can land while the final PUT is assembling its snapshot.
+        // Never consume a part that was absent from the verified stream.
+        if input.expected_revision != upload.revision {
+            return Ok(MutationResult::Rejected(CompleteUploadOutcome::Changed {
+                committed_offset: upload.committed_offset,
+            }));
+        }
         let (blob, reused) = upsert_registry_blob(
             context,
             &input.digest,
             input.size,
             input.locator_id,
-            metadata.storage_generation,
+            &metadata,
             input.storage_kind,
             now,
         )?;
@@ -420,6 +445,7 @@ impl Mutation for CompleteUpload {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CancelUploadInput {
+    pub actor: String,
     pub upload_id: Uuid,
     pub image: String,
 }
@@ -443,13 +469,17 @@ impl Mutation for CancelUpload {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
+        let metadata = require_writable_metadata(context)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(CancelUploadOutcome::NotFound));
         };
-        if upload.image != input.image {
+        if upload.image != input.image
+            || upload.actor != input.actor
+            || upload.state != UploadState::Active
+        {
             return Ok(MutationResult::Rejected(CancelUploadOutcome::NotFound));
         }
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let now = now_u64(context.now_ms())?;
         let part_object_keys = upload
             .parts
@@ -544,4 +574,61 @@ pub(super) fn load_upload(
         expires_at_ms: req_u64(expires_at_ms)?,
         parts,
     }))
+}
+
+pub(super) fn cleanup_due(context: &Transaction<'_>) -> Result<bool> {
+    let rows = context.query(
+        "SELECT 1 FROM oci_pending_deletes UNION ALL
+         SELECT 1 FROM oci_uploads WHERE state = 'active' AND expires_at_ms <= ? LIMIT 1",
+        &[SqlValue::Integer(context.now_ms())],
+    )?;
+    Ok(!rows.rows.is_empty())
+}
+
+pub(crate) struct ReapUploads;
+
+impl Mutation for ReapUploads {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 28;
+    type Input = ();
+    type Output = Vec<String>;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<MutationResult<Self::Output>> {
+        require_writable_metadata(context)?;
+        close_expired_uploads(context, now_u64(context.now_ms())?)?;
+        let rows = context.query(
+            "SELECT object_key FROM oci_pending_deletes ORDER BY object_key LIMIT ?",
+            &[SqlValue::Integer(DELETE_BATCH as i64)],
+        )?;
+        let keys = rows
+            .rows
+            .iter()
+            .map(|row| req_text(&row[0]))
+            .collect::<Result<_>>()?;
+        advance(context)?;
+        Ok(MutationResult::Success(keys))
+    }
+}
+
+pub(crate) struct AckPartDeletes;
+
+impl Mutation for AckPartDeletes {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 29;
+    type Input = Vec<String>;
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, keys: Self::Input) -> Result<MutationResult<()>> {
+        if keys.len() > DELETE_BATCH {
+            return Err(Error::Invalid("too many upload cleanup acknowledgments"));
+        }
+        for key in keys {
+            context.query(
+                "DELETE FROM oci_pending_deletes WHERE object_key = ?",
+                &[SqlValue::Text(key)],
+            )?;
+        }
+        advance(context)?;
+        Ok(MutationResult::Success(()))
+    }
 }

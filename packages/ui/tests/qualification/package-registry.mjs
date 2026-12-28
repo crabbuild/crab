@@ -293,12 +293,18 @@ try {
 
   await button("Settings & Policy").click();
   const pause = page.getByLabel("Pause content writes");
+  const strict = page.getByLabel("Require short-lived registry tokens");
+  const quota = page.getByLabel("Storage quota in bytes");
+  await strict.check();
+  await quota.fill(String(bytes.length));
   await pause.check();
   await button("Save Policy").click();
   const paused = page.getByText("Writes paused", { exact: true });
   await expect(paused).toBeVisible();
   await page.reload();
   await expect(pause).toBeChecked();
+  await expect(strict).toBeChecked();
+  await expect(quota).toHaveValue(String(bytes.length));
   assert.deepEqual(await (await page.request.get(path)).body(), bytes);
   await pause.uncheck();
   await button("Save Policy").click();

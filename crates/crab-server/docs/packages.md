@@ -83,6 +83,58 @@ for 24 hours. Tag it or change the policy during that time to keep it longer.
 An explicit delete still takes effect immediately. A soft delete does not
 free storage. Never delete shared Xet content to reclaim a package.
 
+## Limit publishers and stored bytes
+
+Use **Settings & Policy** as an organization owner. Each PATCH to
+`/api/package-registries/{registry_id}` needs the current
+`expected_policy_revision`. Omitted fields keep their values.
+
+| Setting | Enforcement |
+| --- | --- |
+| `short_lived_writers: true` | Publishing, tag changes, yanks and protocol deletes require a registry token with the correct scope and an original lifetime of at most one hour. Browser uploads and personal tokens lose write access. |
+| `publisher_teams` | Array of up to 100 distinct active team UUIDs in this organization. Restricts personal-token publishing to owners and effective members of those teams. Owners retain exclusive personal-token delete permission. |
+| `quota_bytes` | Maximum committed payload size in bytes, up to 9,007,199,254,740,991. Zero disables the limit. Read `stored_bytes` for the current charge. |
+
+**For CI**, enable short-lived writers, then issue a 15 or 45 minute write
+token under **Access Tokens**. The token API accepts an absolute
+`expires_at_ms` in Unix milliseconds. Use one identity for the entire upload.
+Longer-lived registry tokens retain read access and regain their original
+scope if the restriction is removed. Revoke unused tokens before relaxing
+the policy. Owners can still manage credentials, restore versions and run
+retention. Pause writes to block those content changes too.
+
+**For team publishing**, configure `publisher_teams` through the API.
+Read the saved IDs with an owner session at
+`GET /api/package-registries/{registry_id}/publisher-teams`. A deleted team
+grants no access. Send an empty array to allow all organization members
+again. Test with a member's repo-scoped personal token before and after
+removing team access. Pulls should continue and a new push should fail.
+The team list does not restrict registry tokens. Short-lived writer mode
+takes precedence over all personal-token grants.
+
+**For capacity**, count every blob digest once per registry and every OCI
+manifest body once per image and digest, including untagged content.
+Retries, mounts and restores can reuse bytes at the limit. A new payload
+that would exceed the limit fails with 403 after staging. Lowering a quota
+keeps existing content. Activity shows live sizes, which can count a shared
+layer in several images or omit deleted versions. Neither measure predicts
+physical storage costs. Reserve separate space for upload parts, staging,
+metadata, shared Xet content and provider versions.
+
+## Reclaim interrupted OCI uploads
+
+Upload sessions expire 24 hours after creation. New uploads and a daily
+sweep close up to four expired sessions and detach at most 64 parts per
+batch. Each active OCI registry gets one scheduled check per day, shared
+across replicas. The worker takes up to ten batches per claim and reschedules
+remaining work. It skips paused registries.
+
+A committed close queues the exact part keys before deletion. A failed
+DELETE or lost acknowledgment leaves those keys for retry. Missing objects
+count as removed. Monitor `crab_registry_retention_failures_total` and check
+storage permissions on failures. This covers parts recorded by the registry.
+An object staged without a committed part record still needs reconciliation.
+
 ## Pause writes to a registry
 
 1. As an organization owner, open **Settings & Policy**, select **Pause
@@ -111,9 +163,12 @@ rollback until you verify the restored policy and grants.
 
 The directory requests 12 records per page and reads at most eight registry
 Cells concurrently per request. Opening activity loads usage for that
-registry. Aggregation cost depends on its contents. Registry prefix filters
+registry. Package totals and recent activity use transactional counters and
+indexes. OCI totals sum one row per image. Registry prefix filters
 and cursor pages avoid walking earlier directory pages. Package substring
-search can still scan names within the selected registry.
+search can still scan all live versions to match historical display names.
+Retention visits older candidates first. Histories with no eligible versions
+can still require a full pass. RubyGems ranks releases across platform builds.
 
 Each node admits up to 32 browser registry reads including waiters. They
 wait up to two seconds for one of the eight shared application slots.
@@ -136,6 +191,7 @@ delays release the queue. Registries still share node capacity.
 | New 1 MiB whole file | One conditional PUT, 1 MiB retained |
 | New 64 MiB whole file with Xet off | Multipart initiation, eight 8 MiB part PUTs and completion, 64 MiB retained |
 | Repeated upload of identical whole bytes | Same staging writes, then one best-effort DELETE of the redundant object |
+| OCI upload cleanup | One DELETE per recorded part, no payload reads or LIST, up to 640 scheduled deletes per claim before retries |
 | Xet download | Recipe and reconstruction reads for the requested content |
 
 These budgets exclude Cell metadata, cold restores, authentication and provider
@@ -164,8 +220,10 @@ Follow the [coordinated replacement procedure](../deploy/operations.md#replace-a
 Plan downtime. Mixed versions on the same root are unsupported. Registry
 Cell operation 12 still accepts a unit request and returns the newest 200
 tokens. Cursor pages use operation 14. Older nodes cannot answer the new
-filters, pages or recovery queries. Operation 64 checks for due retention work
-without producing a preview. Existing registries start with writes enabled.
+filters, pages or recovery queries. Operation 64 selects version retention or upload
+cleanup. Operations 28 and 29 claim and acknowledge upload cleanup. Operation
+65 reads publisher team IDs. Existing registries start with writes enabled,
+no team restriction and no quota.
 
 1. Stop publication, close public ingress, pause automation and drain every
    node including retention workers. Record the image, schema, credential
@@ -174,7 +232,9 @@ without producing a preview. Existing registries start with writes enabled.
    routes, tokens, receipts, staged upload parts, manifests, whole blobs,
    Xet recipes and shared objects. Keep the previous image and chart.
 3. Start the candidate on an isolated copy with cold caches. First access
-   installs missing registry indexes and restore state. Measure this on the
+   installs indexes and backfills [usage counters](../src/cells/package_registry/usage.sql)
+   from versions, assets, manifests and edges in one transaction. Allow
+   temporary disk space for sorting and measure the first open on the
    largest registry. Check active and revoked tokens, last-page cursors,
    tag targets, full and ranged bytes, and an interrupted publication.
 4. Stop one owner and repeat through its peer. Restore the backup to a new
@@ -246,7 +306,8 @@ The backup fixture copies a quiescent development metadata bucket and
 payload store independently. The RustFS handoff uses two nodes on the same
 build with object durability. It pauses writes before handoff, checks refusal
 on the surviving node, resumes and replays a lost response. The backup drill
-also checks the pause, revocations, receipts, tags and bytes after restore.
+also checks the pause, short-lived writer policy, quota, charged bytes,
+revocations, receipts, tags and payload bytes after restore.
 
 The [RustFS meter](../../../crab/scripts/e2e/qualify_registry_storage.py)
 accepts the compiled `crab-server` library test executable. It counts payload

@@ -114,7 +114,7 @@ impl Mutation for PutManifest {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let metadata = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         if input.image.is_empty()
             || input.digest.is_empty()
             || input.publication_id.is_nil()
@@ -158,6 +158,7 @@ impl Mutation for PutManifest {
                 .ok_or(Error::Invalid("manifest missing after restore"))?;
             (updated, true)
         } else {
+            metadata.check_capacity(input.size)?;
             context.query(
                 "INSERT INTO oci_manifests
                      (image, digest, publication_id, media_type, artifact_type, subject_digest,
@@ -215,6 +216,7 @@ impl Mutation for PutManifest {
                 "publication_id": manifest.publication_id,
             }),
         )?;
+        refresh_activity(context, &input.image)?;
         advance(context)?;
         Ok(MutationResult::Success(PutManifestOutcome::Committed {
             manifest: Box::new(manifest),
@@ -290,8 +292,8 @@ impl Mutation for DeleteManifestOrTag {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let now = now_u64(context.now_ms())?;
         if input.reference.starts_with("sha256:") {
             let Some(existing) =
@@ -344,6 +346,7 @@ impl Mutation for DeleteManifestOrTag {
                     "digest": existing.digest,
                 }),
             )?;
+            refresh_activity(context, &input.image)?;
             advance(context)?;
             return Ok(MutationResult::Success(DeleteOutcome::Deleted));
         }
@@ -387,6 +390,7 @@ impl Mutation for DeleteManifestOrTag {
                 "previous_digest": prev_digest,
             }),
         )?;
+        refresh_activity(context, &input.image)?;
         advance(context)?;
         Ok(MutationResult::Success(DeleteOutcome::Deleted))
     }
@@ -467,6 +471,7 @@ impl Mutation for RestoreManifest {
                 "digest": input.digest,
             }),
         )?;
+        refresh_activity(context, &input.image)?;
         advance(context)?;
         let restored = load_manifest_by_digest(context, &input.image, &input.digest, false)?
             .ok_or(Error::Invalid("restored manifest missing"))?;
@@ -512,7 +517,8 @@ impl Mutation for SetTagAlias {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         if load_manifest_by_digest(context, &input.image, &input.target_digest, false)?.is_none() {
             return Ok(MutationResult::Rejected(SetAliasOutcome::TargetNotFound));
         }
@@ -554,6 +560,7 @@ impl Mutation for SetTagAlias {
                 "revision": new_rev,
             }),
         )?;
+        refresh_activity(context, &input.image)?;
         advance(context)?;
         Ok(MutationResult::Success(SetAliasOutcome::Updated {
             tag: input.tag,
@@ -711,7 +718,7 @@ impl Read for ListImages {
             return Ok(Vec::new());
         }
         let rows = context.query(
-            "SELECT DISTINCT image FROM oci_manifests WHERE deleted_at_ms IS NULL ORDER BY image ASC LIMIT 500",
+            "SELECT image FROM oci_usage ORDER BY image ASC LIMIT 500",
             &[],
         )?;
         rows.rows.iter().map(|row| req_text(&row[0])).collect()
@@ -927,20 +934,8 @@ impl Read for GetImageUsage {
             _ => return Ok(usage),
         }
         let counts = context.query(
-            "SELECT
-                 (SELECT COUNT(DISTINCT image) FROM oci_manifests WHERE deleted_at_ms IS NULL),
-                 (SELECT COUNT(*) FROM oci_manifests WHERE deleted_at_ms IS NULL),
-                 (SELECT COUNT(*)
-                  FROM oci_tags t
-                  JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
-                  WHERE m.deleted_at_ms IS NULL),
-                 (SELECT COALESCE(SUM(size), 0)
-                  FROM (
-                      SELECT DISTINCT e.image, e.child_digest, e.size
-                      FROM oci_manifest_edges e
-                      JOIN oci_manifests m ON m.image = e.image AND m.digest = e.parent_digest
-                      WHERE m.deleted_at_ms IS NULL AND e.child_kind IN ('config', 'layer')
-                  ))",
+            "SELECT COUNT(*), COALESCE(SUM(manifests), 0), COALESCE(SUM(tags), 0),
+                    COALESCE(SUM(live_bytes), 0) FROM oci_usage",
             &[],
         )?;
         let Some(counts) = counts.rows.first() else {
@@ -950,20 +945,8 @@ impl Read for GetImageUsage {
         usage.manifest_count = req_u64(&counts[1])?;
         usage.tag_count = req_u64(&counts[2])?;
         usage.total_size_bytes = req_u64(&counts[3])?;
-        // An image's update time counts its tag moves, as its summary does.
         let recent = context.query(
-            "SELECT image FROM (
-                 SELECT image, created_at_ms AS at_ms FROM oci_manifests
-                 WHERE deleted_at_ms IS NULL
-                 UNION ALL
-                 SELECT t.image, t.updated_at_ms
-                 FROM oci_tags t
-                 JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
-                 WHERE m.deleted_at_ms IS NULL
-             )
-             GROUP BY image
-             ORDER BY MAX(at_ms) DESC, image
-             LIMIT 4",
+            "SELECT image FROM oci_usage ORDER BY updated_at_ms DESC, image LIMIT 4",
             &[],
         )?;
         let context: &Transaction<'_> = context;
@@ -977,17 +960,27 @@ impl Read for GetImageUsage {
     }
 }
 
+// Tag moves and tombstones can change which timestamp leads the image.
+fn refresh_activity(context: &Transaction<'_>, image: &str) -> Result<()> {
+    context.query(
+        "UPDATE oci_usage SET updated_at_ms = MAX(
+             COALESCE((SELECT MAX(created_at_ms) FROM oci_manifests WHERE image = ?1 AND deleted_at_ms IS NULL), 0),
+             COALESCE((SELECT MAX(updated_at_ms) FROM oci_tags WHERE image = ?1), 0)
+         ) WHERE image = ?1",
+        &[SqlValue::Text(image.to_owned())],
+    )?;
+    Ok(())
+}
+
 fn image_summary(context: &Transaction<'_>, image: String) -> Result<ImageSummary> {
-    let count_rows = context.query(
-        "SELECT COUNT(*), COALESCE(MAX(created_at_ms), 0)
-         FROM oci_manifests
-         WHERE image = ? AND deleted_at_ms IS NULL",
+    let rows = context.query(
+        "SELECT manifests, tags, live_bytes, updated_at_ms FROM oci_usage WHERE image = ?",
         &[SqlValue::Text(image.clone())],
     )?;
-    let (manifest_count, max_manifest_ms) = match count_rows.rows.first() {
-        Some(r) => (req_u64(&r[0])?, req_u64(&r[1])?),
-        None => (0, 0),
-    };
+    let counts = rows
+        .rows
+        .first()
+        .ok_or(Error::Invalid("image summary counts are missing"))?;
     let latest_rows = context.query(
         "SELECT m.image, m.digest, m.publication_id, m.media_type, m.artifact_type, m.subject_digest,
                 m.size, m.locator_id, m.storage_generation, m.config_digest, m.annotations_json,
@@ -996,7 +989,7 @@ fn image_summary(context: &Transaction<'_>, image: String) -> Result<ImageSummar
          WHERE m.image = ? AND m.deleted_at_ms IS NULL
          ORDER BY
            (m.subject_digest IS NULL) DESC,
-           EXISTS (SELECT 1 FROM oci_tags t WHERE t.image = m.image AND t.digest = m.digest) DESC,
+           (m.tag_count > 0) DESC,
            m.created_at_ms DESC,
            m.digest ASC
          LIMIT 1",
@@ -1007,19 +1000,6 @@ fn image_summary(context: &Transaction<'_>, image: String) -> Result<ImageSummar
         .first()
         .map(|r| decode_manifest(r))
         .transpose()?;
-    let tag_count_rows = context.query(
-        "SELECT COUNT(*)
-         FROM oci_tags t
-         JOIN oci_manifests m ON m.image = t.image AND m.digest = t.digest
-         WHERE t.image = ? AND m.deleted_at_ms IS NULL",
-        &[SqlValue::Text(image.clone())],
-    )?;
-    let tag_count = tag_count_rows
-        .rows
-        .first()
-        .map(|r| req_u64(&r[0]))
-        .transpose()?
-        .unwrap_or(0);
     let tag_rows = context.query(
         "SELECT t.tag, t.revision, t.updated_at_ms
          FROM oci_tags t
@@ -1040,24 +1020,6 @@ fn image_summary(context: &Transaction<'_>, image: String) -> Result<ImageSummar
             })
         })
         .collect::<Result<_>>()?;
-    let size_rows = context.query(
-        "SELECT COALESCE(SUM(size), 0)
-         FROM (
-             SELECT DISTINCT e.child_digest, e.size
-             FROM oci_manifest_edges e
-             JOIN oci_manifests m ON m.image = e.image AND m.digest = e.parent_digest
-             WHERE e.image = ?
-               AND m.deleted_at_ms IS NULL
-               AND e.child_kind IN ('config', 'layer')
-         )",
-        &[SqlValue::Text(image.clone())],
-    )?;
-    let total_size_bytes = size_rows
-        .rows
-        .first()
-        .map(|r| req_u64(&r[0]))
-        .transpose()?
-        .unwrap_or(0);
     let mut platforms = Vec::new();
     let mut seen_platforms = HashSet::new();
     if let Some(latest) = &latest_manifest {
@@ -1072,21 +1034,15 @@ fn image_summary(context: &Transaction<'_>, image: String) -> Result<ImageSummar
         }
     }
     platforms.sort();
-    let updated_at_ms = tags
-        .iter()
-        .map(|tag| tag.updated_at_ms)
-        .max()
-        .unwrap_or(0)
-        .max(max_manifest_ms);
     Ok(ImageSummary {
         image,
-        manifest_count,
-        tag_count,
+        manifest_count: req_u64(&counts[0])?,
+        tag_count: req_u64(&counts[1])?,
         tags,
         latest_manifest,
-        total_size_bytes,
+        total_size_bytes: req_u64(&counts[2])?,
         platforms,
-        updated_at_ms,
+        updated_at_ms: req_u64(&counts[3])?,
     })
 }
 

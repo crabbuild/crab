@@ -546,7 +546,10 @@ export function OrganizationPackages({
               !owner && (route.view === "tokens" || route.view === "deleted")
                 ? "catalog"
                 : route.view;
-            const canWrite = owner && !activeRegistry.writes_paused;
+            const canWrite =
+              owner &&
+              !activeRegistry.writes_paused &&
+              !activeRegistry.short_lived_writers;
             const manageTokens = owner
               ? () => {
                   setIntegrateTarget(null);
@@ -654,6 +657,9 @@ export function OrganizationPackages({
                           <Badge variant="outline" className="font-mono">
                             {visibilityLabel(activeRegistry.visibility)}
                           </Badge>
+                          {activeRegistry.short_lived_writers && (
+                            <Badge variant="secondary">Token writes only</Badge>
+                          )}
                           {activeRegistry.writes_paused && (
                             <Badge variant="secondary">Writes paused</Badge>
                           )}

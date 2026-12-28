@@ -48,7 +48,7 @@ fn id() -> MutationIdentity {
 }
 
 /// Moves an upload session's expiry back to its creation time.
-pub(super) struct ExpireUpload;
+pub(crate) struct ExpireUpload;
 
 impl Mutation for ExpireUpload {
     const CLASS: &'static str = CLASS;
@@ -514,11 +514,36 @@ async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore()
     assert!(matches!(ok_part, AppendPartOutcome::Appended(u) if u.committed_offset == 10));
 
     let layer_digest = format!("sha256:{}", "b".repeat(64));
+    let stale = client
+        .command::<CompleteUpload>(
+            addr,
+            id(),
+            CompleteUploadInput {
+                upload_id,
+                expected_revision: 1,
+                image: "app".into(),
+                digest: layer_digest.clone(),
+                size: 10,
+                locator_id: Uuid::now_v7(),
+                storage_kind: Default::default(),
+                actor: "local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        stale,
+        CompleteUploadOutcome::Changed {
+            committed_offset: 10
+        }
+    );
     let done = client
         .command::<CompleteUpload>(
             addr,
             id(),
             CompleteUploadInput {
+                expected_revision: 2,
                 upload_id,
                 image: "app".into(),
                 digest: layer_digest.clone(),
@@ -1891,4 +1916,48 @@ async fn image_usage_counts_live_images_and_names_recent_images() {
         )
     );
     shutdown(node).await;
+}
+
+#[test]
+fn backfill_distinguishes_stored_bytes_from_live_versions_and_shared_layers() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO registry_blobs VALUES ('shared', 42, zeroblob(16), 1, 'whole', 1);
+         INSERT INTO pkg_versions(package, version, display_name, publication_id, published_by, created_at_ms, updated_at_ms, deleted_at_ms)
+         VALUES ('p','1','p',zeroblob(16),'ci',1,1,2), ('p','2','p',zeroblob(16),'ci',2,2,NULL);
+         INSERT INTO pkg_assets(package, version, filename, digest, media_type, size, created_at_ms)
+         SELECT package, version, 'file', 'shared', 'binary', 42, 1 FROM pkg_versions;
+         INSERT INTO pkg_tags VALUES ('p', 'latest', '2', 1, 'ci', 3);
+         INSERT INTO oci_manifests(image,digest,publication_id,media_type,size,locator_id,storage_generation,created_at_ms)
+         VALUES ('app','a',zeroblob(16),'manifest',4,zeroblob(16),1,1),
+                ('app','b',zeroblob(16),'manifest',5,zeroblob(16),1,2);
+         INSERT INTO oci_manifest_edges
+         SELECT image,digest,'layer','shared','binary',42,NULL FROM oci_manifests;
+         INSERT INTO oci_tags VALUES ('app','latest','a',1,'ci',3);"
+    ).unwrap();
+    db.execute_batch(include_str!("usage.sql")).unwrap();
+    let usage = || {
+        db.query_row(
+        "SELECT stored_bytes, packages, versions, assets, live_bytes,
+            (SELECT updated_at_ms FROM pkg_usage), (SELECT COALESCE(SUM(live_bytes),0) FROM oci_usage),
+            (SELECT SUM(tag_count) FROM oci_manifests)
+         FROM registry_usage",
+        [], |row| Ok(std::array::from_fn::<i64, 8, _>(|i| row.get(i).unwrap())),
+    ).unwrap()
+    };
+    assert_eq!(usage(), [51, 1, 1, 1, 42, 3, 42, 1]);
+    db.execute_batch(
+        "UPDATE pkg_versions SET deleted_at_ms=NULL WHERE version='1';
+        UPDATE oci_tags SET digest='b';
+        UPDATE oci_manifests SET deleted_at_ms=4 WHERE digest='a';",
+    )
+    .unwrap();
+    assert_eq!(usage(), [51, 1, 2, 2, 84, 3, 42, 1]);
+    db.execute_batch("DELETE FROM oci_tags; UPDATE oci_manifests SET deleted_at_ms=5;")
+        .unwrap();
+    assert_eq!(usage(), [51, 1, 2, 2, 84, 3, 0, 0]);
+    db.execute_batch("UPDATE oci_manifests SET deleted_at_ms=NULL;")
+        .unwrap();
+    assert_eq!(usage(), [51, 1, 2, 2, 84, 3, 42, 0]);
 }

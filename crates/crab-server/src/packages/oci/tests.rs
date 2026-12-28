@@ -1619,6 +1619,128 @@ async fn oci_management_inspect_layers_config_xet_and_index() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn idle_sweep_retries_unacknowledged_parts_and_preserves_active_uploads() {
+    use crate::cells::{
+        Address,
+        package_registry::{ExpireUpload, uploads::ReapUploads},
+    };
+    let mut server = fixture().await;
+    let requests = Arc::new(crate::tests::requests::Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
+    Arc::get_mut(&mut server).unwrap().package_storage = Some(
+        crate::packages::PackageStorageRoot::new(store.clone(), "test".into()),
+    );
+    let app = http::router(server.clone());
+    let reg = create_test_registry(&app, "acme", "hub", RegistryVisibility::Private).await;
+    let writer = create_test_token(&app, reg.id, "publisher", TokenScope::Write).await;
+    let jwt = exchange_bearer(&app, &writer.secret, &["repository:acme/hub/app:pull,push"]).await;
+    let request = |method: &str, path: &str, body: Body| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(body)
+                .unwrap(),
+        )
+    };
+    let start = || async {
+        let init = request("POST", "/v2/acme/hub/app/blobs/uploads/", Body::empty())
+            .await
+            .unwrap();
+        let location = init.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let id: Uuid = init.headers()["docker-upload-uuid"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let response = request("PATCH", &location, Body::from("part"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        (id, location)
+    };
+    let (expired, _) = start().await;
+    let (abandoned, _) = start().await;
+    let (_, active) = start().await;
+    let cells = crate::packages::cells(&server).unwrap();
+    let address = Address::PackageRegistry(reg.id);
+    let identity = || crate::app::mutation_identity().unwrap();
+    cells
+        .command::<ExpireUpload>(address, identity(), expired)
+        .await
+        .unwrap();
+    // Lose the first worker after its transaction, before its DELETE.
+    let pending = cells
+        .command::<ReapUploads>(address, identity(), ())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(pending.len(), 1);
+    cells
+        .command::<ExpireUpload>(address, identity(), abandoned)
+        .await
+        .unwrap();
+    requests.take();
+    crate::packages::retention::sweep(&server).await.unwrap();
+    let paths = requests.take();
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|(method, _)| *method == "DELETE")
+            .count(),
+        2
+    );
+    assert!(!paths.iter().any(|(method, _)| *method == "LIST"));
+    assert!(matches!(
+        store
+            .head(&object_store::path::Path::from(pending[0].clone()))
+            .await,
+        Err(crab_storage::StorageError::NotFound { .. })
+    ));
+    assert!(
+        cells
+            .command::<ReapUploads>(address, identity(), ())
+            .await
+            .unwrap()
+            .output
+            .is_empty()
+    );
+    // Both PATCH requests observe the same offset. Delay one body until
+    // the other commit wins, then verify the loser cannot delete its part.
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let delayed = Body::from_stream(futures_util::stream::once(async move {
+        ready.send(()).unwrap();
+        held.await.unwrap();
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"late"))
+    }));
+    let first = async {
+        started.await.unwrap();
+        let reply = request("PATCH", &active, Body::from("winner"))
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+    };
+    let (late, ()) = tokio::join!(request("PATCH", &active, delayed), first);
+    assert_eq!(late.unwrap().status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let finish = format!("{active}?digest={}", sha256_digest(b"partwinner"));
+    assert_eq!(
+        request("PUT", &finish, Body::empty())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chunked_upload_resumes_after_cellar_restart() {
     let local = tempfile::tempdir().unwrap();
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
@@ -1640,7 +1762,10 @@ async fn chunked_upload_resumes_after_cellar_restart() {
     )
     .await;
 
-    let part1 = b"first-part-before-restart-";
+    // Cross the multipart and Xet thresholds before interrupting the client.
+    let mut first = vec![0; 17 * 1024 * 1024];
+    fill_prng_bytes(&mut first, 42);
+    let part1 = first.as_slice();
     let part2 = b"second-part-after-restart";
     let mut full = Vec::new();
     full.extend_from_slice(part1);

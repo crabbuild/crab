@@ -237,17 +237,17 @@ impl Mutation for PublishPackageAsset {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let meta = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         if input.package.is_empty()
             || input.version.is_empty()
             || input.filename.is_empty()
             || input.locator_id.is_nil()
-            || input.storage_generation != meta.storage_generation
+            || input.storage_generation != metadata.storage_generation
         {
             return Err(Error::Invalid("package publication input is invalid"));
         }
-        if meta.ecosystem == ECOSYSTEM_RUBYGEMS {
+        if metadata.ecosystem == ECOSYSTEM_RUBYGEMS {
             // Deleted versions keep their file names, so a restore cannot
             // collide either.
             let owner = context.query(
@@ -399,7 +399,7 @@ impl Mutation for PublishPackageAsset {
             &input.digest,
             input.size,
             input.locator_id,
-            input.storage_generation,
+            &metadata,
             input.storage_kind,
             now,
         )?;
@@ -450,6 +450,7 @@ impl Mutation for PublishPackageAsset {
                 "publication_id": publication_id,
             }),
         )?;
+        refresh_activity(context, &input.package)?;
         advance(context)?;
         Ok(MutationResult::Success(PublishPackageOutcome::Published {
             publication_id,
@@ -498,8 +499,8 @@ impl Mutation for SetPackageTag {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let Some(ver) = load_version(context, &input.package, &input.target_version)? else {
             return Ok(MutationResult::Rejected(
                 SetPackageTagOutcome::TargetNotFound,
@@ -550,6 +551,7 @@ impl Mutation for SetPackageTag {
                 "revision": new_rev,
             }),
         )?;
+        refresh_activity(context, &input.package)?;
         advance(context)?;
         Ok(MutationResult::Success(SetPackageTagOutcome::Updated {
             tag: input.tag,
@@ -580,8 +582,8 @@ impl Mutation for DeletePackageTag {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let rows = context.query(
             "SELECT version FROM pkg_tags WHERE package = ? AND tag = ?",
             &[
@@ -622,6 +624,7 @@ impl Mutation for DeletePackageTag {
                 "previous_version": prev,
             }),
         )?;
+        refresh_activity(context, &input.package)?;
         advance(context)?;
         Ok(MutationResult::Success(true))
     }
@@ -658,8 +661,8 @@ impl Mutation for SetPackageYank {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(SetPackageYankOutcome::NotFound));
         };
@@ -707,6 +710,7 @@ impl Mutation for SetPackageYank {
                 "reason": reason,
             }),
         )?;
+        refresh_activity(context, &input.package)?;
         advance(context)?;
         Ok(MutationResult::Success(SetPackageYankOutcome::Updated(
             Box::new(updated),
@@ -734,8 +738,8 @@ impl Mutation for SoftDeletePackageVersion {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_writable_metadata(context)?;
-        super::tokens::require_writer(context, &input.actor)?;
+        let metadata = require_writable_metadata(context)?;
+        super::tokens::require_writer(context, metadata.short_lived_writers, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(false));
         };
@@ -797,6 +801,7 @@ pub(super) fn tombstone_version(
             SqlValue::Text(version.to_owned()),
         ],
     )?;
+    refresh_activity(context, package)?;
     record_event(
         context,
         "package.version_deleted",
@@ -881,6 +886,7 @@ impl Mutation for RestorePackageVersion {
                 "version": input.version,
             }),
         )?;
+        refresh_activity(context, &input.package)?;
         advance(context)?;
         let restored = load_version(context, &input.package, &input.version)?
             .ok_or(Error::Invalid("restored package version missing"))?;
@@ -959,39 +965,20 @@ impl Read for GetPackageUsage {
             Some(metadata) if !metadata.retired => {}
             _ => return Ok(usage),
         }
-        let versions = context.query(
-            "SELECT COUNT(DISTINCT package), COUNT(*) FROM pkg_versions
-             WHERE deleted_at_ms IS NULL",
+        let counts = context.query(
+            "SELECT packages, versions, assets, live_bytes FROM registry_usage WHERE singleton = 1",
             &[],
         )?;
-        let assets = context.query(
-            "SELECT COUNT(*), COALESCE(SUM(a.size), 0)
-             FROM pkg_assets a
-             JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
-             WHERE v.deleted_at_ms IS NULL",
-            &[],
-        )?;
-        let (Some(versions), Some(assets)) = (versions.rows.first(), assets.rows.first()) else {
-            return Err(Error::Invalid("package usage counts are missing"));
-        };
-        usage.package_count = req_u64(&versions[0])?;
-        usage.version_count = req_u64(&versions[1])?;
-        usage.asset_count = req_u64(&assets[0])?;
-        usage.total_size_bytes = req_u64(&assets[1])?;
-        // A package's update time counts its tag moves, as its summary does.
+        let counts = counts
+            .rows
+            .first()
+            .ok_or(Error::Invalid("package usage counts are missing"))?;
+        usage.package_count = req_u64(&counts[0])?;
+        usage.version_count = req_u64(&counts[1])?;
+        usage.asset_count = req_u64(&counts[2])?;
+        usage.total_size_bytes = req_u64(&counts[3])?;
         let recent = context.query(
-            "SELECT package FROM (
-                 SELECT package, updated_at_ms FROM pkg_versions
-                 WHERE deleted_at_ms IS NULL
-                 UNION ALL
-                 SELECT t.package, t.updated_at_ms
-                 FROM pkg_tags t
-                 JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
-                 WHERE v.deleted_at_ms IS NULL
-             )
-             GROUP BY package
-             ORDER BY MAX(updated_at_ms) DESC, package
-             LIMIT 4",
+            "SELECT package FROM pkg_usage ORDER BY updated_at_ms DESC, package LIMIT 4",
             &[],
         )?;
         let context: &Transaction<'_> = context;
@@ -1029,7 +1016,7 @@ impl Read for ListPackageNames {
             Some(metadata) if !metadata.retired => {}
             _ => return Ok(page),
         }
-        let names = "FROM pkg_versions WHERE deleted_at_ms IS NULL AND package > ?";
+        let names = "FROM pkg_usage WHERE package > ?";
         let rows = context.query(
             &budgeted(
                 "package",
@@ -1059,51 +1046,39 @@ impl Read for ListPackageNames {
     }
 }
 
+// A tag removal or tombstone can move activity backwards. Both maxima
+// are indexed, and a tombstone removes the version's tags first.
+fn refresh_activity(context: &Transaction<'_>, package: &str) -> Result<()> {
+    context.query(
+        "UPDATE pkg_usage SET updated_at_ms = MAX(
+             COALESCE((SELECT MAX(updated_at_ms) FROM pkg_versions WHERE package = ?1 AND deleted_at_ms IS NULL), 0),
+             COALESCE((SELECT MAX(updated_at_ms) FROM pkg_tags WHERE package = ?1), 0)
+         ) WHERE package = ?1",
+        &[SqlValue::Text(package.to_owned())],
+    )?;
+    Ok(())
+}
+
 /// Summarizes one package with a live version.
 fn package_summary(context: &Transaction<'_>, package: &str) -> Result<PackageSummary> {
     let name = SqlValue::Text(package.to_owned());
     let counts = context.query(
-        "SELECT COUNT(*), COALESCE(MAX(updated_at_ms), 0)
-         FROM pkg_versions
-         WHERE package = ? AND deleted_at_ms IS NULL",
+        "SELECT versions, assets, live_bytes, updated_at_ms FROM pkg_usage WHERE package = ?",
         std::slice::from_ref(&name),
     )?;
-    let assets = context.query(
-        "SELECT COUNT(*), COALESCE(SUM(a.size), 0)
-         FROM pkg_assets a
-         JOIN pkg_versions v ON v.package = a.package AND v.version = a.version
-         WHERE a.package = ? AND v.deleted_at_ms IS NULL",
-        std::slice::from_ref(&name),
-    )?;
-    let tag_updates = context.query(
-        "SELECT COALESCE(MAX(t.updated_at_ms), 0)
-         FROM pkg_tags t
-         JOIN pkg_versions v ON v.package = t.package AND v.version = t.version
-         WHERE t.package = ? AND v.deleted_at_ms IS NULL",
-        std::slice::from_ref(&name),
-    )?;
-    let (Some(counts), Some(assets), Some(tag_updates)) = (
-        counts.rows.first(),
-        assets.rows.first(),
-        tag_updates.rows.first(),
-    ) else {
-        return Err(Error::Invalid("package summary counts are missing"));
-    };
+    let counts = counts
+        .rows
+        .first()
+        .ok_or(Error::Invalid("package summary counts are missing"))?;
+    // Probe the explicit tag first. Sorting by tag existence would rank
+    // every version, including on the first page of a deep history.
     let latest = context.query(
-        "SELECT version, display_name, summary, license
-         FROM pkg_versions
-         WHERE package = ? AND deleted_at_ms IS NULL
-         ORDER BY
-           EXISTS (
-             SELECT 1 FROM pkg_tags t
-             WHERE t.package = pkg_versions.package
-               AND t.version = pkg_versions.version
-               AND t.tag = 'latest'
-           ) DESC,
-           yanked ASC,
-           created_at_ms DESC,
-           version DESC
-         LIMIT 1",
+        "SELECT version, display_name, summary, license FROM pkg_versions
+         WHERE package = ?1 AND version = COALESCE(
+             (SELECT version FROM pkg_tags WHERE package = ?1 AND tag = 'latest'),
+             (SELECT version FROM pkg_versions WHERE package = ?1 AND deleted_at_ms IS NULL
+              ORDER BY yanked, created_at_ms DESC, version DESC LIMIT 1)
+         ) AND deleted_at_ms IS NULL",
         std::slice::from_ref(&name),
     )?;
     let tags = context.query(
@@ -1124,8 +1099,8 @@ fn package_summary(context: &Transaction<'_>, package: &str) -> Result<PackageSu
         },
         latest_version: latest.map(|row| req_text(&row[0])).transpose()?,
         version_count: req_u64(&counts[0])?,
-        asset_count: req_u64(&assets[0])?,
-        total_size_bytes: req_u64(&assets[1])?,
+        asset_count: req_u64(&counts[1])?,
+        total_size_bytes: req_u64(&counts[2])?,
         summary: latest
             .map(|row| req_text(&row[2]))
             .transpose()?
@@ -1136,7 +1111,7 @@ fn package_summary(context: &Transaction<'_>, package: &str) -> Result<PackageSu
             .iter()
             .map(|row| decode_tag(row))
             .collect::<Result<_>>()?,
-        updated_at_ms: req_u64(&counts[1])?.max(req_u64(&tag_updates[0])?),
+        updated_at_ms: req_u64(&counts[3])?,
     })
 }
 

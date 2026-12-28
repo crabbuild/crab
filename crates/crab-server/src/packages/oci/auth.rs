@@ -23,9 +23,12 @@ use crate::{
     cells::{
         Address, Error as CellError,
         directory::{IdentityKey, organizations::ResolveOrganizationHandle},
-        organization::{Caller, GetOrganization, Role as OrgRole},
+        organization::{
+            Caller, GetOrganization, Role as OrgRole,
+            teams::{GetRepositoryTeamAccess, RepositoryTeams},
+        },
         package_registry::{
-            RegistryRecord, RegistryVisibility,
+            PublisherTeams, RegistryRecord, RegistryVisibility,
             tokens::{TokenScope, VerifyToken, VerifyTokenInput},
         },
     },
@@ -811,7 +814,7 @@ async fn verify_claim_package_token(
     verified.ok_or_else(|| OciError::unauthorized(None))
 }
 
-async fn pat_allowed_actions(
+pub(in crate::packages) async fn pat_allowed_actions(
     server: &Server,
     principal: &Principal,
     registry: &RegistryRecord,
@@ -828,28 +831,89 @@ async fn pat_allowed_actions(
         issuer: identity.issuer.clone(),
         subject: identity.subject.clone(),
     };
-    let role = owner_role(server, &key, &registry.owner).await?;
-    let member = has_repo_scope && role.is_some();
+    let membership = owner_membership(server, &key, &registry.owner).await?;
+    let member = has_repo_scope && membership.is_some();
+    let owner = member && membership.is_some_and(|(_, _, role)| role == OrgRole::Owner);
+    let mut push = member && !registry.short_lived_writers;
+    if push
+        && !owner
+        && requested.contains(&OciAction::Push)
+        && let Some((org, actor, _)) = membership
+    {
+        // Read current restrictions again after staging. A deleted team
+        // still restricts writes until an owner explicitly clears the list.
+        let cells = cells(server)?;
+        let teams = cells
+            .query::<PublisherTeams>(Address::PackageRegistry(registry.id), None, ())
+            .await?
+            .output;
+        if !teams.is_empty() {
+            let access = cells
+                .query::<GetRepositoryTeamAccess>(
+                    Address::Organization(org),
+                    None,
+                    RepositoryTeams {
+                        actor: Some(actor),
+                        teams,
+                        include_names: false,
+                    },
+                )
+                .await?
+                .output;
+            push = access.owner || !access.teams.is_empty();
+        }
+    }
     Ok(requested
         .iter()
         .copied()
         .filter(|action| match action {
             OciAction::Pull => member || registry.visibility == RegistryVisibility::Public,
-            OciAction::Push => member,
-            // Deleting is registry administration, as in the management API.
-            OciAction::Delete => has_repo_scope && role == Some(OrgRole::Owner),
+            OciAction::Push => push,
+            OciAction::Delete => owner && !registry.short_lived_writers,
         })
         .collect())
 }
 
-/// The caller's role in the organization that owns a registry, or `None` when
-/// they are not an active member.
-pub(crate) async fn owner_role(
+pub(crate) async fn validate_publisher_teams(
+    server: &Server,
+    owner: &str,
+    teams: &[Uuid],
+) -> Result<(), PackageError> {
+    let invalid =
+        PackageError::Invalid("select distinct active teams in the registry organization");
+    if teams.len() > crate::catalog::MAX_TEAM_GRANTS || teams.iter().any(Uuid::is_nil) {
+        return Err(invalid);
+    }
+    let cells = cells(server)?;
+    let org = cells
+        .query::<ResolveOrganizationHandle>(Address::Directory, None, owner.to_owned())
+        .await?
+        .output
+        .ok_or(PackageError::NotFound)?;
+    let access = cells
+        .query::<GetRepositoryTeamAccess>(
+            Address::Organization(org),
+            None,
+            RepositoryTeams {
+                actor: None,
+                teams: teams.to_vec(),
+                include_names: false,
+            },
+        )
+        .await?
+        .output;
+    if access.teams.len() != teams.len() {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+async fn owner_membership(
     server: &Server,
     identity: &IdentityKey,
     owner: &str,
-) -> Result<Option<OrgRole>, OciError> {
-    let Ok(Some(actor_id)) = crate::repository::access::actor_id(server, identity.clone()).await
+) -> Result<Option<(Uuid, Uuid, OrgRole)>, OciError> {
+    let Ok(Some(actor)) = crate::repository::access::actor_id(server, identity.clone()).await
     else {
         return Ok(None);
     };
@@ -860,19 +924,15 @@ pub(crate) async fn owner_role(
     else {
         return Ok(None);
     };
-    let Some(org_id) = observed.output else {
+    let Some(org) = observed.output else {
         return Ok(None);
     };
     Ok(cells
-        .query::<GetOrganization>(
-            Address::Organization(org_id),
-            None,
-            Caller { actor: actor_id },
-        )
+        .query::<GetOrganization>(Address::Organization(org), None, Caller { actor })
         .await
         .ok()
         .and_then(|res| res.output)
-        .map(|view| view.role))
+        .map(|view| (org, actor, view.role)))
 }
 
 pub(crate) async fn authorize_owner_management(
