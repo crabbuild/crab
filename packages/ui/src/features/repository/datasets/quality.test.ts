@@ -96,6 +96,27 @@ it("flags mixed types and empty fields regardless of the missing limit", () => {
 });
 
 const baseline = qualityReport(data, "repo", 0);
+it("rejects class ID remapping even when every observed value stays the same", () => {
+  const typed = (names: string[]) =>
+    qualityReport(
+      {
+        ...data,
+        class_names: { x: names },
+        columns: [
+          { ...field, types: { ...field.types, text: 0, number: 100 } },
+        ],
+      },
+      "repo",
+      0,
+    );
+  const approved = typed(["cat", "dog"]);
+  expect(qualityGate(approved, typed(["cat", "dog"]), data.commit).passed).toBe(
+    true,
+  );
+  expect(
+    qualityGate(approved, typed(["dog", "cat"]), data.commit).failures,
+  ).toEqual(["x · class labels changed"]);
+});
 it("detects added, removed and retyped fields and enforces the missing pp boundary", () => {
   const current = qualityReport(
     {
@@ -228,6 +249,7 @@ it("runs the exact approved step against candidate files and blocks drift", () =
       rows: 4,
       drift: [],
     });
+    expect(run([item, item]).status).toBe(0);
     expect(run([item, {}]).status).toBe(1);
     expect(run([{ x: 1 }]).status).toBe(1);
     const duplicate = run([item, item], true);
