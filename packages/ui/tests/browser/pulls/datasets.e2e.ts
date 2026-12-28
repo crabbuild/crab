@@ -21,6 +21,22 @@ test("dataset review loads profiles only on demand at the recorded base and head
     const head = commit === head_oid;
     const action = url.pathname.split("/").at(-1);
     reads.push(action + "@" + commit);
+    if (action === "search-index")
+      return route.fulfill({
+        json: {
+          spec: (head ? "b" : "a").repeat(64),
+          rows: 2,
+          mode: "exact",
+          search: {
+            field: "vector",
+            metric: "cosine",
+            dimension: 128,
+            model: "survey",
+            revision: head ? "r2" : "r1",
+            columns: ["country"],
+          },
+        },
+      });
     if (action === "splits")
       return route.fulfill({
         json: {
@@ -104,6 +120,11 @@ test("dataset review loads profiles only on demand at the recorded base and head
       "splits@" + base_oid,
       "splits@" + head_oid,
     ].sort(),
+  );
+  await page.getByText("Vector search indexes").click();
+  await expect(page.getByText(/Distances cannot be compared/)).toBeVisible();
+  expect(reads.slice(-2).sort()).toEqual(
+    ["search-index@" + base_oid, "search-index@" + head_oid].sort(),
   );
 });
 

@@ -53,6 +53,7 @@ fn typescript() -> String {
         crate::cells::repository::iceberg_maintenance::IcebergMaintenanceResult::decl(&config),
         crate::cells::repository::iceberg_maintenance::IcebergMaintenanceView::decl(&config),
         super::datasets::jobs::DatasetJobOperation::decl(&config),
+        crate::cells::repository::dataset_jobs::SearchSpec::decl(&config),
         super::datasets::jobs::DatasetJobRequest::decl(&config),
         crate::cells::repository::dataset_jobs::DatasetJobState::decl(&config),
         crate::cells::repository::dataset_jobs::DatasetJobProgress::decl(&config),

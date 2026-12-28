@@ -1,0 +1,33 @@
+# Isolated dataset decoder. Keep the server's dependency graph separate.
+[workspace]
+
+[package]
+name = "crab-lance-reader"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-ipc = "=58.4.2"
+bytes = "1"
+parquet = { version = "=58.4.2", default-features = false, features = ["arrow", "crc", "snap", "lz4", "zstd", "brotli", "flate2-rust_backened"] }
+async-trait = "0.1"
+datafusion = { version = "=54.2.0", default-features = false, features = ["sql", "recursive_protection"] }
+futures-util = "0.3"
+lance = { version = "=11.0.0", default-features = false }
+lance-core = { version = "=11.0.0", default-features = false }
+lance-encoding = { version = "=11.0.0", default-features = false }
+lance-file = { version = "=11.0.0", default-features = false }
+lance-table = { version = "=11.0.0", default-features = false }
+lance-io = { version = "=11.0.0", default-features = false }
+object_store = "=0.13.2"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[profile.dev]
+debug = 0

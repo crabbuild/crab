@@ -5825,6 +5825,7 @@ test("Data Studio copies runnable private split examples at the selected commit"
     "pandas",
     "Polars",
     "PyArrow",
+    "LanceDB",
     "NumPy",
     "PyTorch",
     "TensorFlow",
@@ -5879,8 +5880,28 @@ test("Data Studio copies runnable private split examples at the selected commit"
   );
   expect(paged).toContain('"torch",');
   expect(paged).toContain(`"rev": "${oid}"`);
-  expect(paged).toContain('params.update(page["next"])');
+  expect(paged).toContain('params.update(page=page["next"]["page"]');
   expect(paged).toContain('with_format("torch")');
+  await page.keyboard.press("Escape");
+  await trigger.click();
+  await page.getByRole("menuitem", { name: "LanceDB", exact: true }).click();
+  const lance = page.getByRole("dialog", { name: "Use with LanceDB" });
+  await expect(lance).toContainText("full local copy");
+  await expect(
+    lance.getByRole("button", { name: "Open in Python workbench" }),
+  ).toHaveCount(0);
+  await lance.getByRole("button", { name: "Copy Python" }).click();
+  const script = await page.evaluate(() =>
+    sessionStorage.getItem("copied-dataset-example"),
+  );
+  expect(script).toContain('"lancedb==0.38.0"');
+  expect(script).toContain(`"rev": "${oid}"`);
+  expect(script).toContain('"config": "reviews"');
+  expect(script).toContain('"split": "validation"');
+  expect(script).toContain('token = getpass("Crab Git read token: ")');
+  expect(script).toContain('page["commit"] != params["rev"]');
+  expect(script).toContain('db.create_table("data"');
+  expect(script).not.toContain("load_dataset");
 });
 
 async function routePythonSplit(page: Page, fromRows = false) {
@@ -6794,6 +6815,105 @@ test("Data Studio runs Python on the pinned split in a stoppable browser worker"
     await page.locator("body").getAttribute("data-python-markup"),
   ).toBeNull();
   await expectNoAccessibilityViolations(page);
+});
+
+test("Data Studio pins Lance row links and finds nearest rows without Parquet actions", async ({
+  page,
+}) => {
+  const lance = { format: "lance", path: "survey.lance", table_version: "3" };
+  const selector = { config: "default", split: "train" };
+  const spec = "a".repeat(64);
+  const binding = {
+    spec,
+    search: {
+      field: "vector",
+      model: "survey",
+      revision: "r1",
+      metric: "l2",
+      dimension: 2,
+      columns: ["id"],
+    },
+    rows: 3,
+    mode: "exact",
+  };
+  const calls: string[] = [];
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const action = pathname.split("/").at(-1) ?? "";
+    calls.push(action);
+    if (action === "retrieve") {
+      expect(route.request().postDataJSON()).toEqual({
+        ...selector,
+        rev: oid,
+        spec,
+        query: { row_idx: 2 },
+        k: 10,
+      });
+      return route.fulfill({
+        json: {
+          ...selector,
+          commit: oid,
+          spec,
+          rows: [{ row_idx: 0, row: { id: 8 }, distance: 1 }],
+        },
+      });
+    }
+    expect(searchParams.get("rev")).toBe(oid);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...selector, files: [], viewer: true, lance }],
+        },
+      });
+    if (action === "index")
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          rows: 3,
+          lance,
+          converted_parquet: false,
+          columns: [
+            { id: 1, name: "id" },
+            { id: 2, name: "vector" },
+          ],
+        },
+      });
+    if (action === "search-index") return route.fulfill({ json: binding });
+    const idx = Number(searchParams.get("offset"));
+    return route.fulfill({
+      json: {
+        commit: oid,
+        ...selector,
+        rows: [
+          { row_idx: idx, row: { id: idx ? 7 : 8, vector: [idx ? 7 : 8, 1] } },
+        ],
+        next_offset: null,
+      },
+    });
+  });
+  await page.goto(
+    "/team/project/datasets/main?config=default&split=train&row=3",
+  );
+  const inspector = page.getByRole("dialog", { name: "Row 3", exact: true });
+  await expect(inspector).toBeVisible();
+  await expect(
+    page.getByText("Lance v3", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Use with…" })).toHaveCount(0);
+  expect(calls).not.toContain("search-index");
+  await inspector.getByText("Find similar").click();
+  await inspector.getByRole("button", { name: "Find nearest rows" }).click();
+  const neighbor = inspector.getByRole("link", { name: /Row 1 ·/ });
+  await expect(neighbor).toHaveAttribute("href", new RegExp(`${oid}.*row=1`));
+  await neighbor.click();
+  await expect(
+    page.getByRole("dialog", { name: "Row 1", exact: true }),
+  ).toBeVisible();
+  expect(calls).not.toContain("source");
+  expect(calls).not.toContain("jobs");
 });
 
 function fulfillParquet(route: Route, bytes: Buffer) {

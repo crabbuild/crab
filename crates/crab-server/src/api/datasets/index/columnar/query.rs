@@ -685,6 +685,17 @@ async fn sql_rows(
     cancel: &CancellationToken,
 ) -> Result<Response, Problem> {
     app::membership(server, principal, repo).await?;
+    if let Some(table) = data.0.lance(key) {
+        let (data, full) = data;
+        if full {
+            return Err(Problem::Capability);
+        }
+        let (source_rows, rows) =
+            lance::sql(server, principal, repo, data, table, cancel, query).await?;
+        return Ok(no_store(Json(
+            json!({"commit":key.commit.to_string(),"config":key.config,"split":key.split,"source_rows":source_rows,"rows":rows}),
+        )));
+    }
     let (stats, rows) = match observe(server, repo, key).await? {
         Some(Status::Complete(Receipt::Columnar { root, rows, .. })) => {
             let stats = load(server, repo, &root).await?.stats;

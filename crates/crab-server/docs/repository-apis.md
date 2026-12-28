@@ -1622,6 +1622,162 @@ files, budget one create per block, two per source for the file index and its
 reuse record, and one for the root. These figures exclude retries, Cell
 operations, storage-provider overhead and network latency.
 
+### Native Lance splits
+
+A version 3 manifest may mix inline files, sharded Parquet declarations and
+pinned Lance directories. Commit the manifest and complete table tree together.
+For example, this split opens the first mainline version even when later
+manifests are present.
+
+```json
+{
+  "version": 3,
+  "configurations": [{
+    "name": "default",
+    "splits": [{
+      "name": "train",
+      "format": "lance",
+      "path": "survey.lance",
+      "table_version": "1"
+    }]
+  }]
+}
+```
+
+The path is repository relative. Supply a positive canonical decimal version
+string, at most 9223372036854775807. External bases, blobs, branches and
+unsupported reader flags fail closed. The reader supports self-contained
+tables with deletion files and backfilled columns. The server accepts ordinary
+Git files up to 1 MiB each and verified LFS or Crab pointers.
+
+Build the separate decoder from the repository root. Install the resulting
+`crab-lance-reader` beside the server binary. Development tests use the
+decoder's debug build. macOS needs sandbox-exec. Linux needs bubblewrap
+at `/usr/bin/bwrap` and permission to create the isolated namespaces.
+
+```sh
+cargo build --locked --manifest-path crates/crab-server/lance-reader/Cargo.toml
+```
+
+1. Choose the pinned split in Data Studio or call `GET /index` with
+   `rev`, `config` and `split`. A successful response reports `state=ready`,
+   `lance`, live `rows` and one-based column IDs. No preparation job runs.
+2. Request `GET /rows` with `columns=1,3&offset=2&length=25`. Row indices
+   count live rows starting at zero. A copied row link uses one-based numbering.
+   Filter and text-search pages can be empty before the end. Follow
+   `next_offset` until null.
+3. Select **Profile** for a complete bounded scan or **Server SQL** for a
+   read-only query over `data`. Check the live count with
+   `SELECT count(*) AS rows FROM data`. Native splits have no converted
+   Parquet download, browser SQL or automatic Python import.
+
+A request allows 64 fields, 1,000 fragments, 128 reader messages, 4 MiB per
+range, 16 MiB of input and 8 MiB of Arrow IPC. Profiles admit 16,384 live rows.
+Budget failures never return a partial profile.
+
+### Exact vector search
+
+Writers can prepare an index from the row inspector under **Find similar**.
+Supply a fixed-size float32 vector field, dimension, metric, model identity
+and revision. Capture up to eight scalar columns for results and filtering.
+The server uses existing embeddings. It never calls a model provider.
+
+The equivalent `POST /jobs` body uses the same mutation headers and retry
+identity as ordinary preparation. Replace the example commit, request UUID
+and model information with the source's values.
+
+```json
+{
+  "operation": "prepare_search",
+  "request_id": "01956e1a-1b2c-7123-9123-0123456789ab",
+  "rev": "0123456789abcdef0123456789abcdef01234567",
+  "config": "default",
+  "split": "train",
+  "search": {
+    "field": "vector", "dimension": 768, "metric": "cosine",
+    "model": "survey", "revision": "r1", "columns": ["id", "label"]
+  }
+}
+```
+
+1. Poll `GET /jobs/{id}` until ready. Cancelling or failing a different
+   specification leaves the last successful binding available.
+2. Read `GET /search-index` with the pinned selectors. A null result means
+   no published index. The returned `spec` identifies the exact build.
+3. Send `POST /retrieve` with the same selectors, `spec`, `k` from 1 to 100
+   and `query` set to `{"row_idx": 17}`. This excludes the selected row.
+   Alternatively pass `vector`, `model` and `revision` together inside
+   `query`. Optional `conditions` use the filter predicate shape and apply
+   before ranking. Optional `columns` select stored result fields.
+4. Follow a returned `row_idx` at that exact commit. Lower distances sort first
+   with source order breaking ties. Metrics are squared Euclidean distance
+   (`l2`), cosine distance (`cosine`) and negative inner product (`dot`).
+   A stale binding returns 409. Model, dimension or query mismatches return 400.
+
+The bounded implementation accepts one native Lance table or up to 32 inline
+Parquet files. A prepared conversion also needs a compatible physical vector
+column. Version 2 sharded schemas currently declare only scalar fields.
+Each Parquet input and sealed partition is limited to 8 MiB. The complete
+index admits 16,384 rows and 16 MiB of sealed data. Retrieval exhaustively
+scores the verified partitions. A changed model or revision requires a new
+build. Cross-commit reuse requires the same repository scope and source bytes.
+
+### Read-only Lance REST catalog
+
+Use the [Lance REST catalog](https://lance.org/format/catalog/rest/) client
+from `pylance==11.0.0` and `lance-namespace==0.8.6`. The service root is
+`/api/repos/{owner}/{name}/datasets/lance/{repository_uuid}/{commit}`.
+Set the namespace client's `header.Authorization` to the same Basic
+authorization value used for the private dataset source API. Supply separate
+account S3 credentials and the Crab S3 endpoint in the client's storage options.
+
+| Operation under the service root | Support |
+| --- | --- |
+| `GET /v1/namespace/$/list` | Configurations containing eligible Lance splits |
+| `GET /v1/namespace/{config}/table/list` | Split names, paged with `limit` and `page_token` |
+| `POST /v1/table/{config}${split}/describe` | Commit-pinned S3 location and catalog-managed version resolution |
+| `POST /v1/table/{config}${split}/version/list` | The single declared version |
+| `POST /v1/table/{config}${split}/version/describe` | Exact declared version only |
+| Mutations and direct data APIs | Unsupported |
+
+Use the dollar delimiter and ASCII letters, digits, dots, hyphens and
+underscores in exposed names and path components. The client must honor
+managed versioning. Directly opening the S3 location can select a different
+manifest. The [private catalog test](../../../crab/scripts/e2e/qualify_lance_catalog.py)
+exercises both implicit and explicit lookup with the standard client.
+
+To open the example split above, use a repository read token and a separate
+[read-only S3 key](s3.md#create-an-s3-access-key). Set `catalog_url` to
+the trusted HTTPS server origin plus the service root with the full Git
+commit. Set `s3_endpoint` to the account listener's HTTPS URL.
+
+```python
+from base64 import b64encode
+from getpass import getpass
+import lance
+import lance_namespace
+
+authorization = b64encode(("crab:" + getpass("Git token: ")).encode()).decode()
+catalog = lance_namespace.connect("rest", {
+    "uri": catalog_url, "header.Authorization": "Basic " + authorization,
+})
+dataset = lance.dataset(
+    namespace_client=catalog,
+    table_id=["default", "train"],
+    storage_options={
+        "aws_endpoint": s3_endpoint,
+        "aws_region": "us-east-1",
+        "aws_virtual_hosted_style_request": "false",
+        "aws_access_key_id": getpass("S3 key ID: "),
+        "aws_secret_access_key": getpass("S3 secret: "),
+    },
+)
+print(dataset.version, dataset.count_rows())
+```
+
+For the example declaration, the printed version must be 1 even if a
+newer manifest is present. Compare the row count with Data Studio.
+
 ### Load a split with an external client
 
 `GET /datasets/source` accepts `split`, an optional `config` (the first

@@ -278,7 +278,9 @@ impl Snapshot {
                 }]);
             }
             Receipt::Ready { native, .. } | Receipt::Columnar { native, .. } => native,
-            Receipt::Sharded { .. } | Receipt::Failed { .. } => return Err(Problem::Capability),
+            Receipt::Sharded { .. } | Receipt::Search { .. } | Receipt::Failed { .. } => {
+                return Err(Problem::Capability);
+            }
         };
         if native.len() != paths.len() || index::format(paths)?.0 != index::Format::Parquet {
             return Err(index::Error::Invalid.into());
@@ -351,7 +353,7 @@ impl Snapshot {
                 Receipt::Ready { rows, .. } | Receipt::Columnar { rows, .. } => {
                     (rows, self.native(server, view.files).await?)
                 }
-                Receipt::Sharded { .. } | Receipt::Failed { .. } => {
+                Receipt::Sharded { .. } | Receipt::Search { .. } | Receipt::Failed { .. } => {
                     return Err(Problem::Capability);
                 }
             };
@@ -464,6 +466,7 @@ impl Snapshot {
                 Receipt::Ready { rows, .. }
                 | Receipt::Columnar { rows, .. }
                 | Receipt::Sharded { rows, .. } => rows,
+                Receipt::Search { .. } => return Err(Problem::Capability),
                 Receipt::Failed { message } => return Err(Problem::Conversion(message)),
             };
             Ok(Statistics {
@@ -629,7 +632,7 @@ impl Snapshot {
     /// The preparation key of a Split the worker can prepare, or why it cannot.
     fn key(&self, view: &SplitView<'_>) -> Result<index::Key, Problem> {
         view.options()?;
-        if !view.viewer {
+        if !view.viewer || view.lance.is_some() {
             return Err(Problem::Unsupported);
         }
         Ok(index::Key::new(&self.repo, self.commit, view))
@@ -700,7 +703,9 @@ fn check_schema(receipt: &Receipt) -> Result<(), Problem> {
             parquet: Some(_), ..
         } => return Ok(()),
         Receipt::Ready { native, .. } | Receipt::Columnar { native, .. } => native,
-        Receipt::Sharded { .. } | Receipt::Failed { .. } => return Err(Problem::Capability),
+        Receipt::Sharded { .. } | Receipt::Search { .. } | Receipt::Failed { .. } => {
+            return Err(Problem::Capability);
+        }
     };
     let first = native.first().ok_or(index::Error::Invalid)?;
     let schema = first.viewer_schema.ok_or(Problem::Unsupported)?;

@@ -24,9 +24,12 @@ mod external;
 pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;
+mod lance;
+pub(crate) use lance::catalog_read;
 mod queries;
 mod review;
 mod rows;
+mod search;
 mod sharded;
 pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
 // Hub router tests prepare Splits the way the worker does.
@@ -82,11 +85,15 @@ pub(crate) struct Split {
 enum Source {
     Inline(Inline),
     Inventory(sharded::Declaration),
+    Lance(lance::Declaration),
 }
 
 #[derive(Deserialize)]
 struct Inline {
     files: Vec<String>,
+    // Version 1 ignores extra keys. Version 3 must reject ambiguous sources.
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +120,8 @@ pub(crate) enum Problem {
     Capability,
     #[error(transparent)]
     Builder(#[from] index::OptionError),
+    #[error("Prepare a matching search index for this split and commit")]
+    SearchPending,
     #[error("Prepare this split in Data Studio before loading its Parquet conversion")]
     ParquetPending,
     #[error("{0}")]
@@ -158,6 +167,7 @@ impl IntoResponse for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_capability_unavailable",
             ),
+            Self::SearchPending => (StatusCode::CONFLICT, "dataset_search_pending"),
             Self::ParquetPending => (StatusCode::CONFLICT, "dataset_parquet_pending"),
             Self::Budget => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -222,7 +232,7 @@ impl Manifest {
 
     fn validate(self) -> Result<Self, Problem> {
         let manifest = self;
-        if !matches!(manifest.version, 1 | 2)
+        if !matches!(manifest.version, 1..=3)
             || !names(
                 manifest
                     .configurations
@@ -241,7 +251,10 @@ impl Manifest {
             }
             for split in &config.splits {
                 match &split.source {
-                    Source::Inline(inline) if manifest.version == 1 => {
+                    Source::Inline(inline)
+                        if manifest.version == 1
+                            || (manifest.version == 3 && inline.extra.is_empty()) =>
+                    {
                         let files = &inline.files;
                         if files.is_empty()
                             || files.len() > 128
@@ -256,7 +269,8 @@ impl Manifest {
                             dataset_path(file)?;
                         }
                     }
-                    Source::Inventory(declaration) if manifest.version == 2 => {
+                    Source::Lance(table) if manifest.version == 3 => table.validate()?,
+                    Source::Inventory(declaration) if manifest.version >= 2 => {
                         declaration.validate()?
                     }
                     _ => return Err(Problem::Manifest(None)),
@@ -272,6 +286,7 @@ impl Manifest {
             .flat_map(|config| &config.splits)
             .filter_map(|split| match &split.source {
                 Source::Inventory(_) => Some("parquet"),
+                Source::Lance(_) => Some("lance"),
                 Source::Inline(inline) => {
                     index::format(&inline.files)
                         .ok()
@@ -297,9 +312,10 @@ impl Manifest {
             // the worker never admits them and selection reports the key.
             let options = index::Options::parse(&config.options);
             config.splits.iter().map(move |split| {
-                let (files, inventory) = match &split.source {
-                    Source::Inline(inline) => (inline.files.as_slice(), None),
-                    Source::Inventory(declaration) => (&[][..], Some(declaration)),
+                let (files, inventory, lance) = match &split.source {
+                    Source::Inline(inline) => (inline.files.as_slice(), None, None),
+                    Source::Inventory(declaration) => (&[][..], Some(declaration), None),
+                    Source::Lance(table) => (&[][..], None, Some(table)),
                 };
                 let format = if inventory.is_some() {
                     Some(index::Format::Parquet)
@@ -309,7 +325,8 @@ impl Manifest {
                 SplitView {
                     config: &config.name,
                     split: &split.name,
-                    viewer: format.is_some()
+                    lance,
+                    viewer: (lance.is_some() || format.is_some())
                         && options
                             .as_ref()
                             .is_ok_and(|o| o.validate_source(format).is_ok()),
@@ -336,6 +353,8 @@ struct SplitView<'a> {
     sharded: Option<bool>,
     #[serde(skip_serializing)]
     inventory: Option<&'a sharded::Declaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lance: Option<&'a lance::Declaration>,
     #[serde(skip_serializing)]
     options: &'a serde_yaml::Mapping,
 }
@@ -353,6 +372,15 @@ struct Dataset {
     snapshot: crab_remote_git::RemoteGitSnapshot,
     operation: OperationContext,
     state_digest: String,
+}
+
+impl Dataset {
+    fn lance(&self, key: &index::Key) -> Option<&lance::Declaration> {
+        self.manifest
+            .splits()
+            .find(|s| s.config == key.config && s.split == key.split)?
+            .lance
+    }
 }
 
 use crate::cells::repository::dataset_jobs::{self, Artifact};
@@ -432,6 +460,8 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route_layer(axum::middleware::from_fn(
             crate::metrics::DatasetMetrics::measure_query,
         ))
+        .merge(search::routes())
+        .merge(lance::routes())
         .merge(jobs::routes())
         .merge(queries::routes())
         .merge(exports::routes())
@@ -479,6 +509,7 @@ async fn splits(
                 .skip(offset)
                 .take(dataset_jobs::SUMMARY_LIMIT)
                 .map(|split| dataset_jobs::Split {
+                    search: None,
                     commit: commit.to_string(),
                     config: split.config.to_owned(),
                     split: split.split.to_owned(),

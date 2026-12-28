@@ -68,6 +68,7 @@ export type Index =
       converted_parquet: boolean;
       converted_bytes?: number;
       sharded?: boolean;
+      lance?: DatasetSplit["lance"];
       columnar?: boolean;
       equality_field?: number | null;
       columns?: {
@@ -108,7 +109,8 @@ function RowBrowser({
 }) {
   const studio = { repo, rev, config, split, account };
   const [selection, setSelection] = useState<Selection>(initialSelection);
-  const order = initialSelection.action !== "search" && params.get("sort");
+  const order =
+    !index.lance && initialSelection.action !== "search" && params.get("sort");
   const [sort, setSort] = useState<Sort | undefined>(
     order
       ? { column: order, descending: params.get("desc") === "1" }
@@ -474,7 +476,7 @@ function RowBrowser({
           split={split}
         />
       )}
-      {repo.can_admin && !repo.archived && (
+      {!index.lance && repo.can_admin && !repo.archived && (
         <Exports view={studio} rows={index.rows} csrf={csrf} />
       )}
       {searchError && (
@@ -645,6 +647,7 @@ function RowBrowser({
                 ) : (
                   <RowsTable
                     grid={grid}
+                    searchCsrf={index.sharded ? undefined : csrf}
                     edit={edit}
                     rows={page.rows}
                     columns={visibleColumns}
@@ -656,7 +659,7 @@ function RowBrowser({
                     filter={filter}
                     declared={index.columns}
                     onSort={
-                      selection.action === "search"
+                      selection.action === "search" || index.lance
                         ? undefined
                         : (next) => {
                             setSort(next);
@@ -664,11 +667,14 @@ function RowBrowser({
                           }
                     }
                     sqlSort={
-                      index.columnar || index.sharded
+                      index.columnar || index.sharded || index.lance
                         ? (name, desc) =>
                             pinned(studio, {
                               panel: "sql",
-                              engine: index.sharded ? "server" : "browser",
+                              engine:
+                                index.sharded || index.lance
+                                  ? "server"
+                                  : "browser",
                               sql: sortedSql(
                                 selection,
                                 name,
@@ -809,7 +815,9 @@ export function useSplitIndex(
   );
   const ready = state.data?.state === "ready" && state.data.commit === rev;
   const { data: summary } = useRequest<Ready | PendingPreparation>(
-    ready ? endpoint(repo, "datasets/profile", selectors) : null,
+    ready && !selected?.lance
+      ? endpoint(repo, "datasets/profile", selectors)
+      : null,
     repo.id,
   );
   const profile =

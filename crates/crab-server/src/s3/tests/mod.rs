@@ -13,6 +13,8 @@ use crate::tests::{
 #[cfg(unix)]
 mod aws;
 
+mod lancedb;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn access_requires_the_signing_secret_to_still_match_the_live_key() {
     use s3s::auth::{Credentials, S3Auth};
@@ -488,12 +490,10 @@ async fn copies_within_a_repository_reuse_the_stored_object() {
     h.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn organizations_can_turn_s3_access_off() {
+async fn organization_repository(h: &Harness) -> uuid::Uuid {
     use crate::catalog::{MembershipActor, OrganizationAccess};
 
-    let h = Harness::with_ci_key("s3").await;
-    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(h).await;
     let repository = h.server.repositories.values()[0].clone();
     let catalog = h.server.catalog().unwrap();
     let revision = catalog
@@ -521,6 +521,13 @@ async fn organizations_can_turn_s3_access_off() {
     catalog.mark_cell_ready(repository.id).await.unwrap();
     let (document, _) = catalog.load().await.unwrap();
     h.server.install_catalog(document).await.unwrap();
+    organization
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn organizations_can_turn_s3_access_off() {
+    let h = Harness::with_ci_key("s3").await;
+    let organization = organization_repository(&h).await;
     let alice = h.login().await;
     let key = create_key(&h, &alice, "write").await;
     let s3 = serve(&h).await;

@@ -4,6 +4,7 @@ import { Disclosure } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
 import type { CellEdit } from "./cell";
+import { Similar } from "./similar";
 import { EditRow, type EditTarget } from "./edit";
 import { DatasetValue, richCell } from "./media";
 import { classNameFor } from "./model";
@@ -184,6 +185,7 @@ function Distribution({
 
 export function RowsTable({
   grid,
+  searchCsrf,
   edit,
   declared,
   rows,
@@ -199,6 +201,7 @@ export function RowsTable({
 }: {
   grid: ReturnType<typeof useGrid>;
   edit?: EditTarget;
+  searchCsrf?: string;
   declared?: { name: string; type?: string }[];
   rows: DatasetRow[];
   columns: string[];
@@ -423,7 +426,11 @@ export function RowsTable({
                             ? "—"
                             : row[column] === null
                               ? "NULL"
-                              : displayCell(raw)
+                              : Array.isArray(value) &&
+                                  value.length > 8 &&
+                                  value.every((n) => typeof n === "number")
+                                ? `Vector · ${value.length} values`
+                                : displayCell(raw)
                       }
                     >
                       {name && typeof value === "number" ? (
@@ -491,6 +498,20 @@ export function RowsTable({
               classes={profile?.class_names}
               target={edit}
               view={view}
+              current={current}
+            />
+          )}
+          {searchCsrf !== undefined && (
+            <Similar
+              key={JSON.stringify([
+                view.repo.id,
+                view.rev,
+                view.config,
+                view.split,
+                current.row_idx,
+              ])}
+              view={view}
+              csrf={searchCsrf}
               current={current}
             />
           )}

@@ -35,6 +35,7 @@ async fn export_ledger_is_private_and_fences_revoked_leases_after_restart() {
         target: Target {
             scope,
             split: Split {
+                search: None,
                 commit: "a".repeat(40),
                 config: "default".into(),
                 split: "train".into(),
@@ -145,6 +146,7 @@ async fn independent_partition_leases_publish_only_after_all_parts_finish() {
         target: Target {
             scope,
             split: Split {
+                search: None,
                 commit: "a".repeat(40),
                 config: "default".into(),
                 split: "train".into(),

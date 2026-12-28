@@ -40,7 +40,11 @@ async fn discover_head(server: &Server, repo: &Repository) {
         let metadata = Metadata::from_dataset(&data);
         data.operation.finish(Ok(())).await?;
         remember(repo, observed.clone(), Some(metadata)).await;
-        for split in data.manifest.splits().filter(|split| split.viewer) {
+        for split in data
+            .manifest
+            .splits()
+            .filter(|split| split.viewer && split.lance.is_none())
+        {
             let key = Key::new(repo, data.snapshot.commit_oid(), &split);
             if observe(server, repo, &key).await?.is_none() {
                 if !admit(server, repo, &key).await? {
@@ -61,8 +65,8 @@ async fn discover_head(server: &Server, repo: &Repository) {
 
 pub(in crate::api::datasets) struct PreparationLease<'a> {
     cell: &'a RepositoryCell,
-    target: &'a dataset_jobs::Target,
-    claim: dataset_jobs::Claimed,
+    pub(in crate::api::datasets) target: &'a dataset_jobs::Target,
+    pub(in crate::api::datasets) claim: dataset_jobs::Claimed,
     yield_at: Instant,
 }
 

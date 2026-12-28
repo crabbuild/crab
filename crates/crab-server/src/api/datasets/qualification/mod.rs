@@ -20,6 +20,7 @@ use crate::tests::{
     xet::publish_history,
 };
 
+mod lance;
 mod physical;
 mod pilot;
 mod taxi;

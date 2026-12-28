@@ -153,6 +153,7 @@ async fn three_replicas_prepare_and_scan_an_entire_split() {
     let target = Target {
         scope,
         split: Split {
+            search: None,
             commit: commit.clone(),
             config: "default".into(),
             split: "train".into(),

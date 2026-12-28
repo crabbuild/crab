@@ -17,6 +17,8 @@ import { ChevronDownIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
 import { useRef, useState } from "react";
 import { browserExamples } from "./python-browser-examples";
 import pythonExample from "./python-example.py?raw";
+import lanceExample from "./python-lancedb.py?raw";
+import pythonSource from "./python-source.py?raw";
 import type { ProjectFile } from "./python-project";
 import { PythonCode } from "./python-syntax";
 
@@ -50,6 +52,7 @@ const libraries = [
     example: 'table = data.with_format("arrow")[:1000]',
     browser: "pyarrow",
   },
+  { name: "LanceDB", package: "lancedb==0.38.0", example: "" },
   {
     name: "NumPy",
     package: "numpy",
@@ -106,7 +109,12 @@ function snippet(
   source: URL,
   page: SourcePage,
 ) {
-  const packages = ["datasets>=4.8,<6", "fsspec[http]", "requests>=2.32"];
+  const lance = library.name === "LanceDB";
+  const packages = [
+    lance ? "pyarrow>=16" : "datasets>=4.8,<6",
+    "fsspec[http]",
+    "requests>=2.32",
+  ];
   if (library.package) packages.push(library.package);
   const setup = [
     "import subprocess",
@@ -129,50 +137,44 @@ function snippet(
       ]
     : ["headers = {}"];
 
-  // Keep a large inventory out of the clipboard while keeping it runnable as one block.
+  // LanceDB records the pinned selection even for a single file. Other clients
+  // can inline short inventories without another source request.
   const urls = page.files.map((file) => `${source.href}/content/${file}`);
   const inline =
+    !lance &&
     page.next === null &&
     urls.reduce((size, url) => size + url.length, 0) <= MAX_INLINE_URL_CHARS;
   const streaming = library.name === "Hugging Face Datasets";
-  let code: string[];
-  if (inline) {
-    const protocol = JSON.stringify(source.protocol.slice(0, -1));
-    code = [
-      "from datasets import load_dataset",
-      "",
-      ...(privateRepo ? [...credentials, ""] : []),
-      `files = ${JSON.stringify(urls, null, 4)}`,
-      "data = load_dataset(",
-      '    "parquet", data_files=files, split="train",',
-      ...(streaming ? ["    streaming=True,"] : []),
-      ...(privateRepo
-        ? [`    storage_options={${protocol}: {"headers": headers}},`]
-        : []),
-      ")",
-    ];
-  } else {
-    const selection = [
-      `endpoint = ${JSON.stringify(source.href)}`,
-      `params = ${JSON.stringify({ rev, config, split }, null, 4)}`,
-      "",
-      ...credentials,
-      privateRepo ? 'auth = ("crab", token)' : "auth = None",
-    ];
-    code = [
-      pythonExample
-        .replace("# Dataset selection", () => selection.join("\n"))
-        .replace(
-          "streaming=False",
-          streaming ? "streaming=True" : "streaming=False",
-        )
-        .trimEnd(),
-    ];
-  }
+  const selection = [
+    `endpoint = ${JSON.stringify(source.href)}`,
+    `params = ${JSON.stringify({ rev, config, split }, null, 4)}`,
+    privateRepo ? 'auth = ("crab", token)' : "auth = None",
+  ];
+  const reader = lance
+    ? [
+        `repository = ${JSON.stringify({ id: repo.id, owner: repo.owner, name: repo.name })}`,
+        lanceExample.trimEnd(),
+      ]
+    : [
+        pythonExample
+          .replace(
+            "streaming=False",
+            streaming ? "streaming=True" : "streaming=False",
+          )
+          .trimEnd(),
+      ];
   return [
     ...setup,
     "",
-    ...code,
+    ...credentials,
+    "",
+    inline
+      ? `files = ${JSON.stringify(urls, null, 4)}`
+      : pythonSource
+          .replace("# Dataset selection", () => selection.join("\n"))
+          .trimEnd(),
+    "",
+    ...reader,
     ...(streaming ? ["", "for row in data.take(5):", "    print(row)"] : []),
     ...(library.example ? ["", library.example] : []),
   ].join("\n");
@@ -334,6 +336,8 @@ export function UseDatasetWith({
                   Paste and run this block in a local Python virtual environment
                   or an external notebook. It installs dependencies and loads
                   this split.
+                  {library?.name === "LanceDB" &&
+                    " Allow disk space for a full local copy in a new crab-lancedb directory. All shards must have the same schema."}
                   {privateRepo &&
                     " Enter a read token from Git access when prompted."}
                 </>

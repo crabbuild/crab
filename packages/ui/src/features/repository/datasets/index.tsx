@@ -317,7 +317,7 @@ function DatasetSplits({
   const files = useMemo(() => split?.files.map(pathHex) ?? [], [split]);
   const requestedPanel = params.get("panel");
   const panel =
-    requestedPanel === "python" && split?.viewer
+    requestedPanel === "python" && split?.viewer && !split.lance
       ? "python"
       : requestedPanel === "sql" ||
           requestedPanel === "profile" ||
@@ -512,9 +512,11 @@ function DatasetSplits({
           )}
           {split && (
             <span className="font-mono text-xs text-muted-foreground max-sm:max-w-16 max-sm:self-end max-sm:py-1.5">
-              {split.sharded
-                ? "Sharded Parquet"
-                : formatCount(split.files.length, "file")}
+              {split.lance
+                ? `Lance v${split.lance.table_version}`
+                : split.sharded
+                  ? "Sharded Parquet"
+                  : formatCount(split.files.length, "file")}
             </span>
           )}
           {split?.viewer && (
@@ -564,15 +566,17 @@ function DatasetSplits({
                   <span className="studio-long-name"> workbench</span>
                 </Link>
               </Button>
-              <Button asChild size="sm" variant="outline">
-                <Link
-                  aria-label="Python workbench"
-                  href={href({ config, split: split.split, panel: "python" })}
-                >
-                  <TerminalIcon /> Python
-                  <span className="studio-long-name"> workbench</span>
-                </Link>
-              </Button>
+              {!split.lance && (
+                <Button asChild size="sm" variant="outline">
+                  <Link
+                    aria-label="Python workbench"
+                    href={href({ config, split: split.split, panel: "python" })}
+                  >
+                    <TerminalIcon /> Python
+                    <span className="studio-long-name"> workbench</span>
+                  </Link>
+                </Button>
+              )}
             </nav>
           )}
           <div className="studio-more flex flex-wrap items-center gap-1.5 sm:ml-auto">
@@ -622,7 +626,7 @@ function DatasetSplits({
                   : "Detected from files"}
               </span>
             )}
-            {split?.viewer && (
+            {split?.viewer && !split.lance && (
               <UseDatasetWith
                 hub={repo.huggingface_endpoint}
                 sharded={split.sharded}
@@ -696,6 +700,7 @@ function DatasetSplits({
               view={{ repo, rev, config, split: split.split, account }}
               files={files}
               sharded={split.sharded}
+              lance={!!split.lance}
               viewer={split.viewer}
               params={params}
               csrf={csrf}

@@ -1,11 +1,11 @@
 use super::*;
-use futures_util::stream::BoxStream;
+use futures_util::{TryStreamExt as _, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     io::BufRead,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -14,11 +14,48 @@ use std::{
 // catalog and other writable objects in memory. Only immutable LFS
 // objects are linked from disk, and their checksums are verified on read.
 #[derive(Debug)]
-struct FixtureStore {
+pub(super) struct FixtureStore {
     inner: InMemory,
-    files: Arc<object_store::local::LocalFileSystem>,
+    pub(super) files: Arc<object_store::local::LocalFileSystem>,
     active: AtomicUsize,
     peak: AtomicUsize,
+    operations: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
+}
+
+impl FixtureStore {
+    pub(super) fn new(directory: &std::path::Path) -> Arc<Self> {
+        let local =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(directory).unwrap());
+        Arc::new(Self {
+            inner: InMemory::new(),
+            files: local,
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            operations: Default::default(),
+        })
+    }
+
+    pub(super) fn take_operations(&self) -> BTreeMap<String, usize> {
+        std::mem::take(&mut *self.operations.lock().unwrap())
+    }
+}
+
+// The router also persists metadata during a long client scan. Attribute
+// writes and directory operations without storing repository paths in evidence.
+fn record(counts: &std::sync::Mutex<BTreeMap<String, usize>>, method: &str, path: Option<&Path>) {
+    let key = path.map_or("", |p| p.as_ref());
+    let scope = if key.contains("/lfs/objects") || key.contains("/derived/dataset-") {
+        "dataset"
+    } else if key.contains("/cellar/") {
+        "cellar"
+    } else {
+        "metadata"
+    };
+    *counts
+        .lock()
+        .unwrap()
+        .entry(format!("{scope}_{method}"))
+        .or_default() += 1;
 }
 
 impl std::fmt::Display for FixtureStore {
@@ -35,6 +72,7 @@ impl ObjectStore for FixtureStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        record(&self.operations, "put", Some(location));
         self.inner.put_opts(location, payload, options).await
     }
 
@@ -43,6 +81,7 @@ impl ObjectStore for FixtureStore {
         location: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        record(&self.operations, "multipart", Some(location));
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -66,14 +105,18 @@ impl ObjectStore for FixtureStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
+        let operations = Arc::clone(&self.operations);
+        let locations = locations.inspect_ok(move |path| record(&operations, "delete", Some(path)));
+        self.inner.delete_stream(Box::pin(locations))
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        record(&self.operations, "list", prefix);
         self.inner.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        record(&self.operations, "list", prefix);
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -83,6 +126,7 @@ impl ObjectStore for FixtureStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        record(&self.operations, "copy", Some(to));
         self.inner.copy_opts(from, to, options).await
     }
 }
@@ -97,14 +141,8 @@ const SCHEMA: &[u8] = br#"{"version":1,"equality":1,"fields":[
 async fn distinct_physical_shards() {
     let directory = PathBuf::from(std::env::var_os("CRAB_TEST_PHYSICAL_DIR").unwrap());
     let scratch = tempfile::tempdir_in(&directory).unwrap();
-    let local =
-        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(scratch.path()).unwrap());
-    let origin = Arc::new(FixtureStore {
-        inner: InMemory::new(),
-        files: Arc::clone(&local),
-        active: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-    });
+    let origin = FixtureStore::new(scratch.path());
+    let local = &origin.files;
     let counter = Arc::new(CountingObjectStore::new(origin.clone()));
     let h = Harness::new_with_store(
         false,

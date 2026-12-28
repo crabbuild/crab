@@ -1087,13 +1087,25 @@ Matplotlib figures, Markdown with Mermaid diagrams, and inline Vega charts.
 For explicit rich output, pass a MIME bundle such as
 `display({"text/markdown": "## Results"}, raw=True)`.
 
+### Browse a pinned Lance table
+
+Choose a [native Lance split](repository-apis.md#native-lance-splits) in
+Data Studio. The version beside the selector identifies its table manifest.
+Open a row to copy a commit-pinned link. Select **Find similar** to explore
+an [exact search index](repository-apis.md#exact-vector-search). Writers can
+prepare an index from existing embeddings in the same panel.
+
+Use **Server SQL** for bounded queries or **Profile** for a full summary
+of a small split. Parquet download and Python import actions require a
+Parquet source or a prepared conversion.
+
 ### Use a dataset in Python
 
 Select a configuration and split in Data Studio. Open **Use with…**, choose
-Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
-or Spark, then select **Copy Python**. For a README configuration on a server
-with a configured Hub URL, the Hugging Face example uses the repository ID,
-configuration, split and full commit hash.
+Hugging Face Datasets, pandas, Polars, PyArrow, LanceDB, NumPy, PyTorch,
+TensorFlow, JAX, or Spark, then select **Copy Python**.
+For a README configuration on a server with a configured Hub URL, the Hugging
+Face example uses the repository ID, configuration, split and full commit hash.
 
 For a version-1 split on a server with a Hub URL, choose **Dataset Viewer API**
 to preview the selected commit with the Python standard library. The example
@@ -1109,9 +1121,20 @@ Hugging Face Datasets, pandas, Polars, PyArrow, and NumPy also offer
 browser sample. Install `datasets` in **Dependencies** before running the
 Hugging Face example.
 
-Data Studio includes the ordered, commit-pinned Parquet URLs for small file
-lists. When the inventory spans multiple pages or its URLs are long, the same
-block discovers the files as it runs. Both use Hugging Face's
+For LanceDB, run the copied block in a fresh external Python 3.10+ environment.
+Allow disk space for the full split. The example reads the pinned inventory,
+streams Arrow batches in file order and creates a local `data` table in
+`crab-lancedb/`. All shards must share one Arrow schema. The example refuses
+an existing directory. Choose a new destination for a retry or another split.
+
+Check the printed row count and `source.json` for the repository, commit,
+configuration and split. If the table has fixed-size float32 vectors, call
+`similar(column, query)` with a listed column and a vector from the same model.
+This scans the local table. The copy remains on disk after access is revoked.
+
+For the other Parquet examples, Data Studio includes the ordered, commit-pinned
+URLs for small file lists. When the inventory spans multiple pages or its URLs
+are long, the same block discovers the files as it runs. Both use Hugging Face's
 `datasets.load_dataset`. For a private dataset, create a read token under
 **Git access** and enter it when prompted.
 

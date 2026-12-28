@@ -366,7 +366,7 @@ impl Stats {
         Ok(())
     }
 
-    pub(in crate::api::datasets::index) fn profile(&self) -> Vec<Value> {
+    pub(in crate::api::datasets) fn profile(&self) -> Vec<Value> {
         self.fields.iter().map(|(name,field)|json!({
             "name":name,"absent":field.absent(self.rows),"nulls":field.nulls,
             "types":{"boolean":field.booleans,"number":field.numbers,"text":field.texts,"array":field.arrays,"object":field.objects},

@@ -191,11 +191,13 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
             || crate::auth::scim::machine_path(request.uri().path())
             || crate::auth::device::machine_path(request.method(), request.uri().path());
-    let dataset_request = matches!(
-        *request.method(),
-        axum::http::Method::GET | axum::http::Method::HEAD
-    ) && repository_tail(request.uri().path())
-        .is_some_and(dataset_integration);
+    let catalog_read = repository_tail(request.uri().path())
+        .is_some_and(|tail| crate::api::datasets::catalog_read(request.method(), tail));
+    let dataset_request = catalog_read
+        || matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        ) && repository_tail(request.uri().path()).is_some_and(dataset_integration);
     let integration_request = integration_api_path(request.uri().path()) || dataset_request;
     let token_request = integration_request && request.headers().contains_key("authorization");
     let authentication_started = Instant::now();
@@ -547,8 +549,15 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
     }
-    let writes_repository =
-        unsafe_method && !git_read && !public_account_action(request.method(), request.uri());
+    // Catalog metadata and ranked retrieval use POST for read requests.
+    // Browser clients still pass the ordinary CSRF and repository ID checks.
+    let dataset_read = catalog_read
+        || (request.method() == axum::http::Method::POST
+            && repository_tail(request.uri().path()) == Some("datasets/retrieve"));
+    let writes_repository = unsafe_method
+        && !dataset_read
+        && !git_read
+        && !public_account_action(request.method(), request.uri());
     if (writes_repository || principal.is_local())
         && !denied
         && !rejected_mutation
@@ -604,6 +613,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && !rejected_mutation
         && authorization_error.is_none()
         && unsafe_method
+        && !dataset_read
         && !git_request;
     let deferred_archive = (check_archive && command_checks_archive(request.uri().path()))
         .then(|| request.uri().clone());
@@ -624,8 +634,11 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     // Git negotiation, LFS batch and SQL use POST for reads. Waking the
     // sender for each round would write empty claims to the Repository Cell.
     // A push wakes it on commit, since its reply can start earlier.
-    let wake_webhooks =
-        unsafe_method && !git_read && !git_push && !crate::iceberg::browser::is_query(&request);
+    let wake_webhooks = unsafe_method
+        && !dataset_read
+        && !git_read
+        && !git_push
+        && !crate::iceberg::browser::is_query(&request);
     let mut response = if bad_credentials {
         crate::github::bad_credentials()
     } else if let Some(response) = authentication_refusal {
