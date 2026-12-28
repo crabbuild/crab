@@ -549,6 +549,28 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 
 ## Data Studio
 
+### Publish a dataset
+
+1. Open **Datasets** on a writable branch with no detected dataset, or in
+   an empty repository. Select **Create dataset**. Visibility stays unchanged.
+2. Enter a title and configuration. Optionally add a description, language
+   codes and a license. Select **Choose data**.
+3. Choose up to 128 nonempty files in one format (CSV, JSONL, Parquet,
+   Arrow or TXT) with lowercase extensions. Check each suggested split.
+   Paths stay under `data/` with up to 30 subfolders in total.
+4. Select **Review dataset**. Check the Git and Git LFS destinations and the
+   generated README. Existing plain README text stays below the card. If it
+   already contains front matter, edit its metadata in the file editor.
+5. Commit the files and card together or propose changes on a new branch.
+   Select **Open dataset** to check preparation and inspect the committed rows.
+   For a proposal, use **Review changes** to open the pull request form.
+
+If the reply is lost, open **Saved file command** in the same tab. Reselect
+the original files or folders. The saved command includes the generated card.
+Retry the original request after checking the paths.
+
+### Find a dataset
+
 Open **Browse datasets** in the repository catalog or visit `/-/datasets`
 to search repositories by name or description. Select **Filters** to combine
 formats, modalities, languages, licenses, tasks and sizes. Choosing French
@@ -703,6 +725,19 @@ Conversation messages and named trace events show up to
 one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
 literal and a new branch name. Crab checks the original commit and blob
 before opening the pull request form.
+
+Choose **Analyze & export** to work with a filtered selection in the browser.
+**Use this page** reuses the loaded rows. **Load all matches** starts at the
+first result, keeping search, filters, sort order and projected columns.
+Hidden columns are included. If the selection exceeds 1,000 rows, 10 page
+requests or 8 MiB of JSON Lines, narrow the filters. A failed scan offers
+no partial download.
+
+**Analyze in SQL** opens the selected rows as `data` in a local DuckDB
+workbench with inferred types. Run a query to chart or download its result.
+Download the original selection as JSONL for exact integers and nested
+values. CSV supports up to 256 fields and prefixes formula-like text with
+an apostrophe. These local downloads create no export job.
 
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order

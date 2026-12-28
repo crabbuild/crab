@@ -57,6 +57,7 @@ import {
 } from "@/components/ui/select";
 import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
+import { PublishDataset } from "./publish";
 import { DatasetOverview } from "./overview";
 import { Lineage } from "./lineage";
 import { loadManifest } from "./manifest";
@@ -788,6 +789,15 @@ export default function RepositoryDatasets({
     selectedRef?.name.startsWith("refs/heads/") && selectedRef.oid === commit
       ? selectedRef.name
       : undefined;
+  const creationBranch =
+    !refs.head &&
+    !refs.refs.length &&
+    !commit &&
+    (!revision ||
+      revision === refs.unborn_head ||
+      revision === refs.unborn_head?.slice(11))
+      ? refs.unborn_head
+      : branch;
   const manifest = useRequest<DatasetManifest | null>(
     commit ? endpoint(repo, "datasets/splits", { rev: commit }) : null,
     repo.id,
@@ -978,6 +988,18 @@ export default function RepositoryDatasets({
               </nav>
             )}
           </div>
+          {account &&
+            repo.access === "write" &&
+            !repo.archived &&
+            creationBranch &&
+            (!commit || manifest.data === null) && (
+              <PublishDataset
+                key={creationBranch + commit}
+                repo={repo}
+                branch={creationBranch}
+                rev={commit}
+              />
+            )}
           {revisionControls}
         </header>
       )}

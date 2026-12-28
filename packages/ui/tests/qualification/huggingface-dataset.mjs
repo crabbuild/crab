@@ -157,6 +157,30 @@ try {
   await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
   await expect(rows.getByRole("cell", { name: "neg · 0" })).toBeVisible();
   await expect(rows.getByRole("cell", { name: "red apple" })).toHaveCount(0);
+  await studio.getByRole("button", { name: "Analyze & export" }).click();
+  const analysis = page.getByRole("dialog", { name: "Analyze & export" });
+  await analysis.getByRole("button", { name: "Load all matches" }).click();
+  await expect(analysis.getByText(/All matches · 1 row/)).toBeVisible();
+  const filteredDownload = page.waitForEvent("download");
+  await analysis.getByRole("button", { name: "Download JSONL" }).click();
+  const selected = await readFile(
+    await (await filteredDownload).path(),
+    "utf8",
+  );
+  assert.equal(selected.trim().split("\n").length, 1);
+  assert.deepEqual(JSON.parse(selected), {
+    id: 21,
+    text: "green pear",
+    label: 0,
+  });
+  await analysis.getByRole("button", { name: "Analyze in SQL" }).click();
+  await expect(analysis.getByRole("cell", { name: "green pear" })).toBeVisible({
+    timeout: 45000,
+  });
+  await expect(analysis.getByRole("cell", { name: "red apple" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("Escape");
   await studio.getByText("Lineage, quality and releases").click();
   await studio.getByRole("combobox", { name: "Compare with revision" }).click();
   await page.getByRole("option", { name: "Compare with other-labels" }).click();
@@ -293,6 +317,50 @@ try {
     response.request().postDataJSON().expected_head,
   );
   assert(release.body.includes(release.target_oid));
+
+  // Publish through the same UI a writer uses. The stock Python client reads
+  // both splits from this private repository after Chromium exits.
+  await page.goto("/alice/published/datasets/main");
+  await page.getByRole("button", { name: "Create dataset" }).click();
+  const wizard = page.getByRole("dialog", { name: "Create dataset" });
+  await wizard.getByLabel("Dataset title").fill("Wizard qualification");
+  await wizard.getByRole("button", { name: "Choose data" }).click();
+  await wizard.getByLabel("Choose files to upload").setInputFiles(
+    ["train", "test"].map((split) => ({
+      name: split + ".jsonl",
+      mimeType: "application/x-ndjson",
+      buffer: Buffer.from(JSON.stringify({ text: "wizard " + split }) + "\n"),
+    })),
+  );
+  await wizard.getByRole("button", { name: "Review dataset" }).click();
+  await wizard.getByText(/Update README.md/).click();
+  await expect(wizard.locator("pre")).toContainText("# Original documentation");
+  await wizard
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const openDataset = page.getByRole("link", {
+    name: "Open dataset",
+    exact: true,
+  });
+  await expect(openDataset).toHaveAttribute(
+    "href",
+    /\/datasets\/[a-f0-9]{40}/,
+    { timeout: 45000 },
+  );
+  await openDataset.click();
+  for (const split of ["train", "test"]) {
+    if (split === "test") {
+      await select.click();
+      await page.getByRole("option", { name: split, exact: true }).click();
+    }
+    const cell = studio.getByRole("cell", {
+      name: "wizard " + split,
+      exact: true,
+    });
+    await expect(prepare.or(cell)).toBeVisible({ timeout: 45000 });
+    if (await prepare.isVisible()) await prepare.click();
+    await expect(cell).toBeVisible({ timeout: 45000 });
+  }
 } finally {
   await browser.close();
 }

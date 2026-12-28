@@ -63,9 +63,9 @@ export function selectUploads(
 }
 
 // Move the largest files first to keep as many small files as possible in Git.
-export function lfsPaths(files: SelectedFile[]) {
+export function lfsPaths(files: SelectedFile[], reservedBytes = 0) {
   const paths = new Set<string>();
-  let total = 0;
+  let total = reservedBytes;
   for (const { name, file } of files) {
     if (file.size > maxInlineBytes) paths.add(name);
     else total += file.size;

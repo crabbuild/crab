@@ -82,7 +82,7 @@ pub use layered::{
 pub use layered::{LayeredVisibilityReader, fold_checkpoint_catalog, merge_checkpoint_catalogs};
 #[cfg(feature = "storage")]
 pub use plan::{
-    CapsulePlanReceipt, ensure_capsule_plan_unattempted, prepare_capsule_plan,
+    CapsulePlanReceipt, bind_capsule_plan, ensure_capsule_plan_unattempted, prepare_capsule_plan,
     publish_capsule_plan_receipt, publish_capsule_plan_repair_receipt, read_capsule_plan_intent,
     read_capsule_plan_receipt, resolve_capsule_plan_receipt,
 };

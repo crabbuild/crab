@@ -518,7 +518,7 @@ export function DataWorkbench({
         ? "Isolated in-browser copy"
         : format === "arrow" || format === "iceberg"
           ? "In-memory columnar scan"
-          : session?.sourceEncoding
+          : bytes || session?.sourceEncoding
             ? "In-memory text scan"
             : "Streaming source scan";
   const engine = format === "sqlite" ? "SQLite" : "DuckDB";
