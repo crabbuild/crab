@@ -321,7 +321,8 @@ jobs:
           export PATH="$tools/bin:$PATH"
           if ! command -v bundle >/dev/null; then
             gem install --no-document --install-dir "$tools/gems" --bindir "$tools/bin" bundler -v 2.5.23
-            export GEM_PATH="$tools/gems:$(gem env gempath)"
+            GEM_PATH="$tools/gems:$(gem env gempath)"
+            export GEM_PATH
           fi
           evidence="$RUNNER_TEMP/crab-registry.log"
           {
