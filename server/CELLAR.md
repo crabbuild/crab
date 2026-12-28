@@ -987,7 +987,16 @@ and its settlement add two Organization commands per confirmed decision,
 with no idle polling. The ledger keeps one total, one counter per actor and
 one small receipt per session. Preserve these records in backups. A policy
 change cannot reset spend. The [concurrency test](src/cells/organization/agent_budget_tests.rs)
-covers conflicting policy versions and exact settlement.
+covers conflicting policy versions and exact settlement. A
+[settlement interruption](docs/repository-apis.md#run-a-private-ask-conversation)
+allows the author to resume within the attempt limit. Replay sends the
+same decision number and recorded cost to each applicable ledger before
+releasing the saved response to Pi.
+
+Older peers cannot decode the new `reservation_unconfirmed` and
+`settlement_unconfirmed` journal entries. Update all peers together
+before admitting work. Before rolling back to a build without these
+reasons, [drain the pilot](#drain-the-agent-pilot) on the current build.
 
 The optional [text editing trial](docs/repository-apis.md#review-private-text-changes)
 uses `refs/crab/merge-queue/agent-sessions/<session>/source`. This nonnumeric

@@ -81,12 +81,14 @@ tab. For a follow-up or answer, look for the saved message. Use **Retry
 original request** only to send the same input with the same ID. A new
 request can incur another charge.
 
-If **Limits** shows an unconfirmed amount, Crab lost confirmation of a
-provider request. The recorded total covers saved decisions. The separate
-amount is the most the last request could cost. Crab stops the turn and
-does not repeat the call. Ask the operator to check the provider record
-before starting another conversation. Deleting the conversation cannot
-refund the reservation.
+**Limits** reports the cost of saved model responses. If a turn stops,
+check which step failed before starting another conversation.
+
+| What you see | What to do |
+| --- | --- |
+| An amount may be held | Crab stopped before sending this request. Ask an operator to check the budget hold. |
+| An unconfirmed amount | The provider may have received the request. The amount is the most it could cost. Ask an operator to check the provider record. Deleting the conversation cannot refund the reservation. |
+| Crab saved the response but could not confirm the budget update | Choose **Resume from checkpoint** when available. Crab retries the budget update and reuses the saved response. Later model requests can incur new charges. |
 
 From an issue, choose **Ask Crab Agent** or **Implement with Agent**.
 Review **Issue text the model can read** before sending. Comments and

@@ -905,6 +905,22 @@ before dispatch. Exactly two requests reach the loopback provider. The
 [ledger test](../../../crates/crab-server/src/cells/organization/agent_budget_tests.rs)
 also races distinct actors and checks settlement across a policy change.
 
+**2026-12-28, lost settlement reply.** At `240d4a9fa` the
+[HTTP test](../../../crates/crab-server/src/api/agents/tests.rs) dropped
+the reply after the Repository accepted a budget update. Losing the
+initial hold stopped dispatch and resume returned 409. Losing settlement
+left a saved decision worth two simulated microdollars and no tool calls.
+Two simultaneous resumes with the same request ID returned 202. Pi reused
+the first decision, ran one read and requested the next decision once.
+
+The [embedded browser test](../../../packages/ui/scripts/smoke-agent.mjs)
+also dropped the resume reply. After **Check submission** and a reload,
+Chromium showed one resume, one citation and four recorded microdollars.
+Two calls reached the loopback provider. An unknown provider charge still
+blocks resume. The [operator guide](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
+covers retiring sessions before rollback to a peer that cannot read the
+new interruption reasons.
+
 This increment limits Ask to ten minutes, a 63 KiB active journal,
 one tool per decision and cumulative session budgets. The AgentSession
 alarm records a 30-second retry before notifying a bounded local listener.

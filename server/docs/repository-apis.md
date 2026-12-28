@@ -467,12 +467,16 @@ Shared spend counters have no automatic reset. Drain old sessions and increase
 installs the higher version even if the new limit refuses it. Older versions
 and conflicting limits at the same version then fail closed. Settling an
 older decision uses its original reservation and preserves the new policy.
-The session's `usage` sums saved decisions. A lost provider response keeps
-the reservation and interrupts the turn. For `unconfirmed_charge`, the
-preceding `reserved` event gives the upper bound in `maximum.microusd`.
-Keep it separate from recorded costs. A reservation intent can also precede
-a budget refusal before any call. Check the [repository debit](../CELLAR.md#drain-the-agent-pilot)
-before creating a new session, which can incur another charge.
+
+The session's `usage` sums saved decisions. Check the interruption reason
+before interpreting a `reserved` event. Its `maximum.microusd` is an
+upper bound. A budget refusal can follow it without any model request.
+
+| Interruption | What Crab knows | Recovery |
+| --- | --- | --- |
+| `reservation_unconfirmed` | The budget hold could not be confirmed before dispatch. This step sent no model request. | No resume. Check the [debit](../CELLAR.md#drain-the-agent-pilot) and any shared hold. |
+| `unconfirmed_charge` | The provider may have processed the request. Crab has no saved decision. | No resume. Keep the maximum separate from recorded usage. Check provider records before starting another session. |
+| `settlement_unconfirmed` | The decision and its usage are saved. One or both budget updates could lack confirmation. | When `resumable` is true, resume to settle that decision again using its original identity. The provider does not receive the same request twice. |
 
 The UI reads **Tool attempts** from `tool_calls` in the session list and
 detail responses. The Repository charges each admitted attempt before the
