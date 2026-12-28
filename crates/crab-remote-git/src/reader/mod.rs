@@ -8,6 +8,7 @@ mod index_batch;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -524,6 +525,8 @@ pub(crate) struct RemoteGitReader {
     object_index: Option<Arc<PagedGitObjectIndex>>,
     checkpoint_admission: Option<Arc<LayeredVisibilityReader>>,
     inline_locators: Option<Arc<HashMap<[u8; 20], GitObjectLocator>>>,
+    /// Unlisted packs that hold the most objects.
+    largest_packs: OnceLock<Vec<GitPackInventoryEntry>>,
     limits: ReaderLimits,
     runtime: Arc<RemoteGitRuntime>,
     identity: RepositoryIdentity,
@@ -570,6 +573,7 @@ impl RemoteGitReader {
             object_index: lookup_sources.object_index,
             checkpoint_admission: lookup_sources.checkpoint_admission,
             inline_locators: lookup_sources.inline_locators,
+            largest_packs: OnceLock::new(),
             limits: limits.validate()?,
             runtime,
             identity,
@@ -1140,14 +1144,14 @@ impl RemoteGitReader {
                     }
                 }
                 if let Some(checkpoint) = &self.checkpoint_admission {
-                    let (positions, missing): (Vec<_>, Vec<_>) = lookups
-                        .iter()
-                        .zip(requested)
-                        .enumerate()
-                        .filter_map(|(position, (lookup, oid))| {
-                            matches!(lookup, GitObjectLookup::Miss).then_some((position, *oid))
-                        })
-                        .unzip();
+                    // A search of the checkpoint's pages costs many times as much
+                    // as one of an index in memory.
+                    self.fill_from_resident_indexes(&mut lookups, requested, cancellation)
+                        .await?;
+                    let (positions, missing) = index_batch::misses(&lookups, requested);
+                    if missing.is_empty() {
+                        return Ok(lookups);
+                    }
                     let store = self
                         .store
                         .clone()
@@ -1396,19 +1400,12 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        let missing = lookups
-            .iter()
-            .enumerate()
-            .filter_map(|(index, lookup)| {
-                matches!(lookup, GitObjectLookup::Miss).then_some((index, requested[index]))
-            })
-            .collect::<Vec<_>>();
-        let missing_ids = missing.iter().map(|(_, oid)| *oid).collect::<Vec<_>>();
-        let fallback = self
-            .lookup_batch_from_selected_pack_indexes(&missing_ids, packs, budget, cancellation)
+        let (positions, missing) = index_batch::misses(lookups, requested);
+        let found = self
+            .lookup_batch_from_selected_pack_indexes(&missing, packs, budget, cancellation)
             .await?;
-        for ((index, _), lookup) in missing.into_iter().zip(fallback) {
-            lookups[index] = lookup;
+        for (position, lookup) in positions.into_iter().zip(found) {
+            lookups[position] = lookup;
         }
         Ok(())
     }

@@ -1097,30 +1097,41 @@ impl RemoteGitRuntime {
         );
     }
 
+    /// A pack index that is in memory. An absent one counts as a miss, so ask only
+    /// if the caller reads it then.
     pub(crate) async fn cached_pack_index(
         &self,
         key: &PackIndexCacheKey,
         max_source_bytes: u64,
     ) -> Option<Arc<PackIndex>> {
-        let value = lock(&self.caches.pack_index_cache)
+        let index = self.resident_pack_index(key, max_source_bytes);
+        if index.is_none() {
+            self.record_pack_index(CacheOutcome::Miss, "miss");
+        }
+        index
+    }
+
+    /// A pack index that is in memory, for a caller that does without an absent one.
+    pub(crate) fn resident_pack_index(
+        &self,
+        key: &PackIndexCacheKey,
+        max_source_bytes: u64,
+    ) -> Option<Arc<PackIndex>> {
+        let index = lock(&self.caches.pack_index_cache)
             .get(key)
-            .filter(|index| index.source_bytes <= max_source_bytes);
-        self.metrics.record_cache(
-            CacheAccess::PackIndex,
-            if value.is_some() {
-                CacheOutcome::Hit
-            } else {
-                CacheOutcome::Miss
-            },
-            1,
-        );
-        let cache_event = if value.is_some() { "hit" } else { "miss" };
+            .filter(|index| index.source_bytes <= max_source_bytes)?;
+        self.record_pack_index(CacheOutcome::Hit, "hit");
+        Some(index)
+    }
+
+    fn record_pack_index(&self, outcome: CacheOutcome, cache_event: &'static str) {
+        self.metrics
+            .record_cache(CacheAccess::PackIndex, outcome, 1);
         tracing::debug!(
             cache_kind = "pack_index",
             cache_event,
             "remote Git cache lookup"
         );
-        value
     }
 
     pub(crate) async fn insert_pack_index(&self, key: PackIndexCacheKey, index: Arc<PackIndex>) {

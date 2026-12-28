@@ -194,6 +194,12 @@ match the pinned inventory; a missing admitted object is corruption. Page reads
 retain operation cancellation and storage-byte admission, and selected indexes,
 entry CRCs and reconstructed OIDs retain their normal verification.
 
+A lookup asks for admission only about objects that no pack index in memory
+settles. It searches the indexes of the 32 packs with the most objects first,
+because one search of the checkpoint's pages costs as much as hundreds there. Only
+the checkpoint can tell which copies never need each other, so an entry with a base
+in another pack still goes through its pages.
+
 ### Generated response packs
 
 Response packs can be persisted beneath the repository's immutable

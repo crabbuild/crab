@@ -2433,30 +2433,32 @@ async fn frontier_admission_limits_index_probe_to_admitted_sources() {
     runtime.shutdown().await;
 }
 
-#[tokio::test]
-async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
+/// A reader of two packs whose indexes are in memory: object 1 is whole in the second,
+/// but objects 1 and 3 are deltas against another pack in the first.
+async fn reader_with_external_deltas() -> (RemoteGitReader, OperationBudget, [MerkleHash; 2]) {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let identity = RepositoryIdentity::new("provider", "repository", 1).expect("identity");
-    let external_pack = MerkleHash::from_hex(&"11".repeat(32)).expect("pack hash");
-    let full_pack = MerkleHash::from_hex(&"22".repeat(32)).expect("pack hash");
-    let oid = gix_hash::ObjectId::from([1; 20]);
-    for (pack_id, external_delta_bases) in [
+    let packs = ["11", "22"].map(|id| MerkleHash::from_hex(&id.repeat(32)).expect("pack hash"));
+    let [whole, base, delta] = [1, 2, 3].map(|value| gix_hash::ObjectId::from([value; 20]));
+    for (pack_id, object_ids, external_delta_bases) in [
         (
-            external_pack,
-            vec![(oid, gix_hash::ObjectId::from([2; 20]))],
+            packs[0],
+            vec![whole, delta],
+            vec![(whole, base), (delta, base)],
         ),
-        (full_pack, Vec::new()),
+        (packs[1], vec![whole], Vec::new()),
     ] {
+        let count = object_ids.len() as u32;
         runtime
             .insert_pack_index(
                 crate::runtime::PackIndexCacheKey::new(&identity, pack_id),
                 Arc::new(PackIndex {
                     _reservation: None,
-                    object_ids: vec![oid],
-                    pack_offsets: vec![100],
-                    crc32: vec![11],
-                    offset_order: vec![0],
-                    pack_data_end: 200,
+                    object_ids,
+                    pack_offsets: (1..=count).map(|entry| u64::from(entry) * 100).collect(),
+                    crc32: vec![11; count as usize],
+                    offset_order: (0..count).collect(),
+                    pack_data_end: u64::from(count + 1) * 100,
                     pack_checksum: [0; 20],
                     external_delta_bases,
                     kinds: Default::default(),
@@ -2468,10 +2470,10 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
     let reader = RemoteGitReader::from_pinned(
         Store::new(Arc::new(InMemory::new())),
         "repository",
-        [external_pack, full_pack].map(|pack_id| GitPackInventoryEntry {
+        packs.map(|pack_id| GitPackInventoryEntry {
             pack_id,
             object_count: 1,
-            pack_size: 220,
+            pack_size: 320,
         }),
         ReaderLimits::default(),
         Arc::clone(&runtime),
@@ -2480,6 +2482,12 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
     )
     .expect("reader");
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime);
+    (reader, budget, packs)
+}
+
+#[tokio::test]
+async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
+    let (reader, budget, [_, whole_pack]) = reader_with_external_deltas().await;
 
     let lookups = reader
         .lookup_batch_from_pack_indexes(&[[1; 20]], &budget, &CancellationToken::new())
@@ -2495,7 +2503,23 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
                 ..
             },
             ..
-        })] if *pack_id == full_pack
+        })] if *pack_id == whole_pack
+    ));
+}
+
+#[tokio::test]
+async fn resident_indexes_leave_entries_open_that_need_another_pack() {
+    let (reader, _, [_, whole_pack]) = reader_with_external_deltas().await;
+    let mut lookups = vec![GitObjectLookup::Miss; 2];
+
+    reader
+        .fill_from_resident_indexes(&mut lookups, &[[1; 20], [3; 20]], &CancellationToken::new())
+        .await
+        .expect("resident lookup");
+
+    assert!(matches!(
+        lookups.as_slice(),
+        [GitObjectLookup::Hit(found), GitObjectLookup::Miss] if found.pack_id == whole_pack
     ));
 }
 
