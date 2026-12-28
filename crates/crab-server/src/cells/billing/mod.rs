@@ -20,6 +20,7 @@ pub(crate) mod custody;
 pub(crate) mod delivery_review;
 mod egress;
 pub(crate) mod history;
+pub(crate) mod inventory;
 pub(crate) mod ledger;
 pub(crate) mod lfs;
 pub(crate) mod lifecycle;
@@ -145,6 +146,17 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
     {
         context.install_schema(include_str!("history.sql"))?;
     }
+    if create
+        && context
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='billing_inventory'",
+                &[],
+            )?
+            .rows
+            .is_empty()
+    {
+        context.install_schema(include_str!("inventory.sql"))?;
+    }
     Ok(())
 }
 
@@ -267,6 +279,10 @@ pub(in crate::cells) fn dispatch_read(
         review::Lookup::ID => invoke_read::<review::Lookup>(context, input),
         review::Due::ID => invoke_read::<review::Due>(context, input),
         service::Payers::ID => invoke_read::<service::Payers>(context, input),
+        inventory::Lookup::ID => invoke_read::<inventory::Lookup>(context, input),
+        inventory::List::ID => invoke_read::<inventory::List>(context, input),
+        inventory::Handoff::ID => invoke_read::<inventory::Handoff>(context, input),
+        inventory::Pending::ID => invoke_read::<inventory::Pending>(context, input),
         lifecycle::List::ID => invoke_read::<lifecycle::List>(context, input),
         lifecycle::Departed::ID => invoke_read::<lifecycle::Departed>(context, input),
         lifecycle::Head::ID => invoke_read::<lifecycle::Head>(context, input),
@@ -359,6 +375,9 @@ pub(in crate::cells) fn dispatch_mutation(
         lifecycle::Backdate::ID => invoke_mutation::<lifecycle::Backdate>(context, input),
         review::Submit::ID => invoke_mutation::<review::Submit>(context, input),
         review::Claim::ID => invoke_mutation::<review::Claim>(context, input),
+        inventory::Import::ID => invoke_mutation::<inventory::Import>(context, input),
+        inventory::Update::ID => invoke_mutation::<inventory::Update>(context, input),
+        inventory::Transfer::ID => invoke_mutation::<inventory::Transfer>(context, input),
         lifecycle::Advance::ID => invoke_mutation::<lifecycle::Advance>(context, input),
         meter::Import::ID => invoke_mutation::<meter::Import>(context, input),
         delivery_review::Approve::ID => invoke_mutation::<delivery_review::Approve>(context, input),

@@ -643,10 +643,16 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
         .output
         .unwrap();
     assert!(
-        !write::<Project>(&cells, (first, Change::Certify(certificate("a"), vec![])))
-            .await
-            .unwrap()
-            .output
+        !write::<Project>(
+            &cells,
+            (
+                first,
+                Change::Certify(certificate("a"), vec![], "{}".into())
+            )
+        )
+        .await
+        .unwrap()
+        .output
     );
     let next = write::<review::Claim>(&cells, Uuid::now_v7())
         .await
@@ -654,9 +660,15 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
         .output
         .unwrap();
     assert!(
-        write::<Project>(&cells, (first, Change::Certify(certificate("a"), vec![])))
-            .await
-            .is_err()
+        write::<Project>(
+            &cells,
+            (
+                first,
+                Change::Certify(certificate("a"), vec![], "{}".into())
+            )
+        )
+        .await
+        .is_err()
     );
     assert!(
         write::<Project>(&cells, (next, Change::Clear))
@@ -675,10 +687,13 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
         ("0".into(), true)
     );
     assert!(
-        write::<Project>(&cells, (next, Change::Certify(certificate("d"), vec![])))
-            .await
-            .unwrap()
-            .output
+        write::<Project>(
+            &cells,
+            (next, Change::Certify(certificate("d"), vec![], "{}".into()))
+        )
+        .await
+        .unwrap()
+        .output
     );
     assert_eq!(
         retained_total(&cells, payer, month.start, month.end, None)
@@ -693,10 +708,16 @@ async fn retention_retry_fences_old_pages_and_merges_shared_objects_across_pages
             .is_err()
     );
     assert!(
-        !write::<Project>(&cells, (first, Change::Certify(certificate("e"), vec![])))
-            .await
-            .unwrap()
-            .output
+        !write::<Project>(
+            &cells,
+            (
+                first,
+                Change::Certify(certificate("e"), vec![], "{}".into())
+            )
+        )
+        .await
+        .unwrap()
+        .output
     );
     h.close().await;
 }

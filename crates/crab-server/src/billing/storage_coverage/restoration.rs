@@ -1,6 +1,5 @@
+use crate::cells::billing::inventory::{Find, Header, Lookup, Origin};
 use serde::{Deserialize, Serialize};
-use sqlx_core::query_scalar::query_scalar;
-use sqlx_postgres::PgConnection;
 use uuid::Uuid;
 
 use super::{Error, Scope, Window};
@@ -41,7 +40,7 @@ impl Restoration {
 
     pub(super) async fn verify(
         &self,
-        tx: &mut PgConnection,
+
         window: &Window,
         scope: &Scope,
         previous: &Scope,
@@ -61,18 +60,29 @@ impl Restoration {
         // The incoming inventory must be the outgoing terminal inventory. Its
         // original capture, including each ref head, stays distinct from the
         // projection that follows subsequent writes in the restored epoch.
-        let identical: bool = query_scalar(include_str!("restored_inventory.sql"))
-            .bind(previous.payload_baseline)
-            .bind(previous.asset_baseline)
-            .bind(scope.payload_baseline)
-            .bind(scope.asset_baseline)
-            .bind(previous.payload_step)
-            .bind(previous.asset_sequence)
-            .bind(self.committed_at_ms)
-            .bind(terminal.event)
-            .bind(&previous.asset_digest)
-            .fetch_one(&mut *tx)
-            .await?;
+        let load = async |id| -> Result<Header, Error> {
+            window
+                .cells
+                .query::<Lookup>(crate::cells::Address::Billing, None, Find::Payload(id))
+                .await?
+                .output
+                .ok_or(Error::Reconcile)
+        };
+        let old = load(previous.payload_baseline).await?;
+        let new = load(scope.payload_baseline).await?;
+        let (g, a) = old.complete().ok_or(Error::Reconcile)?;
+        let (next, b) = new.complete().ok_or(Error::Reconcile)?;
+        let pos = g.projected.as_ref().ok_or(Error::Reconcile)?;
+        let identical = pos.step == previous.payload_step
+            && a.id == previous.asset_baseline
+            && b.id == scope.asset_baseline
+            && old.prefix == new.prefix
+            && old.provider == new.provider
+            && pos.digest == next.root
+            && pos.sequence == next.sequence
+            && b.head == (previous.asset_sequence, previous.asset_digest.clone())
+            && (new.origin == Origin::Restored(terminal.event)
+                || next.completed.min(b.completed) >= Some(self.committed_at_ms));
         let assets = (
             previous.asset_baseline,
             scope.asset_baseline,
@@ -90,11 +100,7 @@ impl Restoration {
         {
             return Err(Error::Reconcile);
         }
-        let source: i64 =
-            query_scalar("SELECT source_sequence FROM crab_billing_payload_baselines WHERE id=$1")
-                .bind(scope.payload_baseline)
-                .fetch_one(&mut *tx)
-                .await?;
+        let source = next.sequence;
         let input = (
             previous.payload_baseline,
             previous.payload_step,

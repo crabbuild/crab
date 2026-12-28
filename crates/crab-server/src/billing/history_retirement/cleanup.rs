@@ -4,7 +4,6 @@ use crab_metadata::capsule_protocol::{
     HistorySegmentPointer, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, RootRecord,
     load_history_chain, prune_retained_browse_indexes, prune_retained_capsule_sources,
 };
-use sqlx_core::query_scalar::query_scalar;
 use tokio_util::sync::CancellationToken;
 
 use super::{Billing, Error, Repository, Server, application, root, settings, verify_placement};
@@ -64,19 +63,13 @@ impl Billing {
                 else {
                     return Ok(());
                 };
-                let active: bool = query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM crab_billing_payload_baselines b
-                           WHERE b.repository=$1 AND b.placement_generation=$2 AND b.organization=$3
-                             AND b.ownership_epoch=$4 AND b.retirement_event IS NULL
-                             AND b.completed_at IS NOT NULL AND b.projected_root_digest=$5)",
-                )
-                .bind(repository.id)
-                .bind(placement)
-                .bind(repository.owning_organization())
-                .bind(i64::from(repository.ownership_epoch))
-                .bind(live.record().digest())
-                .fetch_one(&self.pool)
-                .await?;
+                let scope = crate::billing::capacity::target(repository)?;
+                let active = self
+                    .live_inventory(scope)
+                    .await?
+                    .and_then(|h| h.git)
+                    .and_then(|g| g.projected)
+                    .is_some_and(|p| p.digest == live.record().digest());
                 if !active {
                     return Ok(());
                 }

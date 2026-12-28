@@ -1,10 +1,9 @@
+use crate::cells::billing::inventory::{Change, Find, Lookup};
 use std::{collections::HashSet, time::Duration};
 
 use crab_metadata::capsule_protocol::{RootSnapshot, load_root};
 use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use futures_util::{StreamExt, stream};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
-use sqlx_postgres::PgConnection;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -131,17 +130,17 @@ impl Billing {
         {
             return Ok(());
         }
-        let saved:Option<(Uuid,Uuid)>=query_as(
-            "SELECT p.id,a.id FROM crab_billing_payload_baselines p
-             JOIN crab_billing_asset_baselines a USING
-               (organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix,retirement_event)
-             WHERE (p.organization,p.repository,p.ownership_epoch,p.retirement_event)=($1,$2,$3,$4)
-               AND p.placement_generation=$5 AND p.provider_namespace=$6 AND p.prefix=$7
-               AND p.completed_at IS NOT NULL AND p.source_sequence IS NOT NULL AND a.completed_at IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM crab_billing_repository_retirements r WHERE r.payload_baseline=p.id)",
-        ).bind(organization).bind(record.id).bind(epoch).bind(event)
-         .bind(generation).bind(&catalog.root().provider_namespace).bind(&prefix)
-         .fetch_optional(&self.pool).await?;
+        let scope = crate::cells::billing::physical::Target {
+            repository: record.id,
+            organization,
+            epoch,
+            generation,
+        };
+        let saved = self
+            .header(scope, &catalog.root().provider_namespace, &prefix)
+            .await?
+            .filter(|h| h.retired == Some(event) && !h.sealed)
+            .and_then(|h| h.complete().map(|(g, a)| (g.id, a.id)));
         let Some((payload, asset)) = saved else {
             return Ok(());
         };
@@ -219,15 +218,12 @@ impl Billing {
         {
             return Ok(());
         }
-        let caught_up: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_payload_baselines
-             WHERE id=$1 AND projected_sequence=$2 AND projected_root_digest=$3)",
-        )
-        .bind(payload)
-        .bind(cut.git)
-        .bind(cut.root.record().digest())
-        .fetch_one(&self.pool)
-        .await?;
+        let caught_up = self
+            .read::<Lookup>(Find::Payload(payload))
+            .await?
+            .and_then(|h| h.git)
+            .and_then(|g| g.projected)
+            .is_some_and(|p| p.sequence == cut.git && p.digest == cut.root.record().digest());
         if !caught_up {
             return Ok(());
         }
@@ -241,9 +237,7 @@ impl Billing {
         if !projected.is_empty() {
             return Err(Error::Reconcile);
         }
-        let mut connection = self.pool.acquire().await?;
-        cut.record_verified(self, &mut connection, payload, asset)
-            .await?;
+        cut.record_verified(self, payload, asset).await?;
         Ok(())
     }
 
@@ -277,34 +271,19 @@ impl RetirementCut {
     pub(super) async fn record_verified(
         &self,
         billing: &Billing,
-        connection: &mut PgConnection,
+
         payload: Uuid,
         asset: Uuid,
     ) -> Result<bool, Error> {
-        if billing
-            .read::<crate::cells::billing::assets::Position>(asset)
-            .await?
-            != Some((self.assets, self.asset_digest.clone()))
-        {
-            return Ok(false);
-        }
-        // Persist the exact terminal cut after both projections reach it.
-        // The independent audit still supplies the billing clock.
-        let saved = query(
-            "INSERT INTO crab_billing_repository_retirements AS saved
-                (payload_baseline,asset_baseline,event,git_sequence,root_digest,asset_sequence,asset_digest)
-             SELECT p.id,a.id,$3,$4,$5,$6,$7 FROM crab_billing_payload_baselines p
-             CROSS JOIN crab_billing_asset_baselines a
-             WHERE p.id=$1 AND a.id=$2 AND p.retirement_event=$3 AND a.retirement_event=$3
-               AND p.projected_sequence=$4 AND p.projected_root_digest=$5
-             ON CONFLICT (payload_baseline) DO UPDATE SET event=EXCLUDED.event
-             WHERE (saved.asset_baseline,saved.event,saved.git_sequence,saved.root_digest,
-                    saved.asset_sequence,saved.asset_digest) IS NOT DISTINCT FROM
-                   (EXCLUDED.asset_baseline,EXCLUDED.event,EXCLUDED.git_sequence,EXCLUDED.root_digest,
-                    EXCLUDED.asset_sequence,EXCLUDED.asset_digest)",
-        ).bind(payload).bind(asset).bind(self.event).bind(self.git).bind(self.root.record().digest())
-         .bind(self.assets).bind(&self.asset_digest).execute(connection).await?;
-        Ok(saved.rows_affected() == 1)
+        let cut = Change::Retire(
+            payload,
+            asset,
+            self.event,
+            self.git,
+            self.root.record().digest().to_owned(),
+            (self.assets, self.asset_digest.clone()),
+        );
+        billing.inventory(cut).await
     }
 }
 

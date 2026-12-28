@@ -1040,3 +1040,96 @@ impl Billing {
             .unwrap();
     }
 }
+
+impl Billing {
+    pub(super) async fn import_headers(&self) -> Result<(), Error> {
+        use crate::cells::billing::{inventory::*, physical::Target};
+        use crab_metadata::capsule_protocol::RootRecord;
+        use sqlx_core::row::Row;
+        let mut rows = query_as::<_, (String, Option<Vec<u8>>)>(include_str!("import_headers.sql"))
+            .fetch(&self.pool);
+        while let Some((data, bytes)) = rows.try_next().await? {
+            let h: Header = serde_json::from_str(&data).map_err(Error::MeterImport)?;
+            if let Some(g) = &h.git {
+                let record = RootRecord::decode(bytes.ok_or(Error::Reconcile)?.into())
+                    .map_err(Error::PublicationRecord)?;
+                if record.digest() != g.root {
+                    return Err(Error::Reconcile);
+                }
+                self.stage_root(h.scope.repository, &g.root, record.bytes().as_ref())
+                    .await?;
+            }
+            write::<Import>(&self.cells, Legacy::Baseline(h)).await?;
+        }
+        let mut pins = query("SELECT * FROM crab_billing_repository_transfers ORDER BY event")
+            .fetch(&self.pool);
+        while let Some(row) = pins.try_next().await? {
+            let event: Uuid = row.try_get("event")?;
+            let source = Target {
+                repository: row.try_get("repository")?,
+                organization: row.try_get("source")?,
+                generation: row.try_get("placement_generation")?,
+                epoch: row.try_get("outgoing_epoch")?,
+            };
+            let to = Target {
+                organization: row.try_get("destination")?,
+                epoch: row.try_get("incoming_epoch")?,
+                ..source
+            };
+            let record = RootRecord::decode(row.try_get::<Vec<u8>, _>("root_record")?.into())
+                .map_err(Error::PublicationRecord)?;
+            self.stage_root(source.repository, record.digest(), record.bytes().as_ref())
+                .await?;
+            let new: Option<Uuid> = row.try_get("new_payload")?;
+            let id = new.unwrap_or(event);
+            let mut incoming = Header::new(
+                to,
+                row.try_get("provider_namespace")?,
+                row.try_get("prefix")?,
+                Origin::Transferred(event),
+            );
+            incoming.git = Some(Git {
+                id,
+                sequence: row.try_get("git_sequence")?,
+                root: record.digest().to_owned(),
+                size: record.bytes().len() as i64,
+                view: row.try_get("view_digest")?,
+                frontier: row.try_get("frontier_digest")?,
+                etag: row.try_get("root_etag")?,
+                version: row.try_get("root_version")?,
+                next: 0,
+                completed: None,
+                projected: None,
+            });
+            incoming.pin_asset(
+                row.try_get::<Option<Uuid>, _>("new_asset")?
+                    .unwrap_or(event),
+                (row.try_get("asset_sequence")?, row.try_get("asset_digest")?),
+                None,
+            );
+            let names: Vec<String> = row.try_get("ref_names")?;
+            let heads: Vec<Vec<u8>> = row.try_get("ref_records")?;
+            if names.len() != heads.len() {
+                return Err(Error::Reconcile);
+            }
+            self.save_heads(
+                id,
+                crate::cells::billing::payload::INITIAL,
+                names.into_iter().zip(heads).collect(),
+            )
+            .await?;
+            let pin = Pin {
+                event,
+                source,
+                revision: row.try_get("prepared_revision")?,
+                payload: row.try_get("old_payload")?,
+                asset: row.try_get("old_asset")?,
+                incoming,
+                completed: new.is_some(),
+            };
+            write::<Import>(&self.cells, Legacy::Transfer(pin)).await?;
+        }
+        write::<Import>(&self.cells, Legacy::Finish).await?;
+        Ok(())
+    }
+}

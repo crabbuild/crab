@@ -1,8 +1,7 @@
+use crate::cells::billing::inventory::{Find, Handoff, Header, Lookup, Origin};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
-use sqlx_postgres::PgConnection;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -22,8 +21,6 @@ use super::{Billing, Error, assets::matches_placement, rating::Period};
 mod restoration;
 use crate::cells::billing::review;
 use restoration::Restoration;
-
-const SOURCE_CLOCK_BOUNDS: &str = include_str!("source_clock_bounds.sql");
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -238,11 +235,17 @@ impl Billing {
             return Err(Error::Reconcile);
         }
         let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
-        let (git, root): (i64, String) = query_as(
-            "SELECT projected_sequence, projected_root_digest FROM crab_billing_payload_baselines
-             WHERE id = $1 AND repository = $2 AND projected_step = $3 AND retirement_event IS NULL",
-        ).bind(scope.payload_baseline).bind(scope.repository).bind(scope.payload_step)
-            .fetch_optional(&self.pool).await?.ok_or(Error::Conflict)?;
+        let h = self
+            .live_inventory(super::capacity::target(&repository)?)
+            .await?
+            .ok_or(Error::Conflict)?;
+        let p = h
+            .git
+            .filter(|g| g.id == scope.payload_baseline)
+            .and_then(|g| g.projected)
+            .filter(|p| p.step == scope.payload_step)
+            .ok_or(Error::Conflict)?;
+        let (git, root) = (p.sequence, p.digest);
         if !native_heads_match(
             &cells,
             &repository,
@@ -270,29 +273,18 @@ impl Billing {
         let history = self
             .lifecycle(super::lifecycle::Scope::Payer(payer))
             .await?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
         if let Some(r) = prior {
             if r.certified
-                || source_clocks_fit(
-                    &self.cells,
-                    &mut tx,
-                    payer,
-                    &r.manifest.to_string(),
-                    &history,
-                )
-                .await?
+                || source_clocks_fit(&self.cells, payer, &r.manifest.to_string(), &history).await?
             {
                 return Err(Error::Conflict);
             }
             replace = Some(r.approved_ms);
         }
-        if !source_clocks_fit(&self.cells, &mut tx, payer, &offered.to_string(), &history).await? {
+        if !source_clocks_fit(&self.cells, payer, &offered.to_string(), &history).await? {
             return Err(Error::Conflict);
         }
-        tx.commit().await?;
+
         let (active_start, active_end, certified) = super::write::<review::Submit>(
             &self.cells,
             (payer, period.start, audit.to_owned(), offered, replace),
@@ -350,10 +342,6 @@ impl Billing {
             r.audit,
         );
         let body = r.manifest.to_string();
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
         let manifest: Approval = serde_json::from_str(&body).map_err(Error::StorageManifest)?;
         if manifest.period_start != start || manifest.audit_digest != audit {
             return Err(Error::Reconcile);
@@ -361,7 +349,7 @@ impl Billing {
         let history = self
             .lifecycle(super::lifecycle::Scope::Payer(payer))
             .await?;
-        if !source_clocks_fit(&self.cells, &mut tx, payer, &body, &history).await? {
+        if !source_clocks_fit(&self.cells, payer, &body, &history).await? {
             return Err(Error::Reconcile);
         }
         while !super::write::<Project>(&self.cells, (writer, Change::Clear))
@@ -386,7 +374,7 @@ impl Billing {
         proof.update(body.as_bytes());
         verify_lifecycle_inventory(&window, &manifest.scopes)?;
         for scope in &manifest.scopes {
-            project_scope(&mut tx, &mut window, scope, &manifest.scopes, &mut proof).await?;
+            project_scope(&mut window, scope, &manifest.scopes, &mut proof).await?;
         }
         let (quantity, consistent) = super::close::retained_total(
             &self.cells,
@@ -408,10 +396,16 @@ impl Billing {
             quantity,
             evidence_digest: proof.finalize().to_hex().to_string(),
         };
-        tx.commit().await?;
-        if !super::write::<Project>(&self.cells, (writer, Change::Certify(c, window.transfers)))
-            .await?
-            .output
+
+        if !super::write::<Project>(
+            &self.cells,
+            (
+                writer,
+                Change::Certify(c, window.transfers, window.history.cursor),
+            ),
+        )
+        .await?
+        .output
         {
             return Err(Error::Reconcile);
         }
@@ -453,7 +447,7 @@ pub(super) fn valid_digest(digest: &str) -> bool {
 
 async fn source_clocks_fit(
     cells: &CellClient,
-    connection: &mut PgConnection,
+
     payer: Uuid,
     body: &str,
     history: &super::lifecycle::History,
@@ -478,6 +472,32 @@ async fn source_clocks_fit(
                         || r.digest != c.receipt_digest
                         || !(r.recorded_at_ms..=r.observed_by_ms).contains(&c.committed_at_ms)
                 })
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(at) = scope.import_committed_at_ms {
+            let Some(h) = cells
+                .query::<Lookup>(
+                    crate::cells::Address::Billing,
+                    None,
+                    Find::Payload(scope.payload_baseline),
+                )
+                .await?
+                .output
+            else {
+                return Ok(false);
+            };
+            let Origin::Imported(Some(first)) = h.origin else {
+                return Ok(false);
+            };
+            let Some((g, a)) = h.complete() else {
+                return Ok(false);
+            };
+            if h.scope != scope.target(payer)
+                || a.id != scope.asset_baseline
+                || at < first
+                || g.completed < Some(at)
             {
                 return Ok(false);
             }
@@ -507,11 +527,66 @@ async fn source_clocks_fit(
             return Ok(false);
         }
     }
-    Ok(query_scalar(SOURCE_CLOCK_BOUNDS)
-        .bind(payer)
-        .bind(body)
-        .fetch_one(connection)
-        .await?)
+    Ok(true)
+}
+
+impl Scope {
+    fn target(&self, organization: Uuid) -> crate::cells::billing::physical::Target {
+        crate::cells::billing::physical::Target {
+            organization,
+            repository: self.repository,
+            epoch: self.ownership_epoch,
+            generation: self.placement_generation,
+        }
+    }
+}
+
+fn verify_baseline(h: &Header, window: &Window, scope: &Scope) -> Result<Option<i64>, Error> {
+    let (g, a) = h.complete().ok_or(Error::Reconcile)?;
+    let p = g.projected.as_ref().ok_or(Error::Reconcile)?;
+    if h.scope != scope.target(window.payer)
+        || a.id != scope.asset_baseline
+        || g.id != scope.payload_baseline
+        || g.sequence > scope.payload_step
+        || p.step < scope.payload_step
+        || a.head.0 > scope.asset_sequence
+        || scope.retirement.as_ref().is_some_and(|r| {
+            h.retired != Some(r.event) || !h.sealed || p.step != scope.payload_step
+        })
+    {
+        return Err(Error::Reconcile);
+    }
+    let completed = g.completed.max(a.completed).ok_or(Error::Reconcile)?;
+    match (
+        h.origin,
+        scope.import_committed_at_ms,
+        scope.transfer.as_ref(),
+        scope.restoration.as_ref(),
+    ) {
+        (Origin::Empty(ms), None, None, None)
+            if h.scope.epoch == 0
+                && h.scope.generation == 1
+                && g.sequence == 0
+                && a.head.0 == 0
+                && completed <= ms =>
+        {
+            Ok(Some(ms))
+        }
+        (Origin::Imported(Some(at)), Some(ms), None, None)
+            if h.scope.epoch == 0 && a.head.0 == 0 && ms >= at && g.completed >= Some(ms) =>
+        {
+            Ok(None)
+        }
+        (Origin::Transferred(event), None, Some(c), None) if c.event == event => Ok(None),
+        (Origin::Restored(_), None, None, Some(_)) => Ok(None),
+        (Origin::Scan, None, None, _)
+            if scope.restoration.is_some() || completed <= window.start * 1000 =>
+        {
+            Ok(None)
+        }
+        (Origin::Restored(_), None, None, None) if completed <= window.start * 1000 => Ok(None),
+        _ => Err(Error::Reconcile),
+    }
 }
 
 fn verify_lifecycle_inventory(window: &Window, scopes: &[Scope]) -> Result<(), Error> {
@@ -549,7 +624,6 @@ fn verify_lifecycle_inventory(window: &Window, scopes: &[Scope]) -> Result<(), E
 }
 
 async fn project_scope(
-    tx: &mut PgConnection,
     window: &mut Window,
     scope: &Scope,
     scopes: &[Scope],
@@ -571,47 +645,21 @@ async fn project_scope(
     {
         return Err(Error::Reconcile);
     }
-    type ScopeBaselines = (String, i64, String, i64, Option<String>, Option<i64>);
-    let baselines: Option<ScopeBaselines> = query_as(
-        "SELECT p.provider_namespace,p.source_sequence,p.root_digest,a.head_sequence,a.head_digest,
-                floor(EXTRACT(epoch FROM inception.verified_at)*1000)::bigint
-         FROM crab_billing_payload_baselines p CROSS JOIN crab_billing_asset_baselines a
-         LEFT JOIN crab_billing_repository_inceptions inception ON inception.asset_baseline=a.id
-         LEFT JOIN crab_billing_repository_imports imported ON imported.payload_baseline=p.id
-         LEFT JOIN crab_billing_repository_transfers transferred ON transferred.new_payload=p.id AND transferred.new_asset=a.id
-         LEFT JOIN crab_billing_repository_retirements witness ON witness.payload_baseline=p.id
-         WHERE p.id=$1 AND a.id=$2 AND p.organization=$3 AND p.repository=$4
-           AND p.ownership_epoch=$5 AND p.placement_generation=$6
-           AND (a.organization,a.repository,a.ownership_epoch,a.placement_generation,a.provider_namespace,a.prefix)
-                 = (p.organization,p.repository,p.ownership_epoch,p.placement_generation,p.provider_namespace,p.prefix)
-           AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL
-           AND ((imported.payload_baseline IS NULL AND $12::bigint IS NULL)
-               OR (imported.asset_baseline=a.id AND NOT $11 AND p.ownership_epoch=0 AND a.head_sequence=0
-                   AND $12 >= imported.published_at_ms))
-           AND transferred.event IS NOT DISTINCT FROM $13
-           AND ((inception.repository IS NULL AND ($11 OR $12 IS NOT NULL OR $13::uuid IS NOT NULL
-                                                OR GREATEST(p.completed_at,a.completed_at)<=to_timestamp($7)))
-               OR (inception.repository=p.repository AND inception.organization=p.organization
-                   AND inception.payload_baseline=p.id AND p.ownership_epoch=0 AND p.placement_generation=1
-                   AND p.source_sequence=0 AND a.head_sequence=0
-                   AND GREATEST(p.completed_at,a.completed_at)<=inception.verified_at
-                   ))
-           AND p.source_sequence <= $8 AND p.projected_step >= $8
-           AND a.head_sequence <= $9
-           AND ($10::uuid IS NULL OR (p.retirement_event=$10 AND a.retirement_event=$10
-                     AND p.projected_step=$8
-                     AND (witness.asset_baseline,witness.event,witness.git_sequence,witness.root_digest,witness.asset_sequence)=
-                         (a.id,$10,p.projected_sequence,p.projected_root_digest,$9)
-                     AND witness.asset_digest IS NOT DISTINCT FROM $14))",
-    ).bind(scope.payload_baseline).bind(scope.asset_baseline).bind(window.payer).bind(scope.repository)
-     .bind(scope.ownership_epoch).bind(scope.placement_generation).bind(window.start)
-     .bind(scope.payload_step).bind(scope.asset_sequence).bind(retired).bind(scope.restoration.is_some())
-     .bind(scope.import_committed_at_ms).bind(scope.transfer.as_ref().map(|cut| cut.event)).bind(digest).fetch_optional(&mut *tx).await?;
-    let Some((namespace, payload_base, root_digest, asset_base, asset_digest, inception)) =
-        baselines
-    else {
-        return Err(Error::Reconcile);
-    };
+    let header = window
+        .cells
+        .query::<Lookup>(
+            Address::Billing,
+            None,
+            Find::Payload(scope.payload_baseline),
+        )
+        .await?
+        .output
+        .ok_or(Error::Reconcile)?;
+    let inception = verify_baseline(&header, window, scope)?;
+    let (g, a) = header.complete().ok_or(Error::Reconcile)?;
+    let namespace = &header.provider;
+    let (payload_base, root_digest) = (g.sequence, g.root.clone());
+    let (asset_base, asset_digest) = a.head.clone();
     use crate::cells::billing::payload::{Page, View};
     if inception.is_some()
         && !window
@@ -654,7 +702,7 @@ async fn project_scope(
             return Err(Error::Reconcile);
         }
         if transferred {
-            verify_transfer_clock(tx, window, scope, retired, false).await?;
+            verify_transfer_clock(window, scope, retired, false).await?;
         }
         retired.committed_at_ms
     } else {
@@ -674,7 +722,7 @@ async fn project_scope(
         let previous = restoration
             .predecessor(scope, scopes)
             .ok_or(Error::Reconcile)?;
-        Some(restoration.verify(tx, window, scope, previous).await?)
+        Some(restoration.verify(window, scope, previous).await?)
     } else {
         None
     };
@@ -682,7 +730,7 @@ async fn project_scope(
         if scope.restoration.is_some() || scope.import_committed_at_ms.is_some() {
             return Err(Error::Reconcile);
         }
-        verify_transfer_clock(tx, window, scope, transfer, true).await?;
+        verify_transfer_clock(window, scope, transfer, true).await?;
         Some(transfer.committed_at_ms)
     } else {
         None
@@ -743,7 +791,6 @@ async fn project_scope(
 }
 
 async fn verify_transfer_clock(
-    tx: &mut PgConnection,
     window: &mut Window,
     scope: &Scope,
     cut: &OwnershipCut,
@@ -751,20 +798,25 @@ async fn verify_transfer_clock(
 ) -> Result<(), Error> {
     // Both payers must use the same qualified boundary. Only period
     // certification commits it, so a failed audit cannot freeze the clock.
-    let recorded = query(
-        "SELECT 1 FROM crab_billing_repository_transfers t
-         WHERE t.event=$1 AND t.repository=$2 AND t.new_payload IS NOT NULL AND t.new_asset IS NOT NULL
-           AND $6::bigint <= $7::bigint AND $6 > 0
-           AND (
-             ($5
-                AND (t.destination,t.incoming_epoch,t.new_payload,t.new_asset)=($3,$4,$8,$9))
-             OR (NOT $5
-                AND (t.source,t.outgoing_epoch,t.old_payload,t.old_asset)=($3,$4,$8,$9))
-           )",
-    ).bind(cut.event).bind(scope.repository).bind(window.payer).bind(scope.ownership_epoch).bind(incoming)
-     .bind(cut.committed_at_ms).bind(window.approved_at_ms).bind(scope.payload_baseline).bind(scope.asset_baseline)
-     .fetch_optional(tx).await?;
-    if recorded.is_none() {
+    let pin = window
+        .cells
+        .query::<Handoff>(crate::cells::Address::Billing, None, cut.event)
+        .await?
+        .output
+        .ok_or(Error::Reconcile)?;
+    let (target, payload, asset) = if incoming {
+        let (g, a) = pin.incoming.pair().ok_or(Error::Reconcile)?;
+        (pin.incoming.scope, g.id, a.id)
+    } else {
+        (pin.source, pin.payload, pin.asset)
+    };
+    if !pin.completed
+        || cut.committed_at_ms <= 0
+        || cut.committed_at_ms > window.approved_at_ms
+        || target != scope.target(window.payer)
+        || payload != scope.payload_baseline
+        || asset != scope.asset_baseline
+    {
         return Err(Error::Reconcile);
     }
     window.transfers.push((cut.event, cut.committed_at_ms));

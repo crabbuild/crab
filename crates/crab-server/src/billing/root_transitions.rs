@@ -248,26 +248,31 @@ impl Billing {
             if decoded.digest() != digest {
                 return Err(Error::Reconcile);
             }
-            for (index, part) in record.chunks(PART_BYTES).enumerate() {
-                let input = (
-                    p.scope.repository,
-                    digest.clone(),
-                    index as i64,
-                    part.to_vec(),
-                );
-                if !super::write::<roots::Stage>(&self.cells, input)
-                    .await?
-                    .output
-                {
-                    return Err(Error::Reconcile);
-                }
-            }
+            self.stage_root(p.scope.repository, digest, record).await?;
         }
         if !super::write::<roots::Prepare>(&self.cells, receipt)
             .await?
             .output
         {
             return Err(Error::Reconcile);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn stage_root(
+        &self,
+        repo: Uuid,
+        digest: &str,
+        record: &[u8],
+    ) -> Result<(), Error> {
+        for (index, part) in record.chunks(PART_BYTES).enumerate() {
+            let input = (repo, digest.to_owned(), index as i64, part.to_vec());
+            if !super::write::<roots::Stage>(&self.cells, input)
+                .await?
+                .output
+            {
+                return Err(Error::Reconcile);
+            }
         }
         Ok(())
     }

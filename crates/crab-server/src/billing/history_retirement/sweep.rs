@@ -12,7 +12,6 @@ use crab_write::capsule_protocol::{begin_gc_observed, end_gc_observed};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
-use sqlx_core::query_scalar::query_scalar;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -381,12 +380,20 @@ impl Billing {
         else {
             return Ok(false);
         };
-        Ok(query_scalar("SELECT EXISTS (SELECT 1 FROM crab_billing_payload_baselines
-            WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND placement_generation=$4
-              AND completed_at IS NOT NULL AND retirement_event IS NULL
-              AND projected_sequence=$5 AND projected_root_digest IN ($6,$7))")
-            .bind(repository.id).bind(sweep.organization).bind(i64::from(sweep.epoch)).bind(placement(repository)?)
-            .bind(sequence).bind(&sweep.before).bind(&sweep.entered).fetch_one(&self.pool).await?)
+        let scope = crate::cells::billing::physical::Target {
+            repository: repository.id,
+            organization: sweep.organization,
+            epoch: i64::from(sweep.epoch),
+            generation: placement(repository)?,
+        };
+        Ok(self
+            .live_inventory(scope)
+            .await?
+            .and_then(|h| h.git)
+            .and_then(|g| g.projected)
+            .is_some_and(|p| {
+                p.sequence == sequence && (p.digest == sweep.before || p.digest == sweep.entered)
+            }))
     }
 
     async fn sweep_root_confirmed(

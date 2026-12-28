@@ -1,10 +1,10 @@
+use crate::cells::billing::inventory::Range;
 use std::time::{Duration, SystemTime};
 
 use crab_coordination::{CoordinationError, DEFAULT_GC_FENCE_TTL, GcFenceHeartbeat, GcFenceLease};
 use crab_metadata::capsule_protocol::load_root;
 use crab_remote::repository_gc;
 use crab_storage::StorageError;
-use sqlx_core::query_scalar::query_scalar;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -130,17 +130,30 @@ impl Billing {
         if keys.is_empty() {
             return Ok(());
         }
-        let baselines: Vec<uuid::Uuid> = query_scalar(include_str!("upload_expiry.sql"))
-            .bind(repository.id)
-            .bind(scope.generation)
-            .bind(&catalog.root().provider_namespace)
-            .bind(layout.repo_prefix())
-            .bind(repository.owning_organization())
-            .bind(i64::from(repository.ownership_epoch))
-            .bind(snapshot.record().digest())
-            .bind(sequence)
-            .fetch_all(&self.pool)
-            .await?;
+        let Some(current) = self.live_inventory(scope).await? else {
+            return Ok(());
+        };
+        if current.provider != catalog.root().provider_namespace
+            || current.prefix != layout.repo_prefix()
+            || current
+                .git
+                .as_ref()
+                .and_then(|g| g.projected.as_ref())
+                .is_none_or(|p| p.digest != snapshot.record().digest() || p.sequence != sequence)
+        {
+            return Ok(());
+        }
+        let baselines = self
+            .inventories(Range::Repository(repository.id))
+            .await?
+            .into_iter()
+            .filter(|h| {
+                h.scope.generation == scope.generation
+                    && h.provider == current.provider
+                    && h.prefix == current.prefix
+            })
+            .filter_map(|h| h.git.map(|g| g.id))
+            .collect::<Vec<_>>();
         if baselines.is_empty() || cancel.is_cancelled() {
             return Ok(());
         }

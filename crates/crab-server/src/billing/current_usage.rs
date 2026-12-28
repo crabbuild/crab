@@ -1,6 +1,6 @@
-use crate::cells::billing::{assets, payload, physical::Target};
+use crate::cells::billing::inventory::{Origin, Range};
+use crate::cells::billing::{assets, payload};
 use serde::Serialize;
-use sqlx_core::query_as::query_as;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -136,10 +136,7 @@ impl Billing {
         if !history.caught_up(snapshot.organization_audit_start(organization))? {
             return Ok(None);
         }
-        let mut ids = Vec::new();
-        let mut epochs = Vec::new();
-        let mut placements = Vec::new();
-        let mut prefixes = Vec::new();
+        let mut live = BTreeMap::new();
         for record in snapshot
             .repositories
             .iter()
@@ -153,131 +150,86 @@ impl Billing {
             {
                 return Ok(None);
             }
-            ids.push(record.id);
-            epochs.push(i64::from(record.ownership_epoch));
-            placements
-                .push(i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?);
-            prefixes.push(repository.layout.repo_prefix().to_owned());
-        }
-        #[derive(Serialize)]
-        struct Snapshot {
-            payload: Uuid,
-            step: i64,
-            asset: Uuid,
-            sequence: i64,
-            digest: Option<String>,
-            pending: bool,
-            #[serde(skip)]
-            target: Target,
-            base: i64,
-            source: i64,
-            namespace: String,
-        }
-        type RepositoryScope = (
-            Uuid,
-            i64,
-            i64,
-            i64,
-            Uuid,
-            Uuid,
-            i64,
-            i64,
-            String,
-            i64,
-            String,
-        );
-        let repositories:Vec<RepositoryScope>=query_as("SELECT a.repository,a.ownership_epoch,a.placement_generation,a.head_sequence,
-            a.id,p.id,p.projected_step,p.projected_sequence,p.projected_root_digest,p.source_sequence,p.provider_namespace
-            FROM crab_billing_asset_baselines a JOIN crab_billing_payload_baselines p
-            USING(organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix)
-            WHERE a.organization=$1 AND a.completed_at IS NOT NULL AND p.completed_at IS NOT NULL AND p.projected_step IS NOT NULL
-             AND p.source_sequence IS NOT NULL").bind(organization).fetch_all(&self.pool).await?;
-        let mut snapshots = BTreeMap::new();
-        for (
-            repository,
-            epoch,
-            generation,
-            base,
-            asset,
-            payload,
-            step,
-            git,
-            root,
-            source,
-            namespace,
-        ) in repositories
-        {
-            if history
-                .epoch(repository, epoch)
-                .iter()
-                .any(|e| e.outgoing() && e.committed_ms.unwrap_or(e.recorded_at_ms) / 1000 <= start)
-            {
-                continue;
-            }
-            let target = Target {
-                repository,
-                organization,
-                epoch,
-                generation,
-            };
-            let Some((sequence, digest)) = self.read::<assets::Position>(asset).await? else {
-                continue;
-            };
-            let pending = self.read::<payload::Pending>((target, git, root)).await?
-                || self.read::<assets::Tail>(repository).await?.0 > sequence;
-            snapshots.insert(
-                payload,
-                Snapshot {
-                    payload,
-                    step,
-                    asset,
-                    sequence,
-                    digest,
-                    pending,
-                    target,
-                    base,
-                    source,
-                    namespace,
-                },
+            let target = super::capacity::target(&repository)?;
+            live.insert(
+                record.id,
+                (target, repository.layout.repo_prefix().to_owned()),
             );
         }
-        let cuts = snapshots.values().collect::<Vec<_>>();
-        type Window = (bool, Option<Uuid>, Option<i64>, Option<i64>);
-        let scopes: Vec<Window> = query_as(include_str!("current_storage.sql"))
-            .bind(organization)
-            .bind(start)
-            .bind(through)
-            .bind(&catalog.root().provider_namespace)
-            .bind(&ids)
-            .bind(&epochs)
-            .bind(&placements)
-            .bind(&prefixes)
-            .bind(&history.cursor)
-            .bind(history.encoded()?)
-            .bind(serde_json::to_string(&cuts).map_err(Error::LifecycleEncoding)?)
-            .fetch_all(&self.pool)
-            .await?;
+        let mut exits = history
+            .rows
+            .iter()
+            .filter(|e| e.outgoing() && e.committed_ms.unwrap_or(e.recorded_at_ms) / 1000 > start)
+            .map(|e| ((e.repository, e.ownership_epoch), e.event))
+            .collect::<BTreeMap<_, _>>();
         let mut spans = Vec::new();
-        for (complete, baseline, since, until) in scopes {
-            if !complete {
-                return Ok(None);
+        for h in self.inventories(Range::Payer(organization)).await? {
+            let t = h.scope;
+            let events = history.epoch(t.repository, t.epoch);
+            let outgoing = events.iter().find(|e| e.outgoing());
+            let until = outgoing.map_or(through, |e| {
+                through.min(e.committed_ms.unwrap_or(e.recorded_at_ms) / 1000)
+            });
+            if until <= start && outgoing.is_some() {
+                continue;
             }
-            let Some(baseline) = baseline else { continue };
-            let s = snapshots.get(&baseline).ok_or(Error::Reconcile)?;
-            let since = since.ok_or(Error::Reconcile)?;
-            let until = until.ok_or(Error::Reconcile)?;
+            let Some((g, a)) = h.complete() else { continue };
+            let Some(pos) = &g.projected else { continue };
+            let Some((sequence, _)) = self.read::<assets::Position>(a.id).await? else {
+                return Ok(None);
+            };
+            if let Some(exit) = outgoing {
+                if !h.sealed
+                    || h.retired != Some(exit.event)
+                    || exits.remove(&(t.repository, t.epoch)) != Some(exit.event)
+                {
+                    return Ok(None);
+                }
+            } else {
+                let Some((expected, prefix)) = live.remove(&t.repository) else {
+                    return Ok(None);
+                };
+                if h.retired.is_some()
+                    || !h.matches(expected, &catalog.root().provider_namespace, &prefix)
+                    || self
+                        .read::<payload::Pending>((t, pos.sequence, pos.digest.clone()))
+                        .await?
+                    || self.read::<assets::Tail>(t.repository).await?.0 > sequence
+                {
+                    return Ok(None);
+                }
+            }
+            let entry = events.iter().find(|e| !e.outgoing());
+            let since = match (entry, h.origin) {
+                (Some(e), Origin::Restored(_)) if e.action == "restored" => {
+                    e.committed_ms.unwrap_or(e.recorded_at_ms) / 1000
+                }
+                (Some(e), Origin::Transferred(id))
+                    if e.action == "transferred_in" && e.event == id =>
+                {
+                    e.committed_ms.unwrap_or(e.recorded_at_ms) / 1000
+                }
+                (None, Origin::Empty(ms)) if g.sequence == 0 && a.head.0 == 0 => ms / 1000,
+                (None, Origin::Imported(Some(ms))) => ms / 1000,
+                (None, Origin::Scan) if g.completed.max(a.completed) <= Some(start * 1000) => start,
+                _ => return Ok(None),
+            }
+            .max(start);
+            if since >= until {
+                continue;
+            }
             for (asset, id, base, tip) in [
-                (false, s.payload, s.source, s.step),
-                (true, s.asset, s.base, s.sequence),
+                (false, g.id, g.sequence, pos.step),
+                (true, a.id, a.head.0, sequence),
             ] {
                 let times: BTreeMap<i64, i64> = if asset {
-                    super::assets::clocks(&self.cells, s.target.repository, base, tip)
+                    super::assets::clocks(&self.cells, t.repository, base, tip)
                         .await?
                         .into_iter()
                         .map(|c| (c.sequence, c.observed_by_ms))
                         .collect()
                 } else {
-                    super::payloads::clocks(&self.cells, s.target, id, base, tip)
+                    super::payloads::clocks(&self.cells, t, id, base, tip)
                         .await?
                         .into_iter()
                         .filter_map(|c| Some((c.step, c.observed_at_ms.filter(|ms| *ms > 0)?)))
@@ -319,8 +271,8 @@ impl Billing {
                             return Ok(None);
                         };
                         let mut hash = blake3::Hasher::new();
-                        hash.update(&(s.namespace.len() as u64).to_le_bytes())
-                            .update(s.namespace.as_bytes())
+                        hash.update(&(h.provider.len() as u64).to_le_bytes())
+                            .update(h.provider.as_bytes())
                             .update(key.as_bytes());
                         spans.push(Span {
                             object: *hash.finalize().as_bytes(),
@@ -335,6 +287,15 @@ impl Billing {
                     }
                 }
             }
+        }
+        if !live.is_empty()
+            || !exits.is_empty()
+            || self
+                .read::<crate::cells::billing::lifecycle::Head>(organization)
+                .await?
+                != history.cursor
+        {
+            return Ok(None);
         }
         total(spans)
     }

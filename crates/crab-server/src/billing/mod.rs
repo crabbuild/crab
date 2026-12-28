@@ -34,6 +34,7 @@ pub(crate) mod history_retirement;
 pub(crate) mod http;
 mod import_capture;
 mod inception;
+mod inventory;
 mod invoicing;
 mod lfs;
 mod lifecycle;
@@ -391,6 +392,7 @@ impl Billing {
         if !merchant.is_some_and(|m| m.ready) {
             let bound = write::<BindMerchant>(&billing.cells, inventory_merchant).await?;
             billing.import_traffic(bound.receipt).await?;
+            billing.import_headers().await?;
         }
         Ok(billing)
     }
@@ -546,18 +548,6 @@ impl Billing {
 
     async fn setup(&self, organization: Uuid, actor: Uuid) -> Result<String, Error> {
         let account = self.checkout().begin(organization, actor).await?;
-        // Repository baseline headers still reference the payer by foreign key.
-        // Stripe state and service deadlines live exclusively in the Billing Cell.
-        sqlx::query::query(
-            "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt, created_at, plan_revision)
-                VALUES ($1, $2, $3, $4, 1) ON CONFLICT (organization) DO NOTHING",
-        )
-        .bind(organization)
-        .bind(actor)
-        .bind(account.attempt)
-        .bind(account.created)
-        .execute(&self.pool)
-        .await?;
         let (_, url) = self
             .checkout()
             .session(account, &self.return_url(organization))

@@ -1,3 +1,4 @@
+use crate::cells::billing::inventory::{Change, Header, Origin};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use crab_metadata::capsule_protocol::{
@@ -15,7 +16,6 @@ use crab_read::{
 use crab_storage::{Store, StoreLayout};
 use futures_util::{StreamExt, future::BoxFuture, stream};
 use object_store::path::Path;
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -220,61 +220,54 @@ impl Billing {
         let generation =
             i64::try_from(binding.placement_generation).map_err(|_| Error::Reconcile)?;
         let epoch = i64::from(binding.ownership_epoch);
-        let mut tx = self.pool.begin().await?;
-        super::lifecycle::lock_lifecycle(organization, &mut tx).await?;
-        if self
-            .lifecycle(current)
-            .await?
-            .rows
-            .iter()
-            .any(|r| r.outgoing() || r.action == "transferred_in")
-        {
-            return Err(Error::Reconcile);
-        }
-        let proposed = Uuid::now_v7();
-        let baseline: Option<(Uuid, i32, bool)> = query_as(
-            "INSERT INTO crab_billing_payload_baselines AS saved
-                (id, repository, organization, ownership_epoch, placement_generation, provider_namespace,
-                 prefix, root_digest, view_digest, source_sequence, root_record, frontier_digest)
-             SELECT $1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::bigint,
-                    $6::text, $7::text, $8::text, $9::text, $10::bigint, $11::bytea, $12::text
-             ON CONFLICT (repository) WHERE retirement_event IS NULL AND source_sequence IS NOT NULL
-             DO UPDATE SET repository = EXCLUDED.repository
-             WHERE (saved.organization, saved.ownership_epoch, saved.placement_generation,
-                    saved.provider_namespace, saved.prefix)
-                 = (EXCLUDED.organization, EXCLUDED.ownership_epoch, EXCLUDED.placement_generation,
-                    EXCLUDED.provider_namespace, EXCLUDED.prefix)
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_restoration_captures c WHERE c.payload_baseline=saved.id)
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_imports i WHERE i.payload_baseline=saved.id)
-             RETURNING id, next_source,
-                root_digest = $8 AND view_digest = $9 AND source_sequence = $10
-                    AND frontier_digest = $12 AND completed_at IS NULL",
-        ).bind(proposed).bind(repository.id).bind(organization).bind(epoch).bind(generation)
-            .bind(provider).bind(prefix).bind(root_digest).bind(&view_digest)
-            .bind(sequence).bind(view.root().bytes().as_ref()).bind(&frontier)
-            .fetch_optional(&mut *tx).await?;
-        let Some((id, cursor, same_capture)) = baseline else {
-            return Err(Error::Reconcile);
+        let scope = crate::cells::billing::physical::Target {
+            repository: repository.id,
+            organization,
+            epoch,
+            generation,
         };
-        if !same_capture {
-            // A fresh view can replace only an unfinished candidate with the
-            // same owner and placement. Completed evidence stays immutable.
-            query(
-                "DELETE FROM crab_billing_payload_baselines
-                 WHERE id = $1 AND completed_at IS NULL AND retirement_event IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM crab_billing_restoration_captures c WHERE c.payload_baseline=$1)
-                   AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_imports i WHERE i.payload_baseline=$1)",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
+        let stored = self.header(scope, provider, prefix).await?;
+        if stored
+            .as_ref()
+            .is_some_and(|h| h.retired.is_some() || h.origin != Origin::Scan)
+        {
             return Ok(());
         }
-        if id == proposed {
-            save_frontier(self, id, &capture).await?;
-        }
-        tx.commit().await?;
+        let (id, cursor) = if let Some(g) = stored.and_then(|h| h.git) {
+            if g.completed.is_some() {
+                return Ok(());
+            }
+            if g.root != root_digest
+                || g.view != view_digest
+                || g.sequence != sequence
+                || g.frontier != frontier
+            {
+                self.inventory(Change::ResetGit(g.id)).await?;
+                return Ok(());
+            }
+            (g.id, g.next)
+        } else {
+            let mut h = Header::new(scope, provider, prefix, Origin::Scan);
+            h.pin_git(
+                self,
+                &capture,
+                &view,
+                sequence,
+                crab_storage::ETag {
+                    e_tag: None,
+                    version: None,
+                },
+            )
+            .await?;
+            let id = h.git.as_ref().ok_or(Error::Reconcile)?.id;
+            if !self
+                .inventory(Change::Open(Box::new(h), None, Vec::new()))
+                .await?
+            {
+                return Ok(());
+            }
+            (id, 0)
+        };
         let mut writer = PayloadWriter::new(self, layout, cancellation, id, sequence, None, None);
         let Some(end) = writer.scan_baseline(&view, histories, cursor).await? else {
             return Ok(());
@@ -296,14 +289,8 @@ impl Billing {
         if !matches_placement(&catalog, &binding, repository) {
             return Err(Error::Reconcile);
         }
-        query(
-            "UPDATE crab_billing_payload_baselines SET completed_at = statement_timestamp()
-               WHERE id = $1 AND next_source = $2 AND completed_at IS NULL AND retirement_event IS NULL",
-        )
-        .bind(id)
-        .bind(end)
-        .execute(&self.pool)
-        .await?;
+        self.inventory(Change::Progress(id, end, None, true))
+            .await?;
         Ok(())
     }
 }
@@ -525,17 +512,17 @@ impl<'a> PayloadWriter<'a> {
                 self.historical(&histories[cursor - 1]).await?;
             }
             self.flush().await?;
-            let advanced = query(
-                "UPDATE crab_billing_payload_baselines SET next_source = next_source + 1
-                 WHERE id = $1 AND next_source = $2 AND completed_at IS NULL
-                   AND retirement_event IS NOT DISTINCT FROM $3",
-            )
-            .bind(self.id)
-            .bind(i32::try_from(cursor).map_err(|_| Error::Reconcile)?)
-            .bind(self.retirement_event)
-            .execute(&self.billing.pool)
-            .await?;
-            if advanced.rows_affected() != 1 {
+            let previous = i32::try_from(cursor).map_err(|_| Error::Reconcile)?;
+            if !self
+                .billing
+                .inventory(Change::Progress(
+                    self.id,
+                    previous,
+                    self.retirement_event,
+                    false,
+                ))
+                .await?
+            {
                 return Ok(None);
             }
             cursor += 1;
@@ -765,32 +752,18 @@ impl<'a> PayloadWriter<'a> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut tx = self.billing.pool.begin().await?;
-        let open: Option<Uuid> = query_scalar(
-            "SELECT id FROM crab_billing_payload_baselines WHERE id = $1 AND retirement_event IS NOT DISTINCT FROM $4
-               AND (($2::bigint IS NULL AND completed_at IS NULL AND source_sequence = $3)
-                    OR (completed_at IS NOT NULL AND projected_step = $2 AND $3=$2+1)) FOR UPDATE",
-        )
-        .bind(self.id)
-        .bind(self.previous)
-        .bind(self.sequence)
-        .bind(self.retirement_event)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if open.is_none() {
-            return Err(Error::Reconcile);
-        }
         let objects = std::mem::take(&mut self.pending)
             .into_iter()
             .map(|(path, m)| (path.to_string(), m))
             .collect();
-        if !super::write::<payload::Stage>(&self.billing.cells, (self.id, self.sequence, objects))
+        let batch = (self.id, self.sequence, objects);
+        if !self
+            .billing
+            .inventory(Change::Stage(self.retirement_event, self.previous, batch))
             .await?
-            .output
         {
             return Err(Error::Reconcile);
         }
-        tx.commit().await?;
         Ok(())
     }
 }

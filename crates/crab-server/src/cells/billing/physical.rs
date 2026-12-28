@@ -2,7 +2,7 @@
 use super::*;
 use SqlValue::{Integer, Null, Text};
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Target {
     pub organization: Uuid,
     pub repository: Uuid,

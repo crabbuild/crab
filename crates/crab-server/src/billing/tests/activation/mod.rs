@@ -653,10 +653,13 @@ async fn cellar_checkout_confirms_consent_without_postgres() {
         evidence_digest: "c".repeat(64),
     };
     assert!(
-        write::<Project>(&cells, (writer, Change::Certify(storage, vec![])))
-            .await
-            .unwrap()
-            .output
+        write::<Project>(
+            &cells,
+            (writer, Change::Certify(storage, vec![], "{}".into()))
+        )
+        .await
+        .unwrap()
+        .output
     );
     let mut close = close::seal(&cells).await.unwrap().unwrap();
     let attempts = close.load_seal(&cells).await.unwrap();

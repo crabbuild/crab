@@ -55,7 +55,7 @@ pub(crate) struct Writer {
 pub(crate) enum Change {
     Clear,
     Append(Vec<Interval>),
-    Certify(sources::Certificate, Vec<(Uuid, i64)>),
+    Certify(sources::Certificate, Vec<(Uuid, i64)>, String),
 }
 
 pub(crate) struct Project;
@@ -76,7 +76,7 @@ impl Mutation for Project {
             return Err(Error::SchemaUnavailable);
         };
         if let Text(saved) = proof {
-            let Change::Certify(c, _) = &change else {
+            let Change::Certify(c, ..) = &change else {
                 // Clear reserves false for more pages. A stale worker must stop.
                 return Err(Error::Invalid("retention window already certified"));
             };
@@ -103,7 +103,12 @@ impl Mutation for Project {
                     insert(ctx, w.payer, Some(w.period), row)?;
                 }
             }
-            Change::Certify(c, clocks) => {
+            Change::Certify(c, clocks, cursor) => {
+                // Reject an intervening audit page, including one that retires a
+                // placement already counted by a previous projection page.
+                if lifecycle::Head::execute(ctx, w.payer)? != cursor {
+                    return Ok(MutationResult::Rejected(false));
+                }
                 if !review::finish(ctx, w, &c, clocks)? {
                     return Ok(MutationResult::Rejected(false));
                 }

@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_scalar::query_scalar};
 use uuid::Uuid;
 
 use crate::catalog::{
@@ -9,32 +8,9 @@ use crate::catalog::{
 
 use super::{Billing, Error, write};
 pub(super) use crate::cells::billing::lifecycle::Scope;
-use crate::cells::billing::lifecycle::{Advance, Event, Head, List, Record, Replay};
+use crate::cells::billing::lifecycle::{Advance, Event, Head, List, Record};
 
 const PAGE_SIZE: usize = 64;
-
-pub(super) async fn lock_lifecycle(
-    organization: Uuid,
-    tx: &mut sqlx_postgres::PgConnection,
-) -> Result<(), Error> {
-    query(
-        "INSERT INTO crab_billing_catalog_cursors (organization) VALUES ($1)
-           ON CONFLICT (organization) DO NOTHING",
-    )
-    .bind(organization)
-    .execute(&mut *tx)
-    .await?;
-    // A retirement page and a new baseline must see each other. A baseline
-    // created after the page commits can reject its own retired epoch.
-    query(
-        "SELECT organization FROM crab_billing_catalog_cursors
-           WHERE organization = $1 FOR SHARE",
-    )
-    .bind(organization)
-    .fetch_one(tx)
-    .await?;
-    Ok(())
-}
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -95,10 +71,6 @@ impl History {
         (prior.action == "deleted" && prior.event == deleted).then_some((prior, restored))
     }
 
-    pub(super) fn encoded(&self) -> Result<String, Error> {
-        serde_json::to_string(&self.rows).map_err(Error::LifecycleEncoding)
-    }
-
     pub(super) fn caught_up(&self, head: Option<Position>) -> Result<bool, Error> {
         let cursor: Cursor =
             serde_json::from_str(&self.cursor).map_err(Error::LifecycleEncoding)?;
@@ -143,7 +115,7 @@ impl Billing {
         let head = snapshot.organization_audit_start(organization);
         let anchor = cursor.applied;
         if cursor.window.is_none() && head == anchor {
-            return self.project_lifecycle(organization, &previous).await;
+            return Ok(true);
         }
         let head = head.ok_or(Error::Reconcile)?;
         if anchor.is_some_and(|position| head.revision < position.revision) {
@@ -180,55 +152,14 @@ impl Billing {
         }
         let captured = cursor.applied == Some(head) && cursor.window.is_none();
         let next = serde_json::to_string(&cursor).map_err(Error::LifecycleEncoding)?;
-        if write::<Advance>(&self.cells, (organization, previous, next.clone(), events))
+        if write::<Advance>(&self.cells, (organization, previous, next, events))
             .await?
             .output
             .is_none()
         {
             return Ok(false);
         }
-        let applied = self.project_lifecycle(organization, &next).await?;
-        Ok(applied && captured)
-    }
-
-    async fn project_lifecycle(&self, organization: Uuid, head: &str) -> Result<bool, Error> {
-        // Only the inventory projection has a SQL watermark. A restore can
-        // leave it several pages behind the durable Cellar audit cursor.
-        let previous:String=query_scalar("SELECT COALESCE((SELECT cursor FROM crab_billing_catalog_cursors WHERE organization=$1),'{}')")
-            .bind(organization).fetch_one(&self.pool).await?;
-        if previous == head {
-            return Ok(true);
-        }
-        let page = self
-            .read::<Replay>((organization, previous.clone()))
-            .await?
-            .ok_or(Error::Reconcile)?;
-        let mut tx = self.pool.begin().await?;
-        if previous == "{}" {
-            query("INSERT INTO crab_billing_catalog_cursors(organization) VALUES($1) ON CONFLICT DO NOTHING")
-                .bind(organization).execute(&mut *tx).await?;
-        }
-        // Audit links run newest to oldest. A retirement is keyed by its exact
-        // outgoing epoch, so seeing a restoration first cannot retire it.
-        let advanced = query(
-            "UPDATE crab_billing_catalog_cursors SET cursor = $2
-                              WHERE organization = $1 AND cursor = $3",
-        )
-        .bind(organization)
-        .bind(&page.next)
-        .bind(previous)
-        .execute(&mut *tx)
-        .await?;
-        if advanced.rows_affected() != 1 {
-            return Ok(false);
-        }
-        for event in page.events {
-            if matches!(event.action.as_str(), "deleted" | "transferred_out") {
-                retire(organization, event, &mut tx).await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(page.next == head)
+        Ok(captured)
     }
 }
 
@@ -251,27 +182,4 @@ fn normalize(entry: Entry) -> Result<Event, Error> {
             .map(|row| (row.0, i64::from(row.1)))
             .collect(),
     })
-}
-
-async fn retire(
-    organization: Uuid,
-    entry: Event,
-    tx: &mut sqlx_postgres::PgConnection,
-) -> Result<(), Error> {
-    let event = entry.event;
-    let (repositories, epochs): (Vec<_>, Vec<_>) = entry.affected.into_iter().unzip();
-    query(
-            "WITH affected AS (SELECT * FROM UNNEST($3::uuid[], $4::bigint[]) AS repo(repository, epoch)),
-             assets AS (
-                 UPDATE crab_billing_asset_baselines AS baseline SET retirement_event = $2
-                 FROM affected WHERE baseline.repository = affected.repository
-                   AND baseline.ownership_epoch = affected.epoch AND baseline.organization = $1
-                   AND baseline.retirement_event IS NULL
-             )
-             UPDATE crab_billing_payload_baselines AS baseline SET retirement_event = $2
-             FROM affected WHERE baseline.repository = affected.repository
-               AND baseline.ownership_epoch = affected.epoch AND baseline.organization = $1
-               AND baseline.retirement_event IS NULL",
-        ).bind(organization).bind(event).bind(&repositories).bind(&epochs).execute(tx).await?;
-    Ok(())
 }

@@ -1,4 +1,4 @@
-use crate::cells::billing::physical::{self, Change, Outcome, Phase, Target};
+use crate::cells::billing::physical::{self, Change, Outcome, Target};
 use crab_write::capsule_protocol::PublicationCandidate;
 use object_store::path::Path;
 use uuid::Uuid;
@@ -159,20 +159,6 @@ impl Billing {
         }
         accepted(
             super::write::<physical::Apply>(&self.cells, (target, change))
-                .await?
-                .output,
-        )
-    }
-
-    pub(super) async fn transfer_claims(
-        &self,
-        event: Uuid,
-        source: Target,
-        destination: Uuid,
-        phase: Phase,
-    ) -> Result<(), Error> {
-        accepted(
-            super::write::<physical::Transfer>(&self.cells, (event, source, destination, phase))
                 .await?
                 .output,
         )

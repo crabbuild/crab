@@ -1,4 +1,5 @@
 use crate::cells::billing::history::{Change, Find, Job, Lookup, Record, Update};
+use crate::cells::billing::inventory;
 use crab_metadata::capsule_protocol::{
     GcFence, HistorySegment, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, RootRecord,
     RootSnapshot, load_history_chain, load_root,
@@ -8,7 +9,6 @@ use crab_write::capsule_protocol::{
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_as::query_as};
 use uuid::Uuid;
 
 use crate::{
@@ -96,22 +96,13 @@ impl Billing {
     ) -> Result<bool, Error> {
         // Hold the active projection steady until Cellar accepts the exact
         // fence. A different ownership epoch must restart admission.
-        let mut tx = self.pool.begin().await?;
-        let active = query(
-            "SELECT id FROM crab_billing_payload_baselines WHERE repository=$1 AND organization=$2
-                AND ownership_epoch=$3 AND placement_generation=$4 AND retirement_event IS NULL
-                AND completed_at IS NOT NULL AND projected_root_digest=$5 FOR SHARE",
-        )
-        .bind(repository.id)
-        .bind(repository.owning_organization())
-        .bind(i64::from(repository.ownership_epoch))
-        .bind(super::root_transitions::placement(repository)?)
-        .bind(digest)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let accepted = active.is_some() && self.change_history(repository.id, change).await?;
-        tx.commit().await?;
-        Ok(accepted)
+        let target = super::capacity::target(repository)?;
+        self.inventory(crate::cells::billing::inventory::Change::History(
+            target,
+            digest.to_owned(),
+            change,
+        ))
+        .await
     }
 
     pub(crate) async fn history_retirement_status(
@@ -467,10 +458,12 @@ impl Billing {
         let Some(job) = self.pending_history_retirement(repository).await? else {
             return Ok(());
         };
-        let cursor:Option<(Uuid,i64)>=query_as("SELECT id,projected_step FROM crab_billing_payload_baselines
-            WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND placement_generation=$4
-            AND projected_step IS NOT NULL").bind(repository).bind(job.organization).bind(job.epoch).bind(job.placement)
-            .fetch_optional(&self.pool).await?;
+        let cursor = self
+            .read::<inventory::Lookup>(inventory::Find::Epoch(repository, job.epoch, job.placement))
+            .await?
+            .filter(|h| h.scope.organization == job.organization)
+            .and_then(|h| h.git)
+            .and_then(|g| g.projected.map(|p| (g.id, p.step)));
         if let Some((baseline, through)) = cursor {
             self.change_history(repository, Change::Apply(job.before, baseline, through))
                 .await?;

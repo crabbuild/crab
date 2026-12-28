@@ -1,7 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use sqlx_core::query_as::query_as;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -217,23 +216,42 @@ impl Billing {
             }
             let generation =
                 i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
-            type ActivationBaseline = (Uuid, i64, i64, String, Uuid);
-            let baseline: Option<ActivationBaseline> = query_as(
-                "SELECT p.id,p.projected_sequence,p.projected_step,p.projected_root_digest,a.id
-                   FROM crab_billing_payload_baselines p JOIN crab_billing_asset_baselines a
-                   USING (organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix)
-                  WHERE p.organization=$1 AND p.repository=$2 AND p.ownership_epoch=$3 AND p.placement_generation=$4
-                    AND p.provider_namespace=$5 AND p.prefix=$6 AND p.retirement_event IS NULL AND a.retirement_event IS NULL
-                    AND GREATEST(p.completed_at,a.completed_at)<=date_trunc('second',clock_timestamp())
-                    AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL AND p.projected_sequence IS NOT NULL",
-            ).bind(organization).bind(record.id).bind(i64::from(record.ownership_epoch)).bind(generation)
-                .bind(&catalog.root().provider_namespace).bind(repository.layout.repo_prefix())
-                .fetch_optional(&self.pool).await?;
-            let Some((git_baseline, git_sequence, git_step, root_digest, asset_baseline)) =
-                baseline
+            let scope = crate::cells::billing::physical::Target {
+                repository: record.id,
+                organization,
+                epoch: i64::from(record.ownership_epoch),
+                generation,
+            };
+            let Some(header) = self
+                .header(
+                    scope,
+                    &catalog.root().provider_namespace,
+                    repository.layout.repo_prefix(),
+                )
+                .await?
             else {
                 return Ok(());
             };
+            let Some((g, a)) = header.complete() else {
+                return Ok(());
+            };
+            let Some(projected) = &g.projected else {
+                return Ok(());
+            };
+            let boundary = super::now() * 1000;
+            if header.retired.is_some()
+                || g.completed > Some(boundary)
+                || a.completed > Some(boundary)
+            {
+                return Ok(());
+            }
+            let (git_baseline, git_sequence, git_step, root_digest, asset_baseline) = (
+                g.id,
+                projected.sequence,
+                projected.step,
+                projected.digest.clone(),
+                a.id,
+            );
             let Some((asset_sequence, asset_digest)) = self
                 .read::<crate::cells::billing::assets::Position>(asset_baseline)
                 .await?

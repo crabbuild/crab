@@ -31,6 +31,12 @@ pub(super) fn record(
             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET event=excluded.event
             WHERE event=excluded.event AND revision=excluded.revision AND recorded_ms=excluded.recorded_ms",
             &[key(organization)?,key(repository)?,Integer(epoch),Text(e.action.clone()),key(e.event)?,Integer(e.revision),Integer(e.recorded_ms),Integer(observed)])?;
+        // Serialize creation with the audit page. A late creator sees the
+        // event even when the inventory did not exist when it was recorded.
+        if matches!(e.action.as_str(), "deleted" | "transferred_out") {
+            ctx.query("UPDATE billing_inventory SET retired=? WHERE organization=? AND repository=? AND epoch=? AND retired IS NULL",
+                &[key(e.event)?,key(organization)?,key(repository)?,Integer(epoch)])?;
+        }
         if saved.rows_affected != 1 {
             return Err(Error::Invalid("conflicting lifecycle evidence"));
         }

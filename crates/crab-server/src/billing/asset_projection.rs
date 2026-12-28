@@ -1,5 +1,4 @@
 use crate::cells::billing::assets::{Change, Cursor, Interval, Metadata};
-use sqlx_core::query_scalar::query_scalar;
 use uuid::Uuid;
 
 use crate::{
@@ -22,21 +21,18 @@ impl Billing {
         retired: Option<&RetirementCut>,
     ) -> Result<(), Error> {
         let retirement_event = retired.map(|cut| cut.event);
-        let baseline: Option<Uuid> = query_scalar(
-            "SELECT id FROM crab_billing_asset_baselines
-             WHERE repository = $1 AND completed_at IS NOT NULL AND retirement_event IS NOT DISTINCT FROM $2
-               AND organization = $3 AND ownership_epoch = $4 AND placement_generation = $5
-               AND provider_namespace = $6 AND prefix = $7",
-        )
-        .bind(repository.id)
-        .bind(retirement_event)
-        .bind(repository.owning_organization().ok_or(Error::Reconcile)?)
-        .bind(i64::from(repository.ownership_epoch))
-        .bind(i64::try_from(repository.identity.placement_generation()).map_err(|_| Error::Reconcile)?)
-        .bind(&catalog.root().provider_namespace)
-        .bind(repository.layout.repo_prefix())
-        .fetch_optional(&self.pool)
-        .await?;
+        let scope = super::capacity::target(repository)?;
+        let baseline = self
+            .header(
+                scope,
+                &catalog.root().provider_namespace,
+                repository.layout.repo_prefix(),
+            )
+            .await?
+            .filter(|h| h.retired == retirement_event && !h.sealed)
+            .and_then(|h| h.asset)
+            .filter(|a| a.completed.is_some())
+            .map(|a| a.id);
         let Some(baseline) = baseline else {
             return Ok(());
         };
@@ -112,26 +108,14 @@ impl Billing {
                     return Err(Error::Reconcile);
                 }
             }
-            let mut tx = self.pool.begin().await?;
-            let active: Option<Uuid> = query_scalar(
-                "SELECT id FROM crab_billing_asset_baselines
-                 WHERE id = $1 AND retirement_event IS NOT DISTINCT FROM $2 FOR SHARE",
-            )
-            .bind(baseline)
-            .bind(retirement_event)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if active.is_none() {
-                return Ok(());
-            }
-            // Keep the placement pinned until the Cell has atomically
-            // advanced both the reference intervals and their cursor.
             let input = (repository.id, baseline, (previous, anchor), transitions);
-            let applied = super::write::<native::Apply>(&self.cells, input)
+            if !self
+                .inventory(crate::cells::billing::inventory::Change::Apply(
+                    retirement_event,
+                    input,
+                ))
                 .await?
-                .output;
-            tx.commit().await?;
-            if applied == Some(false) {
+            {
                 return Err(Error::Reconcile);
             }
         }

@@ -1,6 +1,6 @@
+use crate::cells::billing::inventory::{Header, Origin};
 use crab_metadata::capsule_protocol::{RepositoryRoot, RootRecord, load_root};
 use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture};
-use sqlx_core::{query::query, query_scalar::query_scalar};
 use uuid::Uuid;
 
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     server::Server,
 };
 
-use super::{Billing, Error, payloads::frontier_digest};
+use super::{Billing, Error};
 
 impl Billing {
     pub(crate) async fn record_repository_inception(
@@ -45,19 +45,19 @@ impl Billing {
                 .repository_prefix(&record.prefix)
                 .map_err(|error| Error::InceptionPlacement(Box::new(error)))?,
         );
-        let mut tx = self.pool.begin().await?;
-        // Retry only this pending repository under the same lock. Holding it
-        // through the native reads leaves existing payer downloads admitting.
-        query("SELECT pg_advisory_xact_lock(hashtextextended('crab-billing-inception:' || $1::uuid::text, 0))")
-            .bind(repository).execute(&mut *tx).await?;
-        let existing: Option<bool> = query_scalar(
-            "SELECT i.organization=$2 AND p.provider_namespace=$3 AND p.prefix=$4
-             FROM crab_billing_repository_inceptions i
-             JOIN crab_billing_payload_baselines p ON p.id=i.payload_baseline WHERE i.repository=$1",
-        ).bind(repository).bind(organization).bind(&catalog.root().provider_namespace).bind(layout.repo_prefix())
-            .fetch_optional(&mut *tx).await?;
-        if let Some(same) = existing {
-            return if same { Ok(()) } else { Err(Error::Reconcile) };
+        let scope = crate::cells::billing::physical::Target {
+            repository,
+            organization,
+            epoch: 0,
+            generation: 1,
+        };
+        let provider = &catalog.root().provider_namespace;
+        if let Some(h) = self.header(scope, provider, layout.repo_prefix()).await? {
+            return if matches!(h.origin, Origin::Empty(_)) {
+                Ok(())
+            } else {
+                Err(Error::Reconcile)
+            };
         }
         let current = catalog
             .current_repository(repository)
@@ -88,7 +88,7 @@ impl Billing {
                 max_frontier_bytes: integrity::MAX_CONTROL_BYTES,
             })
             .await?;
-        let frontier = frontier_digest(&capture)?;
+
         let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
         if cells
             .query::<BillingPosition>(repository, None, ())
@@ -102,32 +102,25 @@ impl Billing {
         // Database skew can otherwise put inception after the first publication.
         let verified_ms = require_empty_assets(&cells, repository).await?;
 
-        let payload = Uuid::now_v7();
-        let asset = Uuid::now_v7();
-        query(
-            "WITH observed AS (
-                 SELECT TIMESTAMPTZ 'epoch' + $11::bigint * interval '1 millisecond' AS verified_at
-             ), payload AS (
-                 INSERT INTO crab_billing_payload_baselines
-                     (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
-                      root_digest,view_digest,next_source,completed_at,source_sequence,root_record,frontier_digest,
-                      projected_sequence,projected_step,projected_root_digest)
-                 VALUES ($1,$3,$4,0,1,$5,$6,$7,$8,1,(SELECT verified_at FROM observed),0,$9,$10,0,0,$7) RETURNING id
-             ), asset AS (
-                 INSERT INTO crab_billing_asset_baselines
-                     (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
-                      head_sequence,completed_at)
-                 VALUES ($2,$3,$4,0,1,$5,$6,0,(SELECT verified_at FROM observed)) RETURNING id
-             ) INSERT INTO crab_billing_repository_inceptions (repository,organization,payload_baseline,asset_baseline,verified_at)
-                SELECT $3,$4,payload.id,asset.id,observed.verified_at FROM payload CROSS JOIN asset CROSS JOIN observed",
-        ).bind(payload).bind(asset).bind(repository).bind(organization)
-            .bind(&catalog.root().provider_namespace).bind(capture.layout().repo_prefix())
-            .bind(view.root().digest()).bind(view.state_digest()).bind(view.root().bytes().as_ref())
-            .bind(frontier).bind(verified_ms).execute(&mut *tx).await?;
-        self.publish_payload(payload, None, 0).await?;
-        self.save_assets(asset, Vec::new(), Some((0, None))).await?;
-        tx.commit().await?;
-        Ok(())
+        let mut h = Header::new(
+            scope,
+            provider,
+            capture.layout().repo_prefix(),
+            Origin::Empty(verified_ms),
+        );
+        h.pin_git(
+            self,
+            &capture,
+            &view,
+            0,
+            crab_storage::ETag {
+                e_tag: None,
+                version: None,
+            },
+        )
+        .await?;
+        h.pin_asset(Uuid::now_v7(), (0, None), None);
+        self.open_header(h).await
     }
 }
 

@@ -1,10 +1,9 @@
+use crate::cells::billing::inventory::Range;
 use crate::cells::billing::payload::{Linked, Page, View};
 use crab_read::ReadError;
 use crab_storage::{StorageError, content_hash_from_path};
 use object_store::ObjectMeta;
-use sqlx_core::query_as::query_as;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use super::{Billing, Error, Repository};
 use crate::billing::{lfs::object_path, root_transitions::placement};
@@ -35,26 +34,45 @@ impl Billing {
         if prior.placement != placement(repository)? {
             return Err(Error::Reconcile);
         }
-        let context = query_as::<_, (Uuid, i64, Vec<Uuid>)>(include_str!("retired.sql"))
-            .bind(repository.id)
-            .bind(placement(repository)?)
-            .bind(prior.organization)
-            .bind(repository.owning_organization().ok_or(Error::Reconcile)?)
-            .bind(i64::from(repository.ownership_epoch))
-            .bind(prior.epoch)
-            .fetch_optional(&self.pool)
-            .await?;
         let mut candidates = Candidates::default();
         let scope = crate::billing::capacity::target(repository)?;
         let mut xet = Vec::new();
-        let Some((baseline, through, later)) = context else {
+        let Some(current) = self.live_inventory(scope).await? else {
             return Ok(candidates);
         };
+        if current.git.as_ref().is_none_or(|g| g.completed.is_none()) {
+            return Ok(candidates);
+        }
+        let prior_scope = crate::cells::billing::physical::Target {
+            organization: prior.organization,
+            epoch: prior.epoch,
+            ..scope
+        };
+        let Some(g) = self
+            .header(prior_scope, &current.provider, &current.prefix)
+            .await?
+            .and_then(|h| h.git)
+        else {
+            return Ok(candidates);
+        };
+        let baseline = g.id;
+        let through = g.projected.ok_or(Error::Reconcile)?.step;
+        let later = self
+            .inventories(Range::Repository(repository.id))
+            .await?
+            .into_iter()
+            .filter(|h| {
+                h.scope.epoch > prior.epoch
+                    && h.scope.generation == scope.generation
+                    && h.provider == current.provider
+                    && h.prefix == current.prefix
+            })
+            .filter_map(|h| h.git.map(|g| g.id));
         let step = self
             .read::<crate::cells::billing::payload::AppliedRoot>((baseline, prior.retired, through))
             .await?
             .ok_or(Error::Reconcile)?;
-        let mut scopes: Vec<_> = later.into_iter().map(|id| (id, -1)).collect();
+        let mut scopes: Vec<_> = later.map(|id| (id, -1)).collect();
         scopes.push((baseline, step));
         let mut cursor = None;
         loop {

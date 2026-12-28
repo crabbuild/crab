@@ -261,7 +261,7 @@ async fn egress_grants_are_bound_to_one_second_and_one_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_preserves_upload_custody_and_original_receipts() {
     use crate::cells::runtime;
-    use cellar::sdk::ShutdownMode;
+    use cellule::sdk::ShutdownMode;
 
     let dir = tempfile::TempDir::new().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -475,7 +475,7 @@ async fn concurrent_capacity_longer_wal() {
 
 async fn compare_capacity_ledgers(depth: usize, truncate_pages: u32) {
     use crate::cells::runtime;
-    use cellar::sdk::ShutdownMode;
+    use cellule::sdk::ShutdownMode;
 
     let pool = if let Some(file) = std::env::var_os("CRAB_BILLING_BENCH_DATABASE_FILE") {
         let url = std::fs::read_to_string(file).unwrap();
@@ -658,7 +658,7 @@ async fn one_batch_isolates_replays_rejections_and_expiry_between_payers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
     use crate::cells::runtime;
-    use cellar::sdk::ShutdownMode;
+    use cellule::sdk::ShutdownMode;
 
     const CHILD: &str = "CRAB_BILLING_CRASH_FIXTURE";
     const COUNT: usize = 64;
