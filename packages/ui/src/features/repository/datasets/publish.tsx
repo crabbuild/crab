@@ -212,6 +212,12 @@ function Wizard({ repo, branch, rev }: Props) {
           cancel={() => setStep(1)}
         />
         {commands.progress && <p role="status">{commands.progress}</p>}
+        {commands.locked && !commands.pending && (
+          <p role="status">
+            Close this dialog and check Saved file command before submitting
+            again.
+          </p>
+        )}
       </form>
     );
   }

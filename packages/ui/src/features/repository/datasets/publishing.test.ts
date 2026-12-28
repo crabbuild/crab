@@ -37,12 +37,22 @@ describe("Dataset publication", () => {
     "../bad.csv",
     ".hidden.csv",
     "bad*.csv",
+    "test.CSV",
     "test.jsonl",
     "train.csv",
     "test.zip",
     "train[0].csv",
   ])("refuses ambiguous or incompatible path %s", (path) => {
     expect(() => addSources(train, [source(path)])).toThrow();
+  });
+  it("counts shared parent directories once against the discovery limit", () => {
+    const files = Array.from({ length: 29 }, (_, i) =>
+      source("nested/" + i + "/train.csv"),
+    );
+    const selected = addSources([], files);
+    expect(() => addSources(selected, [source("more/test.csv")])).toThrow(
+      /30 folders/,
+    );
   });
   it("rejects empty files", () => {
     expect(() => addSources([], [source("empty.csv", "")])).toThrow(/empty/);

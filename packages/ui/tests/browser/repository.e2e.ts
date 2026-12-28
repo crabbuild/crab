@@ -9707,6 +9707,64 @@ test("Data Studio publishes on a protected branch and recovers the exact card wi
   await expect(recovery.getByRole("status")).toContainText("8".repeat(40));
   expect(requests).toEqual([requests[0], requests[0]]);
 });
+test("Data Studio preserves existing card metadata and hides creation on a pinned commit", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname.endsWith("/datasets/splits"),
+    (r) => r.fulfill({ status: 404, json: { message: "No dataset" } }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/file-preview"),
+    (r) =>
+      r.fulfill({
+        json: {
+          mode: "100644",
+          commit: oid,
+          oid: pathOid,
+          classification: "OrdinaryGit",
+          preview: {
+            state: "inline",
+            text: "---\nlicense: mit\n---\n# Project\n",
+          },
+        },
+      }),
+  );
+  let uploads = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    (r) => {
+      uploads++;
+      return r.abort();
+    },
+  );
+  const create = page.getByRole("button", { name: "Create dataset" });
+  await page.goto("/team/project/datasets/" + oid);
+  await expect(page.getByRole("region", { name: "Data Studio" })).toBeVisible();
+  await expect(create).toHaveCount(0);
+  await page.goto("/team/project/datasets/main");
+  await create.click();
+  const wizard = page.getByRole("dialog", { name: "Create dataset" });
+  await wizard.getByLabel("Language codes").fill("invalid code");
+  const choose = wizard.getByRole("button", { name: "Choose data" });
+  await expect(choose).toBeDisabled();
+  await wizard.getByLabel("Language codes").fill("en");
+  await choose.click();
+  await wizard.getByLabel("Choose files to upload").setInputFiles({
+    name: "data.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("id\n1\n"),
+  });
+  await wizard.getByRole("button", { name: "Review dataset" }).click();
+  await expect(wizard.getByRole("alert")).toContainText(
+    "already has front matter",
+  );
+  await expect(
+    wizard.getByRole("button", { name: "Commit changes" }),
+  ).toHaveCount(0);
+  expect(uploads).toEqual(0);
+});
+
 test("file-tree add menu uploads text and binary files in one commit", async ({
   page,
 }) => {

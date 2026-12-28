@@ -556,7 +556,8 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 2. Enter a title and configuration. Optionally add a description, language
    codes and a license. Select **Choose data**.
 3. Choose up to 128 nonempty files in one format (CSV, JSONL, Parquet,
-   Arrow or TXT). Check each suggested split. Folder paths stay under \`data/\`.
+   Arrow or TXT) with lowercase extensions. Check each suggested split.
+   Paths stay under `data/` with up to 30 subfolders in total.
 4. Select **Review dataset**. Check the Git and Git LFS destinations and the
    generated README. Existing plain README text stays below the card. If it
    already contains front matter, edit its metadata in the file editor.

@@ -24,6 +24,8 @@ export function addSources(current: SourceFile[], incoming: SelectedFile[]) {
       "File names must be unique. Remove the old file before replacing it.",
     );
   const extensions = new Set<string>();
+  // Discovery visits up to 32 trees, including the root and data/.
+  const folders = new Set<string>();
   for (const { name, file } of files) {
     if (!file.size) throw new Error(name + " is empty.");
     // Card paths are glob patterns. Each wizard entry has to resolve to exactly
@@ -35,11 +37,19 @@ export function addSources(current: SourceFile[], incoming: SelectedFile[]) {
       throw new Error(
         "Use visible file names without control characters or glob patterns.",
       );
-    const ext = name.match(/\.(parquet|csv|jsonl|arrow|txt)$/i)?.[1];
+    for (let i = name.indexOf("/"); i >= 0; i = name.indexOf("/", i + 1))
+      folders.add(name.slice(0, i));
+    const ext = name.match(/\.(parquet|csv|jsonl|arrow|txt)$/)?.[1];
     if (!ext)
-      throw new Error("Choose CSV, JSONL, Parquet, Arrow or TXT files.");
-    extensions.add(ext.toLowerCase());
+      throw new Error(
+        "Choose CSV, JSONL, Parquet, Arrow or TXT files with lowercase extensions.",
+      );
+    extensions.add(ext);
   }
+  if (folders.size > 30)
+    throw new Error(
+      "Use at most 30 folders under data/ so discovery can read every split.",
+    );
   if (extensions.size !== 1)
     throw new Error("Use one file format across all splits.");
   return [
