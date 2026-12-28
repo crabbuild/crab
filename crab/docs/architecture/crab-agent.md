@@ -1299,6 +1299,26 @@ and verified the linked draft through the PR API. Git retained the
 original base tip and one new Agent branch. This trial covers the issue
 handoff and publication. The fixture did not run the proposed changes.
 
+On 2026-12-28 the same issue flow at `1a0882f7d` used two existing
+files with quotes, Unicode and CRLF, plus a new regression file. The
+embedded browser reloaded a review larger than 32 KiB in two requests
+and verified one digest, the exact contents and the 32 KiB response
+limit. An unpinned request returned 409. After losing the publication
+reply, Chromium read all three files at the recovered draft head through
+the blob API. Each matched the reviewed replacement. The base stayed
+unchanged and only one Agent branch existed.
+
+From opening the browser through the final reads, the macOS ARM64
+[fixture](../../../crates/crab-server/src/api/agents/tests.rs) recorded
+1,303 full GETs, 179 ranges, 299 HEADs, 146 PUTs and 94 combined LIST and
+delete stream calls. No COPY or multipart upload started. The in-memory
+store counted 2,021 requests and 1,401,610 response bytes against budgets
+of 4,096 requests and 16 MiB. This includes login, conversation replay,
+reloads and publication. It does not isolate the cost of one page or
+measure provider billing. The loopback model used no guest. The workspace
+rules change the profile digest. [Drain existing sessions](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
+before switching to this build.
+
 The [publication tests](../../../crates/crab-server/src/api/agents/publication_tests.rs)
 interrupt the session checkpoint after each real owner commits. They move
 the base and repeat the same approval twice. Losing the branch acknowledgement
@@ -2075,6 +2095,20 @@ reads took 93 and 92 requests. The draft retries reused commits
 the rebased build recovered drafts at `57a2cb139e04` and `050b6898a007`
 without retrying publication. Checkpoint reads took 125 and 122 requests.
 The setup server, CLI and Pi worker stayed fixed across the peer change.
+
+On 2026-12-28 the single-node object restore drill pinned the review
+revision and checked the file count before and after a lost branch
+receipt. Both sides used the same local build at `1a0882f7d` with
+Cellar 0.4.0 and the loopback provider. The peer SHA-256 was
+`8b10205812a2b81c4a9b7d12f3952494f26edd6a882b7b1ea160607af4591157`
+and the Pi worker source SHA-256 was
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+With 0 and 1,200 unrelated folders the restored checkpoint took
+93 and 92 reads, plus 3 and 2 LISTs, respectively. Neither read wrote
+objects. The recovered draft heads were `9a550c036e1f` and `2af4d19a9e0a`.
+Both passed the Rust and React regression on the published tree.
+A failing required check blocked each merge with 409. Both became
+eligible after the head passed. Neither draft was merged.
 
 This exercise used the ordinary status API. Running the full Crab checkout
 with an approved live model, signed guest commands, independent Actions
