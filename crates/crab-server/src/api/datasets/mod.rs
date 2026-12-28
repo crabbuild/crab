@@ -658,6 +658,27 @@ pub(crate) fn missing_manifest(problem: &Problem) -> bool {
     )
 }
 
+/// Whether the default branch has no usable manifest, which only a new source can change.
+fn without_manifest(problem: &Problem) -> bool {
+    use crab_remote_git::{Error, RevisionError};
+    match problem {
+        Problem::Manifest(_) | Problem::Card(_) | Problem::Layout(_) => true,
+        Problem::Api(api) => match api.as_ref() {
+            ApiError::Remote(error) | ApiError::Service(crate::Error::Remote(error)) => matches!(
+                revalidation::shared_cause(error),
+                Error::EmptyRepository
+                    | Error::PathNotFound
+                    | Error::EntryNotBlob { .. }
+                    | Error::Revision {
+                        reason: RevisionError::NotFound
+                    }
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// A projection belongs to one verified Git source, never to a reader.
 /// The preparation follower and cold catalog reads populate the same slot.
 pub(crate) struct DiscoveryEntry {
@@ -708,7 +729,7 @@ async fn resolve_candidate(
             let item = Metadata::from_dataset(&data);
             Some(data.operation.finish(Ok(item)).await?)
         }
-        Err(problem) if missing_manifest(&problem) => None,
+        Err(problem) if without_manifest(&problem) => None,
         Err(problem) => return Err(problem),
     };
     Ok(remember(repo, source, data).await)

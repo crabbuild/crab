@@ -275,6 +275,18 @@ async fn metadata_filters_follow_pages_and_refresh_after_a_private_card_change()
     assert_eq!(ids, ["alice/b", "alice/c"]);
     assert_eq!(pages, 2);
     assert!(follow(&h, endpoint, query, None).await.0.is_empty());
+    // An invalid definition is a nonmatch on both cold and cached reads.
+    let (status, committed) = client
+        .commit(
+            "alice/a",
+            &[
+                super::header("Incomplete definition"),
+                super::file("crab-datasets.json", b"{"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(follow(&h, endpoint, query, Some(&token)).await.0, ids);
     let (status, committed) = client
         .commit(
             "alice/b",
