@@ -231,7 +231,7 @@ impl Session {
         let statement = super::super::tree::canonical(&(keys, ["before", "after"], kind))?;
         let schemas = [left.schema_bytes()?, right.schema_bytes()?];
         let plans = worker.prepare(&statement, &schemas).await?;
-        authorize(catalog).await?;
+        super::authorize_inputs(catalog, std::slice::from_ref(&left)).await?;
         let mut inputs = [
             base.scan(left, &plans[0], None).await?,
             target.scan(right, &plans[1], None).await?,

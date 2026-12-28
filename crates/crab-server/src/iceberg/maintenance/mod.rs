@@ -1,4 +1,5 @@
-pub(super) mod compact;
+pub(crate) mod compact;
+mod controls;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -41,13 +42,22 @@ const MAX_TABLES: usize = 256;
 const MAX_NAMESPACES: usize = 256;
 
 pub(crate) fn routes() -> Router<Arc<Server>> {
-    Router::new().route(
-        "/api/repos/{owner}/{name}/tables/maintenance",
-        get(status).put(configure),
-    )
+    Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/tables/controls",
+            get(controls::status).put(controls::configure),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/tables/optimization",
+            get(controls::optimization),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/tables/maintenance",
+            get(status).put(configure),
+        )
 }
 
-fn scope(repo: &Repository) -> Scope {
+pub(super) fn scope(repo: &Repository) -> Scope {
     Scope {
         ownership: repo.ownership_epoch,
         placement: repo.identity.placement_generation(),
@@ -70,7 +80,7 @@ async fn status(
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
     super::admit(&server, &principal, &repository).await?;
     let cell = app::repository_cell(&server, &repository).map_err(super::app_failure)?;
-    let (view, _) = app::query_output(
+    let (view, _, _) = app::query_output(
         cell.client
             .query::<jobs::Status>(&cell.target, None, scope(&repository))
             .await,
@@ -203,7 +213,7 @@ pub(super) async fn run_repository(
 ) -> app::Result<()> {
     let cell = app::repository_cell(server, repository)?;
     let scope = scope(repository);
-    let (state, recovery) = app::query_output(
+    let (state, recovery, monitor) = app::query_output(
         cell.client
             .query::<jobs::Status>(&cell.target, None, scope)
             .await,
@@ -211,6 +221,23 @@ pub(super) async fn run_repository(
     if let Some(request) = recovery {
         super::query::recover(server, repository, request).await;
     }
+    let checks = async {
+        if let Some(id) = monitor {
+            controls::run(server, repository, id).await?;
+        }
+        Ok(())
+    };
+    let (checks, maintenance) = tokio::join!(checks, maintain(server, repository, state));
+    checks.and(maintenance)
+}
+
+async fn maintain(
+    server: &Arc<Server>,
+    repository: &Arc<Repository>,
+    state: IcebergMaintenanceView,
+) -> app::Result<()> {
+    let scope = scope(repository);
+    let cell = app::repository_cell(server, repository)?;
     let now = crate::cells::unix_now_ms().map_err(app::Error::Cell)?;
     if state.due_ms.is_none_or(|due| now < due) {
         return Ok(());

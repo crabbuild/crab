@@ -258,12 +258,12 @@ fn select(files: BTreeMap<String, File>) -> Option<Plan> {
     })
 }
 
-async fn plan(
+async fn files(
     index: &Index,
     repository: &Repository,
     table: &TableMetadata,
     snapshot: &Snapshot,
-) -> Result<Option<Plan>, CatalogError> {
+) -> Result<Option<BTreeMap<String, File>>, CatalogError> {
     let key = |location: &str| {
         dependencies::key(repository.id, &repository.layout, &table.location, location)
     };
@@ -314,7 +314,7 @@ async fn plan(
             }
         }
     }
-    Ok(select(files))
+    Ok(Some(files))
 }
 
 fn invalid(error: impl std::fmt::Display) -> CatalogError {
@@ -576,12 +576,7 @@ pub(in crate::iceberg) struct Rewrite {
     pub backlog: bool,
 }
 
-pub(in crate::iceberg) async fn updates(
-    index: &Index,
-    repository: &Repository,
-    table: &TableMetadata,
-    now: i64,
-) -> Result<Option<Rewrite>, CatalogError> {
+fn eligible(table: &TableMetadata) -> Option<&Snapshot> {
     if table.format_version != 2
         || table.default_sort_order_id != 0
         || !table.partition_specs.iter().any(|spec| {
@@ -590,27 +585,79 @@ pub(in crate::iceberg) async fn updates(
         })
         || table.properties.contains_key("encryption.key-id")
     {
-        return Ok(None);
+        return None;
     }
-    let Some(parent) = table
+    let parent = table
         .snapshots
         .iter()
-        .find(|snap| Some(snap.snapshot_id) == table.current_snapshot_id)
-    else {
-        return Ok(None);
-    };
+        .find(|snap| Some(snap.snapshot_id) == table.current_snapshot_id)?;
     if parent
         .schema_id
         .is_some_and(|id| id != table.current_schema_id)
     {
-        return Ok(None);
+        return None;
     }
+
+    Some(parent)
+}
+
+#[derive(serde::Serialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct IcebergOptimization {
+    buckets: [usize; 5],
+    inputs: usize,
+    outputs: usize,
+    rewrite_bytes: u64,
+}
+
+fn summarize(files: BTreeMap<String, File>, current: bool) -> IcebergOptimization {
+    let mut summary = IcebergOptimization::default();
+    for file in files.values() {
+        let bucket = [1, 8, 32, 128].partition_point(|&mib| file.size >= mib * 1_048_576);
+        summary.buckets[bucket] += 1;
+    }
+    if current && let Some(plan) = select(files) {
+        summary.inputs = plan.input_count();
+        summary.outputs = plan.groups.len();
+        summary.rewrite_bytes = plan.groups.iter().flatten().map(|f| f.size as u64).sum();
+    }
+    summary
+}
+
+pub(super) async fn inspect(
+    repository: &Repository,
+    table: &TableMetadata,
+    id: Option<i64>,
+) -> Result<Option<IcebergOptimization>, CatalogError> {
+    let (snapshot, _) = table.select_snapshot(id)?;
+    let Some(snapshot) = snapshot else {
+        return Ok(Some(IcebergOptimization::default()));
+    };
+    let Some(current) = eligible(table) else {
+        return Ok(None);
+    };
+    let files = files(&Index::default(), repository, table, snapshot).await?;
+    Ok(files.map(|files| summarize(files, current.snapshot_id == snapshot.snapshot_id)))
+}
+
+pub(in crate::iceberg) async fn updates(
+    index: &Index,
+    repository: &Repository,
+    table: &TableMetadata,
+    now: i64,
+) -> Result<Option<Rewrite>, CatalogError> {
+    let Some(parent) = eligible(table) else {
+        return Ok(None);
+    };
     let schema = table
         .schemas
         .iter()
         .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(table.current_schema_id)))
         .ok_or_else(|| invalid("Missing current schema"))?;
-    let Some(mut plan) = plan(index, repository, table, parent).await? else {
+    let Some(mut plan) = files(index, repository, table, parent)
+        .await?
+        .and_then(select)
+    else {
         return Ok(None);
     };
     let attempt = Uuid::now_v7();
@@ -754,6 +801,25 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn analysis_tracks_mib_boundaries_and_only_recommends_current_rewrites() {
+        let sizes = || {
+            let mut data = files(5, 1);
+            for (file, mib) in data.values_mut().skip(1).zip([1, 8, 32, 128]) {
+                file.size = mib * 1_048_576;
+            }
+            data
+        };
+        let old = summarize(sizes(), false);
+        assert_eq!(old.buckets, [1; 5]);
+        assert_eq!(old.inputs, 0);
+        let current = summarize(sizes(), true);
+        assert_eq!(
+            (current.inputs, current.outputs, current.rewrite_bytes),
+            (4, 1, 41 * 1_048_576 + 1)
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub(super) mod compare;
 mod explain;
 pub(super) mod history;
 pub(super) mod jobs;
+pub(super) mod monitor;
 mod quota;
 mod result_pages;
 pub(super) mod retention;
@@ -483,6 +484,12 @@ async fn submit(
 }
 
 pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
+    authorize_inputs(catalog, &[]).await
+}
+
+// Check both inputs together after resolving UUIDs at the pinned commit.
+// Repository grants still govern retained results and in-flight work.
+async fn authorize_inputs(catalog: &Catalog, bindings: &[Bound]) -> Result<(), CatalogError> {
     let repo = &catalog.repository;
     let current = catalog
         .server
@@ -492,7 +499,26 @@ pub(super) async fn authorize(catalog: &Catalog) -> Result<(), CatalogError> {
     if current.ownership_epoch != repo.ownership_epoch || current.identity != repo.identity {
         return Err(super::missing_repository());
     }
-    access::require(&catalog.server, &current, &catalog.principal).await?;
+    let principal = access::require(&catalog.server, &current, &catalog.principal).await?;
+    if !bindings.is_empty() && !principal.table_query_admin(current.id) {
+        let tables = bindings
+            .iter()
+            .map(|bound| bound.identity().map(|id| id.0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let scope = super::maintenance::scope(&current);
+        if read::<crate::cells::repository::iceberg_controls::Overview>(
+            &catalog.server,
+            &current,
+            (scope, tables, false),
+        )
+        .await?
+        .restricted
+        {
+            return Err(CatalogError::Forbidden(
+                "A table policy limits new SQL runs to repository administrators".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -856,7 +882,7 @@ impl Logical {
             bindings.push(reader.bind(&table, snapshot).await?);
         }
         Phase::Bind.end();
-        authorize(catalog).await?;
+        authorize_inputs(catalog, &bindings).await?;
         Phase::Authorize.end();
         let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
         use super::scan_plan::InputKind;

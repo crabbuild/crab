@@ -33,6 +33,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == deploy_tokens::Acknowledge::ID
         || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
         || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID | iceberg_maintenance::Schedule::ID)
+        || id == iceberg_controls::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
@@ -356,6 +357,7 @@ pub(in crate::cells) fn dispatch_mutation(
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
+        iceberg_controls::Change::ID => invoke_mutation::<iceberg_controls::Change>(context, input),
         iceberg_compute::Set::ID => invoke_mutation::<iceberg_compute::Set>(context, input),
         iceberg_history::Cancel::ID => invoke_mutation::<iceberg_history::Cancel>(context, input),
         iceberg_query::Change::ID => invoke_mutation::<iceberg_query::Change>(context, input),
@@ -812,6 +814,8 @@ pub(in crate::cells) fn dispatch_read(
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
+        iceberg_controls::Overview::ID => invoke_read::<iceberg_controls::Overview>(context, input),
+        iceberg_controls::Inspect::ID => invoke_read::<iceberg_controls::Inspect>(context, input),
         iceberg_compute::Get::ID => invoke_read::<iceberg_compute::Get>(context, input),
         iceberg_history::Status::ID => invoke_read::<iceberg_history::Status>(context, input),
         iceberg_history::History::ID => invoke_read::<iceberg_history::History>(context, input),

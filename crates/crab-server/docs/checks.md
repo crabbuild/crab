@@ -56,6 +56,9 @@ Status limits include 1,000 submissions per commit, 128 retained contexts, 140 d
 
 ## Require a Crab Tables quality check
 
+For scheduled checks and in-app alerts, use [native table monitoring](browser.md#monitor-a-table).
+For a required commit status, use the CI workflow below.
+
 Run the [quality checker](../examples/ci/table_checks.py) in a trusted CI job.
 Use a separate required context for each table and restrict who can report
 it. A named check can be satisfied by another writer using that name.

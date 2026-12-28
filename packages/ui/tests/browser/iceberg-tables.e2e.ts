@@ -96,6 +96,9 @@ test("table creation pins the displayed branch and retries the same request", as
             ? {
                 name: "analytics.events",
                 location: "s3://fixture--tables/events",
+                uuid: "events",
+                alerts: 0,
+                sql_restricted: false,
                 schema: {
                   fields: [{ name: "id", type: "long", required: true }],
                 },
@@ -445,6 +448,9 @@ async function mockSnapshots(
           table: {
             name: "analytics.events",
             location: "s3://fixture--tables/events",
+            uuid: "events",
+            alerts: 0,
+            sql_restricted: false,
             schema: pinned?.schema ?? schema,
             format_version: 2,
             schema_id: 0,
@@ -1228,6 +1234,9 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
           table: {
             name: second ? "analytics.dim" : "analytics.events",
             location: "s3://fixture--tables/events",
+            uuid: "events",
+            alerts: 0,
+            sql_restricted: false,
             schema: previewSchema,
             format_version: 2,
             schema_id: 0,
@@ -1430,8 +1439,7 @@ test("server workbench pins both inputs, saves SQL and receives only Arrow resul
   expect(files).toBe(0);
 });
 
-async function mockTableAdmin(page: Page) {
-  const { lifecycle } = await mockPullRequest(page);
+async function grantAdmin(page: Page, repositoryId: string) {
   await page.route("**/api/session", (route) =>
     route.fulfill({
       json: {
@@ -1450,7 +1458,7 @@ async function mockTableAdmin(page: Page) {
         json: {
           repositories: [
             {
-              id: lifecycle.repositoryId,
+              id: repositoryId,
               owner: "team",
               name: "project",
               access: "write",
@@ -1462,6 +1470,134 @@ async function mockTableAdmin(page: Page) {
         },
       }),
   );
+}
+
+test("table admins schedule checks, audit changes and inspect file savings on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  await grantAdmin(page, lifecycle.repositoryId);
+  let policy: import("../../src/lib/contracts").IcebergPolicy = {
+    owner: "Data platform",
+    admin_sql_only: false,
+    classification: "internal",
+    rule: {
+      reference: "refs/heads/main",
+      namespace: "analytics",
+      table: "events",
+      column: "event_id",
+      hours: 24,
+      min_rows: 10000,
+      max_null_percent: 1,
+      unique: true,
+    },
+    share_results: false,
+  };
+  let saved = false;
+  let analyses = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/controls"),
+    (route) => {
+      const request = route.request();
+      if (request.method() === "PUT") {
+        const body = request.postDataJSON();
+        expect(body).toMatchObject({
+          revision: "first",
+          rev: "refs/heads/main",
+          namespace: "analytics",
+          table: "events",
+          policy: {
+            owner: "Analytics",
+            share_results: true,
+            rule: { column: "event_id", hours: 24, unique: true },
+          },
+        });
+        policy = body.policy;
+        saved = true;
+        return route.fulfill({ json: true });
+      }
+      const revision = saved ? "second" : "first";
+      const check = {
+        commit: lifecycle.head,
+        revision: "first",
+        checked_ms: Date.now() - 1800000,
+        rows: "142302",
+        nulls: "0",
+        duplicates: "12",
+        alerts: ["event_id has 12 repeated non-null values"],
+      };
+      return route.fulfill({
+        json: {
+          revision,
+          policy,
+          next_ms: Date.now() + 3600000,
+          running_until_ms: null,
+          history: [
+            check,
+            {
+              ...check,
+              checked_ms: check.checked_ms - 86400000,
+              rows: "136844",
+              duplicates: "0",
+              alerts: [],
+            },
+          ],
+          audit: [
+            { revision, actor: "Alice", at_ms: Date.now() - 90000000, policy },
+          ],
+        },
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/optimization"),
+    (route) => {
+      analyses++;
+      expect(new URL(route.request().url()).searchParams.get("rev")).toBe(
+        lifecycle.head,
+      );
+      return route.fulfill({
+        json: {
+          buckets: [84, 36, 12, 4, 2],
+          inputs: 120,
+          outputs: 2,
+          rewrite_bytes: 158720000,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await page.getByRole("button", { name: /Quality & access/ }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText(/12 repeated/)).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await dialog.getByRole("tab", { name: "Settings" }).click();
+  await expect(dialog.getByLabel("Table owner")).toHaveValue("Data platform");
+  await dialog.getByLabel("Table owner").fill("Analytics");
+  await dialog.getByRole("checkbox", { name: /Share check history/ }).check();
+  await expectNoAccessibilityViolations(page);
+  await dialog.getByRole("button", { name: "Save settings" }).click();
+  await expect(dialog.getByText("Previous policy").first()).toBeVisible();
+  await dialog.getByRole("tab", { name: "Audit" }).click();
+  await expect(dialog.getByText(/Owner · Analytics/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("tab", { name: /History/ }).click();
+  expect(analyses).toBe(0);
+  await page.getByRole("button", { name: "Analyze files" }).click();
+  await expect(dialog.getByText(/120 files/)).toBeVisible();
+  await dialog.getByLabel("Full scans / month").fill("1000");
+  await dialog.getByLabel("USD / 1,000 GETs").fill("0.001");
+  await expect(dialog.getByText(/118,000 fewer file opens/)).toContainText(
+    "$0.118",
+  );
+  await expectNoAccessibilityViolations(page);
+  expect(analyses).toBe(1);
+});
+
+async function mockTableAdmin(page: Page) {
+  const { lifecycle } = await mockPullRequest(page);
+  await grantAdmin(page, lifecycle.repositoryId);
   await page.route(
     (url) => url.pathname.endsWith("/members"),
     (route) =>
@@ -1664,6 +1800,9 @@ async function backgroundHistory(page: Page, cancelled = false) {
             name: "analytics.events",
             schema: previewSchema,
             location: "s3://fixture--tables/events",
+            uuid: "events",
+            alerts: 0,
+            sql_restricted: false,
             format_version: 2,
             schema_id: 0,
             snapshot_context: [],
@@ -1979,6 +2118,9 @@ test("history pins older pages and compares snapshots outside the first page", a
             schema_id: 0,
             name: "analytics.events",
             location: "s3://fixture--tables/events",
+            uuid: "events",
+            alerts: 0,
+            sql_restricted: false,
             schema: offset ? null : previewSchema,
             current_snapshot: "12",
             snapshot_count: 3,
@@ -2227,6 +2369,17 @@ test("recovers private SQL after reload, traces results and reruns edits with a 
   await expect(
     page.getByRole("code").filter({ hasText: "analytics.events.event_id" }),
   ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Trace source analytics.events.event_id" })
+    .click();
+  await expect(
+    page.getByText("1 affected output", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Trace result id" }).click();
+  await expect(
+    page.getByText("1 source column", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Reset trace" }).click();
   await page.reload();
   await page.getByText(/Query history/).click();
   await page
