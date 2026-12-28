@@ -1436,6 +1436,8 @@ impl Turn {
         } else {
             // The direct path also ends the session, which frees what its view keeps.
             let Some(bytes) = server.leaf_memory.keep(leaf.bytes().clone()) else {
+                let bytes = accepted.leaf.size();
+                tracing::warn!(repository = %repo.id, bytes, "no memory is left to log a Git push");
                 return Ok(Commit::Direct);
             };
             let packed = pack(bytes.clone()).await?;

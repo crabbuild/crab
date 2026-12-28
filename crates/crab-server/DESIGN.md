@@ -1254,7 +1254,8 @@ The view names each push by its own leaf, which the origin may only have inside
 a run. A session therefore keeps those leaves in memory, and so does every view
 derived from it. The worker moves the session to the origin's runs after each
 checkpoint, once 32 MiB of installed leaves gather, and before it ends the log. A
-clone that started before keeps the earlier leaves until it ends.
+clone that started before keeps the earlier leaves until it ends. Caches copy the
+parts of a leaf that they keep, so none of them holds on to a leaf.
 
 The leaves of all repositories may take an eighth of the process's memory. A
 push that finds no room there goes direct. That also ends its session and frees

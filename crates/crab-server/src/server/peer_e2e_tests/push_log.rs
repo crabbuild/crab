@@ -1095,6 +1095,29 @@ async fn a_push_that_finds_no_memory_is_published_directly() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_closed_session_keeps_no_memory_of_its_pushes() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let memory = &host.server.as_ref().unwrap().leaf_memory;
+    let room = memory.fill().num_permits();
+    // Each push reads what the one before it brought, and caches some of that.
+    for text in ["second", "third", "fourth"] {
+        commit(&path, text).await;
+        success(&path, &["push", &url(&host), "main"]).await;
+    }
+    close_log(&host, &repo, &path).await;
+    repo.forget_listed();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while memory.fill().num_permits() < room {
+        assert!(Instant::now() < deadline, "something keeps accepted pushes");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_branch_full_of_large_pushes_takes_the_next_one_directly() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());

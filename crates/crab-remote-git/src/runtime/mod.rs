@@ -807,21 +807,10 @@ impl RemoteGitRuntime {
                 break;
             }
             let range = (offset - start) as usize..(window_end - start) as usize;
-            // A slice would pin the whole read buffer past its window's
-            // eviction, so a partial window is copied under its own reservation.
-            let window = if range.len() == bytes.len() {
-                bytes.clone()
-            } else {
-                let Ok(window) = self
-                    .resident
-                    .try_reserve(range.len())
-                    .and_then(|reservation| {
-                        reservation.bind(bytes::Bytes::copy_from_slice(&bytes[range]))
-                    })
-                else {
-                    break;
-                };
-                window
+            // A slice would keep whatever `bytes` is a part of until the eviction of
+            // its window. That can be far more than this read.
+            let Ok(window) = self.copy_pack_bytes(&bytes[range]) else {
+                break;
             };
             windows.push((offset, window));
             offset = window_end;
