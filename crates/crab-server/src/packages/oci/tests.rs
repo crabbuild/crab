@@ -232,6 +232,50 @@ fn oci_path_parser_handles_nested_images_and_rejects_traversal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pause_blocks_existing_oci_push_grants_without_interrupting_pulls() {
+    let server = fixture().await;
+    let app = http::router(Arc::clone(&server));
+    let reg = create_test_registry(&app, "acme", "hub", RegistryVisibility::Private).await;
+    let writer = create_test_token(&app, reg.id, "publisher", TokenScope::Write).await;
+    let repo = "acme/hub/app";
+    let jwt = exchange_bearer(&app, &writer.secret, &["repository:acme/hub/app:pull,push"]).await;
+    let digest = push_blob_monolithic(&app, &jwt, repo, b"before").await;
+    let paused = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/package-registries/{}", reg.id))
+                .header("host", "localhost:8788")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"expected_policy_revision":reg.policy_revision,"writes_paused":true})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+    let request = |method: &str, path: &str| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(format!("/v2/{repo}/{path}"))
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let denied = request("POST", "blobs/uploads/").await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let pull = request("GET", &format!("blobs/{digest}")).await.unwrap();
+    assert_eq!(bytes_body(pull).await, b"before");
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unresolved_manifest_reference_is_missing_for_reads_and_invalid_for_mutations() {
     let server = fixture().await;
     let app = http::router(server.clone());

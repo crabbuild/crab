@@ -4,7 +4,7 @@ use crate::{
     cells::{
         Address,
         package_registry::{
-            RegistryVisibility,
+            RegistryVisibility, UpdateRegistryPolicyInput,
             tokens::{ListTokens, ListTokensInput, RevokeToken, RevokeTokenInput, TokenScope},
         },
     },
@@ -90,6 +90,11 @@ impl Proof {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let registry = packages::get_registry_by_id(host.server.as_ref().unwrap(), self.registry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registry.writes_paused);
         let tags = packages::package_tags(host.server.as_ref().unwrap(), self.registry, "tool")
             .await
             .unwrap();
@@ -167,8 +172,36 @@ async fn handoff(first: Host, second: Host) -> Proof {
     let client = Client::new();
     let publication = publish(&client, &second, &writer.secret, 1).await;
     publish(&client, &first, &writer.secret, 2).await;
+    let policy = |expected_policy_revision, writes_paused| UpdateRegistryPolicyInput {
+        expected_policy_revision,
+        writes_paused: Some(writes_paused),
+        display_name: None,
+        description: None,
+        visibility: None,
+        actor: "local".into(),
+    };
+    let paused =
+        packages::update_registry_policy(server, reg.id, policy(reg.policy_revision, true))
+            .await
+            .unwrap();
     let started = Instant::now();
     first.stop(ShutdownMode::Handoff).await;
+    let blocked = client
+        .put(format!(
+            "{}/pkg/acme/releases/generic/tool/3/file.bin",
+            second.origin
+        ))
+        .bearer_auth(&writer.secret)
+        .body("paused")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let server = second.server.as_ref().unwrap();
+    let resumed =
+        packages::update_registry_policy(server, reg.id, policy(paused.policy_revision, false))
+            .await
+            .unwrap();
     // Replay the original PUT after ownership changes, as after a lost response.
     assert_eq!(
         publish(&client, &second, &writer.secret, 1).await,
@@ -178,6 +211,9 @@ async fn handoff(first: Host, second: Host) -> Proof {
         "registry owner handoff through successful retry {:?}",
         started.elapsed()
     );
+    packages::update_registry_policy(server, reg.id, policy(resumed.policy_revision, true))
+        .await
+        .unwrap();
     let request = crate::app::mutation_identity().unwrap();
     let revocation = RevokeTokenInput {
         token_id: writer.summary.token_id,

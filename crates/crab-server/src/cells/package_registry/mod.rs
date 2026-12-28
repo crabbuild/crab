@@ -64,6 +64,8 @@ pub(crate) struct RegistryRecord {
     pub visibility: RegistryVisibility,
     pub storage_generation: u64,
     pub policy_revision: u64,
+    #[serde(default)]
+    pub writes_paused: bool,
     pub retired: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -170,6 +172,7 @@ pub(crate) struct UpdateRegistryPolicyInput {
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub visibility: Option<RegistryVisibility>,
+    pub writes_paused: Option<bool>,
     pub actor: String,
 }
 
@@ -207,15 +210,17 @@ impl Mutation for UpdateRegistryPolicy {
         let display_name = input.display_name.unwrap_or(current.display_name);
         let description = input.description.unwrap_or(current.description);
         let visibility = input.visibility.unwrap_or(current.visibility);
+        let writes_paused = input.writes_paused.unwrap_or(current.writes_paused);
         context.query(
             "UPDATE registry_metadata
-             SET display_name = ?, description = ?, visibility = ?,
+             SET display_name = ?, description = ?, visibility = ?, writes_paused = ?,
                  policy_revision = ?, updated_at_ms = ?
              WHERE singleton = 1",
             &[
                 SqlValue::Text(display_name),
                 SqlValue::Text(description),
                 SqlValue::Text(visibility.as_str().to_owned()),
+                SqlValue::Integer(i64::from(writes_paused)),
                 SqlValue::Integer(next_policy as i64),
                 SqlValue::Integer(now as i64),
             ],
@@ -227,6 +232,7 @@ impl Mutation for UpdateRegistryPolicy {
             serde_json::json!({
                 "policy_revision": next_policy,
                 "visibility": visibility,
+                "writes_paused": writes_paused,
             }),
         )?;
         advance(context)?;
@@ -419,6 +425,16 @@ pub(in crate::cells) fn initialize(
             "package registry Cell identity disagrees with its address",
         ));
     }
+    if context
+        .query(
+            "SELECT 1 FROM pragma_table_info('registry_metadata') WHERE name = 'writes_paused'",
+            &[],
+        )?
+        .rows
+        .is_empty()
+    {
+        context.install_schema("ALTER TABLE registry_metadata ADD COLUMN writes_paused INTEGER NOT NULL DEFAULT 0 CHECK (writes_paused IN (0, 1));")?;
+    }
     let pkg_tables = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pkg_versions'",
         &[],
@@ -498,6 +514,7 @@ pub(in crate::cells) fn dispatch_read(
         artifacts::ListVersionFiles::ID => {
             invoke_read::<artifacts::ListVersionFiles>(context, input)
         }
+        retention::RetentionDue::ID => invoke_read::<retention::RetentionDue>(context, input),
         retention::PreviewRetention::ID => {
             invoke_read::<retention::PreviewRetention>(context, input)
         }
@@ -589,7 +606,7 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
     let id = identity_id(context)?;
     let rows = context.query(
         "SELECT owner, slug, ecosystem, display_name, description, visibility,
-                storage_generation, policy_revision, retired, created_at_ms, updated_at_ms
+                storage_generation, policy_revision, writes_paused, retired, created_at_ms, updated_at_ms
          FROM registry_metadata WHERE singleton = 1",
         &[],
     )?;
@@ -605,6 +622,7 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
         SqlValue::Text(visibility),
         SqlValue::Integer(storage_generation),
         SqlValue::Integer(policy_revision),
+        SqlValue::Integer(writes_paused),
         SqlValue::Integer(retired),
         SqlValue::Integer(created_at_ms),
         SqlValue::Integer(updated_at_ms),
@@ -622,6 +640,7 @@ pub(super) fn load_metadata(context: &Transaction<'_>) -> Result<Option<Registry
         visibility: RegistryVisibility::parse(visibility)?,
         storage_generation: to_u64(*storage_generation)?,
         policy_revision: to_u64(*policy_revision)?,
+        writes_paused: *writes_paused != 0,
         retired: *retired != 0,
         created_at_ms: to_u64(*created_at_ms)?,
         updated_at_ms: to_u64(*updated_at_ms)?,
@@ -641,6 +660,17 @@ pub(super) fn require_active_metadata(context: &Transaction<'_>) -> Result<Regis
     let record = load_metadata(context)?.ok_or(Error::NotInitialized)?;
     if record.retired {
         return Err(Error::NotInitialized);
+    }
+    Ok(record)
+}
+
+// A pause can commit on a peer while an upload is staging. Check inside
+// the content transaction so a refusal also permits staged object cleanup.
+// Policy and credential management stay available during maintenance.
+fn require_writable_metadata(context: &Transaction<'_>) -> Result<RegistryRecord> {
+    let record = require_active_metadata(context)?;
+    if record.writes_paused {
+        return Err(Error::AccessDenied);
     }
     Ok(record)
 }

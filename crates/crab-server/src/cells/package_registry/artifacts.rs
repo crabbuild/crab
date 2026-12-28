@@ -4,7 +4,8 @@ use uuid::Uuid;
 use super::{
     CLASS, RESTORE_WINDOW_MS, advance,
     blobs::{BlobRecord, BlobStorageKind, load_blob, upsert_registry_blob},
-    now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid, require_active_metadata,
+    now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid,
+    require_writable_metadata,
 };
 use crate::{
     cells::{
@@ -236,7 +237,7 @@ impl Mutation for PublishPackageAsset {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let meta = require_active_metadata(context)?;
+        let meta = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         if input.package.is_empty()
             || input.version.is_empty()
@@ -497,7 +498,7 @@ impl Mutation for SetPackageTag {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         let Some(ver) = load_version(context, &input.package, &input.target_version)? else {
             return Ok(MutationResult::Rejected(
@@ -579,7 +580,7 @@ impl Mutation for DeletePackageTag {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         let rows = context.query(
             "SELECT version FROM pkg_tags WHERE package = ? AND tag = ?",
@@ -657,7 +658,7 @@ impl Mutation for SetPackageYank {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(SetPackageYankOutcome::NotFound));
@@ -733,7 +734,7 @@ impl Mutation for SoftDeletePackageVersion {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(false));
@@ -829,7 +830,7 @@ impl Mutation for RestorePackageVersion {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Rejected(
                 RestorePackageVersionOutcome::NotFound,

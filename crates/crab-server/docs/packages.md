@@ -70,9 +70,9 @@ then revoking the old token. Keep the same publisher identity throughout a
 resumable OCI upload. If it loses access, start a fresh upload.
 
 The registry rechecks write tokens in the publication transaction after
-staging. It rechecks personal grants and browser ownership immediately before
-dispatch. Those account checks use separate authorities. A membership change
-after the check can race the commit. Revocation does not interrupt an
+staging. It rechecks personal grants or the browser session and owner role
+immediately before dispatch. A change on the separate account or membership
+authority after the check can still race the commit. Revocation does not interrupt an
 already authorized download.
 
 Deleting a version detaches its tags. Owners can use **Recently deleted**
@@ -82,6 +82,30 @@ explicitly after recovery. Retention protects a restored package version
 for 24 hours. Tag it or change the policy during that time to keep it longer.
 An explicit delete still takes effect immediately. A soft delete does not
 free storage. Never delete shared Xet content to reclaim a package.
+
+## Pause writes to a registry
+
+1. As an organization owner, open **Settings & Policy**, select **Pause
+   content writes** and save. The API equivalent is a PATCH to
+   `/api/package-registries/{registry_id}` with `writes_paused: true` and
+   the current `expected_policy_revision`. A stale revision returns 409.
+2. Verify **Writes paused** after a reload. Pull a known digest and check its
+   bytes. Native writes return 403 for a valid writer. The browser hides
+   upload controls and its upload API rejects a known pause with 409.
+   The pause also blocks tag moves, yanks, content deletes, restores and
+   retention. Owners can still revoke tokens, change policy or retire the
+   registry.
+3. Keep the pause in place while draining in-flight writes. A commit ordered
+   before the pause can succeed even if its response arrives later. A commit
+   during the pause fails even if staging started earlier. Wait for old
+   requests to finish before resuming, since the pause only applies while set.
+4. Verify access changes and acknowledged versions on a peer. Clear the
+   checkbox and save. Publish and read back a new version with a valid writer.
+
+The pause persists across restarts. It covers one registry's content.
+For a complete backup, follow the [full drain procedure](#upgrade-and-recover).
+An older server cannot enforce the pause. Keep writers disconnected during
+rollback until you verify the restored policy and grants.
 
 ## Size and verify a deployment
 
@@ -99,12 +123,10 @@ headers. Additional native requests receive 429 with a one-second retry hint. Fi
 the node's 12 bulk read slots and hold capacity through the final bytes.
 HEAD requests skip payload reads.
 
-Each node queues registry catalog reads in order.
-Individual registries share 256 queues selected by the last byte of the
-registry UUID. Each queue admits one metadata read at a time, so a large directory
-doesn't require a separate allocation per registry. Two registries can
-share a queue. Wait time counts against the Cell request deadline.
-Bulk transfer time doesn't occupy a metadata slot.
+Each node queues registry catalog reads in order. Each active registry
+has a separate queue for metadata reads. One read runs at a time per registry.
+Waiting counts against the Cell request deadline. Bulk transfers and retry
+delays release the queue. Registries still share node capacity.
 
 | Action | Package payload budget before retries |
 | --- | --- |
@@ -116,7 +138,11 @@ Bulk transfer time doesn't occupy a metadata slot.
 | Repeated upload of identical whole bytes | Same staging writes, then one best-effort DELETE of the redundant object |
 | Xet download | Recipe and reconstruction reads for the requested content |
 
-These budgets exclude Cell metadata, cold restores, and provider retries.
+These budgets exclude Cell metadata, cold restores, authentication and provider
+retries. Before dispatching a browser publication, the session recheck adds
+up to three GETs per attempt for the session, marker and account records,
+at most 256 KiB combined. Slow verification can take three attempts before
+provider retries. This cost is independent of registry size.
 A 1 MiB whole file and a 10 MiB whole file each need one GET. A 1 KiB
 range requests 1 KiB from either. No HEAD, LIST, PUT or DELETE is required
 for those payload reads. Downloads add no retained payload bytes.
@@ -138,7 +164,8 @@ Follow the [coordinated replacement procedure](../deploy/operations.md#replace-a
 Plan downtime. Mixed versions on the same root are unsupported. Registry
 Cell operation 12 still accepts a unit request and returns the newest 200
 tokens. Cursor pages use operation 14. Older nodes cannot answer the new
-filters, pages or recovery queries.
+filters, pages or recovery queries. Operation 64 checks for due retention work
+without producing a preview. Existing registries start with writes enabled.
 
 1. Stop publication, close public ingress, pause automation and drain every
    node including retention workers. Record the image, schema, credential
@@ -202,7 +229,9 @@ cargo test -p crab-server --locked --lib embedded_registry_browser_round_trip --
 The [browser scenario](../../../packages/ui/tests/qualification/package-registry.mjs)
 uses disposable loopback identities and real storage operations. Its
 [client checks](../../../packages/ui/tests/qualification/package-clients.mjs)
-use fresh homes and compare restored content. The separate Docker and
+use fresh homes and compare restored content. They exercise scoped and
+unscoped npm installs, a locked `npm ci`, tag changes, deprecation and
+`pip install --require-hashes`. The browser pauses and resumes writes. The separate Docker and
 Buildx test needs a Linux daemon that can reach the listener on loopback.
 Run the two RustFS tests only against a disposable local bucket with the
 same environment as the Linux job.
@@ -215,7 +244,9 @@ cargo test -p crab-server --locked --lib registry_handoff_and_isolated_backup --
 
 The backup fixture copies a quiescent development metadata bucket and
 payload store independently. The RustFS handoff uses two nodes on the same
-build with object durability.
+build with object durability. It pauses writes before handoff, checks refusal
+on the surviving node, resumes and replays a lost response. The backup drill
+also checks the pause, revocations, receipts, tags and bytes after restore.
 
 The [RustFS meter](../../../crab/scripts/e2e/qualify_registry_storage.py)
 accepts the compiled `crab-server` library test executable. It counts payload

@@ -7,7 +7,8 @@ use super::{
     CLASS, RESTORE_WINDOW_MS, advance,
     artifacts::{PAGE_ROWS, fill_page},
     blobs::{BlobRecord, load_repo_blob},
-    now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid, require_active_metadata,
+    now_u64, opt_text, opt_u64, record_event, req_text, req_u64, req_uuid,
+    require_writable_metadata,
 };
 use crate::cells::{
     Error, Result,
@@ -112,7 +113,7 @@ impl Mutation for PutManifest {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let metadata = require_active_metadata(context)?;
+        let metadata = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         if input.image.is_empty()
             || input.digest.is_empty()
@@ -289,7 +290,7 @@ impl Mutation for DeleteManifestOrTag {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         let now = now_u64(context.now_ms())?;
         if input.reference.starts_with("sha256:") {
@@ -421,7 +422,7 @@ impl Mutation for RestoreManifest {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         let Some(existing) = load_manifest_by_digest(context, &input.image, &input.digest, true)?
         else {
             return Ok(MutationResult::Rejected(RestoreOutcome::NotFound));
@@ -511,7 +512,7 @@ impl Mutation for SetTagAlias {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         if load_manifest_by_digest(context, &input.image, &input.target_digest, false)?.is_none() {
             return Ok(MutationResult::Rejected(SetAliasOutcome::TargetNotFound));
         }

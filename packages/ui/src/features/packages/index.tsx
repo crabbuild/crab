@@ -546,6 +546,7 @@ export function OrganizationPackages({
               !owner && (route.view === "tokens" || route.view === "deleted")
                 ? "catalog"
                 : route.view;
+            const canWrite = owner && !activeRegistry.writes_paused;
             const manageTokens = owner
               ? () => {
                   setIntegrateTarget(null);
@@ -653,6 +654,9 @@ export function OrganizationPackages({
                           <Badge variant="outline" className="font-mono">
                             {visibilityLabel(activeRegistry.visibility)}
                           </Badge>
+                          {activeRegistry.writes_paused && (
+                            <Badge variant="secondary">Writes paused</Badge>
+                          )}
                         </div>
                         {activeRegistry.description && (
                           <p className="mt-1 mb-0 text-xs text-muted-foreground wrap-anywhere">
@@ -767,7 +771,7 @@ export function OrganizationPackages({
                       image={route.image}
                       reference={route.ref ?? "latest"}
                       csrf={csrf}
-                      owner={owner}
+                      canWrite={canWrite}
                       initialSubtab={route.subtab}
                       onBack={() =>
                         go({
@@ -818,7 +822,7 @@ export function OrganizationPackages({
                     packageName={route.pkg}
                     selectedVersion={route.ver}
                     csrf={csrf}
-                    owner={owner}
+                    canWrite={canWrite}
                     initialSubtab={route.subtab}
                     onBack={() =>
                       go({
@@ -851,7 +855,7 @@ export function OrganizationPackages({
                     key={activeRegistry.id}
                     organization={organization}
                     registry={activeRegistry}
-                    owner={owner}
+                    canWrite={canWrite}
                     csrf={csrf}
                     onSelectPackage={(pkg, ver) =>
                       go({

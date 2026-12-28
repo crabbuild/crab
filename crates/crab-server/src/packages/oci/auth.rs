@@ -67,7 +67,7 @@ pub(crate) struct AuthorizedOci {
 pub(crate) enum PublishGrant {
     Anonymous,
     Registry,
-    Personal(Uuid),
+    Personal(Uuid, OciAction),
     Owner(Principal),
 }
 
@@ -94,7 +94,7 @@ impl PublishGrant {
         result.map_err(PackageError::Cell)
     }
 
-    async fn recheck(
+    pub(in crate::packages) async fn recheck(
         &self,
         server: &Server,
         registry: &RegistryRecord,
@@ -105,10 +105,14 @@ impl PublishGrant {
             // The registry Cell checks this grant atomically with publication.
             Self::Registry => Ok(()),
             Self::Owner(principal) => {
+                // Organization membership can outlive the session that started the upload.
+                if !principal.is_admitted(server).await {
+                    return Err(denied);
+                }
                 authorize_owner_management(server, principal, &registry.owner, true).await?;
                 Ok(())
             }
-            Self::Personal(id) => {
+            Self::Personal(id, action) => {
                 let auth = server.auth.as_ref().ok_or(PackageError::Unavailable)?;
                 let Some(principal) = auth
                     .personal_token_grant(*id)
@@ -117,7 +121,7 @@ impl PublishGrant {
                 else {
                     return Err(denied);
                 };
-                let allowed = pat_allowed_actions(server, &principal, registry, &[OciAction::Push])
+                let allowed = pat_allowed_actions(server, &principal, registry, &[*action])
                     .await
                     .map_err(|_| PackageError::Unavailable)?;
                 if allowed.is_empty() {
@@ -454,6 +458,19 @@ pub(crate) async fn authorize_repo(
     repo: &OciRepoName,
     action: OciAction,
 ) -> Result<AuthorizedOci, OciError> {
+    let auth = verify_access(server, headers, repo, action).await?;
+    if action != OciAction::Pull && auth.registry.writes_paused {
+        return Err(OciError::denied("registry content writes are paused"));
+    }
+    Ok(auth)
+}
+
+async fn verify_access(
+    server: &Server,
+    headers: &HeaderMap,
+    repo: &OciRepoName,
+    action: OciAction,
+) -> Result<AuthorizedOci, OciError> {
     let scope_actions = match action {
         OciAction::Pull => "pull",
         OciAction::Push => "pull,push",
@@ -565,9 +582,9 @@ pub(crate) async fn authorize_repo(
         return Ok(AuthorizedOci {
             registry,
             actor: claims.sub,
-            grant: claims
-                .pat_id
-                .map_or(PublishGrant::Registry, PublishGrant::Personal),
+            grant: claims.pat_id.map_or(PublishGrant::Registry, |id| {
+                PublishGrant::Personal(id, action)
+            }),
         });
     }
 
@@ -625,7 +642,7 @@ pub(crate) async fn authorize_repo(
             Ok(AuthorizedOci {
                 registry,
                 actor,
-                grant: PublishGrant::Personal(pat.grant_identity().0),
+                grant: PublishGrant::Personal(pat.grant_identity().0, action),
             })
         }
         BasicCred::Invalid => Err(OciError::unauthorized(Some(bearer_challenge(

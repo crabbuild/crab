@@ -15,6 +15,7 @@ CREATE TABLE registry_metadata (
     visibility TEXT NOT NULL CHECK (visibility IN ('private', 'internal', 'public')),
     storage_generation INTEGER NOT NULL DEFAULT 1 CHECK (storage_generation >= 1),
     policy_revision INTEGER NOT NULL DEFAULT 1 CHECK (policy_revision >= 1),
+    writes_paused INTEGER NOT NULL DEFAULT 0 CHECK (writes_paused IN (0, 1)),
     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms)

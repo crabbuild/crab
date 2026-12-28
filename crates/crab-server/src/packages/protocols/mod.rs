@@ -51,7 +51,7 @@ use crate::{
     huggingface::WriteRefusal,
     packages::{
         PackageError, cell_identity, cells,
-        oci::auth::{PublishGrant, owner_role},
+        oci::auth::{OciAction, PublishGrant, owner_role},
         package_storage, parse_token_secret, registry_for_route, resolve_registry,
         verify_registry_token,
     },
@@ -230,7 +230,7 @@ impl From<PackageError> for ProtocolError {
             PackageError::NotFound => Self::not_found("package registry or artifact not found"),
             PackageError::Conflict(msg) => Self::conflict(msg),
             PackageError::Cell(crate::cells::Error::AccessDenied) => {
-                Self::forbidden("registry write access was revoked")
+                Self::forbidden("registry write access denied")
             }
             PackageError::Unavailable | PackageError::Cell(_) | PackageError::Storage(_) => {
                 Self::unavailable("package registry service temporarily unavailable")
@@ -273,6 +273,31 @@ impl IntoResponse for ProtocolError {
 }
 
 pub(crate) async fn authorize_protocol(
+    server: &Server,
+    headers: &HeaderMap,
+    owner: &str,
+    registry_slug: &str,
+    expected_ecosystem: &str,
+    action: ProtocolAction,
+) -> Result<AuthorizedProtocol, ProtocolError> {
+    let auth = verify_access(
+        server,
+        headers,
+        owner,
+        registry_slug,
+        expected_ecosystem,
+        action,
+    )
+    .await?;
+    if action != ProtocolAction::Read && auth.registry.writes_paused {
+        return Err(ProtocolError::forbidden(
+            "registry content writes are paused",
+        ));
+    }
+    Ok(auth)
+}
+
+async fn verify_access(
     server: &Server,
     headers: &HeaderMap,
     owner: &str,
@@ -367,7 +392,14 @@ pub(crate) async fn authorize_protocol(
         .personal_token()
         .ok_or_else(|| ProtocolError::unauthorized("invalid package credential"))?;
     Ok(AuthorizedProtocol {
-        grant: PublishGrant::Personal(pat.grant_identity().0),
+        grant: PublishGrant::Personal(
+            pat.grant_identity().0,
+            match action {
+                ProtocolAction::Read => OciAction::Pull,
+                ProtocolAction::Write => OciAction::Push,
+                ProtocolAction::Delete => OciAction::Delete,
+            },
+        ),
         registry,
         actor: format!("{}:{}", identity.issuer, identity.subject),
     })

@@ -118,6 +118,7 @@ export function RegistrySettings({
   const [policyError, setPolicyError] = useState<string>();
   const [policySaved, setPolicySaved] = useState(false);
 
+  const [paused, setPaused] = useState(registry.writes_paused);
   const [confirmRetire, setConfirmRetire] = useState(false);
   const [retireError, setRetireError] = useState<string>();
   const [retireBusy, setRetireBusy] = useState(false);
@@ -126,6 +127,7 @@ export function RegistrySettings({
     setDisplayName(registry.display_name);
     setDescription(registry.description);
     setVisibility(registry.visibility);
+    setPaused(registry.writes_paused);
     setPolicySaved(false);
     setPolicyError(undefined);
     setCreatedSecret(null);
@@ -135,6 +137,7 @@ export function RegistrySettings({
     registry.display_name,
     registry.description,
     registry.visibility,
+    registry.writes_paused,
   ]);
 
   const host = registryHostFromLocation();
@@ -217,6 +220,7 @@ export function RegistrySettings({
           display_name: displayName.trim() || registry.slug,
           description: description.trim(),
           visibility,
+          writes_paused: paused,
         },
       );
       setPolicySaved(true);
@@ -610,6 +614,27 @@ export function RegistrySettings({
                       disabled={!owner || policyBusy}
                     />
                   </div>
+                </div>
+
+                <div className="grid gap-1.5">
+                  <Label>
+                    <input
+                      type="checkbox"
+                      checked={paused}
+                      disabled={!owner || policyBusy}
+                      onChange={(event) => setPaused(event.target.checked)}
+                      aria-describedby="pkg-pause-detail"
+                    />
+                    Pause content writes
+                  </Label>
+                  <p
+                    id="pkg-pause-detail"
+                    className="m-0 text-xs text-muted-foreground"
+                  >
+                    Blocks uploads, tag changes, deletions, restores and
+                    retention until you resume. Downloads and access management
+                    stay available.
+                  </p>
                 </div>
 
                 <div className="grid gap-2 sm:grid-cols-3">

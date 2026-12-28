@@ -189,6 +189,7 @@ async fn handle_upload_initiate(
                 .await
                 .is_ok()
         {
+            auth.grant.recheck(server, &auth.registry).await?;
             let cells = cells(server)?;
             let outcome = cells
                 .command::<MountBlob>(

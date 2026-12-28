@@ -1170,6 +1170,179 @@ async fn revoked_upload_is_rejected_after_staging_and_cannot_publish() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pausing_during_staging_blocks_commit_and_retention_until_resume() {
+    let mut server = fixture().await;
+    let requests = Arc::new(crate::tests::requests::Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
+    Arc::get_mut(&mut server).unwrap().package_storage = Some(
+        crate::packages::PackageStorageRoot::new(store.clone(), "test".into()),
+    );
+    let app = http::router(server.clone());
+    let (reg, secret) = three_generic_versions(&app).await;
+    let rules = json!({ "delete_after_days": 0, "keep_latest": 2 });
+    assert_eq!(save_retention(&app, &reg, rules).await, StatusCode::OK);
+    let revision = reg.policy_revision + 1;
+    let root = format!("/api/package-registries/{}", reg.id);
+    let uri = "/pkg/acme/files/generic/tool/4/tool.bin";
+    let policy = |revision: u64, paused: bool| {
+        manage(
+            &app,
+            "PATCH",
+            &root,
+            Body::from(
+                json!({
+                    "expected_policy_revision": revision, "writes_paused": paused,
+                })
+                .to_string(),
+            ),
+        )
+    };
+    requests.take();
+    requests.hold(".crab/packages/");
+    let pause = async {
+        let path = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            requests.arrival("PUT", ".crab/packages/"),
+        )
+        .await
+        .unwrap();
+        let response = policy(revision, true).await;
+        requests.release();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["writes_paused"], true);
+        path
+    };
+    let (response, path) = tokio::join!(send(&app, "PUT", uri, &secret, "new"), pause);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(matches!(
+        store.head(&object_store::path::Path::from(path)).await,
+        Err(crab_storage::StorageError::NotFound { .. })
+    ));
+    assert_eq!(
+        send(&app, "GET", uri, &secret, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    crate::packages::retention::sweep(&server).await.unwrap();
+    assert_eq!(download_statuses(&app, &secret).await, [StatusCode::OK; 3]);
+    assert_eq!(policy(revision, false).await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        manage(
+            &app,
+            "POST",
+            &format!("{root}/retention/apply"),
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    requests.take();
+    assert_eq!(
+        send(&app, "PUT", uri, &secret, "new").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !requests
+            .take()
+            .iter()
+            .any(|(_, path)| path.contains(".crab/packages/"))
+    );
+    assert_eq!(policy(revision + 1, false).await.status(), StatusCode::OK);
+    assert_eq!(
+        send(&app, "PUT", uri, &secret, "new").await.status(),
+        StatusCode::CREATED
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_personal_token_or_browser_session_during_staging_discards_the_upload() {
+    use crate::tests::http::{Harness, organizations::bootstrap};
+    let requests = Arc::new(crate::tests::requests::Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
+    let h = Harness::with_ci_key_store("registry-revoke", store.clone()).await;
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let (org, _, _) = bootstrap(&h).await;
+    let owner = format!("eng-{}", org.simple());
+    let cookie = h.login().await;
+    let registry = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &cookie,
+            json!({"slug":"files","ecosystem":"generic"}),
+        )
+        .await;
+    assert_eq!(registry.status(), StatusCode::CREATED);
+    let registry: RegistryRecord = registry.json().await.unwrap();
+    let session = h.json("/api/session", &cookie).await;
+    let issued: Value = h
+        .write(
+            reqwest::Method::POST,
+            "/api/personal-access-tokens",
+            &cookie,
+            json!({"name":"publish","scopes":["repo"],"expires_in_days":7,
+            "request_id":Uuid::now_v7(),"expected_sign_in_id":session["sign_in_id"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let pat = &issued["credential"];
+    let uri = format!("{}/pkg/{owner}/files/generic/tool/1/file.bin", h.origin);
+    for browser in [false, true] {
+        requests.take();
+        requests.hold(".crab/packages/");
+        let publish = if browser {
+            h.http.put(format!("{}/api/package-registries/{}/packages/upload?package=tool&version=1&filename=file.bin", h.origin,registry.id))
+                .header(header::ORIGIN,&h.origin)
+                .header(header::COOKIE,&cookie)
+                .header("x-csrf-token",session["csrf"].as_str().unwrap())
+        } else {
+            h.http.put(&uri).bearer_auth(pat["token"].as_str().unwrap())
+        }.body("payload").send();
+        let revoke = async {
+            let path = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                requests.arrival("PUT", ".crab/packages/"),
+            )
+            .await
+            .unwrap();
+            let revoked = if browser {
+                h.write(reqwest::Method::POST, "/auth/logout", &cookie, json!({}))
+                    .await
+            } else {
+                let id = pat["id"].as_str().unwrap();
+                h.write(
+                    reqwest::Method::DELETE,
+                    &format!("/api/personal-access-tokens/{id}"),
+                    &cookie,
+                    json!({}),
+                )
+                .await
+            };
+            requests.release();
+            assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+            path
+        };
+        let (response, path) = tokio::join!(publish, revoke);
+        assert_eq!(
+            response.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "browser={browser}"
+        );
+        assert!(matches!(
+            store.head(&object_store::path::Path::from(path)).await,
+            Err(crab_storage::StorageError::NotFound { .. })
+        ));
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn npm_deprecate_marks_and_clears_versions() {
     let server = fixture().await;
     let app = http::router(Arc::clone(&server));

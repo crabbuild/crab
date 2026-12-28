@@ -99,6 +99,7 @@ impl Mutation for InspectStateIndex {
                     "DROP INDEX registry_tokens_by_creation;
                     DROP INDEX pkg_versions_deleted;
                     DROP INDEX oci_manifests_deleted;
+                    ALTER TABLE registry_metadata DROP COLUMN writes_paused;
                     DROP TABLE pkg_restores;",
                 )?;
                 Vec::new()

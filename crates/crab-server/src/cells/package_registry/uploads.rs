@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::{
     CLASS, advance,
     blobs::{BlobRecord, BlobStorageKind, upsert_registry_blob},
-    now_u64, opt_text, record_event, req_text, req_u64, req_uuid, require_active_metadata,
+    now_u64, opt_text, record_event, req_text, req_u64, req_uuid, require_writable_metadata,
 };
 use crate::cells::{
     Error, Result,
@@ -92,7 +92,7 @@ impl Mutation for StartUpload {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let metadata = require_active_metadata(context)?;
+        let metadata = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         if input.upload_id.is_nil() || input.image.is_empty() {
             return Err(Error::Invalid("invalid upload initiation input"));
@@ -189,7 +189,7 @@ impl Read for GetUpload {
     type Output = Option<UploadRecord>;
 
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
-        let _ = require_active_metadata(context)?;
+        let _ = super::require_active_metadata(context)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(None);
         };
@@ -232,7 +232,7 @@ impl Mutation for AppendUploadPart {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(AppendPartOutcome::NotFound));
         };
@@ -335,7 +335,7 @@ impl Mutation for CompleteUpload {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let metadata = require_active_metadata(context)?;
+        let metadata = require_writable_metadata(context)?;
         super::tokens::require_writer(context, &input.actor)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(CompleteUploadOutcome::NotFound));
@@ -443,7 +443,7 @@ impl Mutation for CancelUpload {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let _ = require_active_metadata(context)?;
+        let _ = require_writable_metadata(context)?;
         let Some(upload) = load_upload(context, input.upload_id)? else {
             return Ok(MutationResult::Rejected(CancelUploadOutcome::NotFound));
         };

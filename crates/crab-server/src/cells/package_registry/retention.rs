@@ -187,6 +187,24 @@ pub(crate) struct RetentionPreview {
     pub truncated: bool,
 }
 
+/// Checks for work without assembling a full preview or opening a write transaction.
+pub(crate) struct RetentionDue;
+
+impl Read for RetentionDue {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 64;
+    type Input = ();
+    type Output = bool;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<bool> {
+        let metadata = require_active_metadata(context)?;
+        let Some(policy) = metadata.retention.filter(|_| !metadata.writes_paused) else {
+            return Ok(false);
+        };
+        Ok(!candidates(context, &metadata.ecosystem, policy, 1)?.is_empty())
+    }
+}
+
 /// What a set of rules would remove now, without removing it.
 pub(crate) struct PreviewRetention;
 
@@ -200,7 +218,7 @@ impl Read for PreviewRetention {
         let metadata = require_active_metadata(context)?;
         let policy = match input.policy {
             Some(policy) => Some(policy.validate()?),
-            None => load_policy(context)?,
+            None => metadata.retention,
         };
         let mut counted: Vec<RetentionCandidate> = match policy {
             Some(policy) => candidates(context, &metadata.ecosystem, policy, MAX_COUNTED + 1)?
@@ -253,8 +271,8 @@ impl Mutation for ApplyRetention {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let metadata = require_active_metadata(context)?;
-        let Some(policy) = load_policy(context)? else {
+        let metadata = super::require_writable_metadata(context)?;
+        let Some(policy) = metadata.retention else {
             return Ok(MutationResult::Success(RetentionApplied {
                 removed: 0,
                 more: false,

@@ -210,6 +210,11 @@ impl IntoResponse for ApiPkgError {
                 "Package registry or resource not found".into(),
             ),
             PackageError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", (*msg).into()),
+            PackageError::Cell(crate::cells::Error::AccessDenied) => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Registry write access denied".into(),
+            ),
             PackageError::Unavailable | PackageError::Cell(_) | PackageError::Storage(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -479,6 +484,7 @@ struct UpdateRegistryRequest {
     description: Option<String>,
     #[serde(default)]
     visibility: Option<RegistryVisibility>,
+    writes_paused: Option<bool>,
 }
 
 async fn update_registry_handler(
@@ -499,6 +505,7 @@ async fn update_registry_handler(
             display_name: input.display_name,
             description: input.description,
             visibility: input.visibility,
+            writes_paused: input.writes_paused,
             actor,
         },
     )
@@ -1967,6 +1974,9 @@ async fn upload_package_asset_handler(
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    if record.writes_paused {
+        return Err(PackageError::Conflict("registry content writes are paused").into());
+    }
     // Other ecosystems need their native parser and publication invariants.
     match record.ecosystem.as_str() {
         crate::packages::ECOSYSTEM_GENERIC => {}

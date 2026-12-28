@@ -13,8 +13,8 @@ use crate::{
             PolicyUpdateOutcome, RegistryRecord,
             retention::{
                 ApplyRetention, ApplyRetentionInput, PreviewRetention, PreviewRetentionInput,
-                RetentionApplied, RetentionPolicy, RetentionPreview, SetRetentionPolicy,
-                SetRetentionPolicyInput,
+                RetentionApplied, RetentionDue, RetentionPolicy, RetentionPreview,
+                SetRetentionPolicy, SetRetentionPolicyInput,
             },
         },
         package_registry_catalog::{ClaimDueRetention, NextRetentionDue, ScheduleRetention},
@@ -208,16 +208,8 @@ pub(crate) async fn sweep(server: &Server) -> Result<Duration, PackageError> {
 }
 
 async fn apply_due(server: &Server, registry_id: Uuid) -> Result<(), PackageError> {
-    // Preview first: it reads, so a registry with nothing due costs no write.
-    let preview = match cells(server)?
-        .query::<PreviewRetention>(
-            Address::PackageRegistry(registry_id),
-            None,
-            PreviewRetentionInput {
-                policy: None,
-                limit: 0,
-            },
-        )
+    let due = match cells(server)?
+        .query::<RetentionDue>(Address::PackageRegistry(registry_id), None, ())
         .await
     {
         Ok(observed) => observed.output,
@@ -225,8 +217,12 @@ async fn apply_due(server: &Server, registry_id: Uuid) -> Result<(), PackageErro
         Err(CellError::NotInitialized) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if preview.total == 0 {
+    if !due {
         return Ok(());
     }
-    apply(server, registry_id, SWEEP_ACTOR).await.map(drop)
+    match apply(server, registry_id, SWEEP_ACTOR).await {
+        // An owner can pause content writes after the read.
+        Err(PackageError::Cell(CellError::AccessDenied)) => Ok(()),
+        result => result.map(drop),
+    }
 }
