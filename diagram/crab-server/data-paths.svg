@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" role="img" aria-labelledby="title description">
   <title id="title">crab-server write, indexing and read paths</title>
-  <desc id="description">A Git push enters Git receive, which admits it and publishes through crab-write to object storage. Separately, a background browse worker reads a verified snapshot from storage, projects it into the repository Cell, and promotes the projection only if the source still matches. Browser reads go to the browse API, which reads the Cell projection after checking current ref visibility and reads Git data through the verified Git reader. A missing or stale projection returns HTTP 202, and a corrupt one returns HTTP 503 and schedules repair.</desc>
+  <desc id="description">A Git push enters Git receive, which admits it and publishes through crab-write to object storage. Separately, a background browse worker reads a verified snapshot from storage, publishes its browse indexes there, and copies its refs into the repository Cell. It promotes the refs only if the source still matches. Browser reads go to the repository API, which checks current ref visibility and reads Git data and browse indexes through the verified Git reader. Filters on pull request heads use the refs in the Cell. A missing or stale index returns HTTP 202, and a corrupt one returns HTTP 503 and schedules repair.</desc>
   <defs>
     <style>
       text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -42,11 +42,12 @@
   <text x="845" y="139" class="edge">publish refs and objects</text>
 
   <!-- background row -->
-  <path d="M1005 287 H942" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
-  <text x="973" y="279" class="edge">verified</text>
-  <text x="973" y="304" class="edge">snapshot</text>
+  <path d="M1005 275 H942" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <text x="973" y="267" class="edge">snapshot</text>
+  <path d="M940 300 H1003" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+  <text x="973" y="317" class="edge">indexes</text>
   <path d="M740 287 H702" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
-  <text x="721" y="279" class="edge">project</text>
+  <text x="721" y="279" class="edge">refs</text>
 
   <!-- read row -->
   <path d="M220 392 H258" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
@@ -54,7 +55,7 @@
   <path d="M700 392 H1003" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
   <text x="845" y="384" class="edge">bounded, verified range reads</text>
   <path d="M400 360 V287 H498" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
-  <text x="449" y="279" class="edge">projection</text>
+  <text x="449" y="279" class="edge">PR filters</text>
 
   <!-- write row boxes -->
   <rect x="40" y="115" width="180" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
@@ -72,11 +73,11 @@
   <!-- background row boxes -->
   <rect x="500" y="255" width="200" height="65" rx="10" fill="#175045" stroke="#34d399"/>
   <text x="600" y="282" class="name">Repository Cell</text>
-  <text x="600" y="303" class="detail">browse projection</text>
+  <text x="600" y="303" class="detail">refs of the indexed source</text>
 
   <rect x="740" y="255" width="200" height="65" rx="10" fill="#175045" stroke="#34d399"/>
   <text x="840" y="282" class="name">Browse worker</text>
-  <text x="840" y="303" class="detail">promote if source matches</text>
+  <text x="840" y="303" class="detail">builds the browse indexes</text>
 
   <!-- read row boxes -->
   <rect x="40" y="360" width="180" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
@@ -84,19 +85,20 @@
   <text x="130" y="408" class="detail">files · history · blame</text>
 
   <rect x="260" y="360" width="200" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
-  <text x="360" y="387" class="name">Browse API</text>
+  <text x="360" y="387" class="name">Repository API</text>
   <text x="360" y="408" class="detail">checks ref visibility</text>
 
   <rect x="500" y="360" width="200" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
   <text x="600" y="387" class="name">Verified Git reader</text>
-  <text x="600" y="408" class="detail">trees · blobs · ranges</text>
+  <text x="600" y="408" class="detail">trees · blobs · browse indexes</text>
 
   <!-- storage -->
   <rect x="1005" y="115" width="160" height="310" rx="11" fill="#312448" stroke="#a78bfa"/>
   <text x="1085" y="250" class="name">Object storage</text>
   <text x="1085" y="274" class="detail">Git packs · refs</text>
-  <text x="1085" y="294" class="detail">Cell state</text>
+  <text x="1085" y="294" class="detail">browse indexes</text>
+  <text x="1085" y="314" class="detail">Cell state</text>
 
-  <text x="34" y="462" class="note">Projection missing or stale: HTTP 202 with retry guidance. Projection corrupt: HTTP 503 and a scheduled repair.</text>
+  <text x="34" y="462" class="note">Index missing or stale: HTTP 202 with retry guidance. Index corrupt: HTTP 503 and a scheduled repair.</text>
   <text x="34" y="482" class="note">Native Git and mutation checks never load the optional browse index.</text>
 </svg>

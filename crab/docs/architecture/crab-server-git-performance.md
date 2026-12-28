@@ -31,7 +31,6 @@ loads optional browse indexes, which native Git deliberately avoids.
 ```text
 UI, hosted CLI, Git → ingress and grants → repository owner
   ├─ Read → pin or reuse view
-  │    ├─ Matching attribution → Repository Cell
   │    └─ Verified reader → cache miss or fresh refs → storage
   └─ Write → receive and validate
        ├─ Branch or tag push → append to the Cell log → reply
@@ -39,7 +38,7 @@ UI, hosted CLI, Git → ingress and grants → repository owner
        └─ Other publication → stage in storage → decide in Cell → materialize refs
                               under owner epoch
 
-Storage → background indexer → promote verified epoch in Cell
+Storage → background indexer → browse indexes in storage, refs in Cell
 Direct Crab remote → separate storage prefix
 ```
 
@@ -79,7 +78,7 @@ Direct Crab remote → separate storage prefix
 | --- | --- | --- |
 | Browser refs | Returns generation, pack count, HEAD, unborn state, targets and peeled tags from the opened repository | Reuse the pinned reader. A ref-only replacement must still supply accurate pack count and generation |
 | Directory | [The UI](../../../packages/ui/src/features/repository/browse.tsx) requests 100 entries. [The handler](../../../crates/crab-server/src/api/query.rs) calls `list_directory_content` once and reuses per-OID metadata | Compare cold reads on publications with and without exact locator size proofs |
-| Last change per entry | The UI requests attribution after the tree. The handler lists the page again. It uses the matching Cell projection, canonical path state, or the verified early root page. Pending work can return 202 | Reuse the directory page. Include ready attribution opportunistically only if first paint stays independent of indexing |
+| Last change per entry | The UI requests attribution after the tree. The handler lists the page again. It uses the path-state index or the verified early root page. Pending work can return 202 | Reuse the directory page. Include ready attribution opportunistically only if first paint stays independent of indexing |
 | Preview and raw blob | [ETags and ranges](../../../crates/crab-server/src/api/revalidation.rs) follow authorized path resolution. Preview omits Git bodies above 1 MiB. Raw Git bytes may be a pointer | Share verified metadata. Preserve separate representation validators. A cold range can require full Git object verification |
 | Log, path history, blame, comparison, PRs | Graph and path-state indexes accelerate supported queries. Blame shares producers. Comparisons can require two authorized repositories | Measure history without indexes and repeated base/head comparisons separately. Recheck both grants and tips |
 | Find file, code search | Filename search recursively lists the pinned tree before ranking. [Code search](../../../crates/crab-server/src/repository/code_index/mod.rs) has a separate default-tree index | Test a bounded path index for repeated filename searches. Verify completeness for symlinks, gitlinks and raw paths before reuse |
@@ -102,7 +101,7 @@ Direct Crab remote → separate storage prefix
   HTTP sends sideband data, flush and EOF. Time to first pack byte can include
   source download and repacking even though delivery streams.
 - **Push.** [Receive](../../../crates/crab-server/src/git/receive/mod.rs)
-  stages bounded input on disk. Pushes of up to eight branches and tags commit
+  stages bounded input on disk. Pushes of up to 256 branches and tags commit
   in the [Cell log](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell)
   and reach storage after the reply. The rest of this item describes every
   other publication. [Publication](../../../crates/crab-server/src/git/receive/publish.rs)
@@ -124,7 +123,7 @@ Direct Crab remote → separate storage prefix
 
 | Location | Existing responsibility | Proposed scope |
 | --- | --- | --- |
-| Repository Cell | Durable publication decisions, recovery and collaboration. Accepted pushes, with leaves up to 1 MiB, until storage has them. Each [browse epoch](../../../crates/crab-server/docs/browse-projection.md) has its own refs and shares immutable layers of commit summaries and attribution state | Keep derived data small and rebuildable. Consider a bounded default-branch directory projection only if measured restart or takeover cost justifies new Cell writes |
+| Repository Cell | Durable publication decisions, recovery and collaboration. Accepted pushes, with leaves up to 1 MiB, until storage has them. Each [browse epoch](../../../crates/crab-server/docs/browse-projection.md) holds the refs of one indexed source | Keep derived data small and rebuildable. Consider a bounded default-branch directory projection only if measured restart or takeover cost justifies new Cell writes |
 | Owner process | Shared [Git runtime](../../../crates/crab-remote-git/src/runtime/mod.rs) caches verified objects, parsed commits, tags, trees and blob metadata, pack indexes, 4 KiB windows, blame and exact misses. [Storage root](../../../crates/crab-server/src/storage_root.rs) separately retains up to 64 MiB of verified read units | Measure reuse across directory pages. Share concurrent fills. Bound retained bytes globally with fair per-repository admission |
 | Owner disk | Staging and optional LFS cache | Admit repeatedly used verified pack ranges or source packs only after measuring memory misses. Reserve receive space first. Eviction and owner loss must be harmless |
 | Object store and optional CDN | Origin holds Git data and visibility records. The CDN can serve eligible immutable bytes | Reuse existing generated-pack storage for eligible repeated clones. Keep larger packs and all file content outside replicated Cell transactions |
@@ -297,7 +296,7 @@ Both isolate storage work below HTTP. Neither measures fleet throughput.
 | --- | --- |
 | Can a warm ref view miss an activation? | [Ref capture tests](../../../crates/crab-metadata/src/capsule_protocol/store_ref_capture_checkpoint_cache_tests.rs) cover fresh activations, changes of physical target, restore and weak provider identities. [Read tests](../../../crates/crab-read/src/capsule_protocol/tests.rs) distinguish selected and full captures |
 | Does a hot blob still incur pack reads? | [Remote Git fixtures](../../../crates/crab-remote-git/tests/remote_repository.rs) count pack GETs for 16 concurrent readers and a repeat read. They also check cache corruption, exact pack reuse, cancellation and caller budgets |
-| What if a push or an index publication races a cached read? | [Repository tests](../../../crates/crab-server/src/repository/tests/mod.rs) change refs with a stable root ETag. [Projection probes](../../../crates/crab-server/src/repository/projection_probes_tests.rs) change indexes at the same Git state |
+| What if a push or an index publication races a cached read? | [Repository tests](../../../crates/crab-server/src/repository/tests/mod.rs) change refs with a stable root ETag. [Projection probes](../../../crates/crab-server/src/repository/projection_tests.rs) change indexes at the same Git state |
 | Can clones reject pushes? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) push while every transfer slot is taken |
 | Can another replica use all projection slots? | [Admission tests](../../../crates/crab-server/src/transfer_admission_tests.rs) check independent instances against the same slot inventory and release |
 | Can a retry publish twice? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) replay wire requests and recover confirmed publication from a receipt |

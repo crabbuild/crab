@@ -124,7 +124,7 @@ crab-server --config /etc/crab/server.toml cells status --owner team --name proj
 ```
 
 Watch request errors and latency, transfer/admission rejections, catalog refresh
-failures, staging pressure, and Git projection freshness. Native samples include
+failures, staging pressure, and failed Git projection builds. Native samples include
 `crab_cellar_pending_events`, `crab_cellar_retired_events_total`,
 `crab_cellar_rss_bytes`, and `crab_cellar_open_file_descriptors`.
 

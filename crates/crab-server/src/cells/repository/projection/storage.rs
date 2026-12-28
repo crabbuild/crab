@@ -109,24 +109,6 @@ pub(super) fn result_text(row: &[SqlValue], column: usize) -> crate::cells::Resu
     }
 }
 
-pub(super) fn result_i64(row: &[SqlValue], column: usize) -> crate::cells::Result<i64> {
-    match row.get(column) {
-        Some(SqlValue::Integer(value)) => Ok(*value),
-        _ => Err(crate::cells::Error::Invalid(
-            "projection query returned invalid integer",
-        )),
-    }
-}
-
-pub(super) fn blob(row: &[SqlValue], column: usize) -> crate::cells::Result<Vec<u8>> {
-    match row.get(column) {
-        Some(SqlValue::Blob(value)) => Ok(value.clone()),
-        _ => Err(crate::cells::Error::Invalid(
-            "projection query returned invalid blob",
-        )),
-    }
-}
-
 pub(super) fn optional_u64(row: &[SqlValue], column: usize) -> crate::cells::Result<Option<u64>> {
     match row.get(column) {
         Some(SqlValue::Null) => Ok(None),

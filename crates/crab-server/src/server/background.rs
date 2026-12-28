@@ -388,7 +388,6 @@ async fn poll_projection(
             crate::metrics::ProjectionProbeResult::Changed,
             probe_started.elapsed(),
         );
-        server.metrics.update_projection_state(false, 0, 0.0, 0);
         state.source_token = source.source_token.clone();
         state.changed_at = now;
         state.next_attempt = now;

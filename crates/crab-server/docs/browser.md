@@ -2,16 +2,18 @@
 
 | What you see | Where to look |
 | --- | --- |
-| A tree is still loading | [Browse indexing](#browse-indexing) and [projection layers](browse-projection.md) |
+| A tree is still loading | [Browse indexing](#browse-indexing) |
 | A file looks different across revisions | [Navigation](#browser-navigation) and [file previews](repository-apis.md#asset-previews) |
 | A table or dataset | [SQL workbench](#iceberg-sql-workbench) or [Data Studio](#data-studio) |
 | A saved repository | [Stars](#repository-stars) |
 
 ## Browse indexing
 
-Indexing runs in the background, independently of native Git receive.
-Canonical attribution can work without a Cell projection. A configured
-Cell promotes a projection only if the entire captured identity still matches.
+Indexing runs in the background, independently of native Git receive. It
+publishes a commit graph and a path-state index to object storage. Directory
+pages read the last commit of each path from there. The repository Cell keeps
+only the [refs of the indexed source](browse-projection.md), for pull request
+filters.
 
 ```text
 Tree request
@@ -71,17 +73,11 @@ Unchanged browse and background probes share the root/ref/index change probe.
 Immutable descriptors are verified on identity changes and at the existing
 hourly scrub boundary; explicit repair invalidates the cached proof.
 
-One worker per repository retains completion only for the exact verified source, so idle
-polling does not reimport the same Cell epoch. Tree APIs use the verified remote
-reader; reconciliation imports only consumed ref, summary and attribution rows.
-It streams authenticated path-state pages into provisional Cell epochs without
-rereading raw Git commits.
-
-Epochs share the path-state layers they have in
-common, so a push imports only its new layers; see
-[Git browse projection, format 2](browse-projection.md). Retained summaries
-cannot authorize a revision: the foreground reader still checks current ref
-visibility before querying the Cell.
+One worker per repository retains completion only for the exact verified source,
+so idle polling does not build the same indexes again. Trees and attribution use
+the verified remote reader. An index can still name commits that a force push
+removed. That authorizes nothing: the reader checks current ref visibility
+before it consults the index.
 
 The browser and hosted `crab repo read-dir` share the directory reader.
 It resolves the path once, batches missing blob metadata for the selected
@@ -95,12 +91,11 @@ parsed-object limits and is disposable on eviction or owner handoff.
 `crab_git_cache_events_total` reports hits, misses, evictions and shared
 fills by operation and cache class.
 
-New repository Cells use one canonical schema containing only consumed commit
-summaries and attribution data. Only native Cellar application storage is
-supported; no previous-runtime reader or importer is provided.
+Only native Cellar application storage is supported; no previous-runtime reader
+or importer is provided.
 
-Projection reads and ingestion borrow runtime-owned Cells like collaboration
-requests. Cold read completion does not drain the Cell or wait for ingestion.
+Projection reads and builds borrow runtime-owned Cells like collaboration
+requests. Cold read completion does not drain the Cell or wait for a build.
 Cellar owns retained Cells, idle eviction, pressure policy, and node shutdown.
 
 The current unshipped path-state codec interns raw components per layer and

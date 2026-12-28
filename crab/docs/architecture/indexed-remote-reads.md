@@ -350,7 +350,7 @@ Published Rust API versioning remains part of the release gate.
 - `crab-write`: page durability, incremental builders, compaction and checkpoints.
 - `crab-remote-git`: bounded queries, operation admission and explicit cleanup.
 - `crab-remote`: maintenance coordination and state-fenced derived publication.
-- `crab-server`: canonical reads, projection ingestion and readiness behavior.
+- `crab-server`: canonical reads and readiness behavior.
 - CLI push/protected receive/SDK/VFS/fsck/GC: relevant sibling contract consumers.
 
 Every format/read change records caller, callee, sibling, error and lifecycle
@@ -424,16 +424,20 @@ descriptor/page reads admitted by the active operation. Cached metadata never
 retains a finished operation's budget or cancellation token. Entry, depth,
 logical-object and response work remains charged for warm queries. Missing
 required pages are corruption, while absent readiness retains indexing status.
-HTTP Cell projection ingestion uses the streaming maintenance consumer below.
 
-Projection ingestion now has a streaming implementation. Its full
-maintenance scan verifies layer hashes, authenticated pages and physical coverage
+Crab Server later stopped copying attribution into its Cells and answers it from
+these pages alone. See [Git browse
+projection](../../../crates/crab-server/docs/browse-projection.md). The record of
+that copy and its scan follows.
+
+Projection ingestion had a streaming implementation. Its full
+maintenance scan verified layer hashes, authenticated pages and physical coverage
 before EOF, retaining a current-layer dictionary/audit rather than the complete
-index. The importer consumes verified summaries instead of resolving retained
+index. The importer consumed verified summaries instead of resolving retained
 ordinals through foreground Git visibility.
 
 An append-only application migration
-preserves summaries and epoch membership while removing unconsumed commit fields.
+preserved summaries and epoch membership while removing unconsumed commit fields.
 Focused proof: 26 path-state tests, 30 HTTP maintenance tests, 17 projection tests
 and 73 Cell/router/scheduler/release tests pass; three credential-dependent Cell
 tests remain ignored.

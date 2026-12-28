@@ -165,6 +165,10 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<projection::tests::Historical>(context, input)
         }
         #[cfg(test)]
+        projection::tests::Released::ID => {
+            invoke_mutation::<projection::tests::Released>(context, input)
+        }
+        #[cfg(test)]
         projects::tests::Historical::ID => {
             invoke_mutation::<projects::tests::Historical>(context, input)
         }
@@ -943,9 +947,6 @@ pub(in crate::cells) fn dispatch_read(
         <ListReleases as Read>::ID => invoke_read::<ListReleases>(context, input),
         <projection::GetProjectionState as Read>::ID => {
             invoke_read::<projection::GetProjectionState>(context, input)
-        }
-        <projection::GetProjectionAttribution as Read>::ID => {
-            invoke_read::<projection::GetProjectionAttribution>(context, input)
         }
         _ => Err(crate::cells::Error::Invalid("unknown repository operation")),
     }

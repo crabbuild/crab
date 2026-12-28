@@ -26,7 +26,7 @@ pub struct PathStateLayerPages {
 }
 
 #[cfg(feature = "storage")]
-pub use reader::{PathStateItem, PathStateReader, PathStateScan};
+pub use reader::PathStateReader;
 #[cfg(feature = "storage")]
 mod storage;
 
