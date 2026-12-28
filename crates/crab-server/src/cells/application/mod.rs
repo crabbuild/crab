@@ -923,9 +923,7 @@ fn execute_one(context: &mut Transaction<'_>, request: Request, prune: bool) -> 
             Address::Organization(_) => {
                 organization::dispatch_read(context, request.operation, request.input)?
             }
-            Address::Billing => {
-                billing::dispatch_read(context, request.operation, request.input)?
-            }
+            Address::Billing => billing::dispatch_read(context, request.operation, request.input)?,
             Address::Tenant(_) => tenant::dispatch_read(context, request.operation, request.input)?,
             Address::Directory => {
                 directory::dispatch_read(context, request.operation, request.input)?
@@ -1068,10 +1066,10 @@ fn replay(
     // All reservations in a batch share a clock. Sweep once, since a full
     // group inserts fewer receipts than one bounded sweep can retire.
     if prune {
-    context.storage.sql_cursor(
-        &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
-        &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
-    ).map_err(Error::sdk)?;
+        context.storage.sql_cursor(
+            &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
+            &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
+        ).map_err(Error::sdk)?;
     }
     let mut existing = context
         .storage

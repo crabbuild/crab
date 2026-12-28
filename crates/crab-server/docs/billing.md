@@ -944,7 +944,7 @@ cluster's discovery, ingress, real test webhook and on-call route before cutover
 ## Upgrade a pilot ledger
 
 Fresh deployments skip this step. For a pilot with PostgreSQL capture data,
-use the transitional server at revision `6aa0f6a076e` before starting the
+use the transitional server at revision `e957bffe85d` before starting the
 Cellar-only server. Keep its binary and matching configuration with the
 backup. The current server has no PostgreSQL client.
 
@@ -1069,9 +1069,9 @@ group. Callers await the durable reply before submitting a dependent step.
 When several callers wake together, the worker yields to collect both
 egress and upload requests. It stops requesting extra yields at the
 previous completion count or a 40 µs budget. The first yield applies to
-all groups. Scheduler delays can exceed that budget. A small second group
-queued during a direct upload can otherwise incur Cellar 0.4.0's 1 ms
-follow-up wait. The worker still admits two independent groups.
+all groups. Scheduler delays can exceed that budget. The worker can admit
+two independent groups. Yielding briefly lets a second group collect more
+requests before the preceding upload completes.
 
 Each group sweeps expired receipts once. Every member retains its own
 digest, expiry, replay and rollback checks. Egress decisions still sample
