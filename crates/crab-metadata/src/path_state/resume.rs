@@ -169,7 +169,7 @@ impl StoredReads<'_> {
         let graph = CommitGraphView::Materialized(self.graph);
         let records = self
             .pages
-            .records(self.store, graph, &missing, &mut self.work)
+            .records(self.store, graph, &missing, &self.work)
             .await?;
         for (ordinal, record) in missing.into_iter().zip(records) {
             let position = base
@@ -223,7 +223,7 @@ impl StoredReads<'_> {
         let positions = (0..nodes.len()).collect::<Vec<_>>();
         let stored = self
             .pages
-            .nodes(self.store, nodes, &positions, &mut self.work)
+            .nodes(self.store, nodes, &positions, &self.work)
             .await?;
         if layer.names.is_empty() && stored.iter().any(|(_, _, root)| root.is_some()) {
             layer.names = self

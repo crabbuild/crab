@@ -165,6 +165,10 @@ not individual page admission.
 Warm waves avoid cold-read orchestration; existing proof-block read-ahead and
 captured-source boundaries remain unchanged.
 
+A query can need pages of every layer of an index. Path and graph readers look
+into up to eight layers at a time. That sends the same requests as one layer after
+the other, but a cold query waits only for the layers that it cannot read together.
+
 `CommitGraphView` supplies the same positional queries to complete maintenance
 graphs and immutable paged readers. Path-state opening binds the paged descriptor's
 verified positional digest; queried records are checked through batched graph reads.

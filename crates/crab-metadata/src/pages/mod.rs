@@ -17,7 +17,7 @@ mod compression_tests;
 #[cfg(feature = "storage")]
 mod cache;
 #[cfg(feature = "storage")]
-pub(crate) use cache::{PageCache, PageWork, READ_AHEAD_BYTES};
+pub(crate) use cache::{LAYER_READS, PageCache, PageWork, READ_AHEAD_BYTES};
 
 use crate::error::{MetadataError, Result};
 use crate::validation::corrupt_object;

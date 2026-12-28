@@ -10,6 +10,8 @@ mod lookup;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_PAGES: usize = 256;
 pub(crate) const READ_AHEAD_BYTES: u64 = 64 * 1024;
+/// Trees that one query reads at the same time.
+pub(crate) const LAYER_READS: usize = 8;
 
 #[derive(Debug, Default)]
 pub(crate) struct PageCache {

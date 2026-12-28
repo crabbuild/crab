@@ -1,6 +1,7 @@
 use super::super::paged::decode_layer;
 use super::*;
 use object_store::ObjectStoreExt;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -86,6 +87,45 @@ async fn graph_point_queries_preserve_duplicates_without_reading_whole_layers() 
         .await
         .unwrap();
     assert_eq!(observed.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_takes_no_longer_in_a_graph_of_more_layers() {
+    let slow = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let store = Store::new(Arc::clone(&slow) as Arc<dyn object_store::ObjectStore>);
+    let layout = StoreLayout::new(store.clone(), "several-layers".to_owned());
+    let mut graph = None;
+    let mut hashes = Vec::new();
+    for (start, count) in [(0, 10_000), (10_000, 100), (10_100, 1)] {
+        let additions = inputs(start, count);
+        let (index, digest) = ("a".repeat(64), "b".repeat(64));
+        let tips = [oid(start + count - 1)];
+        let write = append_paged_commit_graph(graph, 1, index, digest, &tips, additions)
+            .unwrap()
+            .unwrap();
+        upload_split_commit_graph(&store, &layout, &write)
+            .await
+            .unwrap();
+        graph = Some(open(&store, &layout, &write.descriptor_hash).await);
+        hashes.push(write.descriptor_hash);
+    }
+    assert_eq!(graph.unwrap().descriptor.layers.len(), 3);
+    let request = std::time::Duration::from_millis(100);
+    slow.config_mut(|config| config.wait_get_per_call = request);
+    let time = async |hash: &str| {
+        let maximum = DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES;
+        let cold = CommitGraphReader::load(&store, &layout, hash, maximum)
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        let found = cold.ordinals(&store, &[oid(5_000)]).await.unwrap();
+        assert_eq!(found, [Some(5_000)]);
+        began.elapsed().as_millis() / request.as_millis()
+    };
+    assert_eq!(time(&hashes[2]).await, time(&hashes[0]).await);
 }
 
 #[tokio::test]
