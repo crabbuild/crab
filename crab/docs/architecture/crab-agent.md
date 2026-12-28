@@ -1239,6 +1239,14 @@ The alarm reserves another minute for allocation and observation within
 the session deadline. The worker allows 30 more seconds for retirement
 before giving up on the receipt. Preview deadlines are independent.
 
+**2026-12-28, command timeout.** The offline Linux ARM64 guest trial
+with guest blob `ba73a89e9` ran 28 synthetic cases with one CPU, 512 MiB of memory
+and a 128 MiB runsc root overlay. A one-second limit produced exit 124
+in 1.18 s. With a 90-second limit a 31-second sleep returned its output
+and exit 0 in 31.21 s. Both measurements include guest startup. No trial
+containers remained. This checks the guest timer. The extended signed
+repair trial still needs a dedicated executor.
+
 **2026-12-28, workspace path paging.** At `e480cef7e`, the
 [Develop listing](../../../crates/crab-server/docs/repository-apis.md#inspect-workspace-paths)
 uses the private observation sequence as a cursor. The raw Git boundary
