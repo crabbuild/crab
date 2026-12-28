@@ -15290,9 +15290,21 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
   await report.getByText("Require a quality check").click();
   await report.getByRole("combobox", { name: "Drift schedule" }).click();
   await page.getByRole("option", { name: "Mondays" }).click();
+  await report.getByText("Approved split · 1 file · 2 rows").click();
+  await expect(report.getByText("train.jsonl")).toBeVisible();
+  await report.getByRole("combobox", { name: "Allowed row decrease" }).click();
+  await page.getByRole("option", { name: "5%", exact: true }).click();
   const workflow = page.waitForEvent("download");
   await report.getByText("Download workflow").click();
   const yaml = await readFile(await (await workflow).path(), "utf8");
+  expect(
+    JSON.parse(
+      Buffer.from(
+        yaml.split("python3 -I - '")[1].split("'")[0],
+        "base64",
+      ).toString(),
+    ).shrink,
+  ).toBe(5);
   expect(yaml).toContain("30 5 * * 1");
   expect(yaml).toContain("opened, synchronize, reopened");
   expect(yaml).not.toContain("sensitive");

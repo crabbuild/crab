@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -158,6 +159,36 @@ elif sys.argv[1] == "viewer":
     else:
         raise AssertionError("private conversion was readable anonymously")
 elif sys.argv[1] == "stream":
+    # Run the browser download in a materialized checkout without Hub credentials.
+    yaml = (commit.parent / "dataset-quality.yml").read_text()
+    script = "\n".join(line[10:] for line in yaml.split("run: |\n")[1].splitlines())
+    checkout = commit.parent / "checkout"
+    checkout.mkdir()
+    for path in api.list_repo_files(name, repo_type="dataset", revision=commit.read_text()):
+        if path == "README.md" or path.endswith(".parquet"):
+            source = api.hf_hub_download(name, path, repo_type="dataset", revision=commit.read_text())
+            (checkout / path).parent.mkdir(parents=True, exist_ok=True)
+            (checkout / path).write_bytes(Path(source).read_bytes())
+
+    def check():
+        return subprocess.run(["sh", "-e", "-c", script], cwd=checkout,
+                              env={"PATH": os.environ["PATH"], "GITHUB_SHA": commit.read_text(),
+                                   "HOME": os.environ["HOME"], "HF_HUB_OFFLINE": "1"},
+                              capture_output=True, text=True)
+
+    passed = check()
+    assert passed.returncode == 0, passed.stderr
+    assert json.loads(passed.stdout)["rows"] == 2
+    shard = next(checkout.glob("data/test*.parquet"))
+    extra = shard.with_name("test-extra.parquet")
+    extra.write_bytes(shard.read_bytes())
+    failed = check()
+    assert failed.returncode and "Split membership" in failed.stderr, failed.stderr
+    extra.unlink()
+    from datasets import ClassLabel, Features
+    Dataset.from_dict({"id": [3, 4]}, features=Features({"id": ClassLabel(num_classes=5)})).to_parquet(shard)
+    failed = check()
+    assert failed.returncode and "class labels changed" in failed.stderr, failed.stderr
     # Advance the branch after the browser has used the original conversion.
     old = (commit.parent / "typed").read_text()
     updated = api.upload_file(

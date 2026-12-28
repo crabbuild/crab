@@ -175,7 +175,26 @@ it("runs the exact approved step against candidate files and blocks drift", () =
   const dir = mkdtempSync(join(tmpdir(), "dataset-check-"));
   try {
     const file = "train's ${{ github.sha }}.jsonl";
-    const report = qualityReport(data, "repo", 0);
+    const report = qualityReport(
+      {
+        ...data,
+        rows: 4,
+        columns: [{ ...field, types: { ...field.types, text: 4 } }],
+      },
+      "repo",
+      0,
+    );
+    const manifest = (files: string[]) =>
+      writeFileSync(
+        join(dir, "crab-datasets.json"),
+        JSON.stringify({
+          version: 1,
+          configurations: [
+            { name: "default", splits: [{ name: "train", files }] },
+          ],
+        }),
+      );
+    manifest([file]);
     const run = (rows: unknown[], unique = false) => {
       writeFileSync(
         join(dir, file),
@@ -189,6 +208,8 @@ it("runs the exact approved step against candidate files and blocks drift", () =
         [file],
         "daily",
         25,
+        "manifest",
+        50,
       );
       expect(source).not.toContain(file);
       const script = source.split("run: |\n")[1].replace(/^ {10}/gm, "");
@@ -213,6 +234,13 @@ it("runs the exact approved step against candidate files and blocks drift", () =
     expect(duplicate.status).toBe(1);
     expect(JSON.parse(duplicate.stdout).duplicates).toBe(1);
     expect(duplicate.stdout).not.toContain("private");
+    expect(JSON.parse(run([item]).stdout).drift).toContainEqual([
+      "rows",
+      "decrease",
+      1,
+    ]);
+    manifest([file, "extra.jsonl"]);
+    expect(run([item, item]).stderr).toContain("Split membership");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

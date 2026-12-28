@@ -7,6 +7,8 @@ export function workflow(
   files: string[],
   cadence: string,
   tolerance: number,
+  definition: import("./model").DatasetManifest["definition"],
+  shrink: number,
 ) {
   if (
     !files.length ||
@@ -34,7 +36,12 @@ export function workflow(
       ],
     ]),
   );
+  if (!Number.isInteger(shrink) || shrink < 0 || shrink > 100)
+    throw new Error("Choose a row decrease between 0 and 100%.");
   const policy = {
+    definition,
+    shrink,
+    labels: report.class_names,
     config,
     split,
     commit,
