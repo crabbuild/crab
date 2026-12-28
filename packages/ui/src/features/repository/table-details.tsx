@@ -11,17 +11,28 @@ import {
   Table2Icon,
 } from "lucide-react";
 import { lazy, Suspense, useMemo, useState, type ReactNode } from "react";
-import { Link } from "@/components/navigation/link";
-import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Disclosure } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
 import {
   InputGroup,
   InputGroupInput,
   InputGroupAddon,
 } from "@/components/ui/input-group";
+import { Label } from "@/components/ui/label";
+import {
+  Table,
+  TableHeader,
+  TableRow,
+  TableHead,
+  TableBody,
+  TableCell,
+} from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Link } from "@/components/navigation/link";
+import { Result } from "@/components/request/result";
 import { CopyButton } from "@/features/packages/copy-button";
 import { endpoint, navigate, useRequest, type Refs } from "@/lib/api";
 import type {
@@ -31,6 +42,7 @@ import type {
 } from "@/lib/contracts";
 import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
+import { StorageTrends } from "./table-storage";
 import { TableRows, topLevelColumns, type TableSource } from "./table-rows";
 
 const ServerSQL = lazy(() => import("./table-workbench"));
@@ -304,6 +316,8 @@ function Workspace({
   );
 }
 
+// Keep each panel’s outer div as its only scroll container for sticky
+// headers and tab restoration. The shared Table wrapper uses display: contents.
 function Columns({
   detail,
   schema,
@@ -404,39 +418,36 @@ function Columns({
             <div
               key={`${page}:${term}`}
               data-tab-scroll="schema"
-              className="max-h-[60vh] scroll-pt-9 overflow-auto rounded-lg border max-sm:[&_tr>*]:px-1.5"
+              className="max-h-[60vh] scroll-pt-10 overflow-auto rounded-lg border *:data-[slot=table-container]:contents max-sm:[&_tr>*]:px-1.5"
             >
-              <table
-                aria-label="Table schema"
-                className="w-full text-left text-sm"
-              >
-                <thead className="sticky top-0 z-10 bg-muted text-xs text-muted-foreground">
-                  <tr className="whitespace-nowrap [&_th]:px-3 [&_th]:py-2.5 [&_th]:font-medium">
-                    <th scope="col">
+              <Table aria-label="Table schema" className="text-left">
+                <TableHeader className="sticky top-0 z-10 bg-muted text-xs [&_th]:text-muted-foreground">
+                  <TableRow className="[&_th]:px-3">
+                    <TableHead scope="col">
                       <span className="max-sm:sr-only">Field </span>ID
-                    </th>
-                    <th scope="col">Column</th>
-                    <th scope="col">Type</th>
-                    <th scope="col" className="text-center">
+                    </TableHead>
+                    <TableHead scope="col">Column</TableHead>
+                    <TableHead scope="col">Type</TableHead>
+                    <TableHead scope="col" className="text-center">
                       <span className="max-sm:sr-only">Required</span>
                       <span aria-hidden="true" className="sm:hidden">
                         Req.
                       </span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
+                    </TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody className="[&_tr>*]:align-top">
                   {matches.slice(start, start + size).map((column) => (
-                    <tr
+                    <TableRow
                       key={column.name}
-                      className="group align-top hover:bg-muted focus-within:bg-muted"
+                      className="group hover:bg-muted focus-within:bg-muted"
                     >
-                      <td className="w-px px-3 py-2 text-xs leading-6 tabular-nums text-muted-foreground">
+                      <TableCell className="w-px px-3 py-2 text-xs leading-6 tabular-nums text-muted-foreground">
                         {column.id ?? "—"}
-                      </td>
-                      <th
+                      </TableCell>
+                      <TableHead
                         scope="row"
-                        className="min-w-24 px-3 py-2 font-normal wrap-anywhere sm:min-w-36"
+                        className="min-w-24 px-3 py-2 font-normal whitespace-normal wrap-anywhere sm:min-w-36"
                       >
                         <div className="flex items-center gap-1">
                           {fields && (
@@ -471,13 +482,13 @@ function Columns({
                             {column.doc}
                           </p>
                         )}
-                      </th>
-                      <td className="px-3 py-2 font-mono text-xs leading-6">
+                      </TableHead>
+                      <TableCell className="px-3 py-2 font-mono text-xs leading-6">
                         <span className="sm:rounded sm:bg-secondary sm:px-1.5 sm:py-0.5">
                           {column.type}
                         </span>
-                      </td>
-                      <td className="w-px px-3 py-2 text-center leading-6">
+                      </TableCell>
+                      <TableCell className="w-px px-3 py-2 text-center leading-6">
                         <span className="sr-only">
                           {column.required ? "Yes" : "No"}
                         </span>
@@ -494,11 +505,11 @@ function Columns({
                             —
                           </span>
                         )}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
             </div>
           ) : (
             <p
@@ -532,17 +543,21 @@ function Columns({
               </Button>
             </div>
           )}
-          <details>
-            <summary className="w-fit cursor-pointer text-sm text-muted-foreground hover:text-foreground">
-              <FileJsonIcon className="mr-1 inline size-4" /> Schema JSON
-            </summary>
+          <Disclosure
+            summaryClassName="w-fit text-sm text-muted-foreground hover:text-foreground"
+            summary={
+              <>
+                <FileJsonIcon className="size-4" /> Schema JSON
+              </>
+            }
+          >
             <div className="mt-2 overflow-hidden rounded-md border">
               <div className="flex justify-end border-b bg-muted p-1">
                 <CopyButton label="Copy schema JSON" size="xs" value={json} />
               </div>
               <pre className="max-h-80 overflow-auto p-3 text-xs">{json}</pre>
             </div>
-          </details>
+          </Disclosure>
         </>
       )}
     </section>
@@ -583,38 +598,43 @@ function History({
         No snapshots have been committed.
       </p>
     );
+  const page = offset
+    ? state.data?.commit === commit && state.data.table?.name === detail.name
+      ? state.data.table.snapshots
+      : []
+    : detail.snapshots;
   function rows(items: IcebergSnapshot[]) {
     return (
-      <div className="max-h-[65vh] overflow-auto rounded-lg border">
-        <table
+      <div className="max-h-[65vh] overflow-auto rounded-lg border *:data-[slot=table-container]:contents">
+        <Table
           aria-label="Snapshots"
-          className="w-full text-left text-sm max-lg:block lg:whitespace-nowrap"
+          className="text-left max-lg:block lg:whitespace-nowrap"
         >
-          <thead className="sticky top-0 z-10 bg-muted text-xs text-muted-foreground max-lg:sr-only">
-            <tr>
+          <TableHeader className="sticky top-0 z-10 bg-muted text-xs [&_th]:text-muted-foreground max-lg:sr-only">
+            <TableRow>
               {[
                 "Snapshot ID",
                 "Operation",
                 "Committed",
                 ...historyMetrics.map(([, label]) => label),
               ].map((label) => (
-                <th
+                <TableHead
                   key={label}
                   scope="col"
-                  className="px-3 py-2 font-medium nth-[n+4]:text-right"
+                  className="px-3 nth-[n+4]:text-right"
                 >
                   {label}
-                </th>
+                </TableHead>
               ))}
-            </tr>
-          </thead>
-          <tbody className="divide-y max-lg:block">
+            </TableRow>
+          </TableHeader>
+          <TableBody className="max-lg:block max-lg:[&_tr>*]:h-auto max-lg:[&_tr>*]:p-0 max-lg:[&_tr>*]:whitespace-normal">
             {items.map((item) => (
-              <tr
+              <TableRow
                 className="tabular-nums hover:bg-muted focus-within:bg-muted max-lg:grid max-lg:grid-cols-3 max-lg:items-start max-lg:gap-2 max-lg:p-3 max-sm:gap-y-1"
                 key={item.id}
               >
-                <th
+                <TableHead
                   scope="row"
                   className="col-span-full text-left font-normal lg:px-3 lg:py-3"
                 >
@@ -652,17 +672,17 @@ function History({
                       </Link>
                     )}
                   </div>
-                </th>
-                <td className="wrap-anywhere max-lg:text-xs lg:px-3">
+                </TableHead>
+                <TableCell className="wrap-anywhere max-lg:text-xs lg:px-3">
                   {item.operation}
-                </td>
-                <td className="col-span-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground lg:px-3">
+                </TableCell>
+                <TableCell className="col-span-2 max-lg:text-right max-lg:text-xs max-lg:text-muted-foreground lg:px-3">
                   {new Date(item.timestamp_ms).toLocaleString()}
-                </td>
+                </TableCell>
                 {historyMetrics.map(([key, label]) => {
                   const value = item.totals[key];
                   return (
-                    <td
+                    <TableCell
                       className="wrap-anywhere max-lg:text-xs max-sm:col-span-full max-sm:flex max-sm:justify-between lg:px-3 lg:text-right"
                       key={key}
                       title={value}
@@ -678,13 +698,13 @@ function History({
                         : key === "total-files-size"
                           ? formatBytes(Number(value))
                           : BigInt(value).toLocaleString()}
-                    </td>
+                    </TableCell>
                   );
                 })}
-              </tr>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
     );
   }
@@ -692,6 +712,11 @@ function History({
     <section className="min-w-0 space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="my-0 mr-auto font-semibold">Snapshots</h3>
+        <StorageTrends
+          key={offset}
+          snapshots={page}
+          snapshotLink={snapshotLink}
+        />
         {detail.snapshot_count > size && (
           <>
             <span className="text-xs text-muted-foreground">
@@ -721,11 +746,9 @@ function History({
         rows(detail.snapshots)
       ) : (
         <Result state={state}>
-          {(page) =>
-            page.commit === commit &&
-            page.table?.name === detail.name &&
-            page.table.snapshots.length ? (
-              rows(page.table.snapshots)
+          {() =>
+            page.length ? (
+              rows(page)
             ) : (
               <p role="alert">
                 History does not match this table revision. Reopen the table.
@@ -786,79 +809,83 @@ function SnapshotStats({
       </h3>
       <div
         data-tab-scroll="stats"
-        className="overflow-x-auto rounded-md border"
+        className="overflow-x-auto rounded-md border *:data-[slot=table-container]:contents"
       >
-        <table
+        <Table
           aria-label="Snapshot statistics"
-          className="w-full bg-background text-right text-sm tabular-nums max-sm:text-xs max-sm:[&_tr>*]:px-1.5"
+          className="bg-background text-right tabular-nums max-sm:text-xs max-sm:[&_tr>*]:px-1.5"
         >
-          <thead className="bg-muted text-xs text-muted-foreground [&_th]:font-medium">
-            <tr>
-              <th scope="col" className="sticky left-0 bg-muted p-2 text-left">
+          <TableHeader className="bg-muted text-xs [&_th]:text-muted-foreground">
+            <TableRow>
+              <TableHead
+                scope="col"
+                className="sticky left-0 bg-muted p-2 text-left"
+              >
                 Metric
-              </th>
-              <th className="p-2">{compare ? "Selected" : "Reported total"}</th>
+              </TableHead>
+              <TableHead scope="col" className="text-right">
+                {compare ? "Selected" : "Reported total"}
+              </TableHead>
               {compare && (
                 <>
-                  <th className="p-2">Current</th>
-                  <th className="p-2">
+                  <TableHead scope="col" className="text-right">
+                    Current
+                  </TableHead>
+                  <TableHead scope="col" className="text-right">
                     Change<span className="max-sm:sr-only"> to current</span>
-                  </th>
+                  </TableHead>
                 </>
               )}
-            </tr>
-          </thead>
-          <tbody>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
             {metrics.map(([key, label]) => {
               const a = snapshot.totals[key];
               const b = compare?.totals[key];
               const delta = a && b ? BigInt(b) - BigInt(a) : undefined;
               return (
-                <tr className="border-t" key={key}>
-                  <th
+                <TableRow key={key}>
+                  <TableHead
                     scope="row"
-                    className="sticky left-0 bg-background p-2 text-left font-normal"
+                    className="sticky left-0 bg-background font-normal whitespace-normal"
                   >
                     {label}
-                  </th>
-                  <td className="p-2">
-                    {a ? BigInt(a).toLocaleString() : "—"}
-                  </td>
+                  </TableHead>
+                  <TableCell>{a ? BigInt(a).toLocaleString() : "—"}</TableCell>
                   {compare && (
                     <>
-                      <td className="p-2">
+                      <TableCell>
                         {b ? BigInt(b).toLocaleString() : "—"}
-                      </td>
-                      <td className="p-2">
+                      </TableCell>
+                      <TableCell>
                         {delta !== undefined && delta > 0n ? "+" : ""}
                         {delta?.toLocaleString() ?? "—"}
-                      </td>
+                      </TableCell>
                     </>
                   )}
-                </tr>
+                </TableRow>
               );
             })}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
       {bytes && (
-        <details>
-          <summary className="cursor-pointer py-1 text-sm text-muted-foreground hover:text-foreground">
-            Estimate storage cost
-          </summary>
-
+        <Disclosure
+          summaryClassName="py-1 text-sm text-muted-foreground hover:text-foreground"
+          summary="Estimate storage cost"
+        >
           <div className="mt-2 flex flex-wrap items-center gap-2 text-sm wrap-anywhere">
-            <label className="flex flex-wrap items-center gap-2">
+            <Label className="flex flex-wrap items-center gap-2">
               Storage rate (USD per GiB per month){" "}
-              <input
-                className="w-24 rounded-md border border-input bg-background px-2 py-1"
+              <Input
+                className="w-24"
                 type="number"
                 min="0"
                 step="any"
                 value={rate}
                 onChange={(event) => setRate(event.currentTarget.value)}
               />
-            </label>
+            </Label>
             {estimate !== undefined && Number.isFinite(estimate) && (
               <output>
                 {estimate.toLocaleString("en-US", {
@@ -874,7 +901,7 @@ function SnapshotStats({
             Estimates use the file size reported by this snapshot. Shared files,
             retained history and request charges affect the bill.
           </p>
-        </details>
+        </Disclosure>
       )}
     </section>
   );

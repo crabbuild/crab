@@ -1,14 +1,20 @@
-import { useState } from "react";
+import { Disclosure } from "@/components/ui/collapsible";
+import type { DiffReviewState } from "./model";
+import { lazy, Suspense, useState } from "react";
 import { Result } from "@/components/request/result";
 import { endpoint, useRequest, type Diff, type Repository } from "@/lib/api";
 import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
 
+import { repoHref } from "@/lib/repository-route";
+const SemanticDiff = lazy(() => import("../table-review"));
 export function TableFileDiff({
   repo,
   file,
+  access,
 }: {
   repo: Pick<Repository, "owner" | "name">;
   file: Diff;
+  access?: DiffReviewState["tableAccess"];
 }) {
   const [open, setOpen] = useState(false);
   const match = /^\.iceberg\/((?:[a-z0-9_]+\/)+)([a-z0-9_]+)\.json$/.exec(
@@ -18,17 +24,22 @@ export function TableFileDiff({
   const [, folder, table] = match;
   const namespace = folder.slice(0, -1).replaceAll("/", ".");
   return (
-    <details
+    <Disclosure
       className="border-b px-4 py-3 text-sm"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="Iceberg table changes"
     >
-      <summary className="cursor-pointer font-medium">
-        Iceberg table changes
-      </summary>
       {open && (
-        <Details repo={repo} namespace={namespace} table={table} file={file} />
+        <Details
+          access={access}
+          repo={repo}
+          namespace={namespace}
+          table={table}
+          file={file}
+        />
       )}
-    </details>
+    </Disclosure>
   );
 }
 
@@ -37,11 +48,13 @@ function Details({
   namespace,
   table,
   file,
+  access,
 }: {
   repo: Pick<Repository, "owner" | "name">;
   namespace: string;
   table: string;
   file: Diff;
+  access?: DiffReviewState["tableAccess"];
 }) {
   const before = useRequest<IcebergBrowserView>(
     file.base && file.old
@@ -58,7 +71,58 @@ function Details({
     current: IcebergTableView | null,
   ) =>
     old || current ? (
-      <Comparison old={old} current={current} />
+      <>
+        {old &&
+          current &&
+          file.base &&
+          (old.location === current.location ? (
+            <Suspense fallback={<p role="status">Reading fields…</p>}>
+              <SemanticDiff
+                access={
+                  before.data?.can_compute && after.data?.can_compute
+                    ? access
+                    : undefined
+                }
+                namespace={namespace}
+                name={table}
+                from={file.base}
+                repo={repo}
+                table={namespace + "." + table}
+                commit={file.commit}
+                base={old}
+                current={current}
+                href={repoHref(repo, {
+                  view: "tables",
+                  rev: file.commit,
+                  namespace,
+                  table,
+                  panel: "compare",
+                  from_commit: file.base,
+                  to_commit: file.commit,
+                  rows: "true",
+                })}
+              />
+            </Suspense>
+          ) : (
+            <p role="alert" className="py-3 text-sm font-medium">
+              Table replaced. Review the two definitions independently.
+            </p>
+          ))}
+        {(!old || !current) && (
+          <p className="py-3 font-semibold">
+            {current
+              ? "Table created"
+              : "Table removed · Check downstream readers"}
+          </p>
+        )}
+        <Disclosure
+          className="my-3"
+          summaryClassName="text-xs font-medium"
+          summary="Snapshot IDs and schema JSON"
+        >
+          <Comparison old={old} current={current} />
+        </Disclosure>
+      </>
     ) : (
       <p className="mt-2 text-muted-foreground">
         Table metadata is unavailable.

@@ -84,7 +84,7 @@ impl List<'_> {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Token {
+pub(super) struct Token {
     commit: String,
     after: Option<String>,
     offset: usize,
@@ -128,6 +128,51 @@ fn invalid_token() -> CatalogError {
 }
 
 impl Catalog {
+    pub(super) async fn find_tables(
+        &self,
+        query: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>), CatalogError> {
+        if limit == 0 || query.len() > 4096 || self.reference.starts_with("refs/") {
+            return Err(CatalogError::BadRequest(
+                "Search requires a commit, a positive limit and at most 4096 bytes of text".into(),
+            ));
+        }
+        let query = query.trim().to_ascii_lowercase();
+        let scope = format!(
+            "iceberg/search/v1\0{}\0{}\0{query}",
+            self.repository.id, self.reference
+        );
+        let key = blake3::keyed_hash(&self.server.cursor_key, scope.as_bytes());
+        let token = cursor
+            .map(|value| Token::decode(value, key.as_bytes()))
+            .transpose()?;
+        let offset = token.map_or(0, |token| token.offset);
+        let slot = self
+            .server
+            .iceberg
+            .catalogs
+            .acquire(self.repository.id, &self.reference)?;
+        let mut index = slot.lock().await;
+        // Even a warm search must resolve the pinned commit under current access.
+        let reader = self.read().await?;
+        let result = index.find(&reader, &query, offset, limit).await;
+        drop(index);
+        let (names, next) = reader.finish(result).await?;
+        let next = next
+            .map(|offset| {
+                Token {
+                    commit: self.reference.clone(),
+                    after: None,
+                    offset,
+                }
+                .encode(key.as_bytes())
+            })
+            .transpose()?;
+        Ok((names, next))
+    }
+
     pub(super) async fn list(&self, list: List<'_>, query: Query) -> Result<Value, CatalogError> {
         if query.page_size == Some(0) {
             return Err(CatalogError::BadRequest("pageSize must be positive".into()));
@@ -203,6 +248,25 @@ impl Catalog {
 }
 
 impl Reader {
+    pub(super) async fn catalog_page(
+        &self,
+        parent: Option<&Namespace>,
+        token: Option<&Token>,
+    ) -> Result<(Vec<Item>, Option<Token>), Failure> {
+        let folder = parent.map_or_else(|| tree::ROOT.to_owned(), tree::namespace_folder);
+        let after = token.map(Token::cursor).transpose()?.flatten();
+        let offset = token.map_or(0, |token| token.offset);
+        self.list_items(
+            &List::Children(parent),
+            &folder,
+            after,
+            offset,
+            super::search::PAGE_SIZE,
+            true,
+        )
+        .await
+    }
+
     async fn list_items(
         &self,
         list: &List<'_>,

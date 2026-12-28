@@ -1,4 +1,6 @@
 import {
+  DownloadIcon,
+  HistoryIcon,
   ArrowRightIcon,
   CheckCircle2Icon,
   ChevronDownIcon,
@@ -8,7 +10,6 @@ import {
   GitCompareArrowsIcon,
   ServerIcon,
   LaptopIcon,
-  LoaderCircleIcon,
   SquareIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -18,17 +19,26 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Disclosure } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Popover,
   PopoverTrigger,
   PopoverContent,
 } from "@/components/ui/popover";
-import { endpoint } from "@/lib/api";
+import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
+import { Link } from "@/components/navigation/link";
+import type { IcebergRun } from "@/lib/contracts";
+import { endpoint, useRequest } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import {
+  savedComparison,
+  comparisonHref,
   stages,
   serverComparison,
-  type Progress,
+  type Progress as ComparisonProgress,
   type RowResult,
 } from "./table-diff-server";
 import { useRequestLifetime } from "@/lib/request-lifetime";
@@ -55,10 +65,18 @@ const colors = {
   Modified: "info",
 } as const;
 const icons = { Added: PlusIcon, Removed: MinusIcon, Modified: ArrowRightIcon };
+const savedStates = {
+  completed: { label: "Open result", tone: "success" },
+  running: { label: "Track progress", tone: "info" },
+  interrupted: { label: "Retry comparison", tone: "warning" },
+  cancelled: { label: "Reuse key", tone: "secondary" },
+  failed: { label: "Reuse key", tone: "destructive" },
+  result_too_large: { label: "Reuse key", tone: "warning" },
+} as const;
 const grid =
   "grid min-w-0 sm:grid-cols-[minmax(8rem,1fr)_minmax(0,2fr)_minmax(0,2fr)]";
 
-function Comparing({ progress }: { progress: Progress }) {
+function Comparing({ progress }: { progress: ComparisonProgress }) {
   const [elapsed, setElapsed] = useState(0);
   useEffect(() => {
     const start = performance.now();
@@ -68,40 +86,33 @@ function Comparing({ progress }: { progress: Progress }) {
     );
     return () => window.clearInterval(timer);
   }, []);
-  const step = Object.keys(stages).indexOf(progress.stage);
+  const steps = Object.keys(stages);
+  const step = steps.indexOf(progress.stage) + 1;
   return (
     <div className="space-y-3 rounded-lg border border-info/25 bg-info/[0.035] p-4">
       <div className="flex items-center gap-2">
-        <LoaderCircleIcon className="size-4 shrink-0 text-info motion-safe:animate-spin" />
+        <Spinner
+          aria-hidden="true"
+          className="size-4 shrink-0 text-info motion-reduce:animate-none"
+        />
         <strong role="status" className="font-medium">
-          {stages[progress.stage]}
+          {progress.reconnecting ? "Reconnecting…" : stages[progress.stage]}
         </strong>
         <span className="ml-auto text-xs tabular-nums text-muted-foreground">
           {elapsed}s
         </span>
       </div>
-      <div
-        role="progressbar"
+      <Progress
         aria-label="Server comparison"
-        aria-valuetext={stages[progress.stage]}
-        className="flex gap-1.5"
-      >
-        {Object.keys(stages).map((stage, i) => (
-          <span
-            key={stage}
-            className={cn(
-              "h-1.5 flex-1 rounded-full",
-              i < step
-                ? "bg-info"
-                : i === step
-                  ? "bg-info/60 motion-safe:animate-pulse"
-                  : "bg-muted-foreground/15",
-            )}
-          />
-        ))}
-      </div>
+        value={step}
+        max={steps.length}
+        getValueLabel={() => stages[progress.stage]}
+        className="h-1.5 bg-muted-foreground/15 *:data-[slot=progress-indicator]:bg-info motion-reduce:*:transition-none"
+      />
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>Stage {step + 1} of 4</span>
+        <span>
+          Stage {step} of {steps.length}
+        </span>
         <span className="tabular-nums">
           {progress.groups
             ? progress.groups.toLocaleString() +
@@ -159,9 +170,9 @@ function Results({
           }}
           className="flex items-center gap-1.5"
         >
-          <label className="flex items-center gap-1.5">
+          <Label className="flex items-center gap-1.5">
             Page{" "}
-            <input
+            <Input
               name="page"
               aria-label="Go to page"
               type="text"
@@ -172,9 +183,9 @@ function Results({
               onBlur={(e) => {
                 e.currentTarget.value = String(page + 1);
               }}
-              className="h-8 w-14 rounded-md border bg-background px-1 text-center text-sm focus-visible:ring-2 focus-visible:ring-ring"
+              className="w-14 px-1 text-center"
             />
-          </label>{" "}
+          </Label>{" "}
           of {pages.toLocaleString()}
         </form>
         <Button
@@ -468,12 +479,13 @@ function RowPage({
           {compact ? (
             <>
               {values.slice(0, 3)}
-              <details className="space-y-1.5">
-                <summary className="cursor-pointer py-0.5 text-xs font-medium text-info-foreground hover:underline">
-                  {values.length - 3} more fields
-                </summary>
+              <Disclosure
+                className="space-y-1.5"
+                summaryClassName="py-0.5 text-xs font-medium text-info-foreground hover:underline"
+                summary={<>{values.length - 3} more fields</>}
+              >
                 {values.slice(3)}
-              </details>
+              </Disclosure>
             </>
           ) : (
             values
@@ -505,12 +517,14 @@ function RowPage({
 }
 
 export function RowDiff({
+  recovery,
   canCompute,
   source,
   from,
   to,
   fields,
 }: {
+  recovery?: string;
   canCompute: boolean;
   source: TableSource;
   from: Version;
@@ -518,6 +532,12 @@ export function RowDiff({
   fields: Pair[];
 }) {
   const { repo, namespace, table } = source;
+  const [background, setBackground] = useState(!!recovery);
+  const [showRuns, setShowRuns] = useState(!!recovery);
+  const saved = useRequest<IcebergRun[]>(
+    showRuns && canCompute ? endpoint(repo, "tables/queries") : null,
+    repo.id,
+  );
   const choices = fields.filter(shared).filter(compatible);
   const [ids, setIds] = useState(() => {
     const identifiers = choices.filter(
@@ -531,17 +551,36 @@ export function RowDiff({
         ? [first.id]
         : [];
   });
-  const keys = choices.filter((c) => ids.includes(c.id));
+  // The server emits key values in request order, which can differ from
+  // schema order when reopening a comparison from another client.
+  const fieldsById = new Map(choices.map((field) => [field.id, field]));
+  const resolveKeys = (order: number[]) =>
+    order
+      .map((id) => fieldsById.get(id))
+      .filter((field) => field !== undefined);
+  const keys = resolveKeys(ids);
   const [busy, setBusy] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<RowResult>();
   const [server, setServer] = useState(canCompute);
-  const [progress, setProgress] = useState<Progress>();
+  const [progress, setProgress] = useState<ComparisonProgress>();
   const [cancelled, setCancelled] = useState<string>();
   const session = useRef<QuerySession | undefined>(undefined);
   const controller = useRef<AbortController | null>(null);
   const capture = useRequestLifetime({ reset: resetRun });
-  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    // Full page navigation can bypass React cleanup. Preserve live views
+    // in the back-forward cache, otherwise free the replica's comparison slot.
+    const leave = (event: PageTransitionEvent) => {
+      if (!event.persisted) controller.current?.abort();
+    };
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      controller.current?.abort();
+    };
+  }, []);
   function cancel(requested = false) {
     controller.current?.abort(requested ? "cancel" : undefined);
     controller.current = null;
@@ -551,12 +590,29 @@ export function RowDiff({
   }
   function resetRun() {
     cancel();
+    setDownloading(false);
     setResult(undefined);
     setError(undefined);
     setCancelled(undefined);
   }
-  async function run() {
-    if (busy || !keys.length) return;
+  async function run(job?: ReturnType<typeof savedComparison>) {
+    if (busy) return;
+    const match = job ? resolveKeys(job.keys) : keys;
+    if (!match.length || (job && match.length !== job.keys.length)) {
+      setError("The original key is unavailable.");
+      return;
+    }
+    if (job) {
+      setIds(job.keys);
+      setBackground(true);
+      setShowRuns(false);
+      if (
+        job.state === "cancelled" ||
+        job.state === "failed" ||
+        job.state === "result_too_large"
+      )
+        return;
+    }
     const abort = controller.current ?? new AbortController();
     controller.current = abort;
     const signal = abort.signal;
@@ -598,7 +654,7 @@ export function RowDiff({
           from,
           to,
           fields,
-          keys,
+          match,
           lifetime,
           signal,
           setProgress,
@@ -612,6 +668,8 @@ export function RowDiff({
                   : old,
               );
           },
+          !!job || background,
+          job?.state === "interrupted" ? undefined : job,
         );
         if (lifetime.current()) setResult(compared);
         return;
@@ -721,7 +779,7 @@ export function RowDiff({
               </p>
               <div className="max-h-[40dvh] overflow-y-auto">
                 {choices.map((field) => (
-                  <label
+                  <Label
                     key={field.id}
                     className="flex items-center gap-3 rounded-md px-2 py-2 text-sm wrap-anywhere hover:bg-muted"
                   >
@@ -746,7 +804,7 @@ export function RowDiff({
                         field.before.name + " → "}
                       {field.after.name}
                     </span>
-                  </label>
+                  </Label>
                 ))}
               </div>
             </PopoverContent>
@@ -773,7 +831,7 @@ export function RowDiff({
               size="sm"
               className="ml-auto"
               disabled={!keys.length || unsupported}
-              onClick={run}
+              onClick={() => void run()}
             >
               <GitCompareArrowsIcon />
               Compare rows
@@ -798,6 +856,131 @@ export function RowDiff({
           )
         )}
       </div>
+      {server && !busy && !result && (
+        <div className="flex flex-wrap items-center gap-3">
+          <Label className="flex items-center gap-2 text-sm font-medium">
+            <Checkbox
+              checked={background}
+              onCheckedChange={(v) => setBackground(v === true)}
+            />
+            Run in background
+          </Label>
+          <Button
+            className="ml-auto"
+            variant="outline"
+            size="sm"
+            aria-expanded={showRuns}
+            onClick={() => setShowRuns(!showRuns)}
+          >
+            <HistoryIcon />
+            Saved comparisons
+          </Button>
+        </div>
+      )}
+      {server && showRuns && !busy && !result && (
+        <div className="rounded-lg border px-4 py-2">
+          <div className="flex items-center justify-between">
+            <strong>Private comparisons</strong>
+            <Button size="sm" variant="ghost" onClick={saved.retry}>
+              Refresh
+            </Button>
+          </div>
+          {saved.loading ? (
+            "Loading comparisons…"
+          ) : saved.error ? (
+            <p role="alert">Could not load history.</p>
+          ) : !saved.data?.some((r) => r.comparison) ? (
+            <p className="py-2 text-muted-foreground">
+              Background comparisons will appear here.
+            </p>
+          ) : (
+            saved.data.map((r) => {
+              const j = savedComparison(r);
+              if (!j) return null;
+              const here =
+                j.namespace === namespace &&
+                j.table === table &&
+                from.commit === j.from.commit &&
+                to.commit === j.to.commit &&
+                from.snapshot === j.from.snapshot &&
+                to.snapshot === j.to.snapshot;
+              const { label, tone } = savedStates[r.state];
+              const matched = here ? resolveKeys(j.keys) : [];
+              const available = matched.length === j.keys.length;
+              return (
+                <div
+                  key={j.run}
+                  className={cn(
+                    "flex flex-wrap items-center gap-2 border-t py-3 text-xs",
+                    j.run === recovery && "font-semibold",
+                  )}
+                >
+                  <div className="min-w-0 flex-1 basis-full space-y-1 sm:basis-48">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="wrap-anywhere font-medium">
+                        {j.namespace}.{j.table}
+                      </span>
+                      <Badge className="capitalize" variant={tone}>
+                        {r.state.replaceAll("_", " ")}
+                      </Badge>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
+                      <span className="font-mono wrap-anywhere">
+                        {j.from.commit.slice(0, 7)}
+                        {j.from.snapshot && " @ " + j.from.snapshot} →{" "}
+                        {j.to.commit.slice(0, 7)}
+                        {j.to.snapshot && " @ " + j.to.snapshot}
+                      </span>
+                      <span>
+                        {new Date(r.started_ms).toLocaleString(undefined, {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        })}
+                      </span>
+                    </div>
+                    {here && (
+                      <div className="wrap-anywhere text-muted-foreground">
+                        {available
+                          ? "Key · " +
+                            matched.map((field) => field.after.name).join(" + ")
+                          : "The original key is unavailable."}
+                      </div>
+                    )}
+                    {here && available && r.state === "interrupted" && (
+                      <p className="text-muted-foreground">
+                        Retry starts a new scan with the same versions and key.
+                      </p>
+                    )}
+                  </div>
+                  {here ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!available}
+                      onClick={() => void run(j)}
+                    >
+                      {label}
+                    </Button>
+                  ) : (
+                    <Link
+                      className="text-info underline"
+                      href={comparisonHref(repo, j)}
+                    >
+                      Open versions
+                    </Link>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+      {busy && server && background && (
+        <p role="status" className="text-xs text-muted-foreground">
+          You can leave this page. Return to Saved comparisons to check
+          progress.
+        </p>
+      )}
       {busy &&
         (progress ? (
           <Comparing progress={progress} />
@@ -813,10 +996,49 @@ export function RowDiff({
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <CheckCircle2Icon className="size-4 text-success-foreground" />
           <span>
-            Compared on server in {(result.elapsed / 1000).toFixed(1)}s
+            {result.elapsed === undefined
+              ? "Reopened saved comparison"
+              : `Compared on server in ${(result.elapsed / 1000).toFixed(1)}s`}
           </span>
           <span>· {formatBytes(result.bytes)} processed</span>
-          <span className="sm:ml-auto">Results available for 5 minutes</span>
+          <span>
+            {result.retained
+              ? "Saved in private history"
+              : "Results available for 5 minutes"}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="sm:ml-auto"
+            disabled={downloading}
+            onClick={async () => {
+              const active = controller.current;
+              setDownloading(true);
+              setError(undefined);
+              try {
+                await result.download();
+              } catch (reason) {
+                if (active === controller.current)
+                  setError(
+                    reason instanceof Error
+                      ? reason.message
+                      : "Download failed.",
+                  );
+              } finally {
+                if (active === controller.current) setDownloading(false);
+              }
+            }}
+          >
+            {downloading ? (
+              <Spinner
+                aria-hidden="true"
+                className="motion-reduce:animate-none"
+              />
+            ) : (
+              <DownloadIcon />
+            )}
+            {downloading ? "Downloading…" : "Download changes"}
+          </Button>
         </div>
       )}
       {error && (
@@ -837,8 +1059,10 @@ export function RowDiff({
               browser, 25 at a time.
             </p>
             <p className="m-0 text-xs leading-5 text-muted-foreground">
-              Up to 1 GiB of reads per version · 45 seconds · 250,000 changes or
-              16 MiB of results
+              {background
+                ? "Up to 4 GiB per version · 12 minutes · Saved in your private history"
+                : "Up to 1 GiB of reads per version · 45 seconds"}{" "}
+              · 250,000 changes or 16 MiB of results
             </p>
           </div>
         ) : unsupported ? (

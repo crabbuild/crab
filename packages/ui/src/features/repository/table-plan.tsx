@@ -7,13 +7,13 @@ import {
   GitMergeIcon,
   GitCommitIcon,
   ListTreeIcon,
-  LoaderCircleIcon,
   PlayIcon,
   SigmaIcon,
   Table2Icon,
   WorkflowIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Disclosure } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogClose,
@@ -22,8 +22,10 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Spinner } from "@/components/ui/spinner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { isStaleRequest } from "@/lib/request-lifetime";
 import type { Input as Source, Plan } from "./table-query";
 
@@ -143,7 +145,7 @@ function Forecast({
         </TabsContent>
         <TabsContent value="cost" className="space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-info/25 bg-info/5 p-3">
-            <label className="grid gap-1 font-medium">
+            <Label className="grid gap-1 font-medium">
               USD per TB
               <Input
                 inputMode="decimal"
@@ -153,7 +155,7 @@ function Forecast({
                 aria-invalid={!valid}
                 onChange={(e) => setRate(e.target.value)}
               />
-            </label>
+            </Label>
             <div className="text-right">
               <p>Estimated scan cost</p>
               <output className="block text-lg font-semibold tabular-nums wrap-anywhere">
@@ -296,18 +298,22 @@ export function QueryPlan({ disabled, load, inputs, sql, run, actual }: Props) {
               role="status"
               className="flex items-center justify-center gap-2 py-10"
             >
-              <LoaderCircleIcon className="size-4 motion-safe:animate-spin" />
+              <Spinner
+                aria-hidden="true"
+                className="size-4 motion-reduce:animate-none"
+              />
               Planning query…
             </p>
           )}
-          <details className="mt-3 text-xs">
-            <summary className="cursor-pointer font-medium">
-              SQL statement
-            </summary>
+          <Disclosure
+            className="mt-3 text-xs"
+            summaryClassName="font-medium"
+            summary="SQL statement"
+          >
             <pre className="mt-2 rounded-md bg-muted p-3 whitespace-pre-wrap wrap-anywhere">
               {sql}
             </pre>
-          </details>
+          </Disclosure>
         </div>
         <div className="flex justify-end gap-2 border-t bg-muted/30 p-3 sm:px-5">
           <DialogClose asChild>

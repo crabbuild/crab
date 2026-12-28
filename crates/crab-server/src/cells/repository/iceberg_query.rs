@@ -90,6 +90,14 @@ struct Work {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
+    EditHistory {
+        owner: String,
+        favorite: Option<bool>,
+    },
+    StageResult {
+        start: usize,
+        blocks: Vec<String>,
+    },
     Begin {
         digest: String,
         commit: Option<String>,
@@ -694,11 +702,30 @@ fn change(
     history: &mut history::Page,
 ) -> Result<MutationResult<Outcome>> {
     let Input { attempt, action } = input;
+    if let Action::EditHistory { owner, favorite } = action {
+        return Ok(if history.edit(cx, owner, attempt.lease, favorite)? {
+            MutationResult::Success(Outcome::Accepted)
+        } else {
+            MutationResult::Rejected(Outcome::Conflict)
+        });
+    }
     let id = live(attempt.request);
     let Some(mut ledger) = cx.document::<Ledger>(&id)? else {
         return Ok(MutationResult::Rejected(Outcome::Expired));
     };
     let now = cx.now_ms();
+    if let Action::StageResult { start, blocks } = action {
+        if !matches!(ledger.active,Some((a,until)) if a==attempt && until>now) {
+            return Ok(MutationResult::Rejected(Outcome::Expired));
+        }
+        let run = ledger
+            .binding
+            .as_ref()
+            .and_then(|b| b.background)
+            .ok_or(Error::Unavailable)?;
+        history.stage(cx, run, start, blocks)?;
+        return Ok(MutationResult::Success(Outcome::Accepted));
+    }
     let (action, completion) = if let Action::Finish { done, defer } = action {
         (
             if defer {

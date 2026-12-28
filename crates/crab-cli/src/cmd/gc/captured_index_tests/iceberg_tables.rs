@@ -2,6 +2,7 @@ use super::*;
 use apache_avro::{Schema, Writer, types::Value};
 use gix_hash::ObjectId;
 use gix_object::Kind;
+use object_store::ObjectStoreExt;
 use uuid::Uuid;
 
 fn add(objects: &mut Vec<(Kind, Vec<u8>)>, kind: Kind, bytes: Vec<u8>) -> ObjectId {
@@ -188,7 +189,6 @@ async fn assert_table_sweep(origin: Arc<dyn ObjectStore>) {
         (data.clone(), old_parquet()),
         (orphan.clone(), Bytes::from_static(b"abandoned")),
         (uploading.clone(), Bytes::from_static(b"same-content retry")),
-        (young.clone(), Bytes::from_static(b"recent orphan")),
     ] {
         layout.store().put(&path, bytes).await.unwrap();
     }
@@ -229,47 +229,8 @@ async fn assert_table_sweep(origin: Arc<dyn ObjectStore>) {
     .await;
 
     let cancel = CancellationToken::new();
-    let writer = crab_coordination::GcFenceLease::acquire_writer(
-        layout.store().inner(),
-        layout.repo_prefix(),
-        Duration::from_secs(90),
-    )
-    .await
-    .unwrap();
-    let blocked = super::super::run_repo_remote_gc(
-        &GcArgs::default(),
-        &store,
-        &router,
-        &HashSet::new(),
-        &cancel,
-        Duration::from_secs(3600),
-        None,
-    )
-    .await;
-    assert!(blocked.is_err(), "sweep admitted during a table upload");
-    assert!(layout.store().head(&orphan).await.is_ok());
-    writer.release().await.unwrap();
-    let outcome = super::super::run_repo_remote_gc(
-        &GcArgs::default(),
-        &store,
-        &router,
-        &HashSet::new(),
-        &cancel,
-        Duration::from_secs(3600),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(outcome.table_objects_deleted, 1);
-    assert!(layout.store().head(&orphan).await.is_err());
-    assert!(layout.store().head(&uploading).await.is_ok());
-    assert!(layout.store().head(&young).await.is_ok());
-
-    // Later sweeps may reclaim newly aged garbage without disturbing either
-    // a tag-only file or identical content retried on the active table.
-    provider.age(std::slice::from_ref(&young));
-    for expected in [1, 0] {
-        let outcome = super::super::run_repo_remote_gc(
+    let sweep = async || {
+        Box::pin(super::super::run_repo_remote_gc(
             &GcArgs::default(),
             &store,
             &router,
@@ -277,9 +238,57 @@ async fn assert_table_sweep(origin: Arc<dyn ObjectStore>) {
             &cancel,
             Duration::from_secs(3600),
             None,
-        )
+        ))
+        .await
+    };
+    // A scan can still be using a file absent from the sweep's Git roots.
+    // Keep a real capture and split the range read across writer and reader gates.
+    let owner = blake3::hash(Uuid::now_v7().as_bytes()).to_hex().to_string();
+    let (_, mut reader) = Box::pin(crab_read::acquire_pointer_retention(&layout, &owner, LIMIT))
         .await
         .unwrap();
+    let writer = crab_coordination::GcFenceLease::acquire_writer(
+        layout.store().inner(),
+        layout.repo_prefix(),
+        Duration::from_secs(90),
+    )
+    .await
+    .unwrap();
+    let payload = Bytes::from_static(b"recent orphan");
+    let (first, upload, blocked) = tokio::join!(
+        provider.get_range(&orphan, 0..4),
+        layout.store().put(&young, payload.clone()),
+        sweep(),
+    );
+    let first = first.unwrap();
+    upload.unwrap();
+    assert!(blocked.is_err(), "sweep admitted during a table upload");
+    assert!(layout.store().head(&orphan).await.is_ok());
+    writer.release().await.unwrap();
+    reader.renew().await.unwrap();
+    let deferred = sweep().await.unwrap();
+    assert_eq!(deferred.table_objects_deleted, 0);
+    reader.ensure_valid().unwrap();
+    let last = provider.get_range(&orphan, 4..9).await.unwrap();
+    assert_eq!([first.as_ref(), last.as_ref()].concat(), b"abandoned");
+    reader.release().await.unwrap();
+    let outcome = sweep().await.unwrap();
+    assert_eq!(outcome.table_objects_deleted, 1);
+    assert!(layout.store().head(&orphan).await.is_err());
+    assert!(layout.store().head(&uploading).await.is_ok());
+    assert_eq!(
+        provider
+            .get_range(&young, 0..payload.len() as u64)
+            .await
+            .unwrap(),
+        payload
+    );
+
+    // Later sweeps may reclaim newly aged garbage without disturbing either
+    // a tag-only file or identical content retried on the active table.
+    provider.age(std::slice::from_ref(&young));
+    for expected in [1, 0] {
+        let outcome = sweep().await.unwrap();
         assert_eq!(outcome.table_objects_deleted, expected);
         assert!(layout.store().head(&young).await.is_err());
         assert!(layout.store().head(&uploading).await.is_ok());
@@ -337,12 +346,12 @@ async fn assert_table_sweep(origin: Arc<dyn ObjectStore>) {
     assert_eq!(rows, vec![7]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn repository_sweep_keeps_old_git_tag_and_uploads_awaiting_commit() {
     assert_table_sweep(Arc::new(InMemory::new())).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated RustFS bucket"]
 async fn rustfs_repository_sweep_preserves_tagged_rows() {
     let value = |name| std::env::var(name).unwrap();

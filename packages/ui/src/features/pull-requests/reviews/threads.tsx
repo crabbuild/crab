@@ -275,6 +275,8 @@ export function PullReviewThreads({
     setActiveDraft((active) => (active === key ? undefined : active));
   }
   const review: DiffReviewState = {
+    // Both read pins must belong to the repository used for compute.
+    tableAccess: comparisonRepo === repo ? { repo, csrf } : undefined,
     preferenceScope: `${repo.id}-${pull.number}`,
     threads: currentItems,
     target: directTarget,

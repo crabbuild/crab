@@ -68,7 +68,9 @@ fn run() -> Result<()> {
         limit(Resource::Core, 0)?;
         let cpu = match kind {
             InputKind::FullDataset { .. } => 240,
-            InputKind::BackgroundIceberg => scan_plan::BACKGROUND_SECONDS - 120,
+            InputKind::BackgroundIceberg | InputKind::BackgroundCompare => {
+                scan_plan::BACKGROUND_SECONDS - 120
+            }
             _ => 15,
         };
         limit(Resource::Cpu, cpu)?;
@@ -77,6 +79,7 @@ fn run() -> Result<()> {
     }
     let kind = match kind {
         InputKind::BackgroundIceberg => InputKind::Iceberg,
+        InputKind::BackgroundCompare => InputKind::Compare,
         other => other,
     };
     let output = tokio::runtime::Builder::new_current_thread()

@@ -54,6 +54,62 @@ still apply to writes.
 
 Status limits include 1,000 submissions per commit, 128 retained contexts, 140 description characters, a 2 KiB target URL, and an 8 KiB request body. Target URLs require HTTPS, except loopback HTTP during local development.
 
+## Require a Crab Tables quality check
+
+Run the [quality checker](../examples/ci/table_checks.py) in a trusted CI job.
+Use a separate required context for each table and restrict who can report
+it. A named check can be satisfied by another writer using that name.
+Keep the checker and reviewed rules on a protected control branch. Never
+run candidate code in the credentialed job.
+
+1. In [Tables](browser.md#iceberg-sql-workbench), commit rules from **Compare**
+   and review the file. Supply the approved rules to the job independently
+   of the candidate. Use Python 3.14, `requests` and `pyiceberg[pyarrow,rest-sigv4]`.
+2. Give the job read-only Crab S3 credentials through the standard AWS
+   environment. For status reporting, give it a repository-scoped Git
+   write token in `CRAB_STATUS_TOKEN`. Use a reachable full commit ID
+   from the trusted CI event. Run from the control checkout root.
+3. Require the context on the target branch. Test failure and success on
+   separate PR revisions. For a merge queue, run against the exact candidate
+   and verify its catalog is readable before enabling the requirement.
+
+```sh
+python3 crates/crab-server/examples/ci/table_checks.py \
+  --server "$CRAB_ORIGIN" --s3 "$CRAB_S3" --repository team/private \
+  --commit "$CRAB_HEAD_SHA" --report tables/analytics.events \
+  queries/analytics.events.checks.json
+```
+
+The job reports pending, then success, failure or error. Missing reports
+cannot satisfy a required context. Omit `--report` for an exit-code-only job.
+The checker projects one column, materializes up to 1,000,001 rows and
+refuses to certify more than one million. Enforce memory and time limits
+in CI. Use [Spark checks](../../../crab/docs/architecture/iceberg-tables.md#operator-quality-checks)
+for larger inputs. An interactive browser check cannot publish a status.
+
+### Schedule a table monitor
+
+1. In **Tables → Compare → Quality checks**, set the thresholds and choose
+   **Schedule checks**. Copy the rules into the indicated file in a trusted
+   control checkout. Review the rules before installing the schedule.
+2. On the runner, configure the Python dependencies above, read-only S3
+   credentials and noninteractive Git read access to Crab. Set `CRAB_CONTROL`
+   to the absolute control checkout path, `CRAB_ORIGIN` to the HTTPS origin,
+   `CRAB_S3` to the S3 endpoint, `CRAB_REPOSITORY` to `owner/name` and
+   `CRAB_BRANCH` to a branch name such as `main`.
+3. Run the command without its five cron fields first. The checker resolves
+   the branch once with `git ls-remote` and scans that commit. Exit 0 is a
+   pass, 2 is a failed rule and 1 indicates a check error. Verify an
+   intentional failure using a copy of the rules.
+4. Configure `MAILTO` on a mail-enabled cron host and install the copied
+   entry in the runner's crontab. Check its time zone. With
+   `--quiet-on-success`, only failures and errors produce alert output.
+
+Each invocation reads one column even if the branch has not moved. Choose
+a frequency that fits the scan budget and job duration. The monitor does
+not publish a required PR status. Use `--commit` with the candidate SHA
+and `--report` in the trusted merge check above.
+
 ## Create and update a check run
 
 | Method and route | Purpose |

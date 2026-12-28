@@ -171,6 +171,12 @@ async fn submit(
     request.tables()?;
     let account = blake3::hash(&super::tree::canonical(&(&actor.issuer, &actor.subject))?);
     let submission = crate::cells::repository::iceberg_history::Submission {
+        comparison: comparison
+            .as_ref()
+            .filter(|_| background)
+            .map(|spec| serde_json::to_string(&(spec, &request)))
+            .transpose()
+            .map_err(|_| busy())?,
         owner: history::owner(&repository, &actor)?,
         statement_hash: blake3::hash(request.sql.as_bytes()).to_hex().to_string(),
         statement: if recover {
@@ -224,6 +230,7 @@ async fn submit(
                 submission.owner.clone(),
                 request.request_id,
                 spec,
+                background.then_some(lease.lease),
             )
         })
         .transpose()?;
@@ -322,7 +329,7 @@ async fn submit(
             };
             if let Some(session) = &comparison {
                 return session
-                    .run(&catalog, reader, &request, &cancel, deadline)
+                    .run(&catalog, reader, &request, &cancel, deadline, lease)
                     .await;
             }
             run(&catalog, reader, &request, &cancel, deadline, lease, resume).await
@@ -332,14 +339,26 @@ async fn submit(
             // Preserve a distributed job on transient storage or capacity
             // failures. Explicit disconnects still discard the attempt.
             let result = match result {
-                Ok(output) if background => authorize(&catalog).await.map(|()| output),
+                Ok(output) if background => {
+                    async {
+                        authorize(&catalog).await?;
+                        history::stage(&catalog, lease, &output.2, &cancel).await?;
+                        Ok(output)
+                    }
+                    .await
+                }
                 other => other,
             };
             let defer = comparison.is_none()
                 && !background
                 && !cancel.is_cancelled()
                 && matches!(result, Err(CatalogError::Unavailable(_)));
-            let done = history::completion(&result, background, cancel.is_cancelled());
+            let done = history::completion(
+                &result,
+                background,
+                cancel.is_cancelled(),
+                comparison.is_some(),
+            );
             let input = Input {
                 attempt: lease,
                 action: Action::Finish { done, defer },
@@ -366,7 +385,9 @@ async fn submit(
         .await;
         catalog.audit("query", None, result.is_ok());
         let (commit, inputs, bytes) = result?;
-        if let Some(session) = comparison {
+        if let Some(session) = comparison
+            && !background
+        {
             return session.publish(&catalog.server, bytes);
         }
         if background {
@@ -605,13 +626,16 @@ pub(super) async fn recover(server: &Arc<Server>, repo: &Arc<Repository>, reques
         )
         .await?;
         authorize(&catalog).await?;
+        if background {
+            history::stage(&catalog, lease, &output.2, &server.cancellation).await?;
+        }
         Ok(output)
     }
     .await;
     let action = match &result {
         Err(CatalogError::Unavailable(_)) => Action::Defer,
         _ if background => Action::Finish {
-            done: history::completion(&result, true, false),
+            done: history::completion(&result, true, false, false),
             defer: false,
         },
         Ok(_) => Action::Seal,

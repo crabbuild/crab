@@ -417,6 +417,14 @@ name or object type. **Connect** shows the REST catalog and S3 settings for
 the selected Git revision. Open **Table maintenance** in the catalog to see
 its schedule and latest runs. Closing it stops status polling.
 
+**Find tables** searches fully qualified names at a pinned commit. Each
+request returns up to 100 matches and indexes up to eight new catalog
+pages. Choose **Continue** while results are partial, even if a page has
+no matches. Each server reuses up to four in-memory indexes with an 8 MiB
+accounting budget per repository and commit pair. After eviction or failover,
+restart the search if the continuation expires. For a catalog over budget,
+browse a namespace directly.
+
 Choose a table to inspect it. The URL records the active panel. Switching
 panels keeps your SQL editor and loaded rows in memory for that table version.
 
@@ -443,14 +451,46 @@ panels keeps your SQL editor and loaded rows in memory for that table version.
   **Server** requires compute access and compares two versions of the same
   Iceberg table. **Browser** downloads both snapshots for local processing.
 
-Server comparisons run in the foreground with a 45-second deadline, up to
-1 GiB of reads per version and the native worker memory and spill limits.
+Server comparisons default to a 45-second deadline and 1 GiB of reads per
+version. **Run in background** allows 12 minutes and 4 GiB per version with
+the same native worker memory and spill limits. After admission, leave the
+page and use **Saved comparisons** to track progress or open a result.
+If the server becomes unreachable, Tables retries the status read twice.
+If a worker was interrupted, **Retry comparison** starts a new background
+scan with the original commits, snapshots and ordered key. Review these
+inputs before retrying. The earlier receipt stays in history.
 Results must fit 250,000 changes, 16 MiB total and 64 KiB per change.
 Exceeding a limit fails the comparison without publishing partial counts.
-**Cancel** stops the scan. Keep **Compare** open to review results.
-Filtered pages contain up to 25 changes each. They expire after five minutes
-or when the repository owner changes or restarts. **New comparison**
-releases the result immediately.
+**Cancel** requests cancellation. Keep **Compare** open for foreground work.
+Filtered pages contain up to 25 changes each. Foreground results expire
+after five minutes or a restart. **New comparison** releases the foreground
+result. **Download changes** saves [all changes as NDJSON](../../../crab/docs/architecture/iceberg-query.md#server-row-comparison).
+An incomplete download can be retried without running another scan.
+
+In **History**, **Storage trends** compares the newest and oldest snapshot
+on the displayed page. Totals come from writer summaries. They cannot
+tell you how much physical space deletion or compaction would reclaim.
+
+Expand **Iceberg table changes** in a file diff to inspect schema changes.
+**Migration preview** also works in **Compare**. Its advisory checks cover
+top-level fields. If every original ID survives, choose **Copy SQL** and
+**Open target in SQL**. Paste the projection in the new tab, pinned to the
+target commit and any selected snapshot. It restores original names and
+order while retaining target types and nullability. Review nested types
+and consumers separately.
+Same-repository PRs with compute access also offer **Rows** and **Quality**.
+**Check impact** inspects up to 20 SQL and dashboard files under `queries/`
+at the target commit. SQL matches are lexical hints. Dashboard matches
+identify a table binding, not proof that a changed column is used.
+
+**Quality checks** compares one column across the selected revisions using
+up to two server scans. The target must meet the row minimum, null rate
+and optional uniqueness rules. A missing base field shows a dash. Empty
+targets fail the null-rate check. On a writable branch, **Commit new rules**
+creates `queries/<namespace>.<table>.checks.json`. Select **Load rules from Git**
+before editing existing rules. **Commit updated rules** checks the branch head
+and file version so another writer's changes cannot be overwritten.
+See [required quality checks](checks.md#require-a-crab-tables-quality-check).
 
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
@@ -474,11 +514,14 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   includes network transfer and decoding. Chart the result or export CSV or
   JSON. **Stop query** aborts the request. A retry starts a fresh execution.
 - **Run in background** submits the same pinned inputs. You can leave the
-  page after acknowledgement. Open **Query history** and choose **Refresh
-  history** to see status, commit, input snapshots, scan bytes and retained
-  size. **View result** opens a completed background result up to 64 KiB.
-  Reduce larger outputs or run them interactively. History shows your own
-  runs from the repository's 24-entry window. Active runs keep their slots.
+  page after acknowledgement. If the reply is lost, Tables checks private
+  history for the original SQL or comparison request. Check for the run
+  before resubmitting an unconfirmed request. Open **Query history** and choose
+  **Refresh history** to see status, commit, input snapshots, scan bytes and retained
+  size. **View result** opens a completed background result up to 4 MiB.
+  History keeps up to 24 runs per account and repository. Active runs
+  and up to six favorites keep their slots. **Delete run** removes a
+  finished receipt, its saved SQL and retained results.
   **Reopen** copies a retained statement into a fresh tab. For a different
   binding, use **Open original revision** first. Edit and run explicitly.
   SQL includes literal values. Clear **Keep SQL in my private server history**
