@@ -569,8 +569,8 @@ other request and answers:
   virtual-hosted addressing needs wildcard DNS, and `defaults.client.region`
   is `us-east-1`, the region every Crab bucket reports. These are defaults, so
   a client on a private network can set its own endpoint.
-- `endpoints`: exactly the routes below, so clients never assume the
-  specification's default set.
+- `endpoints` lists the supported standard Iceberg routes. Crab's optional
+  append turns use separate extension routes.
 - `idempotency-key-lifetime`: `PT30M`. Iceberg Java sends `Idempotency-Key`
   only to a server that advertises this
   ([source](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java)).
@@ -627,8 +627,27 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 
 Give the writer exclusive use of its table handle. It serializes file writes
 and commits for that table, using each commit's metadata for the next batch.
-Other tables can proceed in parallel. Separate processes and other engines
-still compete through Iceberg's optimistic concurrency checks.
+Other tables can proceed in parallel. For independent ingestion processes,
+opt in on each producer with PyIceberg 0.12 and a Crab REST catalog.
+
+```python
+writer = TableAppender(catalog.load_table("analytics.events"), server_coordinated=True)
+snapshot_id = writer.append(batch)
+```
+
+The [repository owner](../../../crates/crab-server/src/iceberg/append.rs)
+queues participating clients by repository, branch and table. The producer
+refreshes the table **after** acquiring a turn and releases it after the
+append. This adds two signed catalog requests and one table refresh per
+batch. No background polling is required. Use prepared batches small enough
+to finish within the 60-second turn.
+
+Turns are advisory. Owner loss or expiry can let another producer proceed.
+Git pushes, maintenance and engines that skip the queue can still advance
+the table. Iceberg requirements and Git publication checks always apply.
+The server admits up to 128 waiting requests and tracks up to 128 table
+queues. A full queue or a wait over 120 seconds returns HTTP 503 before
+the client writes files. A failed release leaves the turn to expire.
 
 After a confirmed conflict or validation rejection, the writer refreshes
 and returns the error without resubmitting the batch. After a lost commit
@@ -653,6 +672,8 @@ record across process restarts.
 | `POST /v1/{prefix}/transactions/commit` | 2 |
 | `POST /v1/{prefix}/namespaces/{namespace}/register` | Register a managed table |
 | `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials` | Refresh table-scoped S3 credentials |
+| `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns` | Crab extension. Acquire a write turn and return `turn` and `lifetime-ms` |
+| `DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns/{id}` | Crab extension. Release the calling account's matching turn |
 | `GET, POST /v1/{prefix}/namespaces/{namespace}/views` | List and create views |
 | `GET, HEAD, POST, DELETE /v1/{prefix}/namespaces/{namespace}/views/{view}` | Load, check, replace, and drop views |
 | `POST /v1/{prefix}/views/rename` and `POST /v1/{prefix}/namespaces/{namespace}/register-view` | Rename and register views |

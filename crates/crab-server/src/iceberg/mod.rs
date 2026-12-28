@@ -14,6 +14,7 @@
 //! receipt. Table storage accepts create-only writes, including multipart.
 //! Snapshot expiration retains immutable files for earlier Git revisions.
 
+mod append;
 pub(crate) mod browser;
 mod commit;
 mod dependencies;
@@ -45,7 +46,7 @@ use axum::{
     Router,
     extract::Request,
     http::Uri,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use bytes::Bytes;
 use crab_remote_git::{
@@ -95,6 +96,7 @@ pub(crate) struct State {
     /// One catalog commit at a time per branch, so commits to one branch
     /// queue here instead of racing publication.
     turns: std::sync::Mutex<Turns>,
+    append_turns: append::Turns,
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
     comparisons: query::compare::Registry,
@@ -116,6 +118,7 @@ impl State {
         Self {
             cache: Some(root.join("iceberg-manifests.sqlite")),
             turns: std::sync::Mutex::default(),
+            append_turns: append::Turns::default(),
             batches: Default::default(),
             coordinators: Default::default(),
             comparisons: Default::default(),
@@ -202,6 +205,14 @@ pub(crate) fn routes() -> Router<Arc<Server>> {
         .route(
             "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials",
             get(load_credentials),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns",
+            post(append::acquire),
+        )
+        .route(
+            "/api/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}/append-turns/{id}",
+            delete(append::release),
         )
         .route("/api/iceberg/v1/{prefix}/tables/rename", post(rename_table))
         .route(

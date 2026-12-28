@@ -657,6 +657,12 @@ appear in the correct table's history. A separate 34th table checks a
 lost acknowledgement after publication, a rejected stale parent and an
 unresolved request that must block the next batch.
 
+Use `server-writers` on another fresh server to exercise the
+[server queue](../../../crates/crab-server/src/iceberg/append.rs).
+Each producer opens its own signed REST session and loads its table before
+the barrier. The clients have no shared appender. Each refreshes inside
+its turn and uses the ordinary Iceberg commit with retries disabled.
+
 Each run completed 82 appends on one shared Mac using PyIceberg 0.12.
 The RustFS pair used the same debug Crab Server binary with fresh storage
 per run. The in-memory pair used the HTTP demo fixture. Times below cover
@@ -667,12 +673,27 @@ the host. Repeat on the target provider before estimating cloud costs.
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | RustFS | Independent handles | 2.61 s | 48.90 s | 496.04 s | 507 | 1,098 |
 | RustFS | One appender | 2.20 s | 18.99 s | 75.83 s | 0 | 84 |
+| RustFS | Independent sessions with server turns | 2.15 s | 17.40 s | 74.41 s | 0 | 84 |
 | Memory | Independent handles | 0.06 s | 8.11 s | 22.54 s | 226 | 536 |
 | Memory | One appender | 0.07 s | 0.63 s | 3.35 s | 0 | 84 |
+| Memory | Independent sessions with server turns | 0.13 s | 0.79 s | 4.74 s | 0 | 84 |
 
 On RustFS the 32 independent tables took 63.14 seconds with independent
-handles and 64.98 seconds with one appender per table. Both had zero
-conflicts. The benefit was specific to contention on the same table.
+handles, 64.98 seconds with one appender per table and 63.81 seconds with
+server turns. All had zero conflicts. The benefit was specific to
+contention on the same table.
+
+In a separate RustFS trial, a producer acquired a turn and exited without
+releasing it. Four independent Python processes appended one row each
+with retries disabled. All four returned distinct snapshot IDs in 68.96
+seconds including the wait for expiry. Reading the table returned exactly
+the original row and the four new rows.
+
+The server-turn trial ran separately on the updated debug binary. Its 41
+shared-table appends added 41 acquire requests, 41 refreshes and 41 releases.
+Turn state stays in memory. The refresh can read table metadata, and release
+and acquisition both recheck repository access. Measure physical requests
+on the deployment before drawing conclusions about provider billing.
 
 The check paginates LIST under the shared table's metadata prefix once
 per trial, including abandoned files. The 42 snapshots needed one
@@ -680,8 +701,8 @@ manifest and one manifest list each. On RustFS, coordinating producers
 avoided 1,014 extra Avro uploads and 1,014 rejected cleanup DELETE attempts.
 The appender adds one refresh on a lost reply or confirmed rejection
 and no extra catalog read on ordinary success. These counts
-exclude provider-internal requests and replication. Separate clients and
-other engines can still conflict.
+exclude provider-internal requests and replication. Uncoordinated clients
+and other engines can still conflict.
 
 For a provider trial, point a disposable Crab Server at an isolated storage
 prefix. Reserve two fresh branches in its test repository. Give the Python
@@ -692,6 +713,33 @@ coordinated=...)` with its PyIceberg catalog, using `False` on the first
 branch and `True` on the second. Record provider request counts and bytes
 by prefix alongside wave times. Retire the isolated test deployment after
 collecting the evidence.
+
+### Mixed traffic during compaction failover
+
+Use the same isolated RustFS, PyIceberg interpreter and server binary as
+the [coordinator loss check](iceberg-query.md). Run from the repository root.
+
+```sh
+cargo test --locked -p crab-server --lib \
+  server::peer_e2e_tests::iceberg::rustfs_iceberg_mixed_compaction_failover \
+  -- --ignored --exact --nocapture
+```
+
+The [two-replica test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+pins the original four rows with a Git tag. Two independent producers
+append while a reader scans that tag and the moving branch. The test kills
+the owner during the compacted Parquet PUT. After the peer takes over and
+rebuilds the compaction, the test kills that peer after the storage commit
+and before acknowledgement. Both recoveries use the normal maintenance
+lease. Clients switch endpoints after each kill.
+
+The local RustFS run sustained traffic for 381.8 seconds. A successful
+wave requires both writes and both reads. One wave completed before
+the first failure, 19 on the peer and 17 after the second failure.
+All 74 acknowledged appends survived exactly once. The final scan returned
+78 unique rows, the tag still returned four, and history contained one
+replacement snapshot and one completed maintenance run. This test permits
+transient request failures during handoff. It does not measure uptime.
 
 ## Evidence required before promotion
 

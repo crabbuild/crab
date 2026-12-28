@@ -40,6 +40,8 @@ const BEFORE_PUBLISH: u8 = 1;
 const AFTER_PUBLISH: u8 = 2;
 const DURING_SCAN: u8 = 3;
 const STORAGE_UNAVAILABLE: u8 = 4;
+const COMPACTION_OUTPUT: u8 = 5;
+const COMPACTION_PUBLISH: u8 = 6;
 
 struct StorageGate {
     upstream: String,
@@ -58,6 +60,27 @@ async fn proxy(State(gate): State<Arc<StorageGate>>, request: Request) -> Respon
         .uri
         .path_and_query()
         .map_or("/", |target| target.as_str());
+    // Only compaction writes this output. Once that PUT starts, the
+    // maintenance commit holds the branch turn through its visibility CAS.
+    if parts.method == Method::PUT
+        && parts.uri.path().contains("/data/compact-")
+        && parts.uri.path().ends_with(".parquet")
+    {
+        if gate
+            .pause
+            .compare_exchange(COMPACTION_OUTPUT, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            gate.hit.notify_one();
+            return pending().await;
+        }
+        let _ = gate.pause.compare_exchange(
+            COMPACTION_PUBLISH,
+            AFTER_PUBLISH,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
     // Keyed receive commits through the coordinator's Prepared → Committed CAS.
     // The preceding ref-head writes only stage the new Git head.
     let visibility = parts.method == Method::PUT
@@ -279,11 +302,11 @@ async fn wait_for_maintenance(
     fixture: &ProcessFixture,
     cookie: &str,
     repository: &str,
+    peer: &str,
     expected_runs: usize,
     timeout_secs: u64,
 ) -> Value {
     let host = fixture.first.origin.strip_prefix("http://").unwrap();
-    let peer = &fixture.second.origin;
     tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         loop {
             let response = fixture
@@ -384,13 +407,19 @@ finally:
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a built Crab Server, isolated RustFS, and the pinned Iceberg engines"]
 async fn rustfs_iceberg_release_gate() {
-    iceberg_gate(false).await;
+    iceberg_gate(Scenario::Release).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated RustFS, PyIceberg and the native query binaries"]
 async fn rustfs_iceberg_query_coordinator_loss() {
-    iceberg_gate(true).await;
+    iceberg_gate(Scenario::Query).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated RustFS, PyIceberg and a built Crab Server"]
+async fn rustfs_iceberg_mixed_compaction_failover() {
+    iceberg_gate(Scenario::Mixed).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -617,7 +646,13 @@ async fn storage_gate() -> (
     (gate, endpoint, handle)
 }
 
-async fn iceberg_gate(query: bool) {
+enum Scenario {
+    Release,
+    Query,
+    Mixed,
+}
+
+async fn iceberg_gate(scenario: Scenario) {
     let (gate, endpoint, _proxy) = storage_gate().await;
     let mut fixture = ProcessFixture::new("iceberg-release").await;
     let listeners: [TcpListener; 2] =
@@ -731,7 +766,7 @@ async fn iceberg_gate(query: bool) {
     .error_for_status()
     .unwrap();
     stop(first).await;
-    if query {
+    if !matches!(scenario, Scenario::Release) {
         let raw = std::fs::read_to_string(&fixture.second.config).unwrap();
         std::fs::write(
             &fixture.second.config,
@@ -743,6 +778,83 @@ async fn iceberg_gate(query: bool) {
         .unwrap();
         fixture.storage_endpoint = endpoint;
         let mut owner = fixture.start(&fixture.first).await;
+        if matches!(scenario, Scenario::Mixed) {
+            engine_phase(&fixture, &key, a, &s3_a, &s3_b, "prepare-maintenance").await;
+            let branch = "refs/heads/maintenance";
+            run(git_authenticated(token)
+                .current_dir(&source)
+                .args(["fetch", &remote(a), branch]))
+            .await;
+            run(git_authenticated(token).current_dir(&source).args([
+                "push",
+                &remote(a),
+                "FETCH_HEAD:refs/tags/maintenance-before",
+            ]))
+            .await;
+            let mut peer = fixture.start(&fixture.second).await;
+            let marker = |name| fixture.local.path().join(name);
+            let failover = async {
+                tokio::time::timeout(Duration::from_secs(120), async {
+                    while !marker("mixed-ready").exists() {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                })
+                .await
+                .expect("mixed traffic did not start");
+                gate.pause.store(COMPACTION_OUTPUT, Ordering::Release);
+                request(
+                    &fixture.client,
+                    a,
+                    &cookie,
+                    &session,
+                    Method::PUT,
+                    &format!("{REPOSITORY}/tables/maintenance"),
+                )
+                .header("x-crab-repository-id", repository)
+                .json(&json!({"reference":branch, "compact":true}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(150), gate.hit.notified())
+                    .await
+                    .expect("missing compaction output PUT");
+                owner.kill().await.unwrap();
+                std::fs::write(marker("mixed-peer"), []).unwrap();
+                let pending = wait_for_maintenance(&fixture, &cookie, repository, b, 0, 90).await;
+                assert!(pending["running_since_ms"].is_i64(), "{pending}");
+                eprintln!("Interrupted compaction output, peer owns the repository");
+
+                // The survivor must rebuild the interrupted run. Lose its
+                // acknowledgement after publication and recover on the original node.
+                gate.pause.store(COMPACTION_PUBLISH, Ordering::Release);
+                owner = fixture.start(&fixture.first).await;
+                tokio::time::timeout(Duration::from_secs(300), gate.hit.notified())
+                    .await
+                    .expect("missing recovered compaction publication");
+                peer.kill().await.unwrap();
+                std::fs::write(marker("mixed-return"), []).unwrap();
+                eprintln!("Interrupted compaction after durable publication");
+                let finished = wait_for_maintenance(&fixture, &cookie, repository, a, 1, 330).await;
+                let recovered = &finished["history"][0];
+                assert_eq!(recovered["started_ms"], pending["running_since_ms"]);
+                assert_eq!(recovered["reference"], branch);
+                assert!(
+                    recovered["compacted_files"].as_u64().unwrap() >= 2,
+                    "{recovered}"
+                );
+                std::fs::write(marker("mixed-finished"), []).unwrap();
+            };
+            let traffic = engine_phase(&fixture, &key, a, &s3_a, &s3_b, "mixed");
+            tokio::time::timeout(Duration::from_secs(900), async {
+                tokio::join!(traffic, failover)
+            })
+            .await
+            .expect("mixed workload did not drain");
+            stop(owner).await;
+            return;
+        }
         engine_phase(&fixture, &key, a, &s3_a, &s3_b, "prepare-query").await;
         // Repository HTTP requests follow the Cell owner. After the first
         // crash B owns the repository and A rejoins as a worker. Gate each
@@ -956,9 +1068,9 @@ async fn iceberg_gate(query: bool) {
     first.kill().await.unwrap();
     // Keep the original owner down through lease expiry. A new run would
     // see one file, so only receipt replay can report two compacted files.
-    let interrupted = wait_for_maintenance(&fixture, &cookie, repository, 0, 90).await;
+    let interrupted = wait_for_maintenance(&fixture, &cookie, repository, b, 0, 90).await;
     assert!(interrupted["running_since_ms"].is_i64(), "{interrupted}");
-    let finished = wait_for_maintenance(&fixture, &cookie, repository, 1, 300).await;
+    let finished = wait_for_maintenance(&fixture, &cookie, repository, b, 1, 300).await;
     let recovered = &finished["history"][0];
     assert_eq!(recovered["started_ms"], interrupted["running_since_ms"]);
     assert!(recovered["finished_ms"].as_i64().unwrap() >= interrupted["due_ms"].as_i64().unwrap());
@@ -1174,7 +1286,7 @@ async fn iceberg_gate(query: bool) {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let status = wait_for_maintenance(&fixture, &cookie, repository, 2, 60).await;
+    let status = wait_for_maintenance(&fixture, &cookie, repository, b, 2, 60).await;
     assert_eq!(&status["history"][1], recovered);
     let retained = &status["history"][0];
     assert_eq!(retained["expired_snapshots"], 0, "{retained}");

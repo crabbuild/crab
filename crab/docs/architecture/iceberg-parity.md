@@ -162,14 +162,17 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
    Exercise mixed versions, null versions, routing changes, shared vectors
    and eviction against each deployment. Measure repeated position and
    equality delete projections and SQLite contention during publication.
-   The [coordinated appender](iceberg-scale-qualification.md#compare-coordinated-producers)
-   bounds contention within one PyIceberg process. Measure manifest
-   rewrites and rejected cleanup requests across independent processes
-   and engines. Keep schema edits separate from append retries.
+   [Server turns](iceberg-scale-qualification.md#compare-coordinated-producers)
+   coordinate independent PyIceberg sessions before they write manifests.
+   Measure long uploads that outlive a turn and contention with other engines
+   that skip the queue. Keep schema edits separate from append retries.
 3. **Prove recovery and retention together.** Reuse the
    [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around catalog publication and after scheduled
-   compaction, branch review, pinned reads and restore. A separate RustFS test
+   compaction, branch review, pinned reads and restore. The
+   [mixed workload](iceberg-scale-qualification.md#mixed-traffic-during-compaction-failover)
+   interrupts the same job during output and after publication while
+   producers append and readers scan the live branch and a tag. A separate RustFS test
    races two compaction claims and checks one history entry plus tagged rows.
    The [repository sweep](../../../crates/crab-cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs)
    overlaps a range read, upload and GC using live leases and simulated

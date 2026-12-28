@@ -1446,7 +1446,7 @@ def append_recovery_gate(tables):
     print("Verified lost append response, stale parent and unresolved write fence", flush=True)
 
 
-def writer_gate(tables, *, coordinated=False):
+def writer_gate(tables, *, coordinated=False, independent_catalog=None):
     """Exercise concurrent appends and read the original snapshot after every wave."""
     tables.properties["s3.request-timeout"] = "60"
 
@@ -1468,7 +1468,7 @@ def writer_gate(tables, *, coordinated=False):
             initial[name] = table.current_snapshot().snapshot_id
             confirmed[name] = {initial[name]}
             expected[name] = [0]
-            if coordinated:
+            if coordinated and independent_catalog is None:
                 writers[name] = TableAppender(table)
         for width in (1, 8, 32):
             start = threading.Barrier(width)
@@ -1477,7 +1477,15 @@ def writer_gate(tables, *, coordinated=False):
                 name = names[i % len(names)]
                 value = width * 100 + i
                 expected[name].append(value)
-                jobs.append((writers[name] if coordinated else tables.load_table(name), value))
+                if independent_catalog is not None:
+                    # Each producer owns a distinct REST session and table handle.
+                    # Load before the barrier to force every initial parent stale but one.
+                    client = independent_catalog()
+                    client.properties["s3.request-timeout"] = "60"
+                    writer = TableAppender(client.load_table(name), server_coordinated=True)
+                else:
+                    writer = writers[name] if coordinated else tables.load_table(name)
+                jobs.append((writer, value))
 
             def append(job):
                 current, value = job
@@ -1513,6 +1521,90 @@ def writer_gate(tables, *, coordinated=False):
                 assert manifests == 2 * len(current.snapshots())
     if coordinated:
         append_recovery_gate(tables)
+
+
+def mixed_compaction_gate():
+    """Keep independent producers and current and tagged scans active across both owner kills."""
+    from pyiceberg.exceptions import CommitStateUnknownException, ServerError
+    from pyiceberg.table.snapshots import Operation
+
+    original = (SERVER, S3)
+    peer = (os.environ["CRAB_ICEBERG_PEER_SERVER"], os.environ["CRAB_ICEBERG_PEER_S3"])
+    name = "qualification.compaction"
+    tag = "refs/tags/maintenance-before"
+    transient = (OSError, CommitFailedException, CommitStateUnknownException, ServiceUnavailableError, ServerError)
+
+    def load(endpoint, ref="maintenance"):
+        tables = catalog(ref, *endpoint)
+        tables.properties["s3.request-timeout"] = "60"
+        return tables.load_table(name)
+
+    def append(endpoint, value):
+        writer = None
+        try:
+            writer = TableAppender(load(endpoint), server_coordinated=True)
+            return writer.append(rows(value)), None
+        except transient as error:
+            if isinstance(error, requests.HTTPError) and error.response.status_code < 500:
+                raise
+            # A failed response may follow a successful publication. Keep
+            # the ID for final reconciliation and never reuse this row.
+            return None, writer.pending_id if writer else None
+
+    def scan(endpoint):
+        try:
+            assert_ids(load(endpoint, tag), range(4))
+            return load(endpoint).scan().to_arrow()["id"].to_pylist()
+        except transient:
+            return None
+
+    began = time.monotonic()
+    acknowledged, uncertain = {}, {}
+    seen = set(range(4))
+    waves = [0, 0, 0]
+    value = 4
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        while not Path("mixed-finished").exists():
+            stage = 2 if Path("mixed-return").exists() else int(Path("mixed-peer").exists())
+            endpoint = peer if stage == 1 else original
+            read = pool.submit(scan, endpoint)
+            writes = [pool.submit(append, endpoint, value), pool.submit(append, peer if stage == 0 else endpoint, value + 1)]
+            current = read.result()
+            if current is not None:
+                assert len(current) == len(set(current))
+                assert seen <= set(current) and acknowledged.keys() <= set(current)
+                seen = set(current)
+            committed = 0
+            for future in writes:
+                receipt, pending = future.result()
+                if receipt is not None:
+                    acknowledged[value] = receipt
+                    committed += 1
+                elif pending:
+                    uncertain[value] = pending
+                value += 1
+            if current is not None and committed == 2:
+                waves[stage] += 1
+                if stage == 0:
+                    Path("mixed-ready").touch()
+            time.sleep(3)
+
+    # A passing run needs repeated successful reads and writes on each
+    # survivor, not just connection attempts during the recovery windows.
+    assert waves[0] and min(waves[1:]) >= 3, waves
+    table = load(original)
+    history = table.snapshots()
+    assert sum(s.summary.operation == Operation.REPLACE for s in history) == 1
+    by_id = {s.snapshot_id: s.summary.get("crab.append-id") for s in history}
+    assert all(by_id.get(receipt) for receipt in acknowledged.values())
+    recovered = {row for row, pending in uncertain.items() if pending in by_id.values()}
+    expected = set(range(4)) | acknowledged.keys() | recovered
+    assert seen <= expected
+    assert len(history) == 3 + len(acknowledged) + len(recovered)
+    assert_ids(table, sorted(expected))
+    assert_ids(load(original, tag), range(4))
+    print(f"Verified mixed compaction in {time.monotonic() - began:.1f}s, waves={waves}, "
+          f"acknowledged={len(acknowledged)}, recovered={len(recovered)}, rows={len(expected)}", flush=True)
 
 
 def native_scale(tables):
@@ -1687,7 +1779,10 @@ def native_scale(tables):
 
 def main():
     phase = sys.argv[1]
-    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle", "writers", "coordinated-writers"):
+    if phase == "mixed":
+        mixed_compaction_gate()
+        return
+    if phase in ("native-query", "distributed-query", "native-fleet", "native-scale", "wide-shuffle", "writers", "coordinated-writers", "server-writers"):
         # Only seed dev on the disposable demo server.
         settings = Path(os.environ["CRAB_ICEBERG_DEMO_DIR"]) / "server.env"
         demo = dict(line.split("=", 1) for line in settings.read_text().splitlines())
@@ -1696,8 +1791,9 @@ def main():
         s3_client(S3).put_object(Bucket="team", Key="private/dev/README.md", Body=b"iceberg")
         tables = catalog("dev")
         tables.create_namespace("qualification")
-        if phase in ("writers", "coordinated-writers"):
-            writer_gate(tables, coordinated=phase == "coordinated-writers")
+        if phase in ("writers", "coordinated-writers", "server-writers"):
+            writer_gate(tables, coordinated=phase != "writers",
+                        independent_catalog=(lambda: catalog("dev")) if phase == "server-writers" else None)
             return
         if phase in ("native-scale", "wide-shuffle"):
             native_scale(tables)

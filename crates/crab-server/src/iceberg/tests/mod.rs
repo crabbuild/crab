@@ -1147,3 +1147,60 @@ async fn demo(h: Harness) {
     }
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_turns_require_write_access_and_isolate_branches_and_tables() {
+    let h = Harness::with_ci_key("iceberg").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let reader = create_key(&h, &alice, "read").await;
+    let s3 = serve(&h).await;
+    let dev = catalog(&h, &s3, &key, "dev").await;
+    let staging = catalog(&h, &s3, &key, "staging").await;
+    let path = |prefix: &str, table: &str| {
+        format!("{prefix}/namespaces/analytics/tables/{table}/append-turns")
+    };
+    let events = path(&dev, "events");
+    assert_eq!(
+        call(&h, &reader, Method::POST, &events, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, result) = call(&h, &key, Method::POST, &events, None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let id = result["turn"].as_str().unwrap();
+    let release = format!("{events}/{id}");
+    {
+        use std::time::Duration;
+        let blocked = call(&h, &key, Method::POST, &events, None);
+        tokio::pin!(blocked);
+        let verify = async {
+            for other in [path(&staging, "events"), path(&dev, "visits")] {
+                assert_eq!(
+                    call(&h, &key, Method::POST, &other, None).await.0,
+                    StatusCode::OK
+                );
+                assert_eq!(
+                    call(&h, &key, Method::DELETE, &format!("{other}/{id}"), None)
+                        .await
+                        .0,
+                    StatusCode::NO_CONTENT
+                );
+            }
+        };
+        tokio::select! {
+            reply = &mut blocked => panic!("another scope released the turn: {reply:?}"),
+            result = tokio::time::timeout(Duration::from_secs(10), verify) => result.unwrap(),
+        }
+        assert_eq!(
+            call(&h, &key, Method::DELETE, &release, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, next) = tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(next["turn"], id);
+    }
+    drop(s3);
+    h.close().await;
+}
