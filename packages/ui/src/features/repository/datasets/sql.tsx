@@ -1,3 +1,6 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import {
   ResultPanel,
   useResultControls,
@@ -216,10 +219,9 @@ export function SplitSql(props: SplitProps) {
           Check the dataset card and use one supported format and compression
           across all files. Choose Browse files to inspect individual sources.
         </p>
-        <details>
-          <summary className="cursor-pointer">
-            Source files ({files.length.toLocaleString()})
-          </summary>
+        <Disclosure
+          summary={<>Source files ({files.length.toLocaleString()})</>}
+        >
           <ul className="mt-2 max-h-48 overflow-auto font-mono text-xs">
             {files.map((file, index) => (
               <li className="break-all" key={index}>
@@ -227,7 +229,7 @@ export function SplitSql(props: SplitProps) {
               </li>
             ))}
           </ul>
-        </details>
+        </Disclosure>
       </div>
     );
   }
@@ -525,13 +527,12 @@ export function ServerSql({
   );
   const running = data?.state === "running";
   return (
-    <details
-      open={expanded}
+    <Disclosure
+      expanded={expanded}
       className={`min-w-0 px-3 py-2 text-sm ${expanded ? "rounded-lg border" : "border-b"}`}
+      summaryClassName="font-medium"
+      summary="Server SQL · Whole-split counts"
     >
-      <summary className="cursor-pointer font-medium">
-        Server SQL · Whole-split counts
-      </summary>
       <p className="mt-2 text-xs text-muted-foreground">
         {sharded
           ? "Count all rows or group by the indexed field. Select columns from data, filter, aggregate and sort. Use WHERE on the indexed field and LIMIT to keep scans small."
@@ -596,16 +597,15 @@ export function ServerSql({
           onChange={(event) => draft.edit(event.target.value)}
         />
         {sharded && (
-          <label className="flex items-center gap-2 text-xs">
-            <input
-              type="checkbox"
+          <Label className="flex items-center gap-2 text-xs">
+            <Checkbox
               name="full"
               checked={full}
-              onChange={(e) => setFull(e.target.checked)}
+              onCheckedChange={(checked) => setFull(checked === true)}
             />
             Scan entire split (may read all matching files and take up to 5
             minutes)
-          </label>
+          </Label>
         )}
         <Button size="sm" type="submit" disabled={running || mutation.pending}>
           Run on server
@@ -722,6 +722,6 @@ export function ServerSql({
           }
         </Result>
       )}
-    </details>
+    </Disclosure>
   );
 }

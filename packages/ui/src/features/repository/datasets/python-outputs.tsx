@@ -1,3 +1,11 @@
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { sanitizePythonMarkup } from "./python-markup";
 import type { PythonOutput } from "./python-worker";
@@ -142,44 +150,41 @@ function OutputBlock({ item }: { item: PythonOutput }) {
     return <MIMEOutput mime={item.mime} data={item.data} />;
   if (item.kind !== "table") return null;
   return (
-    <div className="overflow-auto">
+    <div>
       {item.total > item.rows.length && (
         <p className="px-3 py-2 text-xs text-muted-foreground">
           Showing {item.rows.length} of {item.total.toLocaleString()} rows
         </p>
       )}
-      <table
-        aria-label="Python result"
-        className="w-full text-left font-mono text-xs"
-      >
-        <thead className="bg-muted/40">
-          <tr>
+      <Table aria-label="Python result" className="text-left font-mono text-xs">
+        <TableHeader className="bg-muted/40">
+          <TableRow>
             {item.columns.map((column, index) => (
-              <th
+              <TableHead
                 scope="col"
                 key={index}
-                className="border-b px-3 py-2 font-medium"
+                className="h-8 px-3 text-xs whitespace-normal"
               >
                 {column}
-              </th>
+              </TableHead>
             ))}
-          </tr>
-        </thead>
-        <tbody>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
           {item.rows.map((row, index) => (
-            <tr key={index} className="border-b last:border-b-0">
+            <TableRow key={index}>
               {row.map((value, column) => (
-                <td
+                <TableCell
                   key={column}
                   className="max-w-64 whitespace-pre-wrap px-3 py-2 align-top [overflow-wrap:anywhere]"
                 >
                   {value ?? <span className="text-muted-foreground">null</span>}
-                </td>
+                </TableCell>
               ))}
-            </tr>
+            </TableRow>
           ))}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
     </div>
   );
 }

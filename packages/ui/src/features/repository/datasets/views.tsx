@@ -1,3 +1,4 @@
+import { Label } from "@/components/ui/label";
 import { useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
@@ -137,13 +138,13 @@ export function ViewTools({
   const preview = chart && (
     <>
       {edited && (
-        <label className="flex items-center gap-2 text-xs">
+        <Label className="flex items-center gap-2 text-xs">
           <Checkbox
             checked={draft}
             onCheckedChange={(checked) => setDraft(checked === true)}
           />
           Use edited draft instead of the chart’s SQL
-        </label>
+        </Label>
       )}
       {includeChart && (
         <div className="grid gap-1 rounded-md bg-muted px-3 py-2 text-xs wrap-anywhere">

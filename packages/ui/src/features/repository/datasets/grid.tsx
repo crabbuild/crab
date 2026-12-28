@@ -1,3 +1,5 @@
+import { FieldSelect } from "@/components/ui/field-select";
+import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
 import { EditRow, type EditTarget } from "./edit";
 import { DatasetValue, richCell } from "./media";
@@ -28,17 +30,18 @@ const colors = [
   "bg-pink-500/15",
 ];
 
-function Label({ name, id }: { name: string; id: number }) {
+function ClassBadge({ name, id }: { name: string; id: number }) {
   return (
-    <span
+    <Badge
+      variant="secondary"
       className={cn(
-        "inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium",
+        "max-w-full gap-1.5 rounded-md",
         id < 0 ? "bg-muted" : colors[id % colors.length],
       )}
     >
       <span className="truncate">{name}</span>
       <span className="font-mono">{id}</span>
-    </span>
+    </Badge>
   );
 }
 
@@ -90,11 +93,11 @@ function Distribution({
           aria-label={`${name} distribution across full split`}
         >
           {items.map(({ label, count, conditions }) => (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               key={label}
               disabled={!count}
-              className="flex h-full min-w-4 flex-1 items-end rounded-sm hover:bg-background focus-visible:outline focus-visible:outline-ring pointer-coarse:min-w-6"
+              className="h-full min-w-4 flex-1 items-end rounded-sm border-0 p-0 hover:bg-background pointer-coarse:min-w-6"
               title={`${label} · ${count.toLocaleString()} rows`}
               aria-label={`Filter ${label}, ${count.toLocaleString()} rows`}
               onClick={() => filter(conditions)}
@@ -105,7 +108,7 @@ function Distribution({
                   height: count ? Math.max(5, (100 * count) / max) + "%" : 0,
                 }}
               />
-            </button>
+            </Button>
           ))}
         </div>
       ) : (
@@ -158,12 +161,13 @@ export function RowsTable({
     trigger.current?.focus();
   };
   const onKey = (event: React.KeyboardEvent) => {
+    // Portaled select options bubble through React. Keep their arrows and
+    // Escape local to the menu so they never move or dismiss the inspected row.
     if (
       !current ||
-      (event.target instanceof Element &&
-        event.target.closest(
-          "input,textarea,select,button,summary,video,audio,[role=slider]",
-        ))
+      !(event.target instanceof Element) ||
+      !event.currentTarget.contains(event.target) ||
+      event.target.closest("input,textarea,button,video,audio,[role=slider]")
     )
       return;
     if (event.key === "Escape") close();
@@ -267,25 +271,26 @@ export function RowsTable({
                         <div>
                           ClassLabel · {formatCount(names.length, "label")}
                         </div>
-                        <select
-                          className="w-full min-w-0 rounded border bg-background p-1"
-                          aria-label={"Filter " + column + " by class"}
+                        <FieldSelect
+                          className="w-full text-xs"
+                          label={"Filter " + column + " by class"}
                           value=""
-                          onChange={(event) => {
-                            const value = event.target.value;
-                            if (value) filter([{ column, op: "eq", value }]);
-                          }}
-                        >
-                          <option value="" disabled>
-                            Select a class
-                          </option>
-                          {names.map((name, id) => (
-                            <option key={id} value={id}>
-                              {name}
-                            </option>
-                          ))}
-                          <option value="-1">Unlabeled (−1)</option>
-                        </select>
+                          onValueChange={(value) =>
+                            filter([{ column, op: "eq", value }])
+                          }
+                          options={[
+                            {
+                              value: "",
+                              label: "Select a class",
+                              disabled: true,
+                            },
+                            ...names.map((label, id) => ({
+                              value: String(id),
+                              label,
+                            })),
+                            { value: "-1", label: "Unlabeled (−1)" },
+                          ]}
+                        />
                       </div>
                     ) : summary && profile ? (
                       <Distribution
@@ -349,7 +354,7 @@ export function RowsTable({
                       }
                     >
                       {name && typeof value === "number" ? (
-                        <Label name={name} id={value} />
+                        <ClassBadge name={name} id={value} />
                       ) : (
                         richCell(view, value)
                       )}
@@ -422,7 +427,7 @@ export function RowsTable({
                   <dt className="text-xs text-muted-foreground">{field}</dt>
                   <dd className="whitespace-pre-wrap">
                     {name && typeof value === "number" ? (
-                      <Label name={name} id={value} />
+                      <ClassBadge name={name} id={value} />
                     ) : (
                       <DatasetValue
                         key={current.row_idx}

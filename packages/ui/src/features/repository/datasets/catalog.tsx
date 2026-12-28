@@ -1,3 +1,5 @@
+import { FieldSelect } from "@/components/ui/field-select";
+import { Card } from "@/components/ui/card";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -78,21 +80,21 @@ export default function DatasetCatalog({ url }: { url: URL }) {
           <SearchIcon /> Search
         </Button>
         {choices.size > 0 && (
-          <select
-            aria-label="Filter datasets"
-            className="h-9 min-w-0 max-w-full rounded-md border bg-background px-2 text-sm sm:max-w-72"
+          <FieldSelect
+            label="Filter datasets"
+            className="sm:max-w-72"
             value={tag}
-            onChange={(event) =>
-              navigate(address("/-/datasets", query, event.target.value))
+            onValueChange={(value) =>
+              navigate(address("/-/datasets", query, value))
             }
-          >
-            <option value="">All metadata</option>
-            {[...choices].map((value) => (
-              <option key={value} value={value}>
-                {tagLabel(value)}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "All metadata" },
+              ...Array.from(choices, (value) => ({
+                value,
+                label: tagLabel(value),
+              })),
+            ]}
+          />
         )}
         {(query || tag) && (
           <Button variant="ghost" asChild>
@@ -108,45 +110,47 @@ export default function DatasetCatalog({ url }: { url: URL }) {
                 {items.map((dataset) => (
                   <li
                     key={`${dataset.owner}/${dataset.name}`}
-                    className="flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-4 shadow-xs transition-colors hover:border-muted-foreground/60"
+                    className="min-w-0"
                   >
-                    <div className="min-w-0">
-                      <Link
-                        className="inline-flex max-w-full items-center gap-2 break-all font-semibold hover:underline"
-                        href={repoHref(dataset, {
-                          view: "datasets",
-                          rev: dataset.commit,
-                          repository_id: dataset.id,
-                        })}
-                      >
-                        <DatabaseIcon className="shrink-0 text-muted-foreground" />
+                    <Card className="h-full gap-3 p-4 transition-shadow hover:ring-foreground/30">
+                      <div className="min-w-0">
+                        <Link
+                          className="inline-flex max-w-full items-center gap-2 break-all font-semibold hover:underline"
+                          href={repoHref(dataset, {
+                            view: "datasets",
+                            rev: dataset.commit,
+                            repository_id: dataset.id,
+                          })}
+                        >
+                          <DatabaseIcon className="shrink-0 text-muted-foreground" />
+                          <span>
+                            {dataset.owner}/{dataset.name}
+                          </span>
+                        </Link>
+                        {dataset.description && (
+                          <p className="mt-1 line-clamp-3 break-words text-sm text-muted-foreground">
+                            {dataset.description}
+                          </p>
+                        )}
+                      </div>
+                      <DatasetTags tags={dataset.tags} query={query} />
+                      <div className="mt-auto flex flex-wrap items-center gap-3 border-t pt-3 text-xs text-muted-foreground">
                         <span>
-                          {dataset.owner}/{dataset.name}
+                          {dataset.configurations}{" "}
+                          {dataset.configurations === 1
+                            ? "configuration"
+                            : "configurations"}
                         </span>
-                      </Link>
-                      {dataset.description && (
-                        <p className="mt-1 line-clamp-3 break-words text-sm text-muted-foreground">
-                          {dataset.description}
-                        </p>
-                      )}
-                    </div>
-                    <DatasetTags tags={dataset.tags} query={query} />
-                    <div className="mt-auto flex flex-wrap items-center gap-3 border-t pt-3 text-xs text-muted-foreground">
-                      <span>
-                        {dataset.configurations}{" "}
-                        {dataset.configurations === 1
-                          ? "configuration"
-                          : "configurations"}
-                      </span>
-                      <span>
-                        {dataset.splits}{" "}
-                        {dataset.splits === 1 ? "split" : "splits"}
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <GitCommitIcon />
-                        <code>{short(dataset.commit)}</code>
-                      </span>
-                    </div>
+                        <span>
+                          {dataset.splits}{" "}
+                          {dataset.splits === 1 ? "split" : "splits"}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <GitCommitIcon />
+                          <code>{short(dataset.commit)}</code>
+                        </span>
+                      </div>
+                    </Card>
                   </li>
                 ))}
               </ul>

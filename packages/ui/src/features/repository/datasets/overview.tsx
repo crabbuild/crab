@@ -1,7 +1,9 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { Badge } from "@/components/ui/badge";
 import { Link } from "@/components/navigation/link";
 import { formatCount } from "@/lib/format";
 import type { Repository } from "@/lib/api";
-import { ChevronDownIcon, DatabaseIcon } from "@primer/octicons-react";
+import { DatabaseIcon } from "@primer/octicons-react";
 import type { DatasetManifest, DatasetSplit } from "./model";
 
 const labels = new Map([
@@ -38,14 +40,19 @@ export function DatasetTags({
         if (query) params.set("q", query);
         params.set("tag", tag);
         return (
-          <Link
+          <Badge
+            asChild
             key={tag}
-            href={"/-/datasets?" + params}
-            className="max-w-full rounded-md border bg-background px-2 py-1 break-all text-muted-foreground hover:border-foreground hover:text-foreground"
-            aria-label={"Find datasets · " + tagLabel(tag)}
+            variant="outline"
+            className="h-auto max-w-full rounded-md bg-background py-1 break-all whitespace-normal text-muted-foreground hover:border-foreground"
           >
-            {tagLabel(tag)}
-          </Link>
+            <Link
+              href={"/-/datasets?" + params}
+              aria-label={"Find datasets · " + tagLabel(tag)}
+            >
+              {tagLabel(tag)}
+            </Link>
+          </Badge>
         );
       })}
     </div>
@@ -69,26 +76,33 @@ export function DatasetOverview({
       aria-label="Dataset overview"
       className="min-w-0 rounded-lg border bg-muted/20 px-3 py-2"
     >
-      <details className="group peer min-w-0 text-sm">
-        <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1">
-          <DatabaseIcon className="shrink-0" />
-          <span
-            className="min-w-0 flex-1 truncate font-semibold"
-            title={repo.owner + "/" + repo.name}
-          >
-            {repo.owner}/{repo.name}
-          </span>
-          {repo.visibility && (
-            <span className="hidden rounded border px-1.5 text-xs capitalize sm:inline">
-              {repo.visibility}
+      <Disclosure
+        className="peer min-w-0 text-sm"
+        summaryClassName="w-full min-w-0 gap-2"
+        summary={
+          <>
+            <DatabaseIcon className="shrink-0" />
+            <span
+              className="min-w-0 flex-1 truncate font-semibold"
+              title={repo.owner + "/" + repo.name}
+            >
+              {repo.owner}/{repo.name}
             </span>
-          )}
-          <span className="text-xs font-medium text-muted-foreground">
-            {formatCount(configs.size, "configuration")} ·{" "}
-            {formatCount(manifest.splits.length, "split")}
-          </span>
-          <ChevronDownIcon className="group-open:rotate-180" />
-        </summary>
+            {repo.visibility && (
+              <Badge
+                variant="outline"
+                className="hidden capitalize sm:inline-flex"
+              >
+                {repo.visibility}
+              </Badge>
+            )}
+            <span className="text-xs font-medium text-muted-foreground">
+              {formatCount(configs.size, "configuration")} ·{" "}
+              {formatCount(manifest.splits.length, "split")}
+            </span>
+          </>
+        }
+      >
         {repo.description && (
           <p className="mt-2 text-sm break-words text-muted-foreground">
             {repo.description}
@@ -117,9 +131,9 @@ export function DatasetOverview({
             </Link>
           ))}
         </nav>
-      </details>
+      </Disclosure>
       {manifest.tags?.length ? (
-        <div className="mt-2 hidden peer-open:block sm:block">
+        <div className="mt-2 hidden peer-data-[state=open]:block sm:block">
           <DatasetTags tags={manifest.tags} />
         </div>
       ) : null}

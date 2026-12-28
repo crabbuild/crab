@@ -1,3 +1,5 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { Label } from "@/components/ui/label";
 import { ReportIssue } from "@/features/issues/source";
 import type { CodeThemes } from "@/lib/code-theme";
 import { RepositoryMarkdown } from "../files/markdown";
@@ -104,10 +106,13 @@ function DatasetFiles({
   const selectedFiles = useMemo(() => (file ? [file] : []), [file]);
   return (
     <>
-      <details open={!file} key={file ?? folder} className="rounded-lg border">
-        <summary className="cursor-pointer px-4 py-3 font-medium wrap-anywhere">
-          {folder ? displayHex(folder) : "Repository data files"}
-        </summary>
+      <Disclosure
+        expanded={!file}
+        key={file ?? folder}
+        className="rounded-lg border"
+        summaryClassName="px-4 py-3 font-medium wrap-anywhere"
+        summary={folder ? displayHex(folder) : "Repository data files"}
+      >
         <Result state={tree} timingLabel="Repository files">
           {(page) => {
             const entries = page.items.filter(
@@ -189,7 +194,7 @@ function DatasetFiles({
             );
           }}
         </Result>
-      </details>
+      </Disclosure>
       {file && (
         <section className="min-w-0 space-y-3" aria-label="Selected data file">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -338,12 +343,12 @@ function DatasetSplits({
   const selectionControls = (
     <>
       <div className="flex min-w-0 items-center gap-1.5 max-sm:flex-[1_0_6rem] max-sm:flex-col max-sm:items-start">
-        <label
+        <Label
           htmlFor={`${controlId}-config`}
           className="text-xs font-medium text-muted-foreground"
         >
           Configuration
-        </label>
+        </Label>
         <Select
           value={splits.length ? config : ""}
           onValueChange={(value) => {
@@ -380,12 +385,12 @@ function DatasetSplits({
         </Select>
       </div>
       <div className="flex min-w-0 items-center gap-1.5 max-sm:flex-[1_0_6rem] max-sm:flex-col max-sm:items-start">
-        <label
+        <Label
           htmlFor={`${controlId}-split`}
           className="text-xs font-medium text-muted-foreground"
         >
           Split
-        </label>
+        </Label>
         <Select
           disabled={!splits.length}
           value={split?.split ?? ""}

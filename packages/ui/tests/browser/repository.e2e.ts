@@ -6009,13 +6009,20 @@ test("Data Studio loads and runs a tracked Python package at the selected revisi
   ).toContainText('name = "tracked-example"');
   await expect(tree.getByText("dataset.parquet")).toHaveCount(0);
   await expect(
-    workbench.getByRole("button", { name: "Run Python" }),
+    workbench.getByRole("button", { name: "Run Python", exact: true }),
   ).toBeDisabled();
   prepared = true;
-  await workbench.getByText("Prepare the dataset sample to run Python").click();
+  await workbench
+    .getByRole("button", {
+      name: "Prepare the dataset sample to run Python",
+      exact: true,
+    })
+    .click();
   await workbench.getByRole("button", { name: "Check status" }).click();
   await workbench.getByRole("tab", { name: "run.py" }).click();
-  await workbench.getByRole("button", { name: "Run Python" }).click();
+  await workbench
+    .getByRole("button", { name: "Run Python", exact: true })
+    .click();
   await expect(
     workbench
       .getByRole("region", { name: "Output" })
@@ -6060,9 +6067,10 @@ test("Data Studio opens a runnable multi-file project from its guides", async ({
   await workbench.getByRole("button", { name: "Workbench tools" }).click();
   await workbench.getByRole("button", { name: "Documents" }).click();
   await page.getByRole("menuitem", { name: "Workbench basics" }).click();
+  await page.getByRole("combobox", { name: "Topic" }).click();
   await page
-    .getByRole("combobox", { name: "Topic" })
-    .selectOption("troubleshoot");
+    .getByRole("option", { name: "Troubleshooting", exact: true })
+    .click();
   await expect(
     page
       .getByRole("dialog", { name: "Troubleshooting" })
@@ -12613,9 +12621,9 @@ test("Data Studio decodes class names and sends numeric filters at the selected 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(positive).toBeInViewport({ ratio: 1 });
   const overview = page.getByRole("region", { name: "Dataset overview" });
-  await overview.locator("summary").click();
+  await overview.getByRole("button", { name: /configuration/ }).click();
   await expect(overview.getByText("License · mit")).toBeVisible();
-  await overview.locator("summary").click();
+  await overview.getByRole("button", { name: /configuration/ }).click();
   await expectNoAccessibilityViolations(page);
   await page.setViewportSize({ width: 1280, height: 800 });
   await expectNoAccessibilityViolations(page);
@@ -12625,7 +12633,10 @@ test("Data Studio decodes class names and sends numeric filters at the selected 
     .toBe("1");
   await grid
     .getByRole("combobox", { name: "Filter label by class" })
-    .selectOption({ label: "Negative" });
+    .press("Enter");
+  await page
+    .getByRole("option", { name: "Negative", exact: true })
+    .press("Enter");
   await expect(positive).toHaveCount(0);
   await expect(grid.getByRole("cell", { name: "Negative · 0" })).toBeVisible();
   expect(filters).toEqual(["0"]);
@@ -12634,8 +12645,10 @@ test("Data Studio decodes class names and sends numeric filters at the selected 
     .click();
   const row = page.getByRole("dialog", { name: "Row 1" });
   await expect(row.getByLabel("Row JSON")).toContainText('"label": 0');
-  await row.getByText("1 field", { exact: true }).click();
-  await expect(row.locator("details pre")).toContainText('"score": 0');
+  const details = row.getByRole("button", { name: "1 field", exact: true });
+  await details.click();
+  await expect(details).toHaveAttribute("aria-expanded", "true");
+  await expect(row.getByText('{ "score": 0 }', { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Remove condition 1" }).click();
   await expect(positive).toBeVisible();
 });
@@ -12747,7 +12760,7 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
   });
   await page.goto("/team/project/datasets/main");
   const grid = page.getByRole("table", { name: "Dataset rows" });
-  const image = grid.getByText("Show image · img.png");
+  const image = grid.getByRole("button", { name: "Show image · img.png" });
   await expect(image).toBeVisible();
   await expect(grid.getByText("1 message · Hello")).toBeVisible();
   expect(imageReads).toBe(0);
@@ -12757,7 +12770,10 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
   await image.press("Enter");
   await expect(grid.getByRole("img")).toHaveCount(0);
   await page.getByText("Lineage, quality and releases").click();
-  await page.getByLabel("Compare with revision").selectOption(pathParent);
+  await page.getByRole("combobox", { name: "Compare with revision" }).click();
+  await page
+    .getByRole("option", { name: "Compare with previous", exact: true })
+    .click();
   await expect(page.getByText("Type changed")).toBeVisible();
   await page.getByRole("button", { name: "Copy training reference" }).click();
   expect(
@@ -12770,7 +12786,18 @@ test("Data Studio compares commits, previews pinned media and proposes a JSONL c
   await expect(page.getByLabel("trace timeline")).toContainText("lookup");
   await page.getByText("Preview image").click();
   await expect(page.getByRole("img", { name: "img.png" })).toBeVisible();
-  await page.getByText("Edit a cell on a new branch").click();
+  await page
+    .getByRole("button", { name: "Edit a cell on a new branch" })
+    .click();
+  const field = page.getByRole("combobox", { name: "Field", exact: true });
+  await field.press("Enter");
+  await expect(
+    page.getByRole("option", { name: "photo", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Escape");
+  await expect(field).toBeFocused();
+  await expect(field).toHaveText("label");
   await page.getByLabel("JSON value").fill('"better"');
   await page.getByLabel("New branch", { exact: true }).fill("data/fix");
   await page.getByRole("button", { name: "Commit and review" }).click();

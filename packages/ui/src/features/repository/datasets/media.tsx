@@ -1,3 +1,4 @@
+import { Disclosure } from "@/components/ui/collapsible";
 import { lazy, Suspense, useState } from "react";
 import { endpoint, useRequest } from "@/lib/api";
 import { formatCount } from "@/lib/format";
@@ -32,15 +33,18 @@ function Media({
   const { repo, rev } = view;
   const [open, setOpen] = useState(false);
   return (
-    <details
+    <Disclosure
       className="min-w-0 whitespace-normal"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="max-w-full text-xs font-medium text-foreground"
+      summary={
+        <span className="truncate">
+          {inline
+            ? "Show " + descriptor.kind + " · " + name
+            : "Preview " + descriptor.kind}
+        </span>
+      }
     >
-      <summary className="cursor-pointer truncate text-xs font-medium text-foreground">
-        {inline
-          ? "Show " + descriptor.kind + " · " + name
-          : "Preview " + descriptor.kind}
-      </summary>
       {open && (
         <Source
           repo={repo}
@@ -50,7 +54,7 @@ function Media({
           descriptor={descriptor}
         />
       )}
-    </details>
+    </Disclosure>
   );
 }
 
@@ -198,16 +202,18 @@ export function DatasetValue({
     );
   if (object(value) || Array.isArray(value)) {
     return (
-      <details>
-        <summary className="cursor-pointer text-xs">
-          {Array.isArray(value)
+      <Disclosure
+        summaryClassName="text-xs"
+        summary={
+          Array.isArray(value)
             ? formatCount(value.length, "item")
-            : formatCount(Object.keys(value).length, "field")}
-        </summary>
+            : formatCount(Object.keys(value).length, "field")
+        }
+      >
         <pre className="max-h-72 overflow-auto rounded bg-muted p-2 text-xs">
           {JSON.stringify(value, null, 2)}
         </pre>
-      </details>
+      </Disclosure>
     );
   }
   return typeof value === "string" ? value : JSON.stringify(value);

@@ -13,6 +13,7 @@ import {
   CheckIcon,
 } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
 import {
   Popover,
   PopoverContent,
@@ -187,13 +188,13 @@ export function useGrid(columns: string[], gutter = 52) {
             Reset layout
           </Button>
         </div>
-        <label className="flex items-center gap-2 text-sm">
+        <Label>
           <Checkbox
             checked={compact}
             onCheckedChange={(v) => setCompact(v === true)}
           />
           Compact rows
-        </label>
+        </Label>
         <div className="border-t pt-2">
           <div className="mb-1 flex justify-between text-xs text-muted-foreground">
             <span>Visible columns</span>
@@ -201,7 +202,7 @@ export function useGrid(columns: string[], gutter = 52) {
           </div>
           {columns.map((name, i) => (
             <div key={i} className="flex items-center justify-between gap-2">
-              <label className="flex min-w-0 items-center gap-2 text-sm wrap-anywhere">
+              <Label className="min-w-0 wrap-anywhere">
                 <Checkbox
                   checked={!hidden.includes(i)}
                   disabled={visible.length === 1 && visible[0] === i}
@@ -212,7 +213,7 @@ export function useGrid(columns: string[], gutter = 52) {
                   }
                 />
                 {name || "Column " + (i + 1)}
-              </label>
+              </Label>
               <Button
                 variant={pins.includes(i) ? "secondary" : "ghost"}
                 size="icon-sm"
@@ -310,12 +311,13 @@ export function GridCell({
     >
       {children ?? text}
       {status && (
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          size="icon-xs"
           tabIndex={-1}
           aria-label="Copy cell"
           title="Copy cell"
-          className="grid-copy"
+          className="grid-copy h-auto"
           onClick={copy}
         >
           {status === "Copy" ? (
@@ -330,7 +332,7 @@ export function GridCell({
               {status}
             </span>
           )}
-        </button>
+        </Button>
       )}
     </td>
   );

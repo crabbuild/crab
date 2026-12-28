@@ -1,3 +1,6 @@
+import { Disclosure } from "@/components/ui/collapsible";
+import { FieldSelect } from "@/components/ui/field-select";
+import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useState } from "react";
 import { Link } from "@/components/navigation/link";
@@ -193,13 +196,13 @@ export function ProfileComparison({
           </p>
           {comparing && (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="flex items-center gap-2 font-medium">
+              <Label className="flex items-center gap-2 font-medium">
                 <Checkbox
                   checked={changedOnly}
                   onCheckedChange={(v) => setChangedOnly(v === true)}
                 />
                 Changed fields only
-              </label>
+              </Label>
               <span className="text-xs text-muted-foreground">
                 {changed.length} of {fields.length} fields changed · pp =
                 percentage points
@@ -311,11 +314,12 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
   const selection = keys.includes(chosen) ? chosen : keys[0];
   const split = b.get(selection) ?? a.get(selection);
   return (
-    <details
+    <Disclosure
       className="my-2 min-w-0 rounded-lg border p-3 text-sm"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onOpenChange={setOpen}
+      summaryClassName="font-medium"
+      summary="Dataset changes"
     >
-      <summary className="cursor-pointer font-medium">Dataset changes</summary>
       {open &&
         (left.error || right.error ? (
           <p role="alert">Dataset metadata unavailable for this comparison.</p>
@@ -325,29 +329,27 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
           <p>No datasets detected at either commit.</p>
         ) : (
           <>
-            <select
-              className="my-2 max-w-full rounded-md border p-2"
-              aria-label="Compare dataset split"
+            <FieldSelect
+              className="my-2"
+              label="Compare dataset split"
               value={selection}
-              onChange={(e) => choose(e.target.value)}
-            >
-              {keys.map((k) => {
-                const s = b.get(k) ?? a.get(k);
-                return (
-                  <option value={k} key={k}>
-                    {s?.config} / {s?.split}
-                    {!a.has(k)
-                      ? " · Added"
-                      : !b.has(k)
-                        ? " · Removed"
-                        : JSON.stringify(a.get(k)?.files) !==
-                            JSON.stringify(b.get(k)?.files)
-                          ? " · File list changed"
-                          : ""}
-                  </option>
-                );
+              onValueChange={choose}
+              options={keys.map((value) => {
+                const split = b.get(value) ?? a.get(value);
+                const change = !a.has(value)
+                  ? " · Added"
+                  : !b.has(value)
+                    ? " · Removed"
+                    : JSON.stringify(a.get(value)?.files) !==
+                        JSON.stringify(b.get(value)?.files)
+                      ? " · File list changed"
+                      : "";
+                return {
+                  value,
+                  label: split?.config + " / " + split?.split + change,
+                };
               })}
-            </select>
+            />
             <ProfileComparison
               before={a.has(selection) ? before : undefined}
               after={b.has(selection) ? after : undefined}
@@ -355,6 +357,6 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
             />
           </>
         ))}
-    </details>
+    </Disclosure>
   );
 }

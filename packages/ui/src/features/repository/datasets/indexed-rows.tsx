@@ -1,3 +1,5 @@
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
 import { useGrid } from "../files/previews/data/grid-controls";
 import { Exports } from "./exports";
 import type { EditTarget } from "./edit";
@@ -381,26 +383,25 @@ function RowBrowser({
                     Columns to read
                   </legend>
                   {index.columns.map(({ id, name }) => (
-                    <label
+                    <Label
                       key={id}
                       className="flex items-start gap-2 break-all text-sm"
                     >
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 size-4 accent-primary"
+                      <Checkbox
+                        className="mt-0.5"
                         checked={projected.includes(id)}
                         disabled={projected.length === 1 && projected[0] === id}
-                        onChange={() => {
+                        onCheckedChange={(checked) => {
                           setProjected((current) =>
-                            current.includes(id)
-                              ? current.filter((column) => column !== id)
-                              : [...current, id],
+                            checked === true
+                              ? [...current, id]
+                              : current.filter((column) => column !== id),
                           );
                           setOffsets(FIRST_PAGE);
                         }}
                       />
                       {name}
-                    </label>
+                    </Label>
                   ))}
                 </fieldset>
               </PopoverContent>

@@ -79,9 +79,13 @@ test("dataset review loads profiles only on demand at the recorded base and head
   await expect(table).toContainText("Missing rate increased");
   await expect(table).toContainText('"CA" × 2');
   await expect(table).toContainText('"CA" × 1');
-  await expect(page.getByLabel("Compare dataset split")).toContainText(
-    "validation · Added",
-  );
+  const choose = page.getByRole("combobox", { name: "Compare dataset split" });
+  await choose.click();
+  await expect(
+    page.getByRole("option", { name: "default / validation · Added" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(choose).toBeFocused();
   await expect(table).toContainText("+50 pp");
   await expect(table).toContainText("Distribution changed");
   await expect(table).toContainText("Outside head profile");

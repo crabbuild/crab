@@ -1,3 +1,4 @@
+import { Disclosure } from "@/components/ui/collapsible";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -163,10 +164,10 @@ export default function PythonWorkbench({
     sample.data && "state" in sample.data ? sample.data : undefined;
   const rows = sample.data && "rows" in sample.data ? sample.data : undefined;
   const sampleNotice = pending ? (
-    <details className="shrink-0 border-b px-3 py-2 text-xs">
-      <summary className="cursor-pointer">
-        Prepare the dataset sample to run Python
-      </summary>
+    <Disclosure
+      className="shrink-0 border-b px-3 py-2 text-xs"
+      summary="Prepare the dataset sample to run Python"
+    >
       <div className="pt-2">
         <IndexPreparing
           repo={repo}
@@ -178,7 +179,7 @@ export default function PythonWorkbench({
           onRetry={sample.retry}
         />
       </div>
-    </details>
+    </Disclosure>
   ) : rows ? null : (
     <div className="shrink-0 border-b px-3 py-2 text-xs">
       <Result state={sample} timingLabel="Python sample">

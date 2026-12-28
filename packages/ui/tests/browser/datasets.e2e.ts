@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { expectNoAccessibilityViolations } from "./accessibility";
 
 const commit = "a".repeat(40);
 const repositoryId = "00000000-0000-4000-8000-000000000099";
@@ -101,9 +102,8 @@ test("catalog filters persist across empty windows and reset from mobile", async
     /q=reviews&tag=language%3Afr&after=lab%2Farchive/,
   );
   await page.reload();
-  await expect(
-    catalog.getByRole("combobox", { name: "Filter datasets" }),
-  ).toHaveValue("language:fr");
+  const filter = catalog.getByRole("combobox", { name: "Filter datasets" });
+  await expect(filter).toHaveText("Language · fr");
   await expect(
     catalog.getByRole("link", { name: "lab/reviews" }),
   ).toHaveAttribute(
@@ -113,6 +113,11 @@ test("catalog filters persist across empty windows and reset from mobile", async
   expect(await catalog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
     true,
   );
+  await expectNoAccessibilityViolations(page);
+  await filter.click();
+  await page.getByRole("option", { name: "All metadata" }).click();
+  await expect(page).toHaveURL(/\/-\/datasets\?q=reviews$/);
+  await expect(filter).toHaveText("All metadata");
   await catalog.getByRole("link", { name: "Clear filters" }).click();
   await expect(page).toHaveURL(/\/-\/datasets$/);
   await expect(catalog.getByRole("searchbox")).toHaveValue("");

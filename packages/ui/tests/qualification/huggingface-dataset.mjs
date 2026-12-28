@@ -63,9 +63,10 @@ try {
   // Both compressed shards and their declared types must reach DuckDB.
   await page.goto("/-/datasets");
   const catalog = page.getByRole("region", { name: "Dataset catalog" });
-  await catalog
-    .getByRole("combobox", { name: "Filter datasets" })
-    .selectOption("language:fr");
+  await catalog.getByRole("combobox", { name: "Filter datasets" }).click();
+  await page
+    .getByRole("option", { name: "Language · fr", exact: true })
+    .click();
   await expect(
     catalog.getByRole("link", { name: "alice/reviews" }),
   ).toHaveCount(0);
@@ -76,7 +77,7 @@ try {
   const overview = studio.getByRole("region", { name: "Dataset overview" });
   await expect(overview.getByText("License · mit")).toBeVisible();
   await expect(overview.getByText("Format · CSV")).toBeVisible();
-  await overview.locator("summary").click();
+  await overview.getByRole("button", { name: /configuration/ }).click();
   await expect(
     overview.getByRole("link", { name: /default \/ train/ }),
   ).toHaveAttribute("aria-current", "page");
@@ -84,9 +85,8 @@ try {
   await expect(rows.getByRole("cell", { name: "pos · 1" })).toBeVisible({
     timeout: 45000,
   });
-  await rows
-    .getByRole("combobox", { name: "Filter label by class" })
-    .selectOption({ label: "neg" });
+  await rows.getByRole("combobox", { name: "Filter label by class" }).click();
+  await page.getByRole("option", { name: "neg", exact: true }).click();
   await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
   await expect(rows.getByRole("cell", { name: "neg · 0" })).toBeVisible();
   await expect(rows.getByRole("cell", { name: "red apple" })).toHaveCount(0);
@@ -108,7 +108,9 @@ try {
   // Use a separate private fixture for Git writes, keeping the streamed source
   // unchanged. Check the original large integer directly in the committed bytes.
   await page.goto("/alice/edits/datasets/main");
-  await rows.getByText("Show image · img.png").click({ timeout: 45000 });
+  await rows
+    .getByRole("button", { name: "Show image · img.png" })
+    .click({ timeout: 45000 });
   await expect(rows.getByRole("img", { name: "img.png" })).toBeVisible();
   await studio
     .getByRole("button", { name: "Inspect row 1", exact: true })
@@ -120,9 +122,8 @@ try {
   await expect(studio.getByRole("dialog", { name: "Row 1" })).toContainText(
     "JSON value",
   );
-  await studio
-    .getByRole("combobox", { name: "Field", exact: true })
-    .selectOption("label");
+  await studio.getByRole("combobox", { name: "Field", exact: true }).click();
+  await page.getByRole("option", { name: "label", exact: true }).click();
   await studio.getByLabel("JSON value").fill('"after"');
   await studio.getByLabel("New branch", { exact: true }).fill("data/review");
   const write = page.waitForResponse(
