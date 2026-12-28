@@ -221,6 +221,10 @@ async fn hub_lists_readable_datasets_with_hub_filters_order_and_pages() {
         "?cursor=not-a-cursor".to_owned(),
         "?limit=0".to_owned(),
         "?sort=stars".to_owned(),
+        "?filter=unknown:example".to_owned(),
+        "?filter=language:".to_owned(),
+        "?full=true".to_owned(),
+        "?expand=siblings".to_owned(),
     ] {
         let response = h
             .http
@@ -230,5 +234,60 @@ async fn hub_lists_readable_datasets_with_hub_filters_order_and_pages() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
     }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_filters_follow_pages_and_refresh_after_a_private_card_change() {
+    let h = Harness::with_ci_key("huggingface").await;
+    let token = alice(&h).await;
+    let listener = serve(&h).await;
+    let endpoint = &listener.endpoint;
+    let client = Client {
+        h: &h,
+        endpoint,
+        token: &token,
+    };
+    for (name, language) in [("a", "en"), ("b", "fr"), ("c", "fr")] {
+        let (status, created) = client
+            .json(
+                Method::POST,
+                "/api/repos/create",
+                json!({"name":name,"type":"dataset","visibility":"private"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let card = format!("---\nlanguage: {language}\nlicense: mit\n---\n");
+        let (status, committed) = client
+            .commit(
+                &format!("alice/{name}"),
+                &[
+                    super::header("Add split"),
+                    super::file("train.csv", b"id\n1\n"),
+                    super::file("README.md", card.as_bytes()),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{committed}");
+    }
+    let query = "?author=alice&filter=language%3Afr&filter=license%3Amit&limit=1";
+    let (ids, pages) = follow(&h, endpoint, query, Some(&token)).await;
+    assert_eq!(ids, ["alice/b", "alice/c"]);
+    assert_eq!(pages, 2);
+    assert!(follow(&h, endpoint, query, None).await.0.is_empty());
+    let (status, committed) = client
+        .commit(
+            "alice/b",
+            &[
+                super::header("Correct language"),
+                super::file("README.md", b"---\nlanguage: en\nlicense: mit\n---\n"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(
+        follow(&h, endpoint, query, Some(&token)).await.0,
+        ["alice/c"]
+    );
     h.close().await;
 }

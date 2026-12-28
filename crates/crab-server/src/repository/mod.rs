@@ -144,6 +144,7 @@ pub(crate) struct Repository {
     /// change installs a new repository object, so its followers start over.
     pub(crate) code_index_source: Mutex<Option<String>>,
     pub(crate) dataset_source: Mutex<Option<String>>,
+    pub(crate) dataset_discovery: Mutex<Option<crate::api::datasets::DiscoveryEntry>>,
     maintenance: Mutex<MaintenanceState>,
     pub(crate) integrity: crate::integrity::Status,
 }
@@ -340,6 +341,7 @@ impl Repository {
             projection_source: Mutex::new(None),
             code_index_source: Mutex::new(None),
             dataset_source: Mutex::new(None),
+            dataset_discovery: Mutex::new(None),
             maintenance: Mutex::new(MaintenanceState::default()),
             integrity: crate::integrity::Status::default(),
         }

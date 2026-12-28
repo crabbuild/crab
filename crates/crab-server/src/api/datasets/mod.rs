@@ -658,6 +658,129 @@ pub(crate) fn missing_manifest(problem: &Problem) -> bool {
     )
 }
 
+/// A projection belongs to one verified Git source, never to a reader.
+/// The preparation follower and cold catalog reads populate the same slot.
+pub(crate) struct DiscoveryEntry {
+    source: String,
+    item: Option<Arc<Metadata>>,
+}
+
+pub(crate) struct Metadata {
+    pub(crate) tags: Vec<String>,
+    pub(crate) commit: String,
+    configurations: usize,
+    splits: usize,
+}
+
+impl Metadata {
+    fn from_dataset(data: &Dataset) -> Self {
+        Self {
+            tags: data.manifest.tags(),
+            commit: data.snapshot.commit_oid().to_string(),
+            configurations: data.manifest.configurations.len(),
+            splits: data.manifest.splits().count(),
+        }
+    }
+}
+
+async fn remember(
+    repo: &Repository,
+    source: String,
+    metadata: Option<Metadata>,
+) -> Option<Arc<Metadata>> {
+    let item = metadata.map(Arc::new);
+    *repo.dataset_discovery.lock().await = Some(DiscoveryEntry {
+        source,
+        item: item.clone(),
+    });
+    item
+}
+
+async fn resolve_candidate(
+    server: &Server,
+    repo: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Option<Arc<Metadata>>, Problem> {
+    let opened = repo.open(server, cancel).await?;
+    let source = opened.source.source_token.clone();
+    let data = match open_snapshot(opened, None, cancel).await {
+        Ok(data) => {
+            let item = Metadata::from_dataset(&data);
+            Some(data.operation.finish(Ok(item)).await?)
+        }
+        Err(problem) if missing_manifest(&problem) => None,
+        Err(problem) => return Err(problem),
+    };
+    Ok(remember(repo, source, data).await)
+}
+
+#[derive(Default)]
+pub(crate) struct Matches {
+    pub(crate) items: std::collections::HashMap<uuid::Uuid, Arc<Metadata>>,
+    pub(crate) checked: usize,
+    pub(crate) unavailable: usize,
+}
+
+/// Input order is the requested total order after the incoming cursor.
+/// Only cold entries consume the per-request Git budget. Never skip a cold
+/// entry at the boundary or a later page could lose a matching dataset.
+pub(crate) async fn lookup(
+    server: &Server,
+    principal: &Principal,
+    candidates: Vec<Arc<Repository>>,
+) -> Result<Matches, Problem> {
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    tokio::time::timeout(DEADLINE, async {
+        let mut result = Matches::default();
+        let mut cold = Vec::new();
+        for repo in candidates {
+            let source = repo.observed_source().await;
+            let cached = repo.dataset_discovery.lock().await;
+            if let Some(entry) = cached
+                .as_ref()
+                .filter(|entry| Some(&entry.source) == source.as_ref())
+            {
+                if let Some(item) = &entry.item {
+                    result.items.insert(repo.id, item.clone());
+                }
+            } else if cold.len() == DISCOVERY_WINDOW {
+                break;
+            } else {
+                cold.push(repo.clone());
+            }
+            result.checked += 1;
+        }
+        let reads = stream::iter(cold)
+            .map(|repo| {
+                let cancel = &cancel;
+                async move { (repo.id, resolve_candidate(server, &repo, cancel).await) }
+            })
+            .buffered(4);
+        tokio::pin!(reads);
+        while let Some((id, read)) = reads.next().await {
+            match read {
+                Ok(Some(item)) => {
+                    result.items.insert(id, item);
+                }
+                Ok(None) => {}
+                Err(_) => result.unavailable += 1,
+            }
+        }
+        // Refresh grants in one catalog snapshot after all Git reads, before
+        // computing counts or exposing metadata on either listener.
+        let granted = catalog::visible_matching(server, principal, None, |repo| {
+            result.items.contains_key(&repo.id)
+        })
+        .await?;
+        let ids: HashSet<_> = granted.into_iter().map(|row| row.repository.id).collect();
+        result.items.retain(|id, _| ids.contains(id));
+        Ok(result)
+    })
+    .await
+    .map_err(|_| Problem::Timeout)?
+}
+
 async fn discover(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -667,83 +790,72 @@ async fn discover(
     let Ok(admission) = read_admission::acquire_metadata(&server) else {
         return Ok(read_admission::busy());
     };
-    let cancel = server.cancellation.child_token();
-    let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
         let term = &query.term;
         let ranked = matches!(query.sort.as_str(), "relevance" | "updated");
         let visible = catalog::visible_matching(&server, &principal, None, |repo| {
             let address = format!("{}/{}", repo.config.owner, repo.config.name);
-            (ranked || address > query.after) && (address.to_lowercase().contains(term) || repo.config.description.to_lowercase().contains(term))
-        }).await?;
-        let mut candidates: Vec<_> = visible.into_iter().filter_map(|row| {
-            let cursor = query.cursor(&row);
-            (cursor > query.after).then_some((cursor, row.repository))
-        }).collect();
-        candidates.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let next = (candidates.len() > DISCOVERY_WINDOW)
-            .then(|| candidates[DISCOVERY_WINDOW - 1].0.clone());
-        let checked = stream::iter(candidates.into_iter().take(DISCOVERY_WINDOW))
-            .map(|(_, repo)| {
-                let (server, cancel, principal) = (&server, &cancel, &principal);
-                async move {
-                    let data = match open(server, &repo, None, cancel).await {
-                        Ok(data) => data,
-                        Err(problem) if missing_manifest(&problem) => return Ok(None),
-                        Err(problem) => return Err(problem),
-                    };
-                    data.operation.finish(Ok(())).await?;
-                    // A grant can change while opening Git. Only return metadata
-                    // after checking the current repository membership again.
-                    match app::membership(server, principal, &repo).await {
-                        Ok(_) => {}
-                        Err(app::Error::NotFound) => return Ok(None),
-                        Err(error) => return Err(error.into()),
-                    }
-                    Ok(Some(CatalogItem {
-                        tags: data.manifest.tags(),
-                        id: repo.id,
-                        owner: repo.config.owner.clone(),
-                        name: repo.config.name.clone(),
-                        description: repo.config.description.clone(),
-                        commit: data.snapshot.commit_oid().to_string(),
-                        configurations: data.manifest.configurations.len(),
-                        splits: data.manifest.splits().count(),
-                    }))
-                }
-            })
-            .buffered(4)
-            .collect::<Vec<Result<_, Problem>>>()
-            .await;
-        let mut unavailable = 0;
-        // Compute choices only from this authorized window. Filtering never
-        // expands the scan, even when a whole page has no matches.
-        let mut counts = std::collections::BTreeMap::new();
-        let items: Vec<_> = checked
+            (ranked || address > query.after)
+                && (address.to_lowercase().contains(term)
+                    || repo.config.description.to_lowercase().contains(term))
+        })
+        .await?;
+        let mut candidates: Vec<_> = visible
             .into_iter()
-            .filter_map(|result| match result {
-                Ok(Some(item)) => {
-                    // Within a facet, alternatives are inclusive. Counts keep
-                    // every other facet active, even on an empty result page.
-                    for tag in &item.tags {
-                        let group = tag.split_once(':').map(|(key, _)| key);
-                        let count = counts.entry(tag.clone()).or_insert(0usize);
-                        if query.matches(&item.tags, group) {
-                            *count += 1;
-                        }
-                    }
-                    query.matches(&item.tags, None).then_some(item)
-                }
-                Ok(None) => None,
-                Err(_) => {
-                    unavailable += 1;
-                    None
-                }
+            .filter_map(|row| {
+                let cursor = query.cursor(&row);
+                (cursor > query.after).then_some((cursor, row.repository))
             })
             .collect();
-        Ok::<_, Problem>(no_store(Json(
-            json!({ "items": items, "facets": counts.keys().collect::<Vec<_>>(), "counts": counts, "next": next, "unavailable": unavailable }),
-        )))
+        candidates.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let checked = lookup(
+            &server,
+            &principal,
+            candidates.iter().map(|(_, repo)| repo.clone()).collect(),
+        )
+        .await?;
+        let incomplete = checked.checked < candidates.len();
+        let mut next = incomplete.then(|| candidates[checked.checked - 1].0.clone());
+        let mut counts = std::collections::BTreeMap::new();
+        let mut matches = Vec::new();
+        for (cursor, repo) in candidates.iter().take(checked.checked) {
+            let Some(item) = checked.items.get(&repo.id) else {
+                continue;
+            };
+            for tag in &item.tags {
+                let group = tag.split_once(':').map(|(key, _)| key);
+                let count = counts.entry(tag.clone()).or_insert(0usize);
+                if query.matches(&item.tags, group) {
+                    *count += 1;
+                }
+            }
+            if query.matches(&item.tags, None) {
+                matches.push((cursor, repo, item));
+            }
+        }
+        let total = matches.len();
+        if total > DISCOVERY_WINDOW {
+            next = Some(matches[DISCOVERY_WINDOW - 1].0.clone());
+        }
+        let items: Vec<_> = matches
+            .into_iter()
+            .take(DISCOVERY_WINDOW)
+            .map(|(_, repo, item)| CatalogItem {
+                tags: item.tags.clone(),
+                id: repo.id,
+                owner: repo.config.owner.clone(),
+                name: repo.config.name.clone(),
+                description: repo.config.description.clone(),
+                commit: item.commit.clone(),
+                configurations: item.configurations,
+                splits: item.splits,
+            })
+            .collect();
+        Ok::<_, Problem>(no_store(Json(json!({
+            "items": items, "facets": counts.keys().collect::<Vec<_>>(), "counts": counts,
+            "next": next, "unavailable": checked.unavailable, "matches": total,
+            "partial": incomplete || checked.unavailable > 0 || !query.after.is_empty()
+        }))))
     })
     .await
     .map_err(|_| Problem::Timeout)??;

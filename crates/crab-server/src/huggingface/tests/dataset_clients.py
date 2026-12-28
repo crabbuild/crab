@@ -96,6 +96,12 @@ configs:
     )
 elif sys.argv[1] == "viewer":
     revision = (commit.parent / "typed").read_text()
+    results = list(api.list_datasets(language="fr", filter="license:mit",
+                                     task_categories="text-classification", limit=1))
+    assert [(item.id, item.sha) for item in results] == [("alice/typed", revision)]
+    assert "language:fr" in results[0].tags
+    assert not list(api.list_datasets(language="fr", filter="license:apache-2.0"))
+    assert not list(api.list_datasets(language="fr", token=False))
 
     def viewer(route, **params):
         query = urlencode(dict(dataset="alice/typed", revision=revision, **params))

@@ -31,12 +31,17 @@ async fn discover_head(server: &Server, repo: &Repository) {
         let data = match open_snapshot(opened, None, &cancel).await {
             Ok(data) => data,
             Err(problem) if without_manifest(&problem) => {
+                if missing_manifest(&problem) {
+                    remember(repo, observed.clone(), None).await;
+                }
                 *repo.dataset_source.lock().await = Some(observed);
                 return Ok(());
             }
             Err(problem) => return Err(problem),
         };
+        let metadata = Metadata::from_dataset(&data);
         data.operation.finish(Ok(())).await?;
+        remember(repo, observed.clone(), Some(metadata)).await;
         for split in data.manifest.splits().filter(|split| split.viewer) {
             let key = Key::new(repo, data.snapshot.commit_oid(), &split);
             if observe(server, repo, &key).await?.is_none() {

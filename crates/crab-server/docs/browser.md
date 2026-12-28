@@ -653,8 +653,9 @@ Open **Browse datasets** in the repository catalog or visit `/-/datasets`
 to search repositories by name or description. Select **Filters** to combine
 formats, modalities, languages, licenses, tasks and sizes. Choosing French
 and English plus MIT finds either language under the MIT license. Counts
-reflect this page with the other groups applied. Filters stay active across
-pages, including empty ones.
+reflect the other groups applied across the catalog. During indexing or
+on a continuation page, **in checked results** marks partial counts.
+Follow **Next page** to check more repositories without resetting filters.
 
 Sort by repository address, relevance or repository metadata update time.
 Switch between grid and list without losing your place. **Save search** keeps

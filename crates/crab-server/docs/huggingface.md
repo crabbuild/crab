@@ -51,6 +51,16 @@ With an explicit `[huggingface].url`, the repository’s **Code** menu offers
 Hugging Face CLI and Python download examples for the revision being browsed.
 Private downloads use a Crab personal access token supplied through `HF_TOKEN`.
 
+## Find datasets
+
+Plain `list_datasets` includes readable repositories, including empty upload
+destinations. Request `expand=["tags", "sha"]` or filter to list resolved
+datasets. For example, use `api.list_datasets(language="fr", filter="license:mit")`.
+Repeated filters must all match. Supported groups are `language`, `license`,
+`format`, `modality`, `size_categories` and `task_categories`. Unsupported
+filter groups, expansions and full listings return HTTP 400. Follow the
+pagination link even on an empty page during indexing.
+
 ## Use the Hub clients
 
 Create a personal access token with the `repo` scope
