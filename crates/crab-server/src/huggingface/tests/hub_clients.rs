@@ -494,3 +494,35 @@ async fn stock_dataset_push_prepares_private_splits_and_streams_the_viewed_commi
     worker.abort();
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Playwright Chromium and Python datasets, huggingface_hub and hf_xet"]
+async fn stock_dataset_streams_private_multimodal_shards() {
+    let h = Harness::with_ci_key("huggingface").await;
+    let cookie = h.login().await;
+    h.choose_username(&cookie, "alice").await;
+    let token = personal_token(&h, &cookie).await;
+    let listener = serve(&h).await;
+    let work = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::copy(
+        root.join("src/huggingface/tests/media_stream.py"),
+        work.path().join("hub_clients.py"),
+    )
+    .unwrap();
+    phase("push", work.path(), &listener.endpoint, &token).await;
+    let rev = std::fs::read_to_string(work.path().join("revision")).unwrap();
+    let worker = tokio::spawn(crate::api::datasets::run(h.server.clone()));
+    let status = tokio::process::Command::new("node")
+        .arg(root.join("../../packages/ui/tests/qualification/dataset-media-stream.mjs"))
+        .arg(&h.origin)
+        .arg(rev)
+        .env("CRAB_TEST_SESSION", &cookie)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "Private media qualification failed");
+    phase("stream", work.path(), &listener.endpoint, &token).await;
+    worker.abort();
+    h.close().await;
+}
