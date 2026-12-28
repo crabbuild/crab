@@ -550,9 +550,18 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 ## Data Studio
 
 Open **Browse datasets** in the repository catalog or visit `/-/datasets`
-to search repositories by name or description. Select a
-format, modality, language, license, task or size from the current page to
-filter results. The filter stays active across pages, including empty ones.
+to search repositories by name or description. Select **Filters** to combine
+formats, modalities, languages, licenses, tasks and sizes. Choosing French
+and English plus MIT finds either language under the MIT license. Counts
+reflect this page with the other groups applied. Filters stay active across
+pages, including empty ones.
+
+Sort by repository address, relevance or repository metadata update time.
+Switch between grid and list without losing your place. **Save search** keeps
+up to 20 searches for this account in the current browser. Saved links
+include the search text, tags, sort and layout. They reopen on the first page.
+Use **Unsave search** to remove a saved link.
+
 Open a result to inspect its pinned revision. Expand the configuration and
 split counts to read the description, reveal metadata on mobile or jump to
 another split. Select a metadata chip to find

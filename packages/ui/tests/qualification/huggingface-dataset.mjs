@@ -92,6 +92,30 @@ try {
   await page
     .getByRole("option", { name: "Language · fr", exact: true })
     .click();
+  await catalog
+    .getByRole("button", { name: "Filters (1)", exact: true })
+    .click();
+  const facets = page.getByRole("dialog", { name: "Filter datasets" });
+  await facets.getByRole("checkbox", { name: "mit", exact: true }).check();
+  await facets.getByRole("checkbox", { name: "CSV", exact: true }).check();
+  await facets.getByRole("button", { name: "Apply filters" }).click();
+  await expect(
+    catalog.getByRole("link", { name: "Remove License · mit" }),
+  ).toBeVisible();
+  assert.deepEqual(new URL(page.url()).searchParams.getAll("tag"), [
+    "language:fr",
+    "license:mit",
+    "format:csv",
+  ]);
+  await catalog.getByLabel("List view").click();
+  await page.reload();
+  await expect(catalog.getByLabel("List view")).toHaveAttribute(
+    "data-state",
+    "on",
+  );
+  await expect(
+    catalog.getByRole("link", { name: "alice/typed" }),
+  ).toBeVisible();
   await expect(
     catalog.getByRole("link", { name: "alice/reviews" }),
   ).toHaveCount(0);

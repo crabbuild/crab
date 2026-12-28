@@ -179,7 +179,8 @@ preserves the image path, conversation and 64-bit identifier.
 A third repository checks all eleven Viewer routes, anonymous download
 denial and named class labels across two compressed CSV files.
 Chromium compares the train and test row counts on the pushed dataset.
-It finds the typed dataset by language, checks its pinned field links
+It combines language, license and format filters, reloads the list view,
+checks the typed dataset’s pinned field links
 and filters rows by class name. It compares the original mapping with a branch
 whose class IDs are reversed. It also checks a large ID in a filtered row
 and in the row inspector. The SQL sum must match the values read from
