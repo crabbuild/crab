@@ -12,6 +12,7 @@ const task = ["start", "publish", "recover"].includes(step)
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  if (step === "retry") await page.setViewportSize({ width: 390, height: 760 });
   const path =
     step === "start"
       ? "/alice/restore/issues/1"
@@ -179,6 +180,8 @@ try {
     page.on("request", (request) => {
       if (matches(new URL(request.url()))) writes.push(request.postDataJSON());
     });
+    if (step === "retry")
+      await page.getByRole("button", { name: /Review changes/ }).click();
     await expect(check).toBeVisible({ timeout: 30000 });
     await expect(pull).toHaveCount(0);
     await expect(retry).toHaveCount(0);
@@ -204,6 +207,17 @@ try {
     expect(writes).toEqual([]);
     if (step === "retry") {
       expect(receipt.pull).toBeNull();
+      // Looking up the session must preserve the checked receipt without
+      // retrying the draft or confirming approval on the author's behalf.
+      await page.getByRole("button", { name: "Conversations" }).click();
+      const list = page.getByRole("dialog", { name: "Private conversations" });
+      const current = list.locator('a[aria-current="page"]');
+      await expect(current).toHaveAttribute("href", path);
+      await current.click();
+      await expect(list).toHaveCount(0);
+      await expect(commit).toContainText(receipt.commit);
+      await expect(retry).toBeDisabled();
+      expect(writes).toEqual([]);
       await page.getByLabel(/I reviewed/).check();
       await retry.click();
       await expect(pull).toBeVisible({ timeout: 30000 });

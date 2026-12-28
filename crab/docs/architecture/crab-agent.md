@@ -925,6 +925,21 @@ deadline also retires idle views and titles without polling. Open tabs in
 the same browser signal cancellation and deletion over BroadcastChannel.
 Each receiving tab obtains its own authorization from the server.
 
+Before the first turn arrives, the browser checks that the `starting`
+response names the session in the URL. It shows **Stop** and waits for
+delivery before opening the event stream. The first detail retry waits
+700 ms. The delay doubles to a maximum of 15 seconds. A single uninterrupted
+ten-minute wait can start at most 44 detail reads, including the initial
+read, down from 858 at a fixed 700 ms interval. This is a timer bound
+assuming zero response latency. Reloading or returning to a tab starts
+a fresh authorization check. Once the journal is available the usual
+event cursor and stream retry rules apply.
+
+On phones, a direct session link loads the author’s other titles only
+when they open [Conversations](../../../packages/ui/docs/recovery.md#crab-agent-conversations).
+Closing the list preserves the session URL, in-memory draft, event
+cursor and review. A denied list read hides the entire private view.
+
 On 2026-12-27, the [Chromium fixtures](../../../packages/ui/tests/browser/agents.e2e.ts)
 replayed a four-event answer in two pages. A follow-up fetched only
 `after=4` and `after=6`. A separate stream delivered event 2 and skipped
@@ -939,6 +954,14 @@ previous revision. Advancing one reader's clock hid the follow-up answer.
 Deleting the still-live conversation in the original tab cleared another
 idle tab. The provider saw three requests across both turns. This trial
 used a simulated browser clock for expiry and a real server deletion.
+
+On 2026-12-28 Chromium at 375 px opened the conversation list by
+keyboard and returned to the unsent follow-up at the same commit.
+Stopping a different test session from another tab removed its open
+list and transcript. The phone fixture observed zero session-list
+requests on direct entry and one per opening. A denied second read
+removed all private text. A controlled delivery test stopped a session
+after two detail reads with no event reads and no repeated submission.
 
 Both modes support [clarification](../../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation).
 After settling an `ask_user` decision, Crab charges one tool call, records
@@ -2109,6 +2132,26 @@ objects. The recovered draft heads were `9a550c036e1f` and `2af4d19a9e0a`.
 Both passed the Rust and React regression on the published tree.
 A failing required check blocked each merge with 409. Both became
 eligible after the head passed. Neither draft was merged.
+
+The [mobile recovery trial](../../../crates/crab-server/tests/agent_develop.mjs)
+repeated the two single-node trials on 2026-12-28 with the UI at
+`79e654cff`. The macOS ARM64 peer SHA-256 was
+`cf94d2a84027fc70034764e4de8f6a39bb86cbe0c53858477de87696d0c6a3c4`.
+Cellar, Pi and the loopback provider stayed fixed. The restored checkpoint
+took 92 GETs at both sizes. At 390 px, Chromium checked the recovered
+branch, opened the list and selected the current session. It retained
+the commit and sent no publication request. Each explicit retry sent
+the original approval once and recovered one draft. The published heads
+`7a967c58d500` and `fcb12b199cf3` passed the same Git and required-check
+tests.
+
+The measured retry includes a fresh sign-in, the review and the draft write.
+Neither trial used a range read.
+
+| Unrelated folders | GET | HEAD | LIST | PUT | POST | DELETE | Sent bytes | Received bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 419 | 6 | 18 | 34 | 2 | 2 | 65,921 | 361,425 |
+| 1,200 | 425 | 6 | 18 | 34 | 2 | 2 | 59,301 | 365,400 |
 
 This exercise used the ordinary status API. Running the full Crab checkout
 with an approved live model, signed guest commands, independent Actions

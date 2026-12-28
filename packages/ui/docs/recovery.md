@@ -60,6 +60,16 @@ returning to its tab checks access again. If the live stream skips an event,
 Crab tries twice to read from the last confirmed event. **Reconnect** loads
 the saved history again. Neither action resends a prompt or an answer.
 
+**Starting conversation** means Crab accepted the request and is delivering
+it to the session. **Queued for a worker** means the session has saved
+the turn. You can choose **Stop** in either state. Stopping ends access
+to the conversation, including earlier turns.
+
+On a phone, open **Conversations** to check other sessions. Press Escape,
+close the list or select the current session to keep your unsent draft
+and return to the same view. Opening **All conversations** or a different
+session discards unsent text. Crab keeps that text only in the open tab.
+
 If a submission is unconfirmed, choose **Check submission** in the original
 tab. For a follow-up or answer, look for the saved message. Use **Retry
 original request** only to send the same input with the same ID. A new
