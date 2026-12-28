@@ -522,10 +522,15 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   History keeps up to 24 runs per account and repository. Active runs
   and up to six favorites keep their slots. **Delete run** removes a
   finished receipt, its saved SQL and retained results.
+  **Cancel run** stops a running background query. If completion wins,
+  the result stays available. Refresh history after a failed cancellation
+  to check the winning state before retrying.
   **Reopen** copies a retained statement into a fresh tab. For a different
   binding, use **Open original revision** first. Edit and run explicitly.
   SQL includes literal values. Clear **Keep SQL in my private server history**
-  before running to omit recovery. This preference stays in this browser
+  before running to omit saved statements. Saved SQL also lets the server
+  restart a lost local background attempt at its original commit while
+  the query is eligible for recovery. This preference stays in this browser
   per account and repository. Save important SQL before its receipt rotates.
 - **Column lineage** traces an executed result to its input fields. Choose
   a source to filter direct outputs. Columns used to decide which rows,

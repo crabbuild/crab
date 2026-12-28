@@ -388,6 +388,13 @@ jobs:
           cargo build -p crab-server --locked --bin crab-server
           # Exercise the same binary as both SQL child and HTTP server.
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
+            iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+            iceberg::tests::preview::query::arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
+            iceberg::tests::preview::query::sql_alarm_reopens_the_accepted_commit_after_coordinator_loss \
+            iceberg::tests::preview::query::background_retries_keep_one_private_result_and_recheck_access \
+            iceberg::tests::preview::query::rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows \
+            iceberg::tests::preview::query::two_replicas_reduce_once_after_losing_a_completed_task \
+            iceberg::tests::preview::query::three_replicas_exchange_rows_and_resume_a_stopped_coordinator \
             server::peer_e2e_tests::datasets::three_replicas_prepare_and_scan_an_entire_split; do
             run_test env CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server" \
               cargo test -p crab-server --locked --lib "$test" -- --ignored --exact --nocapture
