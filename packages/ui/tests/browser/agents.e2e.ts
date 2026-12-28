@@ -1113,9 +1113,11 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
       await expect(page.getByText("It runs once.")).toBeVisible();
       await expect.poll(() => cursors).toEqual([4, 6]);
       await page.setViewportSize({ width: 375, height: 740 });
-      await expect(
-        page.getByRole("link", { name: "All conversations" }),
-      ).toBeVisible();
+      await page.getByRole("button", { name: "Conversations" }).click();
+      const all = page.getByRole("link", { name: "All conversations" });
+      await expect(all).toBeVisible();
+      await expect(all).toHaveAttribute("href", "/team/project/agents");
+      await page.keyboard.press("Escape");
       expect(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth,
@@ -1587,7 +1589,7 @@ test("a gap in live events resumes after the confirmed prefix and a denied write
 test("review and conversation scroll independently and keep a mobile draft", async ({
   page,
 }) => {
-  const { expires } = await previewSession(page);
+  const { expires, reads } = await previewSession(page);
   const pane = page.getByRole("region", { name: "Review changes" });
   await expect(pane).toBeVisible();
   const history = page.getByRole("region", { name: "Conversation history" });
@@ -1624,9 +1626,29 @@ test("review and conversation scroll independently and keep a mobile draft", asy
   await limits.click();
   await draft.fill("Keep this draft");
   await page.setViewportSize({ width: 375, height: 740 });
+  const conversation = page.url();
+  const initialReads = reads();
+  const switcher = page.getByRole("button", { name: "Conversations" });
+  await switcher.focus();
+  await page.keyboard.press("Enter");
+  const list = page.getByRole("dialog", { name: "Private conversations" });
+  await expect(list).toBeVisible();
+  const current = list.getByRole("link", { name: /Project filters/ });
+  await expect(current).toHaveAttribute("aria-current", "page");
+  await expect(current).toContainText("completed");
+  await expectNoAccessibilityViolations(page);
+  await page.keyboard.press("Escape");
+  await expect(switcher).toBeFocused();
+  await expect(draft).toHaveValue("Keep this draft");
   await page.getByRole("button", { name: "Review changes (1)" }).click();
   await expect(pane).toBeVisible();
   await expect(draft).toBeHidden();
+  await switcher.click();
+  await current.click();
+  await expect(list).toHaveCount(0);
+  await expect(pane).toBeVisible();
+  await expect(page).toHaveURL(conversation);
+  expect(reads()).toBe(initialReads);
   await page.getByRole("button", { name: "Conversation", exact: true }).click();
   await expect(draft).toHaveValue("Keep this draft");
   await expect(draft).toBeInViewport();
@@ -1635,6 +1657,39 @@ test("review and conversation scroll independently and keep a mobile draft", asy
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
+});
+
+test("a phone reads other session titles only on demand and clears the view on denial", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  let lists = 0;
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname.endsWith("/agents/sessions")) lists++;
+  });
+  await previewSession(page);
+  const prompt = page.getByText("Add a filter to the project list.");
+  await expect(prompt).toBeVisible();
+  expect(lists).toBe(0);
+  const open = page.getByRole("button", { name: "Conversations" });
+  await open.click();
+  const list = page.getByRole("dialog", { name: "Private conversations" });
+  await expect(
+    list.getByRole("link", { name: /Project filters/ }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(open).toBeFocused();
+  expect(lists).toBe(1);
+  await page.route(
+    (url) => url.pathname.endsWith("/agents/sessions"),
+    (route) => route.fulfill({ status: 403 }),
+  );
+  await open.click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(list).toHaveCount(0);
+  await expect(prompt).toHaveCount(0);
+  await expect(page.getByText("Project filters")).toHaveCount(0);
+  expect(lists).toBe(2);
 });
 
 test("preview uses an isolated document and closes on revocation", async ({
@@ -1689,7 +1744,108 @@ test("preview deadline removes the frame without another model request", async (
   await expect(page.getByText(/Preview closed/)).toBeVisible();
 });
 
-test("a running command keeps its progress and stop action while activity is collapsed", async ({
+test("a mismatched delivery receipt never enables Stop or reads private history", async ({
+  page,
+}) => {
+  const { root, session } = await setup(page);
+  await rejectSubmission(page, root);
+  const reads: string[] = [];
+  await page.route(
+    (url) => url.pathname.startsWith(root + "/sessions/"),
+    (route) => {
+      reads.push(new URL(route.request().url()).pathname);
+      return route.fulfill({
+        json: {
+          session_id: "01941d40-a8b2-74ee-b639-8d0671d97034",
+          status: "starting",
+          model_execution: false,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/agents/" + session);
+  await expect(page.getByRole("alert")).toContainText("Conversation changed");
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toHaveCount(0);
+  expect(reads).toEqual([root + "/sessions/" + session]);
+});
+
+test("an accepted submission can be stopped during delivery without starting another turn", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { root, session } = await setup(page);
+  let accept!: () => void;
+  const response = new Promise<void>((resolve) => {
+    accept = resolve;
+  });
+  const writes: string[] = [];
+  let reads = 0;
+  let events = 0;
+  await page.route(
+    (url) => url.pathname.startsWith(root),
+    async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.slice(root.length);
+      if (req.method() === "POST") {
+        writes.push(path);
+        if (path === "/sessions") {
+          await response;
+          return route.fulfill({ status: 202, json: { session_id: session } });
+        }
+        if (path === "/sessions/" + session + "/cancel")
+          return route.fulfill({ status: 202 });
+      }
+      if (path === "/capabilities")
+        return route.fulfill({ json: { profiles: profiles(false) } });
+      if (path === "/sessions") return route.fulfill({ json: [] });
+      if (path === "/sessions/" + session) {
+        reads++;
+        return route.fulfill({
+          json: {
+            session_id: session,
+            status: "starting",
+            model_execution: false,
+          },
+        });
+      }
+      if (path.endsWith("/events")) events++;
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents");
+  const question = page.getByLabel("Question", { exact: true });
+  await question.fill("Trace the request");
+  await page.getByRole("button", { name: "Send question" }).click();
+  await expect(
+    page.getByText("Confirming the selected source and submission…"),
+  ).toBeVisible();
+  await expect(question).toBeDisabled();
+  await page.clock.pauseAt(
+    await page.evaluate(() => new Date(Date.now() + 100).toISOString()),
+  );
+  accept();
+  await expect(page.getByText("Starting conversation…")).toBeVisible();
+  await expect(page.getByText(/recorded of/)).toBeHidden();
+  await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
+  expect(reads).toBe(1);
+  const nextRead = page.waitForResponse(
+    (res) => new URL(res.url()).pathname === root + "/sessions/" + session,
+  );
+  await page.clock.fastForward(700);
+  await (await nextRead).finished();
+  // A stalled handoff must not keep polling at the first retry interval.
+  await page.clock.fastForward(700);
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(question).toBeEnabled();
+  await page.clock.fastForward(60_000);
+  expect(reads).toBe(2);
+  expect(events).toBe(0);
+  expect(writes).toEqual(["/sessions", "/sessions/" + session + "/cancel"]);
+});
+
+test("a queued turn shows live command progress and keeps Stop while activity is collapsed", async ({
   page,
 }) => {
   const { root, session, lifecycle } = await setup(page);
@@ -1701,7 +1857,7 @@ test("a running command keeps its progress and stop action while activity is col
   const detail: AgentSessionView = {
     session_id: session,
     profile: "pilot",
-    status: "running",
+    status: "queued",
     model_execution: true,
     tool_calls: 1,
     remaining_turns: 19,
@@ -1713,13 +1869,17 @@ test("a running command keeps its progress and stop action while activity is col
       issue_version: null,
     },
     title: "Test the checkout",
-    revision: 2,
-    last_seq: 2,
+    revision: 1,
+    last_seq: 1,
     usage,
     resumable: false,
     updated_ms: Date.now(),
     expires_ms: Date.now() + 600_000,
   };
+  let run!: () => void;
+  const claimed = new Promise<void>((resolve) => {
+    run = resolve;
+  });
   await page.route(
     (u) => u.pathname.startsWith(root),
     (route) => {
@@ -1729,19 +1889,36 @@ test("a running command keeps its progress and stop action while activity is col
       if (path === "/capabilities") return json({ profiles: profiles(true) });
       if (path === "/sessions") return json([detail]);
       if (path === "/sessions/" + session) return json(detail);
-      if (path.endsWith("/events"))
-        return req.headers().accept === "application/json"
-          ? json({ events, next: 2, last_seq: 2 })
-          : route.fulfill({
-              contentType: "text/event-stream",
-              body: ": keep-alive\n\n",
-            });
+      if (path.endsWith("/events")) {
+        const after = Number(new URL(req.url()).searchParams.get("after"));
+        if (req.headers().accept === "application/json")
+          return json({
+            events: events.slice(after, detail.last_seq),
+            next: detail.last_seq,
+            last_seq: detail.last_seq,
+          });
+        return claimed.then(() =>
+          route.fulfill({
+            contentType: "text/event-stream",
+            body:
+              after === 1
+                ? "data: " + JSON.stringify(events[1]) + "\n\n"
+                : ": keep-alive\n\n",
+          }),
+        );
+      }
       if (path.endsWith("/changes"))
         return json({ revision: 2, file_count: 0, files: [] });
       return route.fulfill({ status: 404 });
     },
   );
   await page.goto("/team/project/agents/" + session);
+  await expect(page.getByText("Queued for a worker…")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toBeEnabled();
+  Object.assign(detail, { status: "running", revision: 2, last_seq: 2 });
+  run();
   await page.getByText(/Tool activity/).click();
   await expect(page.getByText("npm test", { exact: true })).toBeHidden();
   await expect(page.getByText("Running an offline command…")).toBeVisible();

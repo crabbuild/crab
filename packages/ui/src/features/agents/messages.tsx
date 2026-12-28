@@ -251,11 +251,13 @@ function activity(event: AgentEvent) {
 export function Transcript({
   events,
   active,
+  phase,
   status,
   developHref,
 }: {
   events: AgentEvent[];
   active: boolean;
+  phase?: string;
   status: string;
   developHref?: (seq: number) => string;
 }) {
@@ -366,7 +368,7 @@ export function Transcript({
           {active && (
             <LoaderCircle size={14} className="motion-safe:animate-spin" />
           )}
-          {active ? progress : status}
+          {active ? (phase ?? progress) : status}
         </p>
       </div>
     </div>

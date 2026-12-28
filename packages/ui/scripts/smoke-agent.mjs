@@ -166,6 +166,12 @@ try {
     await expect(
       page.getByText("Private question", { exact: true }).last(),
     ).toBeVisible();
+    await page.setViewportSize({ width: 375, height: 740 });
+    await page.getByRole("button", { name: "Conversations" }).click();
+    const list = page.getByRole("dialog", { name: "Private conversations" });
+    await expect(
+      list.getByRole("link", { name: /Private question/ }),
+    ).toBeVisible();
     const other = await context.newPage();
     await other.goto(page.url());
     await other.getByRole("button", { name: "Stop", exact: true }).click();
@@ -180,6 +186,7 @@ try {
     await expect(
       page.getByText("Private question", { exact: true }),
     ).toHaveCount(0);
+    await expect(list).toHaveCount(0);
     await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
   } else if (process.argv[3] === "qualification") {
     await page
@@ -541,6 +548,18 @@ try {
     const { last_seq, expires_ms } = await snapshot.json();
     const followUp = page.getByLabel("Follow-up", { exact: true });
     await followUp.fill("What is beside it?");
+    if (process.argv[3] === "file") {
+      await page.setViewportSize({ width: 375, height: 740 });
+      const switcher = page.getByRole("button", { name: "Conversations" });
+      await switcher.focus();
+      await page.keyboard.press("Enter");
+      const list = page.getByRole("dialog", { name: "Private conversations" });
+      const current = list.getByRole("link", { name: /Find the needle/ });
+      await expect(current).toHaveAttribute("aria-current", "page");
+      await page.keyboard.press("Escape");
+      await expect(switcher).toBeFocused();
+      await expect(followUp).toHaveValue("What is beside it?");
+    }
     const cursors = [];
     page.on("request", (req) => {
       const url = new URL(req.url());

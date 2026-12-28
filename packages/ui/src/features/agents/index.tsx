@@ -5,12 +5,20 @@ import {
   GitBranch,
   GitCommitHorizontal,
   LockKeyhole,
+  MessagesSquare,
   Plus,
   Square,
   Trash2,
 } from "lucide-react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -45,6 +53,8 @@ interface Props {
   id?: string;
   selection: URLSearchParams;
 }
+
+type Action = "ask" | "resume" | "check" | "stop" | "delete" | "admin-stop";
 
 function usd(microusd: number) {
   return "$" + (microusd / 1e6).toFixed(6);
@@ -117,15 +127,22 @@ export default function Agents({
   const root = repoHref(repo, { view: "agents" });
   const path = "agents/sessions" + (id ? "/" + id : "");
   const capture = useRequestLifetime({ scope: repo.id, route: true });
-  const { detail, events, error, reconnect } = useConversation(repo, id);
+  const { detail, starting, events, error, reconnect } = useConversation(
+    repo,
+    id,
+  );
   const caps = useRequest<AgentCapabilities>(
     endpoint(repo, "agents/capabilities"),
     repo.id,
     undefined,
     { interval: () => null },
   );
+  const [browsing, setBrowsing] = useState(false);
+  const tablet = useMediaQuery("(min-width: 48rem)");
+  // A phone can open a session directly. Keep other private titles off
+  // the device until the author opens the list, including after a reload.
   const list = useRequest<AgentSessionView[]>(
-    endpoint(repo, "agents/sessions"),
+    !id || tablet || browsing ? endpoint(repo, "agents/sessions") : null,
     repo.id,
     undefined,
     { interval: () => null },
@@ -213,10 +230,14 @@ export default function Agents({
     fromAnswer || selection.get("mode") === "develop" ? "develop" : "ask",
   );
   const develop = id ? detail?.source.develop : mode === "develop";
+  const caughtUp = detail && events.length === detail.last_seq;
+  // A new event can arrive before the queued snapshot is refreshed.
   const active =
     id &&
-    (!detail || detail.status === "queued" || detail.status === "running");
-  const caughtUp = detail && events.length === detail.last_seq;
+    (!detail ||
+      detail.status === "queued" ||
+      detail.status === "running" ||
+      events.length > detail.last_seq);
   const changes = useRequest<AgentChanges>(
     id && develop && caughtUp && !active
       ? endpoint(repo, path + "/changes", { revision: String(detail.revision) })
@@ -283,7 +304,8 @@ export default function Agents({
     branches.find((r) => r.name === (branch || refs?.head?.name)) ??
     (!branch ? branches[0] : undefined);
   const [prompt, edit] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<Action>();
+  const busy = operation !== undefined;
   const [notice, setNotice] = useState("");
   const [stopId, setStopId] = useState("");
   const [stopAccepted, setStopAccepted] = useState(false);
@@ -358,10 +380,7 @@ export default function Agents({
     }
   }, [events, pending, id]);
 
-  async function dispatch(
-    action: "ask" | "resume" | "check" | "stop" | "delete" | "admin-stop",
-    choice?: number,
-  ) {
+  async function dispatch(action: Action, choice?: number) {
     if (
       busy ||
       (action === "ask" && !pending && source.blocked) ||
@@ -374,7 +393,7 @@ export default function Agents({
       "X-CSRF-Token": csrf,
       "X-Crab-Repository-Id": repo.id,
     };
-    setBusy(true);
+    setOperation(action);
     setNotice("");
     try {
       if (action === "admin-stop") {
@@ -508,7 +527,7 @@ export default function Agents({
           err instanceof Error ? err.message : "Submission unconfirmed.",
         );
     } finally {
-      if (lifetime.current()) setBusy(false);
+      if (lifetime.current()) setOperation(undefined);
     }
   }
 
@@ -599,6 +618,30 @@ export default function Agents({
     last?.type === "interrupted" && last.reason === "unconfirmed_charge"
       ? events.at(-2)
       : undefined;
+  const conversationList = (
+    <div className="grid min-w-0 gap-1">
+      {list.loading && !sessions && <p role="status">Loading conversations…</p>}
+      {sessions?.map((s) => (
+        <Link
+          key={s.session_id}
+          href={sessionLink(s.session_id)}
+          onClick={() => setBrowsing(false)}
+          aria-current={id === s.session_id ? "page" : undefined}
+          className="min-w-0 rounded-md px-3 py-2 text-sm hover:bg-muted aria-current:bg-muted"
+        >
+          <span className="block truncate">{s.title}</span>
+          <span className="text-xs text-muted-foreground">
+            {s.status} · {s.source.commit.slice(0, 8)}
+          </span>
+        </Link>
+      ))}
+      {sessions?.length === 0 && (
+        <p className="py-2 text-sm text-muted-foreground">
+          No private conversations yet.
+        </p>
+      )}
+    </div>
+  );
   const reviewPane = detail && saved && (
     <Review
       key={saved.digest}
@@ -636,7 +679,7 @@ export default function Agents({
           id && (split ? "hidden xl:block" : "hidden md:block"),
         )}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="mb-3 flex items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">Conversations</h2>
           {!draining && (
             <Button asChild size="sm" variant="outline">
@@ -646,26 +689,7 @@ export default function Agents({
             </Button>
           )}
         </div>
-        <div className="mt-3 grid min-w-0 gap-1">
-          {sessions?.map((s) => (
-            <Link
-              key={s.session_id}
-              href={sessionLink(s.session_id)}
-              aria-current={id === s.session_id ? "page" : undefined}
-              className="min-w-0 rounded-md px-3 py-2 text-sm hover:bg-muted aria-current:bg-muted"
-            >
-              <span className="block truncate">{s.title}</span>
-              <span className="text-xs text-muted-foreground">
-                {s.status} · {s.source.commit.slice(0, 8)}
-              </span>
-            </Link>
-          ))}
-          {sessions?.length === 0 && (
-            <p className="py-2 text-sm text-muted-foreground">
-              No private conversations yet.
-            </p>
-          )}
-        </div>
+        {!browsing && conversationList}
         {!id && repo.can_admin && (
           <details className="mt-5 text-sm">
             <summary className="cursor-pointer">Stop a session by ID</summary>
@@ -705,16 +729,37 @@ export default function Agents({
         {id && (
           <div
             className={cn(
-              "flex items-center justify-between gap-2 text-sm",
+              "flex flex-wrap items-center justify-between gap-2 text-sm",
               split ? "xl:hidden" : !saved && "md:hidden",
             )}
           >
-            <Link
-              className={cn("underline", !split && "md:hidden")}
-              href={root}
-            >
-              All conversations
-            </Link>
+            <Dialog open={browsing} onOpenChange={setBrowsing}>
+              <DialogTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className={cn(!split && "md:hidden")}
+                >
+                  <MessagesSquare aria-hidden="true" />
+                  <span className="max-[400px]:sr-only">Conversations</span>
+                </Button>
+              </DialogTrigger>
+              <DialogContent className="max-h-[85dvh] grid-rows-[auto_auto_minmax(0,1fr)_auto]">
+                <DialogTitle className="pr-7">
+                  Private conversations
+                </DialogTitle>
+                <DialogDescription>
+                  Close to return to this session. Switching conversations
+                  discards unsent text.
+                </DialogDescription>
+                <div className="min-h-0 overflow-y-auto overscroll-contain p-1">
+                  {conversationList}
+                </div>
+                <Link className="w-fit underline" href={root}>
+                  All conversations
+                </Link>
+              </DialogContent>
+            </Dialog>
             {saved && !wide && (
               <Button
                 variant="outline"
@@ -743,14 +788,14 @@ export default function Agents({
                   : "Ask Crab Agent")}
           </h1>
           {id &&
-            detail &&
+            (starting || detail) &&
             (active ? (
               <Button
                 variant="outline"
                 disabled={busy}
                 onClick={() => dispatch("stop")}
               >
-                <Square /> Stop
+                <Square /> {operation === "stop" ? "Stopping…" : "Stop"}
               </Button>
             ) : (
               <Button variant="ghost" onClick={() => setConfirm(true)}>
@@ -943,6 +988,15 @@ export default function Agents({
             <Transcript
               events={events}
               active={!!active}
+              phase={
+                starting
+                  ? "Starting conversation…"
+                  : !detail
+                    ? "Checking conversation access…"
+                    : detail.status === "queued" && caughtUp
+                      ? "Queued for a worker…"
+                      : undefined
+              }
               developHref={
                 !develop &&
                 !busy &&
@@ -988,6 +1042,7 @@ export default function Agents({
             className={cn(
               "grid min-w-0 gap-2 text-xs text-muted-foreground",
               id && "max-h-[26dvh] overflow-y-auto border-t pt-2",
+              id && !detail && "hidden",
             )}
           >
             {!id && (
@@ -1121,6 +1176,13 @@ export default function Agents({
                 budget.
               </span>
             </div>
+          )}
+          {!id && (operation === "ask" || operation === "check") && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {operation === "ask"
+                ? "Confirming the selected source and submission…"
+                : "Checking submission…"}
+            </p>
           )}
           {pending && !busy && (
             <div className="flex flex-wrap items-center gap-2 text-sm">

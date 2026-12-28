@@ -4,7 +4,9 @@ import type { AgentEvent, AgentSessionView } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { readEvents, StreamGap } from "./stream";
 
-type Detail = AgentSessionView | { status: "starting"; model_execution: false };
+type Detail =
+  | AgentSessionView
+  | { session_id: string; status: "starting"; model_execution: false };
 const unavailable =
   "Conversation status is temporarily unavailable. Reconnect before sending another request.";
 const expired = "This conversation expired or access was revoked.";
@@ -20,7 +22,7 @@ function endsStream(event?: AgentEvent) {
 
 export function useConversation(repo: Repository, id: string | undefined) {
   const capture = useRequestLifetime({ scope: repo.id, route: true });
-  const [detail, setDetail] = useState<AgentSessionView>();
+  const [snapshot, setSnapshot] = useState<Detail>();
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -31,7 +33,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
     events: AgentEvent[];
   } | null>(null);
   useLayoutEffect(() => {
-    setDetail(undefined);
+    setSnapshot(undefined);
     setEvents([]);
     setError("");
     if (
@@ -47,6 +49,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
     let timer: number | undefined;
     let expiry: number | undefined;
     let failures = 0;
+    let startDelay = 700;
     function fail(message: string) {
       if (!lifetime.current()) return;
       controller.abort();
@@ -54,7 +57,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
       window.clearTimeout(expiry);
       history.current = null;
       setEvents([]);
-      setDetail(undefined);
+      setSnapshot(undefined);
       setError(message);
     }
     function arm(deadline: number) {
@@ -72,21 +75,22 @@ export function useConversation(repo: Repository, id: string | undefined) {
       if (response.status === 503) throw new Error(unavailable);
       if (!response.ok) throw new Error(expired);
       const value: Detail = await lifetime.read(() => response.json());
+      if (value.session_id !== id) throw new Error(changed);
       if (!value.model_execution) {
         if (cached || value.status !== "starting")
           throw new Error("Execution is unavailable for this conversation.");
+        setSnapshot(value);
         return;
       }
       // Only an authorized snapshot of the same append-only journal can
       // revive a confirmed prefix. Never carry it across sign-ins or routes.
       if (
-        value.session_id !== id ||
-        (cached &&
-          (cached.snapshot.expires_ms !== value.expires_ms ||
-            cached.snapshot.source.commit !== value.source.commit ||
-            cached.snapshot.profile !== value.profile ||
-            value.last_seq <
-              Math.max(cached.events.length, cached.snapshot.last_seq)))
+        cached &&
+        (cached.snapshot.expires_ms !== value.expires_ms ||
+          cached.snapshot.source.commit !== value.source.commit ||
+          cached.snapshot.profile !== value.profile ||
+          value.last_seq <
+            Math.max(cached.events.length, cached.snapshot.last_seq))
       )
         throw new Error(changed);
       arm(value.expires_ms);
@@ -97,7 +101,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
       };
       history.current = journal;
       setEvents(journal.events);
-      setDetail(value);
+      setSnapshot(value);
       return journal;
     }
     async function connect() {
@@ -157,8 +161,13 @@ export function useConversation(repo: Repository, id: string | undefined) {
             const latest = await load();
             if (latest?.snapshot.last_seq === journal.events.length) return;
           }
+          timer = window.setTimeout(connect, 700);
+        } else {
+          // Repository delivery can take several alarm attempts. Back off
+          // only before the journal exists, never on a live stream handoff.
+          timer = window.setTimeout(connect, startDelay);
+          startDelay = Math.min(startDelay * 2, 15_000);
         }
-        timer = window.setTimeout(connect, 700);
       } catch (cause) {
         if (!lifetime.current()) return;
         // Only retry interrupted reads. A missing durable page or a denial
@@ -168,7 +177,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
           (cause instanceof StreamGap || cause instanceof TypeError) &&
           failures < 2
         ) {
-          setDetail(undefined);
+          setSnapshot(undefined);
           setEvents([]);
           timer = window.setTimeout(connect, 700 * ++failures);
           return;
@@ -193,5 +202,11 @@ export function useConversation(repo: Repository, id: string | undefined) {
       controller.abort();
     };
   }, [repo.id, repo.owner, repo.name, id, retry, capture, reconnect]);
-  return { detail, events, error, reconnect };
+  return {
+    detail: snapshot?.model_execution ? snapshot : undefined,
+    starting: snapshot?.status === "starting",
+    events,
+    error,
+    reconnect,
+  };
 }
