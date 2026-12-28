@@ -52,7 +52,9 @@ pub(in crate::cells::repository) fn exercise(
     schedule(ctx)?;
     assert_eq!(ctx.alarm_deadline()?, Some(now + 20_000));
     ctx.wait(20_000);
-    assert_eq!(iceberg_wakes::take_due(ctx)?, [sql]);
+    let work = iceberg_wakes::take_due(ctx)?;
+    assert_eq!(work.requests, [sql]);
+    assert!(work.cleanup.is_empty() && work.queued.is_empty());
     iceberg_wakes::update(ctx, sql, None)?;
     assert_eq!(ctx.alarm_deadline()?, Some(now + RETRY_MS));
 
