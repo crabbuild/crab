@@ -157,6 +157,30 @@ try {
   await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
   await expect(rows.getByRole("cell", { name: "neg · 0" })).toBeVisible();
   await expect(rows.getByRole("cell", { name: "red apple" })).toHaveCount(0);
+  await studio.getByRole("button", { name: "Analyze & export" }).click();
+  const analysis = page.getByRole("dialog", { name: "Analyze & export" });
+  await analysis.getByRole("button", { name: "Load all matches" }).click();
+  await expect(analysis.getByText(/All matches · 1 row/)).toBeVisible();
+  const filteredDownload = page.waitForEvent("download");
+  await analysis.getByRole("button", { name: "Download JSONL" }).click();
+  const selected = await readFile(
+    await (await filteredDownload).path(),
+    "utf8",
+  );
+  assert.equal(selected.trim().split("\n").length, 1);
+  assert.deepEqual(JSON.parse(selected), {
+    id: 21,
+    text: "green pear",
+    label: 0,
+  });
+  await analysis.getByRole("button", { name: "Analyze in SQL" }).click();
+  await expect(analysis.getByRole("cell", { name: "green pear" })).toBeVisible({
+    timeout: 45000,
+  });
+  await expect(analysis.getByRole("cell", { name: "red apple" })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("Escape");
   await studio.getByText("Lineage, quality and releases").click();
   await studio.getByRole("combobox", { name: "Compare with revision" }).click();
   await page.getByRole("option", { name: "Compare with other-labels" }).click();

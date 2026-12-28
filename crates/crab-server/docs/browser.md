@@ -704,6 +704,19 @@ one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
 literal and a new branch name. Crab checks the original commit and blob
 before opening the pull request form.
 
+Choose **Analyze & export** to work with a filtered selection in the browser.
+**Use this page** reuses the loaded rows. **Load all matches** starts at the
+first result, keeping search, filters, sort order and projected columns.
+Hidden columns are included. If the selection exceeds 1,000 rows, 10 page
+requests or 8 MiB of JSON Lines, narrow the filters. A failed scan offers
+no partial download.
+
+**Analyze in SQL** opens the selected rows as `data` in a local DuckDB
+workbench with inferred types. Run a query to chart or download its result.
+Download the original selection as JSONL for exact integers and nested
+values. CSV supports up to 256 fields and prefixes formula-like text with
+an apostrophe. These local downloads create no export job.
+
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
 and all fields regardless of projection, filtering or sort.
