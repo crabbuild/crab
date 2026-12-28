@@ -147,6 +147,13 @@ For a split, add `config=default&split=test` to the dataset query.
 Use `/rows` for pagination. The preview can truncate rows and cells to
 fit 1,000,000 bytes. Check `/is-valid` first. Columnar splits with more
 than 48 files do not support interactive search or filtering.
+
+Version 2 inventories support preview, row pages and partial statistics
+after preparation. Rows follow the declared logical schema. Use a smaller
+`length` if a window exceeds the interactive budget. Search, filter and
+conversion metadata are unavailable for these inventories. Use the
+[sharded source API](repository-apis.md#browse-sharded-parquet) for physical files.
+
 For Parquet splits, keep column names, order, types and label mappings
 consistent across files. If they differ, the Viewer disables row access.
 You can still download the original files through `/parquet`.

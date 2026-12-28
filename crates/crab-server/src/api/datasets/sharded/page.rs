@@ -238,6 +238,64 @@ fn cursor_token(key: &[u8; 32], query: [u8; 32], offset: u64) -> Result<String, 
     ))
 }
 
+pub(in crate::api::datasets) async fn viewer(
+    reader: &source::Reader<'_>,
+    key: &index::Key,
+    artifact: &Artifact,
+    total: u64,
+    window: hub::Window,
+) -> Result<hub::Page, Problem> {
+    use arrow_schema::{DataType, Field};
+    let query = Query {
+        offset: Some(window.offset),
+        length: window.length,
+        columns: None,
+        cursor: None,
+    };
+    let (page, root) = read_page(reader, key, artifact, rows::Selection::Rows, query).await?;
+    let rows::Page::Ready { mut rows, .. } = page else {
+        return Err(Error::Invalid.into());
+    };
+    if root.rows != total {
+        return Err(Error::Invalid.into());
+    }
+    // Inventory fields can rename or omit physical columns. Expose the same
+    // logical schema the projection used, including nullable missing fields.
+    let fields = root
+        .schema
+        .fields
+        .into_iter()
+        .map(|field| {
+            let kind = match field.kind {
+                inventory::Logical::Int64 => DataType::Int64,
+                inventory::Logical::Utf8 => DataType::Utf8,
+                inventory::Logical::Float64 => DataType::Float64,
+                inventory::Logical::Boolean => DataType::Boolean,
+            };
+            Field::new(field.name, kind, field.nullable)
+        })
+        .collect::<Vec<_>>();
+    // Browser rows use decimal strings to protect JS precision. Viewer
+    // clients expect the advertised integer, including IDs beyond 2^53.
+    for field in fields.iter().filter(|f| f.data_type() == &DataType::Int64) {
+        for row in &mut rows {
+            let cell = row.row.get_mut(field.name()).ok_or(Error::Invalid)?;
+            if !cell.is_null() {
+                *cell = Value::from(
+                    cell.as_str()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .ok_or(Error::Invalid)?,
+                );
+            }
+        }
+    }
+    Ok(hub::Page {
+        rows,
+        total,
+        schema: Arc::new(arrow_schema::Schema::new(fields)),
+    })
+}
+
 pub(in crate::api::datasets) async fn read(
     reader: &source::Reader<'_>,
     key: &index::Key,
@@ -245,6 +303,16 @@ pub(in crate::api::datasets) async fn read(
     selection: rows::Selection,
     query: Query,
 ) -> Result<rows::Page, Problem> {
+    Ok(read_page(reader, key, artifact, selection, query).await?.0)
+}
+
+async fn read_page(
+    reader: &source::Reader<'_>,
+    key: &index::Key,
+    artifact: &Artifact,
+    selection: rows::Selection,
+    query: Query,
+) -> Result<(rows::Page, Root), Problem> {
     let source::Reader { server, repo, .. } = *reader;
     let cache = &server.dataset_indexes.sharded;
     let index_timing = Phase::Index.start(reader.timing);
@@ -289,11 +357,14 @@ pub(in crate::api::datasets) async fn read(
         .next
         .map(|offset| cursor_token(&server.cursor_key, digest, offset))
         .transpose()?;
-    Ok(rows::Page::Ready {
-        rows: result.rows,
-        next_offset: result.next,
-        next_cursor: Some(cursor),
-    })
+    Ok((
+        rows::Page::Ready {
+            rows: result.rows,
+            next_offset: result.next,
+            next_cursor: Some(cursor),
+        },
+        root,
+    ))
 }
 
 pub(super) fn check_pages(root: &Root) -> Result<(), Error> {
