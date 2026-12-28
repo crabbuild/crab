@@ -2140,6 +2140,28 @@ to 160,585 response bytes. No HEAD, PUT, POST or DELETE occurred in that
 interval. Two source-only trials with the regular server recovered one
 of two slots used. After the second read, a 429 left the count at two.
 
+**2026-12-28, three local peers across a stopped upgrade.** The
+[Develop drill](../../../crates/crab-server/CELLAR.md#restore-develop-on-a-different-build)
+stopped all writers while Pi waited for clarification. It replaced the
+three `8e4de9430` peers with `240d4a9fa` peers on the same Mac. The test
+executables had SHA-256 values
+`120981e22dd7e9642086e942ec738ad49a9ed1b1a567d3fc4fcd7997646c564b`
+and `a6a082365f587dbbf702ba25cf8dedfc9cee0009a0026ba3aa651a372d0591ba`,
+respectively. The worker and execution profile stayed fixed.
+
+| Extra folders | Main commit | Stop to verified read | Checkpoint full GET / range / HEAD / LIST | Response bytes |
+| ---: | --- | ---: | --- | ---: |
+| 0 | `bec1d299aecc` | 9.644 s | 99 / 1 / 2 / 11 | 103,489 |
+| 1,200 | `9eb30a7cb84b` | 9.676 s | 85 / 1 / 2 / 7 | 162,068 |
+
+Neither checkpoint read issued PUT, POST or DELETE. Both stayed within
+128 object reads, 24 LISTs and 4 MiB. The browser test answered the
+saved question and approved publication. Each trial used five loopback decisions
+and retained ten simulated microdollars after deletion. Git and the PR
+API confirmed the branch and draft survived profile removal. This covers
+a coordinated restart on one host. Mixed versions and signed releases
+remain unqualified.
+
 1. Separate API and runner hosts on independent Linux machines. Exercise
    controller, runner, peer, network and object-store failure under concurrent
    Git traffic. Verify capacity after cold replay and repeated host loss.
