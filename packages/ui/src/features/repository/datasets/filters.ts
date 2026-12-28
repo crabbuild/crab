@@ -64,16 +64,16 @@ export function rowRequest(selection: Selection, sort?: Sort) {
     const { column, op, value } = tests[0];
     return { action: "filter", column, op, value, ...order };
   }
+  return { action: "filter", conditions: encodedConditions(tests), ...order };
+}
+
+export function encodedConditions(tests: Condition[]) {
   // Preserve numeric literals beyond JavaScript's exact integer range.
   const conditions = tests.map(
     ({ column, op, value }) =>
       `{"column":${JSON.stringify(column)},"op":${JSON.stringify(op)},"value":${value}}`,
   );
-  return {
-    action: "filter",
-    conditions: "[" + conditions.join(",") + "]",
-    ...order,
-  };
+  return "[" + conditions.join(",") + "]";
 }
 
 export function sortedSql(

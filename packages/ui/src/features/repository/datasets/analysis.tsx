@@ -22,7 +22,9 @@ const Workbench = lazy(() =>
   })),
 );
 
+import { Exports } from "./exports";
 type Props = {
+  csrf: string;
   view: StudioView;
   page: RowPage;
   selection: Selection;
@@ -45,7 +47,14 @@ export function Analysis(props: Props) {
   );
 }
 
-function SelectionAnalysis({ view, page, selection, sort, columns }: Props) {
+function SelectionAnalysis({
+  view,
+  page,
+  selection,
+  sort,
+  columns,
+  csrf,
+}: Props) {
   const { repo, rev, config, split, account } = view;
   const [result, setResult] = useState<ReturnType<typeof snapshot>>();
   const [all, setAll] = useState(false);
@@ -150,6 +159,14 @@ function SelectionAnalysis({ view, page, selection, sort, columns }: Props) {
           {columns && " · Projected columns"}
         </DialogDescription>
       </DialogHeader>
+      {repo.can_admin && !repo.archived && (
+        <Exports
+          view={view}
+          rows={page.rows.length}
+          csrf={csrf}
+          matches={{ selection, sort, columns }}
+        />
+      )}
       <div className="min-w-0 space-y-2">
         <p className="text-xs text-muted-foreground">
           Use the current page without another request or load all matches from

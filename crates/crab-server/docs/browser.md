@@ -853,13 +853,25 @@ Download the original selection as JSONL for exact integers and nested
 values. CSV supports up to 256 fields and prefixes formula-like text with
 an apostrophe. These local downloads create no export job.
 
+For larger selections, administrators can open **Analyze & export →
+Background export · All matches**. Choose JSONL, CSV or Parquet, then
+**Queue all matches**. The job starts at the beginning of the pinned view
+and follows the same filters or search, sort order and projected fields.
+It exports viewer rows, not SQL results. Reopen export history to download.
+
+Jobs stop without publishing partial data above 100,000 matches, 256 pages,
+64 MiB of JSON Lines or 64 MiB of output. CSV and Parquet require columns
+and at most 8 million cells. CSV protects spreadsheet-sensitive text with
+an apostrophe. Parquet uses JSON for nested and mixed fields. Use JSONL to
+preserve the distinction between absent fields and nulls.
+
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
 and all fields regardless of projection, filtering or sort.
 
 The requesting admin can download, inspect download authorization counts and revoke the
 export. Access ends after 24 hours. Revocation cannot recall downloaded copies.
-The export controls apply only to this background operation. They do not
+The export controls apply only to these background operations. They do not
 restrict Git clones, direct downloads, SQL or the regular read APIs.
 
 Switch from **Table** to **Charts** to choose a histogram, line chart, scatter

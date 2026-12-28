@@ -16,6 +16,27 @@ const RETENTION_MS: i64 = 86_400_000;
 const LEASE_MS: i64 = 180_000;
 pub(crate) const MAX_BYTES: u64 = 16 << 20;
 pub(crate) const MAX_ROWS: usize = 10_000;
+pub(crate) const VIEW_ROWS: usize = 100_000;
+pub(crate) const VIEW_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Format {
+    Jsonl,
+    Csv,
+    Parquet,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct View {
+    pub format: Format,
+    pub query: Option<String>,
+    pub conditions: Option<String>,
+    pub sort: Option<String>,
+    pub descending: Option<bool>,
+    pub columns: Option<String>,
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Plan {
@@ -24,6 +45,8 @@ pub(crate) struct Plan {
     pub local: bool,
     pub offset: u64,
     pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<View>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +70,8 @@ pub(crate) struct Job {
     pub expires: i64,
     pub state: State,
     pub artifact: Option<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<usize>,
     pub attempts: u8,
     pub releases: u32,
     pub last_release: Option<i64>,
@@ -68,9 +93,9 @@ impl Job {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
-    Submit(Plan, Uuid),
+    Submit(Box<Plan>, Uuid),
     Claim(Uuid),
-    Finish(Uuid, Option<Artifact>),
+    Finish(Uuid, Option<(Artifact, usize)>),
     Remove(Uuid),
     Release(Identity),
     Revoke(Identity),
@@ -144,9 +169,14 @@ impl Mutation for Change {
         let mut jobs = cx.document::<Vec<Job>>(KEY)?.unwrap_or_default();
         let reject = |o| Ok(MutationResult::Rejected(o));
         let outcome = if let Action::Submit(plan, object) = action {
+            let plan = *plan;
             plan.target.key()?;
             if plan.target.scope != scope
-                || !(1..=MAX_ROWS).contains(&plan.count)
+                || if plan.view.is_some() {
+                    plan.offset != 0 || plan.count != VIEW_ROWS
+                } else {
+                    !(1..=MAX_ROWS).contains(&plan.count)
+                }
                 || serde_json::to_vec(&plan)?.len() > 4096
             {
                 return Err(Error::Invalid("Invalid dataset export"));
@@ -179,6 +209,7 @@ impl Mutation for Change {
                 expires: now + RETENTION_MS,
                 state: State::Queued,
                 artifact: None,
+                matched: None,
                 attempts: 0,
                 releases: 0,
                 last_release: None,
@@ -228,7 +259,20 @@ impl Mutation for Change {
                     } else {
                         State::Failed
                     };
-                    job.artifact = artifact;
+                    if let Some((artifact, matched)) = artifact {
+                        if matched > job.plan.count
+                            || artifact.bytes
+                                > if job.plan.view.is_some() {
+                                    VIEW_BYTES
+                                } else {
+                                    MAX_BYTES
+                                }
+                        {
+                            return Err(Error::Invalid("Invalid export size"));
+                        }
+                        job.artifact = Some(artifact);
+                        job.matched = Some(matched);
+                    }
                     Outcome::Accepted
                 }
                 Action::Remove(lease)

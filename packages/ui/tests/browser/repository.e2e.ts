@@ -14970,6 +14970,25 @@ test("Data Studio analyzes and exports the complete pinned selection without lea
   let mismatch = false;
   await page.route("**/api/repos/team/project/datasets/**", (route) => {
     const { pathname, searchParams: p } = new URL(route.request().url());
+    if (pathname.endsWith("/exports")) {
+      if (route.request().method() === "POST") {
+        const request = route.request().postDataJSON();
+        expect(request).toMatchObject({
+          rev: oid,
+          config: "default",
+          split: "train",
+          view: {
+            format: "parquet",
+            sort: "id",
+            descending: true,
+            conditions: '[{"column":"id","op":"ge","value":9007199254740992}]',
+          },
+        });
+        expect(request).not.toHaveProperty("offset");
+        return route.fulfill({ status: 202, json: { id: request.request_id } });
+      }
+      return route.fulfill({ json: { items: [] } });
+    }
     expect(p.get("rev")).toBe(oid);
     if (pathname.endsWith("/splits"))
       return route.fulfill({
@@ -15027,6 +15046,20 @@ test("Data Studio analyzes and exports the complete pinned selection without lea
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Analyze & export" }).click();
   const dialog = page.getByRole("dialog", { name: "Analyze & export" });
+  await dialog.getByText("Background export · All matches").click();
+  await dialog.getByRole("combobox", { name: "Background format" }).click();
+  await page.getByRole("option", { name: "Parquet" }).click();
+  const submitted = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname.endsWith("/exports"),
+  );
+  await dialog.getByText("Queue all matches").click();
+  expect((await submitted).status()).toBe(202);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await dialog.getByText("Background export · All matches").click();
   await dialog.getByRole("button", { name: "Use this page (1)" }).click();
   await expect(dialog.getByText(/This page · 1 row/)).toBeVisible();
   expect(offsets).toEqual([]);
