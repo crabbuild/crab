@@ -15,6 +15,7 @@ use axum::{
 use cellar::sdk::{IngressHandle, IngressResponse};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -166,6 +167,12 @@ impl CellClient {
     /// returned guard is dropped, unless too many others are kept already.
     pub(crate) fn publishing(&self, repository: Uuid) -> Option<Publishing> {
         self.publications.enter(repository)
+    }
+
+    /// Cancelled once Cellar unloads the Cell of a repository that this process owns in
+    /// `epoch`. Nothing if the Cell is not loaded here in that epoch.
+    pub(crate) fn unloaded(&self, repository: Uuid, epoch: u64) -> Option<CancellationToken> {
+        self.owner.loaded.unloaded(repository, epoch)
     }
 
     /// Prove that this node can reach the Cell of every repository.

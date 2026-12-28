@@ -349,19 +349,23 @@ impl Fence {
     }
 }
 
+/// Finish what an interrupted publication left, if this server owns the repository.
+///
+/// Returns whether it does.
 pub(crate) async fn recover_on_owner(
     server: &Server,
     repo: &Repository,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<bool> {
     let client = server.cells().ok_or_else(unavailable)?;
     let proof = client.repository_owner(repo.id).await.map_err(authority)?;
-    if server.owns_repository(&proof) {
+    let is_owner = server.owns_repository(&proof);
+    if is_owner {
         // The pins of an earlier owner protect what its accepted pushes name.
         repo.push_log.observe(server, repo, proof.epoch).await?;
         recover_and_reap(server, repo, proof.epoch, cancel).await?;
     }
-    Ok(())
+    Ok(is_owner)
 }
 
 async fn recover_and_reap(

@@ -169,8 +169,9 @@ documented contract that only server workloads write a managed prefix. The
 worker still checks every head it replaces, so a foreign write stops the
 installation instead of being overwritten.
 
-An idle session ends after ten seconds. Reads then go to storage again. A
-longer session would save those reads but holds a GC pin.
+A session [stays open](../../../crates/crab-server/DESIGN.md#stay-open-after-a-push)
+for five minutes after a push, and for ten seconds after a read. Reads then go to
+storage again. It holds a GC pin, so it polls the gates and gives way to a sweep.
 
 Outside a session, today's [projection](../../../crates/crab-server/src/repository/projection.rs)
 can lag a successful push. A direct bucket writer can also change refs outside

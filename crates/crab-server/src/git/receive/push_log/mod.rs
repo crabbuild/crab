@@ -11,6 +11,10 @@
 //! run. The capture and every view of it therefore keep those leaves in memory. The
 //! worker replaces the capture by one that names the origin's runs from time to time.
 //!
+//! After a quiet moment the worker ends the log, so that nobody has to recover it. The
+//! session stays open for a while and starts the log again with the next push, which
+//! saves that push the requests of another opening.
+//!
 //! Frequent fetches keep a session open as well. They then find refs in its view
 //! instead of reading them from the origin each time.
 
@@ -246,11 +250,17 @@ impl AsRef<[u8]> for KeptLeaf {
 
 #[derive(Default)]
 struct Progress {
+    /// Name of the session in the Cell's log. It gets another one each time that the
+    /// log ends, because no append from before may enter afterwards.
+    id: Uuid,
+    /// First log position under this name.
+    opened: u64,
     /// Accepted entries that the worker has not installed, by log position.
     entries: BTreeMap<u64, Arc<Accepted>>,
     /// Leaf bytes of `entries`.
     bytes: usize,
-    /// Leaf bytes that the view keeps in memory although the origin has them.
+    /// Leaf bytes that the view keeps in memory although the origin has them. A leaf
+    /// without any counts as one, so this is zero only if the view names no leaf.
     kept: usize,
     /// Installed positions above `applied`.
     installed: BTreeSet<u64>,
@@ -262,6 +272,8 @@ struct Progress {
     wanted: u64,
     /// Appends that have not reported their outcome.
     appending: usize,
+    /// The worker ends the log. Appends wait until the next one starts.
+    ending: bool,
     closing: bool,
     /// An append may have committed without this process knowing its position.
     unresolved: bool,
@@ -272,6 +284,24 @@ struct Progress {
 }
 
 impl Progress {
+    /// Start behind a log that has ended.
+    fn start(&mut self, log: &git_log::State) {
+        self.id = Uuid::now_v7();
+        self.opened = log.next;
+        self.applied = log.applied;
+        self.recorded = log.applied;
+    }
+
+    /// Whether no push entered the log since it started, and none is on its way.
+    fn is_unused(&self) -> bool {
+        self.appending == 0 && self.newest() < self.opened
+    }
+
+    /// Whether the origin has every push of the log, and none is on its way.
+    fn is_quiet(&self) -> bool {
+        self.appending == 0 && self.entries.is_empty()
+    }
+
     fn has_room(&self) -> bool {
         self.entries.len() + self.appending < ROOM && self.bytes < ROOM_BYTES
     }
@@ -293,7 +323,7 @@ impl Progress {
         for sequence in sequences {
             if let Some(accepted) = self.entries.remove(sequence) {
                 self.bytes -= accepted.bytes();
-                self.kept += accepted.bytes();
+                self.kept += accepted.bytes().max(1);
             }
             self.installed.insert(*sequence);
         }
@@ -304,9 +334,6 @@ impl Progress {
 }
 
 struct Session {
-    id: Uuid,
-    /// Next log position when this session loaded the log.
-    opened: u64,
     epoch: u64,
     placement: u64,
     /// The repository's own rules. Pushes read its organization's rules themselves.
@@ -367,7 +394,8 @@ impl Session {
     fn retire(&self, unresolved: bool) {
         self.progress.send_modify(|progress| {
             progress.closing = true;
-            progress.unresolved |= unresolved;
+            // An unused log has no entries that someone would have to find.
+            progress.unresolved |= unresolved && !progress.is_unused();
         });
     }
 
@@ -376,7 +404,7 @@ impl Session {
         let mut changes = self.progress.subscribe();
         loop {
             let reserved = self.progress.send_if_modified(|progress| {
-                let reserves = !progress.closing && progress.has_room();
+                let reserves = !progress.closing && !progress.ending && progress.has_room();
                 progress.appending += usize::from(reserves);
                 reserves
             });
@@ -404,10 +432,14 @@ impl Session {
     ) -> cells::Result<Option<Outcome>> {
         let send = async |pushes| {
             let (policy, auto_merge) = self.policy();
-            let applied = self.progress.borrow().applied;
+            // The log cannot end meanwhile, because each of these pushes holds a slot.
+            let (session, opened, applied) = {
+                let progress = self.progress.borrow();
+                (progress.id, progress.opened, progress.applied)
+            };
             let group = Group {
-                session: self.id,
-                opened: self.opened,
+                session,
+                opened,
                 epoch: self.epoch,
                 policy,
                 auto_merge,
@@ -629,14 +661,19 @@ impl PushLog {
     /// Open a session once a client asks for the refs to push to.
     ///
     /// The client needs a moment to build its request, and opening takes several
-    /// requests to storage one after another.
+    /// requests to storage one after another. An open session can lack the LFS locks.
     pub(crate) fn expect_push(
         self: &Arc<Self>,
         server: &Arc<Server>,
         repo: &Arc<Repository>,
         epoch: u64,
     ) {
-        if self.can_open(repo) {
+        let lacks_locks = || {
+            // Whoever holds these reads them already, or relies on them.
+            let locks = self.lfs_locks.try_read();
+            locks.is_ok_and(|locks| !LfsLocks::are_current(locks.as_ref(), epoch))
+        };
+        if self.can_open(repo) || (self.is_open() && lacks_locks()) {
             self.open_early(server, repo, epoch, true);
         }
     }
@@ -1064,9 +1101,9 @@ impl PushLog {
                 return other.map(|_| false);
             }
         };
+        let mut progress = Progress::default();
+        progress.start(&state);
         let session = Arc::new(Session {
-            id: Uuid::now_v7(),
-            opened: state.next,
             epoch,
             placement: repo.identity.placement_generation(),
             rules,
@@ -1078,23 +1115,20 @@ impl PushLog {
             swap: tokio::sync::Mutex::default(),
             git_view: tokio::sync::Mutex::new(Some(opened)),
             appends: Appends::default(),
-            progress: watch::Sender::new(Progress {
-                applied: state.applied,
-                recorded: state.applied,
-                ..Progress::default()
-            }),
+            progress: watch::Sender::new(progress),
             closed: CancellationToken::new(),
         });
         self.outlast_leases().await;
         // The worker removes the session when it ends, which can be at once.
         self.live
             .send_modify(|live| live.session = Some(Arc::clone(&session)));
+        let unloaded = client.unloaded(repo.id, epoch);
         let installer = Installer::new(Arc::clone(self), client, repo.id, session.placement, epoch);
         let views = (Arc::clone(&server.last_views), repo.identity.clone());
+        let shutdown = server.cancellation.clone();
+        let worker = Worker::new(installer, session, views, unloaded, shutdown);
         // Shutdown drains this tracker before it stops the Cell runtime.
-        server
-            .receives
-            .spawn(Worker::new(installer, session, views, server.cancellation.clone()).run());
+        server.receives.spawn(worker.run());
         tracing::info!(
             repository = %repo.id,
             epoch,
@@ -1151,17 +1185,13 @@ impl PushLog {
         epoch: u64,
         cancel: &CancellationToken,
     ) -> Result<RwLockReadGuard<'_, Option<LfsLocks>>> {
-        let fresh = |locks: &Option<LfsLocks>| {
-            let locks = locks.as_ref().filter(|locks| locks.epoch == epoch);
-            locks.is_some_and(|locks| locks.read.elapsed() < LFS_LOCKS_AGE)
-        };
         let locks = self.lfs_locks.read().await;
-        if fresh(&locks) {
+        if LfsLocks::are_current(locks.as_ref(), epoch) {
             return Ok(locks);
         }
         drop(locks);
         let mut locks = self.lfs_locks.write().await;
-        if !fresh(&locks) {
+        if !LfsLocks::are_current(locks.as_ref(), epoch) {
             let read = Instant::now();
             *locks = Some(LfsLocks {
                 epoch,
@@ -1209,6 +1239,14 @@ pub(super) struct LfsLocks {
     epoch: u64,
     read: Instant,
     pub(super) records: Vec<LockRecord>,
+}
+
+impl LfsLocks {
+    /// Whether a push to the owner in `epoch` can rely on these.
+    fn are_current(locks: Option<&Self>, epoch: u64) -> bool {
+        let is_young = |locks: &Self| locks.read.elapsed() < LFS_LOCKS_AGE;
+        locks.is_some_and(|locks| locks.epoch == epoch && is_young(locks))
+    }
 }
 
 /// Wait for another publication of this repository within the ref update budget.

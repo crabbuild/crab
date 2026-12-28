@@ -1209,8 +1209,7 @@ own from the entry's facts, and only the worker builds those of the origin. See
 Fetches, clones and ref lists on the owner read refs from the open view instead
 of object storage. It opens as soon as a client asks for the refs to push to,
 while that client still builds its request. Three Git reads within ten seconds
-open it too, because opening costs about as many requests as one fetch. It
-closes ten seconds after the last push or Git read.
+open it too, because opening costs about as many requests as one fetch.
 
 A client lists refs and asks for their commits in two requests. While the view
 is closed, the second one uses the refs that a client listed within the last ten
@@ -1220,8 +1219,8 @@ Without an open view, a request asks object storage for the root and for a list
 of the ref heads at the same time. If neither changed, it uses the
 [last view](src/repository/views.rs) of the repository. If one did, it reads
 only what that view lacks. A new session starts from the last view as well, and
-leaves the one of the origin behind when it ends. These views may take 1/32 of
-the process's memory.
+leaves the one of the origin behind when its log ends. These views may take 1/32
+of the process's memory.
 
 Only the owner can accept a push, so its view was complete when it last proved
 that it is the owner. A node that lost the repository closes its view and
@@ -1252,9 +1251,8 @@ leaves did not change.
 The view names each push by its own leaf, which the origin may only have inside
 a run. A session therefore keeps those leaves in memory, and so does every view
 derived from it. The worker moves the session to the origin's runs after each
-checkpoint, or once 32 MiB of installed leaves gather. A clone that started
-before keeps the earlier leaves until it ends. If only reads come for ten seconds,
-the session ends, and the one that they open next starts without leaves.
+checkpoint, once 32 MiB of installed leaves gather, and before it ends the log. A
+clone that started before keeps the earlier leaves until it ends.
 
 The leaves of all repositories may take an eighth of the process's memory. A
 push that finds no room there goes direct. That also ends its session and frees
@@ -1273,6 +1271,22 @@ repository that has more than 2 GiB of them.
 GitHub names the repository of a GraphQL request in its body. The handler finds
 it there and forwards the request like any other. Forks take no logged pushes
 and open no view, so object storage always has their refs.
+
+#### Stay open after a push
+
+Opening a session takes four to seven requests to object storage one after another.
+The push that ends a pause would wait for them, so the session outlasts the pause.
+
+| Once | The worker |
+| --- | --- |
+| No push came for ten seconds | Ends the log. Nobody has to recover it if the owner stops, and the session keeps no leaves. The next push starts the log again |
+| No push came for five minutes, and no Git read for ten seconds | Closes the session |
+| A gate of garbage collection closes | Closes the session, because the sweep waits for its pin |
+| Cellar unloads the Cell after the log ended | Closes the session. Other nodes ask the owner of each pin whether it still runs, which would load the Cell again |
+
+An open session reads the two gates every ten seconds. Five minutes of that cost
+less than opening another one. A session only stays open that long while its view
+is one of the last views that the server keeps, so both share one memory limit.
 
 #### Read a repository that another node owns
 

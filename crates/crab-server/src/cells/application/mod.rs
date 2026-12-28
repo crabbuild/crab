@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -556,6 +556,8 @@ struct ApplicationCell {
     // A request found the tables of this Cell's repository. They stay, so later
     // requests don't look for them in the whole schema again.
     identified: AtomicBool,
+    // Tells this process when Cellar unloads the Cell of a repository.
+    loaded: OnceLock<super::loaded::Loaded>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -580,6 +582,7 @@ pub(crate) struct OwnerProof {
 pub(crate) struct LocalOwner {
     node: OwnerNode,
     lookups: Mutex<HashMap<Uuid, oneshot::Sender<OwnerProof>>>,
+    pub(super) loaded: Arc<super::loaded::LoadedCells>,
 }
 
 impl LocalOwner {
@@ -587,6 +590,7 @@ impl LocalOwner {
         Arc::new(Self {
             node,
             lookups: Mutex::default(),
+            loaded: Arc::default(),
         })
     }
 
@@ -689,9 +693,12 @@ impl Cell for ApplicationCell {
             let request: Request = serde_json::from_slice(&body)?;
             if let (Address::Repository(id), Some(owner), Some(identity)) =
                 (request.target, &self.owner, context.identity())
-                && let Err(error) = owner.publications.keep(id, identity)
             {
-                tracing::warn!(repository = %id, %error, "Repository Cell can be unloaded during a publication");
+                self.loaded
+                    .get_or_init(|| owner.local.loaded.enter(id, identity.epoch));
+                if let Err(error) = owner.publications.keep(id, identity) {
+                    tracing::warn!(repository = %id, %error, "Repository Cell can be unloaded during a publication");
+                }
             }
             if request.operation == REPOSITORY_OWNER {
                 let owner = self.owner.as_ref().ok_or(Error::Unavailable)?;

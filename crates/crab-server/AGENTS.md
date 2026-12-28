@@ -92,7 +92,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `git/clones.rs` | Packs that fetches with equal wants and haves share, and how long each one stays. |
 | `git/replies.rs` | Fetch replies that carry a small pack in one piece, their memory, and the ones that a node keeps for later clients. |
 | `git/go_import.rs` | Answers Go module discovery (`?go-get=1`) for repository paths from the router fallback, using the path alone. |
-| `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. Pushes and frequent fetches keep a session open. `worker.rs` installs accepted pushes at the origin and recovers them. |
+| `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. `worker.rs` installs accepted pushes at the origin, recovers them, ends a quiet log and decides how long its session stays open. |
 | `git/receive/fence.rs` | Moves a repository between logged pushes and publications that write object storage directly. |
 | `git/receive/push_attribution.rs` | Records the exact planned Git transaction and committed predecessor for PR auto-merge. |
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
@@ -109,7 +109,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `src/cells/runtime.rs` | Native runtime. |
 | `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. `src/cells/timing.rs` measures local SQL command phases outside durable receipts. |
-| `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. |
+| `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. Tells when Cellar unloads the Cell of a repository. |
 | `src/cells/network.rs`, `src/cells/network.cjs` | Carries connections of Actions jobs to the servers named in their approval, over a container exec. The host checks the name and opens every connection. |
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |

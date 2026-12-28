@@ -292,6 +292,20 @@ async fn close_log(host: &Host, repo: &Repository, path: &Path) {
     assert!(!repo.push_log.is_open());
 }
 
+/// Wait until the log has ended, although its session stays open for the next push.
+async fn wait_for_quiet_log(host: &Host, repo: &Repository) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let load = host.cells.client.query::<git_log::Load>(repo.id, None, 0);
+        if load.await.unwrap().output.state.has_ended() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the log never ended");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(repo.push_log.is_open());
+}
+
 async fn wait_for_origin(requests: &Requests, repo: &Repository, branch: &str, oid: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while origin_tip(requests, repo, branch).await.as_deref() != Some(oid) {
@@ -2782,6 +2796,52 @@ async fn reads_alone_keep_no_pushes_in_memory() {
     host.stop(ShutdownMode::Preserve).await;
 }
 
+/// Opening a session takes several requests to storage one after another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_after_a_pause_opens_no_other_session() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    wait_for_quiet_log(&host, &repo).await;
+    let second = commit(&path, "second").await;
+    // The worker writes the ref after this.
+    requests.hold(LEAVES);
+    requests.take();
+    success(&path, &["push", &url(&host), "main"]).await;
+    let mut asked = requests.take();
+    asked.retain(|(verb, key)| key.starts_with(REFS) || (*verb == "PUT" && key.contains(PINS)));
+    assert!(asked.is_empty(), "{asked:?}");
+    requests.release();
+    wait_for_origin(&requests, &repo, "refs/heads/main", &second).await;
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+/// The other nodes ask the owner of each pin whether it still runs. That would load the
+/// Cell again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_session_ends_once_its_cell_is_unloaded() {
+    let fleet = Fleet::with_options(HostOptions {
+        open_cells: Some(8),
+        ..HostOptions::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, _) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    wait_for_quiet_log(&host, &repo).await;
+    requests.take();
+    fleet.crowd_out(&host, repo.id).await;
+    let released = requests.arrival("DELETE", PINS);
+    let released = tokio::time::timeout(Duration::from_secs(20), released).await;
+    released.expect("the pin outlasted its Cell");
+    assert!(!repo.push_log.is_open());
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_log_releases_its_garbage_collection_pins() {
     let fleet = Fleet::new();
@@ -2806,7 +2866,7 @@ async fn an_idle_log_releases_its_garbage_collection_pins() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     fence.release().await.unwrap();
-    // The log starts again after an idle period.
+    // The log starts again once the sweep has ended.
     let third = commit(&path, "third").await;
     success(&path, &["push", &url(&host), "main"]).await;
     wait_for_origin(&requests, &repo, "refs/heads/main", &third).await;
