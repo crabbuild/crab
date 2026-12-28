@@ -602,6 +602,44 @@ async fn comparison_pages_changes_beyond_preview_limit_and_releases_results() {
         send(h.http.get(&page)).send().await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+    let request = Uuid::now_v7();
+    let ack: Value = send(h.http.post(&url)).json(&json!({
+        "background":true,"request_id":request,"namespace":["analytics"],"table":"first","keys":[1],
+        "from":{"commit":base["commit"]},"to":{"commit":target["commit"],"snapshot":"1"}
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let run = ack["id"].as_str().unwrap();
+    let receipt = format!("/api/repos/team/private/tables/queries/{run}");
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let state = h.json(&receipt, &alice).await;
+            if state["state"] != "running" {
+                assert_eq!(state["state"], "completed", "{state}");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let saved = format!("{url}?id={request}&run={run}");
+    let fetch = |suffix: &str| send(h.http.get(format!("{saved}{suffix}"))).send();
+    assert_eq!(
+        fetch("&page=4000&filter=Added").await.unwrap().status(),
+        StatusCode::OK
+    );
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    cell.client
+        .command::<crate::cells::repository::iceberg_history::Age>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            (run.parse().unwrap(), 1),
+        )
+        .await
+        .unwrap();
+    // The cached comparison must obey expiry on summary, page and export.
+    for suffix in ["", "&page=4000&filter=Added", "&download=true"] {
+        assert_eq!(fetch(suffix).await.unwrap().status(), StatusCode::GONE);
+    }
     h.close().await;
 }
 
@@ -1577,7 +1615,13 @@ async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
             .headers()
             .get("x-crab-next-page")
             .map(|v| v.to_str().unwrap().to_owned());
+        let size = response.headers()["x-crab-result-bytes"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
         let bytes = response.bytes().await.unwrap();
+        assert_eq!(size, bytes.len());
         if n == 1 {
             assert_eq!(fetch(&suffix).await.bytes().await.unwrap(), bytes);
             let mut bad = page.clone().into_bytes();
@@ -1599,6 +1643,44 @@ async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
         }
     }
     assert_eq!(rows, ids);
+    assert_eq!(provider.take_requests(), (0, 0));
+
+    // Age the real receipt, keeping the same authenticated cursor and run.
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let age = |days| {
+        cell.client
+            .command::<crate::cells::repository::iceberg_history::Age>(
+                &cell.target,
+                crate::app::mutation_identity().unwrap(),
+                (id.parse().unwrap(), days),
+            )
+    };
+    assert_eq!(age(1).await.unwrap().output, (true, true));
+    for suffix in ["".to_owned(), "&page=first".into(), format!("&page={page}")] {
+        let response = fetch(&suffix).await;
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["reason"],
+            "RESULT_EXPIRED"
+        );
+    }
+    assert_eq!(
+        h.json(&format!("{root}/queries/{id}"), &alice).await["state"],
+        "result_expired"
+    );
+    // The alarm, without another submission, reclaims both the index and blocks.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while age(0).await.unwrap().output.0 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(provider.take_requests(), (0, 0));
     let deleted = h
         .write(
@@ -1825,6 +1907,52 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
     };
     assert_eq!(page(&alice).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(page(&bob).await.unwrap().bytes().await.unwrap(), bytes);
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let favorite = async |value: bool| {
+        h.write(
+            Method::PUT,
+            &format!("{history}?result={id}&favorite={value}"),
+            &bob,
+            Value::Null,
+        )
+        .await
+    };
+    assert_eq!(favorite(true).await.status(), StatusCode::NO_CONTENT);
+    let age = |days| {
+        cell.client
+            .command::<crate::cells::repository::iceberg_history::Age>(
+                &cell.target,
+                crate::app::mutation_identity().unwrap(),
+                (id.parse().unwrap(), days),
+            )
+    };
+    assert_eq!(age(7).await.unwrap().output, (true, true));
+    assert_eq!(page(&bob).await.unwrap().status(), StatusCode::GONE);
+    assert_eq!(
+        download(&alice).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let favorite_runs = h.json(&recovery, &bob).await;
+    assert_eq!(favorite_runs[0]["statement"], statements[0]["statement"]);
+    assert_eq!(favorite_runs[0]["state"], "result_expired");
+    assert_eq!(favorite(false).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(h.json(&recovery, &bob).await, json!([]));
+    assert_eq!(
+        download(&bob).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while age(0).await.unwrap().output != (false, false) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
     let mut changed = body;
     changed["sql"] = json!("SELECT id FROM data");
     assert_eq!(

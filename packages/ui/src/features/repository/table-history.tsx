@@ -69,6 +69,7 @@ export function QueryHistory({
   const [updating, setUpdating] = useState(false);
   const [failure, setFailure] = useState("");
   const [pinned, setPinned] = useState(false);
+  const [pages, setPages] = useState<string[]>([]);
   const [selected, setSelected] = useState<string>();
   const [view, setView] = useState<"table" | "chart">("table");
   const [data, setData] = useState<Awaited<ReturnType<typeof resultData>>>();
@@ -93,15 +94,21 @@ export function QueryHistory({
     },
   });
   useEffect(() => () => pending.current?.abort(), []);
-  async function toggleResult(run: IcebergRun) {
+  async function showResult(run: IcebergRun, cursors: string[]) {
     clearResult();
-    if (selected === run.id) return;
     setSelected(run.id);
+    setPages(cursors);
     const abort = new AbortController();
     pending.current = abort;
     const lifetime = capture(() => !abort.signal.aborted);
     try {
-      const value = await resultData(repo, run, lifetime, abort.signal);
+      const value = await resultData(
+        repo,
+        run,
+        lifetime,
+        abort.signal,
+        cursors.at(-1),
+      );
       if (lifetime.current()) setData(value);
     } catch (reason) {
       if (lifetime.current())
@@ -209,9 +216,9 @@ export function QueryHistory({
       {open && (
         <>
           <p className="my-2 text-muted-foreground">
-            Private to you · 24 runs per repository · Keep up to 6 favorites.
-            Background SQL results up to 4 MiB. Reopen creates a new tab without
-            running SQL.
+            Private to you · Up to 24 runs for 7 days. Keep up to 6 favorite
+            entries longer. Background results expire after 24 hours, including
+            favorites. Reopen creates a new tab without running SQL.
           </p>
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <Input
@@ -432,7 +439,11 @@ export function QueryHistory({
                                 variant="outline"
                                 size="xs"
                                 className="ml-auto"
-                                onClick={() => void toggleResult(run)}
+                                onClick={() =>
+                                  selected === run.id
+                                    ? clearResult()
+                                    : void showResult(run, ["first"])
+                                }
                               >
                                 {selected === run.id
                                   ? "Close result"
@@ -470,7 +481,10 @@ export function QueryHistory({
                             href={comparisonHref(repo, job)}
                           >
                             <GitCompareArrowsIcon className="size-4" />
-                            Compare {job.namespace}.{job.table}{" "}
+                            {run.state === "result_expired"
+                              ? "Open versions for"
+                              : "Compare"}{" "}
+                            {job.namespace}.{job.table}{" "}
                             <code>
                               {job.from.commit.slice(0, 7)} →{" "}
                               {job.to.commit.slice(0, 7)}
@@ -514,10 +528,51 @@ export function QueryHistory({
                           ),
                         )}
                         {selected === run.id &&
+                          run.state === "completed" &&
                           (error ? (
                             <p role="alert">{error}</p>
                           ) : (
                             <>
+                              {data && (data.next || pages.length > 1) && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    disabled={pages.length < 2}
+                                    onClick={() =>
+                                      void showResult(run, pages.slice(0, -1))
+                                    }
+                                  >
+                                    Previous page
+                                  </Button>
+                                  <span>Page {pages.length}</span>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    disabled={!data.next}
+                                    onClick={() =>
+                                      data.next &&
+                                      void showResult(run, [
+                                        ...pages,
+                                        data.next,
+                                      ])
+                                    }
+                                  >
+                                    Next page
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    onClick={() => void showResult(run, [])}
+                                  >
+                                    Load all rows (
+                                    {formatBytes(run.result_bytes)})
+                                  </Button>
+                                  <span className="text-muted-foreground">
+                                    Charts, filters and downloads use this page.
+                                  </span>
+                                </div>
+                              )}
                               {data?.lineage && (
                                 <ColumnLineage
                                   columns={data.data.columns}

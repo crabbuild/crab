@@ -11,9 +11,13 @@ const RETRY_MS: i64 = 10_000;
 type Deadlines = BTreeMap<Uuid, i64>;
 
 pub(super) fn deadline(cx: &Transaction<'_>) -> Result<Option<i64>> {
-    Ok(cx
+    let jobs = cx
         .document::<Deadlines>(KEY)?
-        .and_then(|d| d.into_values().min()))
+        .and_then(|d| d.into_values().min());
+    Ok(jobs
+        .into_iter()
+        .chain(super::iceberg_history::deadline(cx)?)
+        .min())
 }
 
 pub(super) fn update(cx: &Transaction<'_>, request: Uuid, at: Option<i64>) -> Result<()> {
@@ -37,6 +41,7 @@ pub(super) fn update(cx: &Transaction<'_>, request: Uuid, at: Option<i64>) -> Re
 }
 
 pub(in crate::cells) fn take_due(cx: &Transaction<'_>) -> Result<Vec<Uuid>> {
+    super::iceberg_history::expire(cx)?;
     let Some(mut deadlines) = cx.document::<Deadlines>(KEY)? else {
         return Ok(Vec::new());
     };

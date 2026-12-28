@@ -50,8 +50,12 @@ the workbench refreshes the winning state. Per-attempt progress, immediate
 peer interruption and durable cleanup tracking remain open. SQL-B retains
 private 4 MiB SQL exports and adds independently decodable 1,000-row
 Arrow pages. Favorites, individual deletion and background comparisons
-share the private history window. Expiry and independent result storage
-remain open.
+share the private history window. The workbench requests one page at a
+time with an explicit full export. Repository alarms reclaim interrupted
+uploads, expire results after 24 hours and expire ordinary receipts and
+statements after seven days. Favorites preserve metadata only. Separate
+result storage, retrieval after rollover, and backfill for inactive
+pre-upgrade accounts remain open.
 Opted-in background jobs persist their own reader revision and renew it
 on the job heartbeat and on takeover. A stalled or ambiguous renewal can
 still stop the job. Independent renewal scheduling remains open.
@@ -69,7 +73,7 @@ All release gates below remain open.
 | --- | --- | --- |
 | [Submission](../../../crates/crab-server/src/iceberg/query/mod.rs) | Acquires worker and bulk read capacity before claiming the run. HTTP 202 follows the committed binding. | A busy server can reject a background request before it has a durable queue position. |
 | [Recovery](../../../crates/crab-server/src/cells/repository/iceberg_query.rs) | A registered distributed plan can resume. Local execution and the period before plan registration lack that checkpoint. The lease is 90 seconds and request retry window is 15 minutes. | Repeating a lost acknowledgement can return the original run ID even when the job is interrupted. |
-| [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs) | 24 entries per account and repository, active entries and six favorites protected. | Results rotate with history. Idle receipts have no fixed lifetime. |
+| [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs) | 24 entries per account and repository, active entries and six favorites protected. | Rollover can remove results before their 24-hour deadline. Ordinary history expires after seven days. |
 | [Worker](../../../crates/crab-server/src/sql_worker/mod.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Output is buffered up to 10,000 rows and 4 MiB. | A valid analytical query can exhaust a worker or finish without a usable background result. |
 | [Admission](../../../crates/crab-server/src/iceberg/query/admission.rs) | Eight coordinators including waiters per replica, two per account, three per organization. Four active requests per repository. | Replica-local limits cannot enforce a team budget across repositories. |
 | [Scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs) | Up to 16 partitions for selected scalar reductions and hash exchanges. Other plans can stay local. | A large input or skewed key can overload one task. |

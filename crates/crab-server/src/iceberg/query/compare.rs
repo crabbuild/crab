@@ -410,6 +410,7 @@ pub(in crate::iceberg) async fn read(
                     || (method == Method::DELETE && selection.run.is_none()))
         });
     let missing = || CatalogError::NotFound("This comparison expired. Run it again.".into());
+    let mut retained = None;
     let session = if let Some(run) = selection.run {
         // A retained index must never outlive deletion or rollover. Check
         // the caller's receipt even when the page is already in memory.
@@ -420,6 +421,10 @@ pub(in crate::iceberg) async fn read(
             .first()
             .filter(|r| r.request_id == selection.id && r.comparison.is_some())
             .ok_or_else(missing)?;
+        if method != Method::DELETE {
+            history::check_result(entry)?;
+            retained = Some(entry.clone());
+        }
         if method != Method::DELETE && entry.state != RunState::Completed {
             if entry.state != RunState::Running {
                 let message = match entry.state {
@@ -522,6 +527,9 @@ pub(in crate::iceberg) async fn read(
         reference: String::new(),
     })
     .await?;
+    if let Some(entry) = retained {
+        history::check_result(&entry)?;
+    }
     if session.stop.is_cancelled() {
         return Err(busy());
     }

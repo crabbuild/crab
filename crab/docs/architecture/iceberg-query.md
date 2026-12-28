@@ -209,15 +209,25 @@ result has already rotated out. Start a new request for a fresh execution.
   URL with `?result=<id>&favorite=true` or `false` to change a favorite.
   DELETE with `?result=<id>` removes one finished run and its stored data.
   Foreground output stays ephemeral. An admission evicts the oldest inactive
-  non-favorite entry and deletes its result atomically when full. Idle repositories keep
-  these records indefinitely. This window cannot serve as a compliance log.
+  non-favorite entry and deletes its result atomically when full.
+- Completed background SQL and comparison bytes expire 24 hours after
+  completion, even for favorites. The retained receipt then reports
+  `result_expired`. The owner gets HTTP 410 with reason `RESULT_EXPIRED`
+  for a page or export. Other accounts still see 404. Deletion or rotation
+  can remove data earlier.
+- Ordinary receipts and opted-in statements expire seven days after completion
+  or interruption. A favorite keeps its receipt and saved statement until
+  deletion or removal from favorites. Removing a favorite after seven days
+  expires it immediately. History cannot serve as a compliance log.
 - For a page, use `?result=<id>&page=first`. Decode each response as a
   complete Arrow IPC stream. Copy `X-Crab-Next-Page` into the next
   request's `page` parameter until the header is absent. A cursor is
   bound to the caller, repository generations, immutable run ID and page position.
   Every page rechecks access and retention. Retries return the same rows in
   emitted order. Use SQL ORDER BY with a unique key for deterministic order
-  across executions. The workbench still fetches the complete export.
+  across executions. Verify the decoded response length against
+  `X-Crab-Result-Bytes`. The workbench previews one page at a time.
+  **Load all rows** fetches the original export for a full chart or download.
 - With both `background=true` and `recover=true`, a replacement owner can
   reclaim a lost local attempt after lease expiry. It checks the original
   actor’s grant and repository generations and reopens the bound commit
@@ -266,8 +276,8 @@ eight per staging command or read. A 4 MiB SQL export alone needs eight staging
 commands and 57 blocks. A 16 MiB comparison needs 29 commands and 228
 blocks. Only the current lease can stage. Completion publishes the receipt
 after all blocks arrive. Rollover and deletion remove the blocks in the
-receipt transaction. Interrupted attempts can retain unpublished blocks
-until deletion or rollover. Budget at most 384 MiB raw result data per
+receipt transaction. An interrupted upload becomes eligible for cleanup
+at its receipt's interruption deadline. Budget at most 384 MiB raw result data per
 account and repository if every entry holds a maximum comparison, about
 512 MiB base64 before journal, backup and replica overhead.
 
@@ -278,11 +288,27 @@ rows after the export. Completion seals a separate digest and length
 manifest in the same transaction. Each page starts at a block boundary.
 A 9,501-row integer result takes two export blocks plus ten page blocks,
 two staging commands and one block per page read. Reading every page
-uses no table GET or HEAD requests. The UI uses the original download.
+uses no table GET or HEAD requests. Previous and next page actions each
+make one HTTP request and reuse the sealed result.
 Single-page results reuse the export. For results without an index, the
 server can split the original export at read time. This costs up to
 eight additional Cell reads per page. Both representations share the
-228-block limit and deletion path. There is no automatic result expiry.
+228-block limit and deletion path.
+
+The [history owner](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
+indexes the next cleanup deadline per run in the Repository Cell. The shared
+[alarm](../../../crates/crab-server/src/cells/repository/iceberg_wakes.rs)
+reads the earliest deadline and handles up to two due runs per transaction,
+including at most 456 block deletions. The index, owner pages, payload removal
+and new deadline commit together. Clock checks deny expired reads even when
+the alarm is delayed. There are no direct table GET, HEAD, LIST, PUT or DELETE
+requests for cleanup. Cellar persistence and backup retention are separate.
+
+Deploy the updated server and embedded workbench together. Pre-existing
+receipts follow the same read deadlines. Their cleanup keys are installed
+on the next write to that owner's history page. An untouched pre-upgrade
+page can therefore retain inaccessible bytes until a write. Expiry is not
+a guarantee of physical erasure from backups.
 
 The worker traces output positions through the validated DataFusion plan
 before sum widening. Arrow schema metadata `crab.lineage` lists direct

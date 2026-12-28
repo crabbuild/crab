@@ -315,9 +315,10 @@ export async function resultData(
   run: IcebergRun,
   lifetime: RequestLifetime,
   signal: AbortSignal,
+  page?: string,
 ) {
   const response = await lifetime.fetch(
-    endpoint(repo, "tables/queries", { result: run.id }),
+    endpoint(repo, "tables/queries", { result: run.id, page }),
     { signal, headers: { "X-Crab-Repository-Id": repo.id } },
   );
   if (!response.ok) throw await failure(response);
@@ -329,9 +330,13 @@ export async function resultData(
   )
     throw new Error("Result revision changed. Refresh query history.");
   const bytes = await lifetime.read(() => response.arrayBuffer());
-  if (bytes.byteLength !== run.result_bytes)
+  signal.throwIfAborted();
+  const expected = page
+    ? Number(response.headers.get("X-Crab-Result-Bytes"))
+    : run.result_bytes;
+  if (!expected || bytes.byteLength !== expected)
     throw new Error("Incomplete result. Retry the download.");
-  return decode(bytes);
+  return { ...decode(bytes), next: response.headers.get("X-Crab-Next-Page") };
 }
 
 export type Execution = Extract<

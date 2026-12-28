@@ -1605,7 +1605,9 @@ async function backgroundHistory(page: Page, cancelled = false) {
     }),
   );
   const { tableFromArrays, tableToIPC } = await import("apache-arrow");
-  const body = Buffer.from(tableToIPC(tableFromArrays({ orders: [42] })));
+  const arrow = (orders: number[]) =>
+    Buffer.from(tableToIPC(tableFromArrays({ orders })));
+  const body = arrow([42, 43]);
   const id = "019a4aad-1d00-70a0-99b9-955beb9d40e7";
   const inputs = JSON.stringify([
     {
@@ -1692,13 +1694,20 @@ async function backgroundHistory(page: Page, cancelled = false) {
       if (result) {
         counts.downloads++;
         expect(result).toBe(id);
+        const cursor = new URL(route.request().url()).searchParams.get("page");
+        expect(cursor).toBe(
+          ["first", "next-token", "first", null][counts.downloads - 1],
+        );
+        const bytes = cursor ? arrow([cursor === "first" ? 42 : 43]) : body;
         return route.fulfill({
           contentType: "application/vnd.apache.arrow.stream",
           headers: {
             "X-Crab-Commit": lifecycle.head,
             "X-Crab-Table-Inputs": inputs,
+            "X-Crab-Result-Bytes": String(bytes.byteLength),
+            ...(cursor === "first" ? { "X-Crab-Next-Page": "next-token" } : {}),
           },
-          body,
+          body: bytes,
         });
       }
       counts.lists++;
@@ -1706,7 +1715,9 @@ async function backgroundHistory(page: Page, cancelled = false) {
         json: [
           counts.lists === 1
             ? { ...run, state: "running", finished_ms: null, inputs: null }
-            : terminal,
+            : counts.lists === 2
+              ? terminal
+              : { ...run, state: "result_expired" },
           {
             ...run,
             id: "other-revision",
@@ -1756,6 +1767,31 @@ test("background history separates pinned results and never polls while closed",
     bench.getByRole("cell", { name: "42", exact: true }),
   ).toBeVisible();
   expect(counts.downloads).toBe(1);
+  const second = bench.getByRole("cell", { name: "43", exact: true });
+  await expect(second).toHaveCount(0);
+  await bench.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(second).toBeVisible();
+  await expect(
+    bench.getByRole("button", { name: "Next page", exact: true }),
+  ).toBeDisabled();
+  await bench
+    .getByRole("button", { name: "Previous page", exact: true })
+    .click();
+  await expect(bench.getByText("Page 1", { exact: true })).toBeVisible();
+  await bench.getByRole("button", { name: /Load all rows/ }).click();
+  await expect(second).toBeVisible();
+  await expect(
+    bench.getByRole("cell", { name: "42", exact: true }),
+  ).toBeVisible();
+  await bench.getByRole("button", { name: "Refresh history" }).click();
+  await expect(
+    bench.getByText("result expired", { exact: true }),
+  ).toBeVisible();
+  await expect(second).toHaveCount(0);
+  await expect(bench.getByRole("button", { name: "View result" })).toHaveCount(
+    0,
+  );
+  expect(counts.downloads).toBe(4);
   expect(counts.submitted).toBe(1);
 });
 
@@ -2677,7 +2713,10 @@ test("an interrupted comparison retries the exact snapshots and key and recovers
               state: "running",
             },
           ]
-        : [interrupted],
+        : [
+            interrupted,
+            { ...interrupted, id: "expired", state: "result_expired" },
+          ],
     }),
   );
   await page.route("**/tables/compare*", (route) => {
@@ -2717,7 +2756,12 @@ test("an interrupted comparison retries the exact snapshots and key and recovers
   await click("Rows");
   await click("Saved comparisons");
   await expect(area.getByText(/Retry starts a new scan/)).toBeVisible();
-  await expect(area.getByText("Key · quota + event_id")).toBeVisible();
+  await expect(area.getByText("Key · quota + event_id").first()).toBeVisible();
+  await expect(area.getByText("result expired", { exact: true })).toBeVisible();
+  await click("Reuse key");
+  expect(starts).toHaveLength(0);
+  expect(polls).toBe(0);
+  await click("Saved comparisons");
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth - innerWidth,
