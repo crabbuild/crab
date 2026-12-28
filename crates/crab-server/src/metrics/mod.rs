@@ -31,8 +31,8 @@ const TRANSFER_REJECTION_COUNT: usize = 2;
 const PROJECTION_PROBE_RESULT_COUNT: usize = 3;
 const PROJECTION_PHASE_COUNT: usize = 1;
 const PROJECTION_BUILD_RESULT_COUNT: usize = 3;
-const PROJECTION_BATCH_KIND_COUNT: usize = 2;
-const PROJECTION_ORIGIN_READ_KIND_COUNT: usize = 2;
+const PROJECTION_BATCH_KIND_COUNT: usize = 1;
+const PROJECTION_ORIGIN_READ_KIND_COUNT: usize = 1;
 const DURATION_BUCKETS_SECONDS: [f64; 16] = [
     0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
     600.0,
@@ -58,9 +58,8 @@ const PROJECTION_PROBE_RESULT_LABELS: [&str; PROJECTION_PROBE_RESULT_COUNT] =
 const PROJECTION_PHASE_LABELS: [&str; PROJECTION_PHASE_COUNT] = ["reconcile"];
 const PROJECTION_BUILD_RESULT_LABELS: [&str; PROJECTION_BUILD_RESULT_COUNT] =
     ["ok", "error", "superseded"];
-const PROJECTION_BATCH_KIND_LABELS: [&str; PROJECTION_BATCH_KIND_COUNT] = ["refs", "layers"];
-const PROJECTION_ORIGIN_READ_KIND_LABELS: [&str; PROJECTION_ORIGIN_READ_KIND_COUNT] =
-    ["snapshot", "graph"];
+const PROJECTION_BATCH_KIND_LABELS: [&str; PROJECTION_BATCH_KIND_COUNT] = ["refs"];
+const PROJECTION_ORIGIN_READ_KIND_LABELS: [&str; PROJECTION_ORIGIN_READ_KIND_COUNT] = ["snapshot"];
 const METADATA: Metadata<'static> =
     Metadata::new("crab_server", Level::INFO, Some("crab_server::metrics"));
 
@@ -133,10 +132,6 @@ struct MetricsInner {
     projection_batch_rows: [Counter; PROJECTION_BATCH_KIND_COUNT],
     projection_batch_bytes: [Counter; PROJECTION_BATCH_KIND_COUNT],
     projection_superseded: Counter,
-    projection_ready: Gauge,
-    projection_lag_generations: Gauge,
-    projection_lag_seconds: Gauge,
-    projection_sqlite_bytes: Gauge,
     projection_origin_reads: [Counter; PROJECTION_ORIGIN_READ_KIND_COUNT],
 }
 
@@ -284,22 +279,6 @@ impl Metrics {
                     &Key::from_static_name("crab_git_projection_superseded_total"),
                     &METADATA,
                 ),
-                projection_ready: recorder.register_gauge(
-                    &Key::from_static_name("crab_git_projection_ready"),
-                    &METADATA,
-                ),
-                projection_lag_generations: recorder.register_gauge(
-                    &Key::from_static_name("crab_git_projection_lag_generations"),
-                    &METADATA,
-                ),
-                projection_lag_seconds: recorder.register_gauge(
-                    &Key::from_static_name("crab_git_projection_lag_seconds"),
-                    &METADATA,
-                ),
-                projection_sqlite_bytes: recorder.register_gauge(
-                    &Key::from_static_name("crab_git_projection_sqlite_bytes"),
-                    &METADATA,
-                ),
                 projection_origin_reads: PROJECTION_ORIGIN_READ_KIND_LABELS.map(|kind| {
                     recorder.register_counter(
                         &key("crab_git_projection_origin_reads_total", &[("kind", kind)]),
@@ -394,21 +373,6 @@ impl Metrics {
         self.inner.projection_superseded.increment(1);
     }
 
-    pub(crate) fn update_projection_state(
-        &self,
-        ready: bool,
-        lag_generations: u64,
-        lag_seconds: f64,
-        sqlite_bytes: u64,
-    ) {
-        self.inner.projection_ready.set(f64::from(ready));
-        self.inner
-            .projection_lag_generations
-            .set(lag_generations as f64);
-        self.inner.projection_lag_seconds.set(lag_seconds);
-        self.inner.projection_sqlite_bytes.set(sqlite_bytes as f64);
-    }
-
     pub(crate) fn record_projection_origin_read(&self, kind: ProjectionOriginReadKind) {
         self.inner.projection_origin_reads[kind as usize].increment(1);
     }
@@ -492,13 +456,11 @@ pub(crate) enum ProjectionBuildResult {
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectionBatchKind {
     Refs,
-    Layers,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectionOriginReadKind {
     Snapshot,
-    Graph,
 }
 
 impl MethodMetrics {
@@ -831,21 +793,6 @@ fn describe_metrics(recorder: &impl Recorder) {
         recorder,
         "crab_git_projection_superseded_total",
         "Projection epochs superseded after an origin identity changed.",
-    );
-    describe_gauge(
-        recorder,
-        "crab_git_projection_ready",
-        "Whether the most recently observed repository projection is ready.",
-    );
-    describe_gauge(
-        recorder,
-        "crab_git_projection_lag_generations",
-        "Manifest generations between origin and the ready projection.",
-    );
-    describe_gauge(
-        recorder,
-        "crab_git_projection_sqlite_bytes",
-        "Approximate repository projection SQLite bytes when available.",
     );
     describe_counter(
         recorder,

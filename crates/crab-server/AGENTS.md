@@ -250,7 +250,7 @@ Under `cells/repository/` unless the path says otherwise.
 | `api/discussion_search/assignees/` | Resolves handles/current accounts and composes authorized filter choices. |
 | `api/discussion_search/people/` | Resolves the shared author/reviewer/commenter name union before native reads. |
 | `api/discussion_search/authors/`, `reviews/` | Their filter endpoints. |
-| `projection/` | Browse projection reads and writes. |
+| `projection/` | Refs of captured Git sources, for filters on pull request heads. |
 | `dispatch.rs` | The only decoder of operation IDs. |
 
 ### Repository Cell: projects, planning, and browse projection
@@ -278,7 +278,7 @@ Under `cells/repository/` unless the path says otherwise.
 | `api/projects/history.rs`, `api/organizations/projects/history.rs` | Enrich project history with public actors and currently accessible sources only. |
 | `draft-storage.ts` | Versioned draft envelopes and exact acknowledgement cleanup. |
 | `drafts.tsx` | Restores captured form revisions and exposes scoped recovery. |
-| `cells/repository/projection/` | Git browse data keyed by path-state layer and shared across snapshot epochs. Its explicit `preparation.rs` rebuilds only derived tables. |
+| `cells/repository/projection/` | Refs of each captured Git source, as one epoch. Its explicit `preparation.rs` rebuilds only derived tables. `retired.rs` names the attribution tables that released versions left. |
 
 Browser history and saved-item comparison live beside the shared project
 command controller. Its per-account, per-tab journal checkpoints immutable
@@ -698,10 +698,10 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Browse projection and code search
 
 - Existing repositories require `cells prepare-projection-state`.
-- Projection preparation clears bounded full-key batches before dropping empty old tables. Populated-table DROP is unbounded.
-- Epochs share immutable path-state layers keyed by `(parent_layer_id, layer_hash)`. Cross-layer references have no foreign keys: keep write-time validation, exact seal counts, and the sealed-parent rule. See `docs/browse-projection.md`.
-- Collection seals retired epochs and layers. Each step deletes at most 2,048 rows by full key, no more than one layer import batch inserts. Layers leave children first, and rows leave before their owner row.
-- Never revive a collecting epoch or layer. Never replace collection with a full attribution-graph traversal.
+- Projection preparation clears bounded full-key batches before dropping empty old tables. DROP deletes row by row while another table refers to the dropped one. `retired.rs` drops large tables whole, because each one goes before the tables that it refers to.
+- The Cell keeps refs only. Never copy path state into it: each follower stores such a copy as well, and a long history kept the owner busy for minutes. `tree-attribution` reads the index pages in object storage. See `docs/browse-projection.md`.
+- Collection seals retired epochs. Each step deletes at most 2,048 rows by full key, and the refs leave before their epoch.
+- Never revive a collecting epoch.
 - Unchanged-source reconciliation remains read-only while pending cleanup resumes.
 - Before path state, `tree-attribution` answers only the default root's first page that the capture's browse-index record names (`BrowseRepository::first_page`). Serve it only when the reader's listing has the page's commit and exact rows; everything else, including an unreadable page, stays 202. The complete record names no page. A first-page request may wait (`api::read`) for this server's running pass, but never while holding read admission.
 - Repository code searches bind the UUID, commit, and query filters.

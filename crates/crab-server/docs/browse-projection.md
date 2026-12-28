@@ -1,239 +1,143 @@
 # Git browse projection, format 2
 
-Format 2 keys the browse projection by immutable path-state layer. It replaced
-an earlier epoch-keyed format-2 layout in a hard cutover. That layout was never
-shipped and has no users, so nothing migrates from it. `cells
-prepare-projection-state` still converts format-1 Cells. Development Cells that
-hold the earlier format-2 tables must be recreated.
+The repository Cell keeps the refs of one captured Git source. Pull request
+filters that depend on a branch tip join these refs with discussion rows in one
+SQL query. All other Git data stays in object storage.
 
-## Why
+| Request | Where its Git data comes from |
+| --- | --- |
+| Pull request list [filtered](../src/api/discussion_search/heads.rs) by the checks or reviews of the current tip, and the [summaries](../src/cells/repository/pulls/rollups.rs) of its rows | Refs in the Cell, and the current refs of forks |
+| `tree-attribution`, the last commit of each path in a directory | Commit graph and path-state index in object storage |
+| Trees, files, history and blame | Verified Git reader |
 
-The browse projection answers `tree-attribution` (last commit per path) from
-the Repository Cell. The earlier layout copied the whole path-state index into
-a new epoch after every push.
+The builder is
+[`repository/projection.rs`](../src/repository/projection.rs). The Cell side is
+[`cells/repository/projection/`](../src/cells/repository/projection/mod.rs).
 
-On ripgrep (2,289 commits) one push rewrote about
-144,000 rows: 127,000 edges, 12,000 nodes, 2,300 commits and 2,300 roots. That
-was 82-83 MB of LTX in 255-285 Cell transactions, each costing one LTX PUT and
-one `own.json` GET, even when the push added one commit.
+## Why does the Cell hold no file history?
 
-Path-state is already incremental. A push appends one immutable layer, and
-size-tiered compaction rewrites only a suffix of layers (fan-in 4, at most 32
-layers). Format 2 mirrors those layers in the Cell, so a push imports only the
-layers the Cell does not already hold.
+v2.0.0-alpha.1 to v2.0.0-alpha.4 copied the path-state index into the Cell and
+answered `tree-attribution` from there. The copy had one row for every entry of
+every directory version. For a repository with 24,000 commits (yt-dlp) that
+was 12.7 million rows and 379 MB in about 6,400 transactions. Each follower
+stored every one of them. One core of the owner stayed busy for about two
+minutes after the import.
+
+The index in object storage already answers the question. Its pages are
+immutable, so the server keeps verified ones in memory. Once a page is there, a
+directory takes a few milliseconds with or without a copy.
+
+## How does `tree-attribution` find the last commit?
 
 ```text
-Before push      A   B   C
-After push       A   B   C   D     import D
-After compaction A   B   E         import E for the merged suffix
+Commit of the page
+  → commit graph        its ordinal
+  → path-state record   the root node of that commit
+  → one step per path component: name → child node
+  → entry nodes         the ordinal of the last change
+  → path-state records  author, time and title
 ```
 
-## Path-state recap
+- All entries of a directory page take each step together. A step reads only
+  the index pages that it lacks and joins neighboring ones into one range read.
+- Without a complete path state the endpoint answers 202. The first page of
+  the default branch can come earlier. See
+  [Browse indexing](browser.md#browse-indexing).
+- The path state always belongs to the commit graph of the same captured
+  source, so an answer never mixes two snapshots.
 
-Source: `crates/crab-metadata/src/path_state/mod.rs`.
-
-- A descriptor lists layers in order. Each `PathStateLayerRef` has a content
-  hash, `base_ordinal`, `commit_count` and `node_count`. Layer `p` starts at
-  the sum of the earlier layers' commit counts.
-- A node reference is `(layer position, index)`. A child is in the same layer
-  with a smaller index, or in an earlier layer. A commit record's root is in
-  its own layer or an earlier one.
-- A commit adds one node per changed path component, from the root to each
-  changed entry. Each new directory node lists all of its entries, so its
-  unchanged entries become edges into earlier layers.
-- Node values are global commit ordinals, so a layer's meaning depends on
-  every layer before it. The same bytes after a different prefix can mean
-  something else.
-- Appends keep earlier layer references. Compaction replaces only a suffix of
-  similar-sized layers, so the prefix before it keeps its hashes.
-
-## Identity
-
-A projected layer is identified by its chain: `(parent_layer_id, layer_hash)`,
-where `parent_layer_id` is the projected layer at the previous position (`0`
-for position 0). Equal chains are equal prefixes, so equal bytes have equal
-meaning. Positions are resolved to `layer_id`s at import time, which is stable
-because a layer's prefix never changes.
-
-An epoch is one source identity, its refs, and an ordered list of layers. A
-push creates a new epoch that shares every unchanged layer with the previous
-one. Promotion only moves the ready pointer.
+[Path-state pages](../../crab-metadata/docs/browse.md#path-state-pages) describes
+the format.
 
 ## Tables
 
-Source: `crates/crab-server/src/cells/repository/projection/schema.sql`. All
-tables are `STRICT`; row tables are `WITHOUT ROWID`.
+An epoch is one source identity and its refs. All tables are `STRICT`. See
+[`schema.sql`](../src/cells/repository/projection/schema.sql).
 
 | Table | Key | Holds |
 | --- | --- | --- |
-| `git_projection_epochs` | `epoch_id` | Source identity and state: `building`, `ready`, `superseded` or `collecting`. Unique `source_token` among non-collecting epochs. |
-| `git_projection_state` | singleton | Ready epoch pointer and probe state. |
-| `git_projection_refs` | `(epoch_id, name)` | Refs of one epoch, read by search heads and pull rollups. |
-| `git_projection_layers` | `layer_id` | `parent_layer_id` (`0` = none), `layer_hash`, `base_ordinal`, `commit_count`, `node_count`, state `importing`, `ready` or `collecting`. Unique `(parent_layer_id, layer_hash)` among non-collecting layers; indexed by `parent_layer_id`. |
-| `git_projection_epoch_layers` | `(epoch_id, position)` | Epoch membership, at most 32 rows per epoch. Indexed by `(layer_id, epoch_id)`. |
-| `git_projection_commits` | `(layer_id, ordinal)` | Commit summary and root `(root_layer, root_node)`. Indexed by `commit_oid`. |
-| `git_projection_nodes` | `(layer_id, node)` | `last_change_ordinal`. |
-| `git_projection_edges` | `(layer_id, node, component)` | Child `(child_layer, child_node)`. |
+| `git_projection_epochs` | `epoch_id` | Source identity and state: `building`, `ready`, `superseded` or `collecting`. `source_token` is unique among epochs that are not `collecting`. |
+| `git_projection_state` | One row | The ready epoch and the time of the last probe |
+| `git_projection_refs` | `(epoch_id, name)` | Target and peeled object of each ref |
 
-Keys are increasing integers, so imports append at the right edge of each
-B-tree. The earlier layout keyed nodes by random 32-byte hashes, which dirtied
-pages across the whole tree in every transaction.
-
-Foreign keys point only to owners: row tables to `git_projection_layers`,
-membership to both owners, refs to epochs. Every check then uses a primary-key
-prefix or the membership `layer_id` index.
-
-There are deliberately no foreign
-keys from `child_layer` or `root_layer` to nodes. Without an index on those
-columns, SQLite would scan every edge to check each deleted node. Write-time
-validation and sealing protect those references instead (see below).
+A filter names the source token that it captured. While the ready epoch has another
+one, the server starts a repair and answers 503 with `review_index_pending`.
 
 ## Build protocol
 
-`ApplyProjectionBatch` carries `operation`, `epoch_id`, the source identity and
-a JSON payload. Every operation except `BEGIN` and `COLLECT` requires a
-`building` epoch with the same source token. Operation numbers 4 and 5 are
-unused.
+Maintenance runs these steps after it has published the browse indexes:
 
-| Op | Payload | Effect | Reply |
-| --- | --- | --- | --- |
-| `BEGIN` (1) | Descriptor layers: hash, base ordinal, commit and node counts | A ready epoch with this source becomes the ready pointer and nothing is built. A building one resumes after its membership is checked against the payload. Otherwise building epochs of other sources are superseded, a new epoch is allocated, and each position resolves to an existing non-collecting layer or a new `importing` layer. | `Ready { pending }`, or `Building` with the epoch and `(layer_id, ready)` per position |
-| `REFS` (2) | At most 256 ref rows | Idempotent ref inserts. | `Applied` |
-| `LAYER` (3) | `layer_id`; at most 256 nodes, 256 commits and 2,048 edges; optional seal | Idempotent row inserts into an `importing` member layer. A seal marks the layer `ready` (see below). | `Applied` |
-| `PROMOTE` (6) | none | Requires every member layer `ready`, publishes the epoch, then runs one collection step. | `Ready { pending }` |
-| `SUPERSEDE` (7) | none | Retires a building epoch. | `Applied` |
-| `COLLECT` (8) | none | One bounded collection step. | `Collected { pending }` |
-| `PROMOTE_WITH_REFS` (9) | At most 256 ref rows | Insert the last refs and promote in one transaction. A failed seal check rolls back the refs. | `Ready { pending }` |
+1. Open the current view and derive its source token. If the ready epoch
+   already has it, only resume pending collection.
+2. Send `BEGIN`. The Cell selects a ready epoch of this source again, resumes a
+   building one or allocates a new one.
+3. Send the refs in batches of 128 and hold back the last batch.
+4. Read the origin again. If the source moved, send `SUPERSEDE` and stop.
+5. Send `PROMOTE_WITH_REFS` with the last batch. A repository without refs
+   sends `PROMOTE`. The refs, the ready pointer and one collection step commit
+   together.
+6. Send `COLLECT` while the last reply reports pending work.
 
-`pending` reports whether retired rows remain, so the builder knows whether to
-send `COLLECT` without another state read.
+| Operation | Number | Reply |
+| --- | --- | --- |
+| `BEGIN` | 1 | `Ready { pending }` or `Building { epoch_id }` |
+| `REFS` | 2 | `Applied` |
+| `PROMOTE` | 6 | `Ready { pending }` |
+| `SUPERSEDE` | 7 | `Applied` |
+| `COLLECT` | 8 | `Collected { pending }` |
+| `PROMOTE_WITH_REFS` | 9 | `Ready { pending }` |
 
-The builder (`crates/crab-server/src/repository/projection.rs`):
-
-1. Reads the projection state. When the ready source token already matches,
-   it only resumes pending collection.
-2. Loads the commit graph and `PathStateReader` for a non-empty repository.
-3. Sends `BEGIN` with the descriptor layers.
-4. Sends refs in batches of 128, reserving the last batch for promotion.
-5. For each position that is not ready, scans only that layer
-   (`PathStateReader::scan(store, graph, p..p + 1)`) and streams its nodes,
-   edges and commits into `LAYER` batches. Batches also stay under 640 KiB of
-   JSON. The last batch carries the seal with the streamed counts.
-6. Rechecks the object-store snapshot. It sends `SUPERSEDE` if the source
-   moved. Otherwise it sends `PROMOTE_WITH_REFS` or, for an empty ref set,
-   `PROMOTE`. A separate operation number prevents an older peer from
-   ignoring the final refs when it promotes an epoch.
-7. Sends `COLLECT` while the last reply reports pending work.
-
-Rows within a layer may arrive in any order and any batch split: validation
-checks references against declared counts, not against rows already present.
-
-## Validation and integrity
-
-Rows are a deterministic function of verified layer bytes and their chain, so
-inserts use `INSERT OR IGNORE`. A crashed or superseded import is completed by
-re-importing the whole layer.
-
-Each `LAYER` batch loads the epoch's membership (at most 32 rows) once and
-checks:
-
-- the layer is a member of the building epoch and is not yet `ready`;
-- `node < node_count`, and `base_ordinal <= ordinal < base_ordinal + commit_count`;
-- `last_change_ordinal` is below the end of the layer's ordinal range;
-- every `child_layer` and `root_layer` is a member at the same or an earlier
-  position, and the node index is below that layer's `node_count`. A
-  same-layer child needs a smaller index than its parent;
-- an edge component is non-empty and contains no `/` or NUL byte, and a commit
-  OID has 20 bytes.
-
-The seal proves completeness. Its commit and node counts must equal the
-layer's declared counts, and the rows held must equal the sealed counts,
-including the streamed edge count. The primary keys and range checks above
-mean equal counts imply every index is present.
-
-Sealing also requires the
-previous member layer to be `ready`, so a ready layer always has ready
-ancestors. Every reference in a ready layer therefore resolves, without
-cross-layer foreign keys.
-
-## Reads
-
-`GetProjectionAttribution` answers only when the ready epoch's source token
-equals the request's token; otherwise `indexing`.
-
-It loads the epoch's layers
-once, finds the start commit with the `commit_oid` index joined to membership
-(`stale` if absent), walks edges with primary-key lookups from the root, reads
-the node's `last_change_ordinal`, and finds the commit summary in the layer
-whose ordinal range contains it. A missing row reports `corrupt`. Deleted
-paths' reset values stay canonical-only.
+- Every operation except `BEGIN` and `COLLECT` requires a `building` epoch with
+  the same source token.
+- Released versions copied attribution with 3. Never give 3, 4 or 5 another
+  meaning.
+- `PROMOTE_WITH_REFS` has its own number because an older peer would ignore the
+  refs of a plain `PROMOTE`.
 
 ## Collection
 
-Source: `collect` in
-`crates/crab-server/src/cells/repository/projection/mutation.rs`.
+The Cell keeps the ready epoch, the two epochs that were verified last and all
+building ones. Every other epoch is retired.
 
-The kept set is: the ready pointer, the two most recently verified ready
-epochs, and all building epochs. A collection step spends a budget of 2,048
-row deletions, by full primary key, across as many retired owners as it
-reaches. That is no more rows than one `LAYER` batch may insert, so collection
-holds the Cell no longer than an import does.
-
-1. Epochs first. An epoch outside the kept set is marked `collecting`. Its
-   refs drain, then its membership rows, then the epoch row is deleted.
-2. Then layers. A layer can be collected when no membership row names it and
-   no layer has it as its parent, so children go first. It is marked
-   `collecting`, then its edges, commits and nodes drain in that order, then
-   the layer row is deleted.
-
-A step ends when the budget is spent or nothing is retired. A one-commit push
-retires one epoch, which usually fits in the `PROMOTE` transaction.
-
-Invariants:
-
-- Never revive collecting data. Chain resolution and the unique indexes skip
-  `collecting` rows, so `BEGIN` creates a fresh layer or epoch instead.
-- Never traverse the attribution graph. The epoch, membership and parent
-  pointers decide reachability, and row deletion is range work.
-- Owner rows are deleted only after their dependents. This makes
-  `MAX(id) + 1` allocation safe even if an id is reused.
-- After compaction, the retired suffix is collected children-first once the
-  epochs that used it leave the kept set.
+- A step deletes at most 2,048 rows by full primary key, over as many retired
+  epochs as it reaches.
+- It marks an epoch `collecting`, then deletes its refs, then the epoch.
+- Never revive a collecting epoch. `BEGIN` allocates a new one for the same
+  source instead.
 - Reconciling an unchanged source writes nothing unless cleanup is pending.
 
-## Cost model
+### Tables of released versions
 
-| Push | Earlier layout | Format 2 |
-| --- | --- | --- |
-| One new commit | About 144,000 rows, 82-83 MB of LTX, 255-285 transactions on ripgrep | One layer: one commit, one node per changed path component, one edge per entry of each changed directory. Up to 128 refs and a single layer batch need three transactions, `BEGIN`, `LAYER` and `PROMOTE_WITH_REFS` including the first collection step. |
-| Compaction | Same as above | Re-imports the compacted layer only, then collects the retired suffix. |
-| Unchanged source | One state read | One state read |
+Collection also removes the attribution tables that the releases above left
+([`retired.rs`](../src/cells/repository/projection/retired.rs)). It drops one table
+per transaction, and each one before the tables that it refers to.
 
-Measured on ripgrep with one debug node, local RustFS and an S3 metering
-proxy, until maintenance settled: a one-commit push to the default branch made
-18 Repository Cell writes and 0.2 MB of LTX, against 263 writes and 83 MB with
-the earlier layout.
+That order decides the cost. SQLite deletes row by row while another table still
+refers to the dropped one. Otherwise it frees whole pages. In a test with 12
+million rows (370 MB), one `DROP TABLE` took 0.1 s of CPU time and wrote 0.4 MB
+of WAL. Deleting the same rows in batches took 10 s and wrote 365 MB.
 
-A new branch made 24 writes and 0.2 MB, against 308 and
-95 MB. Over the whole run, which also imports the history in 17 pushes,
-Repository Cell LTX fell from 2,565 writes and 488 MB to 448 writes and 25 MB.
+The database file keeps its size. SQLite reuses the free pages.
 
-Refs are still copied per epoch. Repositories with many refs pay that cost on
-each rebuild. The [maintenance scheduler](../DESIGN.md#keep-readiness-separate-from-acceptance)
-combines the pushes of a burst into one rebuild. This trades up to 30 seconds
-of scheduling delay for fewer index and Cell writes. A reader that needs the new
-rows starts the waiting job at once.
+## Cost
+
+| Event | Cell writes |
+| --- | --- |
+| New source with up to 128 refs | Two transactions |
+| Each further 128 refs | One more transaction |
+| Unchanged source | None, one state read |
+
+Refs are copied for every epoch, so a repository with many refs pays for all of
+them on each rebuild. The
+[maintenance scheduler](../DESIGN.md#keep-readiness-separate-from-acceptance)
+combines the pushes of up to 30 seconds into one rebuild. A reader that needs
+the new source starts the waiting job at once.
 
 ## Tests
 
-- `crates/crab-metadata/src/path_state/reader/scan.rs`: scanning only the last layer
-  reproduces that layer's rows with one read.
-- `crates/crab-server/src/cells/repository/projection/tests.rs`: epochs
-  share layers; imports reject foreign references and incomplete seals;
-  collection is bounded, resumes after restart and never revives a collecting
-  layer.
-- `crates/crab-server/src/repository/tests/browse.rs`: a push through real
-  maintenance sends exactly the rows of the layer it appended, and HTTP
-  attribution resolves through the shared layer.
-- `crates/crab-server/src/repository/projection_probes_tests.rs`: unchanged
-  reconciliation publishes no mutation.
+| Contract | Test |
+| --- | --- |
+| Epochs, promotion, collection and the removal of released tables | [`projection/tests.rs`](../src/cells/repository/projection/tests.rs) |
+| Attribution needs no projection and survives a force push | [`repository/tests/browse.rs`](../src/repository/tests/browse.rs) |
+| An unchanged source sends no mutation | [`projection_tests.rs`](../src/repository/projection_tests.rs) |
+| Lookups match the complete index and stay within their budget | [`reader_tests.rs`](../../crab-metadata/src/path_state/reader_tests.rs) |

@@ -1,5 +1,4 @@
 use super::ApiError;
-use crate::repository::projection;
 use axum::{
     Json,
     http::{HeaderValue, StatusCode, header},
@@ -12,6 +11,8 @@ use crab_remote_git::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 pub(super) const MAX_INLINE_TEXT_BYTES: usize = 1024 * 1024;
+/// Most bytes of a commit title that a directory page shows.
+const MAX_TITLE_BYTES: usize = 8 * 1024;
 #[cfg(test)]
 use crab_remote_git::GitPath;
 
@@ -253,16 +254,10 @@ pub(super) fn commit_json(commit: &Commit) -> Value {
 }
 
 pub(super) fn commit_summary_json(commit: &CommitSummary) -> Value {
-    json!({"oid":commit.oid.to_string(),"author":String::from_utf8_lossy(&commit.author),"author_seconds":commit.author_seconds,"message":String::from_utf8_lossy(&commit.message)})
-}
-
-pub(super) fn json_attribution_summary(item: &projection::AttributionItem) -> Value {
-    json!({
-        "oid": encode_hex(&item.commit_oid),
-        "author": String::from_utf8_lossy(&item.author),
-        "author_seconds": item.author_seconds,
-        "message": String::from_utf8_lossy(&item.message),
-    })
+    // A directory page names up to 200 commits. Its response has a size limit, and a
+    // title may be a whole mebibyte long.
+    let title = &commit.message[..commit.message.len().min(MAX_TITLE_BYTES)];
+    json!({"oid":commit.oid.to_string(),"author":String::from_utf8_lossy(&commit.author),"author_seconds":commit.author_seconds,"message":String::from_utf8_lossy(title)})
 }
 
 pub(super) fn path_history_json(entry: &crab_remote_git::PathHistoryEntry) -> Value {

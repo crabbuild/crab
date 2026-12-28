@@ -6,8 +6,8 @@ use super::*;
 use super::{
     query::search_score,
     representation::{
-        MAX_INLINE_TEXT_BYTES, asset_response, blob_response, content_json, encode_cursor,
-        image_content_type,
+        MAX_INLINE_TEXT_BYTES, asset_response, blob_response, commit_summary_json, content_json,
+        encode_cursor, image_content_type,
     },
 };
 use axum::http::{HeaderValue, header};
@@ -29,84 +29,16 @@ fn blob(bytes: &[u8]) -> Blob {
     }
 }
 
-fn projection_source(
-    path_state_hash: Option<&str>,
-) -> crate::cells::repository::projection::SourceIdentity {
-    crate::cells::repository::projection::SourceIdentity {
-        source_token: "current".into(),
-        manifest_generation: 2,
-        manifest_etag: "etag".into(),
-        journal_state_digest: "journal".into(),
-        pack_index_hash: "pack".into(),
-        git_validation_digest: "validation".into(),
-        commit_graph_hash: None,
-        path_state_hash: path_state_hash.map(str::to_owned),
-        head_ref: b"refs/heads/main".to_vec(),
-    }
-}
-
 #[test]
-fn stale_projection_uses_canonical_attribution_when_path_state_is_published() {
-    let source = projection_source(Some("path-state"));
-    let state = crate::cells::repository::projection::ProjectionStateView {
-        ready_epoch: Some(1),
-        source_token: Some("previous".into()),
-        generation: Some(1),
-        collection_pending: false,
+fn a_directory_page_cuts_a_commit_title_that_would_fill_its_response() {
+    let commit = crab_remote_git::CommitSummary {
+        oid: gix_hash::ObjectId::null(gix_hash::Kind::Sha1),
+        author: "Ada".into(),
+        author_seconds: 0,
+        message: vec![b'x'; 1024 * 1024].into(),
     };
-
-    assert_eq!(
-        attribution_source(&source, &state, true),
-        AttributionSource::Canonical
-    );
-}
-
-#[test]
-fn stale_projection_without_path_state_remains_indexing() {
-    let source = projection_source(None);
-    let state = crate::cells::repository::projection::ProjectionStateView {
-        ready_epoch: None,
-        source_token: None,
-        generation: None,
-        collection_pending: false,
-    };
-
-    assert_eq!(
-        attribution_source(&source, &state, false),
-        AttributionSource::Indexing
-    );
-}
-
-#[test]
-fn matching_projection_is_preferred_over_canonical_attribution() {
-    let source = projection_source(Some("path-state"));
-    let state = crate::cells::repository::projection::ProjectionStateView {
-        ready_epoch: Some(2),
-        source_token: Some("current".into()),
-        generation: Some(2),
-        collection_pending: false,
-    };
-
-    assert_eq!(
-        attribution_source(&source, &state, true),
-        AttributionSource::Projected("current")
-    );
-}
-
-#[test]
-fn newer_path_state_waits_when_the_request_pinned_the_previous_generation() {
-    let source = projection_source(Some("path-state"));
-    let state = crate::cells::repository::projection::ProjectionStateView {
-        ready_epoch: Some(1),
-        source_token: Some("previous".into()),
-        generation: Some(1),
-        collection_pending: false,
-    };
-
-    assert_eq!(
-        attribution_source(&source, &state, false),
-        AttributionSource::Indexing
-    );
+    let title = commit_summary_json(&commit)["message"].take();
+    assert_eq!(title.as_str().map(str::len), Some(8 * 1024));
 }
 
 #[test]

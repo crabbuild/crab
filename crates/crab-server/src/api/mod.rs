@@ -119,27 +119,6 @@ pub(crate) enum Action {
     Blame,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AttributionSource<'a> {
-    Projected(&'a str),
-    Canonical,
-    Indexing,
-}
-
-fn attribution_source<'a>(
-    source: &'a crate::cells::repository::projection::SourceIdentity,
-    state: &crate::cells::repository::projection::ProjectionStateView,
-    path_state_available: bool,
-) -> AttributionSource<'a> {
-    if state.source_token.as_deref() == Some(source.source_token.as_str()) {
-        AttributionSource::Projected(&source.source_token)
-    } else if source.path_state_hash.is_some() && path_state_available {
-        AttributionSource::Canonical
-    } else {
-        AttributionSource::Indexing
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Parameters {
@@ -445,40 +424,13 @@ async fn read_once(
         let repository = &opened.git;
         generation = Some(repository.generation());
         let mut first_page = None;
-        let projection_source = if matches!(action, Action::TreeAttribution) {
-            let (projection_source, unindexed) = if let Some(router) = server.cells() {
+        if matches!(action, Action::TreeAttribution) {
+            if server.cells().is_some() {
                 // Attribution must identify the same immutable snapshot as the
                 // directory reader, even if refs advance during this request.
-                let source = &opened.source;
-                projection::validate_source(entry, source, &cancellation).await?;
-                let state = projection::state(&router, entry.id).await?;
-                let attribution_source =
-                    attribution_source(source, &state, repository.path_state_available());
-                let ready = matches!(attribution_source, AttributionSource::Projected(_));
-                let lag_generations = state
-                    .generation
-                    .map_or(source.manifest_generation, |generation| {
-                        source.manifest_generation.saturating_sub(generation)
-                    });
-                server
-                    .metrics
-                    .update_projection_state(ready, lag_generations, 0.0, 0);
-                match attribution_source {
-                    AttributionSource::Projected(source_token) => {
-                        (Some(source_token.to_owned()), false)
-                    }
-                    AttributionSource::Canonical => {
-                        entry
-                            .schedule_maintenance(server, MaintenanceTrigger::Repair)
-                            .await?;
-                        (None, false)
-                    }
-                    AttributionSource::Indexing => (None, true),
-                }
-            } else {
-                (None, !repository.path_state_available())
-            };
-            if unindexed {
+                projection::validate_source(entry, &opened.source, &cancellation).await?;
+            }
+            if !repository.path_state_available() {
                 let schedule = entry
                     .schedule_maintenance(server, MaintenanceTrigger::Repair)
                     .await?;
@@ -504,10 +456,7 @@ async fn read_once(
                     return Ok(indexing());
                 }
             }
-            projection_source
-        } else {
-            None
-        };
+        }
         let timer = Instant::now();
         let payload = if let Some(source) = upstream {
             server.catch_up(&source).await?;
@@ -534,7 +483,6 @@ async fn read_once(
                 page,
                 search_query,
                 &cancellation,
-                projection_source.as_deref(),
                 first_page.as_deref(),
                 headers,
             )

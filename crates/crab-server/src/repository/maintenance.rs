@@ -252,10 +252,10 @@ where
 {
     tokio::pin!(operation);
     if has_projection {
-        // A projection is one immutable rebuild. Cancelling it on a short
-        // wall-clock budget discards the staged epoch and makes a large
-        // repository restart from the first commit on every retry. Shutdown
-        // still cancels the child token and awaits cleanup before returning.
+        // The browse indexes of a large repository can take longer than a short
+        // wall-clock budget. Cancelling their build would repeat most of its
+        // origin reads on every retry. Shutdown still cancels the child token
+        // and awaits cleanup before returning.
         return tokio::select! {
             result = &mut operation => result,
             () = parent.cancelled() => {

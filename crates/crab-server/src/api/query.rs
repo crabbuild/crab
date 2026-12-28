@@ -2,10 +2,10 @@ use super::{
     Action, Parameters, Payload,
     representation::{
         commit_json, commit_summary_json, content_json, display_path, encode_cursor, encode_hex,
-        entry_json, json_attribution_summary, path_history_json,
+        entry_json, path_history_json,
     },
 };
-use crate::{repository::projection, server::Server};
+use crate::server::Server;
 use crab_remote_git::{
     Blob, EntryKind, Error, GitPath, HistoryTraversal, OperationKind, PageRequest,
     RemoteGitRepository, RemoteGitSnapshot, Revision, RevisionError, TreeChange, TreeEntry,
@@ -28,7 +28,6 @@ pub(super) async fn execute(
     page: PageRequest,
     search_query: Option<&str>,
     cancellation: &CancellationToken,
-    projection_source: Option<&str>,
     first_page: Option<&crab_remote::browse_indexes::RootPage>,
     headers: &axum::http::HeaderMap,
 ) -> crab_remote_git::Result<Payload> {
@@ -134,68 +133,7 @@ pub(super) async fn execute(
                     .entry(&path, &operation)
                     .await?
                     .ok_or(Error::PathNotFound)?;
-                let projected = server
-                    .cells()
-                    .zip(projection_source)
-                    .map(|(router, source)| {
-                        let paths = result
-                            .items
-                            .iter()
-                            .map(|entry| entry.path.as_bytes().to_vec())
-                            .collect::<Vec<_>>();
-                        (router.clone(), source.to_owned(), paths)
-                    });
-                let projected = if let Some((router, source, paths)) = projected {
-                    match projection::attribution(
-                        &router,
-                        repository_id,
-                        &source,
-                        snapshot.commit_oid().as_slice(),
-                        paths,
-                    )
-                    .await
-                    {
-                        Ok(response)
-                            if response.state == "ready"
-                                && response.items.len() == result.items.len()
-                                && response
-                                    .items
-                                    .iter()
-                                    .zip(result.items.iter())
-                                    .all(|(item, entry)| {
-                                        item.path.as_slice() == entry.path.as_bytes()
-                                    }) =>
-                        {
-                            Some(response.items)
-                        }
-                        Ok(response) => {
-                            tracing::debug!(
-                                state = %response.state,
-                                "projection attribution is not ready for the pinned snapshot"
-                            );
-                            return Err(Error::PathStateIndexing {
-                                generation: repository.generation(),
-                            });
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                error = ?error,
-                                "projection attribution query failed for the pinned snapshot"
-                            );
-                            return Err(Error::PathStateIndexing {
-                                generation: repository.generation(),
-                            });
-                        }
-                    }
-                } else {
-                    None
-                };
-                let commits = if let Some(items) = projected {
-                    items
-                        .into_iter()
-                        .map(|item| json_attribution_summary(&item))
-                        .collect::<Vec<_>>()
-                } else if let Some(first_page) = first_page {
+                let commits = if let Some(first_page) = first_page {
                     // Attribution depends on the commit and its exact rows; the
                     // page proves nothing else, so any other listing keeps 202.
                     if !first_page.answers(snapshot.commit_oid(), &result.items) {

@@ -77,12 +77,11 @@ and `directory_oid`; the browser also compares every entry path and object ID
 before adding `last_commit`. A moving branch or navigation race therefore cannot
 attach metadata from a different snapshot.
 
-When canonical generation-bound path state is ready but its SQLite projection
-is still catching up, `tree-attribution` reads the exact requested paths from
-that persistent index while the recurring background projection continues.
-When path state itself has not been published, the endpoint returns HTTP 202
-with `state: "indexing"`, `retry_after_ms`, and `Retry-After`; the browser keeps
-the rendered tree and retries.
+`tree-attribution` reads the exact requested paths from the path-state index in
+object storage. It cuts a commit title after 8 KiB. While the index is not yet
+published, the endpoint returns HTTP 202 with `state: "indexing"`,
+`retry_after_ms`, and `Retry-After`; the browser keeps the rendered tree and
+retries.
 
 One page is answered earlier: a maintenance pass
 that builds path state from scratch also attributes the default branch's root
@@ -132,32 +131,15 @@ error; missing or corrupt path metadata retains the corruption response.
 One maintenance worker runs per repository. Completion is retained only when
 the owned index pass verified the complete source and Cell promotion matched
 it. Lease contention or a superseded pass cannot establish completion. Repair
-requests and source changes reopen maintenance; unchanged completed epochs are
-not repeatedly imported between scrubs.
+requests and source changes reopen maintenance. A completed source is not built
+again between scrubs.
 
-Cell reconciliation does not preload
-tree rows: tree/blob responses continue through the verified remote Git reader.
-Attribution batches obey both row and serialized-byte limits, preserving raw
-path bytes. Epochs share unchanged path-state layers, so reconciliation imports
-only the layers the Cell does not already hold; see
-[Git browse projection, format 2](browse-projection.md).
+The same pass copies the refs of that source into the repository Cell for pull
+request filters. See [Git browse projection, format 2](browse-projection.md).
+Trees, blobs and attribution never come from the Cell.
 
-It streams their
-authenticated nodes, edges and summaries without assembling the complete
-path-state index or reading raw Git commits. Each layer's complete hash and
-physical page closure must validate before the scan finishes. A layer becomes
-ready only when its sealed row counts match. Partial ingestion remains a
-provisional epoch; only sealed layers and a matching source permit promotion.
-
-Maintenance retains the current layer's component dictionary, page audit and
-bounded page cache. It reads and verifies small layers once and decodes their
-pages from the same bytes. Larger layers use a streaming hash pass and bounded
-page reads.
-The commit graph still loads eagerly; bounded opening is a separate milestone.
-
-Projection summaries include retained graph ordinals, including commits removed
-by force-push. Foreground revision resolution checks visibility before consulting
-those rows. Their presence never grants access to retained history.
+The indexes keep commits that a force push removed. Revision resolution checks
+visibility before it consults them, so they never grant access to such history.
 
 Projection reads and ingestion use the same native repository Cell as
 collaboration. Cellar owns activation, retention, eviction, and shutdown.

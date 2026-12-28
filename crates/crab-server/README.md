@@ -66,17 +66,16 @@ waits for one object-storage write per push. See
 [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 
 Git objects stay in their Crab storage paths. Catalog shards persist through Cellar. Issues, pull
-requests, reviews, checks, releases, and browse projections live in the
-repository's Cell. Peer servers talk over private mutual TLS.
+requests, reviews, checks and releases live in the repository's Cell. Peer servers talk over private mutual TLS.
 
 After adoption, keep writes on the managed server. Preserve the complete
 storage root for recovery, including shared large files and Cellar data.
 See [Git storage and recovery](docs/git.md#git-storage-and-recovery).
 
-![Git pushes publish through crab-write to object storage. A background worker projects each verified snapshot into the repository Cell. Browser reads use the verified Git reader and the Cell projection, and a missing projection returns HTTP 202.](../../diagram/crab-server/data-paths.svg)
+![Git pushes publish through crab-write to object storage. A background worker reads each verified snapshot, publishes its browse indexes to object storage and copies its refs into the repository Cell. Browser reads use the verified Git reader, and a missing index returns HTTP 202.](../../diagram/crab-server/data-paths.svg)
 
 Writes and browse indexing are separate. A Git push does not wait for the
-browse index. Until a projection is ready, browse reads return HTTP 202 with
+browse index. Until the index is ready, reads that need it return HTTP 202 with
 retry guidance. [Browse indexing](docs/browser.md#browse-indexing) has the
 full contract.
 
