@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { changedCells, verifiedRows } from "./row-diff";
+import { keyedReview, changedCells, verifiedRows } from "./row-diff";
 const base = {
   row_idx: 0,
   row: { key: 9007199254740992n, other: { x: 1, y: [true, null] } },
@@ -44,3 +44,28 @@ it.each([
     verifiedRows({ ...page, ...invalid }, "a", "main", "train", 0),
   ).toBeUndefined();
 });
+
+it("matches composite scalar keys without coercing adjacent IDs or counting moves", () => {
+  const a = [base, head, { row_idx: 2, row: { key: "9007199254740992" } }].map(
+    (r, row_idx) => ({ row_idx, row: { ...r.row, part: true } }),
+  );
+  const rows = [
+    a[1],
+    a[0],
+    { row_idx: 2, row: { key: "9007199254740992", part: false } },
+  ];
+  expect(keyedReview(a, rows, ["part", "key"]).counts).toEqual({
+    unchanged: 2,
+    removed: 1,
+    added: 1,
+    modified: 0,
+  });
+});
+it.each([null, undefined, [], {}, NaN, Infinity, 9007199254740992])(
+  "rejects invalid keys %o",
+  (key) => {
+    expect(() =>
+      keyedReview([base], [{ row_idx: 0, row: { key } }], ["key"]),
+    ).toThrow("Head");
+  },
+);

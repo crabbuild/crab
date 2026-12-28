@@ -14,6 +14,7 @@ import { repoHref } from "@/lib/repository-route";
 import { formatCount, short } from "@/lib/format";
 import { changedCells, verifiedRows, windowSize } from "./row-diff";
 import type { RowPage } from "./selection";
+import type { DatasetRow } from "./chart-data";
 import type { DatasetSplit } from "./model";
 
 type Side = { repo: Pick<Repository, "id" | "owner" | "name">; rev: string };
@@ -45,6 +46,84 @@ function useRows(
   };
 }
 
+type Review = {
+  before: Side;
+  after: Side;
+  split: Pick<DatasetSplit, "config" | "split">;
+};
+export function ChangeCard({
+  before,
+  after,
+  split,
+  base,
+  head,
+  title,
+  cells = changedCells(base, head),
+}: Review & {
+  title: string;
+  base?: DatasetRow;
+  head?: DatasetRow;
+  cells?: ReturnType<typeof changedCells>;
+}) {
+  const link = (side: Side, index: number) =>
+    repoHref(side.repo, {
+      view: "datasets",
+      repository_id: side.repo.id,
+      rev: side.rev,
+      config: split.config,
+      split: split.split,
+      row: String(index + 1),
+    });
+  return (
+    <div className="grid min-w-0 gap-2 rounded-md border bg-background p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <strong className="wrap-anywhere">{title}</strong>
+        <Badge variant="secondary">
+          {!base
+            ? "Head only"
+            : !head
+              ? "Base only"
+              : formatCount(cells.length, "field") + " changed"}
+        </Badge>
+        {base && (
+          <Link className="underline" href={link(before, base.row_idx)}>
+            Base row {base.row_idx + 1} · {short(before.rev)}
+          </Link>
+        )}
+        {head && (
+          <Link className="underline" href={link(after, head.row_idx)}>
+            Head row {head.row_idx + 1} · {short(after.rev)}
+          </Link>
+        )}
+      </div>
+      {cells.slice(0, 40).map((cell) => (
+        <div
+          className="grid min-w-0 gap-1 border-t pt-2 sm:grid-cols-2"
+          key={cell.name}
+        >
+          <strong className="wrap-anywhere sm:col-span-2">
+            {cell.name || "Unnamed field"}
+          </strong>
+          <div className="min-w-0 rounded-sm bg-muted p-2">
+            Base
+            <pre className="max-h-32 overflow-auto text-xs">{cell.before}</pre>
+          </div>
+          <div className="min-w-0 rounded-sm bg-accent p-2">
+            Head
+            <pre className="max-h-32 overflow-auto text-xs">{cell.after}</pre>
+          </div>
+        </div>
+      ))}
+      {cells.length > 40 && (
+        <p>
+          First 40 changed fields shown. Open the pinned rows to review the
+          rest.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function RowReview({
   before,
   after,
@@ -67,15 +146,6 @@ export function RowReview({
   const valid =
     /^[1-9]\d*$/.test(start) &&
     Number.isSafeInteger(Number(start) + windowSize);
-  const link = (side: Side, index: number) =>
-    repoHref(side.repo, {
-      view: "datasets",
-      repository_id: side.repo.id,
-      rev: side.rev,
-      config: split.config,
-      split: split.split,
-      row: String(index + 1),
-    });
   // Either page can end early at the byte cap. Compare only positions known
   // on both sides, unless one revision has reached the end of its split.
   const length =
@@ -183,59 +253,16 @@ export function RowReview({
               )}
             </div>
             {diffs.map(({ base, head, index, cells }) => (
-              <div
+              <ChangeCard
                 key={index}
-                className="grid min-w-0 gap-2 rounded-md border bg-background p-3"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong>Row {index + 1}</strong>
-                  <Badge variant="secondary">
-                    {!base
-                      ? "Head only"
-                      : !head
-                        ? "Base only"
-                        : formatCount(cells.length, "field") + " changed"}
-                  </Badge>
-                  {base && (
-                    <Link className="underline" href={link(before, index)}>
-                      Base row {index + 1} · {short(before.rev)}
-                    </Link>
-                  )}
-                  {head && (
-                    <Link className="underline" href={link(after, index)}>
-                      Head row {index + 1} · {short(after.rev)}
-                    </Link>
-                  )}
-                </div>
-                {cells.slice(0, 40).map((cell) => (
-                  <div
-                    className="grid min-w-0 gap-1 border-t pt-2 sm:grid-cols-2"
-                    key={cell.name}
-                  >
-                    <strong className="wrap-anywhere sm:col-span-2">
-                      {cell.name || "Unnamed field"}
-                    </strong>
-                    <div className="min-w-0 rounded-sm bg-muted p-2">
-                      Base
-                      <pre className="max-h-32 overflow-auto text-xs">
-                        {cell.before}
-                      </pre>
-                    </div>
-                    <div className="min-w-0 rounded-sm bg-accent p-2">
-                      Head
-                      <pre className="max-h-32 overflow-auto text-xs">
-                        {cell.after}
-                      </pre>
-                    </div>
-                  </div>
-                ))}
-                {cells.length > 40 && (
-                  <p>
-                    First 40 changed fields shown. Open the pinned rows to
-                    review the rest.
-                  </p>
-                )}
-              </div>
+                before={before}
+                after={after}
+                split={split}
+                base={base}
+                head={head}
+                cells={cells}
+                title={"Row " + (index + 1)}
+              />
             ))}
           </>
         ))}

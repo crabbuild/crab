@@ -344,6 +344,12 @@ try {
   await expect(
     reviewRows.getByRole("link", { name: /Head row 1/ }),
   ).toHaveAttribute("href", new RegExp(edit.oid + ".*row=1"));
+  const keyed = page.getByRole("region", { name: "Primary key comparison" });
+  await keyed.getByText("Compare by key").click({ timeout: 45000 });
+  await expect(keyed.getByRole("status")).toContainText("1 modified");
+  await expect(
+    keyed.getByText("modified · [9007199254740993]", { exact: true }),
+  ).toBeVisible();
   await page.goto("/alice/edits/datasets/main");
   await studio.getByText("Lineage, quality and releases").click();
   await studio

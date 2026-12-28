@@ -781,8 +781,13 @@ For a shared, non-sharded split with a viewer, enter a one-based starting
 row and choose **Compare rows**. The review reads up to ten source positions
 on each side. Reordering can shift records. Follow a base or head link to
 inspect the original row. A matching window says nothing about later rows.
-Open a
-profile in Data Studio to prepare an unindexed revision. On a writable
+For reordered data, choose shared primary key fields and **Compare by key**.
+Only unique, non-null scalar keys qualify. The browser reads each pinned
+split on demand (up to 10,000 rows, 100 pages and 16 MiB per side). An
+incomplete scan gives no totals. Download the JSON report for all changed
+records including their values and zero-based source indices.
+
+Open a profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with
 the selected commit and training reference. Review the tag and publish there.
 
