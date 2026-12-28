@@ -1,15 +1,23 @@
 // A fresh sign-in must resume the saved question and recover the approved draft.
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const { chromium, expect } = createRequire(
   new URL("../../../packages/ui/package.json", import.meta.url),
 )("@playwright/test");
 const [, , origin, id, step, interrupt] = process.argv;
+const task = ["start", "publish", "recover"].includes(step)
+  ? JSON.parse(readFileSync(0, "utf8"))
+  : null;
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ ignoreHTTPSErrors: true });
   const path =
-    id === "repository" ? "/alice/restore" : "/alice/restore/agents/" + id;
+    step === "start"
+      ? "/alice/restore/issues/1"
+      : id === "repository"
+        ? "/alice/restore"
+        : "/alice/restore/agents/" + id;
   await page.goto(origin + "/auth/login?return_to=" + encodeURIComponent(path));
   const matches = (url) => url.pathname.endsWith("/" + id + "/publish");
   const pull = page.getByRole("link", {
@@ -17,7 +25,39 @@ try {
     exact: true,
   });
   const commit = page.getByRole("link", { name: /Published commit/ });
-  if (id === "repository") {
+  if (step === "start") {
+    await page.getByRole("link", { name: "Implement with Agent" }).click();
+    const preview = page.getByRole("region", { name: "Selected issue" });
+    await expect(preview).toContainText(task.issue.title);
+    await expect(preview).toContainText(task.issue.body);
+    await page
+      .getByLabel("Development request", { exact: true })
+      .fill(task.prompt);
+    const response = page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname.endsWith("/agents/sessions"),
+    );
+    await page.getByRole("button", { name: "Send request" }).click();
+    const created = await response;
+    expect(created.status()).toBe(202);
+    const request = created.request().postDataJSON();
+    expect(request).toMatchObject({
+      mode: "develop",
+      issue: 1,
+      issue_version: 1,
+      prompt: task.prompt,
+    });
+    expect(created.request().postData()).not.toContain(task.issue.body);
+    const accepted = await created.json();
+    await expect(page.getByText(task.question, { exact: true })).toBeVisible({
+      timeout: 45000,
+    });
+    await expect(page).toHaveURL(
+      new RegExp("/agents/" + accepted.session_id + "$"),
+    );
+    console.log(JSON.stringify({ request, accepted }));
+  } else if (id === "repository") {
     const tabs = page.getByRole("navigation", {
       name: "Repository",
       exact: true,
@@ -55,7 +95,7 @@ try {
     await expect(summary).toBeInViewport();
     await expect(page.getByLabel("Follow-up", { exact: true })).toHaveCount(0);
   } else if (step === "publish") {
-    await expect(page.getByText("Keep the revised note?")).toBeVisible({
+    await expect(page.getByText(task.question, { exact: true })).toBeVisible({
       timeout: 30000,
     });
     const answer = page.getByRole("button", { name: "Send answer" });
@@ -67,16 +107,30 @@ try {
     ).toBeVisible({ timeout: 30000 });
     await page.reload();
     await expect(page.getByText("You chose Keep")).toHaveCount(1);
-    await expect(
-      page.getByText("Revise the release note", { exact: true }),
-    ).toBeVisible();
-    const contents = page.getByText("Exact contents", { exact: true });
-    await contents.click();
-    const [before, after] = (
-      await contents.locator("..").locator("pre").allTextContents()
-    ).map((value) => JSON.parse(value));
-    expect(Buffer.byteLength(before)).toBeGreaterThan(4096);
-    expect(after).toBe(before.replace("Blue before", "Reviewed after"));
+    await expect(page.getByText(task.title, { exact: true })).toBeVisible();
+    expect(Buffer.byteLength(Object.values(task.before)[0])).toBeGreaterThan(
+      4096,
+    );
+    if (task.issue)
+      await expect(page.getByText(/Refs #1/)).toContainText(
+        "Validate blank names",
+      );
+    await expect(page.getByText("Exact contents", { exact: true })).toHaveCount(
+      Object.keys(task.after).length,
+    );
+    for (const [path, after] of Object.entries(task.after)) {
+      const before = task.before[path];
+      const heading = page.getByRole("heading", {
+        name: `${before === undefined ? "Add" : "Edit"} ${path} · 100644`,
+        exact: true,
+      });
+      const file = heading.locator("..");
+      await file.getByText("Exact contents", { exact: true }).click();
+      expect(await file.locator("details pre").allTextContents()).toEqual([
+        before === undefined ? "File absent" : JSON.stringify(before),
+        JSON.stringify(after),
+      ]);
+    }
     const publish = page.getByRole("button", {
       name: "Publish branch and open draft PR",
     });
@@ -162,7 +216,9 @@ try {
     await page.reload();
     await expect(pull).toHaveAttribute("href", "/alice/restore/pull/1");
     await expect(commit).toBeVisible();
-    await expect(page.getByText(/Tool attempts/)).toContainText("4 of 16 used");
+    await expect(page.getByText(/Tool attempts/)).toContainText(
+      `${task.attempts} of 16 used`,
+    );
   }
 } finally {
   await browser.close();

@@ -1,4 +1,4 @@
-"""Check Develop build selection without a storage service or model call."""
+"""Check Develop fixture boundaries without a storage service or model call."""
 
 from contextlib import redirect_stderr
 from io import StringIO
@@ -8,8 +8,21 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import agent_validation as app
 from agent_develop import CASE, develop_peer
 from qualify_agent_restore import main, prepare_discussions
+
+
+class ValidationFixture(unittest.TestCase):
+    def test_only_fixed_files_can_reach_the_local_toolchain(self):
+        files = {key: value.encode() for key, value in app.AFTER.items()}
+        with patch("agent_validation.subprocess.check_output") as toolchain:
+            for change in ({"form.jsx": b"changed"}, {"unexpected": b""}, {"validation_tests.rs": b""}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    app.verify(files | change, "review")
+            with self.assertRaises(ValueError):
+                app.verify(files, "base")
+            toolchain.assert_not_called()
 
 
 class DiscussionPreparation(unittest.TestCase):

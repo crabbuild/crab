@@ -922,6 +922,7 @@ disable new use. Keep the signed sandbox executor separate from CI.
 | [Ask](docs/repository-apis.md#run-a-private-ask-conversation) | macOS and Linux ARM64 with Node 24, one [live synthetic DeepSeek conversation](../../packages/agent-worker/README.md#verify-a-server-conversation-in-chromium) on macOS | Approved live task corpus, retention and rates |
 | [Develop from an Ask answer](docs/repository-apis.md#develop-from-an-ask-answer) | macOS ARM64 with Pi and a loopback provider, one archived answer, separate admission, deletion and draft recovery in Chromium | Live provider and cross-host recovery |
 | [Edit and publish](docs/repository-apis.md#review-private-text-changes) | Git and PR receipt checks after lost replies on macOS ARM64, independent required Actions runs on Linux ARM64 | Representative changes on signed release media |
+| [Implement an issue](#verify-a-rust-and-react-fix) | Fixed Rust and React form, embedded Chromium, cold publication recovery and a separate status writer | Full Crab checkout and live model with signed offline commands |
 | [Ask about changes](docs/repository-apis.md#attach-a-source) | Draft PR, two changed paths, stale base rejected | Larger trees |
 | [Investigate failure](../../crab/docs/architecture/crab-agent.md#phase-3--reviewed-publication-and-issue-implementation) | Chromium, rendered Actions log, wrong merge rejected, separate repair and recheck | Live provider and fleet contention |
 | [Run commands](#agent-command-qualification) | Linux ARM64, signed offline image, one slot, synthetic repository | Non-root installation, concurrent CI, runner host failure |
@@ -1379,6 +1380,51 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    the restored root. The original backup still contains private data.
    After disablement, expect an unchanged main branch, the reviewed file
    on one new branch and the original draft PR.
+
+### Verify a Rust and React fix
+
+Use the [Develop setup](#restore-a-waiting-develop-conversation) and
+a Rust 2024 compiler available through `rustup which rustc`. Run from the
+repository root. Allow about 25 minutes for two real session expiries.
+
+```sh
+python crates/crab-server/tests/qualify_agent_restore.py \
+  --crab "$(command -v crab)" --binary target/debug/crab-server \
+  --develop-peer "$TEST_PEER" --validation
+```
+
+The [driver](tests/agent_validation.py) checks every file name and byte
+against the fixed synthetic fixture before compiling. It copies only
+those inputs into a fresh temporary directory with a separate home
+and no Git or provider credentials. Never use this local runner for
+unverified model output. Repository commands require the
+[signed guest](#agent-command-qualification).
+
+1. Expect `validation` at `base` to report Rust exit 101 and no alert.
+   The [browser](tests/agent_validation.mjs) submits a blank name to a
+   loopback server that invokes the Rust validator. The form hides the
+   HTTP 422 response.
+2. Chromium opens **Implement with Agent** on issue 1. The local model
+   reads the pinned Rust and React files and the selected issue. It
+   submits both changes and a regression test in one edit. Expect
+   `review` to report Rust exit 0, an alert and a successful valid save.
+3. Restore the stopped root, answer the question and approve the three
+   reviewed files. Recover the lost reply in a fresh browser. Expect
+   seven calls to the loopback provider in total. Leave the session idle
+   until `expired`. Verify that the private pages, source pin and slot are
+   gone and that the draft survives profile removal.
+4. The owner requires the validation check and marks the draft ready.
+   A separate writer reports an injected failure on the PR head and
+   success on the base. The owner checks that merge returns 409.
+   After testing the fetched bytes at `published`, the writer reports
+   success on that head. Expect `ready` with `can_merge` true. The trial
+   leaves the PR open and the original branch unchanged.
+
+Repeat with each [publication interruption](#restore-an-unconfirmed-publication).
+These variants use explicit deletion after recovery. Add `--fleet` for three
+local peers. The trial uses ordinary commit statuses. See the separate
+[Actions trial](../../crab/docs/architecture/crab-agent.md#phase-3--reviewed-publication-and-issue-implementation)
+for a required workflow in a Linux guest.
 
 ### Restore Develop on a different build
 

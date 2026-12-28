@@ -24,7 +24,8 @@ import tomllib
 from urllib.parse import urlsplit
 import uuid
 
-from agent_develop import BEFORE, CASE, HISTORY, checkpoint, develop_peer
+import agent_validation as app
+from agent_develop import CASE, HISTORY, Task, checkpoint, develop_peer
 from project_root_backup import copy_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crab/scripts/e2e"))
@@ -96,7 +97,7 @@ def prepare_discussions(root, listeners):
 
 
 def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes,
-            initial, peer, model, interrupt):
+            initial, peer, model, interrupt, validation):
     home, client = isolated_client(root, env)
 
     def costs(phase, before):
@@ -106,6 +107,12 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
         keys = ("GET", "RANGE", "HEAD", "LIST", "PUT", "POST", "DELETE", "in_bytes", "out_bytes")
         print(json.dumps(dict(phase=phase, storage={k: delta[k] for k in keys})), flush=True)
         return delta
+
+    def browser_costs(phase, before):
+        # Include sign-in, reload and concurrent maintenance for both tree sizes.
+        requests = costs(phase, before)
+        assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 1600
+        assert requests["LIST"] <= 160 and requests["PUT"] <= 256 and requests["out_bytes"] <= 8 << 20
 
     def recovery_costs(phase, before, *, idle=None):
         requests = costs(phase, before)
@@ -152,14 +159,19 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
         git("add", "packages")
         note = f"packages/{folders - 1}/note.txt"
 
-    def publish(contents):
-        (writer / note).write_text(contents)
-        git("add", note)
-        git("commit", "-m", "Change the release note")
+    task = Task(note, validation)
+
+    def publish(files):
+        for name, contents in files.items():
+            (writer / name).write_bytes(contents.encode())
+        git("add", *files)
+        git("commit", "-m", "Add the name form" if validation else "Change the release note")
         git("push", "origin", "main")
         return git("rev-parse", "HEAD")
 
-    head = publish(BEFORE if model else "Release notes\nBlue before maintenance\n")
+    head = publish(task.before if model else {note: "Release notes\nBlue before maintenance\n"})
+    if validation:
+        app.verify({path: git("show", f"{head}:{path}", raw=True) for path in task.before}, "base")
     configs = [root / "server.toml", *sorted(root.glob("node-*.toml"))]
     assert len(configs) == nodes
     durability = "fleet" if nodes > 1 else "object"
@@ -244,8 +256,11 @@ repository_spend_microusd = 2000
     body = dict(request_id=str(uuid.uuid4()), profile="restore", mode="ask",
                 branch="refs/heads/main", expected_head=head, prompt="Read my release note")
     if model:
-        model.note = note
-        body.update(mode="develop", prompt=f"Update {note}. " + HISTORY)
+        model.task = task
+        body.update(mode="develop", prompt=task.prompt)
+        browser_task = json.dumps(dict(issue=app.ISSUE if validation else None, prompt=task.prompt,
+                                       question=task.question, title=task.title, before=task.before,
+                                       after=task.after, attempts=len(task.tools))).encode()
     if crash:
         # Same pinned repository, profile, topology and observation period,
         # with no active turn. Exclude startup from the idle allowance.
@@ -253,7 +268,15 @@ repository_spend_microusd = 2000
         time.sleep(60)
         idle = costs("idle_lease", before)
         assert model.calls == 0
-    accepted = post(sessions, body)
+    if validation:
+        post("/api/repos/" + REPO + "/issues", dict(request_id=str(uuid.uuid4()), **app.ISSUE))
+        before = traffic.counts.copy()
+        started = json.loads(open_browser("repository", "start", data=browser_task))
+        body, accepted = started["request"], started["accepted"]
+        assert body["expected_head"] == head and body["branch"] == "refs/heads/main"
+        browser_costs("issue_to_review", before)
+    else:
+        accepted = post(sessions, body)
     session = sessions + "/" + accepted["session_id"]
     if crash:
         # Kill only this fixture's serving processes, with the third request
@@ -292,11 +315,8 @@ repository_spend_microusd = 2000
 
     def approve():
         before = traffic.counts.copy()
-        approval = json.loads(chromium("publish", interrupt or ""))
-        # Include sign-in, reload and concurrent maintenance for both tree sizes.
-        requests = costs("resume_and_publish", before)
-        assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 1600
-        assert requests["LIST"] <= 160 and requests["PUT"] <= 256 and requests["out_bytes"] <= 8 << 20
+        approval = json.loads(chromium("publish", interrupt or "", data=browser_task))
+        browser_costs("resume_and_publish", before)
         return approval
 
     def published_tip(branch, draft):
@@ -307,11 +327,16 @@ repository_spend_microusd = 2000
         if draft:
             pull = browser.request(pulls + "/1")
             assert pull["draft"] and pull["head_oid"] == tip
+            if validation:
+                assert pull["body"] == "Refs #1\n\nValidate blank names and display the error."
         return tip
 
     if model:
-        assert model.calls == 3
-        original = checkpoint(browser, session, 2 if crash else 3, note)
+        assert model.calls == task.waiting
+        original = checkpoint(browser, session, 2 if crash else task.waiting, task, previous=initial != peer)
+        assert not git("ls-remote", "origin", "refs/heads/agents/*")
+        if validation:
+            app.verify({f["path"]: f["after"].encode() for f in original[1]["files"]}, "review")
         moved = head
     else:
         assert detail["tool_calls"] == 0
@@ -321,16 +346,16 @@ repository_spend_microusd = 2000
         detail = dict(detail, tool_calls=1)
 
         # Make a read of the current tip observably wrong after restoration.
-        moved = publish("Release notes\nGreen after maintenance\n")
+        moved = publish({note: "Release notes\nGreen after maintenance\n"})
         assert moved != head
     drain = dict(repository=repo, owner_epoch=identity["owner_epoch"],
                  version=identity["admission"]["version"], draining=True)
     admission(root, management, drain)
     if interrupt:
         approval = approve()
-        assert model.calls == 5
+        assert model.calls == task.complete
         detail = browser.request(session)
-        events, pending = checkpoint(browser, session, 5, note)
+        events, pending = checkpoint(browser, session, task.complete, task, previous=initial != peer)
         assert events[:len(original[0])] == original[0] and pending["files"] == original[1]["files"]
         assert {key: pending[key] for key in ("request_id", "revision", "digest")} == approval
         tip = published_tip(pending["branch"], interrupt == "draft")
@@ -347,7 +372,7 @@ repository_spend_microusd = 2000
     if model:
         # A stopped source build can predate the public attempt count. The
         # replacement must report every attempt in this no-retry fixture.
-        attempts = 4 if interrupt else 2 if crash else 3
+        attempts = len(task.tools) if interrupt else 2 if crash else task.waiting
         if initial != peer:
             detail.setdefault("tool_calls", attempts)
             detail.setdefault("remaining_turns", 19)
@@ -410,18 +435,22 @@ repository_spend_microusd = 2000
     private = [lookup, session]
     if model:
         private.extend([session + "/events", session + "/changes"])
-    for path in private:
-        try:
-            bob.request(path)
-        except ValueError as error:
-            assert error.args == ("GET", path, 404), error.args
-        else:
-            raise AssertionError("Private session disclosed to another writer")
+
+    def concealed(reader, paths):
+        for path in paths:
+            try:
+                reader.request(path)
+            except ValueError as error:
+                assert error.args == ("GET", path, 404), error.args
+            else:
+                raise AssertionError("Private session remained visible")
+
+    concealed(bob, private)
     assert git("ls-remote", "origin", "refs/heads/main").split()[0] == moved
     if model:
         before = traffic.counts.copy()
-        calls = 5 if interrupt else 3
-        assert checkpoint(browser, session, 2 if crash else calls, note) == original and model.calls == calls
+        calls = task.complete if interrupt else task.waiting
+        assert checkpoint(browser, session, 2 if crash else calls, task) == original and model.calls == calls
         requests = costs("restored_checkpoint", before)
         assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 128
         assert requests["LIST"] <= 24 and requests["PUT"] <= 40 and requests["out_bytes"] <= 4 << 20
@@ -439,7 +468,7 @@ repository_spend_microusd = 2000
         # through the destination-only endpoint for plaintext disclosure.
         page_prefix = page_key.removesuffix("0")
         for start, contents, marker in [(0, HISTORY, b"Private restore history"),
-                                        (1, BEFORE, b"Blue before maintenance")]:
+                                        (1, task.before[task.primary], task.marker)]:
             inspect("get-object", "--key", page_prefix + str(start), "page.bin")
             sealed = (root / "page.bin").read_bytes()
             assert len(sealed) > len(contents.encode()) and marker not in sealed
@@ -500,9 +529,9 @@ repository_spend_microusd = 2000
 
         restart(peer, offline=forget_cache)
         before = traffic.counts.copy()
-        chromium("recover")
-        events, published = checkpoint(browser, session, 5, note)
-        assert model.calls == 5 and events[:len(original[0])] == original[0]
+        chromium("recover", data=browser_task)
+        events, published = checkpoint(browser, session, task.complete, task)
+        assert model.calls == task.complete and events[:len(original[0])] == original[0]
         assert published["files"] == original[1]["files"]
         assert published["pull"] == 1 and published["request_id"] == approval["request_id"]
         assert post(session + "/publish", approval) == dict(commit=published["commit"], pull=1)
@@ -511,23 +540,41 @@ repository_spend_microusd = 2000
             assert published["commit"] == tip
         branch = "refs/heads/" + published["branch"]
         git("fetch", "origin", branch)
-        assert git("rev-parse", "FETCH_HEAD^") == head
-        assert git("diff", "--name-only", head, "FETCH_HEAD") == note
-        assert git("show", "FETCH_HEAD:" + note, raw=True) == published["files"][0]["after"].encode()
+        assert git("rev-list", "--parents", "-1", "FETCH_HEAD").split() == [published["commit"], head]
+        tree = git("ls-tree", "FETCH_HEAD", "--", *task.after)
+        assert all(line.startswith("100644 blob ") for line in tree.splitlines())
+        assert git("diff", "--name-only", head, "FETCH_HEAD").splitlines() == sorted(task.after)
+        fetched = {name: git("show", "FETCH_HEAD:" + name, raw=True) for name in task.after}
+        assert fetched == {file["path"]: file["after"].encode() for file in published["files"]}
         recovery_costs("recover_publication", before)
     if model:
-        browser.request(session, {}, "DELETE", repository=repo)
-        deadline = time.monotonic() + 60
+        expire = validation and not interrupt
+        if expire:
+            # Let the durable alarms retire the private state. Neither a
+            # browser connection nor an explicit DELETE may wake this turn.
+            remaining = detail["expires_ms"] / 1000 - time.time()
+            assert 0 < remaining <= 600
+            print(json.dumps(dict(phase="await_expiry", seconds=round(remaining, 2))), flush=True)
+            before = traffic.counts.copy()
+            time.sleep(remaining + 1)
+            costs("idle_until_expiry", before)
+        else:
+            browser.request(session, {}, "DELETE", repository=repo)
+        deadline = time.monotonic() + (150 if expire else 60)
         while True:
             state = admission(root, management)["admission"]
             if state["occupied_slots"] == state["source_pins"] == state["private_histories"] == 0:
                 break
             assert time.monotonic() < deadline, state
-            time.sleep(0.5)
+            time.sleep(3 if expire else 0.5)
+        if expire:
+            concealed(browser, [session, session + "/events", session + "/changes"])
+            print(json.dumps(dict(phase="expired", lag=round(time.time() - detail["expires_ms"] / 1000, 2))),
+                  flush=True)
         pages = json.loads(inspect("list-objects-v2", "--prefix", page_prefix))
         assert not pages.get("Contents")
         assert state["open_reservations_microusd"] == 0
-        assert state["debited_microusd"] == (243 if crash else 10)
+        assert state["debited_microusd"] == (243 if crash else 2 * task.complete)
     else:
         run("node", Path(__file__).with_name("agent_restore.mjs"), "https://" + browser.host,
             session, page["item"]["url"], note)
@@ -573,7 +620,12 @@ repository_spend_microusd = 2000
         pull = browser.request("/api/repos/" + REPO + "/pulls/1")
         assert pull.get("pull", pull)["draft"]
         assert git("ls-remote", "origin", branch).split() == [published["commit"], branch]
-        assert model.calls == 5
+        assert model.calls == task.complete
+        if validation:
+            before = traffic.counts.copy()
+            app.ready_for_review(browser, bob, repo, head, published["commit"], fetched)
+            assert git("ls-remote", "origin", "refs/heads/main").split()[0] == head
+            recovery_costs("required_check", before)
     print(json.dumps(dict(nodes=nodes, durability=durability, folders=folders, head=head, moved=moved,
                           cold_start_ms=startup_ms, stop_to_verified_read_seconds=recovery,
                           mode=body["mode"], interrupted_after=interrupt, process_loss=crash,
@@ -594,7 +646,11 @@ def main():
                        help="Copy the stopped root after this owner commits but before the Agent saves its receipt")
     fault.add_argument("--crash-during-model", action="store_true",
                        help="Kill the disposable server processes during inference after a private edit")
+    parser.add_argument("--validation", action="store_true",
+                        help="Check a Rust and React issue through expiry (or deletion with --interrupt-after)")
     args = parser.parse_args()
+    if args.validation and (not args.develop_peer or args.crash_during_model):
+        parser.error("--validation requires --develop-peer without --crash-during-model")
     if (args.interrupt_after or args.crash_during_model) and not args.develop_peer:
         parser.error("Fault injection requires --develop-peer")
     if args.upgrade_from_peer and not args.develop_peer:
@@ -631,7 +687,8 @@ def main():
                    if test else nullcontext((binary, binary, None)))
         with counted_storage(root, env) as traffic, fixture as (initial, peer, model):
             trial = partial(qualify, binary=binary, traffic=traffic, folders=folders, nodes=nodes,
-                            initial=initial, peer=peer, model=model, interrupt=args.interrupt_after)
+                            initial=initial, peer=peer, model=model, interrupt=args.interrupt_after,
+                            validation=args.validation)
             hosted_round_trip(root, env, server, nodes=nodes, observe=traffic.observe, benchmark=trial, **options)
 
     for folders in (0, 1200):

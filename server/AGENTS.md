@@ -901,6 +901,7 @@ Dedicated and explicitly ignored qualifications:
 
 - Replay [Crab's Linux CI baseline](../docs/architecture/crab-actions-implementation.md#1a-replay-the-linux-ci-baseline) with `cargo test -p crab-server --locked --lib linux_ci_tests -- --nocapture`. The planner tests use recorded GitHub evidence offline.
 - Crab Agent uses the loopback-only `examples/qualify_agent/` and [Pi worker qualification](../../packages/agent-worker/README.md). Default tests use the deterministic fixture. Live qualification requires an approved model and local credential.
+- The [issue-to-PR trial](CELLAR.md#verify-a-rust-and-react-fix) runs only the fixed local fixture in `tests/agent_validation.py`. Keep the exact byte comparison before invoking either toolchain. Use the signed guest for arbitrary repository commands.
 - Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.

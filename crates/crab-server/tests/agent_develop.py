@@ -7,6 +7,8 @@ from pathlib import Path
 import shlex
 from threading import Event, Thread
 
+import agent_validation as app
+
 
 # The whole file exceeds the argument limit. Escaping its unchanged
 # lines seals the workspace read before the next decision.
@@ -18,9 +20,27 @@ CASE = "api::agents::tests::restore_peer"
 HISTORY = "Private restore history. " * 550
 
 
-def decision(turn, body, note):
+class Task:
+    def __init__(self, note, validation):
+        self.validation = validation
+        self.prompt = (app.PROMPT if validation else f"Update {note}. ") + HISTORY.rstrip()
+        self.before = app.BEFORE if validation else {note: BEFORE}
+        self.after = app.AFTER if validation else {note: AFTER}
+        self.primary = next(iter(self.before))
+        self.marker = b'pub fn validate' if validation else b"Blue before maintenance"
+        self.question = app.QUESTION if validation else "Keep the revised note?"
+        self.title = app.TITLE if validation else "Revise the release note"
+        self.tools = ["read_workspace"]
+        if validation:
+            self.tools.extend(["read_issue", "read_workspace"])
+        self.tools.extend(["edit_files", "ask_user", "propose_changes"])
+        self.waiting = self.tools.index("ask_user") + 1
+        self.complete = len(self.tools) + 1
+
+
+def decision(turn, body, task):
     messages = body["messages"]
-    assert messages[1]["content"].startswith(f"Update {note}. " + HISTORY.rstrip())
+    assert messages[1]["content"].rstrip() == task.prompt
     assert len(messages) == turn * 2
     tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body["tools"]}
     assert "run_command" not in tools
@@ -28,29 +48,41 @@ def decision(turn, body, note):
     assert schema["properties"]["find"] == {"type": "string", "minLength": 1}
     assert "find" not in schema["required"]
 
-    def call(name, **arguments):
+    if turn == task.complete:
+        return dict(role="assistant", content="Ready for review.")
+    name = task.tools[turn - 1]
+
+    def call(**arguments):
         assert name in tools
         function = dict(name=name, arguments=json.dumps(arguments))
         tool = dict(id=f"call_{turn}", type="function", function=function)
         return dict(role="assistant", content=None, tool_calls=[tool])
 
     if turn == 1:
-        return call("read_workspace", path=note)
+        return call(path=task.primary)
     result = json.loads(messages[-1]["content"])
-    if turn == 2:
-        assert result["text"] == BEFORE
-        edit = dict(path=note, expected=result["version"], find="Blue before",
-                    text="Reviewed after", delete=False)
-        return call("edit_files", revision=0, edits=[edit])
-    if turn == 3:
+    if name == "read_issue":
+        return call(number=1)
+    if name == "read_workspace":
+        assert result["number"] == result["version"] == 1
+        assert all(result[key] == value for key, value in app.ISSUE.items())
+        return call(path="form.jsx")
+    if name == "edit_files":
+        replacements = app.REPLACEMENTS if task.validation else {task.primary: ("Blue before", "Reviewed after")}
+        edits = []
+        for path, (find, text) in replacements.items():
+            read = json.loads(messages[3]["content"]) if path == task.primary else result
+            assert read["text"] == task.before[path] and read["revision"] == 0
+            edits.append(dict(path=path, expected=read["version"], find=find, text=text, delete=False))
+        if task.validation:
+            edits.append(dict(path="validation_tests.rs", expected="absent", text=app.TEST, delete=False))
+        return call(revision=0, edits=edits)
+    if name == "ask_user":
         assert result["accepted"] and result["revision"] == 1
-        return call("ask_user", question="Keep the revised note?", choices=["Keep", "Discard"])
-    if turn == 4:
-        assert result == {"answer": "Keep"}
-        return call("propose_changes", revision=1, title="Revise the release note",
-                    message="Revise note", body="Reviewed after maintenance")
-    assert turn == 5
-    return dict(role="assistant", content="Ready for review.")
+        return call(question=task.question, choices=["Keep", "Discard"])
+    assert name == "propose_changes" and result == {"answer": "Keep"}
+    return call(revision=1, title=task.title, message=task.title,
+                body="Validate blank names and display the error." if task.validation else "Reviewed after maintenance")
 
 
 class Model(BaseHTTPRequestHandler):
@@ -66,7 +98,7 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.server.calls += 1
-        message = decision(self.server.calls, json.loads(self.rfile.read(length)), self.server.note)
+        message = decision(self.server.calls, json.loads(self.rfile.read(length)), self.server.task)
         if self.server.crash and self.server.calls == 3:
             # The edit receipt has entered the next request. Withhold every
             # response byte until the test observes the gateway's socket close.
@@ -122,7 +154,7 @@ exec {shlex.quote(str(executable))} --exact {CASE} --ignored --nocapture --test-
             thread.join()
 
 
-def checkpoint(browser, path, calls, note):
+def checkpoint(browser, path, calls, task, *, previous=False):
     detail = browser.request(path)
     events = []
     pages = []
@@ -134,18 +166,23 @@ def checkpoint(browser, path, calls, note):
             events.append(event)
         assert page["next"] == len(events)
         pages.append(page["next"])
-    assert pages[:2] == [1, 4]
-    assert events[0]["text"].rstrip() == f"Update {note}. " + HISTORY.rstrip()
-    assert events[-1]["type"] == {2: "interrupted", 3: "waiting", 5: "completed"}[calls]
+    # A prior peer in an upgrade may serve the inline tail separately.
+    # The new peer must serve this fixture in exactly two bounded pages.
+    assert pages == [1, detail["revision"]] or (previous and pages == [1, 4, detail["revision"]])
+    assert events[3]["type"] == "tool_result"
+    assert events[0]["text"].rstrip() == task.prompt
+    assert events[-1]["type"] == {2: "interrupted", task.waiting: "waiting", task.complete: "completed"}[calls]
     if calls == 2:
         assert not detail["resumable"] and events[-1]["reason"] == "unconfirmed_charge"
         assert events[-2]["type"] == "reserved" and events[-2]["maximum"]["microusd"] == 239
-    assert [e["tool"] for e in events if e["type"] == "tool_call"] == [
-        "read_workspace", "edit_files", "ask_user", "propose_changes"
-    ][:calls]
+    assert [e["tool"] for e in events if e["type"] == "tool_call"] == task.tools[:calls]
     assert detail["usage"] == dict(input=100 * calls, output=50 * calls, microusd=2 * calls)
     changes = browser.request(path + "/changes")
     assert changes["workspace_revision"] == 1
-    file, = changes["files"]
-    assert file["path"] == note and file["before"] == BEFORE and file["after"] == AFTER
+    files = changes["files"]
+    assert [file["path"] for file in files] == sorted(task.after)
+    for file in files:
+        assert file["mode"] == 0o100644
+        assert file["before"] == task.before.get(file["path"])
+        assert file["after"] == task.after[file["path"]]
     return events, changes
