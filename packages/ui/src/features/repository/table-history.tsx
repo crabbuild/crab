@@ -513,8 +513,8 @@ export function QueryHistory({
                         )}
                         {run.state === "result_too_large" && (
                           <p>
-                            Reduce the output or run interactively for up to 4
-                            MiB.
+                            Reduce the number or size of returned rows and try
+                            again.
                           </p>
                         )}
                         {inputs.map(
@@ -562,16 +562,30 @@ export function QueryHistory({
                                   >
                                     Next page
                                   </Button>
-                                  <Button
-                                    variant="outline"
-                                    size="xs"
-                                    onClick={() => void showResult(run, [])}
-                                  >
-                                    Load all rows (
-                                    {formatBytes(run.result_bytes)})
-                                  </Button>
+                                  {run.result_bytes > 4 * 1024 * 1024 ? (
+                                    <a
+                                      className="text-info underline"
+                                      href={endpoint(repo, "tables/queries", {
+                                        result: run.id,
+                                      })}
+                                      download={`query-${run.id}.arrow`}
+                                    >
+                                      Download Arrow (
+                                      {formatBytes(run.result_bytes)})
+                                    </a>
+                                  ) : (
+                                    <Button
+                                      variant="outline"
+                                      size="xs"
+                                      onClick={() => void showResult(run, [])}
+                                    >
+                                      Load all rows (
+                                      {formatBytes(run.result_bytes)})
+                                    </Button>
+                                  )}
                                   <span className="text-muted-foreground">
-                                    Charts, filters and downloads use this page.
+                                    Charts, filters and table actions use this
+                                    page.
                                   </span>
                                 </div>
                               )}

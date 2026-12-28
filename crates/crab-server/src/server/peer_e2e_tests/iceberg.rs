@@ -1017,7 +1017,7 @@ async fn iceberg_gate(scenario: Gate) {
             } else {
                 "SELECT count(*) AS n FROM t"
             };
-            let submit = |origin: &str, id: Uuid| {
+            let build = |origin: &str, id: Uuid, table: &str, sql: &str| {
                 request(
                     &fixture.client,
                     a,
@@ -1029,7 +1029,7 @@ async fn iceberg_gate(scenario: Gate) {
                 .header(header::HOST, a.strip_prefix("http://").unwrap())
                 .header("x-crab-repository-id", repository)
                 .json(&json!({"request_id":id,"rev":"dev","sql":sql,
-                "inputs":[{"alias":"t","namespace":["recovery"],"table":"query_rows"}]}))
+                "inputs":[{"alias":"t","namespace":["recovery"],"table":table}]}))
                 .build()
                 .map(|mut req| {
                     *req.url_mut() = format!("{origin}{REPOSITORY}/tables/query")
@@ -1039,6 +1039,7 @@ async fn iceberg_gate(scenario: Gate) {
                 })
                 .unwrap()
             };
+            let submit = |origin: &str, id: Uuid| build(origin, id, "query_rows", sql);
             let ready = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     let reply = fixture
@@ -1062,14 +1063,6 @@ async fn iceberg_gate(scenario: Gate) {
             .expect("the live peer did not accept a query partition");
             // Publish through the durable queue. The next owner must serve
             // the exact sealed IPC stream after the writer process is gone.
-            let mut background = submit(coordinator, Uuid::now_v7());
-            background
-                .url_mut()
-                .set_query(Some("background=true&recover=true"));
-            let accepted = fixture.client.execute(background).await.unwrap();
-            assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-            let job = accepted.json::<Value>().await.unwrap();
-            let run = job["id"].as_str().unwrap();
             let read = |origin: &str, suffix: &str| {
                 fixture
                     .client
@@ -1077,31 +1070,7 @@ async fn iceberg_gate(scenario: Gate) {
                     .header(header::HOST, a.strip_prefix("http://").unwrap())
                     .header(header::COOKIE, &cookie)
             };
-            tokio::time::timeout(Duration::from_secs(90), async {
-                loop {
-                    let status = read(coordinator, &format!("/{run}"))
-                        .send()
-                        .await
-                        .unwrap()
-                        .error_for_status()
-                        .unwrap()
-                        .json::<Value>()
-                        .await
-                        .unwrap();
-                    match status["state"].as_str() {
-                        Some("queued" | "running") => {
-                            tokio::time::sleep(Duration::from_secs(2)).await
-                        }
-                        _ => {
-                            assert_eq!(status["state"], "completed", "{status}");
-                            break;
-                        }
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            let export = async |origin: &str| {
+            let export = async |origin: &str, run: &str| {
                 let reply = read(origin, &format!("?result={run}"))
                     .send()
                     .await
@@ -1111,8 +1080,54 @@ async fn iceberg_gate(scenario: Gate) {
                 assert_eq!(reply.headers()["x-crab-commit"], ready);
                 reply.bytes().await.unwrap()
             };
-            let sealed = export(coordinator).await;
-            assert!(!sealed.is_empty());
+            let mut results = Vec::new();
+            for mut background in [
+                submit(coordinator, Uuid::now_v7()),
+                build(
+                    coordinator,
+                    Uuid::now_v7(),
+                    "export_rows",
+                    "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY id",
+                ),
+            ] {
+                background
+                    .url_mut()
+                    .set_query(Some("background=true&recover=true"));
+                let accepted = fixture.client.execute(background).await.unwrap();
+                assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+                let job = accepted.json::<Value>().await.unwrap();
+                let run = job["id"].as_str().unwrap();
+                tokio::time::timeout(Duration::from_secs(90), async {
+                    loop {
+                        let status = read(coordinator, &format!("/{run}"))
+                            .send()
+                            .await
+                            .unwrap()
+                            .error_for_status()
+                            .unwrap()
+                            .json::<Value>()
+                            .await
+                            .unwrap();
+                        match status["state"].as_str() {
+                            Some("queued" | "running") => {
+                                tokio::time::sleep(Duration::from_secs(2)).await
+                            }
+                            _ => {
+                                assert_eq!(status["state"], "completed", "{status}");
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let sealed = export(coordinator, run).await;
+                assert!(!sealed.is_empty());
+                if !results.is_empty() {
+                    assert!(sealed.len() > 16 << 20);
+                }
+                results.push((run.to_owned(), sealed));
+            }
             let id = Uuid::now_v7();
             gate.pause.store(DURING_SCAN, Ordering::Release);
             let http = fixture.client.clone();
@@ -1133,7 +1148,9 @@ async fn iceberg_gate(scenario: Gate) {
                 serde_json::from_slice(reply.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
             assert_eq!(inputs[0]["scan"]["reused_tasks"], 2, "{inputs}");
             let bytes = reply.bytes().await.unwrap();
-            assert_eq!(export(survivor).await, sealed);
+            for (run, sealed) in results {
+                assert_eq!(export(survivor, &run).await, sealed);
+            }
             use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
             let rows = StreamReader::try_new(bytes.as_ref(), None).unwrap();
             let mut values = Vec::new();

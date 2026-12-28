@@ -581,9 +581,14 @@ impl Page {
             0
         };
         if let Some(manifest) = done.object {
-            if !complete
-                || run.comparison.is_some()
-                || done.result_bytes > MAX_BACKGROUND_BYTES
+            if !complete || run.comparison.is_some() {
+                return Err(Error::Invalid("Invalid SQL result"));
+            }
+            if let Some(index) = &manifest.index {
+                if !manifest.streams.is_empty() || index.export_bytes() != Some(done.result_bytes) {
+                    return Err(Error::Invalid("Invalid streamed SQL result"));
+                }
+            } else if done.result_bytes > MAX_BACKGROUND_BYTES
                 || !matches!(manifest.streams.len(), 1 | 3..=11)
                 || manifest.streams[0].bytes != done.result_bytes
                 || manifest

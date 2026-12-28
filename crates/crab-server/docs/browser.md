@@ -541,6 +541,9 @@ control access to the underlying data.
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
 and S3 access. Removing membership pauses a grant until the account rejoins.
+Set **Weight** from 1 to 8 to adjust a member’s share of background worker
+time during contention. The change applies to new saved submissions.
+A higher weight does not increase concurrency limits.
 
 - Start with the sample query or enter one read-only SELECT against `data`.
   Add a second table by name, such as `analytics.customers`, to join it as
@@ -567,6 +570,9 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   size. **View result** loads up to 1,000 rows. Navigate with **Next page**
   and **Previous page**. Charts, filters and downloads apply to the current
   page. Select **Load all rows** to work with the full result up to 4 MiB.
+  For larger results, **Download Arrow** saves the complete stream. Retry an
+  interrupted download from the beginning. Local background queries can
+  return up to 4,096 pages within the shared 1 GiB repository budget.
 - History holds up to 24 runs per account and repository. Active runs and
   up to six favorites keep their slots. Background SQL and comparison
   results expire after 24 hours, including favorites. Ordinary history

@@ -4,6 +4,7 @@ pub(super) mod admission;
 pub(super) mod batch;
 pub(super) mod compare;
 mod explain;
+pub(super) mod fair;
 pub(super) mod history;
 pub(super) mod jobs;
 pub(super) mod monitor;
@@ -12,6 +13,7 @@ mod queued;
 mod quota;
 mod result_pages;
 pub(super) mod retention;
+mod streaming;
 pub(super) mod timing;
 
 use std::{process::Stdio, sync::Arc, time::Duration};
@@ -386,7 +388,8 @@ async fn submit(
             if let Some(session) = &comparison {
                 return session
                     .run(&catalog, reader, &request, &cancel, deadline, lease)
-                    .await;
+                    .await
+                    .map(|(commit, inputs, bytes)| (commit, inputs, Payload::Buffered(bytes)));
             }
             run(&catalog, reader, &request, &cancel, deadline, lease, resume).await
         }
@@ -396,22 +399,17 @@ async fn submit(
             // failures. Explicit disconnects still discard the attempt.
             let mut object = None;
             let result = match result {
-                Ok(output) if background => {
-                    async {
-                        authorize(&catalog).await?;
-                        object = history::stage(
-                            &catalog,
-                            lease,
-                            &output.2,
-                            &cancel,
-                            comparison.is_some(),
-                        )
-                        .await?;
-                        Ok(output)
-                    }
-                    .await
+                Ok((commit, inputs, payload)) if background => {
+                    history::stage(&catalog, lease, payload, &cancel, comparison.is_some())
+                        .await
+                        .map(|(bytes, manifest)| {
+                            object = manifest;
+                            (commit, inputs, bytes)
+                        })
                 }
-                other => other,
+                Ok((_, _, Payload::Stored(_))) => Err(busy()),
+                Ok((commit, inputs, Payload::Buffered(bytes))) => Ok((commit, inputs, bytes)),
+                Err(e) => Err(e),
             };
             let defer = comparison.is_none()
                 && !background
@@ -611,6 +609,11 @@ fn accepted(outcome: Outcome) -> Result<Outcome, CatalogError> {
     }
 }
 
+pub(super) enum Payload {
+    Buffered(Vec<u8>),
+    Stored(crate::cells::repository::iceberg_outputs::Manifest),
+}
+
 async fn run(
     catalog: &Catalog,
     reader: Pinned<'_>,
@@ -619,7 +622,7 @@ async fn run(
     deadline: tokio::time::Instant,
     lease: Attempt,
     resume: Option<Job>,
-) -> Result<(String, String, Vec<u8>), CatalogError> {
+) -> Result<(String, String, Payload), CatalogError> {
     let execution = catalog.server.metrics.start_sql(SqlPhase::Execution);
     let commit = reader.commit();
     let result = tokio::select! {
@@ -746,7 +749,7 @@ pub(crate) async fn dispatch(
                         tokio::join!(
                             join_all(requests.iter().map(|&id| recover(server, &repo, id))),
                             output::cleanup(server, &repo, wake.work.cleanup),
-                            join_all(wake.work.queued.into_iter().map(|entry| queued::start(server, &repo, entry.attempt, entry.account, None)))
+                            join_all(wake.work.queued.into_iter().map(|entry| queued::start(server, &repo, entry.attempt, entry.account, entry.share, None)))
                         );
                     }
                     (repo.id, requests)
@@ -853,12 +856,21 @@ async fn execute_attempt(
                 retention::renew(&catalog, lease).await?;
             }
             let reader = Pinned::at(&catalog, &catalog.reference, request.background).await?;
-            let output = run(&catalog, reader, &request, &cancel, deadline, lease, resume).await?;
-            authorize(&catalog).await?;
-            if background {
-                object = history::stage(&catalog, lease, &output.2, &cancel, false).await?;
-            }
-            Ok(Some(output))
+            let (commit, inputs, payload) =
+                run(&catalog, reader, &request, &cancel, deadline, lease, resume).await?;
+            let bytes = if background {
+                let (bytes, manifest) =
+                    history::stage(&catalog, lease, payload, &cancel, false).await?;
+                object = manifest;
+                bytes
+            } else {
+                authorize(&catalog).await?;
+                let Payload::Buffered(bytes) = payload else {
+                    return Err(busy());
+                };
+                bytes
+            };
+            Ok(Some((commit, inputs, bytes)))
         };
         if reserved {
             execution.await
@@ -1205,28 +1217,9 @@ impl Worker {
         comparison: Option<&compare::Session>,
     ) -> Result<Vec<u8>, CatalogError> {
         self.send(&super::tree::canonical(&operation)?).await?;
-        let store = catalog.repository.layout.store();
         while let Some(request) = self.request().await? {
-            let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
-            if request & BOUNDS != 0 {
-                let lower = self.stdout.read_i64_le().await.map_err(|_| busy())?;
-                let upper = self.stdout.read_i64_le().await.map_err(|_| busy())?;
-                // A mapper sees just one shard of the build side. Its bounds
-                // cannot exclude probe rows that will join after the exchange.
-                if !matches!(operation, Operation::Map { .. }) {
-                    input.scan.restrict(lower, upper)?;
-                }
-            }
-            Phase::Execute.end();
-            let bytes = input
-                .scan
-                .next(store, usize::from((request & !BOUNDS) >> 1))
+            self.supply(catalog, inputs, &operation, comparison, request)
                 .await?;
-            Phase::Read.end();
-            if let Some(session) = comparison {
-                session.transferred(bytes.len());
-            }
-            self.send(&bytes).await?;
         }
         let limit = match operation {
             Operation::Map { partitions, .. } => {
@@ -1236,6 +1229,41 @@ impl Worker {
             _ => MAX_RESULT,
         };
         self.output_limited(limit).await
+    }
+
+    async fn supply(
+        &mut self,
+        catalog: &Catalog,
+        inputs: &mut [InputScan],
+        operation: &Operation,
+        comparison: Option<&compare::Session>,
+        request: u8,
+    ) -> Result<(), CatalogError> {
+        let store = catalog.repository.layout.store();
+        if request & !(BOUNDS | 3) != 0 {
+            return Err(busy());
+        }
+        let input = inputs.get_mut(usize::from(request & 1)).ok_or_else(busy)?;
+        if request & BOUNDS != 0 {
+            let lower = self.stdout.read_i64_le().await.map_err(|_| busy())?;
+            let upper = self.stdout.read_i64_le().await.map_err(|_| busy())?;
+            // A mapper sees just one shard of the build side. Its bounds
+            // cannot exclude probe rows that will join after the exchange.
+            if !matches!(operation, Operation::Map { .. }) {
+                input.scan.restrict(lower, upper)?;
+            }
+        }
+        Phase::Execute.end();
+        let bytes = input
+            .scan
+            .next(store, usize::from((request & !BOUNDS) >> 1))
+            .await?;
+        Phase::Read.end();
+        if let Some(session) = comparison {
+            session.transferred(bytes.len());
+        }
+        self.send(&bytes).await?;
+        Ok(())
     }
 
     pub(crate) async fn request(&mut self) -> Result<Option<u8>, CatalogError> {

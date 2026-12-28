@@ -101,6 +101,7 @@ pub(crate) struct State {
     catalogs: search::Catalogs,
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
+    fair: query::fair::Scheduler,
     comparisons: query::compare::Registry,
     jobs: query::jobs::Registry,
     #[cfg(test)]
@@ -111,6 +112,7 @@ pub(crate) struct State {
     previews: Arc<Semaphore>,
     pub(crate) queries: Arc<Semaphore>,
     background: Arc<Semaphore>,
+    exports: Arc<Semaphore>,
     pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
@@ -128,6 +130,7 @@ impl State {
             catalogs: Default::default(),
             batches: Default::default(),
             coordinators: Default::default(),
+            fair: Default::default(),
             comparisons: Default::default(),
             jobs: Default::default(),
             #[cfg(test)]
@@ -136,6 +139,7 @@ impl State {
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
+            exports: Arc::new(Semaphore::new(2)),
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
             // Leave one slot for interactive work on multi-slot hosts.
             background: Arc::new(Semaphore::new(

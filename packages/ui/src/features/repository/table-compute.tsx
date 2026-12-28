@@ -31,7 +31,8 @@ export function ComputeAccess({
       <p className="my-2 text-muted-foreground">
         Admins can run server SQL. Grant compute to direct members without
         changing their repository role. Grants require current membership and
-        resume if the same account rejoins.
+        resume if the same account rejoins. Higher weights give waiting
+        background queries a larger share of available worker time.
       </p>
       {open && (
         <Result state={access}>
@@ -62,6 +63,37 @@ export function ComputeAccess({
                             <code>{subject}</code>
                             {member?.access === "admin" && " · Admin"}
                           </span>
+                          {allowed && member && (
+                            <label className="flex items-center gap-2">
+                              Weight
+                              <select
+                                aria-label={`SQL weight for ${subject}`}
+                                className="rounded border bg-background px-2 py-1"
+                                value={policy.weights?.[subject] ?? 1}
+                                disabled={mutation.pending || access.loading}
+                                onChange={async (event) => {
+                                  const updated =
+                                    await mutation.run<IcebergCompute>(
+                                      url,
+                                      "PUT",
+                                      {
+                                        revision: policy.revision,
+                                        subject,
+                                        grant: true,
+                                        weight: Number(event.target.value),
+                                      },
+                                    );
+                                  if (updated) access.retry();
+                                }}
+                              >
+                                {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                                  <option key={n} value={n}>
+                                    {n}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"

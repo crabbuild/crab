@@ -508,12 +508,20 @@ async fn local(
     catalog: &Catalog,
     reader: &Pinned<'_>,
     mut prepared: Prepared,
-) -> Result<Output, Failure> {
-    let bytes = prepared
-        .plan
-        .worker
-        .execute(catalog, &mut prepared.inputs, Operation::Execute)
-        .await?;
+    stream: Option<Attempt>,
+) -> Result<(Vec<Metrics>, query::Payload), Failure> {
+    let worker = &mut prepared.plan.worker;
+    let bytes = if let Some(attempt) = stream {
+        worker
+            .stream(catalog, &mut prepared.inputs, attempt)
+            .await?
+    } else {
+        query::Payload::Buffered(
+            worker
+                .execute(catalog, &mut prepared.inputs, Operation::Execute)
+                .await?,
+        )
+    };
     // Keep short gaps cheap for local scans. Distributed
     // work must drain the coordinator and peer claims together at completion.
     reader.keep_warm();
@@ -534,14 +542,15 @@ pub(super) async fn execute(
     lease: Attempt,
     resume: Option<Job>,
     prepared: Prepared,
-) -> Result<Output, Failure> {
+) -> Result<(Vec<Metrics>, query::Payload), Failure> {
+    let stream = request.background.then_some(lease);
     let server = &catalog.server;
     let recovering = resume.is_some();
     let Some(fleet) = &server.iceberg.fleet else {
         if recovering {
             return Err(busy().into());
         }
-        return local(catalog, reader, prepared).await;
+        return local(catalog, reader, prepared, stream).await;
     };
     if !server.accepts_query_work() || server.cancellation.is_cancelled() {
         return Err(busy().into());
@@ -556,7 +565,7 @@ pub(super) async fn execute(
             || !admitted
             || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.scalar())))
     {
-        return local(catalog, reader, prepared).await;
+        return local(catalog, reader, prepared, stream).await;
     }
     if !admitted {
         return Err(busy().into());
@@ -575,11 +584,11 @@ pub(super) async fn execute(
         job
     } else {
         let Some(partitions) = work.width((peers.len() + 1).min(MAX_SLOTS)) else {
-            return local(catalog, reader, prepared).await;
+            return local(catalog, reader, prepared, stream).await;
         };
         let json = serde_json::to_string(request).map_err(|_| busy())?;
         if json.len() > 24 * 1024 {
-            return local(catalog, reader, prepared).await;
+            return local(catalog, reader, prepared, stream).await;
         }
         let mut digests = Vec::new();
         if let [input] = prepared.inputs.as_slice() {
@@ -644,10 +653,11 @@ pub(super) async fn execute(
                 catalog,
                 reader,
                 Prepared::open(catalog, reader, request).await?,
+                stream,
             )
             .await
         }
-        result => result,
+        result => result.map(|(metrics, bytes)| (metrics, query::Payload::Buffered(bytes))),
     }
 }
 

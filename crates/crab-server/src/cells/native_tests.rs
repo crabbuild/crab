@@ -299,6 +299,7 @@ async fn repository_alarm_dispatches_queued_sql_once_after_cellar_restart() {
     }))
     .unwrap();
     let action = Action::Enqueue {
+        share: Default::default(),
         account: [1; 32],
         digest: "digest".into(),
         commit: "pinned".into(),

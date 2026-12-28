@@ -52,6 +52,8 @@ cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-igno
   iceberg::query::admission::tests iceberg::scheduler::tests \
   sql_phase_duration_includes_failed_attempts \
   fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+  weighted_queue_promotes_the_higher_share_first_then_drains_both_accounts \
+  streamed_sql_pages_match_a_multi_object_export_and_delete_without_rescanning \
   durable_sql_queue_runs_the_pinned_commit_after_capacity_returns \
   arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
   repository_alarm_recovers_sql_after_restart_without_maintenance \
@@ -185,6 +187,30 @@ the five-minute Git capture. An expired waiter becomes `interrupted`.
 A delayed alarm cannot start an expired waiter. Requests without saved SQL
 and comparisons keep their original admission path.
 
+### Background scheduling
+
+A repository admin can set a direct member's weight from 1 through 8 under
+**SQL compute access** or send an integer `weight` on a grant PUT to
+`/api/repos/{owner}/{name}/tables/compute`. The default is 1. Revocation
+removes the weight. The server snapshots the weight and input count with
+each recoverable submission. It rechecks access at execution.
+
+The [host scheduler](../../../crates/crab-server/src/iceberg/query/fair.rs)
+considers one waiting head per account from a repository alarm. With
+contention it compares organizations by worker time, then accounts by
+worker time divided by weight. Personal workloads compete using the account
+score directly. A weight of 3 targets three times the share of a weight of
+1 for equal-cost work within one organization. A job waiting 60 seconds
+takes priority by age. Account order, the foreground reservation and
+Directory quotas still apply.
+
+Estimate one second per input, then charge actual occupied time between
+100 ms and 60 seconds per admission. Refund a failed promotion. A host
+tracks up to 64 contenders and 512 recent scores. A local contender waits
+up to nine seconds before yielding to the next durable retry. Scores expire
+after two idle minutes or a host restart. This is local arbitration among
+eligible waiters. Fleet-wide service accounting and preemption remain open.
+
 If the admission response is lost, the browser looks up the request UUID
 in private history up to three times. These metadata reads omit statements
 and do not read table objects or submit more work. They apply to both
@@ -222,7 +248,7 @@ result has already rotated out. Start a new request for a fresh execution.
   stream with the original commit and input headers. Both reads recheck
   compute and repository access. An inaccessible or deleted result returns
   404 to an otherwise authorized reader. Removing compute blocks both reads.
-- Background queries retain up to 4 MiB of Arrow IPC. Use PUT on the history
+- For background SQL, use PUT on the history
   URL with `?result=<id>&favorite=true` or `false` to change a favorite.
   DELETE with `?result=<id>` removes one finished run and its stored data.
   Foreground output stays ephemeral. Rollover removes the oldest inactive
@@ -246,7 +272,9 @@ result has already rotated out. Start a new request for a fresh execution.
   emitted order. Use SQL ORDER BY with a unique key for deterministic order
   across executions. Verify the decoded response length against
   `X-Crab-Result-Bytes`. The workbench previews one page at a time.
-  **Load all rows** fetches the original export for a full chart or download.
+  **Load all rows** opens exports up to 4 MiB. For larger exports choose
+  **Download Arrow** to save the full stream outside the grid. A failed
+  transfer must be retried from the start. Discard incomplete files.
 - With both `background=true` and `recover=true`, a replacement owner can
   reclaim a lost local attempt after lease expiry. It checks the original
   actor’s grant and repository generations and reopens the bound commit
@@ -273,7 +301,7 @@ without starting a polling loop.
 ### Storage and coordination cost
 
 A short foreground query uses two Repository mutations and two Directory
-mutations. Recoverable background SQL adds an admission lookup, enqueue,
+mutations. Recoverable background SQL adds admission and weight lookups, enqueue,
 promotion and initial claim renewal. Waiting requires at most twelve scheduled
 retry turns per job under normal clock progression. A failed fleet reservation
 uses one Directory command. Empty queues do not poll. A running coordinator renews its Directory reservation every
@@ -295,20 +323,33 @@ Statement recovery stores a separate document per opted-in run (up to
 
 New background SQL results use [private objects](../../../crates/crab-server/src/iceberg/query/output.rs)
 outside table files and Git. The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_outputs.rs)
-charges at least 1 MiB per object before upload to bound the number of small
-results. The repository budget is 1 GiB across
-live, incomplete and pending-delete SQL objects. A single export remains
-limited to 4 MiB. Each attempt writes one unique object containing the export
-and, for multi-page results, independently encrypted 1,000-row Arrow streams.
-If the combined size exceeds 16 MiB the server splits the export on demand.
+charges at least 1 MiB per attempt. A 1 GiB repository budget includes
+live results, incomplete uploads, encryption overhead and pending deletes.
+
+For a local background plan the [worker](../../../crates/crab-server/src/sql_worker/stream.rs)
+sends up to 4,096 independently decodable Arrow frames. Each frame holds
+up to 1,000 rows, targeting 1 MiB. A single row may use up to 4 MiB
+including IPC framing. The child waits for credit after each frame.
+The [coordinator](../../../crates/crab-server/src/iceberg/query/streaming.rs)
+checks sequence, IPC message boundaries, schema, row and byte counts and
+successful child exit. An empty result still carries its schema.
+
+Small outputs within 10,000 rows and 4 MiB of frames keep the compact
+export and page index. A large dictionary can leave the export unindexed.
+Larger results pack encrypted pages into objects up to 16 MiB. Downloads
+emit one schema, the ordered dictionary and record batches and one end
+marker. The server rechecks access and retention for each chunk and
+limits concurrent streamed exports to two per host. The compact manifest
+records lengths in order, total rows, schema length and chunk digests.
 The terminal lease transaction publishes the manifest with lengths and
 digests. Retain the same authentication state key across replicas and restarts.
 Key replacement makes previous encrypted results unreadable.
 
 | Operation | Direct result storage budget before retries |
 | --- | --- |
-| Publish | One conditional PUT and up to one verification GET, up to 16 MiB each |
-| Read an export or indexed page | One range GET, stream length plus 40 bytes. Zero HEAD and LIST |
+| Publish | Per object, one conditional PUT and up to one verification GET, up to 16 MiB each |
+| Read a small export or indexed page | One range GET, stream length plus 40 bytes. Zero HEAD and LIST |
+| Stream a large export | One range GET per chunk, including 40 bytes per page and repeated schema and end markers |
 | Unindexed page | One range GET for the export, up to 4 MiB plus 40 bytes |
 | Delete | One logical DELETE per object, retried after a minute if unconfirmed |
 
@@ -318,7 +359,14 @@ data GETs or HEADs during reads. At 100 full 4 MiB exports with similarly
 sized page indexes, allow about 800 MiB plus encoding overhead. At the
 repository ceiling a writer cannot reserve more bytes until cleanup succeeds.
 
-The shared alarm dispatches up to four object deletions per turn. An unsealed
+For 300,001 rows of eight 64-bit integers, budget two object PUTs,
+two range GETs for the full export and one range GET per page. Deleting
+the result costs two DELETEs. The native test checks page and export
+equality after dropping the table and counts direct storage requests.
+
+The shared alarm dispatches up to four object deletions per turn.
+A multi-object charge advances one part per acknowledgement and releases
+only after the last confirmed deletion. An unsealed
 upload becomes eligible after 15 minutes. Expiry and explicit deletion remove
 the manifest before provider deletion. Lost replies and unavailable providers
 leave the charge and deletion retry in the Cell. A missing object confirms
@@ -495,7 +543,9 @@ on the deployment and compaction schedule.
   use this directory. Other allocations can still fail. The
   distributed map stage uses [separate disk reservations](#recovery-and-cost). The Unix CPU limit is 15 seconds in the foreground and 600 seconds for background SQL.
   Linux also sets a 1 GiB address-space ceiling. Other systems need external memory isolation.
-  More than 10,000 output rows or 4 MiB of Arrow IPC fails the entire query.
+  Foreground results and distributed merges retain the 10,000-row and
+  4 MiB output limits. Local background SQL uses the larger page and
+  repository budgets described under [storage cost](#storage-and-coordination-cost).
   Unsupported inputs include encrypted files, Avro, nested fields, lineage
   projections and omitted identity partition fields.
 
@@ -602,8 +652,8 @@ while the operation is outstanding. No timer runs when the node is idle.
 
 History and saved result requests use the 32-slot catalog admission
 limit. They wait up to two seconds for a general read permit, held through
-response delivery. A poll reads up to 24 receipts. A download reads one
-retained result of at most 4 MiB for SQL or 16 MiB for a comparison. Neither requires a scan worker or bulk
+response delivery. A poll reads up to 24 receipts. A download reads a bounded
+SQL export chunk at a time or up to 16 MiB for a comparison. Neither requires a scan worker or bulk
 read permit, so scans can occupy every bulk slot while polling continues.
 Compute grants and repository ownership are rechecked before delivery.
 
@@ -1202,8 +1252,8 @@ An earlier attempt alongside a storage benchmark timed out creating the
 namespace, before fault injection. Failure recovery under simultaneous
 storage saturation remains unqualified.
 
-Before each failure, the gate also submits recoverable background SQL,
-waits for completion and reads the private Arrow export. After takeover,
+Before each failure, the gate submits small and multi-object recoverable
+background queries, waits for completion and reads both private Arrow exports. After takeover,
 the survivor must return identical bytes and the original Git commit for
 that run ID. This checks shared result storage and the shared state key.
 

@@ -71,7 +71,7 @@ export type IcebergControls = { revision: string, policy: IcebergPolicy, next_ms
 export type IcebergOptimization = { buckets: [number, number, number, number, number], inputs: number, outputs: number, rewrite_bytes: number, };
 
 // prettier-ignore
-export type IcebergCompute = { revision: string, subjects: Array<string>, };
+export type IcebergCompute = { revision: string, subjects: Array<string>, weights: { [key in string]: number }, };
 
 // prettier-ignore
 export type IcebergRunState = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "result_too_large" | "result_expired";

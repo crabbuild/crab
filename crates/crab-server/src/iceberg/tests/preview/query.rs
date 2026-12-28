@@ -1357,7 +1357,10 @@ async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let grant = json!({"revision":policy["revision"],"subject":"bob-id","grant":true});
+    for weight in [0, 9] {
+        assert_eq!(h.write(Method::PUT,&access,&alice,json!({"revision":policy["revision"],"subject":"bob-id","grant":true,"weight":weight})).await.status(),StatusCode::BAD_REQUEST);
+    }
+    let grant = json!({"revision":policy["revision"],"subject":"bob-id","grant":true,"weight":3});
     assert_eq!(
         h.write(Method::PUT, &access, &bob, grant.clone())
             .await
@@ -1376,6 +1379,7 @@ async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
         h.write(Method::PUT, &access, &alice, grant).await.status(),
         StatusCode::CONFLICT
     );
+    assert_eq!(granted["weights"]["bob-id"], 3);
     assert_eq!(h.json(&detail, &bob).await["can_compute"], true);
     let repo = h
         .server
@@ -1397,6 +1401,11 @@ async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
         .await
         .error_for_status()
         .unwrap();
+    assert!(
+        h.json(&access, &alice).await["weights"]
+            .get("bob-id")
+            .is_none()
+    );
     assert!(check().await.is_err());
     assert_eq!(
         h.write(Method::POST, &query, &bob, request).await.status(),
@@ -2938,5 +2947,216 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     assert_eq!(latest["duplicates"], Value::Null);
     assert_eq!(latest["alerts"], json!([]));
     assert_eq!(shared["audit"], json!([]));
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a native SQL worker"]
+async fn weighted_queue_promotes_the_higher_share_first_then_drains_both_accounts() {
+    use std::time::Duration;
+    let (mut h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[2, 3, 5]]).await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let root = "/api/repos/team/private/tables";
+    let access = format!("{root}/compute");
+    let revision = h.json(&access, &alice).await;
+    h.write(
+        Method::PUT,
+        &access,
+        &alice,
+        json!({"revision":revision["revision"],"subject":"bob-id","grant":true,"weight":4}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let slots = h.server.iceberg.background.clone();
+    let mut held = slots
+        .clone()
+        .try_acquire_many_owned(slots.available_permits() as u32)
+        .unwrap();
+    let submit = async |who: &str| {
+        let ack=h.write(Method::POST,&format!("{root}/query?background=true&recover=true"),who,json!({
+            "request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT id FROM t"
+        })).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+        let url = format!("{root}/queries/{}", ack["id"].as_str().unwrap());
+        assert_eq!(h.json(&url, who).await["state"], "queued");
+        url
+    };
+    let first = submit(&alice).await;
+    let second = submit(&bob).await;
+    drop(held.split(1).unwrap());
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    let dispatch = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    let wait = async |url: &str, who: &str| {
+        tokio::time::timeout(Duration::from_secs(70), async {
+            loop {
+                let run = h.json(url, who).await;
+                if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                    assert_eq!(run["state"], "completed", "{run}");
+                    break run["finished_ms"].as_i64().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let (low, high) = tokio::join!(wait(&first, &alice), wait(&second, &bob));
+    assert!(high < low, "expected higher weight to win the only slot");
+    h.server.cancellation.cancel();
+    dispatch.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
+async fn streamed_sql_pages_match_a_multi_object_export_and_delete_without_rescanning() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (mut h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-stream", store).await).await;
+    let ids = (0..300_001i64).collect::<Vec<_>>();
+    publish_files(
+        &h,
+        &s3,
+        &key,
+        &format!("{path}/first"),
+        vec![parquet_rows(&ids)],
+        ids.len() as i64,
+        1,
+    )
+    .await;
+    let root = "/api/repos/team/private/tables";
+    let sql = "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY id";
+    let statement = || json!({"request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":sql});
+    let foreground = h
+        .write(Method::POST, &format!("{root}/query"), &alice, statement())
+        .await;
+    assert!(!foreground.status().is_success());
+    let ack = h
+        .write(
+            Method::POST,
+            &format!("{root}/query?background=true&recover=true"),
+            &alice,
+            statement(),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = ack["id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let run = h.json(&format!("{root}/queries/{id}"), &alice).await;
+            if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["state"], "completed", "{run}");
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let prefix = repo.layout.repo_path("sql-results/v1");
+    assert_eq!(repo.store.list_prefix(&prefix).await.unwrap().len(), 2);
+    assert_eq!(provider.take_output_requests().0, 2);
+    let (removed, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    provider.take_requests();
+    let url = format!("{root}/queries?result={id}");
+    let get = async |suffix: &str| {
+        h.http
+            .get(format!("{}{url}{suffix}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    let bytes = get("").await.bytes().await.unwrap();
+    assert_eq!(bytes.len() as u64, run["result_bytes"].as_u64().unwrap());
+    assert!(bytes.len() > 16 << 20);
+    let decode = |data: &[u8]| {
+        let mut values = Vec::new();
+        for result in StreamReader::try_new(data, None).unwrap() {
+            let batch = result.unwrap();
+            assert_eq!(batch.num_columns(), 8);
+            values.extend_from_slice(
+                batch
+                    .column(7)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        values
+    };
+    assert_eq!(decode(&bytes), ids);
+    let mut cursor = "first".to_string();
+    let mut values = Vec::new();
+    let mut pages = 0;
+    loop {
+        let suffix = format!("&page={cursor}");
+        let response = get(&suffix).await;
+        let next = response.headers().get("x-crab-next-page").cloned();
+        let data = response.bytes().await.unwrap();
+        if pages == 260 {
+            assert_eq!(get(&suffix).await.bytes().await.unwrap(), data);
+        }
+        let page = decode(&data);
+        assert!((1..=1000).contains(&page.len()));
+        values.extend(page);
+        pages += 1;
+        let Some(next) = next else {
+            break;
+        };
+        cursor = next.to_str().unwrap().to_string();
+    }
+    assert_eq!(values, ids);
+    assert_eq!(provider.take_output_requests(), (0, pages + 3));
+    assert_eq!(provider.take_requests(), (0, 0));
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    let dispatch = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    assert_eq!(
+        h.write(Method::DELETE, &url, &alice, Value::Null)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !repo.store.list_prefix(&prefix).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.server.cancellation.cancel();
+    dispatch.await.unwrap().unwrap();
     h.close().await;
 }
