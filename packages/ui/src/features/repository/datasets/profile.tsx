@@ -219,14 +219,14 @@ function ColumnDetails({
 }
 
 function ProfileView({
-  repositoryId,
+  repo,
   data,
   selected,
   columnHref,
   filterHref,
 }: {
   data: Ready;
-  repositoryId: string;
+  repo: Repository;
   selected: string | null;
   columnHref: (index: number) => string;
   filterHref: (name: string, kind: FilterKind) => string;
@@ -263,7 +263,8 @@ function ProfileView({
       </header>
       <QualityReport
         data={data}
-        repositoryId={repositoryId}
+        key={JSON.stringify([repo.id, data.commit, data.config, data.split])}
+        repo={repo}
         columnHref={columnHref}
       />
       {active ? (
@@ -387,7 +388,7 @@ export function SplitProfile({
           data.config === config &&
           data.split === split ? (
           <ProfileView
-            repositoryId={repo.id}
+            repo={repo}
             data={data}
             selected={selected}
             columnHref={columnHref}

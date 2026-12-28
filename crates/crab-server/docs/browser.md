@@ -738,6 +738,30 @@ as JSON pinned to the repository ID, commit, configuration and split.
 The report uses the loaded profile without scanning rows. Unprofiled
 fields remain unknown.
 
+**Check duplicates** reads the pinned split locally (non-sharded, at most
+10,000 rows, 100 pages and 16 MiB). Match complete records or a non-null
+scalar field. Open example row links to investigate. Download after a
+successful scan to require the same check on future reports. The report
+includes the field and duplicate count without row values.
+
+Select a trusted **Baseline quality report** to require identical field
+names and observed types. Choose the maximum allowed increase in missing
+rates in percentage points. PR comparisons run this schema check against
+the base profile with zero tolerance. It is advisory in the browser.
+Class label changes are reviewed separately.
+
+For CI, use trusted reports from the same repository and split. Run with
+Node 24 from the repository root, substituting the candidate commit for
+`$HEAD_SHA` and the allowed increase for `1`.
+
+```sh
+node packages/ui/scripts/dataset-quality.mjs baseline.json candidate.json "$HEAD_SHA" 1
+```
+
+Exit 0 means the contract passed. Exit 1 means drift or a uniqueness
+violation. Exit 2 means missing, partial, invalid or mismatched evidence.
+The command compares local reports and does not authenticate their origin.
+
 **Server SQL** can count the split or group by the indexed field when its
 values are in 0–511. The browser SQL workbench requires a version-1 split.
 

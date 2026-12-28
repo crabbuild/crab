@@ -1,3 +1,5 @@
+import { qualityReport } from "./quality";
+import { GateResult } from "./quality-checks";
 import { KeyReview } from "./key-review";
 import { RowReview } from "./row-review";
 import { Disclosure } from "@/components/ui/collapsible";
@@ -217,6 +219,12 @@ export function ProfileComparison({
           );
         })}
       </div>
+      {left && right && before && after && (
+        <GateResult
+          baseline={qualityReport(left, before.repo.id, 0)}
+          current={qualityReport(right, after.repo.id, 0)}
+        />
+      )}
       {review && before && after && (
         <>
           {left && right && (

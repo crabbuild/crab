@@ -19,6 +19,7 @@ export function useWholeSplit(
     split,
     rows: expected,
   }: Pick<RowPage, "commit" | "config" | "split"> & { rows: number },
+  enabled = true,
 ) {
   const length = 100;
   const url = endpoint(repo, "datasets/rows", {
@@ -71,5 +72,5 @@ export function useWholeSplit(
     },
     [rev, config, split, expected],
   );
-  return useRequest<DatasetRow[]>(url, repo.id, load);
+  return useRequest<DatasetRow[]>(enabled ? url : null, repo.id, load);
 }
