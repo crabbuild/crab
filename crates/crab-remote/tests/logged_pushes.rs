@@ -661,6 +661,13 @@ async fn assert_view(session: &Session, developer: &Developer, step: &str) {
     let fresh = session.capture.git_view(LIMITS).await.unwrap();
     assert_eq!(view.refs(), fresh.refs(), "{step}");
     assert_eq!(view.peeled_refs(), fresh.peeled_refs(), "{step}");
+    // Heads outlive deleted branches, and a checkpoint can name refs without a head.
+    let heads = session.capture.committed_ref_heads();
+    let headed = heads.map(|head| head.unwrap().ref_name().to_owned());
+    for name in fresh.refs().keys().cloned().chain(headed) {
+        let tip = fresh.refs().get(&name).map(String::as_str);
+        assert_eq!(session.capture.tip(&name), tip, "{step}: {name}");
+    }
     assert_eq!(
         view.visible_ref_transactions(),
         fresh.visible_ref_transactions(),

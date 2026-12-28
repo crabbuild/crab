@@ -1315,17 +1315,6 @@ impl Turn {
         Ok(())
     }
 
-    /// Tips of refs that this push builds on.
-    fn lent(
-        &self,
-        view: &CapsuleRepositoryCapture,
-        lenders: &BTreeSet<String>,
-    ) -> Result<Vec<Option<String>>> {
-        let view = view.ref_view()?;
-        let tips = lenders.iter().map(|name| view.refs().get(name).cloned());
-        Ok(tips.collect())
-    }
-
     /// Whether the origin cannot take another large leaf behind the heads of this push.
     fn is_full_of_large_leaves(&self) -> Result<bool> {
         Ok(self.current()?.values().any(|head| {
@@ -1430,7 +1419,8 @@ impl Turn {
             let error = "a logged push has to hold the refs that it builds on";
             return Err(crab_write::WriteError::Internal(error.to_owned()).into());
         }
-        let lent = self.lent(&self.view, &lenders)?;
+        // The evidence of this push stays with this view when it joins another session.
+        let built_on = Arc::clone(&self.view);
         let deletes = transaction
             .edits()
             .iter()
@@ -1458,7 +1448,9 @@ impl Turn {
                 granted = None;
                 continue;
             };
-            if self.lent(&self.session.view(), &lenders)? != lent {
+            let newest = self.session.view();
+            let has_moved = |name: &String| newest.tip(name) != built_on.tip(name);
+            if lenders.iter().any(has_moved) {
                 let can_hold = !self.is_repeated && self.opened.elapsed() < QUICK_PREPARATION;
                 return Ok(Commit::Moved(can_hold.then_some(lenders)));
             }

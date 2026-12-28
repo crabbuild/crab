@@ -351,6 +351,22 @@ impl CapsuleRepositoryCapture {
             .map_err(metadata_control_error)
     }
 
+    /// Object that one captured ref names, found without materializing the others.
+    #[must_use]
+    pub fn tip(&self, name: &str) -> Option<&str> {
+        let root = self.root.record().root();
+        let heads = self.heads.heads();
+        let head = heads
+            .binary_search_by(|head| head.ref_name().cmp(name))
+            .ok();
+        let state = head.map(|index| heads[index].visible(self.heads.active()));
+        let compacted = root.compacted_ref_transactions().get(name);
+        match state {
+            Some(state) if state.transaction_id() != compacted.map(String::as_str) => state.oid(),
+            _ => root.refs().get(name).map(String::as_str),
+        }
+    }
+
     /// Return the captured ref heads with only their verified visible state.
     /// These heads can be retained without depending on mutable activation records.
     pub fn committed_ref_heads(
