@@ -1503,6 +1503,12 @@ the profile. Checking cannot create a missing draft. After recovery,
 verify `publishing` is zero and check the branch tip and draft number
 again after a cold restart.
 
+In a same-build drill, expect the first `publication_metrics` report to
+show one missing receipt for the interrupted operation across all peers.
+After restart the [local counters](deploy/operations.md#monitor-crab-agent)
+return to zero while `publishing` remains one. Checking and recovering the
+original approval should keep the counters at zero.
+
 This test uses a stopped backup and local peers. It does not simulate
 a failed physical host or interrupt a live guest or provider request.
 

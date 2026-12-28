@@ -1683,8 +1683,14 @@ decisions enter the gateway counters. A dropped call increments the
 unconfirmed count if the local worker lacks a checkpoint acknowledgement.
 Use the durable reservation and settlement records for reconciliation.
 The [optional alert rules](../../../crates/crab-server/deploy/operations.md#monitor-crab-agent)
-report increases in unconfirmed calls and sustained worker pressure within
-one namespace and release. They use the existing private scrape.
+report unconfirmed calls, interrupted budget writes, publication attempts
+without receipts and sustained worker pressure within one namespace and
+release. They use the existing private scrape. The [publication handler](../../../crates/crab-server/src/api/agents/review.rs)
+tracks branch and draft writes separately until the session acknowledges
+the receipt. The [worker](../../../crates/crab-server/src/api/agents/worker.rs)
+tracks reservation through gateway entry and settlement after the saved
+decision. The [drain report](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
+remains authoritative across process loss.
 
 **2026-12-27, management metrics.** The [Pi HTTP tests](../../../crates/crab-server/src/api/agents/tests.rs)
 on macOS ARM64 used the private management router and a loopback provider.
@@ -1694,6 +1700,39 @@ scrape added zero GET, HEAD, LIST, PUT or DELETE requests to the fixture
 store. A failed gateway reply reported 201 microdollars reserved, zero in
 saved decisions and one unconfirmed call. A second conversation stopped at
 the actor ceiling. These observations cover one process and local storage.
+
+**2026-12-28, unconfirmed writes.** At `8e4de9430`, the [Pi tests](../../../crates/crab-server/src/api/agents/tests.rs)
+lost the repository acknowledgement after reserving or settling the debit.
+Each raised only its own counter. The provider received zero requests on
+lost reservation and one on lost settlement. A known organization budget
+denial raised neither. The private scrape added no object-store requests.
+Helm 3.19.0 rendered 23 rules. Promtool 3.5.0 verified operation, namespace
+and release isolation, resets and expiry in the [alert tests](../../../crates/crab-server/deploy/helm/crab-server/qualification/agent-alerts.test.yaml).
+Delivery through a deployed Alertmanager remains unverified.
+
+The [restore drill](../../../crates/crab-server/CELLAR.md#restore-an-unconfirmed-publication)
+used `--fleet --validation`, a loopback provider, Cellar 0.4.0 and three
+processes on one macOS ARM64 host with versioned RustFS. The test peer
+SHA-256 was `120981e22dd7e9642086e942ec738ad49a9ed1b1a567d3fc4fcd7997646c564b`
+and the Node 24.15.0 worker source SHA-256 was
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+Each lost receipt raised one counter across the three private listeners.
+After cold restart every counter read zero while the Repository still
+reported one pending publication. Chromium recovered one commit and
+draft. Recovery added no warning. A failed check blocked merge until
+the separate writer reported success on the exact head. Private histories,
+source pins and occupied slots returned to zero.
+
+| Lost reply | Extra folders | Draft head | Stop to verified read | Checkpoint GET / range / HEAD | LIST / PUT | Bytes sent / received |
+| --- | ---: | --- | ---: | --- | --- | --- |
+| Branch | 0 | `8c3e4ead1b22` | 8.54 s | 119 / 1 / 2 | 7 / 1 | 72 / 141,369 |
+| Branch | 1,200 | `a7a560a76105` | 10.09 s | 95 / 0 / 0 | 2 / 0 | 0 / 124,539 |
+| Draft | 0 | `623cd33b0be0` | 8.75 s | 119 / 1 / 1 | 5 / 0 | 0 / 139,959 |
+| Draft | 1,200 | `2f690fa4e4c2` | 8.90 s | 120 / 1 / 1 | 5 / 0 | 0 / 208,203 |
+
+The checkpoint budget is 128 reads including ranges and HEADs. GET
+excludes ranges. Counts include concurrent maintenance. No checkpoint
+issued a POST or DELETE. All four trials used local failure domains.
 
 **2026-12-27, worker upgrade rehearsal.** The [offline installer](../../../crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
 used two commits in a disposable Git repository and a temporary Ed25519

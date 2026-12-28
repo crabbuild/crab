@@ -701,7 +701,8 @@ recorded workload evidence.
 The same rule bundle includes the [managed billing alerts](../../../docs/billing.md#monitor-the-billing-ledger)
 and [Crab Agent warnings](../../operations.md#monitor-crab-agent).
 To test alert evaluation, render this chart with the example team values in
-the `billing-test` namespace under release name `billing`. Enable the
+the `billing-test` namespace under release name `billing`. For a local render,
+set `config.storageUrl` to `s3://example-bucket/agent-alert-test`. Enable the
 `PodMonitor` and `PrometheusRule` as above and leave `runbookUrl` empty.
 Save the rendered `PrometheusRule.spec` as `billing.rules.yaml` beside copies of
 `qualification/{billing,registry,agent}-alerts.test.yaml` in your evidence directory.
