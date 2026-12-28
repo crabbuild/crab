@@ -157,9 +157,10 @@ Point-read delta traversal uses an explicit bounded stack rather than recursivel
 polling child futures. Physical base selection, alternate-representation search,
 depth limits, each encoded CRC and every reconstructed Git hash remain checked.
 
-Batch scheduling is lazy and its concurrency is the minimum of origin,
-blocking-decode, object-flight, logical-object, storage-request, fetched-byte,
-and inflated-byte limits. Batched object reads fetch selected entries and their
+Batch scheduling is lazy. A batch reads as many ranges at once as the origin,
+object-flight, logical-object, storage-request, fetched-byte and inflated-byte
+limits all allow. The number of processors does not limit it, because these reads
+wait for the origin and decoding has its own permits. Batched object reads fetch selected entries and their
 delta dependencies together, then retain verified bases in the bounded object
 cache so later history waves do not repeat the same locator and range reads.
 Archive traversal produces one entry at a time; its pending tree work is bounded

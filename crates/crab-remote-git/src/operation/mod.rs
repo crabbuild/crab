@@ -1743,7 +1743,6 @@ fn batch_concurrency(
 ) -> usize {
     [
         runtime.max_origin_concurrency,
-        runtime.max_decode_concurrency,
         runtime.max_object_flights,
         bounded_usize(operation.max_logical_objects),
         bounded_usize(operation.max_storage_requests),
