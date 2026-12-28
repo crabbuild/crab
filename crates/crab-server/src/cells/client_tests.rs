@@ -68,6 +68,7 @@ fn fixture(replies: Vec<IngressResponse>) -> (CellClient, Arc<Script>) {
             generation: "one".into(),
         }),
         recent: Arc::default(),
+        registry_reads: Arc::default(),
         sent: Arc::default(),
     };
     (client, script)
@@ -166,6 +167,37 @@ async fn a_catalog_reader_that_times_out_in_queue_sends_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_busy_registry_does_not_block_other_registries_or_send_expired_reads() {
+    let (client, script) = fixture(vec![
+        reply(StatusCode::OK, None),
+        reply(StatusCode::OK, None),
+    ]);
+    let target = Address::PackageRegistry(Uuid::from_u128(1));
+    let held = client.registry_reads.queue(target).unwrap().lock().await;
+    let read = |address| {
+        client.call(
+            address,
+            crate::cells::package_registry::GetRegistry::ID,
+            Delivery::Once,
+            (),
+            None,
+            REQUEST_BUDGET,
+        )
+    };
+    read(Address::PackageRegistry(Uuid::from_u128(2)))
+        .await
+        .unwrap();
+    // Registries sharing the low byte must also time out without dispatch.
+    let collision = Address::PackageRegistry(Uuid::from_u128(257));
+    assert!(matches!(read(collision).await, Err(Error::Runtime { .. })));
+    assert!(matches!(read(target).await, Err(Error::Runtime { .. })));
+    assert_eq!(script.bodies.lock().unwrap().len(), 1);
+    drop(held);
+    read(target).await.unwrap();
+    assert_eq!(script.bodies.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cell_refusal_delays_one_identical_retry() {
     for mutation in [false, true] {
         let (client, script) = fixture(vec![refused(), reply(StatusCode::OK, None)]);
@@ -185,6 +217,23 @@ async fn a_cell_refusal_delays_one_identical_retry() {
         assert_eq!(start.elapsed(), Duration::from_secs(1));
         assert_eq!(*script.bodies.lock().unwrap(), [request.clone(), request]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn registry_overload_counts_only_dispatched_retries() {
+    let (client, _) = fixture(vec![refused(), reply(StatusCode::OK, None)]);
+    client
+        .send(
+            Address::PackageRegistryCatalog,
+            Bytes::new(),
+            false,
+            false,
+            1,
+            REQUEST_BUDGET,
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.registry_retries(), 1);
 }
 
 #[tokio::test(start_paused = true)]

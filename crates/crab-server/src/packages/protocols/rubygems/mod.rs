@@ -467,8 +467,7 @@ async fn resolve_gem(
         )
         .await?
         .output;
-    gem.filter(|gem| !gem.version.yanked)
-        .ok_or_else(|| ProtocolError::not_found("gem not found"))
+    gem.ok_or_else(|| ProtocolError::not_found("gem not found"))
 }
 
 fn text(message: String) -> Response {

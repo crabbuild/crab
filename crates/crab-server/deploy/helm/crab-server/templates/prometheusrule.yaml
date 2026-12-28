@@ -9,9 +9,9 @@
 {{- end }}
 {{- $namespace := .Release.Namespace }}
 {{- $podPattern := printf "%s-.+" (include "crab-server.fullname" .) }}
-{{- $billingSelector := printf "namespace=%q,crab_release=%q" $namespace .Release.Name }}
-{{- $billingFresh := printf "(time() - crab_server_billing_sample_timestamp_seconds{%s} < 120)" $billingSelector }}
-{{- $billingEnabled := printf "max by (namespace) (crab_server_billing_enabled{%s})" $billingSelector }}
+{{- $releaseSelector := printf "namespace=%q,crab_release=%q" $namespace .Release.Name }}
+{{- $billingFresh := printf "(time() - crab_server_billing_sample_timestamp_seconds{%s} < 120)" $releaseSelector }}
+{{- $billingEnabled := printf "max by (namespace) (crab_server_billing_enabled{%s})" $releaseSelector }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -102,6 +102,62 @@ spec:
             {{- with .Values.metrics.prometheusRule.runbookUrl }}
             runbook_url: {{ . | quote }}
             {{- end }}
+    - name: crab-server.registries
+      rules:
+        - alert: CrabRegistryOverloaded
+          expr: >-
+            sum(increase(crab_registry_responses_total{ {{ $releaseSelector }},status=~"429|503|other_5xx"}[5m]))
+            / clamp_min(sum(increase(crab_registry_responses_total{ {{ $releaseSelector }}}[5m])), 100) > 0.01
+          for: 5m
+          labels:
+            release: {{ .Release.Name | quote }}
+            severity: warning
+          annotations:
+            summary: Registry requests are failing
+            description: Check admission waits and provider latency before increasing traffic.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabRegistryQueueing
+          expr: >-
+            histogram_quantile(0.95, sum by (le) (rate(crab_registry_admission_wait_seconds_bucket{ {{ $releaseSelector }}}[5m]))) > 0.25
+            and sum(increase(crab_registry_admission_wait_seconds_count{ {{ $releaseSelector }}}[5m])) >= 100
+          for: 5m
+          labels:
+            release: {{ .Release.Name | quote }}
+            severity: warning
+          annotations:
+            summary: Registry admission waits are high
+            description: The five-minute p95 wait exceeded 250 ms under sustained traffic.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabRegistryRetrying
+          expr: >-
+            sum(increase(crab_registry_cell_retries_total{ {{ $releaseSelector }}}[5m])) > 10
+          for: 5m
+          labels:
+            release: {{ .Release.Name | quote }}
+            severity: warning
+          annotations:
+            summary: Registry metadata retries are elevated
+            description: Inspect Cell overload and owner handoff events before replaying writes.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
+        - alert: CrabRegistryRetentionFailed
+          expr: >-
+            sum(increase(crab_registry_retention_failures_total{ {{ $releaseSelector }}}[15m])) > 0
+          for: 1m
+          labels:
+            release: {{ .Release.Name | quote }}
+            severity: warning
+          annotations:
+            summary: Registry retention failed
+            description: Inspect the sweep error and confirm the next claim succeeds.
+            {{- with .Values.metrics.prometheusRule.runbookUrl }}
+            runbook_url: {{ . | quote }}
+            {{- end }}
     - name: crab-server.billing
       rules:
       {{- $ages := list
@@ -112,7 +168,7 @@ spec:
           (dict "alert" "CrabBillingInvoiceOperationUnresolved" "metric" "unresolved_invoice_age_seconds" "threshold" 3600 "hold" "5m" "severity" "critical" "summary" "A Crab Stripe invoice operation is unresolved" "description" "A period has been awaiting an issued Stripe invoice for more than an hour since its first Stripe mutation.") }}
       {{- range $ages }}
         - alert: {{ .alert }}
-          expr: max by (namespace) (crab_server_billing_{{ .metric }}{ {{- $billingSelector -}} } and {{ $billingFresh }}) > {{ .threshold }}
+          expr: max by (namespace) (crab_server_billing_{{ .metric }}{ {{- $releaseSelector -}} } and {{ $billingFresh }}) > {{ .threshold }}
           for: {{ .hold }}
           labels:
             severity: {{ .severity }}
@@ -125,7 +181,7 @@ spec:
             {{- end }}
       {{- end }}
         - alert: CrabBillingInvoiceMismatch
-          expr: sum by (namespace) (increase(crab_server_billing_invoice_mismatches_total{ {{- $billingSelector -}} }[15m])) > 0
+          expr: sum by (namespace) (increase(crab_server_billing_invoice_mismatches_total{ {{- $releaseSelector -}} }[15m])) > 0
           for: 2m
           labels:
             severity: critical
@@ -137,7 +193,7 @@ spec:
             runbook_url: {{ . | quote }}
             {{- end }}
         - alert: CrabBillingStorageCaptureFailing
-          expr: sum by (namespace, source) (increase(crab_server_billing_storage_capture_failures_total{ {{- $billingSelector -}} }[15m])) > 3
+          expr: sum by (namespace, source) (increase(crab_server_billing_storage_capture_failures_total{ {{- $releaseSelector -}} }[15m])) > 3
           for: 5m
           labels:
             severity: warning
@@ -149,7 +205,7 @@ spec:
             runbook_url: {{ . | quote }}
             {{- end }}
         - alert: CrabBillingLedgerSampleExpired
-          expr: (time() - (max by (namespace) (crab_server_billing_sample_timestamp_seconds{ {{- $billingSelector -}} }) or (0 * {{ $billingEnabled }})) > 120) and {{ $billingEnabled }} > 0
+          expr: (time() - (max by (namespace) (crab_server_billing_sample_timestamp_seconds{ {{- $releaseSelector -}} }) or (0 * {{ $billingEnabled }})) > 120) and {{ $billingEnabled }} > 0
           for: 5m
           labels:
             severity: critical

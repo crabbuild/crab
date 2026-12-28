@@ -20,8 +20,15 @@ use crate::{
 #[path = "retention_tests.rs"]
 pub(super) mod tests;
 
-/// Registries created before retention rules existed lack this table.
+/// Add missing retention state to existing registries at first open.
 pub(super) const TABLE_SQL: &str = "
+CREATE TABLE IF NOT EXISTS pkg_restores (
+    package TEXT NOT NULL,
+    version TEXT NOT NULL,
+    restored_at_ms INTEGER NOT NULL CHECK (restored_at_ms >= 0),
+    PRIMARY KEY (package, version)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS registry_retention (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     delete_after_days INTEGER NOT NULL CHECK (delete_after_days BETWEEN 0 AND 3650),
@@ -329,12 +336,15 @@ fn candidates(
                  SELECT package, version, created_at_ms, yanked, {release} AS release,
                         EXISTS (SELECT 1 FROM pkg_tags t
                                 WHERE t.package = v.package AND t.version = v.version)
-                            AS tagged
+                        OR EXISTS (SELECT 1 FROM pkg_restores p
+                                   WHERE p.package = v.package AND p.version = v.version
+                                     AND p.restored_at_ms > ?)
+                            AS protected
                  FROM pkg_versions v
                  WHERE deleted_at_ms IS NULL
              ),
              releases AS (
-                 SELECT package, release, MIN(yanked) AS yanked, MAX(tagged) AS tagged,
+                 SELECT package, release, MIN(yanked) AS yanked, MAX(protected) AS protected,
                         MIN(created_at_ms) AS first_ms, MAX(created_at_ms) AS last_ms
                  FROM builds
                  GROUP BY package, release
@@ -352,11 +362,14 @@ fn candidates(
                      WHERE a.package = b.package AND a.version = b.version)
              FROM ranked r
              JOIN builds b ON b.package = r.package AND b.release = r.release
-             WHERE r.position > ? AND r.last_ms <= ? AND r.tagged = 0
+             WHERE r.position > ? AND r.last_ms <= ? AND r.protected = 0
              ORDER BY r.first_ms ASC, r.package ASC, r.release ASC, b.version ASC
              LIMIT ?"
         ),
         &[
+            // One sweep interval lets an owner pin a restored version even
+            // when a retention command was already queued at restore time.
+            SqlValue::Integer(now.saturating_sub(DAY_MS) as i64),
             SqlValue::Integer(policy.keep_latest.into()),
             SqlValue::Integer(cutoff as i64),
             SqlValue::Integer(limit as i64),

@@ -394,6 +394,10 @@ impl Read for GetRegistryRoute {
 pub(crate) struct ListOwnerRegistriesInput {
     pub owner: String,
     pub after_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
     pub limit: usize,
 }
 
@@ -415,28 +419,35 @@ impl Read for ListOwnerRegistries {
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         let limit = input.limit.clamp(1, 100);
         let fetch = limit + 1;
-        let rows = match &input.after_slug {
-            Some(after) => context.query(
-                "SELECT owner, slug, registry_id, ecosystem, state, created_at_ms, updated_at_ms
-                 FROM package_registry_routes
-                 WHERE owner = ? AND state = 'active' AND slug > ?
-                 ORDER BY slug ASC
-                 LIMIT ?",
-                &[
-                    SqlValue::Text(input.owner),
-                    SqlValue::Text(after.clone()),
-                    SqlValue::Integer(fetch as i64),
-                ],
-            )?,
-            None => context.query(
+        // Slugs contain only lowercase ASCII, digits, hyphens and underscores.
+        // A binary range keeps '_' literal and lets both indexes seek directly.
+        let upper = format!("{}~", input.prefix);
+        let (operator, lower) = match input.after_slug {
+            Some(after) if after >= input.prefix => (">", after),
+            _ => (">=", input.prefix),
+        };
+        let mut params = vec![
+            SqlValue::Text(input.owner),
+            SqlValue::Text(lower),
+            SqlValue::Text(upper),
+        ];
+        let filter = if let Some(ecosystem) = input.ecosystem {
+            params.push(SqlValue::Text(ecosystem));
+            "AND ecosystem = ?"
+        } else {
+            ""
+        };
+        params.push(SqlValue::Integer(fetch as i64));
+        let rows = context.query(
+            &format!(
                 "SELECT owner, slug, registry_id, ecosystem, state, created_at_ms, updated_at_ms
                  FROM package_registry_routes
                  WHERE owner = ? AND state = 'active'
-                 ORDER BY slug ASC
-                 LIMIT ?",
-                &[SqlValue::Text(input.owner), SqlValue::Integer(fetch as i64)],
-            )?,
-        };
+                   AND slug {operator} ? AND slug < ? {filter}
+                 ORDER BY slug LIMIT ?"
+            ),
+            &params,
+        )?;
         let mut items = Vec::with_capacity(rows.rows.len().min(limit));
         let mut has_more = false;
         for (idx, row) in rows.rows.into_iter().enumerate() {
@@ -587,6 +598,16 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
                 "package registry catalog identity disagrees with expected schema",
             ));
         }
+    }
+    let ecosystem_index = context.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'package_registry_routes_by_ecosystem'",
+        &[],
+    )?;
+    if ecosystem_index.rows.is_empty() {
+        context.install_schema(
+            "CREATE INDEX IF NOT EXISTS package_registry_routes_by_ecosystem
+ON package_registry_routes(owner, state, ecosystem, slug);",
+        )?;
     }
     let retention_table = context.query(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'package_registry_retention'",

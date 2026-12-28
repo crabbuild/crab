@@ -38,7 +38,7 @@ export function OrganizationPage({
   const [notice, setNotice] = useState("");
   return (
     <Result state={own} timingLabel="Organization">
-      {({ organization, role, actor, can_create }) => {
+      {({ organization, role, actor, can_create, package_registries }) => {
         const owner = role === "owner";
         const organizationId = organization.id;
         const endpoint = `/api/organizations/${organizationId}`;
@@ -60,7 +60,9 @@ export function OrganizationPage({
         const tabs = [
           { key: "overview", label: "Overview", Icon: HomeIcon, href: "" },
           { key: "repositories", label: "Repositories", Icon: RepoIcon },
-          { key: "packages", label: "Packages", Icon: PackageIcon },
+          ...(package_registries
+            ? [{ key: "packages", label: "Packages", Icon: PackageIcon }]
+            : []),
           {
             key: "projects",
             label: "Projects",
@@ -106,6 +108,7 @@ export function OrganizationPage({
               )}
               {tab === "overview" ? (
                 <OrganizationOverview
+                  packagesEnabled={package_registries}
                   organization={organization}
                   role={role}
                   csrf={csrf}
@@ -125,8 +128,13 @@ export function OrganizationPage({
                   url={url}
                   csrf={csrf}
                 />
+              ) : tab === "packages" && !package_registries ? (
+                <p role="status">
+                  Package registries are unavailable on this server.
+                </p>
               ) : tab === "packages" ? (
                 <OrganizationPackages
+                  key={JSON.stringify([organization.id, actor, role])}
                   organization={organization}
                   owner={owner}
                   url={url}

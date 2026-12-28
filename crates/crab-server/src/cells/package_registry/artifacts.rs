@@ -14,21 +14,6 @@ use crate::{
     packages::ECOSYSTEM_RUBYGEMS,
 };
 
-/// Registries created before indexes paged through versions in publication
-/// order, downloads looked files up by name alone, and joins read a version's
-/// state without its row, lack these indexes. Each key comparison in WITHOUT
-/// ROWID `pkg_versions` reads a row that spills past its page in full.
-pub(super) const INDEXES_SQL: &str = "
-CREATE INDEX IF NOT EXISTS pkg_assets_by_filename
-ON pkg_assets(filename);
-
-CREATE INDEX IF NOT EXISTS pkg_versions_by_publication
-ON pkg_versions(package, created_at_ms, version);
-
-CREATE INDEX IF NOT EXISTS pkg_versions_state
-ON pkg_versions(package, version, deleted_at_ms, updated_at_ms);
-";
-
 pub(super) const UPGRADE_PKG_TABLES_SQL: &str = "
 CREATE TABLE IF NOT EXISTS pkg_versions (
     package TEXT NOT NULL,
@@ -252,6 +237,7 @@ impl Mutation for PublishPackageAsset {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let meta = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         if input.package.is_empty()
             || input.version.is_empty()
             || input.filename.is_empty()
@@ -308,6 +294,32 @@ impl Mutation for PublishPackageAsset {
                     return Ok(MutationResult::Rejected(
                         PublishPackageOutcome::VersionExists,
                     ));
+                }
+                // A client can lose the reply after commit. Replaying a file
+                // must not move a tag back from a later release or duplicate audit events.
+                let existing_asset = context.query(
+                    "SELECT digest, size FROM pkg_assets
+                     WHERE package = ? AND version = ? AND filename = ?",
+                    &[
+                        SqlValue::Text(input.package.clone()),
+                        SqlValue::Text(input.version.clone()),
+                        SqlValue::Text(input.filename.clone()),
+                    ],
+                )?;
+                if let Some(row) = existing_asset.rows.first() {
+                    if req_text(&row[0])? != input.digest || req_u64(&row[1])? != input.size {
+                        return Ok(MutationResult::Rejected(
+                            PublishPackageOutcome::AssetConflict,
+                        ));
+                    }
+                    let blob = load_blob(context, &input.digest)?
+                        .ok_or(Error::Invalid("published package blob is missing"))?;
+                    return Ok(MutationResult::Success(PublishPackageOutcome::Published {
+                        publication_id: ver.publication_id,
+                        created_version: false,
+                        created_asset: false,
+                        discard_staged_blob: blob.locator_id != input.locator_id,
+                    }));
                 }
                 // Merge newly supplied metadata if the existing multi-asset version had empty fields.
                 let merged_summary = if ver.summary.is_empty() {
@@ -391,45 +403,25 @@ impl Mutation for PublishPackageAsset {
             now,
         )?;
 
-        let existing_asset = context.query(
-            "SELECT digest, size FROM pkg_assets WHERE package = ? AND version = ? AND filename = ?",
+        context.query(
+            "INSERT INTO pkg_assets(
+                package, version, filename, digest, sha1, sha512_sri, md5,
+                media_type, size, asset_metadata_json, created_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
-                SqlValue::Text(input.package.clone()),
-                SqlValue::Text(input.version.clone()),
-                SqlValue::Text(input.filename.clone()),
+                SqlValue::Text(asset.package),
+                SqlValue::Text(asset.version),
+                SqlValue::Text(asset.filename),
+                SqlValue::Text(asset.digest),
+                opt_sql_text(asset.sha1),
+                opt_sql_text(asset.sha512_sri),
+                opt_sql_text(asset.md5),
+                SqlValue::Text(asset.media_type),
+                SqlValue::Integer(asset.size as i64),
+                opt_sql_text(asset.asset_metadata_json),
+                SqlValue::Integer(asset.created_at_ms as i64),
             ],
         )?;
-        let created_asset = if let Some(row) = existing_asset.rows.first() {
-            let prev_digest = req_text(&row[0])?;
-            let prev_size = req_u64(&row[1])?;
-            if prev_digest != input.digest || prev_size != input.size {
-                return Ok(MutationResult::Rejected(
-                    PublishPackageOutcome::AssetConflict,
-                ));
-            }
-            false
-        } else {
-            context.query(
-                "INSERT INTO pkg_assets(
-                    package, version, filename, digest, sha1, sha512_sri, md5,
-                    media_type, size, asset_metadata_json, created_at_ms
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    SqlValue::Text(asset.package),
-                    SqlValue::Text(asset.version),
-                    SqlValue::Text(asset.filename),
-                    SqlValue::Text(asset.digest),
-                    opt_sql_text(asset.sha1),
-                    opt_sql_text(asset.sha512_sri),
-                    opt_sql_text(asset.md5),
-                    SqlValue::Text(asset.media_type),
-                    SqlValue::Integer(asset.size as i64),
-                    opt_sql_text(asset.asset_metadata_json),
-                    SqlValue::Integer(asset.created_at_ms as i64),
-                ],
-            )?;
-            true
-        };
 
         for tag in input.tags {
             if !tag.is_empty() {
@@ -461,7 +453,7 @@ impl Mutation for PublishPackageAsset {
         Ok(MutationResult::Success(PublishPackageOutcome::Published {
             publication_id,
             created_version,
-            created_asset,
+            created_asset: true,
             discard_staged_blob: blob.locator_id != input.locator_id,
         }))
     }
@@ -506,6 +498,7 @@ impl Mutation for SetPackageTag {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(ver) = load_version(context, &input.package, &input.target_version)? else {
             return Ok(MutationResult::Rejected(
                 SetPackageTagOutcome::TargetNotFound,
@@ -587,6 +580,7 @@ impl Mutation for DeletePackageTag {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let rows = context.query(
             "SELECT version FROM pkg_tags WHERE package = ? AND tag = ?",
             &[
@@ -664,6 +658,7 @@ impl Mutation for SetPackageYank {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(SetPackageYankOutcome::NotFound));
         };
@@ -739,6 +734,7 @@ impl Mutation for SoftDeletePackageVersion {
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         let _ = require_active_metadata(context)?;
+        super::tokens::require_writer(context, &input.actor)?;
         let Some(existing) = load_version(context, &input.package, &input.version)? else {
             return Ok(MutationResult::Success(false));
         };
@@ -783,6 +779,10 @@ pub(super) fn tombstone_version(
             ],
         )?;
     }
+    context.query(
+        "DELETE FROM pkg_restores WHERE package = ? AND version = ?",
+        &coordinate,
+    )?;
     context.query(
         "DELETE FROM pkg_tags WHERE package = ? AND version = ?",
         &coordinate,
@@ -862,6 +862,15 @@ impl Mutation for RestorePackageVersion {
                 SqlValue::Text(input.version.clone()),
             ],
         )?;
+        context.query(
+            "INSERT INTO pkg_restores(package, version, restored_at_ms) VALUES (?, ?, ?)
+             ON CONFLICT(package,version) DO UPDATE SET restored_at_ms=excluded.restored_at_ms",
+            &[
+                SqlValue::Text(input.package.clone()),
+                SqlValue::Text(input.version.clone()),
+                SqlValue::Integer(now as i64),
+            ],
+        )?;
         record_event(
             context,
             "package.version_restored",
@@ -880,24 +889,12 @@ impl Mutation for RestorePackageVersion {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ListPackageSummariesInput {
-    /// Only packages whose name or display name contains this text, ignoring
-    /// ASCII case.
-    pub name_contains: String,
-    /// How many matching packages, in name order, come before the page.
-    pub skip: u64,
-    /// The most packages the page lists, at most [`PAGE_ROWS`].
-    pub limit: usize,
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PackageSummaryPage {
     pub packages: Vec<PackageSummary>,
-    /// Every matching package, on this page or not.
-    pub total: u64,
+    /// Every match for offset clients. Cursor pages omit the count.
+    pub total: Option<u64>,
     /// Whether matches follow this page.
     pub more: bool,
 }
@@ -909,7 +906,7 @@ pub(crate) struct ListPackageSummaries;
 impl Read for ListPackageSummaries {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 47;
-    type Input = ListPackageSummariesInput;
+    type Input = super::ListSummariesInput;
     type Output = PackageSummaryPage;
 
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
@@ -918,35 +915,17 @@ impl Read for ListPackageSummaries {
             Some(metadata) if !metadata.retired => {}
             _ => return Ok(page),
         }
-        let needle = SqlValue::Text(input.name_contains.to_ascii_lowercase());
-        let matching = "FROM pkg_versions
-                        WHERE deleted_at_ms IS NULL
-                          AND (instr(lower(package), ?) > 0 OR instr(lower(display_name), ?) > 0)";
-        let total = context.query(
-            &format!("SELECT COUNT(DISTINCT package) {matching}"),
-            &[needle.clone(), needle.clone()],
-        )?;
-        page.total = match total.rows.first() {
-            Some(row) => req_u64(&row[0])?,
-            None => 0,
-        };
-        let names = context.query(
-            &format!("SELECT DISTINCT package {matching} ORDER BY package LIMIT ? OFFSET ?"),
-            &[
-                needle.clone(),
-                needle,
-                SqlValue::Integer(input.limit.clamp(1, PAGE_ROWS) as i64),
-                SqlValue::Integer(i64::try_from(input.skip).unwrap_or(i64::MAX)),
-            ],
-        )?;
+        let found = super::summary_names(context, &input, super::Catalog::Packages)?;
+        page.total = found.total;
         let context: &Transaction<'_> = context;
         page.packages = fill_page(
-            names
-                .rows
+            found
+                .names
                 .iter()
-                .map(|row| package_summary(context, &req_text(&row[0])?)),
+                .take(input.limit.clamp(1, PAGE_ROWS))
+                .map(|name| package_summary(context, name)),
         )?;
-        page.more = input.skip.saturating_add(page.packages.len() as u64) < page.total;
+        page.more = found.names.len() > page.packages.len();
         Ok(page)
     }
 }
@@ -1320,6 +1299,11 @@ impl Read for ResolvePackageAsset {
         let Some(version) = load_version(context, &asset.package, &asset.version)? else {
             return Ok(None);
         };
+        // RubyGems withdraws the file itself. Browser and protocol downloads
+        // must agree, while other ecosystems still allow pinned yanked files.
+        if metadata.ecosystem == ECOSYSTEM_RUBYGEMS && version.yanked {
+            return Ok(None);
+        }
         let Some(blob) = load_blob(context, &asset.digest)? else {
             return Ok(None);
         };

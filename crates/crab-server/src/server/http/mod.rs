@@ -68,10 +68,29 @@ pub(crate) fn router(server: Arc<Server>) -> Router {
         return application.with_state(server);
     }
     // Native package protocols own their auth challenges and upload limits.
-    application
-        .merge(crate::packages::oci::router(Arc::clone(&server)))
-        .merge(crate::packages::protocols::router(Arc::clone(&server)))
-        .with_state(server)
+    let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    let protocols = crate::packages::oci::router(server.clone())
+        .merge(crate::packages::protocols::router(server.clone()))
+        .route_layer(middleware::from_fn_with_state(
+            (slots, server.clone()),
+            admit_protocol,
+        ));
+    application.merge(protocols).with_state(server)
+}
+
+// Bound waiters before their first catalog lookup, including authentication
+// and upload bodies. Streaming reads keep their separate bulk permits.
+async fn admit_protocol(
+    State((slots, server)): State<(Arc<tokio::sync::Semaphore>, Arc<Server>)>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let response = match slots.try_acquire() {
+        Ok(_slot) => next.run(request).await,
+        Err(_) => api::read_admission::busy(),
+    };
+    server.metrics.registry_response(response.status());
+    response
 }
 
 #[cfg(test)]

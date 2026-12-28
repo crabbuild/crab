@@ -1,0 +1,59 @@
+rule_files:
+  - billing.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: sustained registry failures and queueing are scoped to the release
+    input_series:
+      - series: 'crab_registry_responses_total{namespace="billing-test",crab_release="billing",status="429"}'
+        values: '0+5x15'
+      - series: 'crab_registry_responses_total{namespace="billing-test",crab_release="billing",status="other"}'
+        values: '0+95x15'
+      - series: 'crab_registry_cell_retries_total{namespace="billing-test",crab_release="billing"}'
+        values: '0+5x15'
+      - series: 'crab_registry_retention_failures_total{namespace="billing-test",crab_release="billing"}'
+        values: '0+1x15'
+      - series: 'crab_registry_admission_wait_seconds_count{namespace="billing-test",crab_release="billing"}'
+        values: '0+100x15'
+      - series: 'crab_registry_admission_wait_seconds_bucket{namespace="billing-test",crab_release="billing",le="0.25"}'
+        values: '0+50x15'
+      - series: 'crab_registry_admission_wait_seconds_bucket{namespace="billing-test",crab_release="billing",le="1"}'
+        values: '0+100x15'
+      - series: 'crab_registry_admission_wait_seconds_bucket{namespace="billing-test",crab_release="billing",le="+Inf"}'
+        values: '0+100x15'
+    alert_rule_test:
+      - alertname: CrabRegistryOverloaded
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {release: billing, severity: warning}
+            exp_annotations:
+              summary: Registry requests are failing
+              description: Check admission waits and provider latency before increasing traffic.
+      - alertname: CrabRegistryQueueing
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {release: billing, severity: warning}
+            exp_annotations:
+              summary: Registry admission waits are high
+              description: The five-minute p95 wait exceeded 250 ms under sustained traffic.
+      - alertname: CrabRegistryRetrying
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {release: billing, severity: warning}
+            exp_annotations:
+              summary: Registry metadata retries are elevated
+              description: Inspect Cell overload and owner handoff events before replaying writes.
+      - alertname: CrabRegistryRetentionFailed
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {release: billing, severity: warning}
+            exp_annotations:
+              summary: Registry retention failed
+              description: Inspect the sweep error and confirm the next claim succeeds.
+  - name: failures on another release do not page this one
+    input_series:
+      - series: 'crab_registry_retention_failures_total{namespace="billing-test",crab_release="billing-canary"}'
+        values: '0+10x15'
+    alert_rule_test:
+      - alertname: CrabRegistryRetentionFailed
+        eval_time: 12m
+        exp_alerts: []

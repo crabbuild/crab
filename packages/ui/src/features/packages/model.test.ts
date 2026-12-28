@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildEcosystemSnippets,
   buildInstallCommand,
@@ -6,7 +6,8 @@ import {
   ecosystemEndpointDisplay,
   ecosystemInfo,
   isHelmChart,
-  loadRegistries,
+  mutatePackage,
+  registryPageUrl,
   normalizeDockerInstruction,
   packagesHref,
   parsePackagesRouteState,
@@ -158,9 +159,27 @@ describe("packages helpers", () => {
       version: "1.0.0",
     });
     expect(pypi.tabs[0].blocks[0].code).toBe(
-      "pip install --index-url http://crab:<CRAB_PKG_TOKEN>@localhost:8788/pkg/acme/wheels/pypi/simple/ acme-sdk==1.0.0",
+      "pip install --index-url http://crab:$CRAB_PKG_TOKEN@localhost:8788/pkg/acme/wheels/pypi/simple/ acme-sdk==1.0.0",
     );
   });
+
+  it.each(["pypi", "rubygems"])(
+    "omits credentials from public %s install URLs",
+    (ecosystem) => {
+      const { tabs } = buildEcosystemSnippets({
+        ecosystem,
+        host: "crab.example",
+        owner: "acme",
+        registrySlug: "open",
+        visibility: "public",
+      });
+      const code =
+        ecosystem === "pypi" ? tabs[0].blocks[0].code : tabs[1].blocks[1].code;
+      expect(code).toContain(
+        `https://crab.example/pkg/acme/open/${ecosystem}/`,
+      );
+    },
+  );
 
   it("configures the Cargo credential provider private registries need", () => {
     const cargo = buildEcosystemSnippets({
@@ -216,8 +235,8 @@ describe("packages helpers", () => {
         packageName: "Acme.Sdk",
       }).tabs[0].blocks[0].code;
     expect([add("localhost:8788"), add("crab.example")]).toEqual([
-      "dotnet nuget add source http://localhost:8788/pkg/acme/nupkgs/nuget/v3/index.json --name crab-nupkgs --username crab --password <CRAB_PKG_TOKEN> --store-password-in-clear-text --allow-insecure-connections",
-      "dotnet nuget add source https://crab.example/pkg/acme/nupkgs/nuget/v3/index.json --name crab-nupkgs --username crab --password <CRAB_PKG_TOKEN> --store-password-in-clear-text",
+      "dotnet nuget add source http://localhost:8788/pkg/acme/nupkgs/nuget/v3/index.json --name crab-nupkgs --username crab --password $CRAB_PKG_TOKEN --store-password-in-clear-text --allow-insecure-connections",
+      "dotnet nuget add source https://crab.example/pkg/acme/nupkgs/nuget/v3/index.json --name crab-nupkgs --username crab --password $CRAB_PKG_TOKEN --store-password-in-clear-text",
     ]);
   });
 
@@ -396,35 +415,88 @@ describe("packages helpers", () => {
   });
 });
 
-describe("loadRegistries", () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("follows next_slug until every registry page is read", async () => {
-    const pages = [
-      {
-        items: [],
-        next_slug: "beta",
-        registries: [{ slug: "alpha" }, { slug: "beta" }],
-      },
-      { items: [], next_slug: null, registries: [{ slug: "gamma" }] },
-    ];
-    const fetchMock = vi.fn(
-      async (_url: string) => new Response(JSON.stringify(pages.shift())),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const { data } = await loadRegistries(
-      "/api/owners/acme/package-registries?limit=100",
-      new AbortController().signal,
-    );
+describe("registry pages", () => {
+  it("keeps the ecosystem and prefix when following the server cursor", () => {
+    const root = "/api/owners/acme/package-registries";
     expect([
-      data.registries.map((registry) => registry.slug),
-      fetchMock.mock.calls.map(([url]) => url),
+      registryPageUrl(root),
+      registryPageUrl(root, "npm", "app_", "app_web"),
     ]).toEqual([
-      ["alpha", "beta", "gamma"],
-      [
-        "/api/owners/acme/package-registries?limit=100",
-        "/api/owners/acme/package-registries?limit=100&after=beta",
-      ],
+      root + "?limit=12&include_usage=false",
+      root +
+        "?limit=12&include_usage=false&ecosystem=npm&prefix=app_&after=app_web",
     ]);
+  });
+});
+
+describe("registry setup and recovery", () => {
+  const coordinates = {
+    host: "localhost.example",
+    owner: "acme",
+    registrySlug: "builds",
+    ecosystem: "generic",
+    packageName: "tool #1",
+    version: "1.0+test",
+    filename: "build $(date).bin",
+  };
+
+  it("quotes the selected asset and references a token only for authenticated downloads", () => {
+    const url =
+      '"https://localhost.example/pkg/acme/builds/generic/tool%20%231/1.0%2Btest/build%20%24(date).bin"';
+    expect(buildInstallCommand(coordinates)).toBe(
+      `curl -fsS -H "Authorization: Bearer $CRAB_PKG_TOKEN" -O ${url}`,
+    );
+    expect(
+      buildEcosystemSnippets({ ...coordinates, visibility: "public" }).tabs[0]
+        .blocks[0].code,
+    ).toBe(`curl -fsS -O ${url}`);
+    expect(
+      buildInstallCommand({ ...coordinates, filename: undefined }),
+    ).toBeNull();
+  });
+
+  it("configures an unscoped npm package without redirecting other packages", () => {
+    const { tabs } = buildEcosystemSnippets({
+      ...coordinates,
+      ecosystem: "npm",
+      packageName: "tool",
+    });
+    expect(tabs[0].blocks[0].code).toBe(
+      "//localhost.example/pkg/acme/builds/npm/:_authToken=${CRAB_PKG_TOKEN}",
+    );
+    expect(tabs[0].blocks[1].code).toContain(
+      "npm install tool@1.0+test --registry=https://localhost.example/pkg/acme/builds/npm/",
+    );
+  });
+
+  it("links directly to the recovery window", () => {
+    const url = new URL(
+      packagesHref(acmeOrg, { registry: "builds", view: "deleted" }),
+      "https://crab.build",
+    );
+    expect(parsePackagesRouteState(url)).toMatchObject({
+      registry: "builds",
+      view: "deleted",
+    });
+  });
+
+  it("distinguishes a sign-in page from a mutation acknowledgment", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response("<html>Sign in</html>"))
+        .mockResolvedValueOnce(new Response(null, { status: 204 })),
+    );
+    try {
+      await expect(mutatePackage("csrf", "/test", "POST")).rejects.toThrow(
+        "did not confirm",
+      );
+      await expect(
+        mutatePackage("csrf", "/test", "DELETE"),
+      ).resolves.toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

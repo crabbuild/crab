@@ -43,6 +43,13 @@ pub(super) async fn acquire_dataset(server: &Server) -> Result<Admission, TryAcq
     queued(server, QueuedRead::Dataset).await
 }
 
+pub(crate) async fn acquire_registry(server: &Server) -> Result<Admission, TryAcquireError> {
+    let start = std::time::Instant::now();
+    let result = acquire_query(server).await;
+    server.metrics.registry_wait(start.elapsed());
+    result
+}
+
 pub(crate) async fn acquire_query(server: &Server) -> Result<Admission, TryAcquireError> {
     queued(server, QueuedRead::Bulk).await
 }
@@ -93,7 +100,7 @@ pub(crate) fn acquire_metadata(server: &Server) -> Result<Admission, TryAcquireE
     reserve(server, false)
 }
 
-pub(super) fn busy() -> Response {
+pub(crate) fn busy() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, "1")],

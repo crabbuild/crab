@@ -159,6 +159,7 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
             result = sweep(&server) => delay = result.unwrap_or_else(|error| {
+                server.metrics.registry_retention_failure();
                 tracing::warn!(%error, "package retention sweep will be retried");
                 POLL
             }),
@@ -199,6 +200,7 @@ pub(crate) async fn sweep(server: &Server) -> Result<Duration, PackageError> {
     }
     for registry_id in claimed {
         if let Err(error) = apply_due(server, registry_id).await {
+            server.metrics.registry_retention_failure();
             tracing::warn!(%registry_id, %error, "package retention was not applied");
         }
     }
