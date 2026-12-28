@@ -1451,8 +1451,9 @@ for a required workflow in a Linux guest.
    Even a formatting change to a file included in the digest changes
    the profile. Replaying the original submission then returns 409.
    Both peers must use the same workspace rules. The changes for targeted
-   edits and [paged reviews](docs/repository-apis.md#load-the-complete-review)
-   each changed the digest. Before crossing either change,
+   edits, [paged reviews](docs/repository-apis.md#load-the-complete-review)
+   and [workspace path paging](docs/repository-apis.md#inspect-workspace-paths)
+   each changed the digest. Before crossing any of these changes,
    [drain the pilot](#drain-the-agent-pilot) and retire existing Ask and
    Develop sessions on the old build.
 2. Repeat the [waiting conversation](#restore-a-waiting-develop-conversation)

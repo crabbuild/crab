@@ -1208,6 +1208,29 @@ uses a separate signed catalog, a single dedicated slot and a new guest for
 each command. The [guest test](../../../crates/crab-server/tests/qualify_agent_guest.py)
 reproduces failure and reconstruction on runsc.
 
+**2026-12-28, workspace path paging.** At `e480cef7e`, the
+[Develop listing](../../../crates/crab-server/docs/repository-apis.md#inspect-workspace-paths)
+uses the private observation sequence as a cursor. The raw Git boundary
+stays in the journal. One call returns up to 64 paths in an 8 KiB array.
+The [workspace tests](../../../crates/crab-server/src/api/agents/workspace_tests.rs)
+cover escaped names, non-UTF-8 boundaries and cursor scope.
+
+The [embedded browser trial](../../../packages/ui/scripts/smoke-agent.mjs)
+ran with a local repository and loopback provider on macOS arm64.
+All 64 names in the first Git page were filtered. After a reload and
+clarification, a fresh Pi process continued without receiving those names.
+Three additions and one deletion invalidated the previous cursor. The
+new listing returned all 67 eligible paths in order. Chromium showed
+the final three paths and nine tool attempts after reload. Main stayed
+unchanged. No command guest or publication was needed.
+
+Two trials used 1,409 and 1,427 storage requests, including 947 and 965
+full GETs respectively, 97 range reads, 221 HEADs and 80 PUTs each.
+Response bodies totaled 657,144 and 664,238 bytes. The [test](../../../crates/crab-server/src/api/agents/tests.rs)
+caps the whole browser trial at 4,096 requests and 16 MiB. The new tool
+schema changes the execution profile. [Drain prior sessions](../../../crates/crab-server/CELLAR.md#restore-develop-on-a-different-build)
+before replacing the old peers.
+
 **2026-12-27, targeted edits.** The [gateway](../../../crates/crab-server/src/api/agents/gateway.rs)
 accepts an optional literal `find` in each `edit_files` operation. Crab
 requires a unique match in the private read for that path, version and

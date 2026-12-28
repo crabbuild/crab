@@ -67,6 +67,12 @@ it to the session. **Queued for a worker** means the session has saved
 the turn. You can choose **Stop** in either state. Stopping ends access
 to the conversation, including earlier turns.
 
+In Develop, expand a directory in **Tool activity** to see the paths Crab
+returned at that workspace revision. **More available** means the agent
+can request another page, even if this one has no eligible paths.
+Opening a saved page does not use a tool attempt. After edits, the agent
+must restart the listing to see the new revision.
+
 On a phone, open **Conversations** to check other sessions. Press Escape,
 close the list or select the current session to keep your unsent draft
 and return to the same view. Opening **All conversations** or a different

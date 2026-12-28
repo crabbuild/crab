@@ -690,6 +690,26 @@ Crab keeps the original file-command and draft submission IDs. A confirmed
 draft rejection releases the publication hold so the author can delete the
 conversation. Neither deletion nor recovery rewrites the published branch.
 
+### Inspect workspace paths
+
+In Develop, Pi can call `list_files` with a repository-relative directory
+or `""` for the root. Each call counts as one tool attempt. Crab seeks
+through up to 64 Git blobs plus one lookahead without reading file bodies,
+then merges private additions and deletions in path order. Each `files`
+array contains at most 64 paths and fits in 8 KiB encoded.
+
+When a result has `next`, Pi can pass that number as `cursor` for the same
+directory and workspace revision. A page can be empty and still have
+more entries. The private receipt holds the raw seek path, including when
+the last entry was filtered. A boundary over 4 KiB stops the listing with
+`listing_limit`. An unknown cursor, another directory or a changed workspace
+returns `stale_listing`. Restart by omitting the cursor.
+
+The author's `file_list` event shows the directory, workspace revision,
+returned paths and `truncated` flag. Expanding it in **Tool activity**
+reads the saved page without another request. A path listing cannot verify
+content or provide an edit version. Pi must use `read_workspace` for that.
+
 ### Load the complete review
 
 Each response includes `file_count` for the entire review and a sorted
