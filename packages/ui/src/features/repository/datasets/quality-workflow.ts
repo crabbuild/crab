@@ -56,6 +56,14 @@ export function workflow(
   if (bytes.length > 6000)
     throw new Error("This contract is too large for an inline check.");
   const encoded = btoa(String.fromCharCode(...bytes));
+  const script =
+    "python3 -I - '" +
+    encoded +
+    "' <<'CRAB_DATASET_CHECK'\n" +
+    checker.trimEnd() +
+    "\nCRAB_DATASET_CHECK\n";
+  if (new TextEncoder().encode(script).length > 16 * 1024)
+    throw new Error("This contract is too large for an inline check.");
   return [
     "name: Dataset quality",
     "on:",
@@ -72,12 +80,10 @@ export function workflow(
     "      - uses: actions/checkout@v4",
     "      - name: Check pinned split contract",
     "        run: |",
-    "          python3 -I - '" + encoded + "' <<'CRAB_DATASET_CHECK'",
-    ...checker
+    ...script
       .trimEnd()
       .split("\n")
       .map((line) => (line ? "          " + line : "")),
-    "          CRAB_DATASET_CHECK",
     "",
   ].join("\n");
 }

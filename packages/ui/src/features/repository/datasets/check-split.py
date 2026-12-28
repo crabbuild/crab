@@ -31,7 +31,19 @@ def labels(features):
         dtype = feature.get("dtype")
         if isinstance(dtype, dict) and "class_label" in dtype:
             names = dtype["class_label"]["names"]
-            result[feature["name"]] = [names[str(i)] for i in range(len(names))]
+            if isinstance(names, dict):
+                ordered = [None] * len(names)
+                for key, name in names.items():
+                    require(type(key) in (int, str) and str(key).isascii()
+                            and str(key).removeprefix("+").isdigit(), "Invalid class ID")
+                    index = int(key)
+                    require(index < len(names) and ordered[index] is None
+                            and isinstance(name, str), "Invalid class mapping")
+                    ordered[index] = name
+                names = ordered
+            require(isinstance(names, list) and all(isinstance(n, str) for n in names),
+                    "Invalid class names")
+            result[feature["name"]] = names
     return result
 
 

@@ -96,6 +96,28 @@ it("flags mixed types and empty fields regardless of the missing limit", () => {
 });
 
 const baseline = qualityReport(data, "repo", 0);
+
+it("reads list and mapped class names in ID order and rejects ambiguous IDs", () => {
+  const script = `
+import runpy
+labels = runpy.run_path("src/features/repository/datasets/check-split.py")["labels"]
+def read(names):
+    return labels([{"name": "x", "dtype": {"class_label": {"names": names}}}])
+for names in [["cat", "dog"], {1: "dog", 0: "cat"}, {"1": "dog", "0": "cat"}]:
+    assert read(names) == {"x": ["cat", "dog"]}
+for invalid in [{0: "cat", "0": "dog"}, {"1": "dog"}, {True: "cat"}, "cat"]:
+    try:
+        read(invalid)
+    except SystemExit:
+        continue
+    raise AssertionError(invalid)
+`;
+  const result = spawnSync("python3", ["-I", "-c", script], {
+    encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+});
+
 it("rejects class ID remapping even when every observed value stays the same", () => {
   const typed = (names: string[]) =>
     qualityReport(
