@@ -44,7 +44,7 @@ index misses are definitive. Physical placement never assigns catalog ordinals
 or authorizes ref visibility; ordinary unindexed snapshots retain their existing
 pack-index inspection path until background readiness is published.
 
-## Reuse pack windows
+## Reuse pack windows and entries
 
 Physical pack reads retain 4-KiB windows in the shared runtime. Serial delta
 dependencies, neighbouring entries and batches inside one embedded pack reuse
@@ -58,9 +58,9 @@ hashes still apply. Cached bytes are raw input, not an object or visibility
 proof. Corrupt entry bytes discard the windows and fail the current read
 without retrying origin.
 
-Windows take an eighth of the object-cache byte budget, so the resident
-envelope and callers' memory sizing are unchanged. An object cache without
-entries or under 32 KiB retains none and reads exactly.
+Windows and entries take an eighth of the object-cache byte budget, so the
+resident envelope and callers' memory sizing are unchanged. An object cache
+without entries or under 32 KiB retains none and reads exactly.
 
 Every origin read up to
 a quarter of the window capacity retains its complete windows; one larger entry
@@ -84,10 +84,19 @@ Multi-entry batches fetch their planned range exactly on a
 miss. A read is served from cache only when every window it touches is
 present.
 
+Fetches of one repository send much of the same recent history. Its small
+entries lie apart in their packs, so the ranges that hold them read many times
+as much. The runtime therefore also retains each entry that a response pack
+read, and the next response leaves it out of its ranges. A batch over the bound
+of an origin read retains no entries and looks none up, because one large clone
+would displace what small fetches share. A retained entry passes the same CRC,
+header and delta base checks as one from the origin and costs the caller the same
+bytes.
+
 Retained partial windows and joined multi-window hits are copies under
 their own reservations, so no window pins a larger read buffer; windows are
-evicted on allocation pressure. Inline packs and source ranges spanning
-multiple members keep their existing paths.
+evicted on allocation pressure. The same holds for entries. Inline packs and
+source ranges spanning multiple members keep their existing paths.
 
 Account opening I/O separately and
 publish read-ahead bytes alongside request savings; fewer requests do not imply

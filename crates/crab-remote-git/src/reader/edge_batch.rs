@@ -25,7 +25,7 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<Vec<GitObject>> {
-        let plan = self.plan_packed_ranges(requested, locators)?;
+        let plan = self.plan_packed_ranges(requested, locators, &HashMap::new())?;
         let cancel = cancellation.child_token();
         let _cancel_on_exit = cancel.clone().drop_guard();
         let from_origin = async {

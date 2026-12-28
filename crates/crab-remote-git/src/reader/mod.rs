@@ -176,7 +176,8 @@ pub struct RemoteGitObjectMetadata {
     pub size: u64,
 }
 
-type PackedEntryKey = (MerkleHash, u64);
+/// A pack and the offset of an entry in it.
+pub(crate) type PackedEntryKey = (MerkleHash, u64);
 
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteGitPackedEntry {
@@ -1561,13 +1562,29 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
-        let plan = self.plan_packed_ranges(requested, locators)?;
+        // Fetches of one repository send much of the same recent history. Its entries are
+        // small and lie apart, so the ranges that hold them read many times as much.
+        let cached = self.runtime.cached_pack_entries(&self.identity, locators);
+        let is_retained = cached.is_some();
+        let cached = cached.unwrap_or_default();
+        let plan = self.plan_packed_ranges(requested, locators, &cached)?;
         // An entry keeps the whole range that it was read with.
         let bytes = plan.ranges.iter().map(|range| range.end - range.start);
         let room = self.runtime.packed_room.take(bytes.sum(), cancellation);
         let room = room.await?;
-        let entries = self
+        let mut entries = self
             .read_packed_ranges_at_origin(&plan, concurrency, budget, cancellation)
+            .await?;
+        if is_retained {
+            // Packs that are in memory anyway need no second copy.
+            let read = entries.iter().filter(|entry| {
+                let source = self.pack_source(&entry.pack_id);
+                source.is_none_or(|source| source.pack.is_none())
+            });
+            let read = read.map(|entry| ((entry.pack_id, entry.pack_offset), &entry.bytes));
+            self.runtime.cache_pack_entries(&self.identity, read);
+        }
+        self.parse_cached_entries(&mut entries, cached, &plan, budget, cancellation)
             .await?;
         // Pack generation already requests physical order. Keep a contiguous
         // verified range intact, but restore caller order after concurrent reads.
@@ -1597,10 +1614,45 @@ impl RemoteGitReader {
         Ok((entries, room))
     }
 
+    /// Add `cached` entries of a part to those that it read.
+    async fn parse_cached_entries(
+        &self,
+        entries: &mut Vec<RemoteGitPackedEntry>,
+        cached: HashMap<PackedEntryKey, Bytes>,
+        plan: &PackedRangePlan,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        if cached.is_empty() {
+            return Ok(());
+        }
+        let bytes = cached.values().map(|bytes| bytes.len() as u64).sum();
+        let admission = budget.read_admission(cancellation.clone());
+        admission.bytes(bytes).await.map_err(|source| {
+            Error::Storage(crab_storage::StorageError::ReadRejected { source })
+        })?;
+        entries.reserve(cached.len());
+        for (key, bytes) in cached {
+            let (oid, locator) = plan.selected.get(&key).ok_or(Error::InternalInvariant {
+                invariant: "a cached entry belongs to the part that asked for it",
+            })?;
+            let parsed = self
+                .parse_packed_entry(*oid, locator, bytes, &plan.selected, budget, cancellation)
+                .await;
+            if matches!(parsed, Err(Error::PackedEntryCrcMismatch { .. })) {
+                self.runtime.discard_pack_bytes().await;
+            }
+            entries.push(parsed?);
+        }
+        Ok(())
+    }
+
+    /// Plan the ranges that hold the requested entries, except for `cached` ones.
     fn plan_packed_ranges(
         &self,
         requested: &[gix_hash::ObjectId],
         locators: &[GitObjectLocator],
+        cached: &HashMap<PackedEntryKey, Bytes>,
     ) -> Result<PackedRangePlan> {
         if requested.len() != locators.len() {
             return Err(Error::Corrupt {
@@ -1623,18 +1675,18 @@ impl RemoteGitReader {
                 locator.location.entry_len,
                 self.limits.max_packed_entry_bytes,
             )?;
+            let key = (locator.pack_id, locator.location.pack_offset);
             if selected
-                .insert(
-                    (locator.pack_id, locator.location.pack_offset),
-                    (oid, locator),
-                )
+                .insert(key, (oid, locator))
                 .is_some_and(|(previous, _)| previous != oid)
             {
                 return Err(Error::Corrupt {
                     stage: CorruptionStage::Locator,
                 });
             }
-            ready.push((oid, locator));
+            if !cached.contains_key(&key) {
+                ready.push((oid, locator));
+            }
         }
         Ok(PackedRangePlan {
             ranges: self.coalesce_reader_ranges(ready)?,
@@ -1659,7 +1711,7 @@ impl RemoteGitReader {
                     .parse_packed_range(range, bytes, &plan.selected, budget, cancellation)
                     .await;
                 if matches!(parsed, Err(Error::PackedEntryCrcMismatch { .. })) {
-                    self.runtime.discard_pack_windows().await;
+                    self.runtime.discard_pack_bytes().await;
                 }
                 parsed
             })
@@ -1703,83 +1755,95 @@ impl RemoteGitReader {
             let end = usize::try_from(relative_end).map_err(|_| Error::Corrupt {
                 stage: CorruptionStage::PackEntry,
             })?;
-            let entry_bytes = bytes.get(start..end).ok_or(Error::Corrupt {
-                stage: CorruptionStage::PackEntry,
-            })?;
-            if gix_features::hash::crc32(entry_bytes) != entry.locator.location.crc32 {
-                return Err(Error::PackedEntryCrcMismatch { oid: entry.oid });
-            }
-            let parsed = gix_pack::data::Entry::from_bytes(
-                entry_bytes,
-                entry.locator.location.pack_offset,
-                20,
-            )
-            .map_err(|source| Error::PackEntry {
-                oid: entry.oid,
-                source,
-            })?;
-            let maximum = if parsed.header.as_kind().is_some() {
-                self.limits
-                    .max_inflated_entry_bytes
-                    .min(self.limits.max_object_bytes)
-            } else {
-                self.limits.max_inflated_entry_bytes
-            };
-            check_limit(
-                "inflated pack entry bytes",
-                parsed.decompressed_size,
-                maximum,
-            )?;
-            let header_size = parsed.header_size();
-            if header_size >= entry_bytes.len() {
+            if end > bytes.len() {
                 return Err(Error::Corrupt {
                     stage: CorruptionStage::PackEntry,
                 });
             }
-            let local_base = match parsed.header {
-                Header::OfsDelta { base_distance } => {
-                    let base_offset = Header::verified_base_pack_offset(
-                        entry.locator.location.pack_offset,
-                        base_distance,
-                    )
+            let bytes = bytes.slice(start..end);
+            let parsed = self
+                .parse_packed_entry(
+                    entry.oid,
+                    &entry.locator,
+                    bytes,
+                    selected,
+                    budget,
+                    cancellation,
+                )
+                .await?;
+            entries.push(parsed);
+        }
+        Ok(entries)
+    }
+
+    /// Check the stored bytes of one entry, and locate its base in the same pack.
+    async fn parse_packed_entry(
+        &self,
+        oid: gix_hash::ObjectId,
+        locator: &GitObjectLocator,
+        bytes: Bytes,
+        selected: &HashMap<PackedEntryKey, (gix_hash::ObjectId, GitObjectLocator)>,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteGitPackedEntry> {
+        let (pack_id, pack_offset) = (locator.pack_id, locator.location.pack_offset);
+        if gix_features::hash::crc32(&bytes) != locator.location.crc32 {
+            return Err(Error::PackedEntryCrcMismatch { oid });
+        }
+        let parsed = gix_pack::data::Entry::from_bytes(&bytes, pack_offset, 20)
+            .map_err(|source| Error::PackEntry { oid, source })?;
+        let maximum = if parsed.header.as_kind().is_some() {
+            self.limits
+                .max_inflated_entry_bytes
+                .min(self.limits.max_object_bytes)
+        } else {
+            self.limits.max_inflated_entry_bytes
+        };
+        check_limit(
+            "inflated pack entry bytes",
+            parsed.decompressed_size,
+            maximum,
+        )?;
+        let header_size = parsed.header_size();
+        if header_size >= bytes.len() {
+            return Err(Error::Corrupt {
+                stage: CorruptionStage::PackEntry,
+            });
+        }
+        let local_base = match parsed.header {
+            Header::OfsDelta { base_distance } => {
+                let base_offset = Header::verified_base_pack_offset(pack_offset, base_distance)
                     .ok_or(Error::Corrupt {
                         stage: CorruptionStage::Delta,
                     })?;
-                    // Selected authenticated locations need no index reload.
-                    match selected.get(&(entry.locator.pack_id, base_offset)) {
-                        Some(base) => Some(*base),
-                        None => {
-                            self.local_delta_base(
-                                entry.locator.pack_id,
-                                entry.locator.location.pack_offset,
-                                parsed.header,
-                                budget,
-                                cancellation,
-                            )
+                // Selected authenticated locations need no index reload.
+                match selected.get(&(pack_id, base_offset)) {
+                    Some(base) => Some(*base),
+                    None => {
+                        let header = parsed.header;
+                        self.local_delta_base(pack_id, pack_offset, header, budget, cancellation)
                             .await?
-                        }
                     }
                 }
-                Header::RefDelta { .. } => None,
-                Header::Commit | Header::Tree | Header::Blob | Header::Tag => None,
-            };
-            let base_oid = local_base.map(|(oid, _)| oid).or(match parsed.header {
-                Header::RefDelta { base_id } => Some(base_id),
-                _ => None,
-            });
-            entries.push(RemoteGitPackedEntry {
-                pack_id: entry.locator.pack_id,
-                base_locator: local_base.map(|(_, locator)| locator),
-                oid: entry.oid,
-                pack_offset: entry.locator.location.pack_offset,
-                header: parsed.header,
-                decompressed_size: parsed.decompressed_size,
-                header_size,
-                base_oid,
-                bytes: bytes.slice(start..end),
-            });
-        }
-        Ok(entries)
+            }
+            Header::RefDelta { .. } => None,
+            Header::Commit | Header::Tree | Header::Blob | Header::Tag => None,
+        };
+        let base_oid = local_base.map(|(oid, _)| oid).or(match parsed.header {
+            Header::RefDelta { base_id } => Some(base_id),
+            _ => None,
+        });
+        Ok(RemoteGitPackedEntry {
+            pack_id,
+            base_locator: local_base.map(|(_, locator)| locator),
+            oid,
+            pack_offset,
+            header: parsed.header,
+            decompressed_size: parsed.decompressed_size,
+            header_size,
+            base_oid,
+            bytes,
+        })
     }
 
     pub(crate) async fn materialize_packed_entries(
@@ -2006,7 +2070,7 @@ impl RemoteGitReader {
                     .iter()
                     .map(|(_, locator)| *locator)
                     .collect::<Vec<_>>();
-                let plan = self.plan_packed_ranges(&oids, &locators)?;
+                let plan = self.plan_packed_ranges(&oids, &locators, &HashMap::new())?;
                 let fetched = if let Some(attempt) = edge.as_deref_mut() {
                     let Some(fetched) = self
                         .read_packed_ranges_with_edge(
@@ -2817,7 +2881,7 @@ impl RemoteGitReader {
         if gix_features::hash::crc32(bytes) != locator.location.crc32 {
             // Reject this read without retrying origin. A later request must
             // not inherit a speculative window containing corrupt entry bytes.
-            self.runtime.discard_pack_windows().await;
+            self.runtime.discard_pack_bytes().await;
             return Err(Error::PackedEntryCrcMismatch { oid });
         }
         Ok(())

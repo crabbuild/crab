@@ -43,8 +43,9 @@ this crate opens no stored manifest or ref journal.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
 - Preserve operation work budgets and cancellation through object lookup/decode, including cache hits; individual request limits do not bound aggregate work.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
-- Views of one placement share cached pack indexes and raw pack windows, because
-  the pack ID alone determines them. Key decoded objects, misses and generated
+- Views of one placement share cached pack indexes and raw pack windows and
+  entries, because the pack ID alone determines them. Check an entry from the cache
+  like one from the origin. Key decoded objects, misses and generated
   packs by the view's snapshot digest. A shared object would hide that a view's
   own inventory lacks it.
   Source: `crates/crab-remote-git/src/runtime/mod.rs`.

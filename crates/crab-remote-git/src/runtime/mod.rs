@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crab_metadata::git_object_locator::GitObjectLocator;
 use crab_xet::hash::MerkleHash;
 use gix_hash::ObjectId;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
@@ -17,7 +18,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use crate::budget::BudgetUsage;
 use crate::cache::BoundedLru;
 use crate::objects::RawTreeEntry;
-use crate::reader::{GitObject, PackIndex, PackedEntry};
+use crate::reader::{GitObject, PackIndex, PackedEntry, PackedEntryKey};
 use crate::{
     AnnotatedTag, Blame, CacheAccess, CacheOutcome, Commit, Error, GeneratedPack,
     GeneratedPackCacheKey, GitPath, MetricKind, NoopMetrics, RemoteGitMetrics, RepositoryIdentity,
@@ -27,9 +28,11 @@ use crate::{
 pub(crate) const PACK_WINDOW_BYTES: u64 = 4 * 1024;
 // Handing work on fewer bytes to another thread takes longer than the work. Larger
 // work must yield the async executor.
-const INLINE_BYTES: u64 = 64 * 1024;
-// Raw pack windows take this fraction of the object-cache byte budget.
+pub(crate) const INLINE_BYTES: u64 = 64 * 1024;
+// Raw pack windows and entries take this fraction of the object-cache byte budget.
 const PACK_WINDOW_SHARE: usize = 8;
+// Memory that a cached entry needs beside its bytes. Many entries have fewer.
+const PACK_ENTRY_OVERHEAD: usize = 256;
 
 /// Process-wide bounds for remote Git caches and execution admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +49,7 @@ pub struct RuntimeOptions {
     pub max_object_cache_entries: usize,
     /// Maximum Git-object payload bytes retained in memory.
     ///
-    /// An eighth holds raw 4-KiB pack windows; verified objects use the rest.
+    /// An eighth holds raw 4-KiB pack windows and entries; verified objects use the rest.
     pub max_object_cache_bytes: usize,
     /// Maximum verified pack indexes retained in memory.
     pub max_pack_index_cache_entries: usize,
@@ -168,6 +171,13 @@ pub(crate) struct ObjectCacheKey {
 pub(crate) struct PackIndexCacheKey {
     identity: RepositoryIdentity,
     pack_id: MerkleHash,
+}
+
+/// Raw bytes of a pack, named by their offset.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PackBytes {
+    Window(u64),
+    Entry(u64),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -296,7 +306,7 @@ pub(crate) struct CachedBlame {
 /// async tasks and CPU workers alike without awaiting another owner.
 struct DisposableCaches {
     object_cache: std::sync::Mutex<BoundedLru<ObjectCacheKey, Arc<GitObject>>>,
-    pack_windows: std::sync::Mutex<BoundedLru<(PackIndexCacheKey, u64), bytes::Bytes>>,
+    pack_bytes: std::sync::Mutex<BoundedLru<(PackIndexCacheKey, PackBytes), bytes::Bytes>>,
     pack_index_cache: std::sync::Mutex<BoundedLru<PackIndexCacheKey, Arc<PackIndex>>>,
     parsed_cache: std::sync::Mutex<BoundedLru<ObjectCacheKey, ParsedObject>>,
     blame_cache: std::sync::Mutex<BoundedLru<BlameCacheKey, BlameCacheValue>>,
@@ -306,7 +316,7 @@ impl crate::resident::Reclaim for DisposableCaches {
     fn reclaim(&self) -> usize {
         // Active caller/worker owners survive eviction and remain charged.
         lock(&self.object_cache).clear()
-            + lock(&self.pack_windows).clear()
+            + lock(&self.pack_bytes).clear()
             + lock(&self.pack_index_cache).clear()
             + lock(&self.parsed_cache).clear()
             + lock(&self.blame_cache).clear()
@@ -449,7 +459,10 @@ impl RemoteGitRuntime {
                 options.max_object_cache_entries,
                 options.max_object_cache_bytes - pack_window_bytes,
             )),
-            pack_windows: std::sync::Mutex::new(BoundedLru::new(windows, pack_window_bytes)),
+            pack_bytes: std::sync::Mutex::new(BoundedLru::new(
+                options.max_object_cache_entries,
+                pack_window_bytes,
+            )),
             pack_index_cache: std::sync::Mutex::new(BoundedLru::new(
                 options.max_pack_index_cache_entries,
                 options.max_pack_index_cache_bytes,
@@ -715,9 +728,9 @@ impl RemoteGitRuntime {
         lock(&self.caches.object_cache).remove(key);
     }
 
-    /// Integration tests count or gate origin reads per object, which windows
-    /// retained from earlier reads would serve. No production caller turns
-    /// windows off.
+    /// Integration tests count or gate origin reads per object, which windows and
+    /// entries retained from earlier reads would serve. No production caller turns
+    /// them off.
     #[doc(hidden)]
     pub fn disable_pack_windows(&self) {
         self.pack_windows_enabled.store(false, Ordering::Relaxed);
@@ -745,10 +758,10 @@ impl RemoteGitRuntime {
         let key = PackIndexCacheKey::new(identity, pack_id);
         let first = start / PACK_WINDOW_BYTES * PACK_WINDOW_BYTES;
         let windows = {
-            let mut cache = lock(&self.caches.pack_windows);
+            let mut cache = lock(&self.caches.pack_bytes);
             (first..end)
                 .step_by(PACK_WINDOW_BYTES as usize)
-                .map(|offset| cache.get(&(key.clone(), offset)))
+                .map(|offset| cache.get(&(key.clone(), PackBytes::Window(offset))))
                 .collect::<Option<Vec<_>>>()?
         };
         let relative = usize::try_from(start - first).ok()?..usize::try_from(end - first).ok()?;
@@ -814,17 +827,71 @@ impl RemoteGitRuntime {
             offset = window_end;
         }
         let key = PackIndexCacheKey::new(identity, pack_id);
-        let mut cache = lock(&self.caches.pack_windows);
+        let mut cache = lock(&self.caches.pack_bytes);
         for (offset, window) in windows {
             let length = window.len();
-            cache.insert((key.clone(), offset), window, length);
+            cache.insert((key.clone(), PackBytes::Window(offset)), window, length);
         }
     }
 
-    pub(crate) async fn discard_pack_windows(&self) {
-        // All windows are disposable. Clear them together so no cached bytes
-        // from a corrupt pack survive a later independent retry.
-        lock(&self.caches.pack_windows).clear();
+    fn copy_pack_bytes(&self, bytes: &[u8]) -> Result<bytes::Bytes> {
+        let reservation = self.resident.try_reserve(bytes.len())?;
+        reservation.bind(bytes::Bytes::copy_from_slice(bytes))
+    }
+
+    /// Return the entries at `locators` that earlier batches read.
+    ///
+    /// `None` if the batch is too large to retain, because it would displace the
+    /// entries that fetches share.
+    pub(crate) fn cached_pack_entries(
+        &self,
+        identity: &RepositoryIdentity,
+        locators: &[GitObjectLocator],
+    ) -> Option<HashMap<PackedEntryKey, bytes::Bytes>> {
+        let bytes = locators.iter().fold(0_u64, |bytes, locator| {
+            let entry = locator.location.entry_len;
+            bytes.saturating_add(entry.saturating_add(PACK_ENTRY_OVERHEAD as u64))
+        });
+        if !self.pack_windows_enabled() || bytes > self.pack_window_retention() {
+            return None;
+        }
+        let mut cache = lock(&self.caches.pack_bytes);
+        let entries = locators.iter().filter_map(|locator| {
+            let (pack_id, offset) = (locator.pack_id, locator.location.pack_offset);
+            let key = PackIndexCacheKey::new(identity, pack_id);
+            let bytes = cache.get(&(key, PackBytes::Entry(offset)))?;
+            // Read an entry again if a locator gives it another length.
+            let is_whole = bytes.len() as u64 == locator.location.entry_len;
+            is_whole.then_some(((pack_id, offset), bytes))
+        });
+        Some(entries.collect())
+    }
+
+    /// Retain entries of one batch, without the bytes that its ranges read between them.
+    pub(crate) fn cache_pack_entries<'a>(
+        &self,
+        identity: &RepositoryIdentity,
+        entries: impl Iterator<Item = (PackedEntryKey, &'a bytes::Bytes)>,
+    ) {
+        let mut copies = Vec::new();
+        for ((pack_id, offset), bytes) in entries {
+            let Ok(bytes) = self.copy_pack_bytes(bytes) else {
+                break;
+            };
+            let key = PackIndexCacheKey::new(identity, pack_id);
+            copies.push(((key, PackBytes::Entry(offset)), bytes));
+        }
+        let mut cache = lock(&self.caches.pack_bytes);
+        for (key, bytes) in copies {
+            let length = bytes.len() + PACK_ENTRY_OVERHEAD;
+            cache.insert(key, bytes, length);
+        }
+    }
+
+    pub(crate) async fn discard_pack_bytes(&self) {
+        // All windows and entries are disposable. Clear them together so no cached
+        // bytes from a corrupt pack survive a later independent retry.
+        lock(&self.caches.pack_bytes).clear();
     }
 
     pub(crate) async fn exact_miss_is_cached(&self, key: &ObjectCacheKey) -> bool {
