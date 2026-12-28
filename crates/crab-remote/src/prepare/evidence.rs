@@ -295,6 +295,14 @@ impl Source<'_> {
 
     /// Learn older tips of a ref that reaches some of `oids`, if there are more.
     fn recall(&mut self, name: &str, oids: &BTreeSet<ObjectId>) -> Result<bool> {
+        // Those of the first push need no read until a checkpoint has them.
+        if let Some(history) = &self.history
+            && let Some(start) = history.start(&self.proof)
+        {
+            history.learn(Arc::make_mut(&mut self.proof), start)?;
+            self.history = None;
+            return Ok(true);
+        }
         if self.missed_recalls == MISSED_RECALLS {
             return Ok(false);
         }

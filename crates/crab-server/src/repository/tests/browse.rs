@@ -190,6 +190,7 @@ async fn projected_attribution_survives_force_push_rewind_with_retained_graph_re
             server.cancellation.clone(),
             crate::repository::maintenance::Pass::BackgroundMaintenance,
             None,
+            None,
             Some(crate::repository::maintenance::ProjectionContext {
                 repository_id: repo.id,
                 client: server.cells.as_ref().map(|router| (**router).clone()),
@@ -314,6 +315,7 @@ async fn push_projects_only_the_path_state_layer_it_appended() {
             Arc::clone(&server.maintenance_admission),
             server.cancellation.clone(),
             crate::repository::maintenance::Pass::BackgroundMaintenance,
+            None,
             None,
             Some(crate::repository::maintenance::ProjectionContext {
                 repository_id: repo.id,

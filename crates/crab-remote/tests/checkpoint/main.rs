@@ -110,7 +110,12 @@ async fn maintenance_folds_fewer_publications_once_they_take_enough_bytes() {
     let maintain = async |due_bytes| {
         let cancel = CancellationToken::new();
         crab_remote::checkpoint::maintain_capsule_repository_observed(
-            &layout, 32, due_bytes, LIMIT, &cancel, None,
+            &layout,
+            32,
+            due_bytes,
+            LIMIT,
+            &cancel,
+            Default::default(),
         )
         .await
         .unwrap()

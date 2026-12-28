@@ -87,6 +87,7 @@ async fn checkpoint_heads(
         ],
         CatalogInput::New(PointerCatalog::new()),
         None,
+        true,
         cache.as_ref(),
         u64::MAX,
     )

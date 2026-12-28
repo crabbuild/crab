@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
@@ -317,6 +318,7 @@ async fn builds_indexes(host: &Host, repo: &Repository, layout: StoreLayout<Stor
         Arc::new(tokio::sync::Semaphore::new(1)),
         server.cancellation.clone(),
         maintenance::Pass::BackgroundMaintenance,
+        None,
         None,
         Some(maintenance::ProjectionContext {
             repository_id: repo.id,
@@ -1228,6 +1230,36 @@ async fn last_leaf(repo: &Repository, branch: &str) -> u64 {
     runs.last().unwrap().size()
 }
 
+/// Replace `main` by a first commit with `files` files and `commits` small ones after it.
+fn import_history(path: &Path, files: usize, commits: usize) {
+    let commit = |stream: &mut String, second: usize| {
+        let written = format!("Crab Test <crab@example.invalid> {second} +0000");
+        let header = format!("commit refs/heads/main\ncommitter {written}\ndata 4\nstep\n");
+        stream.push_str(&header);
+    };
+    let file = |stream: &mut String, name: String| {
+        let change = format!("M 100644 inline {name}\ndata {}\n{name}\n", name.len());
+        stream.push_str(&change);
+    };
+    let mut stream = String::new();
+    commit(&mut stream, 1);
+    (0..files).for_each(|number| file(&mut stream, format!("d{}/f{number}", number / 100)));
+    for number in 0..commits {
+        commit(&mut stream, number + 2);
+        file(&mut stream, format!("changes/{number}"));
+    }
+    let mut import = std::process::Command::new("git")
+        .args(["fast-import", "--quiet", "--force"])
+        .current_dir(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    input.write_all(stream.as_bytes()).unwrap();
+    drop(input);
+    assert!(import.wait().unwrap().success());
+}
+
 /// Every ref must reach exactly the objects that Git finds from its tip.
 async fn assert_closures(host: &Host, repo: &Repository, path: &Path) {
     let server = host.server.as_ref().unwrap();
@@ -1240,6 +1272,56 @@ async fn assert_closures(host: &Host, repo: &Repository, path: &Path) {
         assert!(closures[name].iter().eq(&objects), "{name}");
     }
     assert_eq!(closures.len(), view.refs().len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branches_from_commits_inside_the_first_push_store_only_what_they_change() {
+    /// Far below the list of every object, which takes 20 bytes for each.
+    const SMALL: u64 = 12 * 1024;
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let server = host.server.as_ref().unwrap();
+    let (repo, path) = fleet.empty_repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    import_history(&path, 1_500, 600);
+    push(&path, &url(&host), ["main".to_owned()]).await;
+
+    let mut leaves = Vec::new();
+    let mut branch = async |behind: usize| {
+        let name = format!("from-{behind}");
+        let start = format!("main~{behind}");
+        let switch = ["switch", "--discard-changes", "--create", &name, &start];
+        success(&path, &switch).await;
+        commit(&path, &name).await;
+        push(&path, &url(&host), [name.clone()]).await;
+        leaves.push((
+            behind,
+            last_leaf(&repo, &format!("refs/heads/{name}")).await,
+        ));
+    };
+    for behind in [5, 100] {
+        branch(behind).await;
+    }
+    assert!(server.histories.of(&repo.identity).is_some());
+    drop(maintenance);
+    let repair = repo.schedule_maintenance(server, MaintenanceTrigger::Repair);
+    repair.await.unwrap();
+    while repo.maintenance_running().await {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The checkpoint tells the older commits from now on.
+    assert!(server.histories.of(&repo.identity).is_none());
+    for behind in [6, 101] {
+        branch(behind).await;
+    }
+    assert!(leaves.iter().all(|(_, bytes)| *bytes < SMALL), "{leaves:?}");
+    assert_closures(&host, &repo, &path).await;
+    let clone = fleet.local.path().join("clone");
+    let args = ["clone", "--mirror", &url(&host), clone.to_str().unwrap()];
+    success(&path, &args).await;
+    success(&clone, &["fsck", "--strict"]).await;
+    host.stop(ShutdownMode::Preserve).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

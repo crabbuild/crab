@@ -31,6 +31,7 @@ use views::Opened;
 
 pub(crate) mod access;
 pub(crate) mod catalog;
+pub(crate) mod history;
 pub(crate) mod views;
 pub(crate) const GIT_VIEW_LIMITS: crab_read::capsule_protocol::CapsuleReadLimits =
     crab_read::capsule_protocol::CapsuleReadLimits {
@@ -476,24 +477,22 @@ impl Repository {
         let cancel = server.cancellation.clone();
         let probes = self.browse_probes.clone();
         let push_log = Arc::clone(&self.push_log);
+        let histories = Arc::clone(&server.histories);
+        let identity = self.identity.clone();
+        let layout = self.layout.clone();
+        let admission = Arc::clone(&server.maintenance_admission);
+        let observer = crate::billing::root_transitions::observer(server, self)?;
         let is_awaited = matches!(trigger, MaintenanceTrigger::Repair);
-        let maintenance = maintenance::run(
-            self.layout.clone(),
-            Arc::clone(&server.maintenance_admission),
-            cancel.clone(),
-            maintenance::Pass::BackgroundMaintenance,
-            crate::billing::root_transitions::observer(server, self)?,
-            Some(maintenance::ProjectionContext {
-                repository_id: self.id,
-                client: server.cells().map(|router| (*router).clone()),
-                metrics: server.metrics.clone(),
-                identity: self.identity.clone(),
-                runtime: Arc::clone(&server.runtime),
-                options: server.options,
-                probes: probes.clone(),
-                push_log: (!is_awaited).then(|| Arc::clone(&push_log)),
-            }),
-        );
+        let projection = maintenance::ProjectionContext {
+            repository_id: self.id,
+            client: server.cells().map(|router| (*router).clone()),
+            metrics: server.metrics.clone(),
+            identity: identity.clone(),
+            runtime: Arc::clone(&server.runtime),
+            options: server.options,
+            probes: probes.clone(),
+            push_log: (!is_awaited).then(|| Arc::clone(&push_log)),
+        };
         *state = MaintenanceState {
             completed: None,
             wake,
@@ -510,12 +509,23 @@ impl Repository {
                 // This pass reads the origin, so the push that scheduled it must
                 // be there first. One stuck repository would block the others if
                 // it held a permit meanwhile.
+                let history = histories.recordable(&identity);
                 tokio::select! {
                     () = cancel.cancelled() => return Err(maintenance::Error::Cancelled),
                     () = push_log.flushed() => {},
                 }
-                let result = maintenance.await;
+                let result = maintenance::run(
+                    layout,
+                    admission,
+                    cancel,
+                    maintenance::Pass::BackgroundMaintenance,
+                    observer,
+                    history,
+                    Some(projection),
+                )
+                .await;
                 push_log.rebase().await;
+                histories.drop_recorded(&identity);
                 // However the build ended, readers re-probe what it left, and
                 // first-page reads waiting on it stop waiting.
                 probes.invalidate();
@@ -535,17 +545,19 @@ impl Repository {
         // A few large pushes can fill a repository, too.
         let pending = u32::try_from(view.capsule_count()?).unwrap_or(u32::MAX);
         let least = pending.min(maintenance::CAPSULE_THRESHOLD);
-        crate::repository::maintenance::run(
+        let result = crate::repository::maintenance::run(
             self.layout.clone(),
             Arc::clone(&server.maintenance_admission),
             cancellation.clone(),
             crate::repository::maintenance::Pass::ForegroundCheckpoint(least),
             crate::billing::root_transitions::observer(server, self)?,
+            server.histories.recordable(&self.identity),
             None,
         )
-        .await
-        .map(drop)
-        .map_err(Into::into)
+        .await;
+        // The log is closed, so the caller opens a view of the new checkpoint next.
+        server.histories.drop_recorded(&self.identity);
+        result.map(drop).map_err(Into::into)
     }
 
     /// Extend the upload-to-publication window under repository GC writer admission.

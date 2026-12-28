@@ -1,5 +1,6 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
+use crab_remote::checkpoint::{CheckpointError, CheckpointOutcome, Publisher};
 use crab_remote_git::{RemoteGitRuntime, RepositoryIdentity, RepositoryOptions};
 use crab_storage::{Store, StoreLayout};
 use crab_write::capsule_protocol::RootTransitionObserver;
@@ -7,6 +8,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::history::Recordable;
 use crate::{cells::repository::projection::SourceIdentity, git::receive::push_log::PushLog};
 
 pub(super) const CAPSULE_THRESHOLD: u32 = 32;
@@ -37,7 +39,7 @@ pub(crate) enum Error {
     #[error("repository checkpoint cancelled")]
     Cancelled,
     #[error("repository checkpoint failed")]
-    Checkpoint(#[source] crab_remote::checkpoint::CheckpointError),
+    Checkpoint(#[source] CheckpointError),
     #[error("repository browse indexing failed")]
     Browse(#[from] crab_remote::browse_indexes::Error),
 }
@@ -55,8 +57,8 @@ async fn publish(
     layout: &StoreLayout<Store>,
     pass: Pass,
     cancel: &CancellationToken,
-    observer: Option<&dyn RootTransitionObserver>,
-) -> Result<bool> {
+    publisher: Publisher<'_>,
+) -> Result<Option<CheckpointOutcome>> {
     let result = match pass {
         Pass::ForegroundCheckpoint(least) => {
             crab_remote::checkpoint::publish_capsule_checkpoint_observed(
@@ -64,7 +66,7 @@ async fn publish(
                 least,
                 CHECKPOINT_BYTES,
                 cancel,
-                observer,
+                publisher,
             )
             .await
             .map(|result| result.work)
@@ -76,7 +78,7 @@ async fn publish(
                 DUE_BYTES,
                 CHECKPOINT_BYTES,
                 cancel,
-                observer,
+                publisher,
             )
             .await
         }
@@ -84,17 +86,13 @@ async fn publish(
     finish_checkpoint(result, pass)
 }
 
+/// The outcome of a checkpoint, or nothing if a background pass has to come again.
 fn finish_checkpoint(
-    result: std::result::Result<
-        crab_remote::checkpoint::CheckpointOutcome,
-        crab_remote::checkpoint::CheckpointError,
-    >,
+    result: std::result::Result<CheckpointOutcome, CheckpointError>,
     pass: Pass,
-) -> Result<bool> {
-    use crab_remote::checkpoint::CheckpointError;
-
+) -> Result<Option<CheckpointOutcome>> {
     match result {
-        Ok(_) => Ok(true),
+        Ok(outcome) => Ok(Some(outcome)),
         Err(CheckpointError::Cancelled) => Err(Error::Cancelled),
         // A competing Git publication or root mutation still owns its Cell
         // reservation. A background pass can defer while foreground publishes
@@ -106,7 +104,7 @@ fn finish_checkpoint(
                     Some(crate::billing::Error::RootPublicationBusy)
                 ) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(Error::Checkpoint(error)),
     }
@@ -136,6 +134,7 @@ pub(crate) async fn run(
     parent: CancellationToken,
     pass: Pass,
     observer: Option<Box<dyn RootTransitionObserver>>,
+    history: Option<Recordable>,
     projection: Option<ProjectionContext>,
 ) -> Result<Option<SourceIdentity>> {
     let has_projection = projection.is_some();
@@ -154,11 +153,22 @@ pub(crate) async fn run(
             () = cancel.cancelled() => return Err(Error::Cancelled),
             permit = admission.acquire_owned() => permit.map_err(|_| Error::Cancelled)?,
         };
-        let can_project = publish(&layout, pass, &cancel, observer.as_deref()).await?;
+        let publisher = Publisher {
+            observer: observer.as_deref(),
+            history: history.as_ref().map(Recordable::history),
+            // Nodes open checkpoints for all clients of a managed repository.
+            answers_reads: true,
+        };
+        let checkpoint = publish(&layout, pass, &cancel, publisher).await?;
+        if checkpoint.is_some_and(|checkpoint| checkpoint.published)
+            && let Some(history) = history
+        {
+            history.recorded();
+        }
         // An index names one exact state of all refs, and building it costs what the
         // whole repository holds. Leave it to the pass that follows the last push.
         let projection = projection.filter(|projection| !projection.is_superseded());
-        if can_project
+        if checkpoint.is_some()
             && !cancel.is_cancelled()
             && let Some(projection) = projection
         {
@@ -283,7 +293,7 @@ mod tests {
     #[test]
     fn busy_billing_publication_defers_only_background_checkpointing() {
         let busy = || {
-            Err(crab_remote::checkpoint::CheckpointError::Write(
+            Err(CheckpointError::Write(
                 crab_write::WriteError::PublicationAuthority(Box::new(
                     crate::billing::Error::RootPublicationBusy,
                 )),
@@ -291,7 +301,7 @@ mod tests {
         };
         assert!(matches!(
             finish_checkpoint(busy(), Pass::BackgroundMaintenance),
-            Ok(false)
+            Ok(None)
         ));
         assert!(matches!(
             finish_checkpoint(busy(), Pass::ForegroundCheckpoint(1)),

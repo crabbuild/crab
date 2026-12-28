@@ -569,6 +569,7 @@ async fn checkpoint_bounds_ref_frontier_and_next_push_starts_fresh() {
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,
         None,
+        None,
     )
     .await
     .unwrap();

@@ -1711,6 +1711,7 @@ async fn publish_attempt(
         .map(|(reference, root)| (root.name.clone(), reference.clone()))
         .collect();
     options.borrow_closures = borrows;
+    options.history = server.histories.of(&entry.identity);
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
         && current
@@ -1778,12 +1779,13 @@ async fn publish_attempt(
     };
     // Prepared Crab content uploads with this capsule, before the pointers
     // that depend on it become visible.
-    let prepared = match input.content {
+    let mut prepared = match input.content {
         Some(content) => prepared
             .attach_content(content)
             .map_err(validate::map_error)?,
         None => prepared,
     };
+    let history = prepared.take_history();
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
     let events = mutation
@@ -1973,6 +1975,9 @@ async fn publish_attempt(
         // The deterministic native plan can recover a committed receipt after
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(source));
+    }
+    if let Some(history) = history {
+        server.histories.keep(&entry.identity, history);
     }
     let urgent = logged
         && (view.capsule_count()? + 1 >= LOGGED_CHECKPOINTS

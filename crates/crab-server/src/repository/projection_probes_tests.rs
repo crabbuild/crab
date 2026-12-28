@@ -332,6 +332,7 @@ async fn contended_generation_owner_cannot_prove_completed_maintenance() {
         server.cancellation.clone(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,
+        None,
         Some(crate::repository::maintenance::ProjectionContext {
             repository_id: repository.id,
             client: None,

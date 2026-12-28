@@ -900,3 +900,145 @@ fn committed_history_is_followed_one_link_at_a_time() {
     assert_eq!(earlier(&[left, right]), BTreeSet::from([old]));
     assert_eq!(earlier(&[old]), BTreeSet::new());
 }
+
+/// A branch that changes, restores and moves files, and merges other branches.
+fn long_branch(commits: usize) -> (Vec<(Kind, Vec<u8>)>, Vec<ObjectId>) {
+    let mut objects = Vec::new();
+    let mut known = HashSet::new();
+    let mut add = |kind, body: Vec<u8>| {
+        let oid = object_id(kind, &body);
+        if known.insert(oid) {
+            objects.push((kind, body));
+        }
+        oid
+    };
+    let mut branch = Vec::new();
+    let mut versions = [0; 4];
+    for number in 0..commits {
+        // Squares repeat, so files and directories return to older versions.
+        versions[number % 4] = number * number % 17;
+        let blobs = versions.map(|version| add(Kind::Blob, version.to_string().into_bytes()));
+        let inner = tree(&[("100644", b"x", blobs[0]), ("100644", b"y", blobs[1])]);
+        let inner = add(Kind::Tree, inner);
+        let outer = tree(&[("40000", b"inner", inner), ("100644", b"z", blobs[2])]);
+        let outer = add(Kind::Tree, outer);
+        let name: &[u8] = if number % 40 < 20 { b"left" } else { b"right" };
+        let root = tree(&[("100644", b"file", blobs[3]), ("40000", name, outer)]);
+        let root = add(Kind::Tree, root);
+        let mut parents = branch.last().copied().into_iter().collect::<Vec<_>>();
+        if number % 9 == 8 {
+            let own = add(Kind::Blob, format!("side {number}").into_bytes());
+            let files = add(Kind::Tree, tree(&[("100644", b"own", own)]));
+            let side = commit(files, &[branch[number - 5]], "side");
+            parents.push(add(Kind::Commit, side));
+        }
+        let body = commit(root, &parents, &number.to_string());
+        branch.push(add(Kind::Commit, body));
+    }
+    (objects, branch)
+}
+
+fn many_steps() -> GraphLimits {
+    GraphLimits {
+        max_graph_steps: 1_000_000,
+        ..graph_limits()
+    }
+}
+
+fn steps_of(incoming: &IncomingPack, tip: ObjectId, max_objects: usize) -> Vec<HistoryStep> {
+    let mut graph = ReceivedGraph::new(incoming);
+    let mut source = Visibility::default();
+    // Validation learns how each tree differs from an older one.
+    super::super::validate(
+        &mut graph,
+        &BTreeMap::new(),
+        &[update("refs/tags/tip", None, Some(tip))],
+        policy,
+        &mut source,
+        many_steps(),
+        || false,
+    )
+    .unwrap();
+    history_steps(
+        &mut graph,
+        tip,
+        &mut source,
+        many_steps(),
+        max_objects,
+        || false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn history_steps_tell_the_exact_closures_of_older_commits() {
+    let (objects, branch) = long_branch(400);
+    let incoming = incoming(&objects);
+    let closure = |oid| {
+        let mut source = Visibility::default();
+        match plan_visibility(&incoming, oid, &mut source, many_steps(), || false) {
+            Ok(RefVisibility::Replacement { objects }) => objects,
+            plan => panic!("{plan:?}"),
+        }
+    };
+    let steps = steps_of(&incoming, branch[399], usize::MAX);
+    assert_eq!(steps.len(), 12);
+    for HistoryStep { from, to, added } in steps {
+        let older = closure(from);
+        let count = older.len() + added.len();
+        let newer = sorted(older.into_iter().chain(added));
+        assert_eq!((count, newer), (closure(to).len(), closure(to)));
+    }
+}
+
+#[test]
+fn history_steps_connect_and_grow_with_the_distance_from_the_tip() {
+    let root = object_id(Kind::Tree, b"");
+    let mut objects = vec![(Kind::Tree, Vec::new())];
+    let mut branch = Vec::new();
+    for number in 0..3_000 {
+        let parents = branch.last().copied().into_iter().collect::<Vec<_>>();
+        let body = commit(root, &parents, &number.to_string());
+        branch.push(object_id(Kind::Commit, &body));
+        objects.push((Kind::Commit, body));
+    }
+    let steps = steps_of(&incoming(&objects), branch[2_999], usize::MAX);
+    let position = |oid| branch.iter().position(|commit| *commit == oid).unwrap();
+    let mut end = position(steps[0].from);
+    let mut lengths = Vec::new();
+    for step in &steps {
+        assert_eq!(position(step.from), end);
+        end = position(step.to);
+        lengths.push(step.added.len());
+    }
+    let ends = (lengths.first(), lengths.last(), lengths.iter().sum());
+    assert_eq!((end, ends), (2_999, (Some(&45), Some(&32), 2_959)));
+}
+
+#[test]
+fn history_steps_leave_out_the_oldest_beyond_a_number_of_objects() {
+    let (objects, branch) = long_branch(200);
+    let incoming = incoming(&objects);
+    let all = steps_of(&incoming, branch[199], usize::MAX);
+    let listed = all.iter().map(|step| step.added.len()).sum::<usize>();
+    let fewer = steps_of(&incoming, branch[199], listed - 1);
+    assert_eq!(fewer, all[1..]);
+}
+
+#[test]
+fn the_last_history_step_ends_at_the_tag_that_names_the_tip() {
+    let (mut objects, branch) = long_branch(40);
+    let body = tag(branch[39], Kind::Commit, "v1");
+    let tagged = object_id(Kind::Tag, &body);
+    objects.push((Kind::Tag, body));
+    let steps = steps_of(&incoming(&objects), tagged, usize::MAX);
+    let ends = steps.iter().map(|step| (step.from, step.to));
+    assert_eq!(ends.collect::<Vec<_>>(), [(branch[7], tagged)]);
+    assert!(steps[0].added.contains(&tagged));
+}
+
+#[test]
+fn a_short_history_has_no_steps() {
+    let (objects, branch) = long_branch(32);
+    assert_eq!(steps_of(&incoming(&objects), branch[31], usize::MAX), []);
+}

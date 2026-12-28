@@ -482,8 +482,8 @@ repository view. A `CRBCKP05` checkpoint contains:
 - source/member identities and commitments to their Git pack/index/locator
   ranges, checksums, object counts, and external delta bases;
 - the pointer catalog authenticating external shard/xorb reconstruction;
-- source-bound ordinal visibility, complete transition history, and a bounded
-  recent transition suffix in the footer;
+- source-bound ordinal visibility, complete transition history, and an optional
+  bounded recent transition suffix in the footer;
 - the generation and exact root digest it covers.
 
 Git pack bodies and sidecars remain in their immutable sources. The root

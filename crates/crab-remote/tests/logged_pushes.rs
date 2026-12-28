@@ -23,7 +23,10 @@ use crab_read::{
     FetchNegotiation, FetchSelection,
     capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
 };
-use crab_remote::checkpoint::maintain_capsule_repository;
+use crab_remote::{
+    checkpoint::{Publisher, maintain_capsule_repository_observed},
+    prepare::BranchHistory,
+};
 use crab_remote_git::{
     GeneratedPack, ObjectLimits, OperationKind, OperationLimits, RemoteGitRepository,
     RemoteGitRuntime, RepositoryIdentity, RepositoryOptions,
@@ -202,6 +205,8 @@ struct Session {
     /// Accepted pushes that the origin lacks.
     waiting: Vec<LoggedPublication>,
     installed: InstalledHeads,
+    /// Older tips from the first push, until a checkpoint has them.
+    history: Option<Arc<BranchHistory>>,
     /// Whether evidence may build on another ref's current tip.
     borrows: bool,
     /// Refs whose evidence did.
@@ -224,6 +229,7 @@ impl Session {
             origin: None,
             waiting: Vec::new(),
             installed: InstalledHeads::default(),
+            history: None,
             borrows: true,
             borrowed: 0,
             plans: 0,
@@ -299,7 +305,8 @@ impl Session {
 
     /// Fold what the origin has into a checkpoint, while later pushes still wait.
     async fn checkpoint_origin(&mut self) {
-        maintain(&self.layout).await;
+        let history = self.history.take();
+        maintain(&self.layout, history.as_deref()).await;
         self.rebase().await;
     }
 
@@ -343,6 +350,7 @@ impl Session {
                 retained_tips: Default::default(),
                 subtree: None,
                 borrow_closures: self.borrows,
+                history: self.history.clone(),
                 layout: self.layout.clone(),
                 graph: GRAPH,
                 pack: PACK,
@@ -353,7 +361,8 @@ impl Session {
                 },
             },
         );
-        let prepared = self.times.of("4 prepare", prepared).await.unwrap();
+        let mut prepared = self.times.of("4 prepare", prepared).await.unwrap();
+        let history = prepared.take_history();
         let limits = crab_read::dependency_proof::DependencyProofLimits {
             max_dependencies: 16,
             max_total_file_bytes: LIMIT,
@@ -394,6 +403,9 @@ impl Session {
             committed,
             crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
         ));
+        if let Some(history) = history {
+            self.history = Some(Arc::new(history));
+        }
         let accepted = accepted.unwrap();
         let refs = accepted.accepted.refs.iter();
         self.borrowed += refs.filter(|moved| moved.lender.is_some()).count();
@@ -442,9 +454,15 @@ fn with_leaves(refs: &CapsuleRepositoryCapture) -> CapsuleRepositoryCapture {
     refs.with_layout(layout.with_pending_objects(&PendingObjects::default()))
 }
 
-async fn maintain(layout: &StoreLayout<Store>) {
+/// Fold what the origin has into a checkpoint, as the server does.
+async fn maintain(layout: &StoreLayout<Store>, history: Option<&BranchHistory>) {
     let cancel = CancellationToken::new();
-    maintain_capsule_repository(layout, 1, LIMIT, LIMIT, &cancel)
+    let publisher = Publisher {
+        history,
+        answers_reads: true,
+        ..Publisher::default()
+    };
+    maintain_capsule_repository_observed(layout, 1, u64::MAX, LIMIT, &cancel, publisher)
         .await
         .unwrap();
 }
@@ -960,6 +978,24 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
         session.push(developer.directory.path(), updates).await;
     }
     let mut tips = BTreeMap::new();
+    if seed % 4 == 1 {
+        // The first push of a long history also tells some of its older tips.
+        let mut tip = developer.commit(Vec::new());
+        for _ in 0..6 {
+            let side = developer.random.pick(&developer.commits);
+            let side = developer.commit(vec![side]);
+            tip = developer.grow(tip);
+            tip = developer.commit(vec![tip, side]);
+        }
+        let main = RefUpdate {
+            name: MAIN.to_owned(),
+            old: None,
+            new: Some(tip),
+        };
+        session.push(developer.directory.path(), vec![main]).await;
+        assert!(session.history.is_some());
+        tips.insert(MAIN.to_owned(), tip);
+    }
     let mut fetched = Fetched::default();
     for step in 0..steps {
         let step = format!("seed {seed}, step {step}");
@@ -1042,7 +1078,7 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
                 assert_readable(&session, &developer, &crashed).await;
                 // Maintenance can run while the owner installs pushes.
                 if developer.random.below(2) == 0 {
-                    maintain(&session.layout).await;
+                    maintain(&session.layout, None).await;
                     assert_readable(&session, &developer, &crashed).await;
                 }
                 session.installed = InstalledHeads::default();
@@ -1410,7 +1446,7 @@ async fn a_checkpoint_takes_more_pushes_of_a_branch_than_one_run_holds() {
     let count = async || open_origin(&session).await.ref_capsule_count(MAIN);
     assert_eq!(count().await as usize, PUSHES);
     assert_origin(&session, "log").await;
-    maintain(&session.layout).await;
+    maintain(&session.layout, None).await;
     session.rebase().await;
     let count = async || open_origin(&session).await.ref_capsule_count(MAIN);
     assert_eq!(count().await, 0);
@@ -1811,6 +1847,8 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     };
     let main = create(MAIN, *commits.last().unwrap());
     session.push(&directory, vec![main]).await;
+    // An owner that ends before the next checkpoint loses the older tips.
+    session.history = None;
     session.checkpoint().await;
     // No release and no earlier push is near.
     let fix = developer.commit(vec![commits[commits.len() / 2]]);
@@ -1827,6 +1865,81 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     assert_eq!(listed, developer.closure([&fix]).len());
     // Single reads of all the trees took 85 requests.
     assert!(requests <= 60, "{requests} requests");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push() {
+    const COMMITS: usize = 1_200;
+    for is_recorded in [false, true] {
+        let mut developer = Developer::new(7);
+        let directory = developer.directory.path().to_owned();
+        let (_, commits) = history(&directory, 1_000, 1, COMMITS);
+        let reads = Arc::new(Reads::default());
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(reads.clone());
+        let mut session = Session::new(store).await;
+        let create = |name: String, new| RefUpdate {
+            name,
+            old: None,
+            new: Some(new),
+        };
+        let tip = *commits.last().unwrap();
+        let main = create(MAIN.to_owned(), tip);
+        session.push(&directory, vec![main]).await;
+        if is_recorded {
+            session.checkpoint().await;
+        }
+        assert_eq!(session.history.is_none(), is_recorded);
+        let everything = developer.closure([&tip]);
+        for behind in [1, 40, 300, 1_100] {
+            let start = commits[COMMITS - 1 - behind];
+            let fix = developer.commit(vec![start]);
+            let branch = create(format!("refs/heads/fix-{behind}"), fix);
+            let tag = annotate(&directory, &format!("v{behind}"), "commit", start);
+            for update in [branch, tag] {
+                let new = update.new.unwrap();
+                reads.0.lock().unwrap().clear();
+                session.push(&directory, vec![update]).await;
+                let requests = reads.0.lock().unwrap().len();
+                let listed = listed_objects(session.waiting.last().unwrap());
+                println!("{behind} commits behind: {listed} objects, {requests} requests");
+                let changed = &everything ^ &developer.closure([&new]);
+                assert!(listed <= changed.len(), "{listed} of {}", changed.len());
+                assert!(requests <= 60, "{requests} requests");
+            }
+        }
+        assert_view(&session, &developer, "old commits").await;
+        session.checkpoint().await;
+        assert_view(&session, &developer, "checkpoint").await;
+        session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_forgets_the_older_tips_of_a_branch_that_was_rewritten() {
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let (_, commits) = history(&directory, 100, 1, 200);
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut session = Session::new(store).await;
+    let old = commits.last().copied();
+    let rewritten = Some(developer.commit(vec![commits[100]]));
+    for (old, new) in [(None, old), (old, rewritten)] {
+        let name = MAIN.to_owned();
+        let update = RefUpdate { name, old, new };
+        session.push(&directory, vec![update]).await;
+    }
+    assert!(session.history.is_some());
+    session.checkpoint().await;
+    assert_view(&session, &developer, "checkpoint").await;
+    let topic = RefUpdate {
+        name: "refs/heads/topic".to_owned(),
+        old: None,
+        new: Some(developer.commit(vec![commits[50]])),
+    };
+    session.push(&directory, vec![topic]).await;
+    assert_view(&session, &developer, "topic").await;
     session.runtime.shutdown().await;
 }
 
@@ -1939,7 +2052,7 @@ async fn push_preparation_cost() {
     session.times.report(50);
     session.install().await;
     let started = Instant::now();
-    maintain(&session.layout).await;
+    maintain(&session.layout, None).await;
     println!("one checkpoint of all pushes: {:.1?}", started.elapsed());
     session.rebase().await;
     assert_origin(&session, "checkpoint").await;

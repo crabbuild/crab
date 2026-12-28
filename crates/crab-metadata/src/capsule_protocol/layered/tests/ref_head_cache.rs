@@ -81,6 +81,7 @@ fn ref_head_cache_is_omitted_when_it_would_exceed_the_publication_budget() {
         vec![source],
         CatalogInput::New(PointerCatalog::new()),
         None,
+        true,
         Some(&cache),
         original.publication_metadata_bytes().unwrap(),
     )
@@ -103,6 +104,7 @@ fn checkpoint_cache_is_bound_in_both_pointer_and_footer() {
         ],
         CatalogInput::New(PointerCatalog::new()),
         None,
+        true,
         Some(&cache),
         u64::MAX,
     )
