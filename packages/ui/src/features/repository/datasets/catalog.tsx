@@ -27,7 +27,7 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { navigate, useRequest } from "@/lib/api";
+import { navigate, request, useRequest } from "@/lib/api";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { DatasetTags, tagLabel } from "./overview";
@@ -62,6 +62,26 @@ function address(search: Search, after?: string, api = false) {
   if (after) params.set("after", after);
   const path = api ? "/api/datasets" : "/-/datasets";
   return params.size ? path + "?" + params : path;
+}
+
+async function catalogPage(...args: Parameters<typeof request>) {
+  // A successful cold read populates the revision-aware index. Rechecking
+  // the same URL keeps counts, grants and facets on one catalog snapshot.
+  const seen = new Set<string>();
+  for (;;) {
+    const result = await request<DatasetPage>(...args);
+    const { items, partial, unavailable, next } = result.data;
+    if (
+      items.length ||
+      !partial ||
+      unavailable ||
+      !next ||
+      seen.has(next) ||
+      seen.size === 2
+    )
+      return result;
+    seen.add(next);
+  }
 }
 
 function Facets({
@@ -268,7 +288,11 @@ export default function DatasetCatalog({
   const list = url.searchParams.get("view") === "list";
   const after = url.searchParams.get("after") ?? undefined;
   const search = { query, tags, sort, list };
-  const state = useRequest<DatasetPage>(address(search, after, true));
+  const state = useRequest<DatasetPage>(
+    address(search, after, true),
+    undefined,
+    catalogPage,
+  );
   const choices = new Set([...(state.data?.facets ?? []), ...tags]);
   const addTag = (tag: string) =>
     address({
