@@ -2551,8 +2551,7 @@ impl RemoteGitReader {
         let verify = move || {
             check_cancelled(&token)?;
             let started = Instant::now();
-            let verified = gix_object::Data::new(&object.data, object.kind, gix_hash::Kind::Sha1)
-                .verify_checksum(&object.oid);
+            let verified = verify_unchanged(&object);
             runtime.metrics().record(crate::MetricObservation {
                 kind: crate::MetricKind::CacheVerification,
                 value: object.data.len() as u64,
@@ -2560,10 +2559,7 @@ impl RemoteGitReader {
                 outcome: None,
                 cache: None,
             });
-            verified.map_err(|source| Error::CacheCorrupt {
-                oid: object.oid,
-                source,
-            })?;
+            verified?;
             check_cancelled(&token)?;
             Ok(object)
         };
@@ -5271,6 +5267,26 @@ fn verify_object(oid: gix_hash::ObjectId, kind: gix_object::Kind, data: &[u8]) -
         .verify_checksum(&oid)
         .map_err(|source| Error::ObjectIdMismatch { oid, source })?;
     Ok(())
+}
+
+/// Check an object that was verified when it entered the cache.
+///
+/// That check already ruled out a SHA-1 collision. What damaged the object since then
+/// changes any SHA-1, and processors compute one several times faster without the search
+/// for collisions.
+fn verify_unchanged(object: &GitObject) -> Result<()> {
+    let header = gix_object::encode::loose_header(object.kind, object.data.len() as u64);
+    let hash = Sha1::new_with_prefix(&header).chain_update(&object.data);
+    if hash.finalize().as_slice() == object.oid.as_bytes() {
+        return Ok(());
+    }
+    gix_object::Data::new(&object.data, object.kind, gix_hash::Kind::Sha1)
+        .verify_checksum(&object.oid)
+        .map(drop)
+        .map_err(|source| Error::CacheCorrupt {
+            oid: object.oid,
+            source,
+        })
 }
 
 fn map_delta_error(error: delta::DeltaError, oid: gix_hash::ObjectId) -> Error {
