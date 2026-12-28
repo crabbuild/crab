@@ -95,10 +95,13 @@ async fn deletion_policy_and_restore_preserve_repository_identity() {
         StatusCode::BAD_REQUEST
     );
     for _ in 0..2 {
+        let started = std::time::Instant::now();
         h.write(Method::DELETE, &deletion, &bob, submit.clone())
             .await
             .error_for_status()
             .unwrap();
+        // A repeated request can overtake the first one, which waits to report this.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(500));
     }
     assert_eq!(h.json(&listing, &alice).await["repositories"], json!([]));
     for (path, cookie) in [(&refs, &alice), (&deleted, &bob)] {

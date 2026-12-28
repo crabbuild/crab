@@ -94,28 +94,38 @@ async fn replying(response: Response) -> BodyDataStream {
     body.into_data_stream()
 }
 
-/// Wait for `work` and keep sending `packet` into the reply it belongs to.
+/// Wait for `work` and meanwhile send `opening` into the reply that it belongs to, then
+/// `packet` again and again.
 ///
+/// Other clients can wait for the same work, so it goes on while this one reads slowly.
 /// Call this only between packets. `None` waits in silence.
 pub(super) async fn during<T>(
     writer: &mut (impl AsyncWrite + Unpin),
+    opening: &[u8],
     packet: Option<&[u8]>,
     cancel: &CancellationToken,
     work: impl Future<Output = T>,
 ) -> Result<T, wire::WireError> {
-    tokio::pin!(work);
-    let Some(packet) = packet else {
-        return Ok(work.await);
+    let done = CancellationToken::new();
+    let work = async {
+        let result = work.await;
+        done.cancel();
+        Ok(result)
     };
-    loop {
-        tokio::select! {
-            biased;
-            done = &mut work => return Ok(done),
-            () = tokio::time::sleep(INTERVAL) => {
-                wire::write_all_cancellable(writer, packet, cancel).await?;
+    let packets = async {
+        wire::write_all_cancellable(writer, opening, cancel).await?;
+        let Some(packet) = packet else {
+            return Ok(());
+        };
+        loop {
+            let quiet = tokio::time::timeout(INTERVAL, done.cancelled());
+            if quiet.await.is_ok() {
+                return Ok(());
             }
+            wire::write_all_cancellable(writer, packet, cancel).await?;
         }
-    }
+    };
+    tokio::try_join!(work, packets).map(|(result, ())| result)
 }
 
 #[cfg(test)]

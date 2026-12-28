@@ -234,7 +234,7 @@ impl CapsuleRepositoryView {
         let mut packs = PackInventory::default();
         add_packs(&mut packs, layout, &placed_packs(self.pack_sources())?)?;
         if self.paged_visibility.is_some() {
-            list_runs(&mut packs, &self.capsule_runs)?;
+            list_runs(&mut packs, self.capsule_runs.as_slice())?;
             return Ok(packs);
         }
         // Other views gather what their runs admit in tables. These lists hold

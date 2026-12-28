@@ -33,7 +33,7 @@ pub(crate) async fn with_maintenance<T>(
     let work = TaskTracker::new();
     let stop = CancellationToken::new();
     let incoming = crate::peer::incoming(internal.local_addr()?, work.clone(), stop.clone())?;
-    let transport = crate::peer::PeerTransport::start(&tls).await?;
+    let transport = crate::peer::PeerTransport::new(&tls)?;
     let node_name = format!("crab-maintenance-{}", Uuid::now_v7());
     let budget =
         crate::server::capacity::CellCapacityReport::measure(&maintenance.cells)?.admission;
@@ -42,8 +42,8 @@ pub(crate) async fn with_maintenance<T>(
         public.local_addr()?,
         internal,
         node_name.clone(),
-        transport.http.clone(),
-        transport.stream_http.clone(),
+        transport.http,
+        transport.stream_http,
         budget,
     )
     .await;
@@ -51,7 +51,6 @@ pub(crate) async fn with_maintenance<T>(
         Ok(started) => started,
         Err(error) => {
             let _retained = local.keep();
-            let _ = transport.shutdown().await;
             return Err(error.into());
         }
     };
@@ -72,13 +71,11 @@ pub(crate) async fn with_maintenance<T>(
     let peer_result = peer.await;
     work.close();
     work.wait().await;
-    let transport_result = transport.shutdown().await;
     if let Err(error) = stopped {
         let _retained = local.keep();
         return Err(error.into());
     }
     peer_result??;
-    transport_result?;
     wait_for_lease_expiry(config, &node_name).await?;
     result
 }

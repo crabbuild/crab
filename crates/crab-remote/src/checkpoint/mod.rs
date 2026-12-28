@@ -314,6 +314,7 @@ pub async fn maintain_capsule_repository(
     maintain_repository(
         layout,
         threshold,
+        u64::MAX,
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
@@ -323,9 +324,13 @@ pub async fn maintain_capsule_repository(
 }
 
 /// Observe each logical or physical root replacement in a maintenance pass.
+///
+/// Fewer publications than `threshold` get a checkpoint once they take `due_bytes`.
+/// Without it, a few large ones can grow past what this pass and readers can open.
 pub async fn maintain_capsule_repository_observed(
     layout: &StoreLayout<Store>,
     threshold: u32,
+    due_bytes: u64,
     maximum_bytes: u64,
     cancel: &CancellationToken,
     observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
@@ -333,6 +338,7 @@ pub async fn maintain_capsule_repository_observed(
     maintain_repository(
         layout,
         threshold,
+        due_bytes,
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
@@ -344,6 +350,7 @@ pub async fn maintain_capsule_repository_observed(
 async fn maintain_repository(
     layout: &StoreLayout<Store>,
     threshold: u32,
+    due_bytes: u64,
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
@@ -364,6 +371,7 @@ async fn maintain_repository(
         layout,
         &view,
         threshold,
+        due_bytes,
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
@@ -389,6 +397,7 @@ pub async fn maintain_capsule_repository_from_view(
         layout,
         view,
         threshold,
+        u64::MAX,
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
@@ -401,6 +410,7 @@ async fn maintain_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     threshold: u32,
+    due_bytes: u64,
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
@@ -408,8 +418,11 @@ async fn maintain_from_view(
 ) -> Result<MaintenanceOutcome, CheckpointError> {
     check_cancelled(cancel)?;
     let count = view.capsule_count()?;
-    let logical_due =
-        count >= u64::from(threshold) && (count > 0 || view.layered_checkpoint().is_none());
+    let logical_due = if count > 0 {
+        count >= u64::from(threshold) || view.frontier_bytes() >= due_bytes
+    } else {
+        threshold == 0 && view.layered_checkpoint().is_none()
+    };
     let logical = if logical_due {
         publish_checkpoint(
             layout,

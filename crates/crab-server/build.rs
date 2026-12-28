@@ -18,11 +18,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("missing locked packages")?
         .iter()
         .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some("cellar-main"))
-        .filter_map(|p| p.get("version")?.as_str());
-    let version = versions.next().ok_or("missing locked cellar-main")?;
+        .filter_map(|p| Some((p.get("version")?.as_str()?, p.get("source"))));
+    let (version, source) = versions.next().ok_or("missing locked cellar-main")?;
     if versions.next().is_some() {
         return Err("multiple locked cellar-main versions".into());
     }
+    // A Git revision still carries the version of the release before it.
+    let revision = source
+        .and_then(toml::Value::as_str)
+        .and_then(|source| source.rsplit_once('#')?.1.get(..9));
+    let version = revision.map_or(version.into(), |revision| format!("{version}+{revision}"));
     println!("cargo:rustc-env=CRAB_CELLAR_VERSION={version}");
     let root = Path::new(&manifest).join("../../packages/ui/dist");
     println!("cargo:rerun-if-changed={}", root.display());

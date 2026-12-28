@@ -222,7 +222,7 @@ fn selected_pack_groups_require_complete_unique_members() {
     let second_pack = MerkleHash::from([2; 32]);
     let first = ObjectId::from([1; 20]);
     let second = ObjectId::from([2; 20]);
-    let inventory = HashMap::from([
+    let inventory = SharedMap::from_iter([
         (
             first_pack,
             GitPackInventoryEntry {
@@ -1317,6 +1317,17 @@ async fn generated_pack_sideband_preserves_framing_with_short_writes() {
         }
         assert_eq!(decoded, bytes, "maximum write {maximum_write}");
     }
+}
+
+#[tokio::test]
+async fn a_pack_read_at_once_has_the_packets_of_its_stream() {
+    let pack = sideband_test_pack();
+    let mut streamed = b"head".to_vec();
+    pack.write_sideband(&mut streamed, &CancellationToken::new())
+        .await
+        .expect("stream sideband pack");
+    let read = pack.read_sideband(b"head".to_vec()).await;
+    assert_eq!(read.expect("read sideband pack"), streamed);
 }
 
 #[tokio::test]

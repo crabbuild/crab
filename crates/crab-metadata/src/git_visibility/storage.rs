@@ -1880,7 +1880,7 @@ async fn apply_catalog_journal_edits(
                 },
             ))
         })
-        .collect::<Result<HashMap<_, _>>>()?;
+        .collect::<Result<crate::shared_collections::SharedMap<_, _>>>()?;
     let session = crate::git_object_locator::GitObjectLocatorSession::open(
         Arc::clone(store.inner()),
         router.repo_prefix(),

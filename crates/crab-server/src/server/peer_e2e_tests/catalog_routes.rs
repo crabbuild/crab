@@ -100,7 +100,8 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         .unwrap();
     assert_eq!(advertisement.status(), StatusCode::OK);
     assert!(!advertisement.bytes().await.unwrap().is_empty());
-    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 3);
+    // Any server knows what its Git service can do.
+    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 2);
 
     let batch = http
         .post(format!(
@@ -112,7 +113,7 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         .await
         .unwrap();
     assert_eq!(batch.status(), StatusCode::OK);
-    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 4);
+    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 3);
 
     let mirror = http
         .post(format!(
@@ -124,7 +125,7 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         .unwrap();
     // This ordinary repository has no mirror. The owner returns that decision.
     assert_eq!(mirror.status(), StatusCode::NOT_FOUND);
-    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 5);
+    assert_eq!(first.owner_requests.load(Ordering::Relaxed), 4);
 
     let proof = second.cells.client.repository_owner(new.id).await.unwrap();
     let before_handoff = crate::server::http::owner::Admission::new(new.id, proof.clone());
@@ -135,7 +136,7 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         .transport
         .stream_http
         .post(format!(
-            "http://{}/internal/repository-owner",
+            "https://{}/internal/repository-owner",
             stale.node.advertise
         ))
         .header("host", url::Url::parse(&second.origin).unwrap().authority())

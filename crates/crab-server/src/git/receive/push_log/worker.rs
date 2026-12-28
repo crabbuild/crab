@@ -2,9 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use bytes::Bytes;
 use crab_coordination::PublicationPin;
-use crab_metadata::capsule_protocol::RepositoryRoot;
+use crab_metadata::capsule_protocol::{CapsuleRun, RepositoryRoot};
 use crab_remote::publication::LogPin;
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -12,7 +11,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, Opened, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
+use super::{Accepted, KeptRun, Opened, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -144,7 +143,7 @@ impl Installer {
         }
     }
 
-    async fn leaf(&self, sequence: u64, entry: &Entry) -> Result<Option<Bytes>> {
+    async fn leaf(&self, sequence: u64, entry: &Entry) -> Result<Option<KeptRun>> {
         if entry.chunks == 0 {
             return Ok(None);
         }
@@ -158,8 +157,10 @@ impl Installer {
                 return Err(unavailable());
             }
         }
-        let leaf = git_log::decode_leaf(&entry.accepted.leaf, &chunks).map_err(authority)?;
-        Ok(Some(leaf))
+        let bytes = git_log::decode_leaf(&entry.accepted.leaf, &chunks).map_err(authority)?;
+        let leaf = bytes.clone();
+        let run = tokio::task::spawn_blocking(move || CapsuleRun::decode(leaf)).await??;
+        Ok(Some(KeptRun { run, bytes }))
     }
 
     /// Show successive entries at the origin.
@@ -170,7 +171,7 @@ impl Installer {
     ) -> Result<()> {
         let entries = entries.into_iter().map(|accepted| LogEntry {
             accepted: &accepted.entry.accepted,
-            leaf: accepted.leaf.as_ref(),
+            leaf: accepted.leaf.as_ref().map(|leaf| &leaf.run),
         });
         let entries = entries.collect::<Vec<_>>();
         install_logged(&self.log.origin, root, &entries, &mut self.heads).await?;

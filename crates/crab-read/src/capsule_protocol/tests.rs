@@ -33,7 +33,7 @@ async fn partial_retained_runs_do_not_become_complete_repack_input() {
 
     // Model another admitted source whose body was not selected for retention.
     // The complete tiny cached run cannot stand in for this missing source.
-    let pointer = &view.capsule_run_pointers[0];
+    let pointer = &view.capsule_run_pointers()[0];
     let uncached = CapsulePointer::new(
         "f".repeat(64),
         pointer.size(),

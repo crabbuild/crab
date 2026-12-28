@@ -3,6 +3,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -95,7 +96,8 @@ where
                     let task_work = work.take().ok_or(Error::InternalInvariant {
                         invariant: "new immutable read flight has no work",
                     })?;
-                    runtime.tasks.spawn(async move {
+                    // Callers nest these reads deeply, so their types end here.
+                    let mut producer = async move {
                         let result = task_work(cancellation, shared_budget.clone())
                             .await
                             .map_err(Arc::new);
@@ -104,7 +106,14 @@ where
                         registry.retire(&task_key, &shared_budget).await;
                         drop(permit);
                         let _ = sender.send(Some(result));
-                    });
+                    }
+                    .boxed();
+                    drop(flights);
+                    // Memory answers many reads at once. Only one that has to
+                    // wait needs a task, so that it can outlive this caller.
+                    if futures_util::poll!(&mut producer).is_pending() {
+                        runtime.tasks.spawn(producer);
+                    }
                     (flight, registered)
                 }
             };

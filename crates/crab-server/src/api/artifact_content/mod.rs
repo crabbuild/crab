@@ -122,8 +122,10 @@ pub(crate) async fn stored_content(
         ),
         Kind::Crab => {
             let capture = native::Capture::observe(server, &entry.layout).await?;
+            let hidden = crate::git::ACTIONS_EVENTS;
+            let options = server.options.without_ref_namespace(hidden);
             let (view, git) = entry
-                .open_capsule_repository(server, server.options, &cancellation)
+                .open_capsule_repository(server, options, &cancellation)
                 .await?;
             (
                 git,

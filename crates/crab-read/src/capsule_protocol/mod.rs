@@ -15,8 +15,10 @@ use crab_metadata::capsule_protocol::{
     materialize_visible_ref_heads, order_ref_controls, refs_before, select_ref_control_frontiers,
     select_ref_journal_controls,
 };
+use crab_metadata::shared_collections::{SharedList, SharedMap};
 use crab_remote_git::PackInventory;
 use crab_storage::{PendingObjects, Store, StoreLayout};
+use crab_xet::hash::MerkleHash;
 use futures_util::{StreamExt, TryStreamExt};
 use gix_hash::ObjectId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -491,23 +493,20 @@ impl CapsuleRepositoryCapture {
         };
         let mut added = Vec::new();
         let mut hashes = BTreeMap::new();
+        let mut capsule_run_hashes = previous.capsule_run_hashes.clone();
         for pointer in moved.iter().flat_map(|moved| moved.added) {
             // A push of several refs puts its run behind each of them.
             match hashes.insert(pointer.hash(), pointer) {
                 None => added.push(pointer.clone()),
-                Some(known) if known == pointer => {}
+                Some(known) if known == pointer => continue,
                 Some(_) => return Ok(None),
             }
+            if capsule_run_hashes.insert(run_hash(pointer)?, ()).is_some() {
+                return Ok(None);
+            }
         }
-        if previous
-            .capsule_run_pointers
-            .iter()
-            .any(|pointer| hashes.contains_key(pointer.hash()))
-        {
-            return Ok(None);
-        }
+        let frontier_bytes = admit_frontier(previous.frontier_bytes, &added, limits)?;
         let capsule_run_pointers = appended(&previous.capsule_run_pointers, added.iter().cloned());
-        admit_frontier(&capsule_run_pointers, limits)?;
         let runs = futures_util::stream::iter(
             added
                 .into_iter()
@@ -583,12 +582,12 @@ impl CapsuleRepositoryCapture {
         let mut ref_capsule_counts = previous.ref_capsule_counts.clone();
         let mut ref_frontier_bytes = previous.ref_frontier_bytes.clone();
         for moved in &moved {
-            let bytes = moved.state.frontier().iter().map(CapsulePointer::size);
+            let added = moved.added.iter().map(CapsulePointer::size).sum::<u64>();
             if let Some(id) = moved.state.transaction_id() {
                 visible_ref_transactions.insert(moved.name.to_owned(), id.to_owned());
             }
             ref_capsule_counts.insert(moved.name.to_owned(), moved.pending);
-            ref_frontier_bytes.insert(moved.name.to_owned(), bytes.sum());
+            *ref_frontier_bytes.entry(moved.name.to_owned()).or_default() += added;
         }
         let mut catalog_sources = previous.catalog_sources.clone();
         if let Some(sources) = &mut catalog_sources {
@@ -622,7 +621,9 @@ impl CapsuleRepositoryCapture {
             visible_ref_transactions,
             ref_capsule_counts,
             ref_frontier_bytes,
+            frontier_bytes,
             capsule_run_pointers,
+            capsule_run_hashes,
             capsule_run_sources: appended(
                 &previous.capsule_run_sources,
                 sources.clone().map(|(source, _)| source.clone()),
@@ -664,13 +665,21 @@ impl CapsuleRepositoryCapture {
     }
 }
 
-/// Copy `known` and add to it, with one allocation.
-fn appended<T: Clone>(known: &[T], added: impl IntoIterator<Item = T>) -> Vec<T> {
-    let added = added.into_iter();
-    let mut values = Vec::with_capacity(known.len() + added.size_hint().1.unwrap_or_default());
-    values.extend_from_slice(known);
-    values.extend(added);
-    values
+/// Add to a copy of `known`.
+fn appended<T: Clone>(known: &SharedList<T>, added: impl IntoIterator<Item = T>) -> SharedList<T> {
+    let mut list = known.clone();
+    list.extend(added);
+    list
+}
+
+fn run_hash(pointer: &CapsulePointer) -> Result<MerkleHash> {
+    MerkleHash::from_hex(pointer.hash())
+        .map_err(|error| corrupt_path("capsule run pointer", error.to_string()))
+}
+
+fn run_hashes(pointers: &[CapsulePointer]) -> Result<SharedMap<MerkleHash, ()>> {
+    let hashes = pointers.iter().map(|pointer| Ok((run_hash(pointer)?, ())));
+    hashes.collect()
 }
 
 fn may_have_layered_cold_clone_packs(
@@ -762,6 +771,9 @@ impl OpenedRun {
 }
 
 /// One authenticated repository root and every post-checkpoint capsule it names.
+///
+/// Every push continues the last Git view, so each list that gains an item with a push
+/// shares its earlier ones.
 #[derive(Clone)]
 pub struct CapsuleRepositoryView {
     root: crab_metadata::capsule_protocol::RootSnapshot,
@@ -775,7 +787,7 @@ pub struct CapsuleRepositoryView {
     // Git opening reconciles the same transactions against checkpoint pages.
     paged_visibility: Option<Arc<CapturedVisibility>>,
     capsules: Vec<Capsule>,
-    capsule_controls: Vec<CapsuleControl>,
+    capsule_controls: SharedList<CapsuleControl>,
     tip_bound_transitions: Arc<CapsuleTipBoundTransitions>,
     metadata_layout: Option<StoreLayout<Store>>,
     /// Accepted leaves that this view names and the origin may lack.
@@ -786,21 +798,25 @@ pub struct CapsuleRepositoryView {
     git_packs: OnceLock<Arc<PackInventory>>,
     // Decoded runs in frontier order. They supply the transitions that opening
     // left out, and a later Git view continues from them.
-    capsule_runs: Vec<Arc<OpenedRun>>,
+    capsule_runs: SharedList<Arc<OpenedRun>>,
     refs: BTreeMap<String, String>,
     peeled_refs: BTreeMap<String, String>,
     visible_ref_transactions: BTreeMap<String, String>,
     ref_capsule_counts: BTreeMap<String, u32>,
     ref_frontier_bytes: BTreeMap<String, u64>,
     pending_capsule_count: u64,
-    capsule_run_pointers: Vec<CapsulePointer>,
-    capsule_run_sources: Vec<PackSourceDescriptor>,
+    /// The size of all runs together.
+    frontier_bytes: u64,
+    capsule_run_pointers: SharedList<CapsulePointer>,
+    /// The runs that `capsule_run_pointers` lists.
+    capsule_run_hashes: SharedMap<MerkleHash, ()>,
+    capsule_run_sources: SharedList<PackSourceDescriptor>,
     // Fetch-only captures omit reconciled logical deltas. Distinguish that
     // state from a proven empty suffix so catalog absence cannot hide data.
-    catalog_sources: Option<Vec<crab_metadata::capsule_protocol::RunCatalogSource>>,
+    catalog_sources: Option<SharedList<crab_metadata::capsule_protocol::RunCatalogSource>>,
     capsule_run_bytes: BTreeMap<String, Bytes>,
     // The index range to read for each member of `capsule_run_sources`.
-    capsule_run_indexes: Vec<Arc<[PackRange]>>,
+    capsule_run_indexes: SharedList<Arc<[PackRange]>>,
     // Fetch and integrity callers clone captured views. Share these immutable
     // tables so each clone does not copy the complete team placement inventory.
     capsule_run_member_oids: Arc<BTreeMap<String, Vec<Vec<[u8; 20]>>>>,
@@ -1053,7 +1069,7 @@ impl CapsuleRepositoryView {
     /// Return authenticated control-only capsules loaded for a layered view.
     #[must_use]
     pub fn capsule_controls(&self) -> &[CapsuleControl] {
-        &self.capsule_controls
+        self.capsule_controls.as_slice()
     }
 
     /// Return the refs materialized from the compacted root and per-ref heads.
@@ -1098,16 +1114,22 @@ impl CapsuleRepositoryView {
             .unwrap_or_default()
     }
 
+    /// Return the physical bytes of all runs that the checkpoint does not hold.
+    #[must_use]
+    pub const fn frontier_bytes(&self) -> u64 {
+        self.frontier_bytes
+    }
+
     /// Return every immutable capsule run reachable from this exact view.
     #[must_use]
     pub fn capsule_run_pointers(&self) -> &[CapsulePointer] {
-        &self.capsule_run_pointers
+        self.capsule_run_pointers.as_slice()
     }
 
     /// Return the authenticated physical sources for the visible capsule runs.
     #[must_use]
     pub fn capsule_run_sources(&self) -> &[PackSourceDescriptor] {
-        &self.capsule_run_sources
+        self.capsule_run_sources.as_slice()
     }
 
     /// Return the verified sorted object IDs for each capsule-run pack member.
@@ -1277,7 +1299,7 @@ impl CapsuleRepositoryView {
             && self.capsule_controls.is_empty()
             && self.capsule_run_pointers.len() == 1
             && self.capsule_run_sources.len() == 1)
-            .then_some(self.capsule_run_sources.as_slice())
+            .then(|| self.capsule_run_sources())
     }
 
     #[cfg(feature = "hydration")]
@@ -1512,7 +1534,7 @@ impl CapsuleRepositoryView {
             capsules.chain(controls).map(str::to_owned).collect()
         };
         Ok(lookup
-            .with_run_sources(sources.clone(), &order)?
+            .with_run_sources(sources.iter().cloned().collect(), &order)?
             .with_pending_objects(self.pending.clone()))
     }
 
@@ -1552,7 +1574,7 @@ impl CapsuleRepositoryView {
                 catalog.apply(&delta)?;
             }
         }
-        for capsule in &self.capsule_controls {
+        for capsule in self.capsule_controls() {
             let layout = self.metadata_layout.as_ref().ok_or_else(|| {
                 ReadError::internal("catalog materialization has no captured origin")
             })?;
@@ -1617,7 +1639,7 @@ impl CapsuleRepositoryView {
             self.layered_checkpoint()
                 .and_then(LayeredCheckpoint::catalog),
             &self.capsules,
-            &self.capsule_controls,
+            self.capsule_controls(),
             crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
         )
         .await?)
@@ -1849,7 +1871,12 @@ impl CapsuleRepositoryView {
             None => None,
         };
         let checkpoint = self.layered_checkpoint();
-        if checkpoint.is_none() && max_input_bytes > 0 && self.git_pack_bytes()? > max_input_bytes {
+        // The runs hold these packs, so only larger runs need their exact sum.
+        if checkpoint.is_none()
+            && max_input_bytes > 0
+            && self.frontier_bytes > max_input_bytes
+            && self.git_pack_bytes()? > max_input_bytes
+        {
             return Err(ReadError::CapsuleReadLimit {
                 resource: "Git pack intake",
                 maximum: max_input_bytes,
@@ -2081,7 +2108,7 @@ impl CapsuleRepositoryView {
                 // A control keeps the evidence that it read, so reading all of it
                 // before any use holds no more memory.
                 Some(layout) => {
-                    let controls = self.capsule_controls.iter().cloned();
+                    let controls = self.capsule_controls().iter().cloned();
                     futures_util::stream::iter(controls.map(|control| async move {
                         control.materialize_visibility(layout.store()).await
                     }))
@@ -2089,7 +2116,7 @@ impl CapsuleRepositoryView {
                     .try_collect::<Vec<_>>()
                     .await?
                 }
-                None => self.capsule_controls.clone(),
+                None => self.capsule_controls().to_vec(),
             };
             for control in &controls {
                 borrowed.extend(borrowed_tips(control.visibility_delta()?)?);
@@ -2101,7 +2128,20 @@ impl CapsuleRepositoryView {
             for capsule in &self.capsules {
                 apply_capsule_visibility_index(capsule, &mut index)?;
             }
-            for control in &controls {
+            // An empty index takes the shared dictionary of its first transaction as
+            // it is. The objects of all others come in at once.
+            let (first, rest) = controls.split_at(controls.len().min(1));
+            for control in first {
+                apply_capsule_control_visibility_index(control, &mut index)?;
+            }
+            let mut edits = Vec::new();
+            for control in rest {
+                if let Some(delta) = control.visibility_delta()? {
+                    edits.extend(delta.edits().values());
+                }
+            }
+            index.admit_objects(edits)?;
+            for control in rest {
                 apply_capsule_control_visibility_index(control, &mut index)?;
             }
             index.drop_bases();
@@ -2227,7 +2267,7 @@ impl CapsuleRepositoryView {
         self.checkpoint
             .iter()
             .flat_map(|checkpoint| checkpoint.sources())
-            .chain(&self.capsule_run_sources)
+            .chain(self.capsule_run_sources.iter())
             .filter(move |source| sources.insert(source.object_hash()))
             .flat_map(PackSourceDescriptor::members)
     }
@@ -2832,7 +2872,7 @@ pub async fn install_git_packs_with_candidates_from_store(
             .map_or(&[][..], LayeredCheckpoint::sources);
         let paths = install_layered_git_packs_from_store_selected_with_sources(
             sources,
-            &view.capsule_run_sources,
+            view.capsule_run_sources(),
             &capsules,
             router,
             git_dir,
@@ -4998,22 +5038,24 @@ pub fn compacted_view_from_checkpoint(
         reconciled_visibility: Some(Arc::new(visibility)),
         paged_visibility: None,
         capsules: Vec::new(),
-        capsule_controls: Vec::new(),
+        capsule_controls: SharedList::default(),
         tip_bound_transitions: Arc::new(tip_bound_transitions),
         metadata_layout: Some(router.clone()),
         pending: router.store().pending_objects().cloned(),
         git_heads: None,
         git_packs: OnceLock::new(),
-        capsule_runs: Vec::new(),
+        capsule_runs: SharedList::default(),
         visible_ref_transactions: BTreeMap::new(),
         ref_capsule_counts: BTreeMap::new(),
         ref_frontier_bytes: BTreeMap::new(),
         pending_capsule_count: 0,
-        capsule_run_pointers: Vec::new(),
-        capsule_run_sources: Vec::new(),
-        catalog_sources: Some(Vec::new()),
+        frontier_bytes: 0,
+        capsule_run_pointers: SharedList::default(),
+        capsule_run_hashes: SharedMap::default(),
+        capsule_run_sources: SharedList::default(),
+        catalog_sources: Some(SharedList::default()),
         capsule_run_bytes: BTreeMap::new(),
-        capsule_run_indexes: Vec::new(),
+        capsule_run_indexes: SharedList::default(),
         capsule_run_member_oids: Arc::default(),
         frontier_object_admission: Arc::default(),
     })
@@ -5161,7 +5203,7 @@ async fn assemble_view(
     let visible_ref_transactions = visible.transactions;
     let ref_frontiers = visible.frontiers;
     let pointers = visible.pointers;
-    admit_frontier(&pointers, limits)?;
+    let frontier_bytes = admit_frontier(0, &pointers, limits)?;
     // Each validated ref contains a unique subset of the admitted global
     // frontier, so its sum cannot overflow the already checked byte total.
     let ref_frontier_bytes = ref_frontiers
@@ -5358,24 +5400,26 @@ async fn assemble_view(
         reconciled_visibility: Some(Arc::new(visibility_index)),
         paged_visibility: None,
         capsules: root_capsules,
-        capsule_controls: Vec::new(),
+        capsule_controls: SharedList::default(),
         tip_bound_transitions: Arc::new(tip_bound_transitions),
         metadata_layout: Some(router.clone()),
         pending: router.store().pending_objects().cloned(),
         git_heads: None,
         git_packs: OnceLock::new(),
-        capsule_runs: Vec::new(),
+        capsule_runs: SharedList::default(),
         refs,
         peeled_refs,
         visible_ref_transactions,
         ref_capsule_counts,
         ref_frontier_bytes,
         pending_capsule_count,
-        capsule_run_pointers: pointers,
-        capsule_run_sources,
+        frontier_bytes,
+        capsule_run_hashes: run_hashes(&pointers)?,
+        capsule_run_pointers: pointers.into_iter().collect(),
+        capsule_run_sources: capsule_run_sources.into_iter().collect(),
         catalog_sources,
         capsule_run_bytes: BTreeMap::new(),
-        capsule_run_indexes,
+        capsule_run_indexes: capsule_run_indexes.into_iter().collect(),
         capsule_run_member_oids: Arc::new(capsule_run_member_oids),
         frontier_object_admission: Arc::new(frontier_object_admission),
     })
@@ -5397,7 +5441,7 @@ async fn assemble_layered_control_view(
     let visible_ref_transactions = visible.transactions;
     let ref_frontiers = visible.frontiers;
     let pointers = visible.pointers;
-    let frontier_bytes = admit_frontier(&pointers, limits)?;
+    let frontier_bytes = admit_frontier(0, &pointers, limits)?;
     // Each validated ref contains a unique subset of the admitted global
     // frontier, so its sum cannot overflow the already checked byte total.
     let ref_frontier_bytes = ref_frontiers
@@ -5448,7 +5492,7 @@ async fn assemble_layered_control_view(
     let mut placement_bytes = (headroom - remaining).min(4 << 20);
     let known = previous
         .iter()
-        .flat_map(|view| &view.capsule_runs)
+        .flat_map(|view| view.capsule_runs.iter())
         .map(|run| (run.pointer.hash(), run))
         .collect::<HashMap<_, _>>();
     let mut runs = pointers
@@ -5646,24 +5690,26 @@ async fn assemble_layered_control_view(
             reconciled_visibility: None,
             paged_visibility: None,
             capsules: Vec::new(),
-            capsule_controls: Vec::new(),
+            capsule_controls: SharedList::default(),
             tip_bound_transitions,
             metadata_layout: matches!(read, ControlRead::TipBoundFetch).then(|| router.clone()),
             pending: router.store().pending_objects().cloned(),
             git_heads: None,
             git_packs: OnceLock::new(),
-            capsule_runs: opened,
+            capsule_runs: opened.into_iter().collect(),
             refs: expected_refs,
             peeled_refs: expected_peeled,
             visible_ref_transactions,
             ref_capsule_counts,
             ref_frontier_bytes,
             pending_capsule_count,
-            capsule_run_pointers: pointers,
-            capsule_run_sources,
+            frontier_bytes,
+            capsule_run_hashes: run_hashes(&pointers)?,
+            capsule_run_pointers: pointers.into_iter().collect(),
+            capsule_run_sources: capsule_run_sources.into_iter().collect(),
             catalog_sources,
             capsule_run_bytes,
-            capsule_run_indexes,
+            capsule_run_indexes: capsule_run_indexes.into_iter().collect(),
             capsule_run_member_oids: Arc::new(capsule_run_member_oids),
             frontier_object_admission: Arc::new(frontier_object_admission),
         });
@@ -5686,7 +5732,9 @@ async fn assemble_layered_control_view(
         // evidence, so a view that lost one starts again from the root.
         let same = view.root.record().digest() == snapshot.record().digest()
             && kept_runs == view.capsule_runs.len();
-        let applied = view.capsule_controls.get(selected.root_controls.len()..)?;
+        let applied = view
+            .capsule_controls()
+            .get(selected.root_controls.len()..)?;
         let closures = view.paged_visibility.as_ref()?;
         (same && continues_journal(applied, &journal, &selected.predecessors))
             .then_some((view, closures))
@@ -5694,7 +5742,7 @@ async fn assemble_layered_control_view(
     let (mut refs, mut peeled_refs, mut visibility, mut controls) = if let Some((view, closures)) =
         continued
     {
-        for control in &view.capsule_controls {
+        for control in view.capsule_controls.iter() {
             journal.remove(control.transaction_id());
         }
         (
@@ -5758,7 +5806,7 @@ async fn assemble_layered_control_view(
             root.refs().clone(),
             root.peeled_refs().clone(),
             visibility,
-            selected.root_controls,
+            selected.root_controls.into_iter().collect(),
         )
     };
     controls.extend(
@@ -5803,9 +5851,9 @@ async fn assemble_layered_control_view(
         git_packs: OnceLock::new(),
         // A view with every transition must not supply them a second time.
         capsule_runs: if matches!(read, ControlRead::Git) {
-            opened
+            opened.into_iter().collect()
         } else {
-            Vec::new()
+            SharedList::default()
         },
         refs,
         peeled_refs,
@@ -5813,11 +5861,13 @@ async fn assemble_layered_control_view(
         ref_capsule_counts,
         ref_frontier_bytes,
         pending_capsule_count,
-        capsule_run_pointers: pointers,
-        capsule_run_sources,
+        frontier_bytes,
+        capsule_run_hashes: run_hashes(&pointers)?,
+        capsule_run_pointers: pointers.into_iter().collect(),
+        capsule_run_sources: capsule_run_sources.into_iter().collect(),
         catalog_sources,
         capsule_run_bytes,
-        capsule_run_indexes,
+        capsule_run_indexes: capsule_run_indexes.into_iter().collect(),
         capsule_run_member_oids: Arc::new(capsule_run_member_oids),
         frontier_object_admission: Arc::new(frontier_object_admission),
     })
@@ -6201,8 +6251,12 @@ async fn load_layered_checkpoint_control(
         })
 }
 
-fn admit_frontier(pointers: &[CapsulePointer], limits: CapsuleReadLimits) -> Result<u64> {
-    let mut total = 0u64;
+/// Add the size of these runs to that of the runs admitted before them.
+fn admit_frontier(
+    mut total: u64,
+    pointers: &[CapsulePointer],
+    limits: CapsuleReadLimits,
+) -> Result<u64> {
     for pointer in pointers {
         if pointer.size() > limits.max_capsule_bytes {
             return Err(ReadError::CapsuleReadLimit {

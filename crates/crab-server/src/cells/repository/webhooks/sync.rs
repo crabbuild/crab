@@ -122,6 +122,17 @@ impl Mutation for Reserve {
     }
 }
 
+fn next_due(context: &Transaction<'_>) -> crate::cells::Result<Option<Job>> {
+    let now = timestamp(context.now_ms())?;
+    let first = context.documents_after::<Job>(PENDING, None, 1)?;
+    let first = first.into_iter().map(|(_, job)| job).next();
+    Ok(first.filter(|job| job.due <= now))
+}
+
+pub(super) fn is_due(context: &Transaction<'_>) -> crate::cells::Result<bool> {
+    Ok(next_due(context)?.is_some())
+}
+
 struct Page {
     cursor: u64,
     heads: Vec<(u64, String)>,
@@ -186,13 +197,7 @@ impl Read for Next {
     type Output = Option<Pending>;
 
     fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<Self::Output> {
-        let now = timestamp(context.now_ms())?;
-        let Some((_, job)) = context
-            .documents_after::<Job>(PENDING, None, 1)?
-            .into_iter()
-            .next()
-            .filter(|(_, job)| job.due <= now)
-        else {
+        let Some(job) = next_due(context)? else {
             return Ok(None);
         };
         let page = page(context, &job, job.last_pull)?;

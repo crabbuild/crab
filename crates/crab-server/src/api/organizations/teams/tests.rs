@@ -206,9 +206,12 @@ async fn minimal_acknowledgements_recover_after_org_removal_without_restoring_te
         replay.json::<Value>().await.unwrap(),
         json!({"outcome":"applied","id":team})
     );
+    let started = std::time::Instant::now();
     let recovered = h
         .write(Method::POST, &format!("{root}/cancel"), &bob, input)
         .await;
+    // The command can still wait to report what this finds committed.
+    assert!(started.elapsed() >= std::time::Duration::from_millis(500));
     assert_eq!(
         recovered.json::<Value>().await.unwrap(),
         json!({"outcome":"applied","id":team})

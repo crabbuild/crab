@@ -101,6 +101,6 @@ async fn initial_replacement_opens_without_materializing_its_oid_set() {
     .unwrap();
     assert!(
         bytes.load(Ordering::Relaxed) < 64 * 1024
-            && view.capsule_controls[0].visibility_delta().is_err()
+            && view.capsule_controls()[0].visibility_delta().is_err()
     );
 }

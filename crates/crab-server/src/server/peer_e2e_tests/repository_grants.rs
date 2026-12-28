@@ -12,9 +12,10 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::{
-    auth::Authentication,
-    catalog::CatalogStore,
-    cells::Address,
+    app,
+    auth::{Authentication, Identity, Principal},
+    catalog::{AccessUpdate, CatalogStore, MembershipActor},
+    cells::{Address, catalog::Partition},
     server::Server,
     tests::http::{Harness, organizations::bootstrap_on},
 };
@@ -131,6 +132,80 @@ async fn publication(origin: &str, credential: &str) {
             String::from_utf8_lossy(&result.stderr)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetches_share_access_answers_until_a_removal_is_reported() {
+    let h = Harness::new(false).await;
+    let client = h.server.cells().unwrap().clone();
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let root = crate::storage_root::StorageRoot::memory(store, "shared-access");
+    let catalog = CatalogStore::with_cells(root.clone(), client.clone());
+    let member = crate::RepositoryMember {
+        subject: "reader".into(),
+        name: "Reader".into(),
+        access: crate::RepositoryAccess::Read,
+    };
+    let record = catalog
+        .create_repository(
+            "team".into(),
+            "shared".into(),
+            "team/shared".into(),
+            "main".into(),
+            String::new(),
+            vec![member.clone()],
+        )
+        .await
+        .unwrap();
+    catalog.initialize_repository(record.id).await.unwrap();
+    let repositories = crate::server::load_repositories(&catalog).await.unwrap();
+    let auth = h.replica_auth();
+    let account = Identity {
+        issuer: auth.issuer().into(),
+        subject: member.subject.clone(),
+        name: member.name.clone(),
+    };
+    let mut server = Server::for_test(repositories.into(), root.store.clone(), 1);
+    server.auth = Some(auth);
+    server.cells = Some(client.clone());
+    server.catalog = Some(catalog);
+    let repo = server.repositories.by_id(record.id).unwrap();
+    let reader = Principal::auto_merge(repo.id, account);
+    let fetch = || app::fetch_membership(&server, &reader, &repo);
+
+    let rows = Address::Catalog(Partition::rows(repo.id));
+    let reads = || {
+        client
+            .sent()
+            .iter()
+            .filter(|sent| sent.target == rows)
+            .count()
+    };
+    let before = reads();
+    let fetches = futures_util::future::join_all((0..8).map(|_| fetch())).await;
+    assert!(fetches.iter().all(Result::is_ok));
+    assert!(reads() - before < fetches.len());
+
+    let catalog = server.catalog().unwrap();
+    let removal = catalog.set_members("team", "shared", Vec::new(), false);
+    removal.await.unwrap();
+    assert!(matches!(fetch().await, Err(app::Error::NotFound)));
+
+    // Nothing waits until answers without this grant are out of use.
+    let current = catalog.membership("team", "shared").await.unwrap();
+    let update = AccessUpdate {
+        expected_revision: current.revision,
+        members: vec![member],
+        groups: Vec::new(),
+    };
+    let operator = MembershipActor {
+        issuer: "urn:crab:local".into(),
+        subject: "operator".into(),
+    };
+    let grant = catalog.replace_access("team", "shared", update, operator, false);
+    grant.await.unwrap();
+    fetch().await.unwrap();
+    h.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

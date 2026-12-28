@@ -121,6 +121,10 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<git_publication::ReleaseRoot>(context, input)
         }
         git_log::Append::ID => invoke_mutation::<git_log::Append>(context, input),
+        #[cfg(test)]
+        git_log::tests::AppendLater::ID => {
+            invoke_mutation::<git_log::tests::AppendLater>(context, input)
+        }
         git_log::Settle::ID => invoke_mutation::<git_log::Settle>(context, input),
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {

@@ -5,7 +5,7 @@ use crate::{
     auth::Authentication,
     catalog::CatalogStore,
     cells::{approvals::Approvals, repository::actions::push::Policy},
-    git::{clones::Clones, receive::push_log::LeafMemory},
+    git::{clones::Clones, receive::push_log::LeafMemory, replies::Replies},
     git_import,
     repository::{
         LISTED_REFS, Repository,
@@ -99,7 +99,7 @@ pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) cells: Option<Arc<crate::cells::CellClient>>,
-    owner_routing: Option<http::owner::Routing>,
+    pub(crate) owner_routing: Option<http::owner::Routing>,
     native_services: Option<Arc<dyn NativeDomain>>,
     graceful_shutdown: AtomicBool,
     #[cfg(test)]
@@ -132,6 +132,7 @@ pub(crate) struct Server {
     pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
     pub(crate) clones: Arc<Clones>,
+    pub(crate) replies: Replies,
     #[cfg(feature = "provider-cdn")]
     pub(crate) lfs_read_cache: Option<crab_cache_store::lfs::LfsPayloadCache>,
     pub(crate) content_retention: crab_coordination::read_retention_runtime::ReadRetentionSession,
@@ -225,6 +226,7 @@ impl Server {
             leaf_memory: LeafMemory::new(capacity::for_test().leaf_memory_bytes()),
             local_staging,
             clones,
+            replies: Replies::new(capacity::for_test().reply_memory_bytes()),
             #[cfg(feature = "provider-cdn")]
             lfs_read_cache,
             content_retention: Default::default(),
@@ -827,7 +829,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         peer_work.clone(),
         management_shutdown.clone(),
     )?;
-    let transport = crate::peer::PeerTransport::start(&tls).await?;
+    let transport = crate::peer::PeerTransport::new(&tls)?;
     // Other nodes need this one before it is open, see `while_opening`.
     let management_open = Arc::new(tokio::sync::SetOnce::new());
     let management = crate::peer::while_opening(incoming.clone(), management_open.clone());
@@ -849,14 +851,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         transport.stream_http.clone(),
         budget,
     )
-    .await;
-    let started = match started {
-        Ok(started) => started,
-        Err(error) => {
-            let _ = transport.shutdown().await;
-            return Err(error.into());
-        }
-    };
+    .await?;
     let catalog = CatalogStore::with_cells(root, started.client.clone());
     let repositories = match load_repositories(&catalog).await {
         Ok(repositories) => repositories,
@@ -871,9 +866,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
                 .map_err(crate::cells::Error::sdk)
                 .map_err(crate::Error::Cell)
                 .and_then(serving_shutdown);
-            let transport_result = transport.shutdown().await;
             stopped?;
-            transport_result?;
             return Err(error);
         }
     };
@@ -953,6 +946,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),
         local_staging,
         clones,
+        replies: Replies::new(capacity.reply_memory_bytes()),
         #[cfg(feature = "provider-cdn")]
         lfs_read_cache,
         content_retention: Default::default(),
@@ -1315,7 +1309,6 @@ async fn run(config: Config, role: Role) -> Result<()> {
         };
         peer_work.close();
         peer_work.wait().await;
-        let peers = transport.shutdown().await;
         public_result
             .and(s3)
             .and(huggingface)
@@ -1324,7 +1317,6 @@ async fn run(config: Config, role: Role) -> Result<()> {
             .and(maintenance)
             .and(background_result)
             .and(management)
-            .and(peers)
     };
     let cleaned = tokio::time::timeout_at(deadline, cleanup)
         .await

@@ -153,6 +153,13 @@ mod tests {
 
     use super::*;
 
+    fn accepted(sequence: u64) -> Outcome {
+        Outcome::Accepted {
+            sequence,
+            delivers: false,
+        }
+    }
+
     /// Commit pushes that all arrive while the first requests are on their way.
     /// Returns their answers with the pushes of each request.
     async fn commit(
@@ -166,10 +173,7 @@ mod tests {
                 lock(&groups).push(pushes.clone());
                 replies.acquire().await.unwrap().forget();
                 send(&pushes)?;
-                let accepted = pushes.into_iter();
-                Ok(accepted
-                    .map(|sequence| Outcome::Accepted { sequence })
-                    .collect())
+                Ok(pushes.into_iter().map(accepted).collect())
             })
         });
         let reply = async { replies.add_permits(1_000) };
@@ -183,7 +187,7 @@ mod tests {
         let (answers, groups) =
             commit((0..pushes).map(|push| (push, 1)).collect(), |_| Ok(())).await;
         for (sequence, answer) in (0..).zip(answers) {
-            assert_eq!(answer.unwrap(), Some(Outcome::Accepted { sequence }));
+            assert_eq!(answer.unwrap(), Some(accepted(sequence)));
         }
         let sizes = groups.iter().map(Vec::len).collect::<Vec<_>>();
         assert_eq!(sizes, [1, 1, 1, 1, MAX_GROUP, 3]);

@@ -35,7 +35,7 @@ Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` 
   Source: `crates/crab-git/src/refname.rs`.
 - A receive plan is not publication authority: callers supply policy, verify pointer dependencies, and recheck the captured base under writer leases.
   Source: `crates/crab-git/src/receive_plan/mod.rs`.
-- `GraphSource::trusted_kinds` and quarantine's base lookup answer only for objects whose complete closure is proven visible. Validation skips everything below them, so presence in a pack or locator is never enough.
+- `GraphSource::trusted_kinds` and quarantine's base lookup answer only for objects whose complete closure is proven visible. Validation skips everything below them, so presence in a pack or locator is never enough. It asks no such question about received trees and blobs, because it checks their links itself. A proof can cost a question to the closure of every ref, and files that return are common. `GraphSource::may_hold` only rules such objects out, and `true` proves nothing.
   Source: `crates/crab-git/src/receive_plan/graph.rs`.
 - Import, receive and the CLI push share one object rule set; change it only in `object_check`, or one publisher accepts objects another rejects. Pack installation verifies identities only; Git's own fsck severities differ from these rules.
   Sources: `crates/crab-git/src/object_check.rs`, `crates/crab-git/src/import_graph.rs`, `crates/crab-git/src/receive_plan/mod.rs` (`check_object`).

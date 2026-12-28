@@ -20,6 +20,8 @@ pub use crab_metadata::capsule_protocol::RootSnapshot;
 const REF_PREPARATION_CONCURRENCY: usize = 32;
 // Matches the provider upload part size; 10,000 parts cover 160 GiB.
 const STREAMED_RUN_PART_BYTES: usize = 16 * 1024 * 1024;
+/// Handing a smaller leaf to another thread takes longer than hashing it.
+pub const INLINE_BYTES: u64 = 64 * 1024;
 
 #[cfg(test)]
 mod publication_scaling_tests;

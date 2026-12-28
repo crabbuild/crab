@@ -1,6 +1,7 @@
 pub(crate) mod clones;
 mod keepalive;
 pub(crate) mod objects;
+pub(crate) mod replies;
 mod stall_limit;
 pub(crate) mod templates;
 
@@ -28,7 +29,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::{
     io::AsyncWrite,
-    sync::{Semaphore, SemaphorePermit},
+    sync::{Semaphore, SemaphorePermit, oneshot},
 };
 use tokio_util::{
     io::ReaderStream,
@@ -37,7 +38,10 @@ use tokio_util::{
 
 use crate::{
     auth::Principal,
-    server::{Server, http::owner::Admission},
+    server::{
+        Server,
+        http::owner::{self, Admission},
+    },
 };
 use stall_limit::{LEAST, StallLimit, give_way};
 
@@ -47,6 +51,8 @@ use stall_limit::{LEAST, StallLimit, give_way};
 pub(crate) const MAX_BODY_BYTES: usize = wire::MAX_REQUEST_BYTES + 4 * 65_536;
 /// Largest request body that may arrive without a slot. Few are larger.
 const SMALL_BODY_BYTES: usize = 64 * 1024;
+/// How long a client may wait for a pack before its reply starts.
+const SILENCE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GitError {
@@ -356,6 +362,9 @@ pub(crate) async fn upload_pack_read(
         .extensions()
         .get::<Arc<Admission>>()
         .and_then(|owner| owner.epoch_for(entry.id));
+    // Names the reply that a peer already has for its client.
+    let known = headers.get(replies::TAG).cloned();
+    let known = known.filter(|_| owner::is_forwarded(&request));
     let pinned_import = server
         .git_import
         .as_ref()
@@ -439,13 +448,14 @@ pub(crate) async fn upload_pack_read(
             let work = fetch(server, entry, request, band, pinned_import, scope, guard);
             let work = async { work.await.unwrap_or_else(IntoResponse::into_response) };
             let waiting = std::future::ready(band.is_some());
-            Ok(keepalive::reply(work, waiting, keepalive::PROGRESS, headers).await)
+            let reply = keepalive::reply(work, waiting, keepalive::PROGRESS, headers).await;
+            Ok(replies::confirm(reply, known.as_ref()))
         }
         _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
     }
 }
 
-/// Plan one fetch and stream its pack. A `band` multiplexes the whole reply.
+/// Plan one fetch and send its pack. A `band` multiplexes the whole reply.
 async fn fetch(
     server: Arc<Server>,
     entry: Arc<crate::repository::Repository>,
@@ -458,7 +468,7 @@ async fn fetch(
     let cancel = guard.disarm();
     let guard = cancel.clone().drop_guard();
     let mut response = Vec::new();
-    let permit = server.acquire_git_transfer(&cancel).await?;
+    let mut permit = Some(server.acquire_git_transfer(&cancel).await?);
     let (view, repository) = match pinned_import {
         Some(capture) => capture,
         None => {
@@ -469,12 +479,13 @@ async fn fetch(
                 &[]
             };
             let options = upload_pack_repository_options()?;
+            let options = options.without_ref_namespace(ACTIONS_EVENTS);
             entry
                 .open_listed_repository(&server, wants, options, &cancel)
                 .await?
         }
     };
-    let headers = pack_headers(&server, scope.is_some());
+    let mut headers = pack_headers(&server, scope.is_some());
     let scoped_refs = scoped(scope.as_ref(), repository.refs())?;
     let advertised = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
     if let Some(scoped_refs) = &scoped_refs
@@ -485,27 +496,37 @@ async fn fetch(
     {
         return Err(crab_read::ReadError::UnauthorizedObject.into());
     }
-    let clone = match band {
-        // Only a reply that is multiplexed throughout can carry empty packets while
-        // its client waits for others.
-        Some(_) => join_clones(&server, &view, &repository, advertised, &request, &cancel).await?,
-        None => None,
-    };
-    let source = match clone {
-        Some(clone) => Source::Shared(clone),
-        None => match select(&view, &repository, advertised, &request, &cancel).await? {
-            Reply::Pack(selection) => Source::Own(selection),
-            Reply::Acknowledgments(common) => {
-                wire::write_acknowledgments(&mut response, &common, band, &cancel).await?;
-                return Ok((
-                    [("content-type", "application/x-git-upload-pack-result")],
-                    response,
-                )
-                    .into_response());
+    let mut clone = join_clones(&server, &view, &repository, advertised, &request, &cancel).await?;
+    let is_follower = clone.as_ref().is_some_and(|clone| !clone.is_first);
+    if is_follower {
+        // Waiting for another client's pack uses nothing up.
+        permit = None;
+    }
+    let selection = match &clone {
+        // This reply is multiplexed throughout, so it can carry empty packets while its
+        // client waits for others.
+        Some(_) if band.is_some() => None,
+        Some(clone) if clone.is_built_within(SILENCE).await => None,
+        // Any other reply can carry them once it names the boundary of its pack.
+        _ => {
+            let _slot = match &permit {
+                Some(_) => None,
+                None => Some(server.acquire_git_transfer(&cancel).await?),
+            };
+            match select(&view, &repository, advertised, &request, &cancel).await? {
+                Reply::Pack(selection) => Some(selection),
+                Reply::Acknowledgments(common) => {
+                    wire::write_acknowledgments(&mut response, &common, band, &cancel).await?;
+                    return Ok((
+                        [("content-type", "application/x-git-upload-pack-result")],
+                        response,
+                    )
+                        .into_response());
+                }
             }
-        },
+        }
     };
-    if let Source::Own(selection) = &source
+    if let Some(selection) = &selection
         && !request.done
     {
         wire::write_packet(&mut response, b"acknowledgments\n", band, &cancel).await?;
@@ -521,7 +542,7 @@ async fn fetch(
         wire::write_packet(&mut response, b"ready\n", band, &cancel).await?;
         wire::write_delimiter(&mut response, &cancel).await?;
     }
-    if let Source::Own(FetchSelection::Planned(plan)) = &source
+    if let Some(FetchSelection::Planned(plan)) = &selection
         && (!plan.shallow.is_empty() || !plan.unshallow.is_empty())
     {
         wire::write_packet(&mut response, b"shallow-info\n", band, &cancel).await?;
@@ -540,111 +561,123 @@ async fn fetch(
     }
     // The boundary of a native or shared response is known once its pack is there,
     // so its shallow-info and packfile lines follow generation.
-    let planned = matches!(source, Source::Own(FetchSelection::Planned(_)));
+    let planned = matches!(selection, Some(FetchSelection::Planned(_)));
     if planned {
         wire::write_packet(&mut response, b"packfile\n", band, &cancel).await?;
+    } else if selection.is_some() && is_follower {
+        // This reply stays silent until its pack is there, so it must not wait for others.
+        clone = None;
     }
-    let mut permit = Some(permit);
-    if let Source::Shared(clone) = &source
-        && !clone.is_first
-    {
-        // Waiting for another client's pack uses nothing up.
-        permit = None;
-    }
+    let is_shared = clone.is_some();
+    let build = {
+        let (server, cancel) = (Arc::clone(&server), cancel.clone());
+        async move {
+            let build = async {
+                // A finished pack uses only disk, which it holds itself. The next
+                // transfer can start while a slow client downloads this one.
+                let _permit = match permit {
+                    Some(permit) => permit,
+                    None => server.acquire_git_transfer(&cancel).await?,
+                };
+                let selection = match selection {
+                    Some(selection) => selection,
+                    None => {
+                        let refs = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
+                        plan(&view, &repository, refs, &request, &cancel).await?
+                    }
+                };
+                generate(&repository, &selection, &request, &cancel).await
+            };
+            match &clone {
+                Some(clone) => clone.pack(&cancel, build).await,
+                None => build.await,
+            }
+        }
+    };
+    let (whole, small) = oneshot::channel();
     let (writer, reader) = tokio::io::duplex(128 * 1024);
     let mut writer = StallLimit::new(writer);
-    let transfer_cancel = cancel.clone();
     tokio::spawn(async move {
         let mut packfile_started = planned;
+        // The reply starts as a stream once this is gone.
+        let mut whole = Some(whole);
         let result = async {
-            wire::write_all_cancellable(&mut writer, &response, &transfer_cancel).await?;
-            // A planned reply has opened its packfile section. Other replies can
-            // carry an empty packet only when they are multiplexed throughout.
-            let quiet = if planned {
-                Some(keepalive::DATA)
-            } else {
-                band.map(|_| keepalive::PROGRESS)
-            };
-            let generated = async {
-                let clone = match &source {
-                    Source::Own(selection) => {
-                        return generate(&repository, selection, &request, &transfer_cancel).await;
-                    }
-                    Source::Shared(clone) => clone,
-                };
-                let build = async {
-                    let _permit = match permit.take() {
-                        Some(permit) => permit,
-                        None => server.acquire_git_transfer(&transfer_cancel).await?,
+            tokio::pin!(build);
+            let pack = match tokio::time::timeout(SILENCE, &mut build).await {
+                Ok(pack) => pack?,
+                Err(_) => {
+                    whole = None;
+                    // A planned reply has opened its packfile section. Other replies can
+                    // carry an empty packet only when they are multiplexed throughout.
+                    let quiet = if planned {
+                        Some(keepalive::DATA)
+                    } else {
+                        band.map(|_| keepalive::PROGRESS)
                     };
-                    let cancel = &transfer_cancel;
-                    let refs = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
-                    let selection = plan(&view, &repository, refs, &request, cancel).await?;
-                    let pack = generate(&repository, &selection, &request, cancel).await?;
-                    Ok(match selection {
-                        FetchSelection::Planned(plan) => pack.with_shallow_boundary(plan.shallow),
-                        FetchSelection::Native(_) => pack,
-                    })
-                };
-                clone.pack(&transfer_cancel, build).await
-            };
-            let pack = keepalive::during(&mut writer, quiet, &transfer_cancel, generated).await??;
-            if !packfile_started {
-                let mut lines = Vec::new();
-                if !pack.shallow_boundary().is_empty() {
-                    wire::write_packet(&mut lines, b"shallow-info\n", band, &transfer_cancel)
-                        .await?;
-                    for oid in pack.shallow_boundary() {
-                        wire::write_packet(
-                            &mut lines,
-                            format!("shallow {oid}\n").as_bytes(),
-                            band,
-                            &transfer_cancel,
-                        )
-                        .await?;
-                    }
-                    wire::write_delimiter(&mut lines, &transfer_cancel).await?;
+                    let opening = std::mem::take(&mut response);
+                    keepalive::during(&mut writer, &opening, quiet, &cancel, build).await??
                 }
-                wire::write_packet(&mut lines, b"packfile\n", band, &transfer_cancel).await?;
-                wire::write_all_cancellable(&mut writer, &lines, &transfer_cancel).await?;
+            };
+            if !packfile_started {
+                if !pack.shallow_boundary().is_empty() {
+                    wire::write_packet(&mut response, b"shallow-info\n", band, &cancel).await?;
+                    for oid in pack.shallow_boundary() {
+                        let line = format!("shallow {oid}\n");
+                        wire::write_packet(&mut response, line.as_bytes(), band, &cancel).await?;
+                    }
+                    wire::write_delimiter(&mut response, &cancel).await?;
+                }
+                wire::write_packet(&mut response, b"packfile\n", band, &cancel).await?;
                 packfile_started = true;
             }
-            drop((source, repository, view, scoped_refs));
-            // A finished pack uses only disk, which it holds itself. Let the next
-            // transfer start while a slow client downloads this one.
-            drop(permit);
+            if let Some(whole) = whole.take()
+                && let Some(reply) = server.replies.whole(&pack, &response, is_shared).await?
+            {
+                // It fails only if the client is gone.
+                let _ = whole.send(reply);
+                return Ok(());
+            }
+            wire::write_all_cancellable(&mut writer, &response, &cancel).await?;
+            response.clear();
             let taken = writer.taken();
             tokio::select! {
-                sent = pack.write_sideband(&mut writer, &transfer_cancel) => sent?,
+                sent = pack.write_sideband(&mut writer, &cancel) => sent?,
                 // A small pack holds little that others could use.
                 () = give_way(taken, &server.local_staging), if pack.size() >= LEAST => {
                     return Err(GitError::GaveWay);
                 }
             }
-            wire::write_flush(&mut writer, &transfer_cancel).await?;
+            wire::write_flush(&mut writer, &cancel).await?;
             Ok::<(), GitError>(())
         }
         .await;
         if let Err(error) = result
-            && !transfer_cancel.is_cancelled()
+            && !cancel.is_cancelled()
         {
             tracing::warn!(error = ?error, "Git fetch ended without its complete pack");
+            drop(whole);
             // Unless the whole reply is multiplexed, a failure sideband
             // belongs to the packfile section.
             if !packfile_started && band.is_none() {
-                let _ =
-                    wire::write_packet(&mut writer, b"packfile\n", None, &transfer_cancel).await;
+                let _ = wire::write_packet(&mut response, b"packfile\n", None, &cancel).await;
             }
             let message = transfer_failure(&error).as_bytes();
-            let _ = wire::write_packet(&mut writer, message, Some(3), &transfer_cancel).await;
-            let _ = wire::write_flush(&mut writer, &transfer_cancel).await;
+            let _ = wire::write_packet(&mut response, message, Some(3), &cancel).await;
+            let _ = wire::write_flush(&mut response, &cancel).await;
+            let _ = wire::write_all_cancellable(&mut writer, &response, &cancel).await;
         }
     });
+    if let Ok(reply) = small.await {
+        if let Some(tag) = reply.tag {
+            headers.insert(replies::TAG, tag);
+        }
+        return Ok((headers, Body::from(reply.body)).into_response());
+    }
     // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
-    let stream = futures_util::stream::unfold(
-        (ReaderStream::new(reader), guard),
-        |(mut stream, guard)| async move { stream.next().await.map(|chunk| (chunk, (stream, guard))) },
-    );
+    let reader = ReaderStream::with_capacity(reader, 64 * 1024);
+    let stream = futures_util::stream::unfold((reader, guard), |(mut stream, guard)| async move {
+        stream.next().await.map(|chunk| (chunk, (stream, guard)))
+    });
     Ok((headers, Body::from_stream(stream)).into_response())
 }
 
@@ -693,13 +726,6 @@ fn pack_headers(server: &Server, scoped: bool) -> HeaderMap {
         );
     }
     headers
-}
-
-/// Where the pack of one reply comes from.
-enum Source {
-    Own(FetchSelection),
-    /// One of the clients that clone the same objects builds it for all.
-    Shared(clones::Joined),
 }
 
 /// Join the clients that clone the same objects, if this request is such a clone.
@@ -817,7 +843,7 @@ async fn generate(
                 &[]
             };
             let pack = repository.generate_pack_with_bases(&plan.object_ids, bases, cancel);
-            pack.await?
+            pack.await?.with_shallow_boundary(plan.shallow.clone())
         }
         FetchSelection::Native(selection) => {
             let pack = repository.generate_native_fetch_pack(selection, cancel);

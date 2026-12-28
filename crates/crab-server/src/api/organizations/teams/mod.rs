@@ -9,6 +9,7 @@ use crate::{
         directory::{ActorSummary, LookupProfiles},
         organization::{Caller, teams as native},
     },
+    repository::settings::Authority,
     server::Server,
 };
 use axum::{
@@ -515,11 +516,18 @@ async fn save(
             };
             outcome
         }
-        Submission::Cancel => app::command_output(
-            cells
-                .command::<native::Cancel>(address, app::mutation_identity()?, request)
-                .await,
-        )?,
+        Submission::Cancel => {
+            let outcome = app::command_output(
+                cells
+                    .command::<native::Cancel>(address, app::mutation_identity()?, request)
+                    .await,
+            )?;
+            if matches!(outcome, native::Outcome::Applied { .. }) {
+                // The command came first, perhaps just now.
+                Authority::settled().await;
+            }
+            outcome
+        }
     };
     let error = match outcome {
         native::Outcome::Applied { id } => {

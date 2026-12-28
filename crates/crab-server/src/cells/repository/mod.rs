@@ -143,7 +143,7 @@ pub(crate) mod search;
 mod settings;
 pub(crate) mod stars;
 mod statuses;
-pub(in crate::cells) use schema::initialize;
+pub(in crate::cells) use schema::{ensure_ready, identify};
 pub(crate) use search::index::SearchInput;
 pub(crate) use search::results::{DiscussionSummary, ListDiscussions};
 

@@ -2231,7 +2231,7 @@ async fn capsule_protocol_gc_retains_current_indexes_and_collects_stale_index_ge
         .lookup(
             store.as_storage(),
             &[[7; 20]],
-            &std::collections::HashMap::from([(pack_id, inventory)]),
+            &crab_metadata::shared_collections::SharedMap::from_iter([(pack_id, inventory)]),
         )
         .await
         .unwrap();
