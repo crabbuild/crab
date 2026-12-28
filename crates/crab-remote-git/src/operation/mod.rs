@@ -745,28 +745,17 @@ impl OperationContext {
         self.limits.max_fetched_bytes
     }
 
-    pub(crate) async fn single_pack_checksum_for_exact_objects(
+    /// See [`RemoteGitReader::pack_of_exact_objects`]. The caller charges the objects
+    /// if it uses the pack.
+    pub(crate) async fn pack_of_exact_objects(
         &self,
         pack_id: crab_xet::hash::MerkleHash,
         object_ids: &[gix_hash::ObjectId],
-        allowed_external_bases: &[gix_hash::ObjectId],
-    ) -> Result<Option<[u8; 20]>> {
+    ) -> Result<Option<([u8; 20], Vec<gix_hash::ObjectId>)>> {
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        let checksum = reader
-            .pack_checksum_for_exact_objects(
-                pack_id,
-                object_ids,
-                allowed_external_bases,
-                &self.budget,
-                &self.cancellation,
-            )
-            .await?;
-        if checksum.is_some() {
-            self.budget
-                .charge(BudgetDimension::LogicalObjects, object_ids.len() as u64)
-                .await?;
-        }
-        Ok(checksum)
+        reader
+            .pack_of_exact_objects(pack_id, object_ids, &self.budget, &self.cancellation)
+            .await
     }
 
     pub(crate) async fn download_pack_to_path(
@@ -1317,9 +1306,32 @@ impl OperationContext {
         self.read_objects_uncharged(oids).await
     }
 
+    /// Read such a batch with whole blocks of the packs, because the caller likely
+    /// wants the neighbors of these objects next.
+    pub async fn read_objects_ahead(
+        &self,
+        oids: &[gix_hash::ObjectId],
+    ) -> Result<Vec<crate::RemoteGitObject>> {
+        check_cancelled(&self.cancellation)?;
+        self.budget
+            .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
+            .await?;
+        let mut budget = self.budget.clone();
+        budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
+        self.read_objects_within(oids, &budget).await
+    }
+
     pub(crate) async fn read_objects_uncharged(
         &self,
         oids: &[gix_hash::ObjectId],
+    ) -> Result<Vec<crate::RemoteGitObject>> {
+        self.read_objects_within(oids, &self.budget).await
+    }
+
+    async fn read_objects_within(
+        &self,
+        oids: &[gix_hash::ObjectId],
+        budget: &OperationBudget,
     ) -> Result<Vec<crate::RemoteGitObject>> {
         self.check_read_authority().await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
@@ -1339,7 +1351,7 @@ impl OperationContext {
                     self.state.options.object_limits(),
                     self.limits,
                 ),
-                &self.budget,
+                budget,
                 &self.cancellation,
             )
             .instrument(self.span.clone())

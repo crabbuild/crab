@@ -2415,24 +2415,23 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
 }
 
 #[tokio::test]
-async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
+async fn an_exact_pack_names_the_bases_that_it_lacks() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let identity = RepositoryIdentity::new("provider", "repository", 1).expect("identity");
     let pack_id = MerkleHash::from_hex(&"33".repeat(32)).expect("pack hash");
-    let object = gix_hash::ObjectId::from([1; 20]);
-    let base = gix_hash::ObjectId::from([2; 20]);
+    let [object, other, base] = [1, 2, 3].map(|byte| gix_hash::ObjectId::from([byte; 20]));
     runtime
         .insert_pack_index(
             crate::runtime::PackIndexCacheKey::new(&identity, pack_id),
             Arc::new(PackIndex {
                 _reservation: None,
-                object_ids: vec![object],
-                pack_offsets: vec![100],
-                crc32: vec![11],
-                offset_order: vec![0],
+                object_ids: vec![object, other],
+                pack_offsets: vec![100, 150],
+                crc32: vec![11, 12],
+                offset_order: vec![0, 1],
                 pack_data_end: 200,
                 pack_checksum: [7; 20],
-                external_delta_bases: vec![(object, base)],
+                external_delta_bases: vec![(object, other), (other, base)],
                 kinds: Default::default(),
                 source_bytes: 1,
             }),
@@ -2443,7 +2442,7 @@ async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
         "repository",
         [GitPackInventoryEntry {
             pack_id,
-            object_count: 1,
+            object_count: 2,
             pack_size: 220,
         }],
         ReaderLimits::default(),
@@ -2455,20 +2454,14 @@ async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
     let cancellation = CancellationToken::new();
 
-    assert_eq!(
-        reader
-            .pack_checksum_for_exact_objects(pack_id, &[object], &[], &budget, &cancellation)
-            .await
-            .expect("unproven base check"),
-        None
-    );
-    assert_eq!(
-        reader
-            .pack_checksum_for_exact_objects(pack_id, &[object], &[base], &budget, &cancellation,)
-            .await
-            .expect("proven base check"),
-        Some([7; 20])
-    );
+    for (objects, expected) in [
+        (vec![object], None),
+        (vec![object, base], None),
+        (vec![other, object], Some(([7; 20], vec![base]))),
+    ] {
+        let pack = reader.pack_of_exact_objects(pack_id, &objects, &budget, &cancellation);
+        assert_eq!(pack.await.expect("pack index"), expected, "{objects:?}");
+    }
     runtime.shutdown().await;
 }
 

@@ -757,9 +757,8 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
         let pack = generate_pack_with_operation(
             &operation,
             &selection,
-            &[],
+            ThinBases::default(),
             Some(&selected),
-            false,
             "test",
             &cancellation,
         );
@@ -1157,53 +1156,13 @@ fn pack_entries_are_ordered_base_first_across_a_deep_chain() {
 }
 
 #[test]
-fn selected_pack_reuses_a_base_that_is_read_after_its_delta() {
-    let selected = [ObjectId::from([1; 20]), ObjectId::from([2; 20])]
-        .into_iter()
-        .collect::<HashSet<_>>();
+fn a_delta_stays_only_if_the_client_gets_or_has_its_base() {
     let entry = packed_entry(2, Some(1));
+    let (none, base) = (HashSet::new(), HashSet::from([ObjectId::from([1; 20])]));
 
-    assert!(!should_materialize_selected_entry(
-        &entry,
-        &selected,
-        &HashSet::new(),
-    ));
-}
-
-#[test]
-fn selected_pack_materializes_a_delta_base_outside_the_selection() {
-    let selected = [ObjectId::from([2; 20])]
-        .into_iter()
-        .collect::<HashSet<_>>();
-    let entry = packed_entry(2, Some(1));
-
-    assert!(should_materialize_selected_entry(
-        &entry,
-        &selected,
-        &HashSet::new(),
-    ));
-}
-
-#[test]
-fn external_thin_pack_retains_a_delta_without_materializing_its_base() {
-    let entry = packed_entry(2, Some(1));
-    let emitted = HashSet::new();
-    let thin_bases = HashSet::new();
-
-    assert!(!should_materialize_entry(
-        &entry,
-        None,
-        &emitted,
-        &thin_bases,
-        true,
-    ));
-    assert!(should_materialize_entry(
-        &entry,
-        None,
-        &emitted,
-        &thin_bases,
-        false,
-    ));
+    assert!(!should_materialize_entry(&entry, &base, &none));
+    assert!(!should_materialize_entry(&entry, &none, &base));
+    assert!(should_materialize_entry(&entry, &none, &none));
 }
 
 #[test]
@@ -1546,9 +1505,8 @@ async fn response_packs_preserve_bytes_across_displaced_delta_bases() {
             let result = generate_pack_with_operation(
                 &operation,
                 &oids,
-                &[],
+                ThinBases::default(),
                 selected.then_some(&selected_oids),
-                false,
                 "test",
                 &cancellation,
             )

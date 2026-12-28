@@ -3281,14 +3281,15 @@ impl RemoteGitReader {
         Ok(index)
     }
 
-    pub(crate) async fn pack_checksum_for_exact_objects(
+    /// Return the checksum of a pack if it holds exactly `object_ids`, with the bases
+    /// that its deltas need from outside of it.
+    pub(crate) async fn pack_of_exact_objects(
         &self,
         pack_id: MerkleHash,
         object_ids: &[gix_hash::ObjectId],
-        allowed_external_bases: &[gix_hash::ObjectId],
         budget: &OperationBudget,
         cancellation: &CancellationToken,
-    ) -> Result<Option<[u8; 20]>> {
+    ) -> Result<Option<([u8; 20], Vec<gix_hash::ObjectId>)>> {
         let index = self.load_pack_index(pack_id, budget, cancellation).await?;
         if index.object_ids.len() != object_ids.len() {
             return Ok(None);
@@ -3299,13 +3300,9 @@ impl RemoteGitReader {
         if !matches {
             return Ok(None);
         }
-        if index.external_delta_bases.iter().any(|(_, base)| {
-            !object_ids.iter().any(|oid| oid == base)
-                && !allowed_external_bases.iter().any(|oid| oid == base)
-        }) {
-            return Ok(None);
-        }
-        Ok(Some(index.pack_checksum))
+        let bases = index.external_delta_bases.iter().map(|(_, base)| *base);
+        let outside = bases.filter(|base| index.object_ids.binary_search(base).is_err());
+        Ok(Some((index.pack_checksum, outside.collect())))
     }
 
     pub(crate) async fn download_pack_to_path(

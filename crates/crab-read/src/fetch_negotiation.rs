@@ -4,6 +4,7 @@
 //! difference and not the repository. A response may repeat what the client has.
 //! It never omits what the client lacks.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::future::Future;
 use std::iter::Peekable;
@@ -12,8 +13,8 @@ use std::time::Instant;
 use crab_git::repack::{IncludedTag, NativeFetch};
 use crab_metadata::capsule_protocol::{CapturedVisibility, Closure};
 use crab_remote_git::{
-    CorruptionStage, Error, OperationContext, OperationKind, RemoteGitObject, RemoteGitRepository,
-    RepositoryRefs, Result,
+    CompletedClosures, CorruptionStage, Error, OperationContext, OperationKind, RemoteGitObject,
+    RemoteGitRepository, RepositoryRefs, Result,
 };
 use gix_hash::ObjectId;
 use gix_object::{CommitRef, Kind, TagRef, TreeRefIter, tree::EntryRef};
@@ -38,6 +39,8 @@ const HELD_CLOSURES: usize = 16;
 const READ_OBJECTS: usize = 256;
 /// Commits that the walk passes at once, newest first.
 const WALK_COMMITS: usize = 32;
+/// How often the walk goes on although only commits of the client are left.
+const WALK_PAST: usize = 64;
 /// Links to parents, and trees to compare, that the walk keeps in memory. More of
 /// them count as long history, like too many commits.
 const WALK_PARENTS: usize = 64 * 1024;
@@ -175,10 +178,16 @@ impl<'a> FetchNegotiation<'a> {
         self.known = known.collect();
     }
 
-    /// List the haves that are known to lie in a visible ref, in the client's order.
+    /// Look up which haves lie in a visible ref, and list them in the client's order.
     pub async fn common_haves(&mut self) -> ReadResult<Vec<ObjectId>> {
         self.decide_haves().await.map_err(read_error)?;
-        Ok(self.common().map(ObjectId::from).collect())
+        Ok(self.known_haves())
+    }
+
+    /// List the haves that are known to be common so far, in the client's order.
+    #[must_use]
+    pub fn known_haves(&self) -> Vec<ObjectId> {
+        self.common().map(ObjectId::from).collect()
     }
 
     /// The haves that are known to be common so far.
@@ -297,11 +306,20 @@ impl<'a> FetchNegotiation<'a> {
             .operation(OperationKind::UploadPack, self.cancel)
             .await?;
         let selected = self.select(&operation, include_tags).await;
-        let selected = operation.finish(selected).await.map_err(read_error)?;
-        if let Some((FetchSelection::Native(_), _)) = selected
-            && !repository.can_fetch_natively().map_err(read_error)?
-        {
-            return Ok(None);
+        let mut selected = operation.finish(selected).await.map_err(read_error)?;
+        match &mut selected {
+            Some((FetchSelection::Native(_), _))
+                if !repository.can_fetch_natively().map_err(read_error)? =>
+            {
+                return Ok(None);
+            }
+            Some((FetchSelection::Planned(plan), _)) => {
+                let wants = self.wants.iter();
+                let wanted = wants.filter_map(|want| self.known.get(want).copied());
+                let completed = CompletedClosures::new(self.closures, wanted.collect());
+                plan.completed = Some(completed);
+            }
+            _ => {}
         }
         if let Some((selection, strategy)) = &selected {
             let planned = match selection {
@@ -376,7 +394,7 @@ impl<'a> FetchNegotiation<'a> {
             filter: UploadPackFilter::None,
             include_tags,
             object_ids: selected.objects.into_iter().map(ObjectId::from).collect(),
-            required_bases: Vec::new(),
+            completed: None,
             shallow: Vec::new(),
             unshallow: Vec::new(),
         };
@@ -537,7 +555,8 @@ impl<'a> FetchNegotiation<'a> {
         Ok(())
     }
 
-    /// Pass objects to `visit` in their order. Only a part of them is in memory.
+    /// Pass commits or tags to `visit` in their order. Only a part of them is in
+    /// memory. Packs keep them together, so one read brings along what follows.
     async fn read(
         &self,
         operation: &OperationContext,
@@ -547,7 +566,7 @@ impl<'a> FetchNegotiation<'a> {
         let mut size = READ_OBJECTS;
         while !oids.is_empty() {
             let (now, later) = oids.split_at(size.min(oids.len()));
-            let Some(objects) = self.read_together(operation, now).await? else {
+            let Some(objects) = self.read_together(operation, now, true).await? else {
                 size = now.len() / 2;
                 continue;
             };
@@ -566,12 +585,19 @@ impl<'a> FetchNegotiation<'a> {
         &self,
         operation: &OperationContext,
         oids: &[Oid],
+        with_neighbors: bool,
     ) -> Result<Option<Vec<RemoteGitObject>>> {
         if self.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let ids = oids.iter().copied().map(ObjectId::from);
-        match operation.read_objects(&ids.collect::<Vec<_>>()).await {
+        let ids = ids.collect::<Vec<_>>();
+        let objects = if with_neighbors {
+            operation.read_objects_ahead(&ids).await
+        } else {
+            operation.read_objects(&ids).await
+        };
+        match objects {
             Err(error) if oids.len() > 1 && error.is_short_of_memory() => Ok(None),
             objects => objects.map(Some),
         }
@@ -685,6 +711,7 @@ impl Walk<'_> {
         let mut met = HashSet::new();
         open.retain(|oid| met.insert(*oid));
         let mut queue = BinaryHeap::new();
+        let mut past = 0;
         loop {
             // The walk ends at these commits, so it need not read them.
             let found = self.negotiation.holds(self.held, &open).await?;
@@ -715,10 +742,28 @@ impl Walk<'_> {
             }
             open.clear();
             if queue.iter().all(|(_, oid)| held.contains(oid)) {
-                break;
+                // Some clocks are wrong. So a commit that the client has can still lead
+                // to one that counts as new, unless it is older.
+                let new = commits.iter().filter(|(oid, _)| !held.contains(*oid));
+                let oldest = new.map(|(_, commit)| commit.time).min();
+                let next = queue.peek().map(|(time, _)| *time);
+                if oldest.is_none() || next < oldest || past == WALK_PAST {
+                    break;
+                }
+                past += 1;
             }
+            let mut has_new = false;
             for _ in 0..WALK_COMMITS {
-                let Some((_, oid)) = queue.pop() else { break };
+                let Some((_, oid)) = queue.peek().copied() else {
+                    break;
+                };
+                // The parents of a commit that the client has tell nothing as long
+                // as newer commits are open that it lacks.
+                if held.contains(&oid) && has_new {
+                    break;
+                }
+                has_new |= !held.contains(&oid);
+                queue.pop();
                 let Some(commit) = commits.get(&oid) else {
                     continue;
                 };
@@ -738,7 +783,8 @@ impl Walk<'_> {
         }
         let new = commits.iter().filter(|(oid, _)| !held.contains(*oid));
         let mut new = new.collect::<Vec<_>>();
-        new.sort_unstable_by_key(|(oid, _)| **oid);
+        // The versions of a directory follow each other, so that reads share them.
+        new.sort_unstable_by_key(|(oid, commit)| (Reverse(commit.time), **oid));
         let parents = new.iter().flat_map(|(_, commit)| commit.compared());
         let unread = parents.filter(|parent| !commits.contains_key(*parent));
         let unread = unread.copied().collect::<BTreeSet<_>>();
@@ -778,30 +824,26 @@ impl Walk<'_> {
         selected: &mut Selected,
     ) -> Result<bool> {
         let mut compared = HashSet::new();
+        level.retain(|candidate| {
+            !candidate.parents.contains(&candidate.tree) && compared.insert(candidate.clone())
+        });
         let mut new = Vec::new();
         let mut size = READ_OBJECTS;
         while !level.is_empty() {
-            level.retain(|candidate| {
-                !candidate.parents.contains(&candidate.tree)
-                    && !selected.contains(&candidate.tree)
-                    && compared.insert(candidate.clone())
-            });
-            if compared.len() > WALK_TREES {
-                return Ok(false);
-            }
+            level.retain(|candidate| !selected.contains(&candidate.tree));
             let trees = level.iter().map(|candidate| candidate.tree).collect();
             let trees = self.negotiation.without(self.held, trees).await?;
             new.extend(&trees);
             let trees = trees.into_iter().collect::<HashSet<_>>();
             level.retain(|candidate| trees.contains(&candidate.tree));
 
-            let mut next = HashSet::new();
+            let mut next = Vec::new();
             let mut open = level.as_slice();
             while !open.is_empty() {
-                let mut trees = 0;
+                let mut trees = HashSet::<&Oid>::new();
                 let fitting = open.iter().take_while(|candidate| {
-                    trees += 1 + candidate.parents.len();
-                    trees <= size
+                    trees.extend(candidate.trees());
+                    trees.len() <= size
                 });
                 let (now, later) = open.split_at(fitting.count().max(1));
                 // One candidate alone may have to do with fewer parents.
@@ -810,7 +852,9 @@ impl Walk<'_> {
                     .flat_map(|candidate| candidate.trees().take(size));
                 let trees = trees.copied().collect::<BTreeSet<_>>();
                 let trees = trees.into_iter().collect::<Vec<_>>();
-                let read = self.negotiation.read_together(self.operation, &trees);
+                let read = self
+                    .negotiation
+                    .read_together(self.operation, &trees, false);
                 let Some(read) = read.await? else {
                     size = trees.len() / 2;
                     continue;
@@ -818,14 +862,20 @@ impl Walk<'_> {
                 let trees = trees.iter().zip(&read).collect::<HashMap<_, _>>();
                 for candidate in now {
                     tokio::task::consume_budget().await;
-                    if !candidate.compare(&trees, &mut next, blobs)? {
+                    let nested = candidate.compare(&trees, blobs)?;
+                    next.extend(
+                        nested
+                            .into_iter()
+                            .filter(|new| compared.insert(new.clone())),
+                    );
+                    if compared.len() > WALK_TREES {
                         return Ok(false);
                     }
                 }
                 open = later;
                 size = READ_OBJECTS.min(2 * size);
             }
-            level = next.into_iter().collect();
+            level = next;
         }
         selected.extend(new);
         Ok(true)
@@ -881,14 +931,13 @@ impl Candidate {
         std::iter::once(&self.tree).chain(&self.parents)
     }
 
-    /// Add what the tree has and none of its parents that are in `trees` has.
-    /// Returns false if that is too much.
+    /// Add the blobs that the tree has and none of its parents in `trees` has, and
+    /// return such directories.
     fn compare(
         &self,
         trees: &HashMap<&Oid, &RemoteGitObject>,
-        candidates: &mut HashSet<Self>,
         blobs: &mut BTreeSet<Oid>,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Self>> {
         let mut parents = Vec::with_capacity(self.parents.len());
         for parent in self.parents.iter().filter_map(|parent| trees.get(parent)) {
             parents.push(entries(parent)?.peekable());
@@ -896,7 +945,7 @@ impl Candidate {
         let Some(tree) = trees.get(&self.tree) else {
             return Err(corrupt(CorruptionStage::Tree));
         };
-        let mut found = Vec::new();
+        let (mut nested, mut found) = (Vec::new(), Vec::new());
         for entry in entries(tree)? {
             let entry = entry?;
             found.clear();
@@ -911,12 +960,9 @@ impl Candidate {
                 blobs.insert(oid);
                 continue;
             }
-            candidates.insert(Self::new(oid, found.iter().copied()));
-            if candidates.len() > WALK_TREES {
-                return Ok(false);
-            }
+            nested.push(Self::new(oid, found.iter().copied()));
         }
-        Ok(true)
+        Ok(nested)
     }
 }
 
@@ -1035,12 +1081,10 @@ mod tests {
         let candidate = Candidate::new([10; 20], [[12; 20], [11; 20], [12; 20]]);
         let trees = [&new, &parent, &other];
         let trees = candidate.trees().zip(trees).collect::<HashMap<_, _>>();
-        let (mut candidates, mut blobs) = (HashSet::new(), BTreeSet::new());
-        let compared = candidate.compare(&trees, &mut candidates, &mut blobs);
-        assert!(compared.unwrap());
+        let mut blobs = BTreeSet::new();
+        let nested = candidate.compare(&trees, &mut blobs).unwrap();
         assert_eq!(blobs, BTreeSet::from([[2; 20], [3; 20]]));
-        let both = Candidate::new([7; 20], [[5; 20]]);
-        assert_eq!(candidates, HashSet::from([both]));
+        assert_eq!(nested, [Candidate::new([7; 20], [[5; 20]])]);
     }
 
     #[test]
