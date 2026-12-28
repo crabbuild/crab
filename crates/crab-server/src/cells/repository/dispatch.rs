@@ -32,7 +32,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == deploy_tokens::PrepareAudit::ID
         || id == deploy_tokens::Acknowledge::ID
         || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
-        || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID)
+        || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID | iceberg_maintenance::Schedule::ID)
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
@@ -364,6 +364,9 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         iceberg_maintenance::Claim::ID => {
             invoke_mutation::<iceberg_maintenance::Claim>(context, input)
+        }
+        iceberg_maintenance::Schedule::ID => {
+            invoke_mutation::<iceberg_maintenance::Schedule>(context, input)
         }
         iceberg_maintenance::Finish::ID => {
             invoke_mutation::<iceberg_maintenance::Finish>(context, input)

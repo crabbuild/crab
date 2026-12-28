@@ -81,6 +81,7 @@ pub(in crate::cells) fn initialize(
             | (iceberg_maintenance::Configure::ID, true)
             | (iceberg_maintenance::Claim::ID, true)
             | (iceberg_maintenance::Finish::ID, true)
+            | (iceberg_maintenance::Schedule::ID, true)
             | (dataset_exports::Change::ID, true)
             | (dataset_exports::Inspect::ID, false)
             | (dataset_sql::Change::ID, true)

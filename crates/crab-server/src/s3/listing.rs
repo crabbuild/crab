@@ -258,6 +258,7 @@ impl Tenants {
     pub(super) async fn objects(
         &self,
         req: S3Request<ListObjectsV2Input>,
+        v2: bool,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
         protocol::reject_list_extensions(&req.input)?;
         let url_encode = protocol::list_url_encoding(req.input.encoding_type.as_ref())?;
@@ -267,7 +268,8 @@ impl Tenants {
         }
         let max_keys = max_keys.min(MAX_KEYS);
         let limit = usize::try_from(max_keys).map_err(|_| s3_error!(InvalidArgument))?;
-        if limit == 0 {
+        let table = super::tables::repository(&req.input.bucket);
+        if limit == 0 && table.is_none() {
             return Ok(S3Response::new(
                 Page::default().output(&req, max_keys, url_encode)?,
             ));
@@ -286,8 +288,8 @@ impl Tenants {
             .as_deref()
             .filter(|delimiter| !delimiter.is_empty())
             .map(|_| b'/');
-        let page = if let Some(id) = super::tables::repository(&req.input.bucket) {
-            self.table_keys(&principal, id, prefix, after, delimiter.is_some(), limit)
+        let page = if let Some(id) = table {
+            self.table_keys(&principal, id, &req.input, v2, limit)
                 .await?
         } else {
             match prefix.split_once('/') {

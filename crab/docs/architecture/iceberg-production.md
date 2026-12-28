@@ -326,9 +326,24 @@ and [storage contracts](../../../crates/crab-storage/).
 
 ### Gateway release
 
-1. Replace the 10,000-object folder materialization with bounded provider
-   pages. Bind continuation to repository, placement, allowed prefix,
-   delimiter and last emitted key or common prefix. Recheck access per page.
+The gateway now streams unordered listings into a sorted page with one
+lookahead entry. V2 tokens bind the last emitted key or common prefix to
+the repository, ownership epoch, placement, prefix and delimiter. Each
+request repeats admission. Full unconditional reads use the GET metadata.
+Ranged and conditional reads compare the HEAD and GET responses before
+streaming the body.
+
+[Table object listings](../../../crates/crab-server/src/s3/table_listing.rs)
+can now exceed 10,000 objects. A large V2 continuation can reuse a
+64 MiB sorted window after checking the backing store and writer epochs.
+A stable 100,001-object fixture takes two full scans over 101 client
+pages. Four concurrent listings per listener and a 120-second deadline
+bound admission. An uncached request still scans the entire folder.
+
+1. Bound provider requests per cold page.
+   Require ordering by decoded key or an equivalent ordered index.
+   The generic store stream promises no ordering. Stopping after the
+   first page of provider results could hide keys on subsequent pages.
    Test empty pages, duplicates across boundaries and concurrent changes.
    Keep REST catalog pagination pinned to its Git commit. S3 listings have
    a separate live object contract.
@@ -385,17 +400,27 @@ All uploads still pass through Crab.
 [compactor](../../../crates/crab-server/src/iceberg/maintenance/compact.rs)
 and [publication](../../../crates/crab-server/src/iceberg/commit.rs).
 
-Today one scheduled run can compact one group of at most 128 files and
-128 MiB. The planner considers 4,096 live files. Repository discovery stops
-at 256 tables or namespaces. A 10 MiB file every minute adds 1,440 files
-and 14.06 GiB per day. Even a full daily batch covers under 1% of those bytes.
+A scheduled run can compact four groups of up to 128 files and 128 MiB
+each in one table. The job processes groups sequentially and publishes a
+single v2 replacement. Catalog snapshot commits enqueue per-table work
+on the configured branch. Each table becomes due ten minutes after its
+first notification. A full four-group rewrite queues another turn if a
+pair of untouched files still fits. Daily reconciliation rotates its
+starting table and covers missed notifications and Git changes within
+the 256-table and 256-namespace limits.
+
+The planner considers 4,096 live files. A 10 MiB file every minute adds
+1,440 files and 14.06 GiB per day. Ten such files fit in one group at
+the first deadline. Qualify sustained throughput under queue contention,
+the 120-second execution deadline and competing reads.
 
 ### Schedule work per table
 
 1. Extend the existing policy with per-table overrides for minimum small-file
    count, target bytes, delete density, snapshot retention, maximum delay and
    resource budget. Begin with a 256 MiB target and test 64–512 MiB. Use a
-   durable post-publication notification and bounded reconciliation cursor.
+   publication outbox and bounded reconciliation cursor. Today a crash
+   between Git publication and the Cell command can lose a notification.
    Do not scan every repository's manifests on a timer.
 2. Page discovery from a pinned root. Coalesce work by repository, branch,
    table UUID and policy revision. Persist the base head, snapshot, partition
@@ -421,7 +446,7 @@ before reporting cancellation or scheduling another attempt.
 
 | Change | Implementation and proof |
 | --- | --- |
-| Multiple v2 groups | Stream a bounded group at a time. Preserve untouched file and data sequences. Rotate fairly across tables and drain a backlog larger than 256 tables. |
+| Multiple v2 groups | Qualify the four-group path with owner loss, conflicting appends and large inputs. Page discovery and drain a backlog larger than 256 tables. |
 | Partitioned and sorted Parquet | Group by spec ID and partition tuple. Respect field IDs, defaults, transforms and sort order. Reserve spill for sorting. Recompute file statistics and verify pruning against a full scan. |
 | Delete-aware v2 | Apply position and equality deletes with the shared reader. Preserve deletes still needed by untouched files. Verify same-sequence inserts and shared delete targets. |
 | V3 Parquet | Materialize live values with effective row IDs and update sequences. Apply vectors and carried v2 deletes. Verify the replacement edge with the existing lineage verifier before publication. |
@@ -451,6 +476,13 @@ eligible work, skipped reasons, cost, retry and cancellation in Tables.
 [repository write markers](../../../crates/crab-server/src/repository/mod.rs),
 [reader pins](../../../crates/crab-server/src/iceberg/snapshot.rs)
 and [managed history retirement](../../../crates/crab-server/docs/billing.md#retire-managed-repository-history).
+
+Repository GC now reports six pre-sweep byte categories in text and
+structured output. History totals count an eligible object once even
+when several roots pin it. Two additional counters distinguish reader
+deferrals and bytes eligible after planning. The full walk owns marking. A sweep with
+eligible table objects rechecks the exclusive lease before each batch.
+See [maintenance and GC](iceberg-tables.md#maintenance-and-cleanup) for the data path.
 
 1. Separate expiration of table snapshots, retirement of restore checkpoints,
    removal of Git history and physical deletion. Show retained bytes by root

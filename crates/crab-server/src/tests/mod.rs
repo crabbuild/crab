@@ -11,6 +11,7 @@ pub(crate) mod organization_sources;
 pub(crate) mod requests;
 pub(crate) mod s3;
 pub(crate) mod server;
+pub(crate) mod table_data;
 pub(crate) mod xet;
 
 #[cfg(unix)]

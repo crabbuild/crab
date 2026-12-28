@@ -149,6 +149,29 @@ async fn configure(
     Ok(no_store(view))
 }
 
+pub(super) async fn schedule(catalog: &Catalog, targets: Vec<jobs::Target>) -> app::Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let repository = &catalog.repository;
+    let cell = app::repository_cell(&catalog.server, repository)?;
+    let default_reference = repository.default_ref().await.map_err(app::Error::from)?;
+    app::command_output(
+        cell.client
+            .command::<jobs::Schedule>(
+                &cell.target,
+                app::mutation_identity()?,
+                jobs::ScheduleInput {
+                    scope: scope(repository),
+                    reference: catalog.reference.clone(),
+                    default_reference,
+                    targets,
+                },
+            )
+            .await,
+    )
+}
+
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
     let mut cursor = None;
     loop {
@@ -257,6 +280,8 @@ async fn execute(
             Change::Maintain {
                 retention: run.retention,
                 compact: run.compact,
+                compact_turn: run.compact_turn,
+                target: run.target.clone(),
                 as_of_ms: run.started_ms,
             },
             Some(Key::maintenance(run.id)),
@@ -266,6 +291,7 @@ async fn execute(
         Outcome::Expired(count) => Ok(jobs::Counts {
             expired_snapshots: Some(count),
             compacted_files: None,
+            follow_up: None,
         }),
         Outcome::Maintained(counts) => Ok(counts),
         _ => Err(CatalogError::Internal(
@@ -274,7 +300,7 @@ async fn execute(
     }
 }
 
-pub(super) async fn tables(reader: &Reader) -> Result<Vec<TableName>, Failure> {
+pub(super) async fn tables(reader: &Reader, compact_turn: u32) -> Result<Vec<TableName>, Failure> {
     let mut namespaces = reader.namespaces(None).await?;
     let mut tables = Vec::new();
     let mut next = 0;
@@ -296,6 +322,13 @@ pub(super) async fn tables(reader: &Reader) -> Result<Vec<TableName>, Failure> {
         let children = reader.namespaces(Some(namespace)).await?;
         namespaces.extend(children);
         next += 1;
+    }
+    // The planner stops after the first eligible table. Give each table
+    // first choice once per cycle, independent of provider traversal order.
+    tables.sort_unstable();
+    if !tables.is_empty() {
+        let start = compact_turn as usize % tables.len();
+        tables.rotate_left(start);
     }
     Ok(tables)
 }

@@ -980,6 +980,20 @@ async fn transactions_land_every_table_or_none() {
         .repositories
         .get(&("team".into(), "private".into()))
         .unwrap();
+    let settings = "/api/repos/team/private/tables/maintenance";
+    h.write(
+        Method::PUT,
+        settings,
+        &alice,
+        json!({"reference":"refs/heads/dev", "compact":true}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    super::maintenance::run_repository(&h.server, &repo)
+        .await
+        .unwrap();
+    let daily = h.json(settings, &alice).await["due_ms"].as_i64().unwrap();
     let uuid = created[0]["metadata"]["table-uuid"].as_str().unwrap();
     let metadata = repo.layout.table_path(&format!("{uuid}/metadata"));
     let head = repo.ref_oid("refs/heads/dev").await.unwrap().unwrap();
@@ -988,6 +1002,7 @@ async fn transactions_land_every_table_or_none() {
     let changes = json!({"table-changes": [orders, stale_refunds]});
     let (status, refused) = call(&h, &key, Method::POST, &transaction, Some(changes)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(h.json(settings, &alice).await["due_ms"], daily);
     let (_, loaded) = call(&h, &key, Method::GET, &format!("{tables}/orders"), None).await;
     assert_eq!(loaded["metadata-location"], created[0]["metadata-location"]);
     assert_eq!(repo.ref_oid("refs/heads/dev").await.unwrap(), Some(head));
@@ -999,6 +1014,8 @@ async fn transactions_land_every_table_or_none() {
     let changes = json!({"table-changes": [orders, append(&created[1], 1, None)]});
     let (status, body) = call(&h, &key, Method::POST, &transaction, Some(changes)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let scheduled = h.json(settings, &alice).await;
+    assert!(scheduled["due_ms"].as_i64().unwrap() < daily, "{scheduled}");
     for name in ["orders", "refunds"] {
         let (_, loaded) = call(&h, &key, Method::GET, &format!("{tables}/{name}"), None).await;
         assert_eq!(loaded["metadata"]["current-snapshot-id"], 1, "{name}");
@@ -1190,6 +1207,28 @@ async fn table_storage_files_are_immutable() {
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
         assert!(body.contains(&expected), "{query}: {body}");
     }
+    let first = format!("{bucket}?list-type=2&max-keys=1&prefix={table}/&delimiter=/");
+    let (status, body) = text(signed(&h, Method::GET, &first, b"", &reader)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&format!("<Prefix>{table}/data/</Prefix>")));
+    let token = xml_value(&body, "NextContinuationToken");
+    let next = format!("{first}&continuation-token={token}");
+    let (status, body) = text(signed(&h, Method::GET, &next, b"", &reader)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&format!("<Prefix>{table}/metadata/</Prefix>")));
+    assert!(!body.contains("NextContinuationToken"));
+    for changed in [
+        next.replace("&delimiter=/", ""),
+        next.replace("prefix=", "prefix=other/"),
+        format!("{next}x"),
+    ] {
+        let (status, body) = text(signed(&h, Method::GET, &changed, b"", &reader)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let v1 = format!("{bucket}?max-keys=1&prefix={table}/&delimiter=/");
+    let (status, body) = text(signed(&h, Method::GET, &v1, b"", &reader)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(xml_value(&body, "NextMarker"), format!("{table}/data/"));
     h.close().await;
 }
 

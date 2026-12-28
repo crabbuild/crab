@@ -51,6 +51,50 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// Read-only cache validator for data protected by repository writer slots
+/// and exclusive GC. Never use this observation as admission or a GC root.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GcActivity {
+    incarnation: String,
+    sweep: u64,
+    writer_epoch: u64,
+    slots: Vec<u64>,
+}
+
+impl GcActivity {
+    /// Observe before a scan and again before reusing its results.
+    /// Any active claim, unsupported ledger layout or read failure prevents reuse.
+    pub async fn observe(store: &Arc<dyn ObjectStore>, domain: &str) -> Result<Option<Self>> {
+        let path = gc_fence_path(domain)?;
+        let (control, _) = load_control(store, &path).await?;
+        if !control.ready || control.sweep.is_some() || control.ledger_width() == 1 {
+            return Ok(None);
+        }
+        // Writer slots advance on both admission and release. A writer
+        // that finishes between pages must invalidate earlier listings too.
+        let keys: Vec<_> = control.ledgers(&path).collect();
+        let ledgers = futures_util::future::try_join_all(
+            keys.iter().map(|key| load_ledger(store, key, &control)),
+        )
+        .await?;
+        let mut slots = Vec::with_capacity(GC_FENCE_MAX_WRITERS);
+        for (ledger, _) in ledgers {
+            for slot in ledger.slots {
+                if slot.writer.is_some() {
+                    return Ok(None);
+                }
+                slots.push(slot.epoch);
+            }
+        }
+        Ok(Some(Self {
+            incarnation: control.incarnation,
+            sweep: control.epoch,
+            writer_epoch: control.writer_epoch,
+            slots,
+        }))
+    }
+}
+
 /// Read-only observation used to register a captured root against destructive GC.
 ///
 /// Observe both physical domains before capture and validate after publishing
