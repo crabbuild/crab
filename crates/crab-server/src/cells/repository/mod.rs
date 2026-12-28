@@ -36,6 +36,7 @@ pub(crate) mod file_commands;
 pub(crate) mod git_log;
 pub(crate) mod git_publication;
 pub(crate) mod iceberg_compute;
+pub(crate) mod iceberg_controls;
 pub(crate) mod iceberg_history;
 pub(crate) mod iceberg_maintenance;
 pub(crate) mod iceberg_query;

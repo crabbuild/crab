@@ -471,6 +471,19 @@ In **History**, **Storage trends** compares the newest and oldest snapshot
 on the displayed page. Totals come from writer summaries. They cannot
 tell you how much physical space deletion or compaction would reclaim.
 
+Choose **Analyze files** for a size histogram from the selected snapshot's
+manifests. On the current snapshot, the compaction planner considers up to
+four groups of 128 files and 128 MiB each. It supports unpartitioned,
+unsorted Iceberg v2 Parquet tables with up to 4,096 live files and no
+deletes or encryption. The manifest list and combined manifests each have
+a 32 MiB limit. Analysis reads table metadata, the list and each listed
+manifest once before retries. It opens no Parquet files.
+
+Enter monthly full scans and an optional price per 1,000 GETs. The estimate
+assumes one GET per file and compatible encodings. For example, combining
+100 files into two saves 2,940 file opens across 30 full scans. Range reads,
+pruning, caches, rewrite costs and retained snapshots can change actual costs.
+
 Expand **Iceberg table changes** in a file diff to inspect schema changes.
 **Migration preview** also works in **Compare**. Its advisory checks cover
 top-level fields. If every original ID survives, choose **Copy SQL** and
@@ -491,6 +504,39 @@ creates `queries/<namespace>.<table>.checks.json`. Select **Load rules from Git*
 before editing existing rules. **Commit updated rules** checks the branch head
 and file version so another writer's changes cannot be overwritten.
 See [required quality checks](checks.md#require-a-crab-tables-quality-check).
+
+### Monitor a table
+
+1. Open **Quality & access** beside the table name. On phones, use the
+   shield or alert icon. Administrators can edit **Settings**.
+2. Enter an owner and classification. To enable checks, select a branch,
+   one column, minimum rows, maximum null percentage and optional uniqueness.
+3. Save to queue a check. Open **Checks** for in-app alerts and the last
+   20 results. **Audit** shows administrators the last 20 policy changes.
+
+Each enabled save schedules a SQL scan under the saving administrator.
+The repository owner runs one due check per maintenance pass. Hourly,
+daily and weekly intervals start at completion. A repository can monitor
+64 tables. Checks verify current administrator access, match the original
+table UUID on the branch and query the pinned commit. Empty tables fail
+the null-rate check. Uniqueness excludes nulls. A failed check stays in
+history. Fix the schedule or turn it off in **Settings**.
+
+Each run consumes normal foreground SQL capacity and history. Budget for
+a full scan per interval, up to the foreground query limits. An interrupted
+run can be retried after a two-minute lease. Idle schedules use a bounded
+Cell calendar without opening table files. These checks do not publish CI
+statuses or send external notifications.
+
+### Table access
+
+Owner and classification are labels scoped to the table UUID across Git
+revisions. Results default to administrators. Sharing exposes retained
+checks to members with SQL access. **Admin-only SQL and row comparisons**
+restricts new server executions, including plans and profiles, for this
+table. This control leaves active work, saved results, Git, S3, local
+queries and file downloads unchanged. Use repository permissions to
+control access to the underlying data.
 
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
@@ -533,8 +579,10 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   the query is eligible for recovery. This preference stays in this browser
   per account and repository. Save important SQL before its receipt rotates.
 - **Column lineage** traces an executed result to its input fields. Choose
-  a source to filter direct outputs. Columns used to decide which rows,
-  groups or ordering appear are listed separately.
+  a source to trace affected outputs or a result to trace its inputs.
+  The graph shows up to ten columns per side. The list below includes
+  every match. Columns used to decide which rows, groups or ordering
+  appear are listed separately.
 - **Team library** reads SQL and dashboard definitions under `queries/` at
   the displayed commit. On a writable branch, select **New dashboard**,
   name it, choose query tabs and set each to chart or table. **Commit
@@ -675,6 +723,14 @@ It accepts up to 16,384 native or Git LFS Parquet shards. In **Rows**, project
 columns, jump to a one-based row number or filter on the indexed integer and selected profile fields.
 
 **Profile** shows the total row count and available indexed-field statistics.
+Open **Profile → Quality report** to check a split for empty fields, mixed
+types, constant values and missing data. Change **Missing limit** to flag
+fields above that percentage of null or absent values. Select a field for
+details. **Download report** saves the counts, findings, coverage and limit
+as JSON pinned to the repository ID, commit, configuration and split.
+The report uses the loaded profile without scanning rows. Unprofiled
+fields remain unknown.
+
 **Server SQL** can count the split or group by the indexed field when its
 values are in 0–511. The browser SQL workbench requires a version-1 split.
 
@@ -709,7 +765,16 @@ the missing rate.
 For columns with class names in both profiles, expand the changed IDs to
 see each old and new label. A dictionary on only one side leaves the mapping
 unknown. Checks are advisory and cover profiled fields only.
-**Dataset changes** on a pull request loads both commits on demand. Open a
+On a writable topic branch, use **Open dataset pull request** under
+**Lineage, quality and releases** to review the branch against the default
+branch before submitting.
+
+**Dataset changes** on a pull request lists splits across both commits.
+For a shared, non-sharded split with a viewer, enter a one-based starting
+row and choose **Compare rows**. The review reads up to ten source positions
+on each side. Reordering can shift records. Follow a base or head link to
+inspect the original row. A matching window says nothing about later rows.
+Open a
 profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with
 the selected commit and training reference. Review the tag and publish there.
@@ -725,6 +790,19 @@ Conversation messages and named trace events show up to
 one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
 literal and a new branch name. Crab checks the original commit and blob
 before opening the pull request form.
+
+After a completed split SQL query, open **Reproduce analysis**. Review the
+executed SQL and choose **Copy analysis link** or **Download analysis record**.
+The link includes SQL literals. Keep secrets out of shared queries. Recipients
+need repository access and must run the query themselves.
+
+The SHA-256 fingerprint covers repository ID, commit, configuration, split,
+engine, scan mode, executed SQL, column names and ordered result values
+as represented by the workbench. Use a deterministic query with a stable
+ORDER BY. Display filters, charts and table sorting do not affect the check.
+It compares results, without authenticating the sender or pinning runtime
+versions. Capped results, nested values, unsafe numbers and records over
+8 MiB cannot be compared. Cast complex values to text or narrow the query.
 
 Choose **Analyze & export** to work with a filtered selection in the browser.
 **Use this page** reuses the loaded rows. **Load all matches** starts at the

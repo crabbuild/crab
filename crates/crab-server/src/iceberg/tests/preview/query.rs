@@ -2487,3 +2487,118 @@ async fn sql_alarm_refuses_a_reader_with_an_unacknowledged_provider_revision() {
     .unwrap();
     h.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
+async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-native-monitor", store).await).await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 3], [2, 6, 9]]).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let base = "/api/repos/team/private/tables";
+    let table = h
+        .json(
+            &format!("{base}?rev=dev&namespace=analytics&table=first"),
+            &alice,
+        )
+        .await;
+    let commit = table["commit"].as_str().unwrap();
+    let id = table["table"]["uuid"].as_str().unwrap();
+    let path = format!("{base}/controls?id={id}");
+    let mut settings = json!({"revision":Uuid::nil(),"rev":"refs/heads/dev","namespace":"analytics","table":"first","policy":{
+        "owner":"Data","classification":"internal","share_results":false,"admin_sql_only":true,
+        "rule":{"reference":"refs/heads/dev","namespace":"analytics","table":"first","column":"id","min_rows":5,"max_null_percent":0,"unique":true,"hours":24}
+    }});
+    h.write(Method::PUT, &path, &alice, settings.clone())
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        h.write(Method::PUT, &path, &alice, settings.clone())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    crate::iceberg::maintenance::run_repository(&h.server, &repo)
+        .await
+        .unwrap();
+    let status = h.json(&path, &alice).await;
+    let check = &status["history"][0];
+    assert_eq!(check["rows"], "6", "{status}");
+    assert_eq!(check["commit"], commit);
+    assert_eq!(check["duplicates"], "1");
+    assert_eq!(check["alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(status["audit"].as_array().unwrap().len(), 1);
+    let detail = format!("{base}?rev=dev&namespace=analytics&table=first");
+    assert_eq!(h.json(&detail, &alice).await["table"]["alerts"], 1);
+    provider.take_requests();
+    let plan = h
+        .json(
+            &format!("{base}/optimization?rev={commit}&namespace=analytics&table=first"),
+            &alice,
+        )
+        .await;
+    assert_eq!(plan["buckets"], json!([2, 0, 0, 0, 0]), "{plan}");
+    assert_eq!(
+        provider.take_requests(),
+        (0, 0),
+        "file analysis opened data objects"
+    );
+    assert_eq!(plan["inputs"], 2);
+    assert_eq!(plan["outputs"], 1);
+    let access = format!("{base}/compute");
+    let policy = h.json(&access, &alice).await;
+    h.write(
+        Method::PUT,
+        &access,
+        &alice,
+        json!({"revision":policy["revision"],"subject":"bob-id","grant":true}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let detail = h.json(&detail, &bob).await;
+    assert_eq!(detail["can_compute"], false);
+    assert_eq!(detail["table"]["alerts"], 0);
+    let restricted = h.json(&path, &bob).await;
+    assert_eq!(restricted["audit"], json!([]));
+    assert_eq!(restricted["history"], json!([]));
+    assert_eq!(restricted["policy"]["rule"], Value::Null);
+    let request = json!({"request_id":Uuid::now_v7(),"rev":commit,"inputs":[{"alias":"data","namespace":["analytics"],"table":"first"}],"sql":"SELECT * FROM data"});
+    assert_eq!(
+        h.write(Method::POST, &format!("{base}/query"), &bob, request)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    settings["revision"] = status["revision"].clone();
+    settings["policy"]["rule"]["unique"] = json!(false);
+    settings["policy"]["share_results"] = json!(true);
+    h.write(Method::PUT, &path, &alice, settings)
+        .await
+        .error_for_status()
+        .unwrap();
+    crate::iceberg::maintenance::run_repository(&h.server, &repo)
+        .await
+        .unwrap();
+    let shared = h.json(&path, &bob).await;
+    assert_eq!(shared["history"].as_array().unwrap().len(), 2, "{shared}");
+    let latest = &shared["history"][0];
+    assert_eq!(latest["rows"], "6", "{shared}");
+    assert_eq!(latest["duplicates"], Value::Null);
+    assert_eq!(latest["alerts"], json!([]));
+    assert_eq!(shared["audit"], json!([]));
+    h.close().await;
+}

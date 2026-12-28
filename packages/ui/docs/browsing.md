@@ -359,7 +359,19 @@ intact. SQL literals remain in private history until deletion or rollover.
 Mark a run as a favorite, then filter by **Favorites**. Delete the finished
 run and confirm that a reload no longer offers the result or statement.
 
-Open **Column lineage** on a result to inspect sources. Use **Profile**
+Open **Quality & access**. Save a branch schedule as an administrator and
+check that **Checks** shows the next run or an alert. Confirm the new
+settings in **Audit**. With a second SQL user, verify that private results
+and the audit are hidden. Restrict new SQL runs and confirm the member
+can still browse the table but cannot run server queries.
+
+In **History**, choose **Analyze files**. Change the number of monthly scans
+and verify the estimate updates without another server request. An older
+snapshot should show the distribution without recommending a rewrite.
+
+Open **Column lineage** on a result. Select a source to see affected
+outputs, then a result to see its inputs. **Reset trace** restores all
+connections. Use **Profile**
 to check a field's completeness and most common values. **Team library**
 opens shared queries and dashboards without starting compute. Review SQL
 before running any shared definition. Profile scans and dashboard refreshes

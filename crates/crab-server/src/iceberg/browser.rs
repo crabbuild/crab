@@ -276,6 +276,9 @@ pub(crate) struct IcebergConnection {
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct IcebergTableView {
+    uuid: Uuid,
+    alerts: usize,
+    sql_restricted: bool,
     name: String,
     location: String,
     format_version: u8,
@@ -372,6 +375,9 @@ impl IcebergTableView {
             None
         };
         Ok(Self {
+            uuid: metadata.table_uuid,
+            alerts: 0,
+            sql_restricted: false,
             name: table.to_string(),
             location: metadata.location,
             format_version: metadata.format_version,
@@ -541,8 +547,22 @@ async fn browse_view(
     if !current.s3_access || !current.principal.can_read(repository.id) {
         return Err(app::Error::NotFound.into());
     }
-    if view.table.is_some() {
+    if let Some(table) = &mut view.table {
         view.can_compute = super::query::access::allowed(&server, &repository, &current).await?;
+        if view.can_compute && selection.snapshot_offset == 0 {
+            let scope = super::maintenance::scope(&repository);
+            let admin = current.principal.can_admin(repository.id);
+            let summary =
+                super::query::read::<crate::cells::repository::iceberg_controls::Overview>(
+                    &server,
+                    &repository,
+                    (scope, vec![table.uuid], admin),
+                )
+                .await?;
+            table.alerts = summary.alerts;
+            table.sql_restricted = summary.restricted;
+            view.can_compute &= !summary.restricted;
+        }
     }
     Ok(view)
 }

@@ -76,6 +76,19 @@ try {
   ).toHaveCount(0);
   assert(new URL(page.url()).pathname.endsWith("/datasets/" + revision));
 
+  await studio.getByRole("link", { name: "Profile", exact: true }).click();
+  await studio.getByRole("button", { name: "Quality report" }).click();
+  const reportDownload = page.waitForEvent("download");
+  await studio.getByRole("button", { name: "Download report" }).click();
+  const report = JSON.parse(
+    await readFile(await (await reportDownload).path(), "utf8"),
+  );
+  assert.equal(report.commit, revision);
+  assert.equal(report.split, "test");
+  assert.equal(report.rows, 2);
+  assert.equal(report.status, "No findings");
+  assert.equal(report.fields[0].name, "id");
+
   // Both compressed shards and their declared types must reach DuckDB.
   await page.goto("/alice/typed/datasets/other-labels");
   const prepare = studio.getByRole("button", {
@@ -207,6 +220,26 @@ try {
     sql.getByRole("cell", { name: "29", exact: true }),
   ).toBeVisible();
 
+  await sql.getByRole("button", { name: "Reproduce analysis" }).click();
+  const recordFile = page.waitForEvent("download");
+  await sql.getByRole("button", { name: "Download analysis record" }).click();
+  const record = JSON.parse(
+    await readFile(await (await recordFile).path(), "utf8"),
+  );
+  assert.equal(record.sql, "SELECT sum(id) AS total FROM data");
+  assert.equal(record.commit, new URL(pinned, base).pathname.split("/").pop());
+  assert.equal(new URL(record.url).origin, origin.origin);
+  await page.goto(record.url);
+  const rerun = sql.getByRole("button", { name: "Run query", exact: true });
+  await expect(rerun).toBeEnabled({ timeout: 45000 });
+  await expect(sql.getByRole("cell", { name: "29", exact: true })).toHaveCount(
+    0,
+  );
+  await rerun.click();
+  await expect(sql.getByText(/Analysis matches the shared/)).toBeVisible({
+    timeout: 45000,
+  });
+
   // Use a separate private fixture for Git writes, keeping the streamed source
   // unchanged. Check the original large integer directly in the committed bytes.
   const criteria = JSON.stringify([
@@ -284,6 +317,14 @@ try {
     '{"label":"after","id":9007199254740993,"photo":"img.png","messages":[{"role":"user","content":"Describe the image"}]}\n',
   );
   await expect(page).toHaveURL(/\/compare\//);
+  await page.goto("/alice/edits/datasets/data%2Freview");
+  const editedRow = rows.getByRole("cell", { name: "after", exact: true });
+  await expect(prepare.or(editedRow)).toBeVisible({ timeout: 45000 });
+  if (await prepare.isVisible()) await prepare.click();
+  await expect(editedRow).toBeVisible({ timeout: 45000 });
+  await studio.getByText("Lineage, quality and releases").click();
+  await studio.getByRole("link", { name: "Open dataset pull request" }).click();
+  await expect(page).toHaveURL(/\/compare\//);
   await page
     .getByRole("button", { name: "Create pull request", exact: true })
     .click();
@@ -294,6 +335,15 @@ try {
       .getByRole("link", { name: /Selected / })
       .filter({ hasText: edit.oid.slice(0, 7) }),
   ).toBeVisible();
+  const reviewRows = page.getByRole("region", { name: "Dataset row review" });
+  await reviewRows.getByRole("button", { name: "Compare rows" }).click();
+  await expect(reviewRows.getByText("1 field changed")).toBeVisible({
+    timeout: 45000,
+  });
+  await expect(reviewRows.getByText('"after"', { exact: true })).toBeVisible();
+  await expect(
+    reviewRows.getByRole("link", { name: /Head row 1/ }),
+  ).toHaveAttribute("href", new RegExp(edit.oid + ".*row=1"));
   await page.goto("/alice/edits/datasets/main");
   await studio.getByText("Lineage, quality and releases").click();
   await studio
