@@ -267,6 +267,8 @@ impl CapsuleVisibilityReader {
     }
 
     /// Authenticate and materialize the complete captured delta for bulk inspection.
+    ///
+    /// Views can stay in memory for long, so only a small delta stays in this reader.
     pub async fn materialize(
         &self,
         store: &Store,
@@ -300,6 +302,9 @@ impl CapsuleVisibilityReader {
                 })
             })
             .await?;
+        if self.length > (crate::pages::TARGET_BYTES / 2) as u64 {
+            return Ok(delta);
+        }
         Ok(self.complete.get_or_init(|| delta).clone())
     }
 

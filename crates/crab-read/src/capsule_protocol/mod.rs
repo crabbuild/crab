@@ -2149,13 +2149,7 @@ impl CapsuleRepositoryView {
         ) {
             (Some(index), _, _) => (**index).clone(),
             (None, Some(reader), Some(layout)) => {
-                let snapshot = reader.materialize(layout.store()).await?;
-                snapshot.to_index(
-                    0,
-                    &"0".repeat(64),
-                    &"0".repeat(64),
-                    snapshot.catalog_digest(),
-                )?
+                Arc::unwrap_or_clone(reader.index(layout.store()).await?)
             }
             _ => visibility_index_for_checkpoint(self.layered_checkpoint())?,
         };
