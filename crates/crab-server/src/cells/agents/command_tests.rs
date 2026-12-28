@@ -2,6 +2,20 @@ use super::*;
 use std::sync::Arc;
 
 #[test]
+fn checkout_space_is_a_skip_only_with_the_guest_refusal_status() {
+    let observation = json!({"omitted":"checkout_space","exit":0,"log":"ignored"});
+    assert_eq!(
+        result(&observation, 125),
+        json!({"omitted":"checkout_space"})
+    );
+    assert_eq!(result(&observation, 1)["exit"], 1);
+    assert_eq!(
+        result(&json!({"omitted":"not_a_receipt"}), 125)["exit"],
+        125
+    );
+}
+
+#[test]
 fn only_provider_exit_and_screened_output_reach_the_receipt() {
     let page = result(
         &json!({"exit":0,"accepted":true,"url":"https://example.invalid","log":"failed","truncated":true}),

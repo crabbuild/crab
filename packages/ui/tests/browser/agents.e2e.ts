@@ -1638,6 +1638,8 @@ test("mobile review separates command refusals, capacity, timeouts and unknown e
       truncated: true,
       output: "<img src='https://image.invalid/result'>",
     },
+    { ...call, command: "cargo check" },
+    { ...receipt, omitted: "checkout_space" },
   ]);
   const history = page.getByRole("region", { name: "Conversation history" });
   await expect(history.getByText(/failed or unconfirmed/)).toHaveCount(1);
@@ -1646,14 +1648,14 @@ test("mobile review separates command refusals, capacity, timeouts and unknown e
   const review = page.getByRole("region", { name: "Review changes" });
   const summary = review.getByText(/Offline commands at revision/);
   await expect(summary).toContainText(
-    "Skipped, Unavailable, No confirmed exit, Timed out",
+    "Skipped, Unavailable, No confirmed exit, Timed out, Skipped",
   );
   await summary.click();
   await expect(
     review.getByText("Skipped · The requested output paths were invalid."),
   ).toBeVisible();
   const results = review.getByRole("region", { name: "Command result" });
-  await expect(results).toHaveCount(3);
+  await expect(results).toHaveCount(4);
   await expect(results.nth(0)).toContainText("Unavailable");
   await expect(results.nth(1)).toContainText("No confirmed exit");
   await expect(review.getByText("npm test", { exact: true })).toBeVisible();
@@ -1661,6 +1663,10 @@ test("mobile review separates command refusals, capacity, timeouts and unknown e
   await expect(results.nth(2)).toContainText("Truncated");
   await expect(results.nth(2)).toContainText("<img src=");
   await expect(results.nth(2).locator("img")).toHaveCount(0);
+  await expect(results.nth(3)).toContainText("Skipped");
+  await expect(results.nth(3)).toContainText(
+    "The checkout exceeds the sandbox disk budget. The command did not run.",
+  );
   expect(fixture.external).toEqual([]);
 });
 

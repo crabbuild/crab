@@ -1,17 +1,52 @@
-"""Exercise the embedded guest against a synthetic Git pack on a disposable Linux daemon."""
+"""Exercise the embedded guest with synthetic packs and an optional Crab checkout."""
 import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import time
 import uuid
 
 
+# Run the byte comparison in the guest before executing the repository tests.
+# Reading paths directly avoids Git clean filters and line-ending conversion.
+VERIFY = r"""
+import hashlib, os, stat, subprocess, sys
+from pathlib import Path
+def git(*args):
+    return subprocess.check_output(["git", *args])
+assert git("rev-parse", "HEAD^{tree}").decode().strip() == sys.argv[1]
+files = links = 0
+for entry in git("ls-tree", "-rz", "HEAD").split(b"\0"):
+    if not entry:
+        continue
+    header, raw = entry.split(b"\t", 1)
+    mode, kind, oid = header.split()
+    path = Path(raw.decode())
+    actual = path.lstat().st_mode
+    if kind == b"commit":
+        assert stat.S_ISDIR(actual) and not any(path.iterdir())
+        continue
+    if mode == b"120000":
+        assert stat.S_ISLNK(actual)
+        data = os.readlink(raw)
+        links += 1
+    else:
+        assert actual == int(mode, 8)
+        data = path.read_bytes()
+        files += 1
+    blob = b"blob %d\0" % len(data) + data
+    assert hashlib.sha1(blob).hexdigest().encode() == oid
+print("verified", files, "files and", links, "links")
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Local image ID (sha256:...) with Python 3, git and prlimit")
+    parser.add_argument("--checkout", type=Path, help="Crab Server's exported checkout directory")
     parser.add_argument("--docker", nargs=argparse.REMAINDER, default=["docker"])
     args = parser.parse_args()
     if not re.fullmatch("sha256:[0-9a-f]{64}", args.image):
@@ -20,7 +55,10 @@ def main():
     label = f"crab.agent.trial={uuid.uuid4()}"
     info = json.loads(subprocess.check_output([*args.docker, "info", "--format",
                                                "{{json .Runtimes.runsc}}"]))["runtimeArgs"]
-    assert "--overlay2=root:self,size=134217728" in info, "requires a 128 MiB runsc overlay"
+    overlays = [arg for arg in info if arg.startswith("--overlay")]
+    assert len(overlays) == 1 and overlays[0].startswith("--overlay2=root:self,size=")
+    capacity = int(overlays[0].split("=")[-1])
+    assert capacity in (128 << 20, 512 << 20), "requires a 128 or 512 MiB runsc overlay"
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
 
@@ -53,7 +91,8 @@ def main():
         fixed = {"src/answer": edit("src/answer", "42\n"),
                  "old": edit("old", None), "new/item": edit(None, "new\n")}
 
-        def run(command, edits, expected, seconds=5, outputs=()):
+        def run(command, edits, expected, seconds=5, outputs=(), refused="checkout_refused",
+                separate_job=False):
             spec = json.dumps(dict(command=command, files=edits, commit=commit, seconds=seconds,
                                    outputs=outputs))
             start = time.monotonic()
@@ -62,22 +101,24 @@ def main():
                    "--rm", "-i", "--pull=never", "--runtime=runsc", "--network=none",
                    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
                    "--pids-limit=128", "--cpus=1", "--memory=512m", "--memory-swap=512m",
+                   *(["--tmpfs", "/tmp/job:rw,mode=1777"] if separate_job else []),
                    "--entrypoint=/usr/bin/env", args.image, "-i", "PATH=/usr/bin:/bin",
                    "/usr/bin/prlimit", "--nproc=100:100", "--", "/bin/sh", "-ec",
-                   'mkdir /tmp/job; cd /tmp/job; cat >source.pack; exec python3 -I -S -c "$1" "$2"',
+                   'cd /tmp/job; cat >source.pack; exec python3 -I -S -c "$1" "$2"',
                    "guest", guest, spec]
             try:
-                result = subprocess.run(cmd, input=pack, stdout=subprocess.PIPE, timeout=25)
+                result = subprocess.run(cmd, input=pack, stdout=subprocess.PIPE, timeout=seconds+20)
             except subprocess.TimeoutExpired:
                 subprocess.run([*args.docker, "rm", "-f", name], check=False)
                 raise
-            assert result.returncode == expected, (result.returncode, result.stdout[:256])
+            assert result.returncode == expected, (result.returncode, expected, len(result.stdout))
             output = json.loads(result.stdout)
-            assert (expected == 125) == (output.get("omitted") == "checkout_refused")
+            assert output.get("omitted") == (refused if expected == 125 else None)
             print(f"exit {expected:3} in {time.monotonic()-start:.2f}s, {len(output['log'])} chars")
             return output
 
         run("./test", {}, 7)
+        run("exit 0", {}, 125, separate_job=True)
         large = "x" * (20 * 1024)
         run('test "$(wc -c <large)" = 20480', {"large": edit(None, large)}, 0)
         run("exit 0", {"large": edit(None, large + "x")}, 125)
@@ -108,19 +149,41 @@ def main():
         assert run("sleep 10 & wait", {}, 124, seconds=1)["timeout"]
         output = run("yes test | head -c 1000000 >&2", {}, 0)
         assert output["truncated"] and len(output["log"]) == 4096
-        # One compressed object can occupy many times the overlay capacity.
+        # The same small pack must fit a larger overlay. A repeated blob
+        # beyond the expansion ceiling must still fail on that host.
         blob = git("hash-object", "-w", "--stdin", data=b"x" * (1 << 20)).strip()
-        index = b"".join(b"100644 " + blob + f"\tcopy-{i}\n".encode() for i in range(130))
-        git("update-index", "--index-info", data=index)
-        tree = git("write-tree").strip().decode()
-        commit = git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                     "commit-tree", tree, "-m", "expanded").strip().decode()
-        pack = git("pack-objects", "--stdout", "--revs", data=f"{commit}\n".encode())
-        assert len(pack) < 64 * 1024
-        run("exit 0", {}, 125)
+        for copies in (130, 260):
+            index = b"".join(b"100644 " + blob + f"\tcopy-{i}\n".encode() for i in range(copies))
+            git("update-index", "--index-info", data=index)
+            tree = git("write-tree").strip().decode()
+            commit = git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                         "commit-tree", tree, "-m", "expanded").strip().decode()
+            pack = git("pack-objects", "--stdout", "--revs", data=f"{commit}\n".encode())
+            assert len(pack) < 64 * 1024
+            expected = 0 if capacity == 512 << 20 and copies == 130 else 125
+            run('test "$(wc -c <copy-129)" = 1048576', {}, expected, refused="checkout_space")
+        print(f"base={base_bytes} bytes, repeated blob pack={len(pack)} bytes")
+        if args.checkout:
+            source = json.loads((args.checkout / "source.json").read_bytes())
+            commit, tree = source["commit"], source["tree"]
+            assert all(re.fullmatch("[0-9a-f]{40}", oid) for oid in (commit, tree))
+            path = args.checkout / "source.pack"
+            assert path.stat().st_size <= 256 << 20
+            pack = path.read_bytes()
+            # The command tool admits one line, even for a multi-line verifier.
+            program = shlex.quote(f"exec({VERIFY!r})")
+            command = (f"python3 -I -S -c {program} {tree} && "
+                       "python3 -B -S crates/crab-server/tests/test_qualify_agent_session.py")
+            assert command.isprintable() and len(command.encode()) <= 2048
+            expected = 0 if capacity == 512 << 20 else 125
+            output = run(command, {}, expected, seconds=30, refused="checkout_space")
+            if expected == 0:
+                assert output["log"].startswith("verified ") and output["log"].rstrip().endswith("OK")
+                print(output["log"].splitlines()[0])
+            print(f"Crab tree {tree}, pack={len(pack)} bytes")
         left = subprocess.check_output([*args.docker, "ps", "-aq", "--filter", f"label={label}"])
         assert not left, "the trial left containers"
-        print(f"base={base_bytes} bytes, repeated blob pack={len(pack)} bytes, remaining containers=0")
+        print("remaining containers=0")
 
 
 if __name__ == "__main__":

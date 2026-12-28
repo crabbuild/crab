@@ -16,6 +16,11 @@ ENV = {"HOME": str(JOB), "TMPDIR": str(JOB), "PATH": "/usr/local/bin:/usr/bin:/b
        "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
        "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
 LIMIT = 4096
+RESERVE = 8 << 20
+
+
+class CheckoutSpace(Exception):
+    """The checkout would exceed its disk budget before a command starts."""
 
 
 def require(ok):
@@ -37,10 +42,16 @@ def path_of(name):
 
 def checkout(commit, files):
     require(re.fullmatch("[0-9a-f]{40}", commit) and len(files) <= 24)
+    # An empty /tmp may be a separate tmpfs in runsc. Only the runner's
+    # pre-created job directory on the approved root overlay is eligible.
+    require(JOB.stat().st_dev == Path("/").stat().st_dev)
     ROOT.mkdir()
     os.chdir(ROOT)
     git("init", "--quiet", "--template=")
     with (JOB / "source.pack").open("rb") as pack:
+        # index-pack --stdin temporarily needs a second copy of the pack.
+        if os.fstat(pack.fileno()).st_size + RESERVE > shutil.disk_usage(ROOT).free:
+            raise CheckoutSpace
         git("index-pack", "--stdin", stdin=pack)
     (JOB / "source.pack").unlink()
     Path(".git/shallow").write_text(commit + "\n")
@@ -64,7 +75,10 @@ def checkout(commit, files):
         require(length <= 64 << 20)
         expanded += (1 + (length + 4095) // 4096) * 4096
         entries[name] = (int(mode, 8), oid, length)
-    require(expanded + (8 << 20) <= min(shutil.disk_usage(ROOT).free, 128 << 20))
+    # Check free space again with Git's objects and index in place. Keep
+    # expansion bounded even on large overlays intended for build output.
+    if expanded + RESERVE > min(shutil.disk_usage(ROOT).free, 256 << 20):
+        raise CheckoutSpace
 
     for name, edit in files.items():
         path = path_of(name)
@@ -199,6 +213,9 @@ def main():
         require(os.getuid() == os.getgid() == 65534 and Path.cwd() == JOB)
         spec = json.loads(sys.argv[1])
         checkout(spec["commit"], spec["files"])
+    except CheckoutSpace:
+        print('{"log":"","omitted":"checkout_space"}', flush=True)
+        return 125
     except Exception:
         print('{"log":"","omitted":"checkout_refused"}', flush=True)
         return 125

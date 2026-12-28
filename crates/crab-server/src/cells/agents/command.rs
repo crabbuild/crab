@@ -173,8 +173,11 @@ impl Read for PollCommand {
 }
 
 fn result(observation: &Value, exit: i64) -> Value {
-    if observation["omitted"] == "checkout_refused" && exit == 125 {
-        return json!({"omitted":"checkout_refused"});
+    if exit == 125
+        && let Some(reason @ ("checkout_refused" | "checkout_space")) =
+            observation["omitted"].as_str()
+    {
+        return json!({"omitted":reason});
     }
     // The managed execution is the only source of exit status. Never merge
     // other fields from a guest into a tool receipt or a browser citation.

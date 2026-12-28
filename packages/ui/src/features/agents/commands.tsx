@@ -9,6 +9,8 @@ const omissions: Record<string, string> = {
     "No files captured. The conversation has too little space left.",
   sandbox_capacity: "No sandbox was available to run the command.",
   checkout_refused: "The sandbox could not prepare the checkout.",
+  checkout_space:
+    "The checkout exceeds the sandbox disk budget. The command did not run.",
   command_unknown:
     "The command may have run. Check its effects before retrying.",
   command_interrupted: "The command was interrupted.",
@@ -21,8 +23,14 @@ export function commandFailed(event: Result) {
   return (
     event.timeout ||
     (event.exit !== 0 &&
-      event.omitted !== "sandbox_capacity" &&
-      event.omitted !== "checkout_refused")
+      !skipped(event) &&
+      event.omitted !== "sandbox_capacity")
+  );
+}
+
+function skipped(event: Result) {
+  return (
+    event.omitted === "checkout_refused" || event.omitted === "checkout_space"
   );
 }
 
@@ -30,7 +38,7 @@ function commandStatus(event: Result) {
   if (event.timeout) return "Timed out";
   if (event.exit !== null) return "Exit " + event.exit;
   if (event.omitted === "sandbox_capacity") return "Unavailable";
-  if (event.omitted === "checkout_refused") return "Skipped";
+  if (skipped(event)) return "Skipped";
   return "No confirmed exit";
 }
 

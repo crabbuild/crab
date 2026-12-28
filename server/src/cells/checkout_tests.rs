@@ -179,6 +179,63 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     assert!(matches!(transferred, Some(Error::AccessDenied)));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "exports the committed Crab tree to a fresh CRAB_AGENT_CHECKOUT directory for the offline guest trial"]
+async fn agent_checkout_exports_the_crab_tree_for_the_guest() {
+    let export = std::path::PathBuf::from(std::env::var_os("CRAB_AGENT_CHECKOUT").unwrap());
+    assert!(export.is_absolute());
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.create(&export).unwrap();
+    let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pin = git::success(input, &["rev-parse", "HEAD"]).await;
+    let tree = git::success(input, &["rev-parse", &format!("{pin}^{{tree}}")]).await;
+    // Push only the frozen tree through native receive. No working files,
+    // prior commits or source repository configuration enter the guest.
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("crab.git");
+    git::bare_with_alternates(input, &local).await;
+    git::success(&local, &["config", "pack.threads", "1"]).await;
+    let commit = git::success(&local, &["commit-tree", &tree, "-m", &pin]).await;
+    git::success(&local, &["update-ref", "refs/heads/main", &commit]).await;
+    let store = Arc::new(DelayedAuth::default());
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(store.clone())).await;
+    pushed(&h, &local, &["main"]).await;
+    let repo = h.server.repositories.values()[0].clone();
+    // Join the push's background index writes before measuring checkout.
+    repo.finish_maintenance().await.unwrap();
+    let source = Source {
+        repository: repo.id,
+        owner_epoch: Some(repo.ownership_epoch),
+        reference: Some(commit.clone()),
+        commit: commit.clone(),
+        depth: 1,
+    };
+    let counts = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let _ = counts();
+    let started = std::time::Instant::now();
+    let checkout = source
+        .prepare(&h.server, &[], &CancellationToken::new())
+        .await;
+    let used = counts();
+    eprintln!("checkout at {pin} in {:?}: {used:?}", started.elapsed());
+    h.close().await;
+    let checkout = checkout.unwrap();
+    assert!(used.gets + used.heads + used.lists <= 8192 && used.read_bytes <= 1 << 30);
+    assert_eq!((used.puts, used.deletes), (0, 0));
+    let bytes = tokio::fs::copy(checkout.pack.path(), export.join("source.pack"))
+        .await
+        .unwrap();
+    assert_eq!(bytes, checkout.pack.size());
+    eprintln!("tree {tree}, {bytes} pack bytes");
+    std::fs::write(
+        export.join("source.json"),
+        json!({"commit":commit,"tree":tree}).to_string(),
+    )
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     let h = Harness::new(false).await;
