@@ -25,7 +25,7 @@ pub(super) fn system(source: &Source) -> String {
     )
 }
 
-pub(super) fn schemas(source: &Source, commands: bool) -> Vec<Value> {
+pub(super) fn schemas(source: &Source, command_seconds: Option<u16>) -> Vec<Value> {
     let schema = |name: &str, description: &str, properties: Value, required: Value| {
         json!({
             "name":name,"description":description,"parameters":{
@@ -81,10 +81,12 @@ pub(super) fn schemas(source: &Source, commands: bool) -> Vec<Value> {
             schema("propose_changes","Propose a commit and draft pull request for human review.",json!({"revision":version,"message":string,"title":string,"body":string}),json!(["revision","message","title","body"])),
         ]);
     }
-    if commands && source.capture.is_some() {
+    if let Some(seconds) = command_seconds
+        && source.capture.is_some()
+    {
         let revision = json!({"type":"integer","minimum":0});
         let path = json!({"type":"string","maxLength":512});
-        tools.push(schema("run_command","Run offline on a disposable copy. Up to 2048 bytes, 30 seconds and 4096 bytes of merged output. Optionally name outputs to capture on success (8 KiB total). No workspace changes until import_files.",json!({"revision":revision,"command":{"type":"string","maxLength":2048},"outputs":{"type":"array","maxItems":8,"uniqueItems":true,"items":path}}),json!(["revision","command"])));
+        tools.push(schema("run_command",&format!("Run offline on a disposable copy. Up to 2048 bytes, {seconds} seconds and 4096 bytes of merged output. Optionally name outputs to capture on success (8 KiB total). No workspace changes until import_files."),json!({"revision":revision,"command":{"type":"string","maxLength":2048},"outputs":{"type":"array","maxItems":8,"uniqueItems":true,"items":path}}),json!(["revision","command"])));
         tools.push(schema("import_files","Save selected files from the latest successful capture at this revision. Supply the capture digest and each current read_workspace version (absent for new files). Other outputs are discarded.", json!({"revision":revision,"capture":{"type":"string"},"files":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"properties":{"path":path,"expected":{"type":"string"}},"required":["path","expected"]}}}),json!(["revision","capture","files"])));
     }
     tools
@@ -312,6 +314,7 @@ mod tests {
             browser_preview: false,
             review_context: false,
             sandbox_catalog: None,
+            command_seconds: None,
             organization_budget: None,
             fixture_port: None,
         };

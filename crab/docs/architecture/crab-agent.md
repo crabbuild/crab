@@ -1230,6 +1230,15 @@ uses a separate signed catalog, a single dedicated slot and a new guest for
 each command. The [guest test](../../../crates/crab-server/tests/qualify_agent_guest.py)
 reproduces failure and reconstruction on runsc.
 
+The pilot caps the entire session at ten minutes. The operator can set
+[`command_seconds`](../../../crates/crab-server/docs/repository-apis.md#run-an-offline-command)
+from 1 to 480 on an approved sandbox profile. The default is 30. The
+gateway advertises the limit for Develop. The session owner derives the
+signed timeout from the currently authorized profile on every observation.
+The alarm reserves another minute for allocation and observation within
+the session deadline. The worker allows 30 more seconds for retirement
+before giving up on the receipt. Preview deadlines are independent.
+
 **2026-12-28, workspace path paging.** At `e480cef7e`, the
 [Develop listing](../../../crates/crab-server/docs/repository-apis.md#inspect-workspace-paths)
 uses the private observation sequence as a cursor. The raw Git boundary

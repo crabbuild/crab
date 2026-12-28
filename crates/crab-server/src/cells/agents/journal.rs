@@ -383,7 +383,9 @@ pub(crate) enum Change {
     },
     Claim,
     Renew,
-    Dispatch,
+    Dispatch {
+        seconds: u16,
+    },
     Preview(PreviewAction),
     ReservePage(Page),
     SealPage {
@@ -558,7 +560,9 @@ impl Mutation for Update {
                 }
             }
             Change::Renew if owner => log.lease = Some(lease),
-            Change::Dispatch if current && owner => command::dispatch(ctx, &log, input.attempt)?,
+            Change::Dispatch { seconds } if current && owner => {
+                command::dispatch(ctx, &log, input.attempt, seconds)?
+            }
             Change::ReservePage(page) if current && owner => {
                 log.archive.reserve(page, &log.records, ctx.now_ms())?;
             }

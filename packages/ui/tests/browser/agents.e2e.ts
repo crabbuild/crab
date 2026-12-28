@@ -61,6 +61,7 @@ function profiles(develop: boolean) {
         organization_actor_spend_microusd: develop ? 5000000 : null,
         tool_calls: 10,
         queued_seconds: 600,
+        command_seconds: develop ? 90 : null,
         prompt_bytes: 16384,
         page_bytes: 32768,
       },
@@ -150,6 +151,7 @@ test("repository admins can narrow profiles and must review a concurrent change"
   const save = dialog.getByRole("button", { name: "Save profiles" });
   await expect(checkbox("pilot")).toBeChecked();
   await expect(dialog).toContainText("Fixture retention");
+  await expect(dialog).toContainText("Up to 90 seconds per offline command");
   await expect(dialog).toContainText("Source preview only");
   await checkbox("preview").uncheck();
   page.once("dialog", (d) => d.dismiss());
@@ -191,6 +193,7 @@ test("prompt limits keep the draft editable and release only confirmed rejection
     },
   );
   await page.goto("/team/project/agents");
+  await expect(page.getByText(/Each offline command can run/)).toHaveCount(0);
   const question = page.getByLabel("Question", { exact: true });
   const send = page.getByRole("button", { name: "Send question" });
   await question.fill("🦀".repeat(4096));
@@ -1320,7 +1323,10 @@ async function previewSession(
   if (commands) {
     events.splice(1, 2, ...commands);
     events.forEach((event, i) => (event.seq = i + 1));
-    if (!commands.length) available[0].tools = ["read_file", "edit_files"];
+    if (!commands.length) {
+      available[0].tools = ["read_file", "edit_files"];
+      available[0].limits.command_seconds = null;
+    }
   }
   const now = Date.now();
   const detail: AgentSessionView = {
@@ -1902,6 +1908,9 @@ test("review and conversation scroll independently and keep a mobile draft", asy
   expect((await draft.boundingBox())!.y).toBe(y);
   const limits = page.locator("summary").filter({ hasText: "Limits" });
   await limits.click();
+  await expect(
+    page.getByText(/Each offline command can run for up to 90 seconds/),
+  ).toBeVisible();
   await expect(page.getByText(/410 .*input tokens/)).toBeVisible();
   // The ledger includes attempts without a command receipt in this transcript.
   await expect(page.getByText(/Tool attempts/)).toContainText(

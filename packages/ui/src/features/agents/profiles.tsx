@@ -183,6 +183,12 @@ export function ProfileSettings({
                           {(p.limits.spend_microusd / 1e6).toFixed(6)} per
                           session
                         </span>
+                        {p.limits.command_seconds != null && (
+                          <span>
+                            Up to {p.limits.command_seconds} seconds per offline
+                            command
+                          </span>
+                        )}
                         <span>{p.destination}</span>
                         <span>{p.retention}</span>
                       </>

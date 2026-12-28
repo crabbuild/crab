@@ -15,6 +15,7 @@ pub(crate) struct AgentLimits {
     pub prompt_bytes: usize,
     pub page_bytes: usize,
     pub queued_seconds: u32,
+    pub command_seconds: Option<u16>,
 }
 
 #[derive(Serialize)]

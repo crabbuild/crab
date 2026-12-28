@@ -393,7 +393,8 @@ impl Run<'_> {
         } = tool
         {
             drop(_slot);
-            if self.source.capture.is_none() || self.exec.sandbox_catalog.is_none() {
+            let seconds = self.exec.command_seconds().ok_or(Failure::Worker)?;
+            if self.source.capture.is_none() {
                 return Err(Failure::Worker);
             }
             let current = workspace::Workspace::load(&self.log)
@@ -409,7 +410,12 @@ impl Run<'_> {
                 return Ok(json!({"omitted":"invalid_output_paths","revision":revision}));
             }
             self.writer
-                .update(self.id, self.attempt, self.log.revision(), Change::Dispatch)
+                .update(
+                    self.id,
+                    self.attempt,
+                    self.log.revision(),
+                    Change::Dispatch { seconds },
+                )
                 .await
                 .map_err(|_| Failure::Worker)?;
             let key = self.writer.key(self.id);
@@ -440,7 +446,9 @@ impl Run<'_> {
                     }
                 }
             };
-            return tokio::time::timeout(Duration::from_secs(120), wait)
+            // Leave time for exact-generation retirement before reading the receipt.
+            let timeout = cells::agents::command_window(seconds) + Duration::from_secs(30);
+            return tokio::time::timeout(timeout, wait)
                 .await
                 .map_err(|_| Failure::Worker)?;
         }
@@ -630,7 +638,7 @@ impl Run<'_> {
     }
 
     async fn exchange(&mut self, pipe: &mut Pipe) -> Outcome<()> {
-        let schemas = gateway::schemas(self.source, self.exec.sandbox_catalog.is_some());
+        let schemas = gateway::schemas(self.source, self.exec.command_seconds());
         let system = gateway::system(self.source);
         let Some(Record::Prompt { prompt, .. }) = self.log.records.first() else {
             return Err(Failure::Worker);

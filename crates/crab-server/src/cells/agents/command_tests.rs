@@ -114,9 +114,18 @@ async fn unconfirmed_command_pauses_atomically_after_exact_retirement() {
                     2,
                     Change::Append(Record::Decision { part, usage }),
                 )?;
-                apply(&mut ctx, 3, Change::Dispatch)?;
+                assert!(matches!(
+                    apply(&mut ctx, 3, Change::Dispatch { seconds: 481 }),
+                    Err(Error::AccessDenied)
+                ));
+                apply(&mut ctx, 3, Change::Dispatch { seconds: 90 })?;
                 let mut intent = ctx.document::<Intent>(COMMAND)?.unwrap();
-                apply(&mut ctx, 3, Change::Dispatch)?;
+                assert_eq!(intent.deadline, now + 150_000);
+                apply(&mut ctx, 3, Change::Dispatch { seconds: 480 })?;
+                assert_eq!(
+                    ctx.document::<Intent>(COMMAND)?.unwrap().deadline,
+                    intent.deadline
+                );
                 assert_eq!(ctx.document::<Intent>(COMMAND)?.unwrap().name, intent.name);
                 let receipt = json!({"omitted":"command_unknown","command_revision":0});
                 intent.result = Some(receipt.clone());

@@ -76,7 +76,19 @@ pub(super) fn stop_preview(ctx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn dispatch(ctx: &Transaction<'_>, log: &Journal, attempt: Uuid) -> Result<()> {
+// Keep room in the ten-minute turn for checkout, observation and retirement.
+pub(crate) const COMMAND_SECONDS: std::ops::RangeInclusive<u16> = 1..=480;
+
+pub(crate) fn command_window(seconds: u16) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(seconds) + 60)
+}
+
+pub(super) fn dispatch(
+    ctx: &Transaction<'_>,
+    log: &Journal,
+    attempt: Uuid,
+    seconds: u16,
+) -> Result<()> {
     let decision = log
         .records
         .iter()
@@ -92,7 +104,8 @@ pub(super) fn dispatch(ctx: &Transaction<'_>, log: &Journal, attempt: Uuid) -> R
         return Err(Error::RequestConflict);
     };
     let revision = serde_json::from_value(arguments["revision"].clone())?;
-    if name != "run_command"
+    if !COMMAND_SECONDS.contains(&seconds)
+        || name != "run_command"
         || !state(ctx)?
             .and_then(|s| s.turn)
             .is_some_and(|t| t.ask.develop)
@@ -113,7 +126,10 @@ pub(super) fn dispatch(ctx: &Transaction<'_>, log: &Journal, attempt: Uuid) -> R
             attempt,
             decision,
             revision,
-            deadline: log.deadline.min(ctx.now_ms().saturating_add(90_000)),
+            deadline: log.deadline.min(
+                ctx.now_ms()
+                    .saturating_add(command_window(seconds).as_millis() as i64),
+            ),
             manifest: None,
             files: None,
             result: None,

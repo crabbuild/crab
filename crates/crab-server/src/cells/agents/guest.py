@@ -168,7 +168,7 @@ def collect(root, paths):
 
 
 def run(command, seconds, outputs):
-    require(0 < len(command.encode()) <= 2048 and 1 <= seconds <= 60)
+    require(0 < len(command.encode()) <= 2048 and type(seconds) is int and 1 <= seconds <= 480)
     root = os.open(".", os.O_DIRECTORY)
     end = time.monotonic() + seconds
     child = subprocess.Popen(["/bin/sh", "-c", command], env=ENV, start_new_session=True,

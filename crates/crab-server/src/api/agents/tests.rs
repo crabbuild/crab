@@ -121,6 +121,41 @@ fn profiles_reject_unknown_providers_unbounded_cost_and_duplicates() {
 }
 
 #[test]
+fn only_approved_sandboxes_have_a_bounded_command_timeout() {
+    let (_file, mut p) = profile();
+    p.execution = Some(serde_json::from_value(json!({
+        "node":std::env::current_exe().unwrap(),
+        "worker_directory":std::env::current_dir().unwrap(),
+        "rate_version":"test", "input_microusd_per_million":100,"output_microusd_per_million":100,
+        "actor_spend_microusd":1000,"repository_spend_microusd":5000,
+        "review_edits":true
+    })).unwrap());
+    assert_eq!(p.capabilities().limits.command_seconds, None);
+    p.execution.as_mut().unwrap().command_seconds = Some(60);
+    assert!(validate(std::slice::from_ref(&p)).is_err());
+    let exec = p.execution.as_mut().unwrap();
+    exec.sandbox_catalog = Some("a".repeat(64));
+    exec.command_seconds = None;
+    assert_eq!(p.capabilities().limits.command_seconds, Some(30));
+    let default = p.digest().unwrap();
+    for seconds in [0, 1, 480, 481] {
+        p.execution.as_mut().unwrap().command_seconds = Some(seconds);
+        assert_eq!(
+            validate(std::slice::from_ref(&p)).is_ok(),
+            matches!(seconds, 1 | 480)
+        );
+        assert_ne!(p.digest().unwrap(), default);
+    }
+    assert!(
+        gateway::tool(
+            "run_command",
+            &json!({"revision":0,"command":"test","seconds":60})
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn one_organization_cannot_have_conflicting_operator_budgets() {
     let (_file, mut a) = profile();
     let id = Uuid::now_v7();
@@ -774,6 +809,7 @@ fn execution(port: u16) -> crate::AgentExecution {
         browser_preview: false,
         review_context: false,
         sandbox_catalog: None,
+        command_seconds: None,
         organization_budget: None,
         fixture_port: Some(port),
     }
@@ -1907,12 +1943,17 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
         );
     }
     if prompt == "Offline test" {
+        let command = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "run_command")
+            .unwrap();
         assert!(
-            body["tools"]
-                .as_array()
+            command["function"]["description"]
+                .as_str()
                 .unwrap()
-                .iter()
-                .any(|t| t["function"]["name"] == "run_command")
+                .contains("90 seconds")
         );
         let (decision, reason) = match count {
             2 => (
@@ -2079,6 +2120,7 @@ async fn develop_fixture(
     exec.review_edits = true;
     exec.review_context = true;
     exec.sandbox_catalog = commands.then(|| "a".repeat(64));
+    exec.command_seconds = commands.then_some(90);
     exec.browser_preview = commands;
     p.execution = Some(exec);
     let model = Router::new().route("/chat/completions", post(development_model));
@@ -3068,9 +3110,15 @@ async fn signed_session(trial: Trial) {
                 .unwrap()
         };
         let command = if trial == Trial::Repair {
-            "cat asset; grep -qx repaired asset || exit 7; echo discarded >asset"
+            let check = "cat asset; grep -qx repaired asset || exit 7; echo discarded >asset";
+            // Cross both the default command limit and a lease renewal on the first repair.
+            if messages.len() == 8 {
+                format!("{check}; sleep 31")
+            } else {
+                check.to_owned()
+            }
         } else {
-            "touch started && sleep 28"
+            "touch started && sleep 28".to_owned()
         };
         let message = match messages.len() {
             n if trial == Trial::Browser => match n {
@@ -3214,6 +3262,7 @@ async fn signed_session(trial: Trial) {
     let mut exec = execution(listener.local_addr().unwrap().port());
     exec.review_edits = true;
     exec.browser_preview = trial == Trial::Browser;
+    exec.command_seconds = (trial == Trial::Repair).then_some(90);
     profile.max_input_tokens = 64000;
     let digest = format!("{:x}", Sha256::digest(&catalog));
     let approval = format!("label=cellule.user.approval={digest}");

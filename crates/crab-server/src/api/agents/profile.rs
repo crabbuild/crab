@@ -5,6 +5,14 @@ use std::collections::{HashMap, HashSet};
 pub(super) const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
 const TOOLS: [&str; 3] = ["search_code", "read_file", "read_issue"];
 
+impl crate::AgentExecution {
+    pub(super) fn command_seconds(&self) -> Option<u16> {
+        self.sandbox_catalog
+            .as_ref()
+            .map(|_| self.command_seconds.unwrap_or(30))
+    }
+}
+
 pub(crate) fn validate(profiles: &[AgentProfile]) -> Result<()> {
     let mut seen = HashSet::new();
     let mut paid = HashSet::new();
@@ -28,7 +36,10 @@ pub(crate) fn validate(profiles: &[AgentProfile]) -> Result<()> {
             || !(1..=64).contains(&p.max_tool_calls)
             || p.execution.as_ref().is_some_and(|e| {
                 !paid.insert(p.repository)
-                    || (e.browser_preview && e.sandbox_catalog.is_none())
+                    || ((e.browser_preview || e.command_seconds.is_some())
+                        && e.sandbox_catalog.is_none())
+                    || e.command_seconds
+                        .is_some_and(|s| !crate::cells::agents::COMMAND_SECONDS.contains(&s))
                     || e.sandbox_catalog.as_ref().is_some_and(|s| {
                         !e.review_edits
                             || s.len() != 64
@@ -121,6 +132,10 @@ impl AgentProfile {
         let destination = match self.provider {
             AgentProvider::DeepSeekFlash => ENDPOINT,
         };
+        let command_seconds = self
+            .execution
+            .as_ref()
+            .and_then(crate::AgentExecution::command_seconds);
         let shared = self.execution.as_ref().and_then(|e| e.organization_budget);
         AgentProfileView {
             id: self.id.clone(),
@@ -141,9 +156,7 @@ impl AgentProfile {
                     .filter(|_| self.execution.as_ref().is_some_and(|e| e.review_edits)),
                 )
                 .chain(
-                    self.execution
-                        .as_ref()
-                        .and_then(|e| e.sandbox_catalog.as_ref())
+                    command_seconds
                         .into_iter()
                         .flat_map(|_| ["run_command", "import_files"]),
                 )
@@ -160,6 +173,7 @@ impl AgentProfile {
                 prompt_bytes: crate::cells::agents::PROMPT_BYTES,
                 page_bytes: 32768,
                 queued_seconds: 600,
+                command_seconds,
             },
         }
     }

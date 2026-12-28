@@ -46,6 +46,7 @@ print("verified", files, "files and", links, "links")
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Local image ID (sha256:...) with Python 3, git and prlimit")
+    parser.add_argument("--long-command", action="store_true", help="Verify execution beyond the default 30 seconds")
     parser.add_argument("--checkout", type=Path, help="Crab Server's exported checkout directory")
     parser.add_argument("--docker", nargs=argparse.REMAINDER, default=["docker"])
     args = parser.parse_args()
@@ -147,6 +148,9 @@ def main():
             run("exit 0", {path: edit(None, "invalid")}, 125)
         run("exit 0", {"src/answer": edit("old", "wrong base")}, 125)
         assert run("sleep 10 & wait", {}, 124, seconds=1)["timeout"]
+        if args.long_command:
+            output = run("sleep 31; echo finished", {}, 0, seconds=90)
+            assert output["log"] == "finished\n" and not output["timeout"]
         output = run("yes test | head -c 1000000 >&2", {}, 0)
         assert output["truncated"] and len(output["log"]) == 4096
         # The same small pack must fit a larger overlay. A repeated blob

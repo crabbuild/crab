@@ -1137,6 +1137,13 @@ export default function Agents({
                     <>{limits.queued_seconds / 60} minutes from creation</>
                   )}
                 </p>
+                {develop && limits.command_seconds != null && (
+                  <p>
+                    Each offline command can run for up to{" "}
+                    {limits.command_seconds} seconds or until the session
+                    expires, whichever comes first.
+                  </p>
+                )}
                 <p>
                   Tool attempts ·{" "}
                   {detail ? (

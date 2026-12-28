@@ -346,10 +346,7 @@ pub(crate) async fn command_input(
         if !valid_command(&command) || !workspace::valid_outputs(&outputs) {
             return Err(Error::NotFound);
         }
-        (
-            revision,
-            json!({"command":command,"seconds":30,"outputs":outputs}),
-        )
+        (revision, json!({"command":command,"outputs":outputs}))
     };
     let repo = server
         .repositories
@@ -368,10 +365,15 @@ pub(crate) async fn command_input(
     };
     let source = Source::from_ask(key, ask.clone());
     let profile = writer.permit(key.session, &source).await?.profile;
-    if !profile.execution.as_ref().is_some_and(|e| {
-        e.sandbox_catalog.as_deref() == Some(catalog) && (preview.is_none() || e.browser_preview)
-    }) {
+    let exec = profile.execution.as_ref().ok_or(Error::NotFound)?;
+    if exec.sandbox_catalog.as_deref() != Some(catalog)
+        || (preview.is_some() && !exec.browser_preview)
+    {
         return Err(Error::NotFound);
+    }
+    // Only the reauthorized profile determines the signed guest timeout.
+    if preview.is_none() {
+        spec["seconds"] = json!(exec.command_seconds().ok_or(Error::NotFound)?);
     }
     // A persisted command digest fences this projection. Recheck grants on
     // every poll without fetching all historical pages on every alarm.

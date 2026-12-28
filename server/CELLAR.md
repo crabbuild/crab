@@ -1120,9 +1120,10 @@ must have user `65534:65534`, no entrypoint, a writable `/tmp/job` in its
 root overlay, Python 3, Git, prlimit, env, sleep and standard shell tools.
 Create `/tmp/job` when building the image. An empty `/tmp` can become a
 separate tmpfs under runsc. The guest refuses that layout.
-The guest is part of each sandbox-enabled profile digest. Drain affected
-sessions before upgrading and reapprove the new digests in repositories
-that restrict profiles.
+The guest is part of each sandbox-enabled profile digest. The model gateway
+is part of every execution profile digest, including Ask. Drain affected
+sessions before upgrading either component and reapprove the new digests
+in repositories that restrict profiles.
 Use a separate approved Cellar fence image. Include no credentials or
 network helpers. The operator approves the contents of both local image IDs.
 
@@ -1170,6 +1171,13 @@ frame acknowledgments and cleanup retries. Idle sessions do not poll
 the daemon. Actual store request counts and host pressure under load
 remain qualification gates.
 
+The optional [command limit](docs/repository-apis.md#run-an-offline-command)
+changes slot occupancy. At the default 30 seconds, budget roughly 90
+alarm passes and 45 receipt polls including checkout and observation.
+At 480 seconds, budget 540 passes and 270 polls. These estimates exclude
+retirement retries. Long commands share the same ten-minute session and
+short renewable source leases. A replay cannot extend the saved deadline.
+
 The guest checks free space before Git copies the pack, then again with
 Git's objects and index in place. It charges 4 KiB per entry plus each
 blob rounded up to 4 KiB, counting repeats. The estimate plus 8 MiB of
@@ -1186,7 +1194,8 @@ repository root substitute a local runner image ID with a writable
 python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID
 ```
 
-Expect a failing test, a successful 20 KiB replacement, refusal at one
+Add `--long-command` to include a 31-second sleep under a 90-second
+limit. Expect a failing test, a successful 20 KiB replacement, refusal at one
 byte over the limit, two successful reconstructions, the original failure
 on a clean base, refused checkouts, selective capture, refused links and
 oversized outputs, timeout, truncated output and zero
@@ -1265,6 +1274,8 @@ python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario requ
 ```
 
 Run these trials serially. The repair trial requires three distinct guests.
+The first repair sleeps for 31 seconds under a 90-second profile to exercise
+lease renewal and the timeout in the signed command.
 The import trial seals the initial prompt before either command and uses
 `tr`, `cp` and `cmp` in two guests. Expect two captured
 paths, one [imported file](docs/repository-apis.md#import-generated-text)

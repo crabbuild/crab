@@ -808,9 +808,12 @@ private datasets and unrelated code out of the trial repository.
 1. Prepare the [dedicated execution host](../CELLAR.md#agent-command-qualification).
    Set `review_edits = true` and `sandbox_catalog` to the lowercase SHA-256
    of the exact signed JSON bytes on the same `[agent_profiles.execution]`
-   table. Omitting the pin disables commands. Use a new conversation after
-   changing a profile.
-2. Check that the profile advertises `run_command` and `import_files`. Choose **Develop**.
+   table. Omitting the pin disables commands. For longer builds, set
+   `command_seconds = 90` on that table, for example. Only pinned profiles
+   accept this option. Choose an integer from 1 to 480. The default is 30.
+   Reapprove changed profiles and start a new conversation.
+2. Check that the profile advertises `run_command` and `import_files`. Choose
+   **Develop** and expand **Limits** to confirm the per-command budget.
    Ask the agent to reproduce a failing test, fix the file with `edit_files`
    and repeat the test. Ask mode never exposes the command tool.
 3. In **Review changes**, expand **Offline commands** to compare each
@@ -837,7 +840,8 @@ the same runner will not free space. Ask the operator to check the
 
 Commands accept one shell line of up to 2,048 bytes. A fresh offline
 guest receives the pinned commit and acknowledged edits for each command.
-The command has 30 seconds within a 90-second allocation and observation
+The model cannot change the timeout. Allocation and observation have
+60 seconds of additional time, giving the default command a 90-second
 window. The session deadline can shorten both. Crab discards the guest
 after every command. Stop or delete the session to revoke access and
 request cleanup.
