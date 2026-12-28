@@ -57,7 +57,13 @@ pub const MAX_LAYERS_BEFORE_COMPACTION: usize = 32;
 const COMPACTION_FAN_IN: usize = 4;
 
 /// Default aggregate descriptor and layer budget for one repository path-state index.
-pub const DEFAULT_MAX_PATH_STATE_BYTES: u64 = 256 * 1024 * 1024;
+///
+/// It bounds storage and the work of a complete check. Nothing holds all layers in memory.
+pub const DEFAULT_MAX_PATH_STATE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Decoded bytes of stored layers that one append merges, or that a build keeps whole.
+/// In memory they take about twice as much.
+const MAX_WHOLE_BYTES: u64 = 96 * 1024 * 1024;
 
 /// One exact mutation applied to the first parent's persistent path trie.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +180,8 @@ pub struct PathStateCheckpoint {
 /// Validated persistent path-state index, as far as this process has read it.
 ///
 /// A loaded index holds every layer. An opened one holds its descriptor, and
-/// what `PathStateBuild::read_stored` added for the next append.
+/// what `PathStateBuild::read_stored` added for the next append. One that comes
+/// from a write holds its newest layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathStateIndex {
     descriptor: PathStateDescriptor,
@@ -246,10 +253,17 @@ impl PathStateWrite {
         self.index.descriptor.commit_count
     }
 
-    /// Consume uploaded bytes and retain the validated in-memory prefix.
+    /// Consume uploaded bytes and return the index that the next append continues.
+    ///
+    /// It holds only its newest layers, so `PathStateBuild::read_stored` has to prepare
+    /// that append. A long build could not keep all layers in memory.
     #[must_use]
     pub fn into_index(self) -> PathStateIndex {
-        self.index
+        #[cfg(feature = "storage")]
+        let index = self.index.released(MAX_WHOLE_BYTES);
+        #[cfg(not(feature = "storage"))]
+        let index = self.index;
+        index
     }
 }
 
@@ -276,6 +290,40 @@ impl PathStateIndex {
             descriptor,
             graph_commits: graph.descriptor.commit_count,
         })
+    }
+
+    /// Forget what this index read of all layers but its last ones, which take up to
+    /// `bytes`. The newest layer stays, whatever its size, because most nodes that the
+    /// next append copies are there.
+    #[cfg(feature = "storage")]
+    fn released(mut self, bytes: u64) -> Self {
+        let mut following = 0;
+        for (layer, reference) in self.layers.iter_mut().zip(&self.descriptor.layers).rev() {
+            let is_newest = following == 0;
+            following += reference.decoded_bytes();
+            if is_newest || following <= bytes {
+                continue;
+            }
+            // Later appends copy other nodes of a stored layer, but read all of its names.
+            let names = match layer {
+                LayerState::Stored(stored) => std::mem::take(&mut stored.names),
+                LayerState::Whole(_) => Vec::new(),
+            };
+            *layer = LayerState::Stored(StoredLayer {
+                names,
+                ..StoredLayer::default()
+            });
+        }
+        self
+    }
+
+    /// Whether a stored layer fits into memory beside those that this index holds whole.
+    #[cfg(feature = "storage")]
+    fn has_room_for(&self, position: usize) -> bool {
+        let layers = self.layers.iter().zip(&self.descriptor.layers);
+        let whole = layers.filter(|(layer, _)| !layer.is_stored());
+        let held = whole.map(|(_, reference)| reference.decoded_bytes());
+        held.sum::<u64>() + self.descriptor.layers[position].decoded_bytes() <= MAX_WHOLE_BYTES
     }
 
     /// Return one positional record that this index holds.
@@ -401,6 +449,9 @@ impl<'a> PathStateBuild<'a> {
     }
 
     /// Append persistent trie roots for the commit-graph suffix missing from the base.
+    ///
+    /// `read_stored` prepares a base that does not hold every layer. The append fails
+    /// if a part that it needs was not read.
     pub fn append(
         &self,
         base: Option<PathStateIndex>,
@@ -580,29 +631,42 @@ fn append_bound_path_state(
 
 /// First layer that an append of `added` commits merges into its own.
 ///
-/// It carries a suffix of similar sizes. References into earlier layers stay
-/// stable, so small appends never rewrite a much larger historical layer.
+/// Three layers at a time join it while they are not much larger than all that
+/// follows them. References into earlier layers stay stable, so small appends never
+/// rewrite a much larger historical layer. A merge holds its layers in memory, so it
+/// ends at `MAX_WHOLE_BYTES` even among layers of similar size.
 fn compaction_start(layers: &[PathStateLayerRef], added: u32) -> usize {
     let mut first = layers.len();
-    let mut commits = added;
+    // Nobody knows the size of the added layer yet. Expect commits like the last ones.
+    let mut following = layers.last().map_or(0, |last| {
+        last.decoded_bytes().saturating_mul(added.into()) / u64::from(last.commit_count.max(1))
+    });
+    let mut merged = 0;
     while let Some(start) = first.checked_sub(COMPACTION_FAN_IN - 1) {
-        let group = &layers[start..first];
-        if group
+        let group = layers[start..first]
             .iter()
-            .any(|previous| previous.commit_count.ilog2() > commits.ilog2())
-        {
+            .rev()
+            .map(PathStateLayerRef::decoded_bytes);
+        let bytes = group.clone().sum::<u64>();
+        if bytes > following.saturating_mul(COMPACTION_FAN_IN as u64) {
             break;
         }
-        commits += group
-            .iter()
-            .map(|previous| previous.commit_count)
-            .sum::<u32>();
-        first = start;
+        for layer in group {
+            merged += layer;
+            if merged > MAX_WHOLE_BYTES {
+                return first.min(MAX_LAYERS_BEFORE_COMPACTION - 1);
+            }
+            first -= 1;
+        }
+        following += bytes;
     }
     first.min(MAX_LAYERS_BEFORE_COMPACTION - 1)
 }
 
 /// Merge the layers from position `first` on with the commits that follow them.
+///
+/// A layer holds the nodes of its commits one after the other, and each node after the
+/// ones that it refers to. So the merged layer is all layers behind each other.
 fn compact_layers(
     stored: Vec<LayerState>,
     added: PathStateLayer,
@@ -616,72 +680,39 @@ fn compact_layers(
             LayerState::Stored(_) => Err(unread("layer")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let base_ordinal = layers.first().unwrap_or(&added).base_ordinal;
-    layers.push(added);
-    let mut remapped = layers
-        .iter()
-        .map(|layer| vec![None; layer.nodes.len()])
-        .collect::<Vec<_>>();
-    let mut nodes = Vec::new();
-    let mut records = Vec::new();
-    for layer in &layers {
-        for record in &layer.records {
-            let mut record = record.clone();
-            record.root = copy_compacted_node(
-                record.root,
-                &layers,
-                first as u32,
-                &mut remapped,
-                &mut nodes,
-            )?;
-            records.push(record);
-        }
-    }
-    Ok(PathStateLayer {
-        base_ordinal,
-        records,
-        nodes,
-    })
-}
-
-fn copy_compacted_node(
-    source: PathStateNodeRef,
-    layers: &[PathStateLayer],
-    first: u32,
-    remapped: &mut [Vec<Option<u32>>],
-    nodes: &mut Vec<PathStateNode>,
-) -> Result<PathStateNodeRef> {
-    if source.layer < first {
-        return Ok(source);
-    }
-    let slot = (source.layer - first) as usize;
-    let index = source.index as usize;
-    let node = layers
-        .get(slot)
-        .and_then(|layer| layer.nodes.get(index))
-        .ok_or_else(|| corruption("path-state compaction source node is missing"))?;
-    if let Some(index) = remapped[slot][index] {
-        return Ok(PathStateNodeRef {
-            layer: first,
-            index,
-        });
-    }
-    let mut children = node.children.clone();
-    for child in children.values_mut() {
-        *child = copy_compacted_node(*child, layers, first, remapped, nodes)?;
-    }
-    let reference = PathStateNodeRef {
-        layer: first,
-        index: u32::try_from(nodes.len())
-            .map_err(|_| corruption("compacted path-state has too many nodes"))?,
+    let mut merged = PathStateLayer {
+        base_ordinal: layers.first().unwrap_or(&added).base_ordinal,
+        records: Vec::new(),
+        nodes: Vec::new(),
     };
-    nodes.push(PathStateNode {
-        value: node.value,
-        reset: node.reset,
-        children,
-    });
-    remapped[slot][index] = Some(reference.index);
-    Ok(reference)
+    layers.push(added);
+    let first = first as u32;
+    // Where the nodes of each layer begin in the merged one.
+    let mut starts = Vec::with_capacity(layers.len());
+    for mut layer in layers {
+        starts.push(
+            u32::try_from(merged.nodes.len())
+                .map_err(|_| corruption("compacted path-state has too many nodes"))?,
+        );
+        let roots = layer.records.iter_mut().map(|record| &mut record.root);
+        let children = layer.nodes.iter_mut().map(|node| &mut node.children);
+        for reference in roots.chain(children.flat_map(BTreeMap::values_mut)) {
+            let Some(source) = reference.layer.checked_sub(first) else {
+                continue;
+            };
+            let index = starts
+                .get(source as usize)
+                .and_then(|start| start.checked_add(reference.index))
+                .ok_or_else(|| corruption("path-state compaction source node is missing"))?;
+            *reference = PathStateNodeRef {
+                layer: first,
+                index,
+            };
+        }
+        merged.records.append(&mut layer.records);
+        merged.nodes.append(&mut layer.nodes);
+    }
+    Ok(merged)
 }
 
 fn record_from_parts<'a>(
@@ -836,14 +867,19 @@ fn freeze_node(
     if node.children.len() > MAX_CHILDREN_PER_NODE {
         return corrupt("path-state node has too many children");
     }
-    let mut children = BTreeMap::new();
-    for (name, child) in node.children {
-        let reference = match child {
-            WorkingChild::Shared(reference) => reference,
-            WorkingChild::Owned(child) => freeze_node(*child, nodes, layer_ordinal)?,
-        };
-        children.insert(name, reference);
-    }
+    // Collecting fills the tree nodes of the map, while inserts in order leave them
+    // half empty. Child maps are nearly all that a build holds in memory.
+    let children = node
+        .children
+        .into_iter()
+        .map(|(name, child)| {
+            let reference = match child {
+                WorkingChild::Shared(reference) => reference,
+                WorkingChild::Owned(child) => freeze_node(*child, nodes, layer_ordinal)?,
+            };
+            Ok((name, reference))
+        })
+        .collect::<Result<_>>()?;
     let index = u32::try_from(nodes.len())
         .map_err(|_| corruption("path-state layer has too many nodes"))?;
     nodes.push(PathStateNode {

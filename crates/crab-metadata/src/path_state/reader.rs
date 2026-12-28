@@ -10,6 +10,9 @@ use crate::error::MetadataError;
 use crate::pages::{Kind, PageCache, PageRef, PageWork, Rows};
 use crate::split_commit_graph::{CommitGraphLayerRef, CommitGraphView};
 
+/// Stored and decoded bytes that one lookup may read, however large its index is.
+const MAX_QUERY_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Verified path attribution with bounded, shared immutable-page caching.
 #[derive(Debug)]
 pub struct PathStateReader {
@@ -56,7 +59,7 @@ impl PathStateReader {
             layers: LayerPages::new(descriptor, layout),
             graph_layers: graph.descriptor().layers.clone(),
             descriptor_bytes,
-            max_bytes,
+            max_bytes: max_bytes.min(MAX_QUERY_BYTES),
         })
     }
 

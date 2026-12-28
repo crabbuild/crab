@@ -216,8 +216,23 @@ physical page coverage.
 [Captured browse indexes](../../crab-write/docs/maintenance.md#continue-from-the-last-pass)
 tells which passes do that.
 
-Checkpoint construction carries similarly sized layers and keeps older layer
-references stable during smaller compactions.
+### Merge layers and bound memory
+
+An append first decides which of the last layers it merges into its own.
+
+| Rule | Reason |
+| --- | --- |
+| Three layers at a time join while their bytes are at most four times all that follows them | Many small appends do not rewrite a much larger layer |
+| At most 96 MiB of stored layers join, counted decoded | A merge holds them in memory, where they take about twice as much |
+| The last layer always joins if the index would get more than 32 layers | Readers refuse more |
+
+The merged layer holds the old ones one after the other, so an append gives the
+same bytes as one large append. References into older layers stay as they are.
+
+A long build works in steps. After each one, `PathStateWrite::into_index` keeps the
+newest layers up to the same 96 MiB and forgets the rest. `read_stored` reads what
+the next step needs of them. So memory depends on the size of a step and not on the
+length of the history.
 
 `v2.0.0-alpha.2` and later releases write this format. Maintenance rebuilds an
 index that it cannot read instead of converting it.
@@ -232,6 +247,11 @@ Uploads admit the descriptor plus every retained/new layer against the intended
 reader's byte limit before writing any layer; capsule and manifest builders use
 their existing `max_path_state_bytes` bound. An oversized construction returns a
 structured size error and cannot publish checkpoint or completion readiness.
+
+The default bound is 1 GiB of decoded layers. A history with 24,000 commits
+(yt-dlp) takes 203 MiB. One query still reads at most 256 MiB, however large its
+index is. Releases up to v2.0.0-alpha.4 stop at 256 MiB, so their `crab fsck` calls
+a larger index corrupt.
 
 Path-state construction and in-memory validation need no storage feature;
 encoded-layer decoding is private to storage loading and codec tests.

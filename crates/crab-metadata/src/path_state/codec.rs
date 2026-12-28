@@ -145,19 +145,24 @@ pub(super) fn decode_layer(
     let mut used = vec![false; names.len()];
     let mut nodes = Vec::new();
     for (_, value) in audit.scan(bytes, &reference.pages.nodes, Kind::Nodes, path)? {
-        let (value, reset, children) = decode_node(&value, reference.bytes, path)?;
-        let mut entries = BTreeMap::new();
-        if let Some(root) = children {
-            for (key, value) in audit.scan(bytes, &root, Kind::Children, path)? {
-                let (ordinal, name, child) = decode_named_child(&key, &value, &names, path)?;
+        let (value, reset, root) = decode_node(&value, reference.bytes, path)?;
+        let rows = match root {
+            Some(root) => audit.scan(bytes, &root, Kind::Children, path)?,
+            None => Vec::new(),
+        };
+        // See `freeze_node` on why this collects.
+        let children = rows
+            .iter()
+            .map(|(key, value)| {
+                let (ordinal, name, child) = decode_named_child(key, value, &names, path)?;
                 used[ordinal] = true;
-                entries.insert(name, child);
-            }
-        }
+                Ok((name, child))
+            })
+            .collect::<Result<_>>()?;
         nodes.push(PathStateNode {
             value,
             reset,
-            children: entries,
+            children,
         });
     }
     if used.contains(&false) {

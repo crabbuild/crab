@@ -109,7 +109,8 @@ async fn store_prefix(
     (graph, write.descriptor_hash)
 }
 
-/// Append a history in parts to loaded, opened and continued indexes.
+/// Append a history in parts to loaded, opened and continued indexes. The latter also
+/// after they forgot all layers but the newest one, as in a build of a long history.
 async fn compare_appends(changes: &[Change], lengths: &[usize]) {
     let (store, layout) = fixture();
     let mut stored = None::<(SplitCommitGraph, String)>;
@@ -123,7 +124,9 @@ async fn compare_appends(changes: &[Change], lengths: &[usize]) {
         let new = inputs(changes, first..end);
         let graph = graph(stored.as_ref().map(|(graph, _)| graph), changes, end);
         let build = PathStateBuild::new(&graph);
-        let mut bases = vec![None, None, continued.take()];
+        let continued_base = continued.take();
+        let released = continued_base.clone().map(|base| base.released(0));
+        let mut bases = vec![None, None, continued_base, released];
         if let Some((graph, hash)) = &stored {
             let loaded = load_path_state(&store, &layout, hash, graph, MAX_BYTES).await;
             let opened = open_path_state(&store, &layout, hash, graph, MAX_BYTES).await;

@@ -27,6 +27,8 @@ impl PathStateBuild<'_> {
     /// merges with its own. All other data stays in storage, so a small push to
     /// a long history reads a few pages. Each page is checked against the hash
     /// in its verified parent page. An index that holds all layers reads none.
+    /// It reads up to `MAX_WHOLE_BYTES` of layers whole. Only a merge that keeps the
+    /// number of layers down can exceed that.
     pub async fn read_stored(
         &self,
         store: &Store,
@@ -197,11 +199,13 @@ impl StoredReads<'_> {
             };
             // Count the nodes that this append has read before, so page reads
             // never cost much more than the whole layer.
-            let count = layer.nodes.len() + nodes.len();
-            if count as u64 * self.node_read_bytes < base.descriptor.layers[position].bytes {
-                self.node_pages(base, position, &nodes).await?;
-            } else {
+            let count = (layer.nodes.len() + nodes.len()) as u64;
+            let is_layer_cheaper =
+                count * self.node_read_bytes >= base.descriptor.layers[position].bytes;
+            if is_layer_cheaper && base.has_room_for(position) {
                 self.layer(base, position).await?;
+            } else {
+                self.node_pages(base, position, &nodes).await?;
             }
         }
         Ok(())
