@@ -425,7 +425,7 @@ pub(crate) struct ResultBlocks;
 
 impl Read for ResultBlocks {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 528;
+    const ID: u32 = 532;
     type Input = (String, Uuid, usize);
     type Output = Vec<String>;
 
