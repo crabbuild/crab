@@ -84,6 +84,9 @@ pub(crate) enum Record {
         // Part of the immutable receipt, never part of the model transcript.
         #[serde(skip_serializing_if = "Option::is_none")]
         files: Option<Value>,
+        // A seek boundary may be a filtered or non-UTF-8 Git path.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        listing_after: Option<String>,
     },
     Done,
     Waiting(Question),

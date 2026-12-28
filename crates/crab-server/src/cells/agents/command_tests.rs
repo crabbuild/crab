@@ -112,6 +112,7 @@ async fn unconfirmed_command_pauses_atomically_after_exact_retirement() {
                         id: "test".into(),
                         result: receipt.to_string(),
                         files,
+                        listing_after: None,
                     })
                 };
                 assert!(matches!(

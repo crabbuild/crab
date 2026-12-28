@@ -29,6 +29,7 @@ pub(super) enum Tool {
     },
     ListFiles {
         directory: String,
+        cursor: Option<usize>,
     },
     ReadWorkspace {
         path: String,
@@ -125,11 +126,11 @@ pub(super) async fn read(
         let log = log
             .filter(|_| source.capture.is_some())
             .ok_or(Error::NotFound)?;
-        Some(super::workspace::Workspace::load(log)?)
+        Some((super::workspace::Workspace::load(log)?, log))
     } else {
         None
     };
-    let tool = if let Some(saved) = &workspace {
+    let tool = if let Some((saved, _)) = &workspace {
         let Some(resolved) = saved.resolve(tool) else {
             return Ok(json!({"revision":saved.revision,"omitted":"capture_unavailable"}));
         };
@@ -236,8 +237,8 @@ pub(super) async fn read(
                 "truncated":changes.len() != total,"changes":changes}),
             );
         }
-        if let Some(workspace) = workspace {
-            return workspace.run(&snapshot, &op, &tool).await;
+        if let Some((workspace, log)) = workspace {
+            return workspace.run(&snapshot, &op, &tool, log).await;
         }
         if let Some(search) = search {
             let found = search.scan(repo, &snapshot, &op).await?;

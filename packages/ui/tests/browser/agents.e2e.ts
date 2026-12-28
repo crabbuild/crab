@@ -1328,6 +1328,44 @@ async function previewSession(
   };
 }
 
+test("workspace file pages keep long names readable and inert on phones", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 760 });
+  const directory = "components";
+  const path =
+    directory + "/<img src='https://image.invalid/file'>" + "a".repeat(180);
+  const { external } = await previewSession(page, false, [
+    {
+      type: "tool_call",
+      seq: 2,
+      tool: "list_files",
+      usage: { input: 100, output: 25, microusd: 3 },
+    },
+    {
+      type: "file_list",
+      seq: 3,
+      revision: 1,
+      directory,
+      files: [path],
+      truncated: true,
+    },
+  ]);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const summary = history.getByText(
+    "components · Revision 1 · 1 path · More available",
+  );
+  const name = history.getByText(path, { exact: true });
+  await expect(summary).toBeVisible();
+  await expect(name).toBeHidden();
+  await summary.press("Enter");
+  await expect(name).toBeVisible();
+  expect(await history.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  expect(external).toEqual([]);
+});
+
 test("only a complete review at one revision can enable publication", async ({
   page,
 }) => {

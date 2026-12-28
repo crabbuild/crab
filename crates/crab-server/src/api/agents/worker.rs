@@ -795,17 +795,24 @@ impl Run<'_> {
                         let tool = gateway::tool(&name, &arguments).ok_or(Failure::Worker)?;
                         let start = Instant::now();
                         let mut page = self.read(tool).await?;
-                        // A generated file is private replay input. Only command metadata
-                        // reaches Pi, even when reconstructing the conversation later.
+                        // Keep generated files and raw Git cursors out of the
+                        // transcript on both the first dispatch and replay.
                         let files = page
                             .as_object_mut()
                             .and_then(|p| p.remove("captured_files"));
+                        let listing_after = page
+                            .as_object_mut()
+                            .and_then(|p| p.remove("listing_after"))
+                            .map(serde_json::from_value)
+                            .transpose()
+                            .map_err(|_| Failure::Worker)?;
                         let result = page.to_string();
                         let bytes = result.len();
                         self.save(Record::Observation {
                             id: id.clone(),
                             result,
                             files,
+                            listing_after,
                         })
                         .await?;
                         self.observation.tool(start.elapsed(), bytes);

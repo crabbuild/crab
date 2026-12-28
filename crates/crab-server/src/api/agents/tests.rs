@@ -1737,6 +1737,74 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
     }
     let call = |id: &str, name: &str, args: Value| json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]});
     let count = body["messages"].as_array().unwrap().len();
+    if prompt == "Inspect the workspace" {
+        let messages = &body["messages"];
+        assert!(!messages.to_string().contains(".env."));
+        assert!(!messages.to_string().contains("listing_after"));
+        let page = |i: usize| -> Value {
+            serde_json::from_str(messages[i]["content"].as_str().unwrap()).unwrap()
+        };
+        let list = |id, previous| {
+            call(
+                id,
+                "list_files",
+                json!({"directory":"","cursor":page(previous)["next"]}),
+            )
+        };
+        let decision = match count {
+            2 => call("start", "list_files", json!({"directory":""})),
+            4 => {
+                assert_eq!(page(3)["files"], json!([]));
+                assert!(page(3)["next"].is_number());
+                call(
+                    "question",
+                    "ask_user",
+                    json!({"question":"Which files should I inspect?","choices":["All files","Stop here"]}),
+                )
+            }
+            6 => list("continue", 3),
+            8 => {
+                assert_eq!(page(7)["files"].as_array().unwrap().len(), 64);
+                assert_eq!(page(7)["files"][63], "file-063");
+                call("read", "read_workspace", json!({"path":"file-001"}))
+            }
+            10 => call(
+                "edit",
+                "edit_files",
+                json!({"revision":0,"edits":[
+                    {"path":"file-001","expected":page(9)["version"],"text":"","delete":true},
+                    {"path":"added","expected":"absent","text":"new","delete":false},
+                    {"path":"between","expected":"absent","text":"new","delete":false},
+                    {"path":"last","expected":"absent","text":"new","delete":false}
+                ]}),
+            ),
+            12 => list("stale", 7),
+            14 => {
+                assert_eq!(page(13)["omitted"], "stale_listing");
+                call("restart", "list_files", json!({"directory":""}))
+            }
+            16 => list("more", 15),
+            18 => {
+                let expected: Vec<_> = ["added".to_string(), "between".to_string()]
+                    .into_iter()
+                    .chain((0..63).filter(|i| *i != 1).map(|i| format!("file-{i:03}")))
+                    .collect();
+                assert_eq!(page(17)["files"], json!(expected));
+                list("finish", 17)
+            }
+            20 => {
+                assert_eq!(page(19)["files"], json!(["file-063", "file-064", "last"]));
+                assert_eq!(page(19)["truncated"], false);
+                assert!(page(19).get("next").is_none());
+                json!({"role":"assistant","content":"Found all 67 paths."})
+            }
+            _ => panic!("unexpected listing request"),
+        };
+        let reason = if count == 20 { "stop" } else { "tool_calls" };
+        return Json(
+            json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
     if prompt == "Offline test" {
         assert!(
             body["tools"]
@@ -1908,6 +1976,38 @@ async fn develop_fixture(
     ));
 
     (h, file, task, cleanup, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_pages_filtered_workspace_after_resume_and_edits() {
+    let (h, _file, task, cleanup, store) = develop_fixture(false).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let names: Vec<_> = (0..64)
+        .map(|i| format!(".env.{i:03}"))
+        .chain((0..65).map(|i| format!("file-{i:03}")))
+        .collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|n| (n.as_str(), 0o100644, b"fixture\n".as_slice()))
+        .collect();
+    let head = publish_history(&repo, git::history_with_entries(&entries)).await;
+    store.reset();
+    let passed = browser(&h, "listing").await;
+    let requests = store.request_count();
+    let bytes = store.response_bytes();
+    eprintln!(
+        "Workspace listing fixture {requests} requests, {:?}, {} PUT, {bytes} bytes",
+        store.counts(),
+        store.put_requests()
+    );
+    let view = repo.open_ref_view().await.unwrap();
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+    assert!(passed);
+    assert!(requests <= 4096 && bytes <= 16 << 20);
+    assert_eq!(view.refs()["refs/heads/main"], head);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -70,6 +70,11 @@ const labels: Record<string, string> = {
 };
 const editRefusals = new Map([
   [
+    "stale_listing",
+    "The file list no longer matches this directory and revision. The agent must start again.",
+  ],
+  ["listing_limit", "The file list stopped at a path that was too long."],
+  [
     "review_limit",
     "Edit skipped. The changes exceed the workspace or review size limit.",
   ],
@@ -158,6 +163,36 @@ function Message({
             </Link>
           )}
         </article>
+      );
+    case "file_list":
+      return (
+        <details className="min-w-0 rounded-md bg-muted/50 text-xs">
+          <summary className="cursor-pointer px-3 py-2 [overflow-wrap:anywhere]">
+            <bdi>{event.directory || "Repository root"}</bdi> · Revision{" "}
+            {event.revision}
+            {" · "}
+            {event.files.length === 1
+              ? "1 path"
+              : `${event.files.length} paths`}
+            {event.truncated && " · More available"}
+          </summary>
+          {event.files.length ? (
+            <ul className="max-h-52 overflow-auto px-3 pb-2 font-mono leading-5">
+              {event.files.map((path) => (
+                <li
+                  className="whitespace-pre-wrap [overflow-wrap:anywhere]"
+                  key={path}
+                >
+                  <bdi>{path}</bdi>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="px-3 pb-2 text-muted-foreground">
+              No eligible paths on this page.
+            </p>
+          )}
+        </details>
       );
     case "workspace":
       return (
@@ -255,6 +290,7 @@ function activity(event: AgentEvent) {
     event.type === "command_result" ||
     event.type === "tool_call" ||
     event.type === "workspace" ||
+    event.type === "file_list" ||
     event.type === "tool_result"
   );
 }

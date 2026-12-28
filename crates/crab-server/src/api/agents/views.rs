@@ -167,6 +167,13 @@ pub(crate) enum AgentEvent {
         revision: u32,
         imported: Vec<String>,
     },
+    FileList {
+        seq: usize,
+        revision: u32,
+        directory: String,
+        files: Vec<String>,
+        truncated: bool,
+    },
     ToolResult {
         seq: usize,
         sources: Vec<AgentCitation>,
@@ -262,6 +269,17 @@ impl AgentEvent {
                             .map(serde_json::from_value)
                             .transpose()?
                             .unwrap_or_default(),
+                    });
+                }
+                if let Some(directory) = page["directory"].as_str()
+                    && page["files"].is_array()
+                {
+                    return Ok(Self::FileList {
+                        seq,
+                        revision: serde_json::from_value(page["revision"].clone())?,
+                        directory: directory.to_owned(),
+                        files: serde_json::from_value(page["files"].clone())?,
+                        truncated: page["truncated"] == true,
                     });
                 }
                 if page["accepted"] == true

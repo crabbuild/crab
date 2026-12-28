@@ -30,6 +30,49 @@ fn journal() -> Journal {
 }
 
 #[test]
+fn listing_cursor_binds_the_raw_boundary_to_one_directory_and_revision() {
+    let mut log = journal();
+    let boundary = b"src/\xff.key";
+    let mut page = listing_page(BTreeSet::new(), Some(boundary), "src", 2, 1);
+    let after = page
+        .as_object_mut()
+        .unwrap()
+        .remove("listing_after")
+        .unwrap();
+    log.records.push(Record::Observation {
+        id: "list".into(),
+        result: page.to_string(),
+        files: None,
+        listing_after: Some(after.as_str().unwrap().into()),
+    });
+    assert_eq!(listing_boundary(&log, 1, "src", 2).unwrap(), boundary);
+    for (cursor, directory, revision) in [(0, "src", 2), (2, "src", 2), (1, "", 2), (1, "src", 3)] {
+        assert!(listing_boundary(&log, cursor, directory, revision).is_none());
+    }
+}
+
+#[test]
+fn listing_byte_limit_seeks_from_the_last_returned_path() {
+    let paths: Vec<_> = (0..64)
+        .map(|n| format!("{n:02}-{}", "\"".repeat(200)))
+        .collect();
+    let page = listing_page(
+        paths.iter().map(String::as_str).collect(),
+        Some(b"z"),
+        "",
+        0,
+        3,
+    );
+    let files = page["files"].as_array().unwrap();
+    assert!(files.len() < 64);
+    assert!(page["files"].to_string().len() <= 8192);
+    assert_eq!(
+        page["listing_after"],
+        STANDARD.encode(&paths[files.len() - 1])
+    );
+}
+
+#[test]
 fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
     let mut log = journal();
     let paths = json!(["a", "b"]);
@@ -50,6 +93,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         id: "cmd".into(),
         result: page.to_string(),
         files,
+        listing_after: None,
     });
     let saved = Workspace::load(&log).unwrap();
     assert_eq!(
@@ -89,6 +133,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         id: "cmd".into(),
         result: json!({"exit":1}).to_string(),
         files: None,
+        listing_after: None,
     });
     assert!(
         Workspace::load(&log)
@@ -246,6 +291,7 @@ fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
         id: "read".into(),
         result: json!({"revision":0,"text":"old","version":edit.expected}).to_string(),
         files: None,
+        listing_after: None,
     });
     let saved = Workspace::load(&log).unwrap();
     assert_eq!(

@@ -5,8 +5,9 @@ use crate::{
     cells::agents::{Journal, Part, Record},
     repository::code_index,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use crab_remote_git::{
-    EntryKind, GitPath, OperationContext, RemoteGitSnapshot, TreeListingItem, TreeListingRequest,
+    EntryKind, GitPath, OperationContext, RemoteGitSnapshot, TreeListingRequest,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -281,6 +282,55 @@ pub(super) async fn base_file(
     }))
 }
 
+// Workers hold the expanded journal. A continuation identifies an exact
+// private observation, including when every name on the page was withheld.
+fn listing_boundary(log: &Journal, seq: usize, directory: &str, revision: u32) -> Option<Vec<u8>> {
+    let Record::Observation {
+        result,
+        listing_after: Some(after),
+        ..
+    } = log.records.get(seq.checked_sub(1)?)?
+    else {
+        return None;
+    };
+    let page: Value = serde_json::from_str(result).ok()?;
+    if page["next"] != seq || page["directory"] != directory || page["revision"] != revision {
+        return None;
+    }
+    STANDARD.decode(after).ok()
+}
+
+fn listing_page<'a>(
+    paths: BTreeSet<&'a str>,
+    mut upper: Option<&'a [u8]>,
+    directory: &str,
+    revision: u32,
+    seq: usize,
+) -> Value {
+    let mut files: Vec<&str> = Vec::new();
+    let mut remaining = 8192 - 2;
+    for path in paths {
+        let size = json!(path).to_string().len() + usize::from(!files.is_empty());
+        if size > remaining || files.len() == 64 {
+            upper = files.last().map(|p| p.as_bytes());
+            break;
+        }
+        remaining -= size;
+        files.push(path);
+    }
+    let mut page = json!({"revision":revision,"directory":directory,"files":files,"truncated":upper.is_some()});
+    if let Some(path) = upper {
+        // Bound the private part too, even for a path Git allows but
+        // the workspace cannot represent.
+        if path.len() > 4096 {
+            return json!({"revision":revision,"omitted":"listing_limit"});
+        }
+        page["next"] = json!(seq);
+        page["listing_after"] = json!(STANDARD.encode(path));
+    }
+    page
+}
+
 impl Workspace {
     pub fn load(log: &Journal) -> Result<Self> {
         let mut saved = Self::default();
@@ -303,6 +353,7 @@ impl Workspace {
                     id: call,
                     result,
                     files,
+                    ..
                 },
             ] = pair
             else {
@@ -494,43 +545,72 @@ impl Workspace {
         snapshot: &RemoteGitSnapshot,
         op: &OperationContext,
         tool: &Tool,
+        log: &Journal,
     ) -> Read<Value> {
         let revision = self.revision;
         let refused = |reason: &str| json!({"revision":revision,"omitted":reason});
         let mut bases = BTreeMap::new();
         match tool {
-            Tool::ListFiles { directory } => {
+            Tool::ListFiles { directory, cursor } => {
                 if !directory.is_empty() && !supported(directory) {
                     return Ok(refused("unsupported_path"));
                 }
+                let after = match cursor {
+                    None => None,
+                    Some(seq) => {
+                        let Some(path) = listing_boundary(log, *seq, directory, revision) else {
+                            return Ok(refused("stale_listing"));
+                        };
+                        Some(path)
+                    }
+                };
                 let prefix = if directory.is_empty() {
                     String::new()
                 } else {
                     format!("{directory}/")
                 };
-                let request = TreeListingRequest::new(prefix.as_bytes().to_vec(), None, None, 64)?;
+                let request = TreeListingRequest::new(
+                    prefix.as_bytes().to_vec(),
+                    after.clone().map(Into::into),
+                    None,
+                    64,
+                )?;
                 let listing = snapshot.list_tree_blobs(&request, op).await?;
+                // An overlay addition beyond the last Git item belongs to a
+                // later page. Emitting it now would skip intervening blobs.
+                let upper = listing
+                    .items
+                    .last()
+                    .filter(|_| listing.has_more)
+                    .map(|item| item.path());
                 let mut paths = BTreeSet::new();
-                let truncated = listing.has_more;
-                for item in listing.items {
-                    if let TreeListingItem::Blob(entry) = item
-                        && entry.kind == EntryKind::Blob
-                        && let Ok(path) = std::str::from_utf8(entry.path.as_bytes())
+                for item in &listing.items {
+                    if let Ok(path) = std::str::from_utf8(item.path())
                         && supported(path)
                     {
-                        paths.insert(path.to_owned());
+                        paths.insert(path);
                     }
                 }
-                for (path, file) in self.files {
-                    if path.starts_with(&prefix) {
-                        if file.text.is_some() {
-                            paths.insert(path);
-                        } else {
-                            paths.remove(&path);
-                        }
+                for (path, file) in &self.files {
+                    if !path.starts_with(&prefix)
+                        || after.as_deref().is_some_and(|lo| path.as_bytes() <= lo)
+                        || upper.is_some_and(|hi| path.as_bytes() > hi)
+                    {
+                        continue;
+                    }
+                    if file.text.is_some() {
+                        paths.insert(path);
+                    } else {
+                        paths.remove(path.as_str());
                     }
                 }
-                return Ok(json!({"revision":revision,"files":paths,"truncated":truncated}));
+                return Ok(listing_page(
+                    paths,
+                    upper,
+                    directory,
+                    revision,
+                    log.revision() + 1,
+                ));
             }
             Tool::ReadWorkspace { path } => {
                 let file = match self.files.remove(path) {

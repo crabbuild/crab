@@ -270,6 +270,37 @@ try {
     expect(usage.output).toBeLessThanOrEqual(1024);
     expect(usage.microusd).toBeLessThanOrEqual(10000);
     console.log("Synthetic Ask usage", usage);
+  } else if (process.argv[3] === "listing") {
+    await page.getByLabel("Mode", { exact: true }).click();
+    await page.getByRole("option", { name: "Develop" }).click();
+    await page
+      .getByLabel("Development request", { exact: true })
+      .fill("Inspect the workspace");
+    await page.getByRole("button", { name: "Send request" }).click();
+    const submit = page.getByRole("button", { name: "Send answer" });
+    await expect(submit).toBeDisabled({ timeout: 30000 });
+    await page.reload();
+    const empty = page.getByText(
+      "Repository root · Revision 0 · 0 paths · More available",
+    );
+    await empty.click();
+    await expect(
+      page.getByText("No eligible paths on this page."),
+    ).toBeVisible();
+    await page.getByRole("radio", { name: "All files" }).check();
+    await submit.click();
+    const answer = page.getByText("Found all 67 paths.", { exact: true });
+    await expect(answer).toBeVisible({ timeout: 30000 });
+    await page.reload();
+    await expect(answer).toBeVisible();
+    await expect(page.getByText(/file list no longer matches/)).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(".env.");
+    await page
+      .getByText("Repository root · Revision 1 · 3 paths", { exact: true })
+      .click();
+    await expect(page.getByText("file-064", { exact: true })).toBeVisible();
+    await expect(page.getByText("last", { exact: true })).toBeVisible();
+    await expect(page.getByText(/Tool attempts/)).toContainText("9 of 10 used");
   } else if (process.argv[3] === "settlement") {
     await page.getByLabel("Question", { exact: true }).fill("Find the needle");
     await send();
