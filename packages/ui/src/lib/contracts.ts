@@ -14,6 +14,9 @@ export type AgentLimits = { input_tokens: number, output_tokens: number, spend_m
 export type AgentProfileView = { id: string, model: string, destination: string, retention: string, tools: Array<string>, model_execution: boolean, limits: AgentLimits, };
 
 // prettier-ignore
+export type AgentProfileSelection = { revision: string | null, catalog: string, profiles: Array<AgentProfileView>, selected: Array<string>, };
+
+// prettier-ignore
 export type AgentCapabilities = { profiles: Array<AgentProfileView>, source_preview: boolean, model_execution: boolean, disabled_reason: string | null, };
 
 // prettier-ignore

@@ -270,6 +270,44 @@ try {
     expect(usage.output).toBeLessThanOrEqual(1024);
     expect(usage.microusd).toBeLessThanOrEqual(10000);
     console.log("Synthetic Ask usage", usage);
+  } else if (process.argv[3] === "profiles") {
+    const question = page.getByLabel("Question", { exact: true });
+    await question.fill("Find the needle");
+    await send();
+    const answer = page.getByText("The needle is at asset line 2.");
+    await expect(answer).toBeVisible();
+    const session = page.url();
+    const reader = await context.newPage();
+    await reader.goto(session);
+    const prior = reader.getByText("The needle is at asset line 2.");
+    await expect(prior).toBeVisible();
+    await page.goto("/team/private/agents");
+    const manage = page.getByRole("button", { name: "Agent profiles" });
+    const team = page.getByRole("checkbox", { name: "team", exact: true });
+    const save = page.getByRole("button", { name: "Save profiles" });
+    await manage.click();
+    await expect(team).toBeChecked();
+    await team.uncheck();
+    page.once("dialog", (dialog) => dialog.accept());
+    await loseReply("profiles", save);
+    await page.getByRole("button", { name: "Check saved profiles" }).click();
+    const disabled = page.getByText(/disabled by the repository/);
+    await expect(disabled).toBeVisible();
+    await expect(reader.getByRole("alert")).toBeVisible();
+    await expect(prior).toHaveCount(0);
+    await reader.close();
+    await page.reload();
+    await expect(disabled).toBeVisible();
+    await expect(question).toHaveCount(0);
+    await manage.click();
+    await expect(team).not.toBeChecked();
+    await team.check();
+    await save.click();
+    await expect(question).toBeVisible();
+    await expect(page.getByText("No private conversations yet.")).toBeVisible();
+    await page.goto(session);
+    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(answer).toHaveCount(0);
   } else if (process.argv[3] === "listing") {
     await page.getByLabel("Mode", { exact: true }).click();
     await page.getByRole("option", { name: "Develop" }).click();
@@ -713,7 +751,8 @@ try {
     await idle.goto(page.url());
     await expect(idle.getByLabel("Follow-up", { exact: true })).toBeVisible();
   }
-  if (!["stop", "preview"].includes(process.argv[3])) {
+  // Stop and profile removal already revoked the conversation.
+  if (!["stop", "profiles", "preview"].includes(process.argv[3])) {
     await deleteConversation();
     await expect(page.getByText("No private conversations yet.")).toBeVisible();
     if (idle) {

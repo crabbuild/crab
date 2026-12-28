@@ -42,6 +42,7 @@ import { loadChanges, Review } from "./review";
 import { useSelectedIssue } from "./issue";
 import { useSelectedSource } from "./selection";
 import { Transcript } from "./messages";
+import { ProfileSettings } from "./profiles";
 import { useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
 
@@ -159,6 +160,7 @@ export default function Agents({
     { interval: () => null },
   );
   const refreshList = list.retry;
+  const refreshCapabilities = caps.retry;
   const channel = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
@@ -169,13 +171,14 @@ export default function Agents({
     updates.onmessage = ({ data }) => {
       if (typeof data !== "string") return;
       refreshList();
-      if (id === data) reconnect();
+      if (data === "profiles") refreshCapabilities();
+      if (id === data || (id && data === "profiles")) reconnect();
     };
     return () => {
       channel.current = null;
       updates.close();
     };
-  }, [repo.id, id, refreshList, reconnect]);
+  }, [repo.id, id, refreshList, refreshCapabilities, reconnect]);
   // An idle list must retire private titles and selected answers even
   // without another HTTP read. The open conversation has its own deadline.
   const [, tick] = useState(0);
@@ -600,12 +603,27 @@ export default function Agents({
     );
   }
   if (caps.loading) return <p role="status">Checking agent availability…</p>;
+  const settings = !id && repo.can_admin && (
+    <ProfileSettings
+      repo={repo}
+      csrf={csrf}
+      refresh={() => {
+        refreshCapabilities();
+        refreshList();
+        channel.current?.postMessage("profiles");
+      }}
+    />
+  );
   if (!profile || (develop && !profile.tools.includes("edit_files")))
     return (
-      <p role="alert" className="notice">
-        Crab Agent is unavailable for this repository. Check the approved
-        profile and server readiness.
-      </p>
+      <div className="notice">
+        <p role="alert">
+          {caps.data?.disabled_reason === "repository_policy"
+            ? "Crab Agent is disabled by the repository’s profile settings."
+            : "Crab Agent is unavailable for this repository. Check the approved profile and server readiness."}
+        </p>
+        {settings}
+      </div>
     );
   const draining = caps.data?.disabled_reason === "draining";
   const saved =
@@ -707,6 +725,7 @@ export default function Agents({
           )}
         </div>
         {!browsing && conversationList}
+        {settings}
         {!id && repo.can_admin && (
           <details className="mt-5 text-sm">
             <summary className="cursor-pointer">Stop a session by ID</summary>

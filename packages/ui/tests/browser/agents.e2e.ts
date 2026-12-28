@@ -85,6 +85,94 @@ async function rejectSubmission(page: Page, root: string) {
   );
 }
 
+test("repository admins can narrow profiles and must review a concurrent change", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  const [pilot] = profiles(true);
+  const preview = { ...pilot, id: "preview", model_execution: false };
+  let revision: string | null = null;
+  let selected = ["pilot", "preview"];
+  let writes = 0;
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname.startsWith(root),
+    async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname.slice(root.length);
+      const json = (data: unknown) => route.fulfill({ json: data });
+      if (path === "/capabilities")
+        return json({
+          profiles: [pilot, preview].filter((p) => selected.includes(p.id)),
+        });
+      if (path === "/sessions") return json([]);
+      if (path !== "/admin/profiles") return route.fulfill({ status: 404 });
+      if (request.method() === "GET") {
+        reads++;
+        return json({
+          revision,
+          catalog: "current",
+          profiles: [pilot, preview],
+          selected,
+        });
+      }
+      expect(request.headers()["x-crab-repository-id"]).toEqual(
+        lifecycle.repositoryId,
+      );
+      expect(request.headers()["x-csrf-token"]).toBe("fixture-csrf");
+      const body = request.postDataJSON();
+      expect(body).toEqual({
+        request_id: expect.any(String),
+        revision,
+        catalog: "current",
+        selected: ["pilot"],
+      });
+      writes++;
+      if (writes === 1) {
+        revision = session;
+        selected = ["preview"];
+        return route.fulfill({ status: 409 });
+      }
+      selected = body.selected;
+      revision = body.request_id;
+      return route.fulfill({ status: 204 });
+    },
+  );
+  await page.setViewportSize({ width: 390, height: 740 });
+  await page.goto("/team/project/agents");
+  const trigger = page.getByRole("button", { name: "Agent profiles" });
+  await expect(trigger).toBeVisible();
+  expect(reads).toBe(0);
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Agent profiles" });
+  const checkbox = (name: string) =>
+    dialog.getByRole("checkbox", { name, exact: true });
+  const save = dialog.getByRole("button", { name: "Save profiles" });
+  await expect(checkbox("pilot")).toBeChecked();
+  await expect(dialog).toContainText("Fixture retention");
+  await expect(dialog).toContainText("Source preview only");
+  await checkbox("preview").uncheck();
+  page.once("dialog", (d) => d.dismiss());
+  await save.click();
+  expect(writes).toBe(0);
+  page.once("dialog", (d) => d.accept());
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Review the current settings",
+  );
+  await expect(checkbox("preview")).toBeChecked();
+  await expect(checkbox("pilot")).not.toBeChecked();
+  await checkbox("pilot").check();
+  await checkbox("preview").uncheck();
+  page.once("dialog", (d) => d.accept());
+  await save.click();
+  await expect(dialog).toHaveCount(0);
+  await trigger.click();
+  await expect(checkbox("pilot")).toBeChecked();
+  await expect(checkbox("preview")).not.toBeChecked();
+  expect(writes).toBe(2);
+});
+
 test("prompt limits keep the draft editable and release only confirmed rejections", async ({
   page,
 }) => {

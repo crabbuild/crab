@@ -46,6 +46,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == agents::Control::ID
         || id == agents::Retired::ID
         || id == agents::SetDrain::ID
+        || id == agents::SelectProfiles::ID
         || id == agents::ArchiveDeleted::ID
         || id == actions::Prepare::ID
         || id == actions::CancelRun::ID
@@ -462,6 +463,7 @@ pub(in crate::cells) fn dispatch_mutation(
         actions::lines::Removed::ID => invoke_mutation::<actions::lines::Removed>(context, input),
         agents::ArchiveDeleted::ID => invoke_mutation::<agents::ArchiveDeleted>(context, input),
         agents::SetDrain::ID => invoke_mutation::<agents::SetDrain>(context, input),
+        agents::SelectProfiles::ID => invoke_mutation::<agents::SelectProfiles>(context, input),
         agents::Prepare::ID => invoke_mutation::<agents::Prepare>(context, input),
         agents::Admit::ID => invoke_mutation::<agents::Admit>(context, input),
         agents::Retired::ID => invoke_mutation::<agents::Retired>(context, input),

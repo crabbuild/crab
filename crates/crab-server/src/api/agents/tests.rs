@@ -542,6 +542,107 @@ async fn private_delegation_stops_on_logout_revocation_and_cancellation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_selection_requires_current_admin_and_fences_stale_submissions() {
+    let (_file, p) = profile();
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let counts = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    let path = create_session(&h, &alice, &input).await;
+    let url = format!("{ROOT}/admin/profiles");
+    let _ = counts();
+    let initial = h.json(&url, &alice).await;
+    let reads = counts();
+    eprintln!("Profile options {reads:?}");
+    assert!(reads.gets + reads.heads <= 64 && reads.lists <= 8 && reads.read_bytes <= 1 << 20);
+    assert_eq!((reads.puts, reads.deletes), (0, 0));
+    assert_eq!(initial["selected"], json!(["team"]));
+    assert!(initial["revision"].is_null());
+    assert!(!initial.to_string().contains("credential_file"));
+    let disable = json!({"request_id":Uuid::now_v7(),"revision":null,"catalog":initial["catalog"],"selected":[]});
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let mut members = h.server.repositories.values()[0].config.members.clone();
+    let catalog = h.server.catalog().unwrap();
+    members[1].access = crate::RepositoryAccess::Write;
+    catalog
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    for method in [Method::GET, Method::POST] {
+        assert_eq!(
+            h.write(method, &url, &bob, disable.clone()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let save = async |input: Value| h.write(Method::POST, &url, &alice, input).await.status();
+    for selection in [json!(["unknown"]), json!(["team", "team"])] {
+        let mut invalid = disable.clone();
+        invalid["selected"] = selection;
+        assert_eq!(save(invalid).await, StatusCode::BAD_REQUEST);
+    }
+    let mut stale = disable.clone();
+    stale["catalog"] = json!("old");
+    assert_eq!(save(stale).await, StatusCode::CONFLICT);
+    let _ = counts();
+    let (a, b) = tokio::join!(save(disable.clone()), save(disable.clone()));
+    let writes = counts();
+    eprintln!("Profile duplicate save {writes:?}");
+    assert!(
+        writes.gets + writes.heads <= 256
+            && writes.lists <= 32
+            && writes.puts + writes.deletes <= 32
+    );
+    assert!(writes.read_bytes + writes.written_bytes <= 4 << 20);
+    assert_eq!((a, b), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
+    let current = h.json(&url, &alice).await;
+    assert_eq!(current["revision"], disable["request_id"]);
+    assert_eq!(current["selected"], json!([]));
+    assert_eq!(
+        h.json(CAPS, &bob).await["disabled_reason"],
+        "repository_policy"
+    );
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/context"), &alice, file())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Original request IDs still identify the revoked grant. A new
+    // submission cannot replace it or spend while the profile is disabled.
+    let replay = h
+        .write(Method::POST, SESSIONS, &alice, input.clone())
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(path.ends_with(replay["session_id"].as_str().unwrap()));
+    input["request_id"] = json!(Uuid::now_v7());
+    assert_eq!(
+        h.write(Method::POST, SESSIONS, &alice, input.clone())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut enable = disable.clone();
+    enable["request_id"] = json!(Uuid::now_v7());
+    enable["selected"] = json!(["team"]);
+    assert_eq!(save(enable.clone()).await, StatusCode::CONFLICT);
+    enable["revision"] = current["revision"].clone();
+    assert_eq!(save(enable).await, StatusCode::NO_CONTENT);
+    assert_eq!(save(disable).await, StatusCode::CONFLICT);
+    assert_eq!(
+        h.write(Method::POST, &format!("{path}/context"), &alice, file())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_ne!(create_session(&h, &alice, &input).await, path);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_admin_can_stop_another_author_without_reading_the_session() {
     let (_file, p) = profile();
     let h = harness(p).await;
@@ -1976,6 +2077,23 @@ async fn develop_fixture(
     ));
 
     (h, file, task, cleanup, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_recovers_profile_selection_after_reply_loss() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, mut p) = profile();
+    p.execution = Some(execution(listener.local_addr().unwrap().port()));
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    let h = harness(p).await;
+    request(&h).await;
+    let passed = browser(&h, "profiles").await;
+    h.close().await;
+    task.abort();
+    assert!(passed);
+    assert_eq!(rx.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

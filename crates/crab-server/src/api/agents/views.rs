@@ -31,6 +31,15 @@ pub(crate) struct AgentProfileView {
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct AgentProfileSelection {
+    pub revision: Option<Uuid>,
+    pub catalog: String,
+    pub profiles: Vec<AgentProfileView>,
+    pub selected: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct AgentCapabilities {
     pub profiles: Vec<AgentProfileView>,
     pub source_preview: bool,

@@ -34,6 +34,8 @@ struct Ledger {
     draining: bool,
     #[serde(default)]
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profiles: Option<ProfilePolicy>,
     // Cleanup survives cancellation, expiry and ownership changes. A pending
     // capture can already have committed even if the worker never saw a reply.
     pins: Vec<Pin>,
@@ -42,6 +44,10 @@ struct Ledger {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     session: Uuid,
+    // A session admitted before profile selection cannot prove it belongs
+    // to a newly restricted set. Retire it on the first explicit selection.
+    #[serde(default)]
+    profile: String,
     deadline: i64,
     delivery: Option<Delivery>,
     author: [u8; 32],
@@ -79,6 +85,7 @@ pub(super) fn initialize(ctx: &Transaction<'_>) -> Result<()> {
             archives: Vec::new(),
             draining: false,
             version: 0,
+            profiles: None,
             pins: Vec::new(),
         },
     )
@@ -86,16 +93,28 @@ pub(super) fn initialize(ctx: &Transaction<'_>) -> Result<()> {
 
 fn ledger(ctx: &Transaction<'_>) -> Result<Option<Ledger>> {
     let saved = ctx.document::<Ledger>(LEDGER)?;
-    if saved
-        .as_ref()
-        .is_some_and(|s| s.format != 1 || s.slots() > MAX_QUEUED || s.pins.len() > MAX_QUEUED)
-    {
+    if saved.as_ref().is_some_and(|s| {
+        !matches!((s.format, &s.profiles), (1, None) | (2, Some(_)))
+            || s.slots() > MAX_QUEUED
+            || s.pins.len() > MAX_QUEUED
+    }) {
         return Err(Error::SchemaUnavailable);
     }
     Ok(saved)
 }
 
 impl Ledger {
+    fn revoke(&mut self, ctx: &Transaction<'_>, index: usize) -> Result<Uuid> {
+        // Drop the permit and pending start together. Physical cleanup of
+        // the source and private archive still owns its original slot.
+        let session = self.entries.remove(index).session;
+        if let Some(pin) = self.pins.iter_mut().find(|p| p.key.session == session) {
+            pin.retry = ctx.now_ms();
+        }
+        ctx.delete_document(&outbox(session))?;
+        Ok(session)
+    }
+
     // Revocation removes the grant immediately. An outstanding archive still
     // consumes the session's slot until its Cell proves physical retirement.
     fn slots(&self) -> usize {
@@ -184,6 +203,8 @@ impl Mutation for Prepare {
 pub(crate) struct AdmissionStatus {
     pub draining: bool,
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<ProfilePolicy>,
     sessions: usize,
     starting: usize,
     publishing: usize,
@@ -194,6 +215,14 @@ pub(crate) struct AdmissionStatus {
     spend_epoch: u32,
     debited_microusd: u64,
     open_reservations_microusd: u64,
+}
+
+impl AdmissionStatus {
+    pub fn allows(&self, digest: &str) -> bool {
+        self.profiles
+            .as_ref()
+            .is_none_or(|p| p.allowed.iter().any(|d| d == digest))
+    }
 }
 
 fn spend_key(epoch: u32) -> String {
@@ -236,6 +265,7 @@ impl Read for InspectAdmission {
             spend_epoch: q.epoch,
             debited_microusd,
             open_reservations_microusd,
+            profiles: q.profiles,
         }))
     }
 }
@@ -280,6 +310,92 @@ impl Mutation for SetDrain {
     }
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ProfilePolicy {
+    pub revision: Uuid,
+    pub allowed: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SelectProfiles {
+    pub repository: Uuid,
+    pub owner_epoch: u32,
+    pub actor: IdentityKey,
+    pub previous: Option<Uuid>,
+    pub policy: ProfilePolicy,
+}
+
+impl Mutation for SelectProfiles {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 6207;
+    type Input = Self;
+    type Output = Option<Vec<Uuid>>;
+
+    fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<Self::Output>> {
+        let mut q = ledger(ctx)?.ok_or(Error::SchemaUnavailable)?;
+        let allowed = &input.policy.allowed;
+        input.actor.validate()?;
+        if input.policy.revision.is_nil()
+            || allowed.len() > 64
+            || allowed.iter().any(|s| blake3::Hash::from_hex(s).is_err())
+            || allowed.windows(2).any(|pair| pair[0] >= pair[1])
+            || input.owner_epoch < q.epoch
+            || (input.owner_epoch == q.epoch && !q.owned)
+            || settings::archived(ctx)?
+            || ctx
+                .query(
+                    "SELECT repository_uuid FROM repository_identity WHERE singleton=1",
+                    &[],
+                )?
+                .rows
+                != [vec![SqlValue::Blob(input.repository.as_bytes().to_vec())]]
+        {
+            return Err(Error::AccessDenied);
+        }
+        // The request ID doubles as the new revision. Retain the actor and
+        // accepted digests independently of Cellar's transport retry window.
+        let key = format!("agents/v1/profiles/{}", input.policy.revision);
+        if let Some((_, saved)) = ctx.document::<(i64, Self)>(&key)? {
+            return Ok(
+                if saved == input && q.profiles.as_ref() == Some(&input.policy) {
+                    MutationResult::Success(Some(Vec::new()))
+                } else {
+                    MutationResult::Rejected(None)
+                },
+            );
+        }
+        if q.profiles.as_ref().map(|p| p.revision) != input.previous {
+            return Ok(MutationResult::Rejected(None));
+        }
+        q.observe(ctx, input.owner_epoch, true)?;
+        // Publication holds the session until the author reconciles the
+        // exact approval. Never revoke just part of a profile selection.
+        let mut revoked = Vec::new();
+        for (index, entry) in q.entries.iter().enumerate() {
+            if !allowed.contains(&entry.profile) {
+                if entry.publication.is_some() {
+                    return Ok(MutationResult::Rejected(None));
+                }
+                revoked.push(index);
+            }
+        }
+        let sessions = revoked
+            .into_iter()
+            .rev()
+            .map(|i| q.revoke(ctx, i))
+            .collect::<Result<Vec<_>>>()?;
+        ctx.put_document(&key, &(ctx.now_ms(), &input))?;
+        // A peer unaware of repository restrictions must fail closed.
+        // Otherwise its next queue update would silently erase the policy.
+        q.format = 2;
+        q.profiles = Some(input.policy);
+        ctx.put_document(LEDGER, &q)?;
+        advance_revision(ctx)?;
+        schedule(ctx)?;
+        Ok(MutationResult::Success(Some(sessions)))
+    }
+}
+
 pub(crate) struct ArchiveDeleted;
 
 impl Mutation for ArchiveDeleted {
@@ -308,6 +424,7 @@ impl Mutation for ArchiveDeleted {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Admission {
     Accepted(Key),
+    ProfileDisabled,
     Draining,
     Full,
     IssueChanged,
@@ -403,6 +520,13 @@ impl Mutation for Admit {
         if queue.draining {
             return Ok(MutationResult::Rejected(Admission::Draining));
         }
+        if queue
+            .profiles
+            .as_ref()
+            .is_some_and(|p| !p.allowed.contains(&ask.profile_digest))
+        {
+            return Ok(MutationResult::Rejected(Admission::ProfileDisabled));
+        }
         // Pin issue content in the same transaction as the start outbox.
         // A saved admission above still resolves after an edit or transfer.
         if let Some((number, version)) = ask.issue
@@ -437,6 +561,7 @@ impl Mutation for Admit {
         }
         queue.entries.push(Entry {
             session,
+            profile: turn.ask.profile_digest.clone(),
             author: *author.as_bytes(),
             calls: 0,
             publication: None,
@@ -587,17 +712,7 @@ impl Mutation for Control {
                     return Err(Error::RequestConflict);
                 }
 
-                // Drop authority before any delayed start acknowledgement. An
-                // existing receiver expires independently and cannot grant reads.
-                let entry = queue.entries.remove(index);
-                if let Some(pin) = queue
-                    .pins
-                    .iter_mut()
-                    .find(|p| p.key.session == entry.session)
-                {
-                    pin.retry = ctx.now_ms();
-                }
-                ctx.delete_document(&outbox(entry.session))?;
+                queue.revoke(ctx, index)?;
             }
             Self::ReserveArchive => {
                 if !queue.archives.contains(&entry.session) {

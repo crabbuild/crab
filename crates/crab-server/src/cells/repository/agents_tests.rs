@@ -154,6 +154,53 @@ pub(in crate::cells::repository) fn exercise(
     Owned::execute(ctx, 3)?;
     Admit::execute(ctx, next)?;
     Deleted::execute(ctx, 3)?;
-    assert!(due(ctx)?.is_some());
+    let (turn, delivery) = due(ctx)?.unwrap();
+    acknowledge(ctx, turn.key, delivery)?;
+    let access = Access {
+        session: turn.key.session,
+        actor: turn.ask.actor.clone(),
+        epoch: 3,
+    };
+    let mut second = turn.ask.clone();
+    second.request_id = Uuid::now_v7();
+    second.profile_digest = "c".repeat(64);
+    let MutationResult::Success(Admission::Accepted(kept)) = Admit::execute(ctx, second.clone())?
+    else {
+        panic!("second profile")
+    };
+    let change = || SelectProfiles {
+        repository,
+        owner_epoch: 3,
+        actor: second.actor.clone(),
+        previous: None,
+        policy: ProfilePolicy {
+            revision: Uuid::now_v7(),
+            allowed: vec![second.profile_digest.clone()],
+        },
+    };
+    let publication = Uuid::now_v7();
+    Control::execute(ctx, (access.clone(), Control::Publish(publication)))?;
+    assert!(matches!(
+        SelectProfiles::execute(ctx, change())?,
+        MutationResult::Rejected(None)
+    ));
+    assert!(Check::execute(ctx, access.clone())?.is_some());
+    Control::execute(ctx, (access.clone(), Control::Published(publication)))?;
+    assert!(
+        matches!(SelectProfiles::execute(ctx,change())?,MutationResult::Success(Some(ids)) if ids == [turn.key.session])
+    );
+    assert!(Check::execute(ctx, access)?.is_none());
+    assert_eq!(retire(ctx)?.unwrap().key, turn.key);
+    assert_eq!(due(ctx)?.unwrap().0.key, kept);
+    // Ownership turns over before the next profile is configured. The
+    // same local profile name now has a different execution digest.
+    Owned::execute(ctx, 4)?;
+    second.owner_epoch = 4;
+    second.request_id = Uuid::now_v7();
+    second.profile_digest = "d".repeat(64);
+    assert!(matches!(
+        Admit::execute(ctx, second)?,
+        MutationResult::Rejected(Admission::ProfileDisabled)
+    ));
     Ok(())
 }

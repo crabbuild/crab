@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod admin;
 mod attachment;
 mod capture;
 mod conversation;
@@ -76,6 +77,10 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route(
             "/api/repos/{owner}/{name}/agents/sessions/{id}/cancel",
             post(cancel),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/agents/admin/profiles",
+            get(admin::profiles).post(admin::select),
         )
         .route(
             "/api/repos/{owner}/{name}/agents/admin/sessions/{id}/cancel",
@@ -190,6 +195,23 @@ impl<'a> Writer<'a> {
     async fn active(&self, session: Uuid) -> Result<queue::Progress> {
         let (progress, _) = self.check(session).await?;
         Ok(progress)
+    }
+
+    async fn admission(&self) -> Result<Option<queue::AdmissionStatus>> {
+        app::query_output(
+            self.cell
+                .client
+                .query::<queue::InspectAdmission>(self.repo.id, None, ())
+                .await,
+        )
+    }
+
+    async fn require_profile(&self, digest: &str) -> Result<()> {
+        let status = self.admission().await?.ok_or(Error::NotFound)?;
+        if !status.allows(digest) {
+            return Err(Error::NotFound);
+        }
+        Ok(())
     }
 
     async fn check(&self, session: Uuid) -> Result<(queue::Progress, u8)> {
@@ -402,7 +424,13 @@ async fn issue_preview(
     }
     let issue = writer.issue_excerpt(number, input.version).await?;
     writer.authorize(writer.login).await?;
-    Ok(Json(issue))
+    let status = writer.admission().await?.ok_or(Error::NotFound)?;
+    for profile in profile::available(&server, &writer.repo) {
+        if status.allows(&profile.digest()?) {
+            return Ok(Json(issue));
+        }
+    }
+    Err(Error::NotFound)
 }
 
 async fn capabilities(
@@ -416,7 +444,7 @@ async fn capabilities(
     for profile in profile::available(&server, &writer.repo) {
         reason = "credential_unavailable";
         if profile.ready().await {
-            profiles.push(profile.capabilities());
+            profiles.push(profile);
         }
     }
     if !profiles.is_empty() {
@@ -427,24 +455,36 @@ async fn capabilities(
             reason = "archived";
             profiles.clear();
         } else {
-            let ready = app::query_output(
-                writer
-                    .cell
-                    .client
-                    .query::<queue::InspectAdmission>(writer.repo.id, None, ())
-                    .await,
-            )?;
-            match ready {
+            match writer.admission().await? {
                 None => {
                     reason = "preparation_required";
                     profiles.clear();
                 }
-                // Keep the profile and disclosure visible for existing sessions.
-                Some(status) if status.draining => reason = "draining",
-                Some(_) => {}
+                Some(status) => {
+                    if status.profiles.is_some() {
+                        let mut allowed = Vec::new();
+                        for profile in profiles {
+                            if status.allows(&profile.digest()?) {
+                                allowed.push(profile);
+                            }
+                        }
+                        profiles = allowed;
+                    }
+                    // A drain preserves existing permits. A profile removal
+                    // revokes them and also removes the profile from discovery.
+                    if profiles.is_empty() {
+                        reason = "repository_policy";
+                    } else if status.draining {
+                        reason = "draining";
+                    }
+                }
             }
         }
     }
+    let profiles: Vec<_> = profiles
+        .into_iter()
+        .map(AgentProfile::capabilities)
+        .collect();
     Ok(Json(views::AgentCapabilities {
         source_preview: profiles.iter().any(|p| !p.model_execution),
         model_execution: profiles.iter().any(|p| p.model_execution),
@@ -590,6 +630,7 @@ async fn create(
     )?;
     Ok(match outcome {
         queue::Admission::Accepted(key) => accepted(profile, key.session),
+        queue::Admission::ProfileDisabled => super::write::rejected(Error::NotFound),
         queue::Admission::IssueChanged => super::write::rejected(Error::Conflict),
         queue::Admission::Draining => super::write::rejected(Error::CellUnavailable),
         queue::Admission::Full => super::read_admission::busy(),
@@ -649,15 +690,7 @@ async fn admin_cancel(
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<StatusCode> {
     let writer = Writer::open(&server, &principal, owner, name).await?;
-    let repo = &writer.repo;
-    if !principal.can_admin(repo.id)
-        || !app::catalog_membership(&server, &principal, repo)
-            .await?
-            .principal
-            .can_admin(repo.id)
-    {
-        return Err(Error::Forbidden);
-    }
+    writer.require_admin(&principal).await?;
     // Do not look up the conversation or reveal whether the ID was active.
     writer.control(id, queue::Control::AdminRevoke).await?;
     Ok(StatusCode::ACCEPTED)

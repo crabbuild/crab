@@ -19,6 +19,7 @@ fn typescript() -> String {
         crate::cells::agents::Failure::decl(&config),
         super::agents::views::AgentLimits::decl(&config),
         super::agents::views::AgentProfileView::decl(&config),
+        super::agents::views::AgentProfileSelection::decl(&config),
         super::agents::views::AgentCapabilities::decl(&config),
         super::agents::views::AgentIssue::decl(&config),
         super::agents::views::AgentSource::decl(&config),

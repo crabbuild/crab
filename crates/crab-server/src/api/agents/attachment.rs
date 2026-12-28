@@ -69,6 +69,7 @@ pub(super) async fn preview(
         issue: None,
         selection: None,
     };
+    writer.require_profile(&source.profile_digest).await?;
     let page = match &input.selection {
         Selection::File(file) => {
             tools::read(&writer, &source, tools::Tool::ReadFile(file.clone()), None).await?
@@ -92,6 +93,7 @@ pub(super) async fn preview(
         return Err(Error::Conflict);
     }
     writer.authorize(writer.login).await?;
+    writer.require_profile(&source.profile_digest).await?;
     Ok(read_admission::retain(
         (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
