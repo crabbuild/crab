@@ -50,7 +50,7 @@ import {
   type ChartSelection,
   type DatasetRow,
 } from "./chart-data";
-import { classNameFor, type FilterSeed } from "./model";
+import { classNameFor, type DatasetSplit, type FilterSeed } from "./model";
 import {
   IndexPreparing,
   preparationPoll,
@@ -97,6 +97,7 @@ const POLL = {
     "state" in data && data.state === "pending" ? preparationPoll(data) : null,
 };
 function RowBrowser({
+  profile,
   initialSelection,
   account,
   params,
@@ -109,6 +110,7 @@ function RowBrowser({
   seed,
   edit,
 }: Address & {
+  profile?: Ready;
   initialSelection: Selection;
   index: Extract<Index, { state: "ready" }>;
   csrf: string;
@@ -156,17 +158,6 @@ function RowBrowser({
   const filterControls = useId();
   const { action, ...predicate } = rowRequest(selection, sort);
   const selectors = { rev, config, split };
-  const { data: summary } = useRequest<Ready | PendingPreparation>(
-    endpoint(repo, "datasets/profile", selectors),
-    repo.id,
-  );
-  const profile =
-    summary?.state === "ready" &&
-    summary.commit === rev &&
-    summary.config === config &&
-    summary.split === split
-      ? summary
-      : undefined;
   const projection = projected.length ? projected.join(",") : undefined;
   const indexed =
     index.columns?.filter((c) => c.indexed).map((c) => c.name) ?? [];
@@ -773,7 +764,36 @@ function RowBrowser({
   );
 }
 
+export function useSplitIndex(
+  repo: StudioView["repo"],
+  rev: string,
+  selected?: DatasetSplit,
+) {
+  const { config, split } = selected ?? {};
+  const selectors = { rev, config, split };
+  const state = useRequest<Index>(
+    selected ? endpoint(repo, "datasets/index", selectors) : null,
+    repo.id,
+    undefined,
+    POLL,
+  );
+  const ready = state.data?.state === "ready" && state.data.commit === rev;
+  const { data: summary } = useRequest<Ready | PendingPreparation>(
+    ready ? endpoint(repo, "datasets/profile", selectors) : null,
+    repo.id,
+  );
+  const profile =
+    summary?.state === "ready" &&
+    summary.commit === rev &&
+    summary.config === config &&
+    summary.split === split
+      ? summary
+      : undefined;
+  return { state, profile };
+}
+
 export function IndexedRows({
+  indexState: { state, profile },
   account,
   params,
   repo,
@@ -783,13 +803,11 @@ export function IndexedRows({
   csrf,
   seed,
   edit,
-}: Address & { csrf: string; seed?: FilterSeed }) {
-  const state = useRequest<Index>(
-    endpoint(repo, "datasets/index", { rev, config, split }),
-    repo.id,
-    undefined,
-    POLL,
-  );
+}: Address & {
+  csrf: string;
+  seed?: FilterSeed;
+  indexState: ReturnType<typeof useSplitIndex>;
+}) {
   let initialSelection: Selection;
   try {
     initialSelection = restored(params);
@@ -823,6 +841,7 @@ export function IndexedRows({
           />
         ) : index.commit === rev ? (
           <RowBrowser
+            profile={profile}
             edit={edit}
             initialSelection={initialSelection}
             account={account}

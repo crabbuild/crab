@@ -510,6 +510,16 @@ split counts to read the description, reveal metadata on mobile or jump to
 another split. Select a metadata chip to find
 other datasets with the same tag.
 
+In **Rows**, expand **Dataset overview** to see the selected split's row
+count and converted Parquet size when available. Follow a field to its
+profile at the same commit. A shortened profile counts only the fields
+shown. Converted size excludes the original files and index.
+
+The comparison lists up to 16 splits at a time. **Refresh** updates the
+other splits. **Unknown** means there is no confirmed status in the
+comparison. Open that split to check directly. **Files only** means the
+split has no row viewer. A dash indicates an unavailable measurement.
+
 Open **Datasets** in a repository to browse and query data. The revision
 picker switches branches and tags. The adjacent commit link pins the selected
 file or split to an exact Git commit for sharing. Private datasets use the
@@ -521,6 +531,12 @@ them at the selected commit and automatically queues eligible default-branch
 splits. Open **Dataset card** for the rendered description. **Import provenance**
 opens the committed `huggingface-source.json` when present. Its upstream
 revisions can differ from the local Git commit.
+
+While Crab prepares a split, check its revision, attempt and verified
+shard count. A retrying worker resumes automatically. After cancellation
+or failure, writers can **Retry preparation** at the same commit and reuse
+verified checkpoints. For a source error, fix the files on a branch and
+select the new commit. Readers can use **Check status** at any time.
 
 **Rows** and the browser Python sample preserve large JSON integer IDs,
 including nested IDs. If your browser lacks exact JSON support, update it

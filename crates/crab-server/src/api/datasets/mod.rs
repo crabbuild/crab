@@ -341,7 +341,7 @@ struct Dataset {
     state_digest: String,
 }
 
-use crate::cells::repository::dataset_jobs::Artifact;
+use crate::cells::repository::dataset_jobs::{self, Artifact};
 
 async fn open(
     server: &Server,
@@ -434,6 +434,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 #[serde(deny_unknown_fields)]
 struct RevisionQuery {
     rev: String,
+    summary_offset: Option<usize>,
 }
 
 async fn splits(
@@ -451,6 +452,31 @@ async fn splits(
     let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
         let data = open(&server, &repo, Some(revision), &cancel).await?;
+        if let Some(offset) = parameters.summary_offset {
+            data.operation.finish(Ok(())).await?;
+            let commit = data.snapshot.commit_oid();
+            let splits = data
+                .manifest
+                .splits()
+                .skip(offset)
+                .take(dataset_jobs::SUMMARY_LIMIT)
+                .map(|split| dataset_jobs::Split {
+                    commit: commit.to_string(),
+                    config: split.config.to_owned(),
+                    split: split.split.to_owned(),
+                })
+                .collect();
+            let cell = app::repository_cell(&server, &repo)?;
+            let page = cell
+                .client
+                .query::<dataset_jobs::Summaries>(cell.target, None, (index::scope(&repo), splits))
+                .await
+                .map_err(app::Error::Cell)?;
+            app::membership(&server, &principal, &repo).await?;
+            return Ok(no_store(Json(json!({
+                "commit": commit.to_string(), "offset": offset, "summaries": page.output,
+            }))));
+        }
         let provenance = data
             .snapshot
             .entry(&dataset_path("huggingface-source.json")?, &data.operation)

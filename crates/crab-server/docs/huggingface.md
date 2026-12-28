@@ -170,8 +170,9 @@ request preview and a release tag. The test checks that editing a label
 preserves the image path, conversation and 64-bit identifier.
 A third repository checks all eleven Viewer routes, anonymous download
 denial and named class labels across two compressed CSV files.
-Chromium finds that dataset by language, follows its pinned overview and
-filters rows by class name. It compares the original mapping with a branch
+Chromium compares the train and test row counts on the pushed dataset.
+It finds the typed dataset by language, checks its pinned field links
+and filters rows by class name. It compares the original mapping with a branch
 whose class IDs are reversed. It also checks a large ID in a filtered row
 and in the row inspector. The SQL sum must match the values read from
 the pinned Parquet download. The test then updates one shard and checks

@@ -6901,6 +6901,189 @@ test("Data Studio waits for the complete converted split before running browser 
   await expectNoAccessibilityViolations(page);
 });
 
+test("Data Studio compares one page of pinned split summaries only on demand", async ({
+  page,
+}) => {
+  const splits = Array.from({ length: 17 }, (_, i) => ({
+    config: "default",
+    split: "part-" + i,
+    files: ["part-" + i + ".csv"],
+    viewer: i !== 3,
+  }));
+  const active = { commit: oid, config: "default", split: "part-0" };
+  const reads: string[] = [];
+  let stale = true;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    expect(route.request().method()).toBe("GET");
+    expect(searchParams.get("rev")).toBe(oid);
+    const action = pathname.split("/").at(-1)!;
+    const offset = searchParams.get("summary_offset");
+    if (action === "splits" && offset === null)
+      return route.fulfill({ json: { commit: oid, splits } });
+    reads.push(offset ?? action);
+    if (offset !== null) {
+      const start = Number(offset);
+      return route.fulfill({
+        json: {
+          commit: stale ? pathOid : oid,
+          offset: start,
+          summaries: splits
+            .slice(start, start + 16)
+            .map(({ config, split }, i) => ({
+              config,
+              split,
+              state: i === 2 ? null : "ready",
+              rows: i === 2 ? null : 100 + start + i,
+              converted_bytes: i === 2 ? null : 2048,
+            })),
+        },
+      });
+    }
+    expect(searchParams.get("split")).toBe(active.split);
+    const index = {
+      ...active,
+      state: "ready",
+      rows: 0,
+      converted_parquet: true,
+      converted_bytes: 1024,
+    };
+    if (action === "index") return route.fulfill({ json: index });
+    if (action === "profile")
+      return route.fulfill({
+        json: {
+          ...index,
+          truncated: true,
+          columns: [{ name: "label", types: { number: 1 } }],
+          class_names: { label: ["x", "y"] },
+        },
+      });
+    return route.fulfill({ json: { ...active, rows: [], next_offset: null } });
+  });
+  await page.goto("/team/project/datasets/main");
+  const overview = page.getByRole("region", { name: "Dataset overview" });
+  await expect(page.getByText("0 rows in this split")).toBeVisible();
+  expect(reads.sort()).toEqual(["index", "profile", "rows"]);
+  await overview.getByRole("button", { name: /configuration/ }).click();
+  await expect(overview.getByRole("alert")).toContainText("Could not confirm");
+  await expect(overview.getByText("101", { exact: true })).toHaveCount(0);
+  stale = false;
+  await overview.getByRole("button", { name: "Refresh comparison" }).click();
+  const table = overview.getByRole("table", { name: "Dataset splits" });
+  const row = (split: string) =>
+    table.getByRole("row").filter({
+      has: page.getByRole("link", {
+        name: "default / " + split,
+        exact: true,
+      }),
+    });
+  await expect(row("part-1")).toContainText("101");
+  await expect(row("part-1")).toContainText("2 KB");
+  await expect(
+    row("part-0").getByRole("cell", { name: "0", exact: true }),
+  ).toBeVisible();
+  await expect(row("part-2")).toContainText("Unknown");
+  await expect(row("part-3")).toContainText("Files only");
+  await expect(overview.getByText("1 field shown")).toBeVisible();
+  const field = overview.getByRole("link", { name: /label · 2 labels/ });
+  const url = new URL((await field.getAttribute("href"))!, page.url());
+  expect(url.pathname).toBe("/team/project/datasets/" + oid);
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({
+    panel: "profile",
+    column: "0",
+    split: active.split,
+    config: "default",
+    repository_id: "00000000-0000-4000-8000-000000000099",
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await overview.getByRole("button", { name: "Next splits" }).click();
+  await expect(row("part-16")).toContainText("116");
+  await expect(row("part-1")).toHaveCount(0);
+  await expect(row("part-16").getByRole("link")).toHaveAttribute(
+    "href",
+    new RegExp(oid + ".*split=part-16"),
+  );
+  expect(reads.slice(3)).toEqual(["0", "0", "16"]);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await expectNoAccessibilityViolations(page);
+});
+
+test("Data Studio shows automatic retries and protects read-only or mismatched preparation", async ({
+  page,
+}) => {
+  let state = "queued";
+  let mismatch = false;
+  await page.route("**/api/repos?*", (route) =>
+    route.fulfill({
+      json: {
+        repositories: [
+          {
+            id: "00000000-0000-4000-8000-000000000099",
+            owner: "team",
+            name: "project",
+            access: "read",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    expect(route.request().method()).toBe("GET");
+    const split = { config: "default", split: "train" };
+    if (new URL(route.request().url()).pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...split, viewer: true, files: ["train.csv"] }],
+        },
+      });
+    return route.fulfill({
+      json: {
+        state: "pending",
+        job: {
+          ...split,
+          id: "d".repeat(64),
+          commit: mismatch ? pathOid : oid,
+          state,
+          attempt: state === "queued" ? 0 : 2,
+          retry_after_ms: 60000,
+          progress: null,
+          message: state === "failed" ? "Missing shard" : null,
+        },
+      },
+    });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/team/project/datasets/main");
+  const prep = page.getByRole("region", { name: "Split preparation" });
+  const refresh = page.getByRole("button", { name: "Check status" });
+  await expect(prep).toContainText("Waiting for a preparation worker");
+  await expect(prep.getByText(/Attempt/)).toHaveCount(0);
+  await expect(prep.getByRole("button")).toHaveCount(1);
+  state = "retrying";
+  await refresh.click();
+  await expect(prep).toContainText("retry automatically");
+  await expect(prep).toContainText("Attempt 2");
+  await expect(prep).toContainText("Checks every 10s");
+  state = "failed";
+  await refresh.click();
+  await expect(prep.getByRole("alert")).toContainText("Missing shard");
+  await expect(prep).toContainText("A repository writer");
+  await expect(prep.getByText(/Checks every/)).toHaveCount(0);
+  await expect(prep.getByRole("button")).toHaveCount(1);
+  await expectNoAccessibilityViolations(page);
+  mismatch = true;
+  await refresh.click();
+  await expect(page.getByRole("alert")).toContainText(
+    "another split or revision",
+  );
+  await expect(page.getByText("Missing shard")).toHaveCount(0);
+});
+
 test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
   page,
 }) => {
@@ -7070,6 +7253,10 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await expect(
     studio.getByRole("progressbar", { name: "Verified dataset shards" }),
   ).toHaveAttribute("aria-valuenow", "16");
+  const preparation = studio.getByRole("region", { name: "Split preparation" });
+  await expect(preparation).toContainText("16 of 32 shards verified");
+  await expect(preparation.getByText("50%")).toBeVisible();
+  await expect(preparation).toContainText("Attempt 1");
   await studio.getByRole("button", { name: "Cancel preparation" }).click();
   await expect(studio.getByText("Preparation cancelled")).toBeVisible();
   await studio.getByRole("button", { name: "Retry preparation" }).click();
