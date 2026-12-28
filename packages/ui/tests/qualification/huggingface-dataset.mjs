@@ -297,6 +297,14 @@ try {
     '{"label":"after","id":9007199254740993,"photo":"img.png","messages":[{"role":"user","content":"Describe the image"}]}\n',
   );
   await expect(page).toHaveURL(/\/compare\//);
+  await page.goto("/alice/edits/datasets/data%2Freview");
+  const editedRow = rows.getByRole("cell", { name: "after", exact: true });
+  await expect(prepare.or(editedRow)).toBeVisible({ timeout: 45000 });
+  if (await prepare.isVisible()) await prepare.click();
+  await expect(editedRow).toBeVisible({ timeout: 45000 });
+  await studio.getByText("Lineage, quality and releases").click();
+  await studio.getByRole("link", { name: "Open dataset pull request" }).click();
+  await expect(page).toHaveURL(/\/compare\//);
   await page
     .getByRole("button", { name: "Create pull request", exact: true })
     .click();
@@ -307,6 +315,15 @@ try {
       .getByRole("link", { name: /Selected / })
       .filter({ hasText: edit.oid.slice(0, 7) }),
   ).toBeVisible();
+  const reviewRows = page.getByRole("region", { name: "Dataset row review" });
+  await reviewRows.getByRole("button", { name: "Compare rows" }).click();
+  await expect(reviewRows.getByText("1 field changed")).toBeVisible({
+    timeout: 45000,
+  });
+  await expect(reviewRows.getByText('"after"', { exact: true })).toBeVisible();
+  await expect(
+    reviewRows.getByRole("link", { name: /Head row 1/ }),
+  ).toHaveAttribute("href", new RegExp(edit.oid + ".*row=1"));
   await page.goto("/alice/edits/datasets/main");
   await studio.getByText("Lineage, quality and releases").click();
   await studio
