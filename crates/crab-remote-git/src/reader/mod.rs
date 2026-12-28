@@ -2368,9 +2368,11 @@ impl RemoteGitReader {
         cancellation: &CancellationToken,
     ) -> Result<Bytes> {
         // The batch planner already chose useful gaps, and dense assembly sizes
-        // its byte budget to them. A multi-entry miss fetches exactly; cached
-        // windows can still serve it, and it retains its complete windows.
-        let read_ahead = range.entries.len() == 1;
+        // its byte budget to them. A multi-entry miss fetches exactly, except in a
+        // scan, whose next batch wants the neighbors. Cached windows can still serve
+        // it, and it retains its complete windows.
+        let read_ahead =
+            range.entries.len() == 1 || matches!(budget.read_ahead, Some(PackReadAhead::Scan(_)));
         match &range.source {
             CoalescedRangeSource::Pack(pack_id) => {
                 self.read_pack_range(

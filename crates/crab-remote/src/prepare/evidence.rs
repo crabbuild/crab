@@ -18,6 +18,10 @@ use super::{Error, QUESTION, Result, Source, SourceResult, raw, raw_oid};
 /// is walked, and that walk needs the same commits first.
 const PASSED_COMMITS: usize = 16 * 1024;
 
+/// Lines of history that are read together. The last few can go on for long, so a
+/// search beneath one of them reads itself what it still needs.
+const MANY_LINES: usize = 16;
+
 /// How often the searches of one push may ask for older tips without learning any,
 /// and how many refs each question goes to.
 pub(super) const MISSED_RECALLS: usize = 32;
@@ -44,7 +48,7 @@ pub(super) struct Known {
 pub(super) struct Tip<'a> {
     pub(super) update: &'a RefUpdate,
     pub(super) new: ObjectId,
-    /// Known only if the push brings other tips too.
+    /// Known only if the push brings other tips too and none recorded this one before.
     peeled: Option<Peeled>,
 }
 
@@ -154,11 +158,16 @@ impl Source<'_> {
             })
         });
         let mut tips = tips.collect::<Vec<_>>();
+        if tips.len() >= MANY_LINES {
+            self.read_history(received, &tips, limits)?;
+        }
         if tips.len() > 1 {
             let cancel = self.reads.cancel;
             for tip in &mut tips {
-                let peeled = received.peel(tip.new, self, limits, || cancel.is_cancelled())?;
-                tip.peeled = Some(peeled);
+                if self.recorded(&tip.new).is_none() {
+                    let peeled = received.peel(tip.new, self, limits, || cancel.is_cancelled())?;
+                    tip.peeled = Some(peeled);
+                }
             }
             tips.sort_by_key(|tip| {
                 let is_new = tip.update.old.and(self.known(&tip.update.name)).is_none();
@@ -167,6 +176,38 @@ impl Source<'_> {
             });
         }
         Ok(tips)
+    }
+
+    /// Read the commits between many new tips at once.
+    ///
+    /// Each tip builds on the one before it or on a recorded one. Its search for that
+    /// passes the commits between them, and would wait for one after the other.
+    fn read_history<R: Received>(
+        &mut self,
+        received: &mut ReceivedGraph<'_, R>,
+        tips: &[Tip<'_>],
+        limits: GraphLimits,
+    ) -> Result<()> {
+        self.operation.read_packs_ahead();
+        let cancel = self.reads.cancel;
+        let cancelled = || cancel.is_cancelled();
+        let new = tips.iter().map(|tip| tip.new);
+        let mut open = received.frontier(new, |_| false, limits.max_graph_steps, cancelled)?;
+        let mut passed = BTreeSet::<ObjectId>::new();
+        // The default branch once pointed at many commits that branches start from.
+        let mut may_recall = true;
+        loop {
+            self.learn_tagged(received, &open, limits)?;
+            open.retain(|oid| !passed.contains(oid) && self.recorded(oid).is_none());
+            if open.len() < MANY_LINES || passed.len() > PASSED_COMMITS {
+                return Ok(());
+            }
+            if std::mem::take(&mut may_recall) && self.recall(&tips[0].update.name, &open)? {
+                continue;
+            }
+            passed.extend(&open);
+            open = received.earlier_history(open, self, limits, cancelled)?;
+        }
     }
 
     /// Let the tips that follow build on this one.
@@ -219,7 +260,7 @@ impl Source<'_> {
         let cancel = self.reads.cancel;
         let cancelled = || cancel.is_cancelled();
         let is_pushed = |oid: &ObjectId| self.pushed.contains_key(oid);
-        let mut open = received.frontier(new, is_pushed, limits.max_graph_steps, cancelled)?;
+        let mut open = received.frontier([new], is_pushed, limits.max_graph_steps, cancelled)?;
         let mut found = Vec::from_iter(kept);
         self.drop_reached(&found, &mut open)?;
         if open.is_empty() {

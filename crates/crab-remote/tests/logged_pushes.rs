@@ -1865,7 +1865,7 @@ async fn a_branch_from_an_old_release_lists_only_what_follows_it() {
         let tags = if borrows { 1 + release % 2 } else { 0 };
         assert_eq!(listed, objects.len() + tags);
         // The way back to the release takes a few reads for each commit.
-        assert!(requests <= 16 + 4 * distance, "{requests} requests");
+        assert!(requests <= 14 + 3 * distance, "{requests} requests");
         assert_view(&session, &developer, "fix").await;
         session.runtime.shutdown().await;
     }
@@ -1905,7 +1905,45 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     println!("{listed} objects, {requests} requests, {bytes} bytes, {elapsed:?}");
     assert_eq!(listed, developer.closure([&fix]).len());
     // Single reads of all the trees took 85 requests.
-    assert!(requests <= 60, "{requests} requests");
+    assert!(requests <= 45, "{requests} requests");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_branches_at_old_commits_read_their_history_together() {
+    const COMMITS: usize = 1_200;
+    const BRANCHES: usize = 100;
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let (_, commits) = history(&directory, 1_000, 1, COMMITS);
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let create = |name: String, new| RefUpdate {
+        name,
+        old: None,
+        new: Some(new),
+    };
+    let main = create(MAIN.to_owned(), *commits.last().unwrap());
+    session.push(&directory, vec![main]).await;
+    // An owner that ends before the next checkpoint loses the older tips.
+    session.history = None;
+    session.checkpoint().await;
+    let updates = commits
+        .iter()
+        .step_by(COMMITS / BRANCHES)
+        .enumerate()
+        .map(|(number, commit)| create(format!("refs/heads/old-{number}"), *commit));
+    reads.0.lock().unwrap().clear();
+    let started = Instant::now();
+    session.push(&directory, updates.collect()).await;
+    let elapsed = started.elapsed();
+    let read = std::mem::take(&mut *reads.0.lock().unwrap());
+    let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    let requests = read.len();
+    println!("{requests} requests, {bytes} bytes, {elapsed:?}");
+    assert!(requests <= 25, "{requests} requests");
     session.runtime.shutdown().await;
 }
 
@@ -1947,7 +1985,7 @@ async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push
                 println!("{behind} commits behind: {listed} objects, {requests} requests");
                 let changed = &everything ^ &developer.closure([&new]);
                 assert!(listed <= changed.len(), "{listed} of {}", changed.len());
-                assert!(requests <= 60, "{requests} requests");
+                assert!(requests <= 30, "{requests} requests");
             }
         }
         assert_view(&session, &developer, "old commits").await;

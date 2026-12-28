@@ -80,7 +80,7 @@ moves that pack to the front of the search. The full object set and
 external bases must still match. A complete cached pack goes through
 the same stream checks as an origin download.
 
-Multi-entry batches fetch their planned range exactly on a
+Outside a scan, multi-entry batches fetch their planned range exactly on a
 miss. A read is served from cache only when every window it touches is
 present.
 
@@ -108,7 +108,9 @@ windows needed by that page, up to the next 64 KiB boundary. An untouched
 window or pack change ends the group. Each descriptor still requires
 its own CRC check and delta validation. Proven sizes skip that work.
 
-Dense code index scans opt into 64 KiB alignment on single-entry misses.
+An operation that reads most of a pack can opt into 64 KiB alignment: a dense code
+index scan, or a push whose plan follows a long history. Its batches align their
+ranges as well, because the next batch wants the neighbours.
 Concurrent requests for the same block in a scan share the first fill through
 the ordinary 4 KiB window cache. Tight budgets still admit exact reads. The
 alignment does not apply to foreground code search or shared delta flights.

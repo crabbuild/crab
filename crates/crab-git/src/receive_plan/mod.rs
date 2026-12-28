@@ -409,6 +409,8 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     crate::refname::validate_ref_namespace(refs.keys().map(String::as_str))?;
     let mut validator = Validator::new(graph, source, limits, cancelled);
     validator.check_received()?;
+    // A push can create a thousand branches at old commits.
+    validator.ask_unreceived(updates.iter().filter_map(|update| update.new))?;
     let mut roots = Vec::new();
     let mut peeled = BTreeMap::new();
     let mut tag_commits = BTreeMap::new();

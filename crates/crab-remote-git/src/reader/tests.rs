@@ -162,6 +162,38 @@ async fn concurrent_scan_reads_share_one_admitted_block() {
 }
 
 #[tokio::test]
+async fn batches_of_a_scan_share_the_block_around_their_entries() {
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+    let mut budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+    budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
+    let mut read = Vec::new();
+    for offsets in [[12, 8200], [4100, 16400]] {
+        let entries = offsets.map(|offset| CoalescedRangeEntry {
+            oid: gix_hash::ObjectId::from([4; 20]),
+            locator: source_locator(pack_id, 0, offset, 8),
+            source_start: offset,
+        });
+        let range = CoalescedRange {
+            source: CoalescedRangeSource::Pack(pack_id),
+            start: offsets[0],
+            end: offsets[1] + 8,
+            extra_bytes: offsets[1] - offsets[0] - 8,
+            entries: entries.into(),
+        };
+        let cancel = CancellationToken::new();
+        let part = reader.read_coalesced_range(&range, &budget, &cancel);
+        read.push(part.await.unwrap());
+    }
+    let usage = budget.usage().await;
+    runtime.shutdown().await;
+    assert_eq!(
+        (read, usage.amount(BudgetDimension::StorageRequests)),
+        (vec![bytes.slice(12..8208), bytes.slice(4100..16408)], 1)
+    );
+}
+
+#[tokio::test]
 async fn exact_pack_reads_retain_only_their_complete_windows() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;

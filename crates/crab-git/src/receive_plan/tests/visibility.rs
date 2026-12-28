@@ -435,15 +435,15 @@ fn received_frontier_stops_at_committed_and_known_commits() {
         (first, Some(first), BTreeSet::from([first])),
         (old, None, BTreeSet::from([old])),
     ] {
-        let frontier = graph.frontier(tip, |oid| Some(*oid) == known, 100, || false);
+        let frontier = graph.frontier([tip], |oid| Some(*oid) == known, 100, || false);
         assert_eq!(frontier.unwrap(), expected, "{tip} with {known:?}");
     }
     assert!(matches!(
-        graph.frontier(tagged, |_| false, 5, || false),
+        graph.frontier([tagged], |_| false, 5, || false),
         Err(ReceivePlanError::Limit("graph steps"))
     ));
     assert!(matches!(
-        graph.frontier(tagged, |_| false, 100, || true),
+        graph.frontier([tagged], |_| false, 100, || true),
         Err(ReceivePlanError::Cancelled)
     ));
 }
@@ -899,6 +899,44 @@ fn committed_history_is_followed_one_link_at_a_time() {
     assert_eq!(earlier(&[tagged, right]), BTreeSet::from([left, old]));
     assert_eq!(earlier(&[left, right]), BTreeSet::from([old]));
     assert_eq!(earlier(&[old]), BTreeSet::new());
+}
+
+#[test]
+fn commits_on_several_lines_of_history_are_read_at_once() {
+    let Branches {
+        mut source,
+        sides: [(left, _), (right, _)],
+        ..
+    } = branches();
+    let nothing = incoming(&[]);
+    let mut graph = ReceivedGraph::new(&nothing);
+    let earlier = graph.earlier_history([left, right], &mut source, graph_limits(), || false);
+    earlier.unwrap();
+    assert_eq!(source.together, [2]);
+}
+
+#[test]
+fn a_file_that_a_ref_names_is_not_read_for_its_history() {
+    let (mut source, _, _) = base();
+    let file = object_id(Kind::Blob, b"content");
+    source
+        .objects
+        .insert(file, (Kind::Blob, b"content".to_vec()));
+    let nothing = incoming(&[]);
+    let mut graph = ReceivedGraph::new(&nothing);
+    super::super::validate(
+        &mut graph,
+        &BTreeMap::new(),
+        &[update("refs/tags/file", None, Some(file))],
+        policy,
+        &mut source,
+        graph_limits(),
+        || false,
+    )
+    .unwrap();
+    let earlier = graph.earlier_history([file], &mut source, graph_limits(), || false);
+    earlier.unwrap();
+    assert!(source.reads.is_empty(), "{:?}", source.reads);
 }
 
 /// A branch that changes, restores and moves files, and merges other branches.
