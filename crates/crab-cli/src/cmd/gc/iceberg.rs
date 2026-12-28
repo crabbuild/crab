@@ -318,6 +318,12 @@ impl Reachability<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub objects: Vec<ObjectMeta>,
+    pub bytes: Option<super::IcebergBytes>,
+}
+
 /// Select candidates from the same pinned Git state and provider clock as the
 /// repository sweep. A table only becomes eligible after a participating
 /// writer has recorded its identity and the whole upload window has aged out.
@@ -327,7 +333,7 @@ pub(super) async fn candidates(
     now: SystemTime,
     grace: Duration,
     cancel: &CancellationToken,
-) -> Result<Vec<ObjectMeta>> {
+) -> Result<Inventory> {
     let identity_path = layout.table_gc_identity_path();
     let (identity, _) = match layout
         .store()
@@ -335,13 +341,13 @@ pub(super) async fn candidates(
         .await
     {
         Ok(identity) => identity,
-        Err(StorageError::NotFound { .. }) => return Ok(Vec::new()),
+        Err(StorageError::NotFound { .. }) => return Ok(Inventory::default()),
         Err(error) => return Err(error.into()),
     };
     let id = Uuid::from_slice(&identity).map_err(|error| corrupt(&identity_path, error))?;
     if blake3::hash(id.as_bytes()).to_hex().as_str() != view.root().root().repository_id() {
         tracing::debug!(path = %identity_path, "Table storage is not bound to the repository root");
-        return Ok(Vec::new());
+        return Ok(Inventory::default());
     }
     let cutoff = now
         .checked_sub(WRITE_GRACE.max(grace))
@@ -349,12 +355,14 @@ pub(super) async fn candidates(
     let table_root = layout.table_path("");
     let mut aged = BTreeMap::new();
     let mut aged_bytes = 0u64;
-    let mut inactive = HashMap::new();
+    let mut markers = HashMap::new();
+    let mut bytes = super::IcebergBytes::default();
     let mut objects = layout.store().list_stream(&table_root);
     use futures_util::TryStreamExt;
     while let Some(object) = objects.try_next().await? {
         check_cancelled(cancel)?;
         if SystemTime::from(object.last_modified) >= cutoff {
+            bytes.recent = bytes.recent.saturating_add(object.size);
             continue;
         }
         let Some(table) = object
@@ -362,32 +370,39 @@ pub(super) async fn candidates(
             .prefix_match(&table_root)
             .and_then(|mut parts| parts.next())
             .map(|part| part.as_ref().to_owned())
+            .filter(|table| {
+                Uuid::try_parse(table).is_ok_and(|id| id.hyphenated().to_string() == *table)
+            })
         else {
+            bytes.unmarked = bytes.unmarked.saturating_add(object.size);
             continue;
         };
-        if !Uuid::try_parse(&table).is_ok_and(|id| id.hyphenated().to_string() == table) {
-            continue;
-        }
-        let inactive = match inactive.entry(table) {
+        let marker_time = match markers.entry(table) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let marker = layout.table_write_marker(entry.key());
-                let eligible = match layout.store().head(&marker).await {
-                    Ok(marker) => SystemTime::from(marker.last_modified) < cutoff,
-                    Err(StorageError::NotFound { .. }) => false,
+                let time = match layout.store().head(&marker).await {
+                    Ok(marker) => Some(SystemTime::from(marker.last_modified)),
+                    Err(StorageError::NotFound { .. }) => None,
                     Err(error) => return Err(error.into()),
                 };
-                *entry.insert(eligible)
+                *entry.insert(time)
             }
         };
-        if inactive {
-            if aged.len() == WALK_LIMIT {
-                return Err(corrupt(&table_root, "Iceberg GC candidate limit exceeded"));
-            }
-            aged_bytes = aged_bytes.saturating_add(object.size);
-            if aged.insert(object.location.clone(), object).is_some() {
-                return Err(corrupt(&table_root, "Repeated Iceberg GC candidate"));
-            }
+        let Some(time) = marker_time else {
+            bytes.unmarked = bytes.unmarked.saturating_add(object.size);
+            continue;
+        };
+        if time >= cutoff {
+            bytes.active_writer = bytes.active_writer.saturating_add(object.size);
+            continue;
+        }
+        if aged.len() == WALK_LIMIT {
+            return Err(corrupt(&table_root, "Iceberg GC candidate limit exceeded"));
+        }
+        aged_bytes = aged_bytes.saturating_add(object.size);
+        if aged.insert(object.location.clone(), object).is_some() {
+            return Err(corrupt(&table_root, "Repeated Iceberg GC candidate"));
         }
     }
     // Promotion stages never appear in Iceberg locations. The same repository
@@ -401,11 +416,17 @@ pub(super) async fn candidates(
             if aged.len() + staging.len() == WALK_LIMIT {
                 return Err(corrupt(&private, "Iceberg GC candidate limit exceeded"));
             }
+            bytes.aged_staging = bytes.aged_staging.saturating_add(object.size);
             staging.push(object);
+        } else {
+            bytes.recent = bytes.recent.saturating_add(object.size);
         }
     }
     if aged.is_empty() {
-        return Ok(staging);
+        return Ok(Inventory {
+            objects: staging,
+            bytes: Some(bytes),
+        });
     }
     let mut reachability = Reachability {
         layout,
@@ -487,15 +508,19 @@ pub(super) async fn candidates(
         mark?;
         close?;
     }
-    let orphan_bytes = reachability
+    bytes.orphan = reachability
         .unreferenced
         .values()
         .fold(0u64, |total, object| total.saturating_add(object.size));
+    bytes.history = aged_bytes.saturating_sub(bytes.orphan);
     tracing::info!(
-        orphan_bytes,
-        history_pinned_bytes = aged_bytes.saturating_sub(orphan_bytes),
+        orphan_bytes = bytes.orphan,
+        history_pinned_bytes = bytes.history,
         "Inventoried aged objects in inactive Iceberg tables"
     );
     staging.extend(reachability.unreferenced.into_values());
-    Ok(staging)
+    Ok(Inventory {
+        objects: staging,
+        bytes: Some(bytes),
+    })
 }

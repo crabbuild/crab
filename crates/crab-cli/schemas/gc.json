@@ -1,5 +1,71 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "IcebergBytes": {
+      "description": "Managed Iceberg bytes by first protection or eligibility reason before sweeping.",
+      "properties": {
+        "active_writer": {
+          "description": "Older table objects protected by a recent write marker.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "aged_staging": {
+          "description": "Aged private uploads and shuffle objects, before final sweep checks.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "eligible": {
+          "description": "Subset eligible after all planning filters, before delete-time revalidation.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "history": {
+          "description": "Older inactive objects reachable from Git or restore history.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "orphan": {
+          "description": "Older inactive objects outside captured history, before final sweep checks.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "reader_deferred": {
+          "description": "Subset of orphan and aged staging bytes deferred by live reader claims.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "recent": {
+          "description": "Table and private upload objects still inside the grace period.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unmarked": {
+          "description": "Older objects without a canonical table ID or participating writer marker.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active_writer",
+        "aged_staging",
+        "eligible",
+        "history",
+        "orphan",
+        "reader_deferred",
+        "recent",
+        "unmarked"
+      ],
+      "type": "object"
+    }
+  },
   "description": "Terminal result payload for `--json` / `--jsonl` structured output.\n\nCapsule source-byte classes describe pre-sweep storage: complete run and pack-layer objects, including embedded indexes, but not checkpoint/history records. Shared sources count once, with active reachability taking priority.",
   "properties": {
     "active_pack_bytes": {
@@ -57,6 +123,17 @@
       "format": "uint64",
       "minimum": 0.0,
       "type": "integer"
+    },
+    "iceberg": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/IcebergBytes"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Pre-sweep inventory for repositories with a bound Iceberg storage identity."
     },
     "packs_deleted": {
       "description": "Number of pack objects deleted (or would-be-deleted in dry-run).",

@@ -2391,7 +2391,9 @@ async fn successive_compactions_preserve_every_row_across_the_file_limit() {
     publish_files(&h, &s3, &key, &url, files, 1, 130).await;
     let repo = h.server.repositories.values()[0].clone();
     let settings = "/api/repos/team/private/tables/maintenance";
-    for count in [3, 1] {
+    // The first pass rewrites two groups (128 + 2 files) atomically.
+    // The next can combine their outputs without losing a row.
+    for (inputs, count) in [(130, 2), (2, 1)] {
         h.write(
             Method::PUT,
             settings,
@@ -2411,6 +2413,8 @@ async fn successive_compactions_preserve_every_row_across_the_file_limit() {
             .last()
             .unwrap()["summary"];
         assert_eq!(summary["total-data-files"], count.to_string(), "{summary}");
+        assert_eq!(summary["deleted-data-files"], inputs.to_string());
+        assert_eq!(summary["added-data-files"], count.to_string());
         assert_eq!(summary["total-records"], "130");
         assert_eq!(
             compacted_rows(&h, &alice, "dev").await,

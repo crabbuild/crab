@@ -80,3 +80,45 @@ async fn protected_catalog_descriptor_still_requires_verified_page_closure() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn mixed_sweep_counts_only_table_bytes_and_requires_current_admission() {
+    let store = Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let table = Path::from("repo/tables/example");
+    let other = Path::from("repo/checkpoint");
+    for path in [&table, &other] {
+        store
+            .put(path, bytes::Bytes::from_static(b"body"))
+            .await
+            .unwrap();
+    }
+    let candidates = vec![
+        (store.head(&table).await.unwrap(), Kind::Additional),
+        (store.head(&other).await.unwrap(), Kind::Repository),
+    ];
+    let plan = || Plan {
+        store: store.clone(),
+        cutoff: SystemTime::now() + Duration::from_secs(1),
+        candidates: candidates.clone(),
+        live_readers: false,
+        source_bytes: SourceBytes::default(),
+        list_requests: 0,
+    };
+    assert_eq!(plan().additional_bytes(), 4);
+    let cancel = CancellationToken::new();
+    let acquire = || GcFenceLease::acquire_sweep(store.inner(), "repo", Duration::from_secs(90));
+    let stale = acquire().await.unwrap();
+    stale.release().await.unwrap();
+    let current = acquire().await.unwrap();
+    let rejected = plan().reclaim_under(1, &cancel, &stale).await;
+    let preserved = store.head(&table).await;
+    let reclaimed = plan().reclaim_under(1, &cancel, &current).await;
+    current.release().await.unwrap();
+    assert!(rejected.is_err());
+    assert!(preserved.is_ok());
+    assert_eq!(reclaimed.unwrap().bytes, 8);
+    assert!(matches!(
+        store.head(&table).await,
+        Err(StorageError::NotFound { .. })
+    ));
+}
