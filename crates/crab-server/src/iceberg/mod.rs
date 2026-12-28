@@ -102,11 +102,15 @@ pub(crate) struct State {
     batches: Arc<query::batch::Batches>,
     coordinators: Arc<query::admission::Queue>,
     comparisons: query::compare::Registry,
+    jobs: query::jobs::Registry,
+    #[cfg(test)]
+    stop_after_sql_acceptance: std::sync::atomic::AtomicBool,
     pressure: Arc<pressure::Pressure>,
     retained: snapshot::Claims,
     requests: Arc<Semaphore>,
     previews: Arc<Semaphore>,
     pub(crate) queries: Arc<Semaphore>,
+    background: Arc<Semaphore>,
     pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
@@ -125,11 +129,18 @@ impl State {
             batches: Default::default(),
             coordinators: Default::default(),
             comparisons: Default::default(),
+            jobs: Default::default(),
+            #[cfg(test)]
+            stop_after_sql_acceptance: Default::default(),
             pressure: Default::default(),
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
+            // Leave one slot for interactive work on multi-slot hosts.
+            background: Arc::new(Semaphore::new(
+                _capacity.iceberg_slots().saturating_sub(1).max(1),
+            )),
             fleet: None,
             table_reads: Arc::new(Semaphore::new(TABLE_READ_CAPACITY)),
             table_writes: Arc::new(Semaphore::new(TABLE_WRITE_CAPACITY)),
@@ -310,6 +321,15 @@ pub(crate) fn routed_repository(server: &Server, uri: &Uri) -> Option<Uuid> {
         .map(|repository| repository.id)
 }
 
+fn require_write_grant(principal: &Principal, repository: Uuid) -> Result<(), CatalogError> {
+    if !principal.can_write(repository) {
+        return Err(CatalogError::Forbidden(
+            "This key or account cannot write to this repository".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Write admission for table files and catalog commits: repository write
 /// access, and a repository that is neither archived nor a read-only mirror.
 /// Publication rechecks both for catalog commits; table file writes reach no
@@ -319,11 +339,7 @@ pub(crate) async fn writable(
     principal: &Principal,
     repository: &Repository,
 ) -> Result<(), CatalogError> {
-    if !principal.can_write(repository.id) {
-        return Err(CatalogError::Forbidden(
-            "This key or account cannot write to this repository".to_owned(),
-        ));
-    }
+    require_write_grant(principal, repository.id)?;
     if repository.mirror.is_some() {
         return Err(CatalogError::Forbidden(
             "This repository is a read-only mirror".to_owned(),
@@ -465,6 +481,30 @@ impl Catalog {
             principal,
             reference,
         })
+    }
+
+    // A queued writer or a recovered receipt can outlive the original grant.
+    // Never carry that grant over to a moved repository or a new owner.
+    async fn current_access(&self) -> Result<(Arc<Repository>, Principal), CatalogError> {
+        let repo = self
+            .server
+            .repositories
+            .by_id(self.repository.id)
+            .ok_or_else(missing_repository)?;
+        if repo.ownership_epoch != self.repository.ownership_epoch
+            || repo.identity != self.repository.identity
+            || repo.config.prefix != self.repository.config.prefix
+        {
+            return Err(missing_repository());
+        }
+        let principal = admit(&self.server, &self.principal, &repo).await?;
+        Ok((repo, principal))
+    }
+
+    async fn current_writer(&self) -> Result<Principal, CatalogError> {
+        let (repo, principal) = self.current_access().await?;
+        writable(&self.server, &principal, &repo).await?;
+        Ok(principal)
     }
 
     /// The branch catalog changes commit to; tags and commits are read-only.
@@ -629,7 +669,7 @@ impl Reader {
 
     async fn namespace(&self, namespace: &Namespace) -> Result<Marker, Failure> {
         self.marker(namespace).await?.ok_or_else(|| {
-            CatalogError::NoSuchNamespace(format!("Namespace {namespace} does not exist")).into()
+            CatalogError::NoSuchNamespace(format!("Namespace does not exist: {namespace}")).into()
         })
     }
 
@@ -643,7 +683,7 @@ impl Reader {
 
     async fn table(&self, table: &TableName) -> Result<Pointer, Failure> {
         self.pointer(table).await?.ok_or_else(|| {
-            CatalogError::NoSuchTable(format!("Table {table} does not exist")).into()
+            CatalogError::NoSuchTable(format!("Table does not exist: {table}")).into()
         })
     }
 
@@ -766,7 +806,7 @@ async fn read_metadata(
             layout.store(),
             &layout.table_path(&key),
             MAX_METADATA_BYTES,
-            ("table-metadata", repository, pointer.table_uuid),
+            ("table-metadata-v2", repository, pointer.table_uuid),
             |error| match error {
                 crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
                 error => storage_failure(error),
@@ -841,7 +881,9 @@ pub(crate) fn publication_observer(
                         &manifest_cache::Index::default(),
                     )
                     .await?;
-                    dependencies::verify(repository_id, &layout, &metadata, cache.as_deref()).await
+                    let verify =
+                        dependencies::verify(repository_id, &layout, &metadata, cache.as_deref());
+                    commit::timed(repository_id, "verify_dependencies", verify).await
                 })?;
             }
             Ok(())
@@ -879,9 +921,9 @@ async fn write_metadata_bytes(
         .mark_iceberg_write(table)
         .await
         .map_err(storage_failure)?;
-    repository
-        .store
-        .put_if_absent(&repository.layout.table_path(&key), Bytes::from(bytes))
+    let path = repository.layout.table_path(&key);
+    let write = repository.store.put_if_absent(&path, Bytes::from(bytes));
+    commit::timed(repository.id, "metadata_write", write)
         .await
         .map_err(storage_failure)?;
     Ok(())

@@ -77,6 +77,8 @@ type TestPipelines =
     Box<dyn FnOnce(Uuid) -> futures_util::future::BoxFuture<'static, crate::api::Pipelines> + Send>;
 
 pub(crate) struct Harness {
+    pub(crate) sql_work:
+        Option<tokio::sync::mpsc::Receiver<crate::cells::repository::iceberg_wakes::Wake>>,
     pub(crate) source_work:
         Option<tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>>,
     pub(crate) executor: Option<Arc<crate::cells::enrollment::Enrollment>>,
@@ -805,19 +807,22 @@ impl Harness {
             .unwrap();
         repository.id = record.id;
         let mut runtime = None;
+        let mut sql_work = None;
         let mut source_work = None;
         let mut executor = None;
         let external = query.as_ref().map(|(client, _)| client.clone());
         let client = match external {
             Some(client) => client,
             None => {
-                let (cells, work) = crate::cells::runtime::TestRuntime::start_with_source_work(
-                    address,
-                    configure.map(|f| f(repository.id, repository.ownership_epoch)),
-                )
-                .await;
+                let (cells, work, sql) =
+                    crate::cells::runtime::TestRuntime::start_with_source_work(
+                        address,
+                        configure.map(|f| f(repository.id, repository.ownership_epoch)),
+                    )
+                    .await;
                 executor = cells.executor.clone();
                 source_work = Some(work);
+                sql_work = Some(sql);
                 let client = cells.client.clone();
                 runtime = Some(cells as Arc<dyn crate::cells::runtime::TestShutdown>);
                 client
@@ -1002,6 +1007,7 @@ impl Harness {
             drop_next_suggestion_reply,
             download_requests,
             source_work,
+            sql_work,
             executor,
             tasks: vec![task, provider_task],
         }

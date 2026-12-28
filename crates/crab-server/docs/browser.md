@@ -522,10 +522,15 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   History keeps up to 24 runs per account and repository. Active runs
   and up to six favorites keep their slots. **Delete run** removes a
   finished receipt, its saved SQL and retained results.
+  **Cancel run** stops a running background query. If completion wins,
+  the result stays available. Refresh history after a failed cancellation
+  to check the winning state before retrying.
   **Reopen** copies a retained statement into a fresh tab. For a different
   binding, use **Open original revision** first. Edit and run explicitly.
   SQL includes literal values. Clear **Keep SQL in my private server history**
-  before running to omit recovery. This preference stays in this browser
+  before running to omit saved statements. Saved SQL also lets the server
+  restart a lost local background attempt at its original commit while
+  the query is eligible for recovery. This preference stays in this browser
   per account and repository. Save important SQL before its receipt rotates.
 - **Column lineage** traces an executed result to its input fields. Choose
   a source to filter direct outputs. Columns used to decide which rows,
@@ -545,9 +550,18 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
 ## Data Studio
 
 Open **Browse datasets** in the repository catalog or visit `/-/datasets`
-to search repositories by name or description. Select a
-format, modality, language, license, task or size from the current page to
-filter results. The filter stays active across pages, including empty ones.
+to search repositories by name or description. Select **Filters** to combine
+formats, modalities, languages, licenses, tasks and sizes. Choosing French
+and English plus MIT finds either language under the MIT license. Counts
+reflect this page with the other groups applied. Filters stay active across
+pages, including empty ones.
+
+Sort by repository address, relevance or repository metadata update time.
+Switch between grid and list without losing your place. **Save search** keeps
+up to 20 searches for this account in the current browser. Saved links
+include the search text, tags, sort and layout. They reopen on the first page.
+Use **Unsave search** to remove a saved link.
+
 Open a result to inspect its pinned revision. Expand the configuration and
 split counts to read the description, reveal metadata on mobile or jump to
 another split. Select a metadata chip to find
@@ -586,11 +600,21 @@ including nested IDs. If your browser lacks exact JSON support, update it
 before opening these rows. Cell edits accept only safe numeric literals.
 
 In **Rows**, declared class labels show a name and the stored numeric ID.
-Select a class in its column header to filter by ID. Copying a cell and
+Expand **Page distribution** for counts of recognized classes on the current
+page. Select a class there or in the column menu to filter by ID. Copying a cell and
 exporting JSONL keep the raw value. A missing or inconsistent class dictionary
 leaves IDs visible. Open a repository image, audio clip or video in its cell
 to load it at the selected commit. Inspect a row to expand structured fields,
 read conversations and compare the original row JSON.
+
+In **Grid settings**, **Save layout** keeps column widths, pins, hidden
+columns and compact mode in this browser for the same account, repository,
+commit, configuration, split and ordered fields. **Reset layout** clears it.
+
+Choose **Gallery** for rows with repository media. Each group of six
+previews loads images up to 2 MiB each. Open a card to zoom, play video,
+inspect audio waveforms or copy a pinned row link. Larger images and
+audio and video files load only when opened. Press Escape to return.
 
 Without README mappings, Crab recognizes conventional names such as
 `data/train-00000-of-00002.parquet`, `validation.jsonl`, and `test/data.csv`.

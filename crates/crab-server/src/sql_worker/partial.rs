@@ -1,5 +1,5 @@
-//! Only additive scalar results can consume a peer's final row.
-use super::{DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Result};
+//! Merge scalar checkpoints. Integer averages carry sums and counts until the final merge.
+use super::{DataType, Expr, ExprSchemable, LogicalPlan, Query, Result, ResultBuffer, ScanPlan};
 use datafusion::{
     arrow::{
         ipc::{reader::StreamReader, writer::StreamWriter},
@@ -137,6 +137,143 @@ pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_
         .collect()
 }
 
+// Limit the new state layout to projections of independent integer
+// aggregates over one scan. HAVING, joins and limits must stay local.
+pub(super) fn averages(plan: &LogicalPlan, scan: &mut ScanPlan) -> Result<Option<LogicalPlan>> {
+    use datafusion::{functions_aggregate::expr_fn::count, logical_expr::LogicalPlanBuilder};
+    let LogicalPlan::Projection(project) = plan else {
+        return Ok(None);
+    };
+    let LogicalPlan::Aggregate(agg) = project.input.as_ref() else {
+        return Ok(None);
+    };
+    let input = match agg.input.as_ref() {
+        LogicalPlan::Filter(filter) => filter.input.as_ref(),
+        input => input,
+    };
+    if !agg.group_expr.is_empty()
+        || !matches!(input, LogicalPlan::TableScan(t) if t.fetch.is_none())
+    {
+        return Ok(None);
+    }
+    if !agg
+        .aggr_expr
+        .iter()
+        .any(|e| matches!(unalias(e), Expr::AggregateFunction(f) if f.func.name() == "avg"))
+    {
+        return Ok(None);
+    }
+    let mut states = Vec::new();
+    let mut averages = Vec::new();
+    for (i, output) in project.expr.iter().enumerate() {
+        let Expr::Column(column) = unalias(output) else {
+            return Ok(None);
+        };
+        let index = agg.schema.index_of_column(column)?;
+        let expr = unalias(
+            agg.aggr_expr
+                .get(index)
+                .ok_or("invalid aggregate position")?,
+        );
+        let Expr::AggregateFunction(f) = expr else {
+            return Ok(None);
+        };
+        if f.params.distinct || f.params.filter.is_some() || !f.params.order_by.is_empty() {
+            return Ok(None);
+        }
+        let value = match f.func.name() {
+            "count" => expr.clone(),
+            "avg" | "sum" => {
+                let [arg @ Expr::Column(_)] = f.params.args.as_slice() else {
+                    return Ok(None);
+                };
+                let kind = arg.get_type(agg.input.schema().as_ref())?;
+                if !matches!(kind, DataType::Int32 | DataType::Int64) {
+                    return Ok(None);
+                }
+                let sum = super::sum::integer(kind, false).call(vec![arg.clone()]);
+                if f.func.name() == "avg" {
+                    averages.push(i);
+                    states.push(sum.alias(format!("sum_{i}")));
+                    count(arg.clone())
+                } else {
+                    sum
+                }
+            }
+            _ => return Ok(None),
+        };
+        states.push(value.alias(format!("value_{i}")));
+    }
+    if averages.is_empty() {
+        return Ok(None);
+    }
+    let partial = LogicalPlanBuilder::from(agg.input.as_ref().clone())
+        .aggregate(Vec::<Expr>::new(), states)?
+        .build()?;
+    scan.averages = averages;
+    Ok(Some(partial))
+}
+
+pub(super) async fn execute(query: Query) -> Result<Vec<u8>> {
+    let plan = query.partial.ok_or("missing average checkpoint plan")?;
+    let stream = query
+        .ctx
+        .execute_logical_plan(plan)
+        .await?
+        .execute_stream()
+        .await?;
+    super::encode(stream, None).await
+}
+
+pub(super) async fn finalize(query: Query, bytes: &[u8]) -> Result<Vec<u8>> {
+    use datafusion::arrow::array::Float64Array;
+    use std::sync::Arc;
+    let batch = single(bytes)?;
+    let [scan] = query.plans.as_slice() else {
+        return Err("expected a single scan".into());
+    };
+    let lineage = super::lineage::metadata(&query.plan);
+    let plan = super::widen_aggregates(query.plan, false)?;
+    // The original physical schema preserves names, nullability and metadata.
+    // Creating the plan does not execute a second input stream.
+    let mut schema = query
+        .ctx
+        .state()
+        .create_physical_plan(&plan)
+        .await?
+        .schema();
+    if let Some(lineage) = lineage {
+        Arc::make_mut(&mut schema)
+            .metadata
+            .insert("crab.lineage".into(), lineage);
+    }
+    let mut states = batch.columns().iter();
+    let mut columns = Vec::new();
+    for i in 0..schema.fields().len() {
+        let value = states.next().ok_or("missing checkpoint value")?;
+        if scan.averages.binary_search(&i).is_err() {
+            columns.push(value.clone());
+            continue;
+        }
+        let count = states.next().ok_or("missing average count")?;
+        let average = match (
+            ScalarValue::try_from_array(value, 0)?,
+            ScalarValue::try_from_array(count, 0)?,
+        ) {
+            (ScalarValue::Decimal128(None, 38, 0), ScalarValue::Int64(Some(0))) => None,
+            (ScalarValue::Decimal128(Some(sum), 38, 0), ScalarValue::Int64(Some(n))) if n > 0 => {
+                Some(sum as f64 / n as f64)
+            }
+            _ => return Err("invalid average checkpoint".into()),
+        };
+        columns.push(Arc::new(Float64Array::from(vec![average])));
+    }
+    if states.next().is_some() {
+        return Err("unexpected checkpoint value".into());
+    }
+    encode(&RecordBatch::try_new(schema, columns)?)
+}
+
 fn single(bytes: &[u8]) -> Result<RecordBatch> {
     let mut stream = StreamReader::try_new(bytes, None)?;
     let row = stream.next().ok_or("missing aggregate")??;
@@ -171,13 +308,14 @@ pub(super) fn merge(local: &[u8], remote: &[u8]) -> Result<Vec<u8>> {
         columns.push(total.to_array_of_size(1)?);
     }
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
-    let mut bytes = vec![0; MAX_RESULT];
-    let mut remaining = &mut bytes[..];
-    let mut writer = StreamWriter::try_new(&mut remaining, &schema)?;
-    writer.write(&batch)?;
+    encode(&batch)
+}
+
+fn encode(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut writer = StreamWriter::try_new(ResultBuffer(&mut bytes), &batch.schema())?;
+    writer.write(batch)?;
     writer.finish()?;
     drop(writer);
-    let written = MAX_RESULT - remaining.len();
-    bytes.truncate(written);
     Ok(bytes)
 }

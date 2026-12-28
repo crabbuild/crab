@@ -1301,12 +1301,19 @@ contains repository `id`, `owner`, `name`, `description`, the exact `commit`, an
 language, task and size categories. Crab uses the resolved layout for
 explicit manifests without fetching a separate card.
 
-Add `tag=language%3Afr` to match one exact tag alongside the search.
-`facets` lists available choices in the authorized window before the tag
-filter. It can change on the next page.
+Repeat `tag` up to 16 times. Values in one group match as alternatives.
+Different groups must all match. For example,
+`?tag=language:fr&tag=language:en&tag=license:mit` matches MIT datasets
+in either language. `facets` lists choices in the authorized window before
+tag filtering. Each entry in `counts` uses the other groups' filters on
+that window. Counts can change between pages.
 
-Discovery checks a window of up to 16 matching
-repositories in address order. Pass the returned `next` as `after` until it is
+Discovery checks up to 16 authorized candidates per page. `sort=name`
+(default) orders by repository address. `sort=relevance` ranks exact name
+or address matches first, followed by name prefixes, name substrings,
+address substrings and description matches. `sort=updated` uses repository
+metadata time, falling back to creation time, newest first. Ties use the
+address. Keep the query and sort unchanged and pass `next` as `after` until it is
 null, including through empty pages. `unavailable` counts candidates whose
 manifests could not be checked. Refresh the page to retry them. Signed-out
 requests see public datasets.

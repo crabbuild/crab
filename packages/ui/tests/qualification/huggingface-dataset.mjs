@@ -92,6 +92,30 @@ try {
   await page
     .getByRole("option", { name: "Language · fr", exact: true })
     .click();
+  await catalog
+    .getByRole("button", { name: "Filters (1)", exact: true })
+    .click();
+  const facets = page.getByRole("dialog", { name: "Filter datasets" });
+  await facets.getByRole("checkbox", { name: "mit", exact: true }).check();
+  await facets.getByRole("checkbox", { name: "CSV", exact: true }).check();
+  await facets.getByRole("button", { name: "Apply filters" }).click();
+  await expect(
+    catalog.getByRole("link", { name: "Remove License · mit" }),
+  ).toBeVisible();
+  assert.deepEqual(new URL(page.url()).searchParams.getAll("tag"), [
+    "language:fr",
+    "license:mit",
+    "format:csv",
+  ]);
+  await catalog.getByLabel("List view").click();
+  await page.reload();
+  await expect(catalog.getByLabel("List view")).toHaveAttribute(
+    "data-state",
+    "on",
+  );
+  await expect(
+    catalog.getByRole("link", { name: "alice/typed" }),
+  ).toBeVisible();
   await expect(
     catalog.getByRole("link", { name: "alice/reviews" }),
   ).toHaveCount(0);
@@ -122,6 +146,12 @@ try {
         "\\?.*panel=profile",
     ),
   );
+  await rows
+    .getByRole("button", { name: "Class distribution for label on this page" })
+    .click();
+  await expect(
+    rows.getByRole("button", { name: /neg · ID 0 · 1 row on this page/ }),
+  ).toBeVisible();
   await rows.getByRole("combobox", { name: "Filter label by class" }).click();
   await page.getByRole("option", { name: "neg", exact: true }).click();
   await expect(rows.getByRole("cell", { name: "green pear" })).toBeVisible();
@@ -165,6 +195,22 @@ try {
     rows.getByRole("cell", { name: "9007199254740993", exact: true }),
   ).toBeVisible({ timeout: 45000 });
   await studio.getByRole("button", { name: "Remove condition 1" }).click();
+  await studio
+    .getByRole("button", { name: "Gallery", exact: true })
+    .click({ timeout: 45000 });
+  const gallery = studio.getByRole("region", { name: "Media gallery" });
+  await expect(gallery.getByRole("img", { name: "img.png" })).toBeVisible();
+  await gallery
+    .getByRole("button", { name: "Open image img.png from row 1" })
+    .click();
+  const image = page.getByRole("dialog", { name: "img.png" });
+  await expect(
+    image.getByRole("img", { name: "Preview of img.png" }),
+  ).toBeVisible();
+  await image.getByRole("slider", { name: "Image zoom" }).press("ArrowRight");
+  await expect(image.getByText("125%")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await studio.getByRole("button", { name: "Table", exact: true }).click();
   await rows
     .getByRole("button", { name: "Show image · img.png" })
     .click({ timeout: 45000 });

@@ -294,16 +294,25 @@ impl Manifest {
         self.configurations.iter().flat_map(|config| {
             // Splits with unsupported options stay listed without the viewer, so
             // the worker never admits them and selection reports the key.
-            let supported = index::Options::parse(&config.options).is_ok();
+            let options = index::Options::parse(&config.options);
             config.splits.iter().map(move |split| {
                 let (files, inventory) = match &split.source {
                     Source::Inline(inline) => (inline.files.as_slice(), None),
                     Source::Inventory(declaration) => (&[][..], Some(declaration)),
                 };
+                let format = if inventory.is_some() {
+                    Some(index::Format::Parquet)
+                } else {
+                    index::format(files).ok().map(|(format, _)| format)
+                };
                 SplitView {
                     config: &config.name,
                     split: &split.name,
-                    viewer: supported && (inventory.is_some() || index::format(files).is_ok()),
+                    viewer: format.is_some()
+                        && options
+                            .as_ref()
+                            .is_ok_and(|o| o.validate_source(format).is_ok()),
+                    format,
                     files,
                     sharded: inventory.map(|_| true),
                     inventory,
@@ -319,6 +328,8 @@ struct SplitView<'a> {
     config: &'a str,
     split: &'a str,
     viewer: bool,
+    #[serde(skip_serializing)]
+    format: Option<index::Format>,
     files: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     sharded: Option<bool>,
@@ -330,7 +341,9 @@ struct SplitView<'a> {
 
 impl SplitView<'_> {
     fn options(&self) -> Result<index::Options, Problem> {
-        Ok(index::Options::parse(self.options)?)
+        let options = index::Options::parse(self.options)?;
+        options.validate_source(self.format)?;
+        Ok(options)
     }
 }
 
@@ -498,12 +511,91 @@ async fn splits(
     Ok(read_admission::retain(response, admission))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 struct DiscoveryQuery {
-    tag: Option<String>,
-    q: Option<String>,
-    after: Option<String>,
+    tags: std::collections::BTreeMap<String, HashSet<String>>,
+    term: String,
+    after: String,
+    sort: String,
+}
+
+impl DiscoveryQuery {
+    fn parse(params: Vec<(String, String)>) -> Result<Self, Problem> {
+        let mut query = Self::default();
+        let mut seen = HashSet::new();
+        let mut tags = 0;
+        for (key, value) in params {
+            if value.chars().any(char::is_control) || (key != "tag" && !seen.insert(key.clone())) {
+                return Err(input("Invalid dataset discovery query"));
+            }
+            match key.as_str() {
+                "tag" if tags < 16 && value.len() <= 128 => {
+                    let (group, label) = value
+                        .split_once(':')
+                        .filter(|(group, label)| !group.is_empty() && !label.is_empty())
+                        .ok_or_else(|| input("Invalid dataset filter"))?;
+                    query
+                        .tags
+                        .entry(group.to_owned())
+                        .or_default()
+                        .insert(label.to_owned());
+                    tags += 1;
+                }
+                "q" if value.chars().count() <= 200 => query.term = value.trim().to_lowercase(),
+                "after" if value.len() <= 280 && value.contains('/') => query.after = value,
+                "sort" if matches!(value.as_str(), "name" | "relevance" | "updated") => {
+                    query.sort = value
+                }
+                _ => return Err(input("Invalid dataset discovery query or continuation")),
+            }
+        }
+        if query.sort == "relevance" && query.term.is_empty() {
+            query.sort.clear();
+        }
+        Ok(query)
+    }
+
+    // Rank the authorized catalog before opening any manifests. The address
+    // breaks ties and keeps continuation independent of page-local matches.
+    fn cursor(&self, row: &catalog::VisibleRepository) -> String {
+        let repo = &row.repository.config;
+        let address = format!("{}/{}", repo.owner, repo.name);
+        match self.sort.as_str() {
+            "updated" => {
+                let time = row
+                    .metadata_updated_at_ms
+                    .or(row.created_at_ms)
+                    .unwrap_or_default();
+                format!("{:020}:{address}", u64::MAX - time)
+            }
+            "relevance" => {
+                let name = repo.name.to_lowercase();
+                let rank = if name == self.term || address.to_lowercase() == self.term {
+                    0
+                } else if name.starts_with(&self.term) {
+                    1
+                } else if name.contains(&self.term) {
+                    2
+                } else if address.to_lowercase().contains(&self.term) {
+                    3
+                } else {
+                    4
+                };
+                format!("{rank}:{address}")
+            }
+            _ => address,
+        }
+    }
+
+    fn matches(&self, tags: &[String], except: Option<&str>) -> bool {
+        self.tags.iter().all(|(group, choices)| {
+            except == Some(group.as_str())
+                || tags.iter().any(|tag| {
+                    tag.split_once(':')
+                        .is_some_and(|(key, value)| key == group && choices.contains(value))
+                })
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -564,41 +656,25 @@ pub(crate) fn missing_manifest(problem: &Problem) -> bool {
 async fn discover(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
-    Query(query): Query<DiscoveryQuery>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<Response, Problem> {
-    let term = query.q.as_deref().unwrap_or("").trim();
-    if query.tag.as_ref().is_some_and(|tag| {
-        tag.len() > 128 || !tag.contains(':') || tag.chars().any(char::is_control)
-    }) || term.chars().count() > 200
-        || term.chars().any(char::is_control)
-        || query
-            .after
-            .as_ref()
-            .is_some_and(|value| value.len() > 250 || !value.contains('/'))
-    {
-        return Err(input("Invalid dataset discovery query or continuation"));
-    }
+    let query = DiscoveryQuery::parse(params)?;
     let Ok(admission) = read_admission::acquire_metadata(&server) else {
         return Ok(read_admission::busy());
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
-        let term = term.to_lowercase();
+        let term = &query.term;
+        let ranked = matches!(query.sort.as_str(), "relevance" | "updated");
         let visible = catalog::visible_matching(&server, &principal, None, |repo| {
             let address = format!("{}/{}", repo.config.owner, repo.config.name);
-            query.after.as_ref().is_none_or(|after| &address > after)
-                && (address.to_lowercase().contains(&term)
-                    || repo.config.description.to_lowercase().contains(&term))
-        })
-        .await?;
-        let mut candidates: Vec<_> = visible
-            .into_iter()
-            .map(|row| {
-                let repo = row.repository;
-                (format!("{}/{}", repo.config.owner, repo.config.name), repo)
-            })
-            .collect();
+            (ranked || address > query.after) && (address.to_lowercase().contains(term) || repo.config.description.to_lowercase().contains(term))
+        }).await?;
+        let mut candidates: Vec<_> = visible.into_iter().filter_map(|row| {
+            let cursor = query.cursor(&row);
+            (cursor > query.after).then_some((cursor, row.repository))
+        }).collect();
         candidates.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let next = (candidates.len() > DISCOVERY_WINDOW)
             .then(|| candidates[DISCOVERY_WINDOW - 1].0.clone());
@@ -637,17 +713,21 @@ async fn discover(
         let mut unavailable = 0;
         // Compute choices only from this authorized window. Filtering never
         // expands the scan, even when a whole page has no matches.
-        let mut facets = std::collections::BTreeSet::new();
+        let mut counts = std::collections::BTreeMap::new();
         let items: Vec<_> = checked
             .into_iter()
             .filter_map(|result| match result {
                 Ok(Some(item)) => {
-                    facets.extend(item.tags.iter().cloned());
-                    query
-                        .tag
-                        .as_ref()
-                        .is_none_or(|tag| item.tags.contains(tag))
-                        .then_some(item)
+                    // Within a facet, alternatives are inclusive. Counts keep
+                    // every other facet active, even on an empty result page.
+                    for tag in &item.tags {
+                        let group = tag.split_once(':').map(|(key, _)| key);
+                        let count = counts.entry(tag.clone()).or_insert(0usize);
+                        if query.matches(&item.tags, group) {
+                            *count += 1;
+                        }
+                    }
+                    query.matches(&item.tags, None).then_some(item)
                 }
                 Ok(None) => None,
                 Err(_) => {
@@ -657,7 +737,7 @@ async fn discover(
             })
             .collect();
         Ok::<_, Problem>(no_store(Json(
-            json!({ "items": items, "facets": facets, "next": next, "unavailable": unavailable }),
+            json!({ "items": items, "facets": counts.keys().collect::<Vec<_>>(), "counts": counts, "next": next, "unavailable": unavailable }),
         )))
     })
     .await

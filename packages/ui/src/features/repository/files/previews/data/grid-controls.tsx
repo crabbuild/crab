@@ -22,22 +22,83 @@ import {
 import { Checkbox } from "@/components/ui/checkbox";
 import { displayCell } from "../model";
 
-export function useGrid(columns: string[], gutter = 52) {
-  const [hidden, setHidden] = useState<number[]>([]);
-  const [pins, setPins] = useState<number[]>([]);
-  const [widths, setWidths] = useState<Record<number, number>>({});
-  const [compact, setCompact] = useState(false);
-  const [schema, setSchema] = useState(columns);
-  // Column positions are local to this result. Never hide a new field by accident.
+function savedLayout(key: string | undefined, columns: string[]) {
+  if (!key || !columns.length) return;
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("columns" in value) ||
+      JSON.stringify(value.columns) !== JSON.stringify(columns)
+    )
+      return;
+    const indices = (ids: unknown): ids is number[] =>
+      Array.isArray(ids) &&
+      ids.every((i) => Number.isInteger(i) && i >= 0 && i < columns.length) &&
+      new Set(ids).size === ids.length;
+    if (
+      !("hidden" in value) ||
+      !indices(value.hidden) ||
+      value.hidden.length >= columns.length ||
+      !("pins" in value) ||
+      !indices(value.pins) ||
+      !("widths" in value) ||
+      !value.widths ||
+      typeof value.widths !== "object"
+    )
+      return;
+    const widths: Record<number, number> = {};
+    for (const [index, width] of Object.entries(value.widths)) {
+      const i = Number(index);
+      if (
+        Number.isInteger(i) &&
+        i >= 0 &&
+        i < columns.length &&
+        typeof width === "number" &&
+        width >= 100 &&
+        width <= 640
+      )
+        widths[i] = width;
+    }
+    return {
+      hidden: value.hidden,
+      pins: value.pins,
+      widths,
+      compact: "compact" in value && value.compact === true,
+    };
+  } catch {
+    return;
+  }
+}
+
+export function useGrid(columns: string[], gutter = 52, storageKey?: string) {
+  const [schema, setSchema] = useState(() => ({
+    columns,
+    storageKey,
+    initial: savedLayout(storageKey, columns),
+  }));
+  const [hidden, setHidden] = useState<number[]>(schema.initial?.hidden ?? []);
+  const [pins, setPins] = useState<number[]>(schema.initial?.pins ?? []);
+  const [widths, setWidths] = useState<Record<number, number>>(
+    schema.initial?.widths ?? {},
+  );
+  const [compact, setCompact] = useState(schema.initial?.compact ?? false);
+  const [notice, setNotice] = useState("");
+  // Positions are meaningful only for the same ordered schema and scope.
   if (
-    schema !== columns &&
-    (schema.length !== columns.length ||
-      schema.some((v, i) => v !== columns[i]))
+    schema.storageKey !== storageKey ||
+    (schema.columns !== columns &&
+      (schema.columns.length !== columns.length ||
+        schema.columns.some((v, i) => v !== columns[i])))
   ) {
-    setSchema(columns);
-    setHidden([]);
-    setPins([]);
-    setWidths({});
+    const initial = savedLayout(storageKey, columns);
+    setSchema({ columns, storageKey, initial });
+    setHidden(initial?.hidden ?? []);
+    setPins(initial?.pins ?? []);
+    setWidths(initial?.widths ?? {});
+    if (storageKey) setCompact(initial?.compact ?? false);
+    setNotice("");
   }
   const visible = columns.map((_, i) => i).filter((i) => !hidden.includes(i));
   const pinned = pins.filter((i) => visible.includes(i));
@@ -183,6 +244,13 @@ export function useGrid(columns: string[], gutter = 52) {
               setPins([]);
               setWidths({});
               setCompact(false);
+              if (storageKey)
+                try {
+                  localStorage.removeItem(storageKey);
+                  setNotice("Layout reset.");
+                } catch {
+                  setNotice("Reset for this visit only.");
+                }
             }}
           >
             Reset layout
@@ -233,6 +301,34 @@ export function useGrid(columns: string[], gutter = 52) {
             </div>
           ))}
         </div>
+        {storageKey && (
+          <div className="space-y-1">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                try {
+                  localStorage.setItem(
+                    storageKey,
+                    JSON.stringify({ columns, hidden, pins, widths, compact }),
+                  );
+                  setNotice("Saved on this device for this split and commit.");
+                } catch {
+                  setNotice(
+                    "Browser storage unavailable. Layout applies to this visit only.",
+                  );
+                }
+              }}
+            >
+              Save layout
+            </Button>
+            {notice && (
+              <p className="text-xs" role="status">
+                {notice}
+              </p>
+            )}
+          </div>
+        )}
         <p className="m-0 text-xs text-muted-foreground">
           Drag column edges to resize. Select a cell to copy. Pins stay left
           while space allows. Hidden fields stay in charts and downloads.

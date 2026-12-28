@@ -22,7 +22,10 @@ use super::{
     preview::unsupported, tree,
 };
 use super::{dependencies::scan, scan_plan::ScanPlan};
-use crate::api::artifact_content::Capture;
+use crate::{
+    api::artifact_content::Capture,
+    cells::repository::iceberg_query::{ReaderClaim, Restart},
+};
 
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
@@ -163,6 +166,15 @@ impl<'a> Pinned<'a> {
         reference: &str,
         background: bool,
     ) -> Result<Self, CatalogError> {
+        Self::acquire(catalog, reference, background, None).await
+    }
+
+    pub(super) async fn acquire(
+        catalog: &'a Catalog,
+        reference: &str,
+        background: bool,
+        restart: Option<&mut Restart>,
+    ) -> Result<Self, CatalogError> {
         let mut options = catalog.server.options;
         if background {
             // Git validates wall time again at finish, after the last group.
@@ -176,7 +188,7 @@ impl<'a> Pinned<'a> {
             .server
             .iceberg
             .pressure
-            .observe(Self::capture(catalog, reference, options))
+            .observe(Self::capture(catalog, reference, options, restart))
             .await;
         Phase::View.end();
         result
@@ -186,6 +198,7 @@ impl<'a> Pinned<'a> {
         catalog: &'a Catalog,
         reference: &str,
         options: RepositoryOptions,
+        restart: Option<&mut Restart>,
     ) -> Result<Self, CatalogError> {
         let repo = &catalog.repository;
         let server = &catalog.server;
@@ -208,6 +221,19 @@ impl<'a> Pinned<'a> {
             repo.identity.clone(),
             view.state_digest(),
         ))?;
+        if let Some(scope) = restart {
+            let lookup = view
+                .pointer_catalog_lookup(&repo.layout, MAX_CATALOG_BYTES)
+                .map_err(|e| super::api_failure(e.into()))?;
+            let (key, claim) = capture
+                .checkpoint(&repo.layout, &view, &lookup)
+                .await
+                .map_err(|e| super::api_failure(e.into()))?;
+            scope.reader = Some(ReaderClaim {
+                owner: key,
+                revision: claim.revision().map_err(|_| lost())?,
+            });
+        }
         let retained = owner
             .retained
             .get_or_try_init(|| async {

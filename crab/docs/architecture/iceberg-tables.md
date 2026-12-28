@@ -137,10 +137,22 @@ Not yet:
 
 `crates/crab-server/src/iceberg/tests/mod.rs` covers the catalog through real
 listeners. `crates/crab-server/tests/demo_iceberg.py` runs the workflow with
-PyIceberg against a running server. The architecture CI job runs the pinned
-Spark, PyIceberg, DuckDB, and Trino suite against two Crab processes backed by
-RustFS. GCS and Azure each need their own provider run before they can be
-qualified for tables.
+PyIceberg against a running server. The [Iceberg CI job](../../../.github/workflows/architecture.yml)
+runs the pinned Spark, PyIceberg, DuckDB and Trino suite with RustFS. It
+reports catalog, Java compatibility, transaction recovery, engine,
+coordinator loss, lifecycle, compaction, repository GC and index checks
+separately. GCS and Azure require their own provider runs.
+
+The [catalog probe](../../../crates/crab-server/tests/qualify_iceberg.py)
+checks each advertised method, path and response status against Apache
+Iceberg 1.11.0. It checks selected response bodies, pagination across a Git
+update, staged and two-table retries, transaction conflicts and purge refusal.
+It compares PyIceberg appends with DuckDB rows and the Git pointer read
+through S3. It checks the earlier Iceberg tag after re-registration.
+A separate Java REST Compatibility Kit case runs 16 catalog and four view
+tests on disposable branches. Full compatibility remains open. For example, Apache’s
+`testLoadTable` requests an external location and `renameView` selects a
+mixed-case name. Crab rejects both under its location and naming rules.
 
 ## Spark operator jobs
 
@@ -480,6 +492,31 @@ must reject the reserved shape. `ListBuckets` never lists table storage.
 | DeleteObject, DeleteObjects | `AccessDenied`. Crab removes table files during cleanup. |
 | CopyObject, UploadPartCopy | `NotImplemented` in Milestone 1. No engine needs them to read or write a table. Milestone 4 revisits them for imports. |
 
+An unconditional full GET uses one provider GET. A ranged or conditional
+GET uses one HEAD and, if conditions pass, one streaming GET. Crab rejects
+a mismatch in returned object metadata before sending the body. Retries
+add provider requests.
+
+Each live listing rechecks repository access. V1 uses raw markers. V2
+requires the previous page's token for the same repository, ownership
+epoch, placement, prefix and delimiter. After a scope change, restart
+the listing. A page returns up to 1,000 entries. A cold request scans
+the whole folder, keeping the smallest remaining keys and one lookahead
+in decoded order. Each listener admits four concurrent table listings.
+A busy listener or a listing that exceeds 120 seconds returns `SlowDown`.
+
+After a scan of more than 10,000 objects, V2 continuations can share one
+sorted window per listener with an estimated 64 MiB budget. Reuse requires
+the same storage target and unchanged GC control and writer epochs. A
+writer, sweep, unknown target or busy window forces a fresh scan. The
+window depends on all table writes using the repository writer fence.
+
+At 1,000 keys per provider and client page, a 10,000-object walk costs
+100 LISTs. A stable walk of 100,001 short keys that fit in the window
+costs about 202 LISTs for two scans and 900 validation GETs across 100
+continuations. Repeated cold scans can cost 10,201 LISTs before retries.
+Use a narrow folder prefix where possible.
+
 Writes reuse the storage layer's immutable primitives. Bodies held in memory
 use `Store::put_if_absent` (`crates/crab-storage/src/store/mod.rs:707`), which
 accepts identical bytes and refuses different ones. Larger bodies are staged,
@@ -714,6 +751,18 @@ supplies access to referenced tables.
   `s3://<repository-id>--tables/<table-uuid>` and accepts `stage-create`,
   which Spark's CTAS needs. A requested `location` other than the assigned one
   answers 400.
+- **Initial field IDs.** Use the IDs returned by the catalog before writing
+  files. Direct and staged creation assign schema ID zero and number columns
+  from one, assigning siblings before nested fields. Identifier, partition
+  and sort sources follow the assigned IDs. A new table starts with spec
+  ID zero and partition field IDs from 1000. An unsorted table uses order
+  zero and a sorted table starts at order one. Registering an existing
+  table, committing a staged table or evolving a schema preserves assigned
+  IDs. New partition specs reserve explicit IDs before assigning omitted ones.
+- **[Identifier fields](https://iceberg.apache.org/spec/#identifier-field-ids).**
+  Each retained schema must use distinct IDs of required primitive fields
+  other than float or double. Every enclosing field must be a required
+  struct. Engines remain responsible for row uniqueness.
 - **Staged creates.** Iceberg Java and PyIceberg commit a staged table with
   `assign-uuid` and `set-location` updates
   ([Java](https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/rest/RESTSessionCatalog.java),
@@ -758,6 +807,10 @@ supplies access to referenced tables.
   must carry data and file sequences unless the manifest predates both
   fields. Added entries can inherit from the manifest. Crab checks that
   data sequence ≤ file sequence ≤ manifest sequence.
+- **Snapshot refs.** An omitted or null refs map implies a main branch at
+  the current snapshot. An explicit main branch must agree with that
+  snapshot. Retention values must be positive. Tags support only
+  `max-ref-age-ms` as a retention setting.
 - **Snapshots.** Publication reads each retained snapshot's manifest list and
   manifests. Live data files, position and equality delete files, and
   statistics must resolve inside that table's storage with matching sizes.
@@ -824,7 +877,8 @@ supplies access to referenced tables.
   again in a retained data file. A vector can cover the prior matches.
 - **Physical file checks.** For v3, including retained v2 snapshots, Crab
   checks each live data and non-vector delete file against its declarations
-  across retained snapshots. Parquet footer, row group totals and
+  across retained snapshots. Parquet field IDs must be unique across groups
+  and leaves, including unprojected columns. Parquet footer, row group totals and
   decoded row and level counts must agree with the manifest and column
   metadata. Crab rejects external chunks and invalid ranges. Cold validation
   reads the file magic and a 64 KiB tail, then scans all Parquet columns
@@ -912,8 +966,14 @@ supplies access to referenced tables.
   entire retained prefix and confirms every list and manifest version and
   size with up to 16 concurrent HEADs. Only the suffix needs a new walk.
   Changed versions, reordered history or expiration require fresh verification.
-  The same 4 MiB cache entry limit applies. This saves parsing and merging
-  repeated descriptors. HEAD costs still grow with distinct metadata objects.
+  Local receipts cover up to 16,384 snapshots, manifests and files combined.
+  A root stores the last partial page and references content-addressed pages
+  of up to 512 entries per collection. An append extends only the inline
+  tail and writes new pages after the current inventory passes. Each row
+  retains the 4 MiB limit. A missing or corrupt page invalidates the
+  entire receipt. A rebuild may
+  still reuse individually verified manifests. HEAD costs still grow with
+  distinct metadata objects.
   Statistics and current file inventory are always checked. V3 uses the
   complete lineage verifier.
 - **Physical verification reuse.** The same index stores compressed row
@@ -946,8 +1006,10 @@ supplies access to referenced tables.
 - **Formats.** Tables default to v2. Clients can create v3 tables or upgrade
   v2 to v3. The catalog accepts wrapped key metadata, but rejects activating
   manifest encryption because publication requires readable metadata.
-- **Dropping** a table removes its pointer. `purgeRequested` deletes nothing,
-  because tags and history may still reach the files.
+- **Dropping** a table without `purgeRequested` or with `purgeRequested=false`
+  removes only its branch pointer. Tags and history may still reach the files.
+  Explicit purge, malformed flags and duplicate flags return 400 before any
+  pointer change.
 
 ### Errors
 
@@ -980,10 +1042,15 @@ API do.
 
 ### Limits
 
-Milestone 2 sets these limits and answers 400 beyond each: the request body,
-the metadata file size, the number of tables in one transaction, and the
-depth of nested namespaces. Namespace and table lists are returned whole,
-because a namespace is one Git tree.
+Catalog requests are limited to 8 MiB, table metadata files to 50 MiB and
+namespaces to 16 levels. Transactions require at least one table and reject
+duplicate identifiers. The request size limits the number of changes.
+There is no separate aggregate limit on the metadata of all changed tables.
+
+Unpaginated namespace, table and view listings allow 10,000 results. Start
+with an empty `pageToken` for pages of 100 results by default. A positive
+`pageSize` can request up to 1,000. Continuation tokens pin the original
+Git commit and listing scope.
 
 ## Commit protocol
 
@@ -997,6 +1064,8 @@ and `transactions/commit` share one path:
    acquiring the storage writer lease. The queue waits up to 30 seconds.
    An unkeyed request times out with 409. A keyed request gets 503 so the
    client can check the original publication with the same key.
+   After waiting, recheck repository identity, membership, organization
+   S3 policy and writable status.
    - If an unkeyed single-table writer was already waiting when another
      unkeyed publication began, that publication can prove a conflict.
      A successful commit to the same table with a different `main` snapshot
@@ -1014,6 +1083,7 @@ and `transactions/commit` share one path:
    - A new submission can reuse the verified upload when its digest matches
      the Cell's selected object. This saves one bounded artifact read.
      If another owner won, load and verify that owner's object instead.
+     If a frozen commit cannot be loaded, the outcome is unknown. Retry with the same key.
 4. **Read.** Open the current repository, take the branch head `H`, read each
    affected pointer and namespace marker at `H`, and load each current
    metadata file. Metadata files are immutable, so they are cached by
@@ -1022,8 +1092,10 @@ and `transactions/commit` share one path:
    then apply every `TableUpdate` and the [table rules](#table-rules). A
    failed requirement answers 409. Name checks run against `H`: the table or
    namespace exists, or the new name is free.
-6. **Write metadata.** Write `metadata/<version>-<uuid>.metadata.json` for
-   each changed table with a create-only write.
+6. **Write metadata.** After every table passes step 5, write
+   `metadata/<version>-<uuid>.metadata.json` for each changed table with a
+   create-only write. A stale requirement on the last table therefore
+   leaves no metadata uploads from earlier tables in this attempt.
 7. **Build.** Edit the affected pointer and namespace files on `H` and build
    one commit, authored by the account. Its message names the operation and
    each table, and records each new snapshot ID and its operation, so history
@@ -1044,8 +1116,9 @@ and `transactions/commit` share one path:
    rechecks the native receipt after a conflict or uncertain publication
    in case another owner committed the plan during the attempt. A confirmed
    lost race returns 409. An unresolved publication stays uncertain.
-10. **Answer.** Return the new `metadata-location` and metadata. Nothing more
-    is recorded, because the receipt already proves the publication.
+10. **Answer.** Recheck current write access before returning a keyed
+    result, including staged creates, no-ops and saved refusals. Check
+    current read and write grants before issuing delegated credentials.
 
 A metadata file written by an attempt that does not publish is unreferenced,
 and cleanup removes it. `transactions/commit` runs steps 4-6 for every table
@@ -1127,8 +1200,19 @@ engine tolerates the refusal.
 
 Administrators configure scheduled work in **Tables → Table maintenance**.
 Compaction and snapshot expiration can run together or independently. The
-schedule runs daily on the selected branch, using the repository default when
-no branch is selected.
+daily pass uses the selected branch or the repository default. With compaction
+enabled, a catalog commit adding snapshots to existing tables also queues
+those tables for the selected branch. The first notification sets a deadline
+ten minutes later. Subsequent writes coalesce without delaying the job.
+The worker resolves the name and table UUID against the current branch and
+skips dropped or replaced tables. These runs leave snapshot expiration on
+the repository schedule.
+
+A notification adds one Repository Cell command per publication and may
+load the repository root to resolve the default branch. The pending queue
+uses up to 48 KiB. Overflow advances the next repository pass. Git pushes
+and missed notifications depend on that pass, which supports up to 256
+tables and 256 namespaces. A table job bypasses repository discovery.
 
 The scheduling account must retain its administrator
 grant, and branch rules apply at publication. A Repository Cell lease captures
@@ -1146,16 +1230,27 @@ Settings bind to the repository's ownership and storage placement.
   It preserves the head snapshot, every named Iceberg ref, and any longer
   ref-specific retention window. Older Git commits still name their earlier
   metadata and keep their snapshots.
-- **Compaction** publishes an Iceberg v2 `replace` snapshot. Each run can combine
-  up to 128 Parquet files totaling up to 128 MiB in one unpartitioned table.
+- **Compaction** publishes one Iceberg v2 `replace` snapshot for one
+  unpartitioned table. A run packs up to four groups sequentially, each
+  with at most 128 Parquet files and 128 MiB of input. The scheduler rotates
+  the starting table in sorted order after each repository pass. When
+  four groups succeed and another pair of untouched files fits, the lease
+  holder schedules another table job. A replacement owner resumes the
+  same turn.
   Planning allows one list up to 32 MiB and 32 MiB of manifests combined.
   A bounded pass considers up to 4,096 live files and at most 4,224 records
   in an Avro container. It selects the smallest files first. Files outside
   the batch become existing entries with the original snapshot, data and
   file sequences. The planner skips a partial rewrite if it cannot resolve
   those identities. The new manifest omits optional per-file statistics.
-  A later run can compact the next group.
-  A cold list and two manifests cost three GETs. On a versioned store,
+  Groups with incompatible schemas or Parquet metadata stay untouched
+  if their original identities are known. Replacement paths include a
+  digest of ordered input names and output bytes, so identical groups at
+  different paths preserve duplicate rows and retries reuse staged data.
+  Before retries and publication checks, four full groups cost up to 512
+  data GETs and 512 MiB of input, four data PUTs and up to 512 MiB of
+  output, plus two Avro PUTs and the write marker. A cold list and two
+  manifests cost three GETs. On a versioned store,
   unchanged cached projections cost three HEADs with zero body bytes.
   The planner still reads selected data and publication verifies the result.
   The data files must have matching Parquet schemas and metadata. Tables with
@@ -1168,10 +1263,20 @@ Settings bind to the repository's ownership and storage placement.
   all commits reachable from them. It follows table
   pointers, metadata logs, every retained Iceberg snapshot's manifest closure,
   statistics, and delete files. It checks every referenced path but only
-  retains candidate data paths in memory. Logs distinguish aged bytes pinned
-  by references from orphan bytes in inactive tables, before reader deferral.
+  retains candidate data paths in memory. For bound repositories the
+  `iceberg` field in structured GC output reports pre-sweep bytes.
+  `recent` includes table objects and private staging inside grace.
+  Older objects are classified as `unmarked`, `active_writer`, `history`,
+  `orphan` or `aged_staging`. Shared historical paths count once.
+  Two subsets of orphan and aged staging bytes are reported separately.
+  `reader_deferred` counts bytes held back by live readers. `eligible`
+  counts bytes left after planning filters, before final identity checks.
+  Neither confirms deletion. Dry runs estimate age with local time. Live sweeps require representable provider time.
   A traversal or read failure prevents file collection. An active retained Git
-  reader defers table deletion for that sweep.
+  reader defers table deletion for that sweep. Inventory accounting adds
+  no storage requests. When the plan includes table deletions, each
+  mixed deletion batch rechecks ownership with one control GET and one
+  clock PUT and HEAD before individual identity checks, excluding retries.
 - **Uploads** share the repository GC writer fence at promotion. Each PUT,
   multipart request that writes or completes content, and catalog metadata
   write extends a durable, provider-timestamped table protection window. This

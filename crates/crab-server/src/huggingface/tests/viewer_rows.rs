@@ -126,6 +126,35 @@ fn ids(body: &Value) -> Vec<(u64, i64)> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn filter_rejects_json_logical_fields_even_for_null_tests_and_sorting() {
+    let f = Fixture::with_rows(
+        br#"{"id":1,"payload":{"x":1}}
+{"id":2,"payload":null}
+"#,
+    )
+    .await;
+    for clause in [
+        "where=payload%20IS%20NULL",
+        "orderby=payload",
+        "where=payload%20LIKE%20%27x%27",
+    ] {
+        let response = f
+            .get(&format!(
+                "/filter?dataset=team/private&config=default&split=train&{clause}"
+            ))
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{clause}"
+        );
+    }
+    let response = f.get(&rows_path("")).await;
+    assert_eq!(response.body["rows"][0]["row"]["payload"]["x"], 1);
+    f.h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rows_pages_tile_the_split_in_row_order() {
     let f = Fixture::prepared().await;
     let mut tiled = Vec::new();

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::{
     Catalog, CatalogError, Failure, MAX_METADATA_BYTES, Namespace, Reader, TableName,
     commit::{self, Edit, Outcome},
-    handlers::{Identifier, parse},
+    handlers::{Identifier, Parameters, parse},
     pagination::{self, List},
     replay::Key,
     storage_failure, tree, write_metadata_bytes,
@@ -173,7 +173,7 @@ fn invalid(reason: &str) -> CatalogError {
 }
 
 fn missing(view: &TableName) -> CatalogError {
-    CatalogError::NoSuchView(format!("View {view} does not exist"))
+    CatalogError::NoSuchView(format!("View does not exist: {view}"))
 }
 
 fn schema_id(schema: &Value) -> Option<i32> {
@@ -427,15 +427,14 @@ pub(super) async fn read_metadata(
 impl Reader {
     pub(super) async fn vacant_name(&self, name: &TableName) -> Result<(), Failure> {
         self.namespace(&name.namespace).await?;
-        if self.file(&tree::pointer_path(name)).await?.is_some()
-            || self.file(&tree::view_path(name)).await?.is_some()
-        {
-            return Err(CatalogError::AlreadyExists(format!(
-                "A table or view named {name} already exists"
-            ))
-            .into());
-        }
-        Ok(())
+        let kind = if self.file(&tree::pointer_path(name)).await?.is_some() {
+            "Table"
+        } else if self.file(&tree::view_path(name)).await?.is_some() {
+            "View"
+        } else {
+            return Ok(());
+        };
+        Err(CatalogError::AlreadyExists(format!("{kind} already exists: {name}")).into())
     }
 
     async fn view(&self, name: &TableName) -> Result<Bytes, Failure> {
@@ -569,8 +568,9 @@ pub(super) async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((prefix, namespace)): Path<(String, String)>,
-    Query(query): Query<pagination::Query>,
+    parameters: Parameters<pagination::Query>,
 ) -> Answer {
+    let Query(query) = parameters?;
     let _permit = server.iceberg.admit()?;
     let namespace = Namespace::from_path(&namespace)?;
     let catalog = Catalog::open(server, &principal, &prefix).await?;

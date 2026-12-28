@@ -870,6 +870,7 @@ export function App() {
                           />
                         ) : datasets ? (
                           <DatasetCatalog
+                            account={teamAccount}
                             key={url.searchParams.get("q") ?? ""}
                             url={url}
                           />

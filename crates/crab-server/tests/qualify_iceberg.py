@@ -4,6 +4,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import socket
 import statistics
 import struct
@@ -1201,22 +1202,264 @@ def page_integrity_gate(tables):
     print("Parquet checksum validation during v2 to v3 upgrade passed", flush=True)
 
 
-def catalog_http(path, payload=None):
+def signed_catalog(method, path, payload=None, request_id=None):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
-    def signed(method, url, body=None):
-        request = AWSRequest(method=method, url=url, data=body, headers={"Content-Type": "application/json"})
-        SigV4Auth(Credentials(KEY, SECRET), "execute-api", "us-east-1").add_auth(request)
-        return requests.request(method, url, data=body, headers=dict(request.headers), timeout=60)
 
-    config = signed("GET", f"{SERVER}/api/iceberg/v1/config?warehouse=team%2Fprivate%2Fdev")
-    config.raise_for_status()
-    prefix = config.json()["overrides"]["prefix"]
-    url = f"{SERVER}/api/iceberg/v1/{prefix}/{path}"
-    if payload is None:
-        return signed("GET", url)
-    return signed("POST", url, json.dumps(payload).encode())
+    body = None if payload is None else json.dumps(payload).encode()
+    url = f"{SERVER}/api/iceberg/v1/{path}"
+    request = AWSRequest(method=method, url=url, data=body,
+                         headers={"Content-Type": "application/json", "Host": PUBLIC_HOST})
+    if request_id:
+        request.headers["Idempotency-Key"] = str(request_id)
+    SigV4Auth(Credentials(KEY, SECRET), "execute-api", "us-east-1").add_auth(request)
+    return requests.request(method, url, data=body, headers=dict(request.headers), timeout=60, allow_redirects=False)
+
+
+def catalog_config():
+    response = signed_catalog("GET", "config?warehouse=team%2Fprivate%2Fdev")
+    response.raise_for_status()
+    return response.json()
+
+
+def catalog_http(path, payload=None):
+    prefix = catalog_config()["overrides"]["prefix"]
+    return signed_catalog("GET" if payload is None else "POST", f"{prefix}/{path}", payload)
+
+
+def catalog_contract():
+    """Exercise each advertised operation against the pinned Apache path and status."""
+    import duckdb
+    import yaml
+
+    spec = Path(os.environ["CRAB_ICEBERG_OPENAPI"]).read_bytes()
+    # Match the Apache Iceberg Java release used by Spark in Architecture Gates.
+    if hashlib.sha256(spec).hexdigest() != "80d2ec83a70eeff6e7194853f8791c17cceb14610fae6a0e6afdd2921806ee4a":
+        raise ValueError("Expected Apache Iceberg 1.11.0 rest-catalog-open-api.yaml")
+    paths = yaml.safe_load(spec)["paths"]
+    config = catalog_config()
+    assert config["idempotency-key-lifetime"] == "PT30M"
+    advertised = set(config["endpoints"])
+    assert len(advertised) == len(config["endpoints"])
+    exercised = set()
+    namespace = "contract_" + uuid.uuid4().hex
+    bindings = dict(prefix=config["overrides"]["prefix"], namespace=namespace,
+                    table="events", view="summary")
+
+    def check(method, template, payload=None, *, error=None, query="", request_id=None, **names):
+        path = "/v1/{prefix}/" + template
+        operation = f"{method} {path}"
+        assert operation in advertised, operation
+        responses = paths[path][method.lower()]["responses"]
+        target = path.removeprefix("/v1/").format(**(bindings | names))
+        reply = signed_catalog(method, target + query, payload, request_id)
+        status = reply.status_code
+        assert status in responses, (operation, status)
+        if error:
+            code, kind = error
+            assert status == code, (operation, status)
+            body = reply.json()["error"]
+            assert (body["code"], body["type"]) == (code, kind) and body["message"]
+            return
+        assert 200 <= status < 300, (operation, status)
+        exercised.add(operation)
+        print(json.dumps({"operation": operation, "status": status}), flush=True)
+        return reply.json() if reply.content else None
+
+    ns = "namespaces/{namespace}"
+    key = new_request_id()
+    body = {"namespace": [namespace]}
+    first = check("POST", "namespaces", body, request_id=key)
+    check("POST", "namespaces", {"namespace": [namespace + "_c"]})
+    check("GET", "namespaces", query="?pageSize=invalid", error=(400, "BadRequestException"))
+    page = check("GET", "namespaces", query="?pageToken=&pageSize=1")
+    assert page["namespaces"] == [[namespace]]
+    check("POST", "namespaces", {"namespace": [namespace + "_b"]})
+    # A retry still sees the first result, and the continuation stays on
+    # the original Git head even after an intervening namespace insertion.
+    assert check("POST", "namespaces", body, request_id=key) == first
+    check("POST", "namespaces", {"namespace": [namespace + "_d"]},
+          request_id=key, error=(400, "BadRequestException"))
+    token = page["next-page-token"]
+    last = check("GET", "namespaces", query=f"?pageToken={token}&pageSize=1")
+    assert last["namespaces"] == [[namespace + "_c"]] and last["next-page-token"] is None
+    assert check("GET", "namespaces")["namespaces"] == [[namespace + s] for s in ("", "_b", "_c")]
+    for suffix in ("_b", "_c"):
+        check("DELETE", ns, namespace=namespace + suffix)
+    check("HEAD", ns)
+    check("POST", ns + "/properties", {"updates": {"owner": "analytics"}})
+    assert check("GET", ns)["properties"] == {"owner": "analytics"}
+    schema = {"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "id", "type": "long", "required": False},
+    ]}
+    tables = ns + "/tables"
+    table = tables + "/{table}"
+    create = {"name": "events", "schema": schema, "properties": {"format-version": "2"}}
+    check("POST", tables, {**create, "location": "s3://external/events"}, error=(400, "BadRequestException"))
+    provisional = {"type": "struct", "schema-id": 7, "fields": [{**schema["fields"][0], "id": 42}]}
+    check("POST", tables, {**create, "schema": {**provisional, "identifier-field-ids": [42]}},
+          error=(400, "BadRequestException"))
+    staging = {
+        **create, "schema": provisional, "stage-create": True,
+        "partition-spec": {"spec-id": 9, "fields": [
+            {"field-id": 2007, "source-id": 42, "name": "part", "transform": "identity"}]},
+        "write-order": {"order-id": 7, "fields": [
+            {"source-id": 42, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}]},
+    }
+    stage_key = new_request_id()
+    staged = check("POST", tables, staging, request_id=stage_key)
+    assert check("POST", tables, staging, request_id=stage_key)["metadata"] == staged["metadata"]
+    assert staged["metadata"]["current-schema-id"] == 0
+    assert staged["metadata"]["schemas"][0]["fields"][0]["id"] == 1
+    spec = staged["metadata"]["partition-specs"][0]
+    order = staged["metadata"]["sort-orders"][0]
+    assert (spec["spec-id"], spec["fields"][0]["field-id"], spec["fields"][0]["source-id"]) == (0, 1000, 1)
+    assert (order["order-id"], order["fields"][0]["source-id"]) == (1, 1)
+    assert "metadata-location" not in staged
+    check("GET", table, error=(404, "NoSuchTableException"))
+    created = check("POST", tables, create)
+    check("POST", tables, create, error=(409, "AlreadyExistsException"))
+    check("DELETE", ns, error=(409, "NamespaceNotEmptyException"))
+    check("HEAD", table)
+    identifier = {"namespace": [namespace], "name": "events"}
+    assert check("GET", tables)["identifiers"] == [identifier]
+    assert check("GET", table + "/credentials")["storage-credentials"][0]["prefix"] == (
+        created["metadata"]["location"] + "/"
+    )
+    change = {"identifier": identifier, "requirements": [
+        {"type": "assert-table-uuid", "uuid": created["metadata"]["table-uuid"]}],
+        "updates": [{"action": "set-properties", "updates": {"owner": "first"}}]}
+    first = check("POST", table, change)
+    other = check("POST", tables, {**create, "name": "other"})
+    change["updates"][0]["updates"]["owner"] = "second"
+    second = {**change, "identifier": {**identifier, "name": "other"}}
+    # The second change still asserts the first table's UUID. Neither pointer may move.
+    transaction = {"table-changes": [change, second]}
+    check("POST", "transactions/commit", transaction, error=(409, "CommitFailedException"))
+    for name, before in [("events", first), ("other", other)]:
+        assert check("GET", table, table=name)["metadata-location"] == before["metadata-location"]
+    second["requirements"] = [{"type": "assert-table-uuid", "uuid": other["metadata"]["table-uuid"]}]
+    transaction_key = new_request_id()
+    check("POST", "transactions/commit", transaction, request_id=transaction_key)
+    committed = [check("GET", table, table=name) for name in ("events", "other")]
+    assert all(t["metadata"]["properties"]["owner"] == "second" for t in committed)
+    check("POST", "transactions/commit", transaction, request_id=transaction_key)
+    for name, before in zip(("events", "other"), committed):
+        assert check("GET", table, table=name)["metadata-location"] == before["metadata-location"]
+    check("DELETE", table, table="other")
+
+    client = catalog("dev")
+    events = client.load_table((namespace, "events"))
+    events.append(rows(1, 2))
+    snapshot = events.current_snapshot().snapshot_id
+    tag = {"action": "set-snapshot-ref", "ref-name": "before_append", "type": "tag", "snapshot-id": snapshot}
+    check("POST", table, {"requirements": [], "updates": [{**tag, "min-snapshots-to-keep": 1}]},
+          error=(400, "BadRequestException"))
+    check("POST", table, {"requirements": [], "updates": [tag]})
+    events.refresh()
+    events.append(rows(3))
+    current = check("GET", table)
+    assert current["metadata"]["refs"]["before_append"]["snapshot-id"] == snapshot
+    assert current["metadata"]["refs"]["main"]["snapshot-id"] == events.current_snapshot().snapshot_id
+    with duckdb.connect() as db:
+        attach_duckdb(db)
+        assert db.execute(f"SELECT id FROM crab.{namespace}.events ORDER BY id").fetchall() == [(1,), (2,), (3,)]
+    assert current["metadata"]["last-sequence-number"] == 2
+    assert current["metadata-location"] == events.metadata_location
+    pointer = s3_client(S3).get_object(Bucket="team", Key=f"private/dev/.iceberg/{namespace}/events.json")
+    with closing(pointer["Body"]) as stream:
+        published = json.load(stream)
+    assert published["metadata-location"] == current["metadata-location"]
+    assert published["table-uuid"] == created["metadata"]["table-uuid"]
+    print(json.dumps({"pointer": published, "refs": current["metadata"]["refs"],
+                      "schemas": current["metadata"]["schemas"], "sequence": 2}), flush=True)
+    stale = {"requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": snapshot}],
+             "updates": change["updates"]}
+    check("POST", table, stale, error=(409, "CommitFailedException"))
+    assert check("GET", table)["metadata-location"] == current["metadata-location"]
+    views = ns + "/views"
+    view = views + "/{view}"
+    definition = {"version-id": 1, "timestamp-ms": int(time.time() * 1000),
+                  "schema-id": -1, "summary": {}, "default-namespace": [namespace],
+                  "representations": [{"type": "sql", "sql": "SELECT 1 AS id", "dialect": dialect}
+                                      for dialect in ("spark", "trino")]}
+    check("POST", views, {"name": "summary", "schema": schema, "view-version": definition})
+    check("POST", "views/rename", {
+        "source": {"name": "summary", "namespace": [namespace]},
+        "destination": {"name": "renamedView", "namespace": [namespace]},
+    }, error=(400, "BadRequestException"))
+    check("HEAD", view)
+    assert check("GET", views)["identifiers"] == [{"namespace": [namespace], "name": "summary"}]
+    check("POST", view, {"requirements": [], "updates": [
+        {"action": "set-properties", "updates": {"owner": "analytics"}}]})
+    loaded = check("GET", view)
+    assert loaded["metadata"]["properties"]["owner"] == "analytics"
+    assert loaded["metadata"]["versions"][0]["representations"] == definition["representations"]
+
+    for kind, route, registration, original in [
+        ("view", view, "register-view", loaded), ("table", table, "register", current),
+    ]:
+        name = bindings[kind]
+        check("POST", kind + "s/rename", {
+            "source": {"name": name, "namespace": [namespace]},
+            "destination": {"name": "renamed", "namespace": [namespace]}})
+        if kind == "table":
+            check("DELETE", route, table="renamed", query="?purgeRequested=true",
+                  error=(400, "BadRequestException"))
+            assert check("GET", route, table="renamed")["metadata-location"] == original["metadata-location"]
+        check("DELETE", route, **{kind: "renamed"})
+        location = original["metadata-location"]
+        check("POST", ns + "/" + registration, {"name": name, "metadata-location": location})
+        assert check("GET", route)["metadata-location"] == location
+        if kind == "table":
+            restored = client.load_table((namespace, name))
+            assert_ids(restored, (1, 2, 3))
+            assert restored.metadata.refs["before_append"].snapshot_id == snapshot
+            assert sorted(restored.scan(snapshot_id=snapshot).to_arrow()["id"].to_pylist()) == [1, 2]
+        check("DELETE", route, query="?purgeRequested=false" if kind == "table" else "")
+    check("DELETE", ns)
+    assert exercised == advertised, sorted(advertised - exercised)
+    print(f"Verified {len(exercised)} advertised Iceberg REST operations", flush=True)
+
+
+def compatibility_kit():
+    """Run selected Apache Iceberg 1.11.0 JUnit cases on fresh, disposable branches."""
+    classpath = os.path.join(os.environ["CRAB_ICEBERG_RCK"], "*")
+    # RCK cleans its own namespaces between tests. Each suite expects an
+    # empty catalog on startup, so the two suites use separate Git refs.
+    failed = []
+    for ref, suite, cases in [
+        ("dev", "Catalog", [
+            "testCreateNamespace", "testCreateExistingNamespace", "testCreateNamespaceWithProperties",
+            "testLoadNamespaceMetadata", "testSetNamespaceProperties", "testUpdateNamespaceProperties",
+            "testRemoveNamespaceProperties", "testDropNamespace", "testListNamespaces",
+            "testBasicCreateTable", "testBasicCreateTableThatAlreadyExists", "testLoadMissingTable",
+            "testRenameTable", "testDropTableWithoutPurge", "testListTables", "testUpdateTableSchema",
+        ]),
+        ("maintenance", "ViewCatalog", [
+            "basicCreateView", "createViewThatAlreadyExists", "listViews", "testSqlForMultipleDialects",
+        ]),
+    ]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CATALOG_")}
+        env.update(CATALOG_URI=SERVER + "/api/iceberg", CATALOG_WAREHOUSE=WAREHOUSE + ref,
+                   CATALOG_IO__IMPL="org.apache.iceberg.aws.s3.S3FileIO",
+                   CATALOG_REST_AUTH_TYPE="sigv4", CATALOG_REST_SIGNING__NAME="execute-api",
+                   CATALOG_REST_SIGNING__REGION="us-east-1", CATALOG_CLIENT_REGION="us-east-1",
+                   CATALOG_S3_ENDPOINT=S3, CATALOG_S3_PATH__STYLE__ACCESS="true")
+        command = ["java", "-Xmx256m", "-cp", classpath, "-Drck.local=false",
+                   "-Drck.requires-namespace-create=true", "-Drck.supports-serverside-retry=false",
+                   "org.junit.platform.console.ConsoleLauncher", "execute", "--disable-ansi-colors",
+                   "--fail-if-no-tests", "--details=tree"]
+        for case in cases:
+            command.extend(["--select-method", f"org.apache.iceberg.rest.RESTCompatibilityKit{suite}Tests#{case}"])
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=900)
+        print(result.stdout, flush=True)
+        if result.returncode or not re.search(rf"\[\s*{len(cases)} tests successful\s*\]", result.stdout):
+            failed.append(suite)
+    if failed:
+        raise AssertionError(f"Failed or incomplete Apache suites: {failed}")
 
 
 def refresh_gate():
@@ -1272,20 +1515,24 @@ def transaction_gate(tables):
     print("Two-table transaction publishes all changes or none", flush=True)
 
 
+def attach_duckdb(db):
+    extensions = Path(os.environ["CRAB_ICEBERG_DUCKDB_EXTENSIONS"])
+    for name in ("httpfs", "aws", "iceberg"):
+        db.execute("LOAD " + "'" + str(extensions / f"{name}.duckdb_extension").replace("'", "''") + "'")
+    db.execute(f"""
+        CREATE SECRET crab_s3 (TYPE s3, KEY_ID '{KEY}', SECRET '{SECRET}', REGION 'us-east-1',
+            ENDPOINT '{urlsplit(S3).netloc}', URL_STYLE 'path', USE_SSL false);
+        ATTACH 'team/private/dev' AS crab (TYPE iceberg, ENDPOINT '{SERVER}/api/iceberg',
+            AUTHORIZATION_TYPE 'sigv4', SECRET crab_s3, SIGV4_SERVICE 'execute-api',
+            SIGV4_REGION 'us-east-1', ACCESS_DELEGATION_MODE 'none');
+    """)
+
+
 def duckdb_gate():
     import duckdb
 
     with duckdb.connect() as db:
-        extensions = Path(os.environ["CRAB_ICEBERG_DUCKDB_EXTENSIONS"])
-        for name in ("httpfs", "aws", "iceberg"):
-            db.execute("LOAD " + "'" + str(extensions / f"{name}.duckdb_extension").replace("'", "''") + "'")
-        db.execute(f"""
-            CREATE SECRET crab_s3 (TYPE s3, KEY_ID '{KEY}', SECRET '{SECRET}', REGION 'us-east-1',
-                ENDPOINT '{urlsplit(S3).netloc}', URL_STYLE 'path', USE_SSL false);
-            ATTACH 'team/private/dev' AS crab (TYPE iceberg, ENDPOINT '{SERVER}/api/iceberg',
-                AUTHORIZATION_TYPE 'sigv4', SECRET crab_s3, SIGV4_SERVICE 'execute-api',
-                SIGV4_REGION 'us-east-1', ACCESS_DELEGATION_MODE 'none');
-        """)
+        attach_duckdb(db)
         assert db.execute("SELECT id FROM crab.qualification.events ORDER BY id").fetchall() == [
             (0,), (1,), (2,), (3,),
         ]
@@ -1779,6 +2026,10 @@ def native_scale(tables):
 
 def main():
     phase = sys.argv[1]
+    if phase == "contract":
+        return catalog_contract()
+    if phase == "compatibility":
+        return compatibility_kit()
     if phase == "mixed":
         mixed_compaction_gate()
         return

@@ -356,8 +356,17 @@ impl Builder {
         } else {
             self.current_columns()?
         };
-        let mut next = self.metadata.last_partition_id + 1;
-        let mut highest = PARTITION_DATA_ID_START - 1;
+        // Reserve explicit IDs before allocating any omitted ones. A mixed
+        // spec must not assign the same ID to two different fields.
+        let mut highest = spec_fields
+            .iter()
+            .filter_map(|field| id_of(field, "field-id"))
+            .fold(
+                self.metadata
+                    .last_partition_id
+                    .max(PARTITION_DATA_ID_START - 1),
+                i32::max,
+            );
         let mut assigned = Vec::new();
         for field in spec_fields {
             let mut field = field
@@ -371,12 +380,12 @@ impl Builder {
                     "Partition source column {source} is not in the current schema"
                 )));
             }
-            let id = field.get("field-id").and_then(as_id).unwrap_or_else(|| {
-                next += 1;
-                next - 1
-            });
-            field.insert("field-id".to_owned(), id.into());
-            highest = highest.max(id);
+            if !field.contains_key("field-id") {
+                highest = highest
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("Iceberg partition field IDs exhausted"))?;
+                field.insert("field-id".to_owned(), highest.into());
+            }
             assigned.push(Value::Object(field));
         }
         let mut spec = spec;
@@ -386,8 +395,7 @@ impl Builder {
         let id = self.add_unique(&spec, "spec-id", 0, |metadata| {
             &mut metadata.partition_specs
         })?;
-        let last = self.metadata.last_partition_id.max(highest);
-        self.set(|metadata| &mut metadata.last_partition_id, last);
+        self.set(|metadata| &mut metadata.last_partition_id, highest);
         self.last_added_spec = Some(id);
         Ok(())
     }
@@ -651,7 +659,7 @@ impl TableMetadata {
             let mut ids = BTreeSet::new();
             for field in fields(spec)? {
                 let id = id_of(field, "field-id")
-                    .filter(|id| *id >= 0)
+                    .filter(|id| (0..=self.last_partition_id).contains(id))
                     .ok_or_else(|| invalid("Invalid Iceberg partition field ID"))?;
                 if !ids.insert(id) {
                     return Err(invalid("Duplicate Iceberg partition field ID"));
@@ -668,6 +676,18 @@ impl TableMetadata {
 pub(super) fn validate_structure(metadata: &TableMetadata) -> Result<(), CatalogError> {
     schema::validate(metadata)?;
     metadata.validate_snapshots()?;
+    metadata.partition_ids()?;
+    let mut orders = BTreeSet::new();
+    for order in &metadata.sort_orders {
+        let id = id_of(order, "order-id")
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| invalid("Invalid Iceberg sort order ID"))?;
+        if !orders.insert(id) || (id == 0) != fields(order)?.is_empty() {
+            return Err(invalid(
+                "Duplicate sort order ID or inconsistent unsorted order",
+            ));
+        }
+    }
     require(
         &metadata.partition_specs,
         "spec-id",

@@ -1718,7 +1718,7 @@ async fn capsule_protocol_gc_retains_layered_checkpoint_history_and_sources() {
             Duration::from_secs(3600),
             Instant::now(),
             None,
-            Vec::new(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1746,7 +1746,7 @@ async fn capsule_protocol_gc_retains_layered_checkpoint_history_and_sources() {
         Duration::from_secs(3600),
         Instant::now(),
         None,
-        Vec::new(),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -2169,7 +2169,7 @@ async fn capsule_protocol_gc_retains_current_indexes_and_collects_stale_index_ge
         Duration::from_secs(3600),
         Instant::now(),
         None,
-        Vec::new(),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -2187,7 +2187,7 @@ async fn capsule_protocol_gc_retains_current_indexes_and_collects_stale_index_ge
         Duration::from_secs(3600),
         Instant::now(),
         None,
-        Vec::new(),
+        Default::default(),
     )
     .await
     .unwrap();

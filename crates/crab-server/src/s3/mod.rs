@@ -47,6 +47,7 @@ pub(crate) mod delegation;
 mod listing;
 pub(crate) mod multipart;
 mod objects;
+mod table_listing;
 mod tables;
 mod writes;
 
@@ -61,6 +62,8 @@ const WRITE_CAPACITY: usize = 4;
 struct Tenants {
     server: Arc<Server>,
     writes: Arc<Semaphore>,
+    table_scans: Arc<Semaphore>,
+    table_listings: Arc<table_listing::Listings>,
 }
 
 /// Builds the S3 service for this server's catalog repositories.
@@ -70,6 +73,8 @@ pub(crate) fn service(server: Arc<Server>) -> S3Service {
     let mut builder = S3ServiceBuilder::new(Tenants {
         server,
         writes: Arc::new(Semaphore::new(WRITE_CAPACITY)),
+        table_scans: Arc::new(Semaphore::new(4)),
+        table_listings: Arc::default(),
     });
     builder.set_auth(keys.clone());
     builder.set_access(keys);
@@ -434,7 +439,7 @@ impl S3 for Tenants {
         req: S3Request<ListObjectsInput>,
     ) -> S3Result<S3Response<ListObjectsOutput>> {
         let marker = req.input.marker.clone();
-        let response = self.list_objects_v2(req.map_input(Into::into)).await?;
+        let response = self.objects(req.map_input(Into::into), false).await?;
         Ok(response.map_output(|output| {
             let url_encode = output.encoding_type.is_some();
             ListObjectsOutput {
@@ -460,7 +465,7 @@ impl S3 for Tenants {
         &self,
         req: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
-        self.objects(req).await
+        self.objects(req, true).await
     }
 
     async fn head_object(

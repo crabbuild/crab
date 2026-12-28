@@ -646,3 +646,192 @@ fn retained_snapshots_keep_their_schema_until_expired() {
     );
     assert_eq!(expired.schemas.len(), 1);
 }
+
+#[test]
+fn create_rebinds_nested_and_layout_ids_in_sibling_order() {
+    let mut request = create_request();
+    request.schema = json!({
+        "schema-id": 8, "type":"struct", "identifier-field-ids":[0], "fields":[
+            {"id":47, "name":"values", "required":false, "type":{
+                "type":"map","key-id":5,"key":"string","value-id":9,"value-required":false,
+                "value":{"type":"list","element-required":false,"element-id":4,"element":"long"}
+            }},
+            {"id":0, "name":"key", "required":true, "type":"long"}
+        ]
+    });
+    request.partition_spec = Some(
+        json!({"spec-id":9,"fields":[{"name":"key","field-id":2007,"source-id":0,"transform":"identity"}]}),
+    );
+    request.write_order = Some(
+        json!({"order-id":7,"fields":[{"source-id":0,"transform":"identity","direction":"asc","null-order":"nulls-first"}]}),
+    );
+    let metadata = TableMetadata::create(Uuid::now_v7(), Uuid::now_v7(), &request, 1).unwrap();
+    let schema = &metadata.schemas[0];
+    let field = &schema["fields"][0];
+    assert_eq!(
+        json!([
+            schema["schema-id"],
+            field["id"],
+            schema["fields"][1]["id"],
+            field["type"]["key-id"],
+            field["type"]["value-id"],
+            field["type"]["value"]["element-id"],
+            schema["identifier-field-ids"],
+            metadata.last_column_id,
+            metadata.default_spec_id,
+            metadata.partition_specs[0]["fields"][0]["field-id"],
+            metadata.partition_specs[0]["fields"][0]["source-id"],
+            metadata.default_sort_order_id,
+            metadata.sort_orders[0]["fields"][0]["source-id"]
+        ]),
+        json!([0, 1, 2, 3, 4, 5, [2], 5, 0, 1000, 2, 1, 2])
+    );
+}
+
+#[test]
+fn create_rejects_ambiguous_or_missing_source_ids_before_reassignment() {
+    let mut request = create_request();
+    request.schema["fields"][0]["id"] = json!(9);
+    request.schema["fields"][1]["id"] = json!(9);
+    assert!(TableMetadata::create(Uuid::now_v7(), Uuid::now_v7(), &request, 1).is_err());
+    request.schema["fields"][1]["id"] = json!(2);
+    // ID 1 will exist after assignment but is absent in the request.
+    request.partition_spec =
+        Some(json!({"fields":[{"name":"id","source-id":1,"transform":"identity"}]}));
+    assert!(TableMetadata::create(Uuid::now_v7(), Uuid::now_v7(), &request, 1).is_err());
+}
+
+#[test]
+fn identifiers_require_one_non_null_primitive_per_row_in_every_schema() {
+    let mut request = create_request();
+    request.schema["fields"][0]["type"] = json!({
+        "type":"struct", "fields":[{"id":42,"name":"key","type":"long","required":true}]
+    });
+    request.schema["identifier-field-ids"] = json!([42]);
+    let repository = Uuid::now_v7();
+    let table = Uuid::now_v7();
+    let metadata = TableMetadata::create(repository, table, &request, 1).unwrap();
+    assert_eq!(metadata.schemas[0]["identifier-field-ids"], json!([4]));
+    for ids in [
+        json!([1]),
+        json!([2]),
+        json!([4, 4]),
+        json!([6]),
+        json!("4"),
+    ] {
+        let mut retained = metadata.clone();
+        let mut previous = retained.schemas[0].clone();
+        previous["schema-id"] = json!(1);
+        previous["identifier-field-ids"] = ids.clone();
+        assert!(schema::evolve(&metadata, &previous, true).is_err(), "{ids}");
+        retained.schemas.push(previous);
+        assert!(
+            retained.validate_managed_storage(repository).is_err(),
+            "{ids}"
+        );
+    }
+    for ty in ["float", "double", "variant"] {
+        request.schema["fields"][0]["type"]["fields"][0]["type"] = json!(ty);
+        assert!(
+            TableMetadata::create(repository, table, &request, 1).is_err(),
+            "{ty}"
+        );
+    }
+    request.schema["fields"][0]["type"]["fields"][0]["type"] = json!("long");
+    request.schema["fields"][0]["required"] = json!(false);
+    assert!(TableMetadata::create(repository, table, &request, 1).is_err());
+    request.schema["fields"][0]["required"] = json!(true);
+    for collection in [
+        json!({"type":"list","element-id":6,"element-required":true,"element":request.schema["fields"][0]["type"]}),
+        json!({"type":"map","key-id":42,"key":"string","value-id":7,"value-required":true,"value":"long"}),
+    ] {
+        request.schema["fields"][0]["type"] = collection;
+        assert!(TableMetadata::create(repository, table, &request, 1).is_err());
+    }
+}
+
+#[test]
+fn implicit_main_survives_import_and_conflicting_main_is_rejected() {
+    let table = table();
+    let first = committed(&table, &table.metadata, append(&table, 7, None, 1));
+    let next = committed(&table, &first, append(&table, 8, Some(7), 2));
+    let mut raw = serde_json::to_value(&next).unwrap();
+    raw.as_object_mut().unwrap().remove("refs");
+    for refs in [None, Some(Value::Null), Some(json!({}))] {
+        if let Some(refs) = refs {
+            raw["refs"] = refs;
+        }
+        let imported = TableMetadata::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        imported.validate_managed_storage(table.repository).unwrap();
+        check(
+            Some(&imported),
+            &Requirement::AssertRefSnapshotId {
+                reference: "main".into(),
+                snapshot_id: Some(8),
+            },
+        )
+        .unwrap();
+    }
+    for (kind, id) in [("tag", 8), ("branch", 7)] {
+        raw["refs"] = json!({"main":{"type":kind,"snapshot-id":id}});
+        let invalid = TableMetadata::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(invalid.validate_managed_storage(table.repository).is_err());
+    }
+}
+
+#[test]
+fn retention_requires_positive_values_and_limits_tags_to_ref_age() {
+    let table = table();
+    let first = committed(&table, &table.metadata, append(&table, 7, None, 1));
+    for (kind, property, value, valid) in [
+        ("branch", "min-snapshots-to-keep", 0, false),
+        ("branch", "max-snapshot-age-ms", -1, false),
+        ("branch", "max-ref-age-ms", 0, false),
+        ("tag", "min-snapshots-to-keep", 1, false),
+        ("tag", "max-snapshot-age-ms", 1, false),
+        ("tag", "max-ref-age-ms", 1, true),
+        ("branch", "min-snapshots-to-keep", 1, true),
+    ] {
+        let updates = json!([{"action":"set-snapshot-ref","ref-name":"audit",
+            "type":kind,"snapshot-id":7, (property): value}]);
+        assert_eq!(
+            commit(&table, &first, updates).is_ok(),
+            valid,
+            "{kind} {property}"
+        );
+    }
+}
+
+#[test]
+fn evolved_partition_specs_reserve_explicit_ids_and_reject_exhaustion() {
+    let table = table();
+    let updates = json!([{"action":"add-spec","spec":{"fields":[
+        {"name":"key","source-id":1,"transform":"identity"},
+        {"name":"bucket","source-id":2,"field-id":1000,"transform":"bucket[16]"}
+    ]}}]);
+    let mut evolved = committed(&table, &table.metadata, updates.clone());
+    assert_eq!(evolved.partition_specs[1]["fields"][0]["field-id"], 1001);
+    assert_eq!(evolved.last_partition_id, 1001);
+    evolved.last_partition_id = i32::MAX;
+    assert!(commit(&table, &evolved, updates).is_err());
+}
+
+#[test]
+fn registration_rejects_ambiguous_layout_ids() {
+    let table = table();
+    let mut imported = table.metadata.clone();
+    imported
+        .partition_specs
+        .push(imported.partition_specs[0].clone());
+    assert!(imported.validate_managed_storage(table.repository).is_err());
+    let mut imported = table.metadata.clone();
+    imported.sort_orders.push(imported.sort_orders[0].clone());
+    assert!(imported.validate_managed_storage(table.repository).is_err());
+    let mut imported = table.metadata.clone();
+    imported.partition_specs[0]["fields"] = json!([
+        {"name":"key","source-id":1,"field-id":1000,"transform":"identity"}
+    ]);
+    assert!(imported.validate_managed_storage(table.repository).is_err());
+    imported.last_partition_id = 1000;
+    imported.validate_managed_storage(table.repository).unwrap();
+}

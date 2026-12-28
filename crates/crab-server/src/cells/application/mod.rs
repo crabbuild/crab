@@ -539,6 +539,7 @@ pub(crate) struct RepositoryHost {
     pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
     pub(super) publications: Arc<super::loaded::Publications>,
     pub(super) local: Arc<LocalOwner>,
+    pub sql_work: tokio::sync::mpsc::Sender<repository::iceberg_wakes::Wake>,
     pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
 }
 
@@ -618,6 +619,38 @@ impl Drop for OwnerLookup {
     }
 }
 
+async fn sql_alarm(context: &Context, host: Option<&RepositoryHost>) -> Result<()> {
+    use repository::iceberg_wakes::{Wake, take_due};
+    let storage = context.storage().map_err(Error::sdk)?;
+    let now = super::unix_now_ms()?;
+    let requests = storage
+        .transaction_sync(|s| Ok(take_due(&Transaction::alarm(s, now))?))
+        .map_err(Error::sdk)?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let Some(host) = host else { return Ok(()) };
+    let repository = context
+        .identity()
+        .and_then(|identity| identity.name.as_deref())
+        .and_then(|name| Uuid::parse_str(name).ok())
+        .ok_or(Error::Unavailable)?;
+    // The dispatcher claims the lease from this same Cell. Never await
+    // channel capacity or the claim inside its alarm callback.
+    storage.sync().await.map_err(Error::sdk)?;
+    if host
+        .sql_work
+        .try_send(Wake {
+            repository,
+            requests,
+        })
+        .is_err()
+    {
+        tracing::debug!(%repository, "SQL recovery wake deferred");
+    }
+    Ok(())
+}
+
 impl Cell for ApplicationCell {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
@@ -630,9 +663,11 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == repository::CLASS => {
+                    let sql = sql_alarm(&context, self.owner.as_deref()).await;
                     let transfers = issue_transfer_recovery::alarm(&context).await;
                     action_recovery::repository(&context, self.owner.as_deref()).await?;
                     transfers?;
+                    sql?;
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == actions::CLASS => {

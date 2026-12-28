@@ -150,7 +150,15 @@ than 48 files do not support interactive search or filtering.
 For Parquet splits, keep column names, order, types and label mappings
 consistent across files. If they differ, the Viewer disables row access.
 You can still download the original files through `/parquet`.
+Native Parquet keeps its file schema. A configuration-level `features`
+override disables preparation for those splits. Cast the source files
+before uploading or remove the override. For inferred nested and mixed
+JSON columns, use `/rows` to read values. Scalar filtering and ordering
+on JSON-annotated fields return HTTP 422, including null tests.
+
 Check `pending` and `failed` in listings before treating them as complete.
+Use `config` on `/info`, `/size`, `/splits` or `/is-valid` to limit preparation
+state reads to that configuration. `/is-valid` also accepts `split`.
 
 ### Check the private dataset flow locally
 
@@ -165,13 +173,14 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked stock_dataset_pu
 The loopback test pushes a private dataset, inspects both splits in
 Chromium, downloads and revokes a JSONL export, and streams the exact
 commit back through Python. A second private repository exercises a
-conversation timeline, an on-demand image preview, a branch edit, a pull
-request preview and a release tag. The test checks that editing a label
+conversation timeline, image gallery, zoom, an inline preview, a branch
+edit, a pull request preview and a release tag. The test checks that editing a label
 preserves the image path, conversation and 64-bit identifier.
 A third repository checks all eleven Viewer routes, anonymous download
 denial and named class labels across two compressed CSV files.
 Chromium compares the train and test row counts on the pushed dataset.
-It finds the typed dataset by language, checks its pinned field links
+It combines language, license and format filters, reloads the list view,
+checks the typed dataset’s pinned field links
 and filters rows by class name. It compares the original mapping with a branch
 whose class IDs are reversed. It also checks a large ID in a filtered row
 and in the row inspector. The SQL sum must match the values read from

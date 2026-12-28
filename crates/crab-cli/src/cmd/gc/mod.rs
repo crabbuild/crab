@@ -157,6 +157,7 @@ pub struct GcOutcome {
     pub packs_deleted: u64,
     pub derived_index_objects_deleted: u64,
     pub table_objects_deleted: u64,
+    pub iceberg: Option<IcebergBytes>,
     pub xorbs_deleted: u64,
     pub shards_deleted: u64,
     pub bytes_reclaimed: u64,
@@ -230,6 +231,7 @@ impl GcOutcome {
             packs_deleted: self.packs_deleted,
             derived_index_objects_deleted: self.derived_index_objects_deleted,
             table_objects_deleted: self.table_objects_deleted,
+            iceberg: self.iceberg,
             xorbs_deleted: self.xorbs_deleted,
             shards_deleted: self.shards_deleted,
             file_index_entries_deleted: 0,
@@ -259,6 +261,27 @@ pub struct ListOutcome {
     pub failed_prefixes: Vec<String>,
 }
 
+/// Managed Iceberg bytes by first protection or eligibility reason before sweeping.
+#[derive(Debug, Clone, Copy, Default, Serialize, schemars::JsonSchema)]
+pub struct IcebergBytes {
+    /// Table and private upload objects still inside the grace period.
+    pub recent: u64,
+    /// Older table objects protected by a recent write marker.
+    pub active_writer: u64,
+    /// Older objects without a canonical table ID or participating writer marker.
+    pub unmarked: u64,
+    /// Older inactive objects reachable from Git or restore history.
+    pub history: u64,
+    /// Older inactive objects outside captured history, before final sweep checks.
+    pub orphan: u64,
+    /// Aged private uploads and shuffle objects, before final sweep checks.
+    pub aged_staging: u64,
+    /// Subset of orphan and aged staging bytes deferred by live reader claims.
+    pub reader_deferred: u64,
+    /// Subset eligible after all planning filters, before delete-time revalidation.
+    pub eligible: u64,
+}
+
 /// Terminal result payload for `--json` / `--jsonl` structured output.
 ///
 /// Capsule source-byte classes describe pre-sweep storage: complete run and
@@ -273,6 +296,9 @@ pub struct GcSummary {
     pub derived_index_objects_deleted: u64,
     /// Number of unreachable managed Iceberg objects deleted or planned.
     pub table_objects_deleted: u64,
+    /// Pre-sweep inventory for repositories with a bound Iceberg storage identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iceberg: Option<IcebergBytes>,
     /// Number of xorb objects deleted.
     pub xorbs_deleted: u64,
     /// Number of shard objects deleted.
@@ -3114,8 +3140,8 @@ async fn run_capsule_gc(
         Some(crate::maintenance::GcSweepLease::acquire(store, router.repo_prefix(), cancel).await?)
     };
     let operation = async {
-        let retirement_time = match &sweep_lease {
-            Some(lease) => Some(lease.read_retention_time().await?),
+        let admission = match &sweep_lease {
+            Some(lease) => Some((lease.fence(), lease.read_retention_time().await?)),
             None => None,
         };
         let base = crab_write::capsule_protocol::open_root(&layout).await?;
@@ -3153,13 +3179,17 @@ async fn run_capsule_gc(
             )
             .await?;
             let snapshot = view.git_snapshot()?;
-            let table_time = retirement_time
-                .and_then(|time| u64::try_from(time).ok())
-                .and_then(|seconds| {
-                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
-                })
-                .unwrap_or(snapshot_at);
-            let table_objects =
+            // Only a dry run can estimate age with the local clock.
+            let table_time = match admission {
+                Some((_, time)) => u64::try_from(time)
+                    .ok()
+                    .and_then(|seconds| {
+                        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+                    })
+                    .ok_or_else(|| CrabError::Internal("Invalid GC provider time".into()))?,
+                None => snapshot_at,
+            };
+            let inventory =
                 iceberg::candidates(&layout, &view, table_time, grace_period, cancel).await?;
             if let Some(lease) = &sweep_lease {
                 lease.read_retention_time().await?;
@@ -3175,8 +3205,8 @@ async fn run_capsule_gc(
                 snapshot_at,
                 grace_period,
                 started,
-                retirement_time,
-                table_objects,
+                admission,
+                inventory,
             )
             .await
         }
@@ -3217,9 +3247,10 @@ async fn sweep_capsule_objects(
     snapshot_at: SystemTime,
     grace_period: Duration,
     started: Instant,
-    retirement_time: Option<i64>,
-    table_objects: Vec<object_store::ObjectMeta>,
+    admission: Option<(&crab_coordination::GcFenceLease, i64)>,
+    inventory: iceberg::Inventory,
 ) -> Result<GcOutcome> {
+    let has_table_candidates = !inventory.objects.is_empty();
     let plan = repository_gc::plan(
         layout,
         repository_gc::Snapshot {
@@ -3229,16 +3260,32 @@ async fn sweep_capsule_objects(
             protected_keys: coordinator_protected_keys,
             snapshot_at,
             grace_period,
-            reader_retirement_time: retirement_time,
-            additional_objects: table_objects,
+            reader_retirement_time: admission.map(|(_, time)| time),
+            additional_objects: inventory.objects,
         },
         cancel,
     )
     .await?;
     let list_requests = plan.list_requests;
     let sources = plan.source_bytes;
+    let iceberg = inventory.bytes.map(|mut report| {
+        if plan.has_live_readers() {
+            report.reader_deferred = report.orphan.saturating_add(report.aged_staging);
+        } else if has_table_candidates {
+            report.eligible = plan.additional_bytes();
+        }
+        report
+    });
     let counts = if args.dry_run {
         plan.preview()
+    } else if has_table_candidates && plan.preview().additional_objects > 0 {
+        // The shared executor interleaves object kinds. Check ownership before
+        // every batch in a sweep that can delete managed table objects.
+        let (fence, _) = admission.ok_or_else(|| {
+            CrabError::Internal("Iceberg reclamation requires exclusive admission".into())
+        })?;
+        plan.reclaim_under(args.delete_concurrency, cancel, fence)
+            .await?
     } else {
         plan.reclaim(args.delete_concurrency, cancel).await?
     };
@@ -3246,6 +3293,7 @@ async fn sweep_capsule_objects(
         packs_deleted: counts.repository_objects,
         derived_index_objects_deleted: counts.derived_objects,
         table_objects_deleted: counts.additional_objects,
+        iceberg,
         bytes_reclaimed: counts.bytes,
         active_pack_bytes: sources.active,
         retained_history_pack_bytes: sources.retained_history,

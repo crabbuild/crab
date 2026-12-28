@@ -19,8 +19,8 @@ use object_store::{ObjectMeta, path::Path as ObjectPath};
 use s3s::{
     S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
     dto::{
-        ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput, Object,
-        ObjectStorageClass, PutObjectInput, PutObjectOutput, StreamingBlob, Timestamp,
+        ETag, GetObjectInput, GetObjectOutput, HeadObjectInput, HeadObjectOutput,
+        ListObjectsV2Input, PutObjectInput, PutObjectOutput, StreamingBlob, Timestamp,
     },
     s3_error,
 };
@@ -42,9 +42,7 @@ use crate::{
 
 /// A conditional S3 copy uses one UploadPartCopy, which is limited to 5 GiB.
 pub(super) const MAX_FILE_BYTES: u64 = super::content::MAX_PUT_BYTES;
-const MAX_KEY_BYTES: usize = 1024;
-/// The most files one listing reads before it asks for a narrower prefix.
-const MAX_LISTED: usize = 10_000;
+pub(super) const MAX_KEY_BYTES: usize = 1024;
 
 /// The repository `bucket` stores tables for, when it is a table bucket.
 pub(super) fn repository(bucket: &str) -> Option<Uuid> {
@@ -54,7 +52,7 @@ pub(super) fn repository(bucket: &str) -> Option<Uuid> {
 /// Whether `key` names a file below a table, `<table uuid>/<path>`, as the
 /// catalog's table locations do. Empty and dot segments are refused because
 /// object storage would fold them into another key.
-fn table_file(key: &str) -> bool {
+pub(super) fn table_file(key: &str) -> bool {
     let Some((table, path)) = key.split_once('/') else {
         return false;
     };
@@ -66,23 +64,8 @@ fn table_file(key: &str) -> bool {
             .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
-/// The key a listed object has below the table storage root.
-fn listed_key(root: &ObjectPath, location: &ObjectPath) -> Option<String> {
-    // Object storage encodes some characters of each segment; keys report
-    // the characters their writer sent.
-    let segments = location
-        .prefix_match(root)?
-        .map(|segment| {
-            urlencoding::decode(segment.as_ref())
-                .ok()
-                .map(std::borrow::Cow::into_owned)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    (!segments.is_empty()).then(|| segments.join("/"))
-}
-
 /// A stored file's ETag and modification time, as S3 reports them.
-fn attributes(meta: &ObjectMeta) -> S3Result<(String, Timestamp)> {
+pub(super) fn attributes(meta: &ObjectMeta) -> S3Result<(String, Timestamp)> {
     let etag = match &meta.e_tag {
         Some(etag) => etag.trim_matches('"').to_owned(),
         None => format!(
@@ -220,6 +203,94 @@ async fn store_once(
     Ok(etag)
 }
 
+async fn locate(
+    store: &crab_storage::Store,
+    path: &ObjectPath,
+    conditions: [Option<&s3s::dto::ETagCondition>; 2],
+    dates: [Option<&Timestamp>; 2],
+) -> S3Result<(ObjectMeta, String, Timestamp)> {
+    let meta = store.head(path).await.map_err(storage_error)?;
+    let (etag, modified) = attributes(&meta)?;
+    let [if_match, if_none_match] = conditions;
+    let [if_modified_since, if_unmodified_since] = dates;
+    protocol::evaluate_conditions(
+        if_match,
+        if_none_match,
+        if_modified_since,
+        if_unmodified_since,
+        &etag,
+        &modified,
+        ConditionContext::Read,
+    )?;
+    Ok((meta, etag, modified))
+}
+
+async fn open_get(
+    store: &crab_storage::Store,
+    path: &ObjectPath,
+    input: GetObjectInput,
+    read: tokio::sync::OwnedSemaphorePermit,
+) -> S3Result<S3Response<GetObjectOutput>> {
+    let (meta, etag, modified, range, stream) = if input.range.is_none()
+        && input.part_number.is_none()
+        && input.if_match.is_none()
+        && input.if_none_match.is_none()
+        && input.if_modified_since.is_none()
+        && input.if_unmodified_since.is_none()
+    {
+        // An unconditional full read can use the GET response directly,
+        // saving a provider HEAD and binding attributes to the same body.
+        let (meta, _, stream) = store.get_stream(path, None).await.map_err(storage_error)?;
+        let (etag, modified) = attributes(&meta)?;
+        (meta, etag, modified, None, stream)
+    } else {
+        let (meta, etag, modified) = locate(
+            store,
+            path,
+            [input.if_match.as_ref(), input.if_none_match.as_ref()],
+            [
+                input.if_modified_since.as_ref(),
+                input.if_unmodified_since.as_ref(),
+            ],
+        )
+        .await?;
+        let range = selection(input.range.as_ref(), input.part_number, meta.size)?;
+        let (actual, _, stream) = store
+            .get_stream(path, range.clone())
+            .await
+            .map_err(storage_error)?;
+        // Conditions and suffix ranges were resolved against HEAD. A
+        // collected and recreated key cannot supply that response's body.
+        if actual != meta {
+            return Err(s3_error!(
+                PreconditionFailed,
+                "Table object changed during read"
+            ));
+        }
+        (meta, etag, modified, range, stream)
+    };
+    // The transfer holds its read capacity until the body is sent.
+    let body = Body::from_stream(stream.map(move |chunk| {
+        let _read = &read;
+        chunk
+    }));
+    let length = range
+        .as_ref()
+        .map_or(meta.size, |range| range.end - range.start);
+    Ok(S3Response::new(GetObjectOutput {
+        body: Some(StreamingBlob::from(s3s::Body::http_body_unsync(body))),
+        accept_ranges: Some("bytes".to_owned()),
+        content_length: Some(i64::try_from(length).map_err(|_| s3_error!(InternalError))?),
+        content_range: range.as_ref().map(|range| content_range(range, meta.size)),
+        content_type: input
+            .response_content_type
+            .or_else(|| Some("application/octet-stream".to_owned())),
+        e_tag: Some(ETag::Strong(etag)),
+        last_modified: Some(modified),
+        ..Default::default()
+    }))
+}
+
 impl Tenants {
     /// Admits a table storage request with the principal's current grant. A
     /// repository it cannot read is a missing bucket.
@@ -251,35 +322,6 @@ impl Tenants {
         Ok(())
     }
 
-    /// The stored file a read names, and its attributes after the request's
-    /// conditions hold.
-    async fn table_located(
-        &self,
-        repository: &Repository,
-        key: &str,
-        conditions: [Option<&s3s::dto::ETagCondition>; 2],
-        dates: [Option<&Timestamp>; 2],
-    ) -> S3Result<(ObjectPath, ObjectMeta, String, Timestamp)> {
-        if !table_file(key) {
-            return Err(s3_error!(NoSuchKey));
-        }
-        let path = repository.layout.table_path(key);
-        let meta = repository.store.head(&path).await.map_err(storage_error)?;
-        let (etag, modified) = attributes(&meta)?;
-        let [if_match, if_none_match] = conditions;
-        let [if_modified_since, if_unmodified_since] = dates;
-        protocol::evaluate_conditions(
-            if_match,
-            if_none_match,
-            if_modified_since,
-            if_unmodified_since,
-            &etag,
-            &modified,
-            ConditionContext::Read,
-        )?;
-        Ok((path, meta, etag, modified))
-    }
-
     pub(super) async fn table_head(
         &self,
         req: S3Request<HeadObjectInput>,
@@ -289,17 +331,19 @@ impl Tenants {
         let (repository, _) = self.table_repository(&principal(&req)?, id).await?;
         let _read = self.table_read()?;
         let input = req.input;
-        let (_, meta, etag, modified) = self
-            .table_located(
-                &repository,
-                &input.key,
-                [input.if_match.as_ref(), input.if_none_match.as_ref()],
-                [
-                    input.if_modified_since.as_ref(),
-                    input.if_unmodified_since.as_ref(),
-                ],
-            )
-            .await?;
+        if !table_file(&input.key) {
+            return Err(s3_error!(NoSuchKey));
+        }
+        let (meta, etag, modified) = locate(
+            &repository.store,
+            &repository.layout.table_path(&input.key),
+            [input.if_match.as_ref(), input.if_none_match.as_ref()],
+            [
+                input.if_modified_since.as_ref(),
+                input.if_unmodified_since.as_ref(),
+            ],
+        )
+        .await?;
         let range = selection(input.range.as_ref(), input.part_number, meta.size)?;
         let length = range
             .as_ref()
@@ -325,44 +369,11 @@ impl Tenants {
         protocol::reject_get_extensions(&req.input)?;
         let (repository, _) = self.table_repository(&principal(&req)?, id).await?;
         let read = self.table_read()?;
-        let input = req.input;
-        let (path, meta, etag, modified) = self
-            .table_located(
-                &repository,
-                &input.key,
-                [input.if_match.as_ref(), input.if_none_match.as_ref()],
-                [
-                    input.if_modified_since.as_ref(),
-                    input.if_unmodified_since.as_ref(),
-                ],
-            )
-            .await?;
-        let range = selection(input.range.as_ref(), input.part_number, meta.size)?;
-        let (_, _, stream) = repository
-            .store
-            .get_stream(&path, range.clone())
-            .await
-            .map_err(storage_error)?;
-        // The transfer holds its read capacity until the body is sent.
-        let body = Body::from_stream(stream.map(move |chunk| {
-            let _read = &read;
-            chunk
-        }));
-        let length = range
-            .as_ref()
-            .map_or(meta.size, |range| range.end - range.start);
-        Ok(S3Response::new(GetObjectOutput {
-            body: Some(StreamingBlob::from(s3s::Body::http_body_unsync(body))),
-            accept_ranges: Some("bytes".to_owned()),
-            content_length: Some(i64::try_from(length).map_err(|_| s3_error!(InternalError))?),
-            content_range: range.as_ref().map(|range| content_range(range, meta.size)),
-            content_type: input
-                .response_content_type
-                .or_else(|| Some("application/octet-stream".to_owned())),
-            e_tag: Some(ETag::Strong(etag)),
-            last_modified: Some(modified),
-            ..Default::default()
-        }))
+        if !table_file(&req.input.key) {
+            return Err(s3_error!(NoSuchKey));
+        }
+        let path = repository.layout.table_path(&req.input.key);
+        open_get(&repository.store, &path, req.input, read).await
     }
 
     /// Admits a write of table file `key`, by a single request or a
@@ -451,86 +462,93 @@ impl Tenants {
         store_once(&self.server, repository, key, content, digests.blake3).await
     }
 
-    /// One page of table storage keys in key order. Object storage lists
-    /// whole folders, so this lists the folder the prefix ends in and keeps
-    /// the keys the prefix selects.
+    /// V1 exposes raw markers. V2 authenticates the last emitted key or
+    /// common prefix under this repository placement and listing scope.
     pub(super) async fn table_keys(
         &self,
         principal: &Principal,
         id: Uuid,
-        prefix: &str,
-        after: Option<&str>,
-        delimiter: bool,
+        input: &ListObjectsV2Input,
+        v2: bool,
         limit: usize,
     ) -> S3Result<Page> {
         let (repository, _) = self.table_repository(principal, id).await?;
+        let prefix = input.prefix.as_deref().unwrap_or("");
+        let delimiter = input.delimiter.as_deref() == Some("/");
+        let scope = format!(
+            "table-list-v2/{id}/{}/{}/{delimiter}/{prefix}",
+            repository.ownership_epoch,
+            repository.identity.placement_generation()
+        );
+        let key = blake3::keyed_hash(&self.server.cursor_key, scope.as_bytes());
         let _read = self.table_read()?;
-        let folder = prefix.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let listed = repository
-            .store
-            .list_prefix_bounded(&repository.layout.table_path(folder), MAX_LISTED)
+        // Cold listings can walk a whole folder. Reserve capacity for
+        // point reads even when many clients enumerate a large table.
+        let _scan = self.table_scans.try_acquire().map_err(|_| busy())?;
+        let page = self
+            .table_listings
+            .page(&repository.layout, input, v2, limit, key);
+        tokio::time::timeout(Duration::from_secs(120), page)
             .await
-            .map_err(storage_error)?
-            .ok_or_else(|| {
-                s3_error!(
-                    InvalidRequest,
-                    "This prefix holds more than 10000 table files; list a narrower prefix"
-                )
-            })?;
-        let root = repository.layout.table_path("");
-        let mut files: Vec<_> = listed
-            .into_iter()
-            .filter_map(|meta| Some((listed_key(&root, &meta.location)?, meta)))
-            .filter(|(key, _)| {
-                key.starts_with(prefix) && after.is_none_or(|after| key.as_str() > after)
-            })
-            .collect();
-        files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let mut page = Page::default();
-        for (key, meta) in files {
-            let folder = delimiter
-                .then(|| key[prefix.len()..].find('/'))
-                .flatten()
-                .map(|end| key[..=prefix.len() + end].to_owned());
-            // A folder lists once, and a continuation after it skips it.
-            if folder.as_ref().is_some_and(|folder| {
-                page.prefixes.last() == Some(folder)
-                    || after.is_some_and(|after| after.starts_with(folder.as_str()))
-            }) {
-                continue;
-            }
-            if page.contents.len() + page.prefixes.len() == limit {
-                page.truncated = true;
-                break;
-            }
-            match folder {
-                Some(folder) => {
-                    page.next = Some(folder.clone());
-                    page.prefixes.push(folder);
-                }
-                None => {
-                    let (etag, modified) = attributes(&meta)?;
-                    page.next = Some(key.clone());
-                    page.contents.push(Object {
-                        key: Some(key),
-                        e_tag: Some(ETag::Strong(etag)),
-                        last_modified: Some(modified),
-                        size: i64::try_from(meta.size).ok(),
-                        storage_class: Some(ObjectStorageClass::from_static(
-                            ObjectStorageClass::STANDARD,
-                        )),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        Ok(page)
+            .map_err(|_| busy())?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn table_reads_skip_head_only_for_unconditional_full_gets() {
+        use crab_storage::StorageReadKind::{Head, Stream};
+        use std::sync::Mutex;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
+        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_read_request_observer(Arc::new(move |kind| observed.lock().unwrap().push(kind)));
+        let path = ObjectPath::from("tables/example");
+        store
+            .put(&path, bytes::Bytes::from_static(b"abcdef"))
+            .await
+            .unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let request = || {
+            GetObjectInput::builder()
+                .bucket("test".into())
+                .key("example".into())
+                .build()
+                .unwrap()
+        };
+        for (range, expected, reads) in [
+            (None, &b"abcdef"[..], vec![Stream]),
+            (
+                Some(s3s::dto::Range::Suffix { length: 2 }),
+                &b"ef"[..],
+                vec![Head, Stream],
+            ),
+        ] {
+            let mut input = request();
+            input.range = range;
+            let permit = permits.clone().try_acquire_owned().unwrap();
+            let response = open_get(&store, &path, input, permit).await.unwrap();
+            assert_eq!(permits.available_permits(), 0);
+            let mut body = response.output.body.unwrap();
+            let mut actual = Vec::new();
+            while let Some(chunk) = body.next().await {
+                actual.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), reads);
+        }
+        let mut stale = request();
+        stale.if_match = Some(s3s::dto::ETagCondition::ETag(ETag::Strong("stale".into())));
+        let permit = permits.clone().try_acquire_owned().unwrap();
+        assert!(matches!(open_get(&store, &path, stale, permit).await,
+            Err(error) if error.code() == &S3ErrorCode::PreconditionFailed));
+        assert_eq!(*requests.lock().unwrap(), [Head]);
+        assert_eq!(permits.available_permits(), 1);
+    }
 
     #[test]
     fn keys_sit_below_a_table() {
@@ -555,19 +573,5 @@ mod tests {
         ] {
             assert!(!table_file(&key), "{key}");
         }
-    }
-
-    #[test]
-    fn listed_keys_report_the_characters_written() {
-        let root = ObjectPath::from("acme/data/tables");
-        let key = "0190f3c1-a2b3-7000-8000-00000000001a/data/name=a%2Fb~c/file.parquet";
-        let location = ObjectPath::from(format!("acme/data/tables/{key}"));
-        assert_ne!(location.as_ref(), format!("acme/data/tables/{key}"));
-        assert_eq!(listed_key(&root, &location).as_deref(), Some(key));
-        assert_eq!(listed_key(&root, &root), None);
-        assert_eq!(
-            listed_key(&root, &ObjectPath::from("acme/data/tablesx/file")),
-            None
-        );
     }
 }

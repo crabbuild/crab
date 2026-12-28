@@ -502,6 +502,51 @@ pub(super) async fn request_preparation(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn discovery_ranks_before_opening_manifests_and_continues_across_empty_pages() {
+    let h = Harness::new(false).await;
+    for i in 0..super::DISCOVERY_WINDOW {
+        h.add_repository(&format!("a-private-{i:02}")).await;
+    }
+    publish(&h, "private").await;
+    publish(&h, "a-private-15").await;
+    let alice = h.login().await;
+    let ranked = "/api/datasets?q=PRIVATE&sort=relevance";
+    let first = h.json(ranked, &alice).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["name"], "private");
+    let next = first["next"].as_str().unwrap();
+    let last = h.json(&format!("{ranked}&after={next}"), &alice).await;
+    assert_eq!(last["items"][0]["name"], "a-private-15");
+    assert!(last["next"].is_null());
+    let updated = "/api/datasets?sort=updated&tag=format:csv";
+    let empty = h.json(updated, &alice).await;
+    assert_eq!(empty["items"], json!([]));
+    let next = empty["next"].as_str().unwrap();
+    let last = h.json(&format!("{updated}&after={next}"), &alice).await;
+    assert!(last["next"].is_null());
+    assert_eq!(last["items"], json!([]));
+    for params in [
+        "tag=format:csv&".repeat(17),
+        "sort=unknown".into(),
+        "q=test&q=other".into(),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}/api/datasets?{params}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{params}"
+        );
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
     let h = Harness::new(false).await;
     h.add_repository("library").await;
@@ -536,9 +581,26 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
         filtered["facets"],
         json!(["format:parquet", "modality:tabular"])
     );
+    let combined = h
+        .json(
+            "/api/datasets?tag=format:csv&tag=format:parquet&tag=modality:tabular&sort=relevance",
+            &alice,
+        )
+        .await;
+    assert_eq!(combined["items"], catalog["items"]);
+    assert_eq!(combined["counts"]["format:parquet"], 2);
+    let excluded = h
+        .json("/api/datasets?tag=format:csv&tag=modality:tabular", &alice)
+        .await;
+    assert_eq!(excluded["items"], json!([]));
+    assert_eq!(
+        excluded["counts"],
+        json!({"format:parquet":2,"modality:tabular":0})
+    );
     let anonymous = h.json("/api/datasets", "").await;
     assert_eq!(anonymous["items"], json!([]));
     assert_eq!(anonymous["facets"], json!([]));
+    assert_eq!(anonymous["counts"], json!({}));
 
     let root = "/api/repos/team/private/datasets";
     let train = format!("rev={commit}&config=default&split=train");
@@ -2568,7 +2630,7 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
         .repositories
         .get(&("team".into(), "private".into()))
         .unwrap();
-    let card = b"---\nconfigs:\n- config_name: typed\n  data_files: typed.jsonl\n  features:\n  - name: id\n    dtype: int32\n  - name: label\n    dtype: string\n- config_name: tuned\n  data_files: tuned.csv\n  num_proc: 4\n---\n";
+    let card = b"---\nconfigs:\n- config_name: typed\n  data_files: typed.jsonl\n  features:\n  - name: id\n    dtype: int32\n  - name: label\n    dtype: string\n- config_name: tuned\n  data_files: tuned.csv\n  num_proc: 4\n- config_name: native\n  data_files: native.parquet\n  features:\n  - name: id\n    dtype: int32\n---\n";
     let history = git::history_with_entries(&[
         ("README.md", 0o100644, card),
         (
@@ -2577,6 +2639,7 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
             b"{\"id\":1,\"label\":\"a\"}\n{\"id\":2,\"label\":\"b\"}\n",
         ),
         ("tuned.csv", 0o100644, b"id,label\n1,a\n"),
+        ("native.parquet", 0o100644, &parquet(&[(1, "one")])),
     ]);
     let commit = publish_history(
         &repo.layout,
@@ -2592,6 +2655,16 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
         .await;
     assert_eq!(splits["splits"][1]["config"], "tuned");
     assert_eq!(splits["splits"][1]["viewer"], false);
+    assert_eq!(splits["splits"][2]["viewer"], false);
+    let native = format!("rev={commit}&config=native&split=train");
+    let response = request_preparation(&h, root, &native, &cookie).await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        response.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`features`")
+    );
     let tuned = format!("rev={commit}&config=tuned&split=train");
     let rejected = request_preparation(&h, root, &tuned, &cookie).await;
     assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);

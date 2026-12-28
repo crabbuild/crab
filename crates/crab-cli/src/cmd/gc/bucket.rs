@@ -111,6 +111,7 @@ impl BucketGcOutcome {
             packs_deleted: 0,
             derived_index_objects_deleted: self.derived_index_objects_deleted,
             table_objects_deleted: 0,
+            iceberg: None,
             xorbs_deleted: self.xorbs_deleted,
             shards_deleted: self.shards_deleted,
             file_index_entries_deleted: self.file_index_deleted,

@@ -211,9 +211,9 @@ jobs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
     # A cold single-job contract build takes up to 40 minutes. Reserve the
-    # remaining time for recovery, Iceberg, Hub and restart proofs.
+    # remaining time for recovery, Hub and restart proofs.
     timeout-minutes: ${{ inputs.hub_large && 170 || 140 }}
-    env:
+    env: &rustfs-env
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
@@ -243,7 +243,8 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set up repository frontend toolchain
+      - &frontend-toolchain
+        name: Set up repository frontend toolchain
         uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -283,7 +284,8 @@ jobs:
           pointer_proof::tests::verifies_multi_gib_deduplicated_file_without_materializing_it
           -- --exact --ignored
 
-      - name: Start isolated RustFS
+      - &start-rustfs
+        name: Start isolated RustFS
         run: |
           set -euo pipefail
           data_root="${RUNNER_TEMP}/cell-runtime-rustfs"
@@ -388,6 +390,13 @@ jobs:
           cargo build -p crab-server --locked --bin crab-server
           # Exercise the same binary as both SQL child and HTTP server.
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
+            iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+            iceberg::tests::preview::query::arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
+            iceberg::tests::preview::query::sql_alarm_reopens_the_accepted_commit_after_coordinator_loss \
+            iceberg::tests::preview::query::background_retries_keep_one_private_result_and_recheck_access \
+            iceberg::tests::preview::query::rejected_average_exposes_only_the_reason_and_the_next_query_reads_live_rows \
+            iceberg::tests::preview::query::two_replicas_reduce_once_after_losing_a_completed_task \
+            iceberg::tests::preview::query::three_replicas_exchange_rows_and_resume_a_stopped_coordinator \
             server::peer_e2e_tests::datasets::three_replicas_prepare_and_scan_an_entire_split; do
             run_test env CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server" \
               cargo test -p crab-server --locked --lib "$test" -- --ignored --exact --nocapture
@@ -415,74 +424,11 @@ jobs:
               "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
           done
 
-      - name: Set up qualification Python
+      - &qualification-python
+        name: Set up qualification Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Set up Spark Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Qualify Iceberg engines, owner recovery, and PR promotion
-        env:
-          CRAB_ICEBERG_TRINO_IMAGE: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
-        run: |
-          set -euo pipefail
-          fixture="${RUNNER_TEMP}/iceberg-qualification"
-          mkdir -p "$fixture/jars" "$fixture/duckdb"
-          python3 -m venv "$fixture/python"
-          "$fixture/python/bin/pip" install --no-cache-dir \
-            'pyiceberg[pyarrow,rest-sigv4]==0.12.0' pyarrow==26.0.1 \
-            pyspark==4.0.3 duckdb==1.5.4 boto3==1.44.23 trino==0.340.0
-          for artifact in iceberg-spark-runtime-4.0_2.13 iceberg-aws-bundle; do
-            curl -fSsL --retry 3 \
-              "https://repo.maven.apache.org/maven2/org/apache/iceberg/$artifact/1.11.0/$artifact-1.11.0.jar" \
-              -o "$fixture/jars/$artifact.jar"
-          done
-          export CRAB_ICEBERG_PYTHON="$fixture/python/bin/python"
-          export CRAB_ICEBERG_JARS="$fixture/jars/iceberg-spark-runtime-4.0_2.13.jar,$fixture/jars/iceberg-aws-bundle.jar"
-          export CRAB_ICEBERG_DUCKDB_EXTENSIONS="$fixture/duckdb"
-          platform=$("$CRAB_ICEBERG_PYTHON" -c 'import duckdb; print(duckdb.sql("PRAGMA platform").fetchone()[0])')
-          for extension in httpfs aws iceberg; do
-            curl -fSsL --retry 3 "https://extensions.duckdb.org/v1.5.4/$platform/$extension.duckdb_extension.gz" |
-              gzip -dc > "$fixture/duckdb/$extension.duckdb_extension"
-          done
-          export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
-          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
-          export AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false
-          evidence="${RUNNER_TEMP}/crab-iceberg.log"
-          cargo test -p crab-server --locked --lib \
-            server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate \
-            -- --ignored --exact --nocapture 2>&1 | tee "$evidence"
-          grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$evidence"
-          cargo test -p crab-server --locked --lib \
-            server::peer_e2e_tests::iceberg::rustfs_iceberg_query_coordinator_loss \
-            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          cargo test -p crab-server --locked --lib \
-            server::peer_e2e_tests::iceberg::rustfs_iceberg_mixed_compaction_failover \
-            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          cargo test -p crab-server --locked --lib \
-            iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access \
-            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          cargo test -p crab-server --locked --lib \
-            iceberg::tests::preview::rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows \
-            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          cargo test -p crab-cli --locked --lib \
-            cmd::gc::captured_index_tests::iceberg_tables::rustfs_repository_sweep_preserves_tagged_rows \
-            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          # Keep mutable null versions in the ordinary recovery bucket.
-          versioned_bucket="crab-iceberg-versions"
-          aws --endpoint-url "$CRAB_HTTP_CELL_TEST_ENDPOINT" \
-            s3api create-bucket --bucket "$versioned_bucket"
-          aws --endpoint-url "$CRAB_HTTP_CELL_TEST_ENDPOINT" \
-            s3api put-bucket-versioning --bucket "$versioned_bucket" --versioning-configuration Status=Enabled
-          CRAB_HTTP_CELL_TEST_BUCKET="$versioned_bucket" cargo test -p crab-server --locked --lib \
-            iceberg::tests::preview::index::versioned_rustfs_rechecks_both_objects_before_reusing_a_projection \
-            -- --ignored --exact --nocapture 2>&1 | tee -a "$evidence"
-          test "$(grep -Ec '^test result: ok[.] 1 passed; 0 failed;' "$evidence")" -eq 7
 
       - name: Verify pinned Hugging Face clients through two replicas and TLS
         env:
@@ -613,7 +559,8 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/cutover.log" | tee -a "$evidence"
           grep -q 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/cutover.log"
 
-      - name: Retain RustFS storage timing
+      - &storage-timing
+        name: Retain RustFS storage timing
         if: always()
         run: |
           set -euo pipefail
@@ -647,8 +594,139 @@ jobs:
             ${{ runner.temp }}/crab-cellar-process-proof/**/receipt.json
             ${{ runner.temp }}/crab-huggingface-*.log
             ${{ runner.temp }}/crab-rustfs-storage-timing.jsonl
-            ${{ runner.temp }}/crab-iceberg.log
             ${{ runner.temp }}/crab-registry.log
+          if-no-files-found: warn
+
+  iceberg-rustfs:
+    name: Iceberg REST, engines and recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: *rustfs-env
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - *frontend-toolchain
+      - name: Build embedded repository frontend
+        run: |
+          npm ci --prefix packages/ui
+          npm run build --prefix packages/ui
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: iceberg-rustfs
+          workspaces: ". -> ../crab-architecture-target"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
+      - name: Build native server and SQL worker
+        run: cargo build -p crab-server --locked --bin crab-server --jobs 1
+      - *start-rustfs
+      - *qualification-python
+      - name: Set up Spark Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare pinned Iceberg clients and REST contract
+        env:
+          CRAB_ICEBERG_TRINO_IMAGE: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
+        run: |
+          set -euo pipefail
+          fixture="${RUNNER_TEMP}/iceberg-qualification"
+          mkdir -p "$fixture/jars" "$fixture/duckdb"
+          python3 -m venv "$fixture/python"
+          "$fixture/python/bin/pip" install --no-cache-dir \
+            'pyiceberg[pyarrow,rest-sigv4]==0.12.0' pyarrow==26.0.1 \
+            pyspark==4.0.3 duckdb==1.5.4 boto3==1.44.23 trino==0.340.0 PyYAML==6.0.3
+          for artifact in iceberg-spark-runtime-4.0_2.13 iceberg-aws-bundle; do
+            curl -fSsL --retry 3 \
+              "https://repo.maven.apache.org/maven2/org/apache/iceberg/$artifact/1.11.0/$artifact-1.11.0.jar" \
+              -o "$fixture/jars/$artifact.jar"
+          done
+          # Keep the JUnit runner and reference tests off Spark's classpath.
+          export CRAB_ICEBERG_RCK="$fixture/rck"
+          mkdir -p "$CRAB_ICEBERG_RCK"
+          ln "$fixture"/jars/*.jar "$CRAB_ICEBERG_RCK/"
+          for artifact in \
+            org/apache/iceberg/iceberg-open-api/1.11.0/iceberg-open-api-1.11.0-{tests,test-fixtures} \
+            org/apache/iceberg/iceberg-{api/1.11.0/iceberg-api,core/1.11.0/iceberg-core}-1.11.0-tests \
+            org/apache/hadoop/hadoop-client-api/3.4.2/hadoop-client-api-3.4.2 \
+            org/apache/hadoop/hadoop-client-runtime/3.4.2/hadoop-client-runtime-3.4.2 \
+            org/junit/platform/junit-platform-console-standalone/1.12.2/junit-platform-console-standalone-1.12.2 \
+            org/assertj/assertj-core/3.27.7/assertj-core-3.27.7 \
+            org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17 \
+            commons-io/commons-io/2.21.0/commons-io-2.21.0 \
+            net/bytebuddy/byte-buddy/1.18.2/byte-buddy-1.18.2; do
+            curl -fSsL --retry 3 "https://repo.maven.apache.org/maven2/$artifact.jar" \
+              -o "$CRAB_ICEBERG_RCK/${artifact##*/}.jar"
+          done
+          export CRAB_ICEBERG_PYTHON="$fixture/python/bin/python"
+          export CRAB_ICEBERG_JARS="$fixture/jars/iceberg-spark-runtime-4.0_2.13.jar,$fixture/jars/iceberg-aws-bundle.jar"
+          export CRAB_ICEBERG_DUCKDB_EXTENSIONS="$fixture/duckdb"
+          platform=$("$CRAB_ICEBERG_PYTHON" -c 'import duckdb; print(duckdb.sql("PRAGMA platform").fetchone()[0])')
+          for extension in httpfs aws iceberg; do
+            curl -fSsL --retry 3 "https://extensions.duckdb.org/v1.5.4/$platform/$extension.duckdb_extension.gz" |
+              gzip -dc > "$fixture/duckdb/$extension.duckdb_extension"
+          done
+          curl -fSsL --retry 3 \
+            https://raw.githubusercontent.com/apache/iceberg/apache-iceberg-1.11.0/open-api/rest-catalog-open-api.yaml \
+            -o "$fixture/openapi.yaml"
+          export CRAB_ICEBERG_OPENAPI="$fixture/openapi.yaml"
+          export CRAB_HTTP_CELL_TEST_BINARY="$CARGO_TARGET_DIR/debug/crab-server"
+          export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"
+          export AWS_ALLOW_HTTP=true AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false
+          for var in CRAB_ICEBERG_RCK CRAB_ICEBERG_OPENAPI CRAB_ICEBERG_PYTHON CRAB_ICEBERG_JARS CRAB_ICEBERG_DUCKDB_EXTENSIONS \
+            CRAB_ICEBERG_TRINO_IMAGE CRAB_HTTP_CELL_TEST_BINARY AWS_ENDPOINT_URL_S3 AWS_ALLOW_HTTP AWS_VIRTUAL_HOSTED_STYLE_REQUEST; do
+            echo "$var=${!var}" >> "$GITHUB_ENV"
+          done
+          aws --endpoint-url "$AWS_ENDPOINT_URL_S3" s3api create-bucket --bucket crab-iceberg-versions
+          aws --endpoint-url "$AWS_ENDPOINT_URL_S3" s3api put-bucket-versioning \
+            --bucket crab-iceberg-versions --versioning-configuration Status=Enabled
+
+      - name: Verify Iceberg cases independently
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          set -euo pipefail
+          # A moved --exact filter succeeds with zero tests. Check each result
+          # and keep collecting evidence if another engine or scenario fails.
+          failed=0
+          run_case() {
+            local crate=$1 test=$2 log="$RUNNER_TEMP/crab-iceberg-${2##*::}.log"
+            if cargo test -p "$crate" --locked --lib "$test" -- --ignored --exact --nocapture 2>&1 | tee "$log" &&
+                grep -Eq '^test result: ok[.] 1 passed; 0 failed;' "$log"; then
+              echo "- PASS $test" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- FAIL $test" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          }
+          run_case crab-server iceberg::tests::preview::index::v2_reference_limit_applies_across_manifests_with_or_without_cached_reads
+          run_case crab-server iceberg::tests::preview::index::large_v2_history_requires_every_page_and_a_fresh_inventory
+          CRAB_HTTP_CELL_TEST_BUCKET=crab-iceberg-versions run_case crab-server \
+            server::peer_e2e_tests::iceberg::rustfs_iceberg_catalog_contract
+          CRAB_HTTP_CELL_TEST_BUCKET=crab-iceberg-versions run_case crab-server \
+            server::peer_e2e_tests::iceberg::rustfs_iceberg_apache_compatibility
+          run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_transaction_recovery
+          run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate
+          run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_mixed_compaction_failover
+          run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_query_coordinator_loss
+          run_case crab-server iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access
+          run_case crab-server iceberg::tests::preview::rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows
+          run_case crab-cli cmd::gc::captured_index_tests::iceberg_tables::rustfs_repository_sweep_preserves_tagged_rows
+          CRAB_HTTP_CELL_TEST_BUCKET=crab-iceberg-versions run_case crab-server \
+            iceberg::tests::preview::index::versioned_rustfs_rechecks_both_objects_before_reusing_a_projection
+          CRAB_HTTP_CELL_TEST_BUCKET=crab-iceberg-versions run_case crab-server \
+            iceberg::tests::preview::index::versioned_rustfs_rebuilds_incomplete_v2_history
+          exit "$failed"
+
+      - *storage-timing
+      - name: Retain Iceberg evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iceberg-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/crab-iceberg-*.log
+            ${{ runner.temp }}/crab-rustfs-storage-timing.jsonl
           if-no-files-found: warn
 
   binary-contracts:

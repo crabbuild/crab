@@ -20,7 +20,8 @@ use super::super::{
 use crate::repository::Repository;
 
 // Keep the job's bounded in-memory rewrite independent of the gateway's
-// multipart limit. A run handles at most one group across the repository.
+// multipart limit. Only one group's payloads are resident at a time.
+const MAX_GROUPS: usize = 4;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
 const MAX_FILES: usize = 128;
@@ -208,33 +209,53 @@ fn projection(
     Ok(supported.then_some(files))
 }
 
+#[derive(Default)]
 struct Plan {
-    selected: Vec<File>,
+    groups: Vec<Vec<File>>,
     retained: Vec<File>,
 }
 
+impl Plan {
+    fn has_backlog(&self) -> bool {
+        // Only a full set of successful groups leaves the untouched
+        // remainder in size order. Never retry incompatible groups in a loop.
+        self.groups.len() == MAX_GROUPS
+            && matches!(self.retained.as_slice(), [a, b, ..] if a.size.saturating_add(b.size) <= MAX_BYTES as i64)
+    }
+
+    fn input_count(&self) -> usize {
+        self.groups.iter().map(Vec::len).sum()
+    }
+}
+
 fn select(files: BTreeMap<String, File>) -> Option<Plan> {
-    let mut selected: Vec<_> = files.into_values().collect();
-    // Prefer the smallest files, breaking ties by path. Carry the rest as
-    // existing entries, preserving the original snapshot and both sequences.
-    selected.sort_by_key(|file| file.size);
-    let mut bytes = 0u64;
-    let count = selected
-        .iter()
-        .take(MAX_FILES)
-        .take_while(|file| {
-            bytes = bytes.saturating_add(file.size as u64);
-            bytes <= MAX_BYTES
-        })
-        .count();
-    if count < 2 {
+    let mut remaining: Vec<_> = files.into_values().collect();
+    // Stable ties preserve path order. Once the two smallest files no
+    // longer fit together, no other pair can fit either.
+    remaining.sort_by_key(|file| file.size);
+    let mut groups = Vec::new();
+    while groups.len() < MAX_GROUPS {
+        let mut bytes = 0u64;
+        let count = remaining
+            .iter()
+            .take(MAX_FILES)
+            .take_while(|file| {
+                bytes = bytes.saturating_add(file.size as u64);
+                bytes <= MAX_BYTES
+            })
+            .count();
+        if count < 2 {
+            break;
+        }
+        groups.push(remaining.drain(..count).collect());
+    }
+    if groups.is_empty() || remaining.iter().any(|file| file.snapshot.is_none()) {
         return None;
     }
-    let retained = selected.split_off(count);
-    if retained.iter().any(|file| file.snapshot.is_none()) {
-        return None;
-    }
-    Some(Plan { selected, retained })
+    Some(Plan {
+        groups,
+        retained: remaining,
+    })
 }
 
 async fn plan(
@@ -300,7 +321,18 @@ fn invalid(error: impl std::fmt::Display) -> CatalogError {
     CatalogError::BadRequest(format!("Iceberg compaction: {error}"))
 }
 
-fn pack(inputs: Vec<(Bytes, i64)>) -> Result<Option<Vec<u8>>, CatalogError> {
+struct Replacement {
+    relative: String,
+    bytes: Vec<u8>,
+    rows: i64,
+}
+
+fn pack(inputs: Vec<(String, Bytes, i64)>) -> Result<Option<Replacement>, CatalogError> {
+    // Include the ordered inputs so identical rows in distinct groups keep
+    // distinct paths while a retry can reuse an already staged replacement.
+    let mut digest = blake3::Hasher::new();
+    digest.update(&(inputs.len() as u64).to_be_bytes());
+    let mut rows = 0i64;
     let properties = |metadata: &parquet::file::metadata::FileMetaData| {
         Arc::new(
             WriterProperties::builder()
@@ -310,7 +342,9 @@ fn pack(inputs: Vec<(Bytes, i64)>) -> Result<Option<Vec<u8>>, CatalogError> {
     };
     let mut writer = None::<SerializedFileWriter<Vec<u8>>>;
     let mut first = None::<parquet::file::metadata::ParquetMetaData>;
-    for (bytes, expected_rows) in inputs {
+    for (path, bytes, expected_rows) in inputs {
+        digest.update(&(path.len() as u64).to_be_bytes());
+        digest.update(path.as_bytes());
         let metadata = ParquetMetaDataReader::new()
             .parse_and_finish(&bytes)
             .map_err(invalid)?;
@@ -318,6 +352,9 @@ fn pack(inputs: Vec<(Bytes, i64)>) -> Result<Option<Vec<u8>>, CatalogError> {
         if file.num_rows() != expected_rows {
             return Err(invalid("Parquet row count differs from the manifest"));
         }
+        rows = rows
+            .checked_add(expected_rows)
+            .ok_or_else(|| invalid("Row count overflow"))?;
         let schema = file.schema_descr().root_schema_ptr();
         let writer = match (&mut writer, &first) {
             (Some(writer), Some(first)) => {
@@ -361,7 +398,17 @@ fn pack(inputs: Vec<(Bytes, i64)>) -> Result<Option<Vec<u8>>, CatalogError> {
         }
     }
     let writer = writer.ok_or_else(|| invalid("No Parquet input files"))?;
-    Ok(Some(writer.into_inner().map_err(invalid)?))
+    let bytes = writer.into_inner().map_err(invalid)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Ok(None);
+    }
+    digest.update(&bytes);
+    let relative = format!("data/compact-{}.parquet", digest.finalize());
+    Ok(Some(Replacement {
+        relative,
+        bytes,
+        rows,
+    }))
 }
 
 fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -425,24 +472,23 @@ async fn store(
 }
 
 fn manifest(
-    table: &TableMetadata,
+    spec: i32,
     schema: &serde_json::Value,
     snapshot: i64,
     plan: &Plan,
-    output: &File,
+    outputs: &[File],
 ) -> ParseResult<Vec<u8>> {
     let avro = Schema::parse_str(MANIFEST)?;
     let mut writer = Writer::new(&avro, Vec::new());
     writer.add_user_metadata("schema".into(), serde_json::to_vec(schema)?)?;
     writer.add_user_metadata("partition-spec".into(), b"[]")?;
-    writer.add_user_metadata(
-        "partition-spec-id".into(),
-        table.default_spec_id.to_string(),
-    )?;
+    writer.add_user_metadata("partition-spec-id".into(), spec.to_string())?;
     writer.add_user_metadata("format-version".into(), b"2")?;
     writer.add_user_metadata("content".into(), b"data")?;
-    writer.append(entry(output, snapshot, 1))?;
-    for file in &plan.selected {
+    for output in outputs {
+        writer.append(entry(output, snapshot, 1))?;
+    }
+    for file in plan.groups.iter().flatten() {
         writer.append(entry(file, snapshot, 2))?;
     }
     for file in &plan.retained {
@@ -488,15 +534,12 @@ fn list(
         ("sequence_number", Value::Long(sequence)),
         ("min_sequence_number", Value::Long(min_sequence)),
         ("added_snapshot_id", Value::Long(snapshot)),
-        ("added_files_count", Value::Int(1)),
+        ("added_files_count", Value::Int(plan.groups.len() as i32)),
         (
             "existing_files_count",
             Value::Int(plan.retained.len() as i32),
         ),
-        (
-            "deleted_files_count",
-            Value::Int(plan.selected.len() as i32),
-        ),
+        ("deleted_files_count", Value::Int(plan.input_count() as i32)),
         ("added_rows_count", Value::Long(rows)),
         ("existing_rows_count", Value::Long(existing_rows)),
         ("deleted_rows_count", Value::Long(rows)),
@@ -504,12 +547,41 @@ fn list(
     Ok(writer.into_inner()?)
 }
 
+async fn rewrite_group(
+    repository: &Repository,
+    table: &TableMetadata,
+    files: &[File],
+) -> Result<Option<Replacement>, CatalogError> {
+    let mut inputs = Vec::with_capacity(files.len());
+    for file in files {
+        let content = dependencies::read(
+            repository.id,
+            &repository.layout,
+            &table.location,
+            &file.path,
+            Some(file.size as u64),
+            file.size as u64,
+        )
+        .await?;
+        inputs.push((file.path.clone(), content, file.rows));
+    }
+    tokio::task::spawn_blocking(move || pack(inputs))
+        .await
+        .map_err(|error| CatalogError::Internal(error.to_string()))?
+}
+
+pub(in crate::iceberg) struct Rewrite {
+    pub updates: Vec<Update>,
+    pub inputs: u64,
+    pub backlog: bool,
+}
+
 pub(in crate::iceberg) async fn updates(
     index: &Index,
     repository: &Repository,
     table: &TableMetadata,
     now: i64,
-) -> Result<Option<(Vec<Update>, u64)>, CatalogError> {
+) -> Result<Option<Rewrite>, CatalogError> {
     if table.format_version != 2
         || table.default_sort_order_id != 0
         || !table.partition_specs.iter().any(|spec| {
@@ -538,40 +610,9 @@ pub(in crate::iceberg) async fn updates(
         .iter()
         .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(table.current_schema_id)))
         .ok_or_else(|| invalid("Missing current schema"))?;
-    let Some(plan) = plan(index, repository, table, parent).await? else {
+    let Some(mut plan) = plan(index, repository, table, parent).await? else {
         return Ok(None);
     };
-    let files = &plan.selected;
-    let mut inputs = Vec::with_capacity(files.len());
-    let mut rows = 0_i64;
-    for file in files {
-        let content = dependencies::read(
-            repository.id,
-            &repository.layout,
-            &table.location,
-            &file.path,
-            Some(file.size as u64),
-            MAX_BYTES,
-        )
-        .await?;
-        rows = rows
-            .checked_add(file.rows)
-            .ok_or_else(|| invalid("Row count overflow"))?;
-        inputs.push((content, file.rows));
-    }
-    let Some(output) = tokio::task::spawn_blocking(move || pack(inputs))
-        .await
-        .map_err(|error| CatalogError::Internal(error.to_string()))??
-    else {
-        return Ok(None);
-    };
-    if output.len() as u64 > MAX_BYTES {
-        return Ok(None);
-    }
-    repository
-        .mark_iceberg_write(&table.table_uuid.to_string())
-        .await
-        .map_err(storage_failure)?;
     let attempt = Uuid::now_v7();
     let snapshot = i64::try_from(attempt.as_u128() & i64::MAX as u128)
         .map_err(invalid)?
@@ -580,25 +621,45 @@ pub(in crate::iceberg) async fn updates(
         .last_sequence_number
         .checked_add(1)
         .ok_or_else(|| invalid("Sequence number overflow"))?;
-    let digest = blake3::hash(&output);
-    let (path, size) = store(
-        repository,
-        table,
-        &format!("data/compact-{digest}.parquet"),
-        output,
-    )
-    .await?;
-    let output = File {
-        path,
-        size,
-        rows,
-        sequence,
-        file_sequence: sequence,
-        snapshot: Some(snapshot),
-    };
-    let mut total_rows = rows;
-    let mut total_size = size;
-    for file in &plan.retained {
+    let mut outputs = Vec::new();
+    let mut rows = 0i64;
+    for group in std::mem::take(&mut plan.groups) {
+        let Some(replacement) = rewrite_group(repository, table, &group).await? else {
+            // Incompatible Parquet metadata in one group must not drop its
+            // files from a sibling group's replacement snapshot.
+            if group.iter().any(|file| file.snapshot.is_none()) {
+                return Ok(None);
+            }
+            plan.retained.extend(group);
+            continue;
+        };
+        rows = rows
+            .checked_add(replacement.rows)
+            .ok_or_else(|| invalid("Row count overflow"))?;
+        if outputs.is_empty() {
+            repository
+                .mark_iceberg_write(&table.table_uuid.to_string())
+                .await
+                .map_err(storage_failure)?;
+        }
+        let (path, size) =
+            store(repository, table, &replacement.relative, replacement.bytes).await?;
+        outputs.push(File {
+            path,
+            size,
+            rows: replacement.rows,
+            sequence,
+            file_sequence: sequence,
+            snapshot: Some(snapshot),
+        });
+        plan.groups.push(group);
+    }
+    if outputs.is_empty() {
+        return Ok(None);
+    }
+    let mut total_rows = 0i64;
+    let mut total_size = 0i64;
+    for file in outputs.iter().chain(&plan.retained) {
         total_rows = total_rows
             .checked_add(file.rows)
             .ok_or_else(|| invalid("Row count overflow"))?;
@@ -606,7 +667,8 @@ pub(in crate::iceberg) async fn updates(
             .checked_add(file.size)
             .ok_or_else(|| invalid("File size overflow"))?;
     }
-    let content = manifest(table, schema, snapshot, &plan, &output).map_err(invalid)?;
+    let content =
+        manifest(table.default_spec_id, schema, snapshot, &plan, &outputs).map_err(invalid)?;
     let (path, length) = store(
         repository,
         table,
@@ -641,9 +703,9 @@ pub(in crate::iceberg) async fn updates(
         "schema-id": table.current_schema_id,
         "summary": {
             "operation": "replace",
-            "added-data-files": "1",
-            "deleted-data-files": files.len().to_string(),
-            "total-data-files": (1 + plan.retained.len()).to_string(),
+            "added-data-files": outputs.len().to_string(),
+            "deleted-data-files": plan.input_count().to_string(),
+            "total-data-files": (outputs.len() + plan.retained.len()).to_string(),
             "added-records": rows.to_string(),
             "deleted-records": rows.to_string(),
             "total-records": total_rows.to_string(),
@@ -652,8 +714,8 @@ pub(in crate::iceberg) async fn updates(
     }))
     .map_err(invalid)?;
     let main = table.refs.get("main");
-    Ok(Some((
-        vec![
+    Ok(Some(Rewrite {
+        updates: vec![
             Update::AddSnapshot {
                 snapshot: snapshot.clone(),
             },
@@ -666,32 +728,130 @@ pub(in crate::iceberg) async fn updates(
                 max_ref_age_ms: main.and_then(|r| r.max_ref_age_ms),
             },
         ],
-        files.len() as u64,
-    )))
+        inputs: plan.input_count() as u64,
+        backlog: plan.has_backlog(),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn files(count: usize, size: i64) -> BTreeMap<String, File> {
+        (0..count)
+            .map(|i| {
+                let path = format!("data/{i:04}");
+                (
+                    path.clone(),
+                    File {
+                        path,
+                        size,
+                        rows: 1,
+                        sequence: 2,
+                        file_sequence: 3,
+                        snapshot: Some(4),
+                    },
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn compaction_preflights_manifest_size_and_partition_spec_before_file_reads() {
-        let plan = |length| {
-            list(
-                7,
-                2,
-                2,
-                1,
-                "manifest".into(),
-                length,
-                8,
-                &Plan {
-                    selected: Vec::new(),
-                    retained: Vec::new(),
-                },
-            )
+    fn only_requeue_when_the_group_cap_left_another_packable_pair() {
+        let count = MAX_FILES * MAX_GROUPS;
+        assert!(!select(files(count + 1, 1)).unwrap().has_backlog());
+        assert!(select(files(count + 2, 1)).unwrap().has_backlog());
+        let mut input = files(count + 2, 1);
+        input.values_mut().next_back().unwrap().size = MAX_BYTES as i64;
+        assert!(!select(input).unwrap().has_backlog());
+    }
+
+    #[test]
+    fn multi_group_rewrite_bounds_work_and_reports_retained_sequences() {
+        let count = MAX_FILES * MAX_GROUPS;
+        let plan = select(files(count + 1, 1)).unwrap();
+        assert_eq!(plan.input_count(), count);
+        assert_eq!(plan.retained[0].path, format!("data/{count:04}"));
+        let bytes = list(0, 6, 5, 4, "manifest".into(), 123, count as i64, &plan).unwrap();
+        assert!(
+            records(&bytes, |record| {
+                assert_eq!(
+                    integer(&record, "added_files_count"),
+                    Some(MAX_GROUPS as i64)
+                );
+                assert_eq!(integer(&record, "deleted_files_count"), Some(count as i64));
+                assert_eq!(integer(&record, "existing_rows_count"), Some(1));
+                assert_eq!(integer(&record, "min_sequence_number"), Some(2));
+                Ok(true)
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn identical_group_contents_have_distinct_retry_stable_paths() {
+        use crate::tests::table_data::parquet_rows;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::RowAccessor;
+
+        let input = Bytes::from(parquet_rows(&[7]));
+        let rewrite = |group: &str| {
+            pack(vec![
+                (format!("{group}/a"), input.clone(), 1),
+                (format!("{group}/b"), input.clone(), 1),
+            ])
+            .unwrap()
             .unwrap()
         };
+        let first = rewrite("first");
+        assert_eq!(first.relative, rewrite("first").relative);
+        assert_ne!(first.relative, rewrite("second").relative);
+        let reader = SerializedFileReader::new(Bytes::from(first.bytes)).unwrap();
+        let rows: Vec<_> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .map(|row| row.unwrap().get_long(0).unwrap())
+            .collect();
+        assert_eq!(rows, [7, 7]);
+    }
+
+    #[test]
+    fn replacement_manifest_preserves_both_sequences_of_untouched_files() {
+        let plan = select(files(5, MAX_BYTES as i64 / 2)).unwrap();
+        let mut outputs = files(2, 10).into_values().collect::<Vec<_>>();
+        for file in &mut outputs {
+            file.path.push_str("-new");
+            file.rows = 2;
+        }
+        let bytes = manifest(0, &serde_json::json!({}), 6, &plan, &outputs).unwrap();
+        let live = projection(&bytes, 5, Some(6)).unwrap().unwrap();
+        assert_eq!(live.len(), 3);
+        for file in &live[..2] {
+            assert_eq!(
+                (file.rows, file.sequence, file.file_sequence, file.snapshot),
+                (2, 5, 5, Some(6))
+            );
+        }
+        let retained = &live[2];
+        assert_eq!(retained.path, "data/0004");
+        assert_eq!(
+            (retained.sequence, retained.file_sequence, retained.snapshot),
+            (2, 3, Some(4))
+        );
+    }
+
+    #[test]
+    fn each_group_respects_byte_limit_and_leaves_singletons_untouched() {
+        let plan = select(files(5, MAX_BYTES as i64 / 2)).unwrap();
+        assert_eq!(plan.groups.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(plan.retained.len(), 1);
+        assert!(select(files(3, MAX_BYTES as i64 / 2 + 1)).is_none());
+    }
+
+    #[test]
+    fn compaction_preflights_manifest_size_and_partition_spec_before_file_reads() {
+        let plan =
+            |length| list(7, 2, 2, 1, "manifest".into(), length, 8, &Plan::default()).unwrap();
         let large = plan(MANIFEST_LIMIT as i64 + 1);
         assert!(descriptors(&large, 7).unwrap().is_none());
         let small = plan(100);

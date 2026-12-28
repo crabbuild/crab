@@ -505,6 +505,7 @@ fn validate_gc() {
             packs_deleted: 2,
             derived_index_objects_deleted: 3,
             table_objects_deleted: 4,
+            iceberg: Some(Default::default()),
             xorbs_deleted: 5,
             shards_deleted: 1,
             file_index_entries_deleted: 3,

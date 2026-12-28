@@ -61,8 +61,13 @@ pub(in crate::iceberg) async fn reclaim(
     request: Uuid,
     outcome: Outcome,
 ) -> Outcome {
-    let Outcome::Reclaim(ids) = outcome else {
-        return outcome;
+    let ids = match outcome {
+        Outcome::ReleaseReader(reader, ids) => {
+            crate::iceberg::query::retention::release(repo, reader).await;
+            ids
+        }
+        Outcome::Reclaim(ids) => ids,
+        other => return other,
     };
     // The release already committed. An ambiguous PUT, a lost release reply
     // or a failed DELETE leaves an orphan for the staging sweeper.
