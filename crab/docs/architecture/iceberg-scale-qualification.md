@@ -771,9 +771,11 @@ append while a reader scans that tag and the moving branch. The test kills
 the owner during the compacted Parquet PUT. After the peer takes over and
 rebuilds the compaction, the test kills that peer after the storage commit
 and before acknowledgement. Both recoveries use the normal maintenance
-lease. Clients switch endpoints after each kill. Reconnection can repeat
-an interrupted upload before submission or confirm a pending receipt after
-submission. The reader can restart a scan when its endpoint disappears.
+lease. Clients switch endpoints after each kill. Each producer keeps its
+own [append journal](iceberg-tables.md#resume-a-producer-after-a-restart).
+Reconnection can repeat an interrupted upload before submission. After
+submission, a missing receipt permits only the exact keyed REST request.
+The reader can restart a scan when its endpoint disappears.
 
 After recovery, producers and readers continue through two more compactions.
 Before each rewrite the test waits for three complete waves, then disables
@@ -783,7 +785,7 @@ exactly three replacement snapshots and each published row once. The
 original tag must still return exactly the first four rows.
 
 For an extended local run, set `CRAB_ICEBERG_MIXED_ENDURANCE=1` on the
-same command. This continues the mixed workload for at least 21 minutes
+same command. This continues the mixed workload for at least 23 minutes
 in total within the 25-minute mixed-phase deadline. After the third
 rewrite, leave the schedule alone. The ordinary ten-minute compaction
 queue must produce a fourth replacement. The test requires at least three
@@ -793,14 +795,17 @@ The growing branch makes later scans more expensive.
 
 The first complete wave started after each kill measures time from the
 endpoint switch through both writes and scans, including any pause between
-waves. This is a recovery observation, not a server downtime estimate.
+waves. In that same wave, `scan_ms` measures when both scans finished and
+`first_append_ms` measures when the first append returned. These elapsed
+times include client work and do not measure server downtime.
 For each phase the test reports complete waves over attempted waves and,
 with at least two successes, p50, p95 and p99 elapsed milliseconds for
 complete waves. A wave runs a tagged and current scan alongside two
 independent writes. The timings exclude the pause between waves. Review
 the completion counts alongside percentiles because failures do not enter
 latency samples. Each acknowledged snapshot must carry a distinct append
-ID. Uncertain writes count only if their IDs appear in published history.
+ID. An unresolved journal blocks the next batch and fails the test. The
+set of published append IDs must exactly match acknowledged snapshots.
 
 The earlier single-rewrite RustFS run sustained traffic for 381.8 seconds.
 A successful wave requires both writes and both reads. One wave completed before
