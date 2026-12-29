@@ -4,6 +4,53 @@ import { expectNoAccessibilityViolations } from "./accessibility";
 const commit = "a".repeat(40);
 const repositoryId = "00000000-0000-4000-8000-000000000099";
 
+test("dataset catalog looks beyond cold windows, stops at three and preserves the next cursor", async ({
+  page,
+}) => {
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "oidc" } }),
+  );
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname === "/api/datasets",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.getAll("tag")).toEqual(["language:fr", "license:mit"]);
+      const after = params.get("after");
+      if (after) expect(after).toBe("lab/3");
+      const hit = ++reads === 5;
+      return route.fulfill({
+        json: {
+          matches: hit ? 1 : 0,
+          partial: true,
+          unavailable: 0,
+          items: hit
+            ? [
+                {
+                  id: repositoryId,
+                  owner: "lab",
+                  name: "movies",
+                  commit,
+                  configurations: 1,
+                  splits: 1,
+                },
+              ]
+            : [],
+          next: hit ? null : "lab/" + reads,
+        },
+      });
+    },
+  );
+  await page.goto("/-/datasets?tag=language%3Afr&tag=license%3Amit");
+  const next = page.getByRole("link", { name: "Next page" });
+  await expect(next).toHaveAttribute("href", /after=lab%2F3$/);
+  expect(reads).toBe(3);
+  await next.click();
+  await expect(page.getByRole("link", { name: "lab/movies" })).toBeVisible();
+  expect(reads).toBe(5);
+  await expect(page).toHaveURL(/after=lab%2F3$/);
+});
+
 test("signed-out readers search the dataset catalog and follow a pinned result", async ({
   page,
 }) => {
