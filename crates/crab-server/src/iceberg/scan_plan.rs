@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // Both ends are built from this module. Reject a different wire version
 // before sending SQL, schemas or data to a child.
-pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x01";
+pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x03";
 
 // Only these fixed codes cross the process boundary. DataFusion errors
 // can contain SQL literals, file names and row values.
@@ -61,6 +61,10 @@ pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
 // little-endian i64s from the completed build scan. DONE switches to IPC.
 pub(crate) const BOUNDS: u8 = 4;
 pub(crate) const DONE: u8 = 255;
+pub(crate) const PAGE: u8 = 254;
+pub(crate) const PAGE_ROWS: usize = 1000;
+pub(crate) const FRAME_BYTES: usize = 4 << 20;
+pub(crate) const MAX_PAGES: usize = 4096;
 pub(crate) const MAX_TRANSFER: usize = 32 << 20;
 // Decimal128 SUM leaves ten digits for accumulation. Streaming removes
 // the memory-based row cap, but a scan must still fit that arithmetic proof.
@@ -132,6 +136,7 @@ pub(crate) const MAP_BYTES: usize = 32 << 20;
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {
     Explain,
+    Stream,
     Execute,
     Partial,
     Map {
@@ -139,6 +144,7 @@ pub(crate) enum Operation {
         directory: std::path::PathBuf,
     },
     Reduce {
+        stream: bool,
         partitions: usize,
         bucket: usize,
     },

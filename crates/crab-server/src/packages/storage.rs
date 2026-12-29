@@ -205,15 +205,18 @@ impl PackageStorageRoot {
         ))
     }
 
-    pub(crate) fn upload_part_relative_key(
+    fn upload_part_relative_key(
         &self,
         registry_id: Uuid,
         storage_generation: u64,
         upload_id: Uuid,
         part_seq: u64,
     ) -> String {
+        // Concurrent PATCH requests stage before offset arbitration. Each
+        // loser must be able to discard its bytes without touching the winner.
+        let attempt = Uuid::now_v7().simple();
         format!(
-            "{}/.crab/packages/{}/g{}/uploads/{}/{part_seq:08}",
+            "{}/.crab/packages/{}/g{}/uploads/{}/{part_seq:08}-{attempt}",
             self.prefix,
             registry_id.simple(),
             storage_generation,

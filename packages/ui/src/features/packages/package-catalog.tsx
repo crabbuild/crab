@@ -63,14 +63,14 @@ function packagePage(reply: PackagesListResponse) {
 export function PackageCatalog({
   organization,
   registry,
-  owner,
+  canWrite,
   csrf,
   onSelectPackage,
   onOpenIntegrate,
 }: {
   organization: Organization;
   registry: RegistryRecord;
-  owner: boolean;
+  canWrite: boolean;
   csrf: string;
   onSelectPackage: (pkg: string, ver?: string) => void;
   onOpenIntegrate: () => void;
@@ -220,7 +220,7 @@ export function PackageCatalog({
                         </code>
                       </CardDescription>
                     </div>
-                    {owner && profile.supportsBrowserUpload && (
+                    {canWrite && profile.supportsBrowserUpload && (
                       <Button
                         type="button"
                         size="sm"
@@ -272,7 +272,7 @@ export function PackageCatalog({
                     {list.more ? "+" : ""}{" "}
                     {profile.itemLabelPlural.toLowerCase()}
                   </span>
-                  {owner && profile.supportsBrowserUpload && (
+                  {canWrite && profile.supportsBrowserUpload && (
                     <Button
                       type="button"
                       size="sm"

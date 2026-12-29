@@ -147,6 +147,13 @@ For a split, add `config=default&split=test` to the dataset query.
 Use `/rows` for pagination. The preview can truncate rows and cells to
 fit 1,000,000 bytes. Check `/is-valid` first. Columnar splits with more
 than 48 files do not support interactive search or filtering.
+
+Version 2 inventories support preview, row pages and partial statistics
+after preparation. Rows follow the declared logical schema. Use a smaller
+`length` if a window exceeds the interactive budget. Search, filter and
+conversion metadata are unavailable for these inventories. Use the
+[sharded source API](repository-apis.md#browse-sharded-parquet) for physical files.
+
 For Parquet splits, keep column names, order, types and label mappings
 consistent across files. If they differ, the Viewer disables row access.
 You can still download the original files through `/parquet`.
@@ -181,6 +188,19 @@ denial and named class labels across two compressed CSV files.
 In another private repository, Chromium publishes two JSONL splits with
 the creation wizard and checks both in Data Studio. The stock Python client
 streams both splits from the resulting commit.
+
+Run the larger checks separately with the same prerequisites.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked stock_dataset_streams_private_multimodal_shards -- --ignored --nocapture
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked sharded_lfs_ten_tib_logical_inventory -- --ignored --nocapture
+```
+
+The first check streams 100,003 records from four private Parquet shards
+after the branch advances. Chromium opens the last record and decodes the
+referenced image and audio. The second check measures range reads over a
+10 TiB logical inventory. Its 16,384 paths share one 640 MiB LFS object.
+It does not measure 10 TiB of physical transfer.
 Chromium compares the train and test row counts on the pushed dataset.
 It combines language, license and format filters, reloads the list view,
 checks the typed dataset’s pinned field links

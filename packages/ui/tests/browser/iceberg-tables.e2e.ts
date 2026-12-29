@@ -1472,6 +1472,239 @@ async function grantAdmin(page: Page, repositoryId: string) {
   );
 }
 
+test("rule preview pins branch columns and recalculates thresholds without another scan", async ({
+  page,
+}) => {
+  const { tableFromArrays, tableToIPC } = await import("apache-arrow");
+  const commit = "c".repeat(40);
+  const lifecycle = await mockSnapshots(page, previewSchema, true, (params) =>
+    params.get("rev") === "refs/heads/main"
+      ? {
+          commit,
+          schema: {
+            fields: [{ ...previewSchema.fields[0], name: "customer_id" }],
+          },
+        }
+      : undefined,
+  );
+  await grantAdmin(page, lifecycle.repositoryId);
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/controls"),
+    (route) => {
+      if (route.request().method() === "PUT") writes++;
+      return route.fulfill({
+        json: {
+          revision: "initial",
+          policy: {
+            owner: "Data platform",
+            classification: "internal",
+            admin_sql_only: false,
+            share_results: false,
+            rule: null,
+          },
+          history: [],
+          audit: [],
+          next_ms: null,
+          running_until_ms: null,
+        },
+      });
+    },
+  );
+  let scans = 0;
+  let resume!: () => void;
+  const paused = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/query"),
+    async (route) => {
+      scans++;
+      const query = route.request().postDataJSON();
+      expect(query).toMatchObject({
+        rev: commit,
+        inputs: [
+          {
+            alias: "data",
+            table: "events",
+            namespace: ["analytics"],
+            snapshot: null,
+          },
+        ],
+      });
+      const unique = scans === 3;
+      expect(query.sql).toBe(
+        unique
+          ? 'SELECT count(*) AS total_rows, count("customer_id") AS present_rows, count(DISTINCT "customer_id") AS distinct_values FROM data'
+          : 'SELECT count(*) AS total_rows, count("customer_id") AS present_rows FROM data',
+      );
+      if (scans === 1) await paused;
+      return route.fulfill({
+        contentType: "application/vnd.apache.arrow.stream",
+        headers: {
+          "X-Crab-Commit": commit,
+          "X-Crab-Table-Inputs": JSON.stringify([
+            { alias: "data", uuid: "events", schema: 1, snapshot: "712", scan },
+          ]),
+        },
+        body: Buffer.from(
+          tableToIPC(
+            tableFromArrays({
+              total_rows: [12400],
+              present_rows: [12090],
+              ...(unique ? { distinct_values: [12073] } : {}),
+            }),
+          ),
+        ),
+      });
+    },
+  );
+  await page.goto(
+    "/team/project/tables/main?namespace=analytics&table=events&snapshot=9007199254740995",
+  );
+  await page.getByRole("button", { name: /Quality & access/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Set up monitoring" }).click();
+  await dialog
+    .getByRole("checkbox", { name: "Schedule server checks" })
+    .check();
+  const save = dialog.getByRole("button", { name: "Save settings" });
+  await expect(save).toBeDisabled();
+  await expect(
+    dialog.getByText("Choose a branch to load its columns."),
+  ).toBeVisible();
+  await chooseSelectOption(
+    dialog.getByLabel("Branch", { exact: true }),
+    "refs/heads/main",
+  );
+  await chooseSelectOption(
+    dialog.getByLabel("Column", { exact: true }),
+    "customer_id",
+  );
+  await dialog.getByLabel("Minimum rows").fill("10000");
+  await dialog.getByLabel("Max nulls (%)").fill("1");
+  await expect(save).toBeEnabled();
+  expect(scans).toBe(0);
+  const preview = dialog.getByRole("region", { name: "Rule preview" });
+  const testRule = preview.getByRole("button", { name: "Test rule" });
+  await testRule.click();
+  await expect.poll(() => scans).toBe(1);
+  await preview.getByRole("button", { name: "Cancel test" }).click();
+  resume();
+  await expect(testRule).toBeVisible();
+  await testRule.click();
+  await expect(preview.getByText("Fail")).toBeVisible();
+  await expect(preview.getByText("2.5%")).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  await dialog.getByLabel("Max nulls (%)").fill("2.5");
+  await expect(preview.getByText("Pass")).toHaveCount(2);
+  await dialog.getByRole("checkbox", { name: /Require unique/ }).check();
+  await expect(preview.getByText("Pass")).toHaveCount(0);
+  expect(scans).toBe(2);
+  await testRule.click();
+  await expect(preview.getByText("17", { exact: true })).toBeVisible();
+  await expect(preview.getByText("Fail")).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 720 });
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+    )
+    .toBe(0);
+  await page.route(
+    (url) =>
+      url.pathname === "/api/repos/team/project/tables" &&
+      url.searchParams.get("rev") === "refs/heads/main",
+    (route) =>
+      route.fulfill({
+        json: {
+          commit,
+          table: {
+            uuid: "replacement",
+            name: "analytics.events",
+            schema: previewSchema,
+          },
+        },
+      }),
+  );
+  await preview.getByRole("button", { name: "Refresh branch" }).click();
+  await expect(
+    dialog.getByText("This branch does not contain the same table."),
+  ).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(preview).toHaveCount(0);
+  expect(scans).toBe(3);
+  expect(writes).toBe(0);
+});
+
+test("policy drafts survive tab changes and refuse stale saves after a concurrent edit", async ({
+  page,
+}) => {
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  await grantAdmin(page, lifecycle.repositoryId);
+  let changed = false;
+  const revisions: string[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/controls"),
+    (route) => {
+      if (route.request().method() === "PUT") {
+        revisions.push(route.request().postDataJSON().revision);
+        changed = true;
+        return route.fulfill({
+          status: 409,
+          json: { error: { message: "Settings changed." } },
+        });
+      }
+      return route.fulfill({
+        json: {
+          revision: changed ? "second" : "first",
+          policy: {
+            owner: changed ? "Engineering" : "Data platform",
+            classification: "internal",
+            admin_sql_only: false,
+            share_results: false,
+            rule: null,
+          },
+          history: [],
+          audit: [],
+          next_ms: null,
+          running_until_ms: null,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  const open = page.getByRole("button", { name: /Quality & access/ });
+  await open.click();
+  const dialog = page.getByRole("dialog");
+  const settings = dialog.getByRole("tab", { name: "Settings" });
+  await settings.click();
+  const owner = dialog.getByLabel("Table owner");
+  await owner.fill("Analytics");
+  await dialog.getByRole("tab", { name: "Audit" }).click();
+  await settings.click();
+  await expect(owner).toHaveValue("Analytics");
+  const save = dialog.getByRole("button", { name: "Save settings" });
+  await save.click();
+  await expect(save).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await open.click();
+  await expect(owner).toHaveValue("Analytics");
+  await expect(save).toBeDisabled();
+  await dialog
+    .getByRole("button", { name: "Discard draft and reload" })
+    .click();
+  await expect(owner).toHaveValue("Engineering");
+  expect(revisions).toEqual(["first"]);
+  changed = false;
+  await owner.fill("New draft");
+  await dialog.getByRole("tab", { name: "Checks" }).click();
+  await settings.click();
+  await expect(owner).toHaveValue("New draft");
+  await dialog.getByRole("button", { name: "Review saved settings" }).click();
+  await expect(dialog.getByText("Owner · Data platform")).toBeVisible();
+  await expect(save).toBeDisabled();
+});
+
 test("table admins schedule checks, audit changes and inspect file savings on mobile", async ({
   page,
 }) => {
@@ -1496,6 +1729,9 @@ test("table admins schedule checks, audit changes and inspect file savings on mo
   };
   let saved = false;
   let analyses = 0;
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  let reads = 0;
   await page.route(
     (url) => url.pathname.endsWith("/tables/controls"),
     (route) => {
@@ -1517,6 +1753,7 @@ test("table admins schedule checks, audit changes and inspect file savings on mo
         saved = true;
         return route.fulfill({ json: true });
       }
+      reads++;
       const revision = saved ? "second" : "first";
       const check = {
         commit: lifecycle.head,
@@ -1531,7 +1768,7 @@ test("table admins schedule checks, audit changes and inspect file savings on mo
         json: {
           revision,
           policy,
-          next_ms: Date.now() + 3600000,
+          next_ms: now + reads * 3600000,
           running_until_ms: null,
           history: [
             check,
@@ -1571,7 +1808,15 @@ test("table admins schedule checks, audit changes and inspect file savings on mo
   await page.getByRole("button", { name: /Quality & access/ }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText(/12 repeated/)).toBeVisible();
+  await expect(
+    dialog.getByRole("link", { name: /Open checked revision/ }).first(),
+  ).toHaveAttribute(
+    "href",
+    `/team/project/tables/${lifecycle.head}?namespace=analytics&table=events`,
+  );
   await expectNoAccessibilityViolations(page);
+  await page.clock.fastForward(3_600_100);
+  await expect.poll(() => reads).toBe(2);
   await dialog.getByRole("tab", { name: "Settings" }).click();
   await expect(dialog.getByLabel("Table owner")).toHaveValue("Data platform");
   await dialog.getByLabel("Table owner").fill("Analytics");
@@ -1582,7 +1827,11 @@ test("table admins schedule checks, audit changes and inspect file savings on mo
   await dialog.getByRole("tab", { name: "Audit" }).click();
   await expect(dialog.getByText(/Owner · Analytics/)).toBeVisible();
   await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  const closed = reads;
+  await page.clock.fastForward(4 * 3_600_000);
   await page.getByRole("tab", { name: /History/ }).click();
+  expect(reads).toBe(closed);
   expect(analyses).toBe(0);
   await page.getByRole("button", { name: "Analyze files" }).click();
   await expect(dialog.getByText(/120 files/)).toBeVisible();
@@ -1707,14 +1956,19 @@ test("admins grant and revoke compute independently of membership", async ({
         );
         expect(request.postDataJSON()).toEqual({
           revision: String(revision),
-          grant: !granted,
+          grant: revision !== 2,
+          ...(revision === 1 ? { weight: 3 } : {}),
           subject: "bob",
         });
-        granted = !granted;
+        granted = revision !== 2;
         revision++;
       }
       return route.fulfill({
-        json: { revision: String(revision), subjects: granted ? ["bob"] : [] },
+        json: {
+          revision: String(revision),
+          subjects: granted ? ["bob"] : [],
+          weights: revision === 2 ? { bob: 3 } : {},
+        },
       });
     },
   );
@@ -1722,12 +1976,20 @@ test("admins grant and revoke compute independently of membership", async ({
   await page.getByText("SQL compute access", { exact: true }).click();
   const grant = page.getByRole("button", { name: "Grant compute" });
   await grant.click();
+  const weight = page.getByLabel("SQL weight for bob");
+  await weight.selectOption("3");
+  await expect(weight).toHaveValue("3");
   await page.getByRole("button", { name: "Revoke grant" }).click();
   await expect(grant).toBeVisible();
-  expect(revision).toBe(2);
+  expect(revision).toBe(3);
 });
 
-async function backgroundHistory(page: Page, cancelled = false) {
+async function backgroundHistory(
+  page: Page,
+  cancelled = false,
+  initial = "running",
+  large = false,
+) {
   const { lifecycle } = await mockPullRequest(page);
   await page.route("**/api/session", (route) =>
     route.fulfill({
@@ -1741,7 +2003,9 @@ async function backgroundHistory(page: Page, cancelled = false) {
     }),
   );
   const { tableFromArrays, tableToIPC } = await import("apache-arrow");
-  const body = Buffer.from(tableToIPC(tableFromArrays({ orders: [42] })));
+  const arrow = (orders: number[]) =>
+    Buffer.from(tableToIPC(tableFromArrays({ orders })));
+  const body = arrow([42, 43]);
   const id = "019a4aad-1d00-70a0-99b9-955beb9d40e7";
   const inputs = JSON.stringify([
     {
@@ -1761,7 +2025,7 @@ async function backgroundHistory(page: Page, cancelled = false) {
     background: true,
     state: "completed",
     inputs,
-    result_bytes: body.byteLength,
+    result_bytes: large ? 24 * 1024 * 1024 : body.byteLength,
     statement_hash: "fingerprint",
   };
   const counts = { lists: 0, downloads: 0, submitted: 0, cancellations: 0 };
@@ -1831,21 +2095,30 @@ async function backgroundHistory(page: Page, cancelled = false) {
       if (result) {
         counts.downloads++;
         expect(result).toBe(id);
+        const cursor = new URL(route.request().url()).searchParams.get("page");
+        expect(cursor).toBe(
+          ["first", "next-token", "first", null][counts.downloads - 1],
+        );
+        const bytes = cursor ? arrow([cursor === "first" ? 42 : 43]) : body;
         return route.fulfill({
           contentType: "application/vnd.apache.arrow.stream",
           headers: {
             "X-Crab-Commit": lifecycle.head,
             "X-Crab-Table-Inputs": inputs,
+            "X-Crab-Result-Bytes": String(bytes.byteLength),
+            ...(cursor === "first" ? { "X-Crab-Next-Page": "next-token" } : {}),
           },
-          body,
+          body: bytes,
         });
       }
       counts.lists++;
       return route.fulfill({
         json: [
           counts.lists === 1
-            ? { ...run, state: "running", finished_ms: null, inputs: null }
-            : terminal,
+            ? { ...run, state: initial, finished_ms: null, inputs: null }
+            : counts.lists === 2
+              ? terminal
+              : { ...run, state: "result_expired" },
           {
             ...run,
             id: "other-revision",
@@ -1866,9 +2139,48 @@ async function backgroundHistory(page: Page, cancelled = false) {
   await expect(submit).toBeVisible();
   expect(counts.lists).toBe(0);
   await submit.click();
-  await expect(bench.getByText("running", { exact: true })).toBeVisible();
+  await expect(bench.getByText(initial, { exact: true })).toBeVisible();
   return { bench, counts };
 }
+
+test("background history offers a direct Arrow download for a large result", async ({
+  page,
+}) => {
+  const { bench, counts } = await backgroundHistory(
+    page,
+    false,
+    "running",
+    true,
+  );
+  await bench.getByRole("button", { name: "Refresh history" }).click();
+  await bench.getByRole("button", { name: "View result" }).click();
+  const download = bench.getByRole("link", { name: /Download Arrow/ });
+  await expect(download).toHaveAttribute(
+    "href",
+    /tables\/queries\?result=019a4aad/,
+  );
+  await expect(download).toHaveAttribute("download", /\.arrow$/);
+  await expect(
+    bench.getByRole("button", { name: /Load all rows/ }),
+  ).toHaveCount(0);
+  expect(counts.downloads).toBe(1);
+});
+
+test("background history allows queued cancellation before a worker starts", async ({
+  page,
+}) => {
+  const { bench, counts } = await backgroundHistory(page, true, "queued");
+  const cancel = bench.getByRole("button", { name: "Cancel run" });
+  await expect(bench.getByRole("button", { name: "View result" })).toHaveCount(
+    0,
+  );
+  await cancel.click();
+  await expect(bench.getByText(/Could not confirm cancellation/)).toBeVisible();
+  await cancel.click();
+  await expect(bench.getByText("cancelled", { exact: true })).toBeVisible();
+  expect(counts.submitted).toBe(1);
+  expect(counts.downloads).toBe(0);
+});
 
 test("background history separates pinned results and never polls while closed", async ({
   page,
@@ -1895,6 +2207,31 @@ test("background history separates pinned results and never polls while closed",
     bench.getByRole("cell", { name: "42", exact: true }),
   ).toBeVisible();
   expect(counts.downloads).toBe(1);
+  const second = bench.getByRole("cell", { name: "43", exact: true });
+  await expect(second).toHaveCount(0);
+  await bench.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(second).toBeVisible();
+  await expect(
+    bench.getByRole("button", { name: "Next page", exact: true }),
+  ).toBeDisabled();
+  await bench
+    .getByRole("button", { name: "Previous page", exact: true })
+    .click();
+  await expect(bench.getByText("Page 1", { exact: true })).toBeVisible();
+  await bench.getByRole("button", { name: /Load all rows/ }).click();
+  await expect(second).toBeVisible();
+  await expect(
+    bench.getByRole("cell", { name: "42", exact: true }),
+  ).toBeVisible();
+  await bench.getByRole("button", { name: "Refresh history" }).click();
+  await expect(
+    bench.getByText("result expired", { exact: true }),
+  ).toBeVisible();
+  await expect(second).toHaveCount(0);
+  await expect(bench.getByRole("button", { name: "View result" })).toHaveCount(
+    0,
+  );
+  expect(counts.downloads).toBe(4);
   expect(counts.submitted).toBe(1);
 });
 
@@ -2830,7 +3167,10 @@ test("an interrupted comparison retries the exact snapshots and key and recovers
               state: "running",
             },
           ]
-        : [interrupted],
+        : [
+            interrupted,
+            { ...interrupted, id: "expired", state: "result_expired" },
+          ],
     }),
   );
   await page.route("**/tables/compare*", (route) => {
@@ -2870,7 +3210,12 @@ test("an interrupted comparison retries the exact snapshots and key and recovers
   await click("Rows");
   await click("Saved comparisons");
   await expect(area.getByText(/Retry starts a new scan/)).toBeVisible();
-  await expect(area.getByText("Key · quota + event_id")).toBeVisible();
+  await expect(area.getByText("Key · quota + event_id").first()).toBeVisible();
+  await expect(area.getByText("result expired", { exact: true })).toBeVisible();
+  await click("Reuse key");
+  expect(starts).toHaveLength(0);
+  expect(polls).toBe(0);
+  await click("Saved comparisons");
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth - innerWidth,

@@ -624,7 +624,8 @@ function DatasetSplits({
             )}
             {split?.viewer && (
               <UseDatasetWith
-                hub={split.sharded ? undefined : repo.huggingface_endpoint}
+                hub={repo.huggingface_endpoint}
+                sharded={split.sharded}
                 readme={manifest.definition === "readme"}
                 key={key}
                 repo={repo}
@@ -702,6 +703,8 @@ function DatasetSplits({
             />
           ) : showingProfile ? (
             <SplitProfile
+              definition={manifest.definition}
+              files={split.files}
               key={key}
               repo={repo}
               rev={rev}

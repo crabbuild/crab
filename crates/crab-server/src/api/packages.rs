@@ -23,7 +23,8 @@ use crate::{
     cells::{
         Address,
         package_registry::{
-            ListSummariesInput, RegistryRecord, RegistryVisibility, UpdateRegistryPolicyInput,
+            ListSummariesInput, PublisherTeams, RegistryRecord, RegistryVisibility,
+            UpdateRegistryPolicyInput,
             artifacts::{
                 GetPackageDetail, GetPackageDetailInput, GetPackageUsage, ListPackageSummaries,
                 ListVersionFiles, ListVersionFilesInput, ListVersionSummaries,
@@ -80,6 +81,10 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             get(get_registry_handler)
                 .patch(update_registry_handler)
                 .delete(delete_registry_handler),
+        )
+        .route(
+            "/api/package-registries/{registry_id}/publisher-teams",
+            get(publisher_teams_handler),
         )
         .route(
             "/api/package-registries/{registry_id}/deleted",
@@ -210,6 +215,11 @@ impl IntoResponse for ApiPkgError {
                 "Package registry or resource not found".into(),
             ),
             PackageError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", (*msg).into()),
+            PackageError::Cell(crate::cells::Error::AccessDenied) => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Registry write access denied".into(),
+            ),
             PackageError::Unavailable | PackageError::Cell(_) | PackageError::Storage(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -479,6 +489,26 @@ struct UpdateRegistryRequest {
     description: Option<String>,
     #[serde(default)]
     visibility: Option<RegistryVisibility>,
+    writes_paused: Option<bool>,
+    quota_bytes: Option<u64>,
+    short_lived_writers: Option<bool>,
+    publisher_teams: Option<Vec<Uuid>>,
+}
+
+async fn publisher_teams_handler(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(registry_id): Path<Uuid>,
+) -> Result<Json<Vec<Uuid>>, ApiPkgError> {
+    let record = get_registry_by_id(&server, registry_id)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+    authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    let teams = cells(&server)?
+        .query::<PublisherTeams>(Address::PackageRegistry(registry_id), None, ())
+        .await?
+        .output;
+    Ok(Json(teams))
 }
 
 async fn update_registry_handler(
@@ -491,6 +521,11 @@ async fn update_registry_handler(
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    if let Some(teams) = &input.publisher_teams
+        && !teams.is_empty()
+    {
+        crate::packages::oci::auth::validate_publisher_teams(&server, &record.owner, teams).await?;
+    }
     let updated = update_registry_policy(
         &server,
         registry_id,
@@ -499,6 +534,10 @@ async fn update_registry_handler(
             display_name: input.display_name,
             description: input.description,
             visibility: input.visibility,
+            writes_paused: input.writes_paused,
+            quota_bytes: input.quota_bytes,
+            publisher_teams: input.publisher_teams,
+            short_lived_writers: input.short_lived_writers,
             actor,
         },
     )
@@ -1967,6 +2006,12 @@ async fn upload_package_asset_handler(
         .await?
         .ok_or(PackageError::NotFound)?;
     let actor = authorize_owner_management(&server, &principal, &record.owner, true).await?;
+    if record.writes_paused {
+        return Err(PackageError::Conflict("registry content writes are paused").into());
+    }
+    if record.short_lived_writers {
+        return Err(PackageError::Conflict("publish with a short-lived registry token").into());
+    }
     // Other ecosystems need their native parser and publication invariants.
     match record.ecosystem.as_str() {
         crate::packages::ECOSYSTEM_GENERIC => {}

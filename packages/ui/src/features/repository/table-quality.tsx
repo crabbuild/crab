@@ -15,14 +15,12 @@ import { endpoint, encodePath } from "@/lib/api";
 import type { FilePreview } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import type { Version } from "./table-compare";
-import { sqlIdentifier } from "./files/previews/data/query";
+import { evaluate, measureQuality, type Profile } from "./table-quality-query";
 import { MonitorSetup } from "./table-monitor";
 import { CommitFile } from "./table-library";
-import { runQuery } from "./table-query";
 import type { Pair } from "./table-diff";
 import type { TableSource } from "./table-rows";
 
-type Profile = { rows: number; nulls: number; duplicates: number };
 type Policy = {
   version: 1;
   table: string;
@@ -31,50 +29,6 @@ type Policy = {
   maxNullPercent: number;
   minRows: number;
 };
-
-function profile(row: unknown[]): Profile {
-  const [rows, present, distinct] = row.map((n) =>
-    n == null ? NaN : Number(n),
-  );
-  if (
-    ![rows, present, distinct].every(Number.isSafeInteger) ||
-    rows < present ||
-    present < distinct ||
-    distinct < 0
-  )
-    throw new Error("Incomplete quality statistics.");
-  return { rows, nulls: rows - present, duplicates: present - distinct };
-}
-
-export function evaluate(policy: Policy, stats: Profile) {
-  const { rows, nulls, duplicates } = stats;
-  return [
-    {
-      name: "Minimum rows",
-      value: rows.toLocaleString(),
-      pass: rows >= policy.minRows,
-    },
-    {
-      name: "Null rate",
-      value: rows
-        ? (nulls / rows).toLocaleString(undefined, {
-            style: "percent",
-            maximumFractionDigits: 4,
-          })
-        : "No rows",
-      pass: rows > 0 && nulls * 100 <= rows * policy.maxNullPercent,
-    },
-    ...(policy.unique
-      ? [
-          {
-            name: "Duplicate values",
-            value: duplicates.toLocaleString(),
-            pass: duplicates === 0,
-          },
-        ]
-      : []),
-  ];
-}
 
 export function Quality({
   source,
@@ -97,7 +51,7 @@ export function Quality({
   const options = fields.flatMap(({ after }) =>
     after ? [{ value: after.name, label: after.name }] : [],
   );
-  const { repo, csrf, table, namespace } = source;
+  const { repo, table, namespace } = source;
   const name = namespace + "." + table;
   const [column, setColumn] = useState(options[0]?.value ?? "");
   const [unique, setUnique] = useState(true);
@@ -150,30 +104,19 @@ export function Quality({
       current: string | null,
       name: string,
     ) {
-      const key = sqlIdentifier(name);
-      const sql = `SELECT count(*) AS total_rows, count(${key}) AS present_rows, count(DISTINCT ${key}) AS distinct_values FROM data`;
-      const result = await runQuery(
-        repo,
-        csrf,
-        version.commit,
-        [
-          {
-            alias: "data",
-            namespace: namespace.split("."),
-            table,
-            snapshot: version.snapshot ?? null,
-            current,
-          },
-        ],
-        sql,
+      // Compare lets users toggle uniqueness on the measured results.
+      return measureQuality(
+        {
+          ...source,
+          commit: version.commit,
+          snapshot: version.snapshot,
+          current,
+        },
+        name,
+        true,
         task.signal,
         lifetime,
-        false,
       );
-      lifetime.check();
-      if (!result.data || result.data.rows.length !== 1)
-        throw new Error("Missing quality statistics.");
-      return profile(result.data.rows[0]);
     }
     try {
       if (load) {

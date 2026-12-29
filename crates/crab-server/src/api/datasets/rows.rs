@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 use super::*;
 use crate::api::dataset_timing::{Phase, ReadTiming};
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Parameters {
     rev: String,
@@ -355,6 +355,35 @@ pub(super) async fn filter(
     Path(key): Path<(String, String)>,
     Query(mut params): Query<Parameters>,
 ) -> Result<Response, Problem> {
+    let selection = filter_selection(&mut params)?;
+    page(server, principal, key, params, selection).await
+}
+
+pub(super) fn view_selection(
+    view: &crate::cells::repository::dataset_exports::View,
+) -> Result<Selection, Problem> {
+    let filtered = view.conditions.is_some() || view.sort.is_some() || view.descending.is_some();
+    if let Some(query) = &view.query {
+        if filtered {
+            return Err(input("Use either search or a filter"));
+        }
+        return Ok(Selection::Search {
+            term: search_term(query).ok_or_else(|| input(SEARCH_TERM))?,
+            column: None,
+        });
+    }
+    if !filtered {
+        return Ok(Selection::Rows);
+    }
+    filter_selection(&mut Parameters {
+        conditions: view.conditions.clone(),
+        sort: view.sort.clone(),
+        descending: view.descending,
+        ..Parameters::default()
+    })
+}
+
+fn filter_selection(params: &mut Parameters) -> Result<Selection, Problem> {
     let invalid = || input("Pass up to eight typed comparisons and an optional sort column");
     let predicates = match (
         params.conditions.take(),
@@ -397,14 +426,7 @@ pub(super) async fn filter(
             nulls_first: !descending,
         }
     });
-    page(
-        server,
-        principal,
-        key,
-        params,
-        Selection::Filter { predicates, sort },
-    )
-    .await
+    Ok(Selection::Filter { predicates, sort })
 }
 
 #[derive(Serialize)]

@@ -49,7 +49,7 @@ async function publishAndInstall(slug, token) {
           "--registry",
           registry.href,
           "--cache",
-          join(root, cwd === publisher ? "push" : "pull"),
+          join(root, cwd === publisher ? "push" : args[0]),
         ],
         {
           cwd,
@@ -62,9 +62,35 @@ async function publishAndInstall(slug, token) {
         },
       );
     await npm(publisher, "publish");
-    await npm(consumer, "install", `${name}@1.0.0`);
+    await npm(publisher, "dist-tag", "add", `${name}@1.0.0`, "tested");
+    await npm(consumer, "install", `${name}@tested`);
+    const lock = await readFile(join(consumer, "package-lock.json"));
+    await npm(consumer, "ci");
+    assert.deepEqual(await readFile(join(consumer, "package-lock.json")), lock);
     assert.equal(
       await readFile(join(consumer, "node_modules", name, "index.js"), "utf8"),
+      source,
+    );
+    await npm(publisher, "deprecate", `${name}@1.0.0`, "Use another release");
+    const message = await npm(
+      consumer,
+      "view",
+      `${name}@1.0.0`,
+      "deprecated",
+      "--json",
+    );
+    assert.equal(JSON.parse(message.stdout), "Use another release");
+    await writeFile(
+      join(publisher, "package.json"),
+      JSON.stringify({ name: "unscoped-widget", version: "1.0.0" }),
+    );
+    await npm(publisher, "publish");
+    await npm(consumer, "install", "unscoped-widget@1.0.0");
+    assert.equal(
+      await readFile(
+        join(consumer, "node_modules", "unscoped-widget", "index.js"),
+        "utf8",
+      ),
       source,
     );
     console.log(
@@ -265,6 +291,25 @@ try {
   await expect(link).toBeVisible();
   assert.deepEqual(await (await page.request.get(path)).body(), bytes);
 
+  await button("Settings & Policy").click();
+  const pause = page.getByLabel("Pause content writes");
+  const strict = page.getByLabel("Require short-lived registry tokens");
+  const quota = page.getByLabel("Storage quota in bytes");
+  await strict.check();
+  await quota.fill(String(bytes.length + 4));
+  await pause.check();
+  await button("Save Policy").click();
+  const paused = page.getByText("Writes paused", { exact: true });
+  await expect(paused).toBeVisible();
+  await page.reload();
+  await expect(pause).toBeChecked();
+  await expect(strict).toBeChecked();
+  await expect(quota).toHaveValue(String(bytes.length + 4));
+  assert.deepEqual(await (await page.request.get(path)).body(), bytes);
+  await pause.uncheck();
+  await button("Save Policy").click();
+  await expect(paused).toBeHidden();
+
   await button("Access Tokens").click();
   await page.getByLabel("Token name").fill("Release reader");
   await button("Create Package Token").click();
@@ -295,6 +340,27 @@ try {
   await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
   await expect(secret).toHaveCount(0);
   assert.equal((await read()).status, 401);
+  await page.getByLabel("Token name").fill("Release publisher");
+  await page.getByRole("button", { name: /^Write write/ }).click();
+  await expect(button("15 minutes")).toHaveAttribute("aria-pressed", "true");
+  await expect(button("90 days")).toHaveCount(0);
+  await button("Create Package Token").click();
+  const writer = await secret.inputValue();
+  const publish = (version, body) =>
+    fetch(
+      new URL(`/pkg/${owner}/releases/generic/tool/${version}/file`, origin),
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${writer}` },
+        body,
+        redirect: "error",
+      },
+    );
+  const results = await Promise.all([publish(2, "left"), publish(3, "next")]);
+  assert.deepEqual(results.map((reply) => reply.status).sort(), [201, 403]);
+  const firstWon = results[0].status === 201;
+  const reuse = await publish(firstWon ? 3 : 2, firstWon ? "left" : "next");
+  assert.equal(reuse.status, 201);
   if (failures.length)
     throw new AggregateError(failures, "Registry clients failed");
 } finally {

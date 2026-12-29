@@ -214,6 +214,7 @@ async fn repository_alarm_recovers_sql_after_restart_without_maintenance() {
         lease: Uuid::now_v7(),
     };
     let job = Job {
+        paged: false,
         actor: crate::auth::Identity {
             issuer: "issuer".into(),
             subject: "alice".into(),
@@ -261,7 +262,7 @@ async fn repository_alarm_recovers_sql_after_restart_without_maintenance() {
         tokio::time::timeout(std::time::Duration::from_secs(30), restored.sql_work.recv()).await;
     let wake = message.unwrap().unwrap();
     assert_eq!(
-        (wake.repository, wake.requests),
+        (wake.repository, wake.work.requests),
         (repository, vec![attempt.request])
     );
     let input = Input {
@@ -277,6 +278,86 @@ async fn repository_alarm_recovers_sql_after_restart_without_maintenance() {
         .await
         .unwrap();
     assert_eq!(claimed.output, [Outcome::Resumed(job)]);
+    stop(restored.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repository_alarm_dispatches_queued_sql_once_after_cellar_restart() {
+    use iceberg_query::{Action, Attempt, Change, Input, Outcome, Restart};
+    let local = tempfile::TempDir::new().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let repository = Uuid::now_v7();
+    let started = runtime::test_node(local.path(), public.local_addr().unwrap()).await;
+    let cell = started.client.repository(repository).unwrap();
+    cell.client.initialize(repository).await.unwrap();
+    let attempt = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let statement = serde_json::from_value(serde_json::json!({
+        "request_id":attempt.request, "rev":"dev", "sql":"SELECT id FROM t",
+        "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}]
+    }))
+    .unwrap();
+    let action = Action::Enqueue {
+        share: Default::default(),
+        account: [1; 32],
+        digest: "digest".into(),
+        commit: "pinned".into(),
+        submission: iceberg_history::Submission {
+            owner: "actor".into(),
+            statement_hash: "hash".into(),
+            statement: Some(Box::new(statement)),
+            comparison: None,
+            background: true,
+            restart: Some(Restart {
+                actor: crate::auth::Identity {
+                    issuer: "issuer".into(),
+                    subject: "alice".into(),
+                    name: "Alice".into(),
+                },
+                reader: None,
+                ownership: 1,
+                placement: 1,
+            }),
+        },
+    };
+    let saved = cell
+        .client
+        .command::<Change>(&repository, identity(), vec![Input { attempt, action }])
+        .await
+        .unwrap();
+    assert_eq!(saved.output, [Outcome::Claimed(Some("pinned".into()))]);
+    stop(started.node).await;
+
+    let mut restored = runtime::test_node(local.path(), public.local_addr().unwrap()).await;
+    let cell = restored.client.repository(repository).unwrap();
+    restored.client.initialize(repository).await.unwrap();
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(30), restored.sql_work.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let entry = wake.work.queued.first().unwrap();
+    assert_eq!(entry.attempt, attempt);
+    assert_eq!(entry.account, [1; 32]);
+    let admit = async || {
+        cell.client
+            .command::<Change>(
+                &repository,
+                identity(),
+                vec![Input {
+                    attempt,
+                    action: Action::Admit,
+                }],
+            )
+            .await
+            .unwrap()
+            .output
+    };
+    assert!(
+        matches!(admit().await.as_slice(),[Outcome::Restart {commit,statement,..}] if commit == "pinned" && statement.contains("SELECT id FROM t"))
+    );
+    assert_eq!(admit().await, [Outcome::Expired]);
     stop(restored.node).await;
 }
 

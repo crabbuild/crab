@@ -187,6 +187,39 @@ pub(crate) struct RetentionPreview {
     pub truncated: bool,
 }
 
+/// Checks for work without assembling a full preview or opening a write transaction.
+pub(crate) struct RetentionDue;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum SweepWork {
+    Versions,
+    Uploads,
+}
+
+impl Read for RetentionDue {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 64;
+    type Input = ();
+    type Output = Option<SweepWork>;
+
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
+        let metadata = require_active_metadata(context)?;
+        if metadata.writes_paused {
+            return Ok(None);
+        }
+        if metadata.ecosystem == crate::packages::ECOSYSTEM_OCI {
+            return Ok(super::uploads::cleanup_due(context)?.then_some(SweepWork::Uploads));
+        }
+        let Some(policy) = metadata.retention else {
+            return Ok(None);
+        };
+        Ok(
+            (!candidates(context, &metadata.ecosystem, policy, 1)?.is_empty())
+                .then_some(SweepWork::Versions),
+        )
+    }
+}
+
 /// What a set of rules would remove now, without removing it.
 pub(crate) struct PreviewRetention;
 
@@ -200,7 +233,7 @@ impl Read for PreviewRetention {
         let metadata = require_active_metadata(context)?;
         let policy = match input.policy {
             Some(policy) => Some(policy.validate()?),
-            None => load_policy(context)?,
+            None => metadata.retention,
         };
         let mut counted: Vec<RetentionCandidate> = match policy {
             Some(policy) => candidates(context, &metadata.ecosystem, policy, MAX_COUNTED + 1)?
@@ -253,8 +286,8 @@ impl Mutation for ApplyRetention {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let metadata = require_active_metadata(context)?;
-        let Some(policy) = load_policy(context)? else {
+        let metadata = super::require_writable_metadata(context)?;
+        let Some(policy) = metadata.retention else {
             return Ok(MutationResult::Success(RetentionApplied {
                 removed: 0,
                 more: false,
@@ -324,16 +357,11 @@ fn candidates(
     // RubyGems stores each platform build of a gem version as its own
     // version, `VERSION-PLATFORM`, and gem versions never contain `-`.
     // Bundler resolves every platform of a release, so builds stay together.
-    let release = if ecosystem == ECOSYSTEM_RUBYGEMS {
-        "CASE WHEN instr(version, '-') > 0
-              THEN substr(version, 1, instr(version, '-') - 1) ELSE version END"
-    } else {
-        "version"
-    };
-    let rows = context.query(
-        &format!(
-            "WITH builds AS (
-                 SELECT package, version, created_at_ms, yanked, {release} AS release,
+    let sql = if ecosystem == ECOSYSTEM_RUBYGEMS {
+        "WITH builds AS (
+                 SELECT package, version, created_at_ms, yanked,
+                        CASE WHEN instr(version, '-') > 0 THEN substr(version, 1, instr(version, '-') - 1)
+                             ELSE version END AS release,
                         EXISTS (SELECT 1 FROM pkg_tags t
                                 WHERE t.package = v.package AND t.version = v.version)
                         OR EXISTS (SELECT 1 FROM pkg_restores p
@@ -365,7 +393,27 @@ fn candidates(
              WHERE r.position > ? AND r.last_ms <= ? AND r.protected = 0
              ORDER BY r.first_ms ASC, r.package ASC, r.release ASC, b.version ASC
              LIMIT ?"
-        ),
+    } else {
+        // One build per release. Walk oldest first and probe the last
+        // protected rank in the latest index. A bounded pass can stop
+        // without sorting the entire registry on every batch.
+        "SELECT v.package, v.version, v.created_at_ms, v.version,
+                (SELECT COALESCE(SUM(a.size), 0) FROM pkg_assets a
+                 WHERE a.package = v.package AND a.version = v.version)
+         FROM pkg_versions v
+         WHERE v.deleted_at_ms IS NULL AND v.created_at_ms <= ?3
+           AND NOT EXISTS (SELECT 1 FROM pkg_tags t WHERE t.package = v.package AND t.version = v.version)
+           AND NOT EXISTS (SELECT 1 FROM pkg_restores p WHERE p.package = v.package AND p.version = v.version
+                           AND p.restored_at_ms > ?1)
+           AND (-v.yanked, v.created_at_ms, v.version) < (
+               SELECT -k.yanked, k.created_at_ms, k.version FROM pkg_versions k
+               WHERE k.package = v.package AND k.deleted_at_ms IS NULL
+               ORDER BY k.yanked, k.created_at_ms DESC, k.version DESC LIMIT 1 OFFSET (?2 - 1)
+           )
+         ORDER BY v.created_at_ms, v.package, v.version LIMIT ?4"
+    };
+    let rows = context.query(
+        sql,
         &[
             // One sweep interval lets an owner pin a restored version even
             // when a retention command was already queued at restore time.

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
 
-const [base, revision] = process.argv.slice(2);
+const [base, revision, workflowPath] = process.argv.slice(2);
 const origin = new URL(base);
 assert.equal(origin.hostname, "127.0.0.1");
 const browser = await chromium.launch();
@@ -64,7 +64,7 @@ try {
   await studio
     .getByRole("button", { name: "Download JSONL" })
     .click({ timeout: 40000 });
-  const { readFile } = await import("node:fs/promises");
+  const { readFile, writeFile } = await import("node:fs/promises");
   assert.equal(
     await readFile(await (await download).path(), "utf8"),
     '{"id":3}\n{"id":4}\n',
@@ -88,6 +88,27 @@ try {
   assert.equal(report.rows, 2);
   assert.equal(report.status, "No findings");
   assert.equal(report.fields[0].name, "id");
+  await studio.getByText("Check duplicates").click();
+  await expect(
+    studio.getByText("Duplicate rows beyond first occurrences · 0"),
+  ).toBeVisible();
+  await studio
+    .getByLabel("Baseline quality report")
+    .setInputFiles(await (await reportDownload).path());
+  await expect(studio.getByText(/Schema gate passed/).first()).toBeVisible();
+
+  await studio.getByText("Require a quality check").click();
+  const workflowFile = page.waitForEvent("download");
+  await studio.getByText("Download workflow").click();
+  const yaml = await readFile(await (await workflowFile).path(), "utf8");
+  assert(yaml.includes("30 5 * * *"));
+  const contract = JSON.parse(
+    Buffer.from(yaml.match(/python3 -I - '([^']+)'/)[1], "base64").toString(),
+  );
+  assert.equal(contract.commit, revision);
+  assert.equal(contract.unique, null);
+  assert(contract.files[0].endsWith(".parquet"));
+  await writeFile(workflowPath, yaml);
 
   // Both compressed shards and their declared types must reach DuckDB.
   await page.goto("/alice/typed/datasets/other-labels");
@@ -251,6 +272,26 @@ try {
   await expect(
     rows.getByRole("cell", { name: "9007199254740993", exact: true }),
   ).toBeVisible({ timeout: 45000 });
+  await studio.getByRole("button", { name: "Analyze & export" }).click();
+
+  await analysis.getByText("Background export · All matches").click();
+  await analysis
+    .getByRole("checkbox", { name: /Partition by source row/ })
+    .check();
+  await analysis.getByRole("combobox", { name: "Background format" }).click();
+  await page.getByRole("option", { name: "Parquet" }).click();
+  await analysis.getByText("Queue all matches").click();
+  const artifact = page.waitForEvent("download", { timeout: 45000 });
+  await analysis
+    .getByText("Download part 1 · PARQUET")
+    .click({ timeout: 40000 });
+  const parquetBytes = await readFile(await (await artifact).path());
+  assert.equal(parquetBytes.subarray(0, 4).toString(), "PAR1");
+  assert.equal(parquetBytes.subarray(-4).toString(), "PAR1");
+  await expect(analysis.getByText(/1 matched/)).toBeVisible();
+  await analysis.getByRole("button", { name: "Revoke", exact: true }).click();
+  await expect(analysis.getByText("Download part 1 · PARQUET")).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await studio.getByRole("button", { name: "Remove condition 1" }).click();
   await studio
     .getByRole("button", { name: "Gallery", exact: true })
@@ -344,6 +385,12 @@ try {
   await expect(
     reviewRows.getByRole("link", { name: /Head row 1/ }),
   ).toHaveAttribute("href", new RegExp(edit.oid + ".*row=1"));
+  const keyed = page.getByRole("region", { name: "Primary key comparison" });
+  await keyed.getByText("Compare by key").click({ timeout: 45000 });
+  await expect(keyed.getByRole("status")).toContainText("1 modified");
+  await expect(
+    keyed.getByText("modified · [9007199254740993]", { exact: true }),
+  ).toBeVisible();
   await page.goto("/alice/edits/datasets/main");
   await studio.getByText("Lineage, quality and releases").click();
   await studio

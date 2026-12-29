@@ -269,7 +269,7 @@ export function PackageInspector({
   packageName,
   selectedVersion,
   csrf,
-  owner,
+  canWrite,
   initialSubtab = "assets",
   onBack,
   onSelectVersion,
@@ -280,7 +280,7 @@ export function PackageInspector({
   packageName: string;
   selectedVersion?: string;
   csrf: string;
-  owner: boolean;
+  canWrite: boolean;
   initialSubtab?: string;
   onBack: () => void;
   onSelectVersion: (version: string, subtab?: string) => void;
@@ -453,7 +453,7 @@ export function PackageInspector({
 
         return (
           <div className="grid min-w-0 grid-cols-1 gap-5">
-            {owner && target && (
+            {canWrite && target && (
               <VersionActionDialog
                 registry={registry}
                 csrf={csrf}
@@ -786,7 +786,7 @@ export function PackageInspector({
               </TabsContent>
 
               <TabsContent value="versions" className="mt-4 grid gap-4">
-                {owner && (
+                {canWrite && (
                   <Card size="sm">
                     <CardHeader>
                       <CardTitle className="text-sm">
@@ -918,7 +918,7 @@ export function PackageInspector({
                             </TableCell>
                             <TableCell className="text-right">
                               <div className="inline-flex items-center gap-1">
-                                {owner && !isDeleted && (
+                                {canWrite && !isDeleted && (
                                   <>
                                     <Button
                                       type="button"
@@ -948,7 +948,7 @@ export function PackageInspector({
                                     </Button>
                                   </>
                                 )}
-                                {owner && isDeleted && (
+                                {canWrite && isDeleted && (
                                   <Button
                                     type="button"
                                     size="xs"

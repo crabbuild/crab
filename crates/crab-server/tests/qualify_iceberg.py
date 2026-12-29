@@ -1646,7 +1646,7 @@ s3.aws-secret-key={SECRET}
 
 
 def append_recovery_gate(tables):
-    """Hide one committed response, then lose a different request before it lands."""
+    """Distinguish a lost reply from a rolled-back or unpublished write."""
     from unittest.mock import patch
 
     table = tables.create_table("qualification.recovery", schema=SCHEMA, properties={"commit.retry.num-retries": "0"})
@@ -1664,6 +1664,22 @@ def append_recovery_gate(tables):
     assert current.current_snapshot().snapshot_id == snapshot
     assert_ids(current, [1])
 
+    def advance_head(*args, **kwargs):
+        commit(*args, **kwargs)
+        # Another writer can publish between the lost reply and our refresh.
+        # Keep its distinct receipt so an implementation returning head fails.
+        with patch.object(tables, "commit_table", commit):
+            tables.load_table("qualification.recovery").append(rows(7))
+        raise requests.Timeout("lost acknowledgement")
+
+    with patch.object(tables, "commit_table", side_effect=advance_head) as send:
+        snapshot = writer.append(rows(6))
+        assert send.call_count == 1
+    current = tables.load_table("qualification.recovery")
+    assert current.current_snapshot().parent_snapshot_id == snapshot
+    assert writer.pending_id is None
+    assert_ids(current, [1, 6, 7])
+
     # An independent producer can still advance the parent. A proven
     # rejection must leave the handle usable without replaying the batch.
     current.append(rows(2))
@@ -1675,6 +1691,28 @@ def append_recovery_gate(tables):
         raise AssertionError("stale append passed with retries disabled")
     writer.append(rows(4))
 
+    separate = tables.create_table("qualification.rollback", schema=SCHEMA)
+    separate.append(rows(0))
+    rollback_base = separate.current_snapshot().snapshot_id
+
+    def roll_back(*args, **kwargs):
+        committed = commit(*args, **kwargs)
+        with patch.object(tables, "commit_table", commit):
+            latest = tables.load_table("qualification.rollback")
+            latest.manage_snapshots().rollback_to_snapshot(rollback_base).commit()
+            assert latest.snapshot_by_id(committed.metadata.current_snapshot_id) is not None
+        raise requests.Timeout("lost reply before rollback")
+
+    reverted = TableAppender(separate)
+    with patch.object(tables, "commit_table", side_effect=roll_back):
+        try:
+            reverted.append(rows(8))
+        except requests.Timeout:
+            assert reverted.pending_id
+        else:
+            raise AssertionError("rolled-back append acknowledged")
+    assert_ids(tables.load_table("qualification.rollback"), [0])
+
     with patch.object(tables, "commit_table", side_effect=requests.Timeout) as send:
         try:
             writer.append(rows(5))
@@ -1683,14 +1721,14 @@ def append_recovery_gate(tables):
         else:
             raise AssertionError("unconfirmed batch acknowledged")
         try:
-            writer.append(rows(6))
+            writer.append(rows(9))
         except RuntimeError as error:
             assert writer.pending_id and f"crab.append-id={writer.pending_id}" in str(error)
         else:
             raise AssertionError("queued batch passed an unresolved append")
         assert send.call_count == 1
-    assert_ids(tables.load_table("qualification.recovery"), [1, 2, 4])
-    print("Verified lost append response, stale parent and unresolved write fence", flush=True)
+    assert_ids(tables.load_table("qualification.recovery"), [1, 2, 4, 6, 7])
+    print("Verified lost replies at head and after another write, rollback, stale parent and unresolved write fence", flush=True)
 
 
 def writer_gate(tables, *, coordinated=False, independent_catalog=None):
@@ -1808,12 +1846,15 @@ def mixed_compaction_gate():
     began = time.monotonic()
     acknowledged, uncertain = {}, {}
     seen = set(range(4))
-    waves = [0, 0, 0]
+    completed = [[], [], []]
+    attempts = [0, 0, 0]
     value = 4
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         while not Path("mixed-finished").exists():
             stage = 2 if Path("mixed-return").exists() else int(Path("mixed-peer").exists())
             endpoint = peer if stage == 1 else original
+            started = time.monotonic()
+            attempts[stage] += 1
             read = pool.submit(scan, endpoint)
             writes = [pool.submit(append, endpoint, value), pool.submit(append, peer if stage == 0 else endpoint, value + 1)]
             current = read.result()
@@ -1831,20 +1872,32 @@ def mixed_compaction_gate():
                     uncertain[value] = pending
                 value += 1
             if current is not None and committed == 2:
-                waves[stage] += 1
+                completed[stage].append((time.monotonic() - started) * 1000)
                 if stage == 0:
                     Path("mixed-ready").touch()
             time.sleep(3)
 
     # A passing run needs repeated successful reads and writes on each
     # survivor, not just connection attempts during the recovery windows.
+    waves = [len(times) for times in completed]
+    for label, total, times in zip(("initial", "peer", "return"), attempts, completed):
+        print(f"Mixed {label}: {len(times)}/{total} complete waves", flush=True)
+        if len(times) >= 2:
+            percentiles = statistics.quantiles(times, n=100, method="inclusive")
+            print(f"Complete wave ms p50={percentiles[49]:.1f} p95={percentiles[94]:.1f} "
+                  f"p99={percentiles[98]:.1f}", flush=True)
     assert waves[0] and min(waves[1:]) >= 3, waves
     table = load(original)
     history = table.snapshots()
     assert sum(s.summary.operation == Operation.REPLACE for s in history) == 1
     by_id = {s.snapshot_id: s.summary.get("crab.append-id") for s in history}
-    assert all(by_id.get(receipt) for receipt in acknowledged.values())
-    recovered = {row for row, pending in uncertain.items() if pending in by_id.values()}
+    # A duplicated receipt could otherwise mask another writer's unacknowledged
+    # publication even when the final row set and snapshot count look right.
+    confirmed = {by_id.get(receipt) for receipt in acknowledged.values()}
+    assert None not in confirmed and len(confirmed) == len(acknowledged)
+    published = {value for value in by_id.values() if value}
+    recovered = {row for row, pending in uncertain.items() if pending in published}
+    assert len(published) == len(acknowledged) + len(recovered)
     expected = set(range(4)) | acknowledged.keys() | recovered
     assert seen <= expected
     assert len(history) == 3 + len(acknowledged) + len(recovered)
@@ -2064,6 +2117,9 @@ def main():
         table.append(rows(1, 2, 3))
         table.append(rows(4, 5, 6))
         assert len(list(table.scan().plan_files())) == 2
+        export = tables.create_table("recovery.export_rows", schema=SCHEMA)
+        export.append(pa.table({"id": range(150000)}, schema=SCHEMA))
+        export.append(pa.table({"id": range(150000, 300001)}, schema=SCHEMA))
         return
     if phase == "advance":
         tables.load_table("qualification.events").append(rows(4))

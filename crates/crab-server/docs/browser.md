@@ -504,10 +504,27 @@ See [required quality checks](checks.md#require-a-crab-tables-quality-check).
 
 1. Open **Quality & access** beside the table name. On phones, use the
    shield or alert icon. Administrators can edit **Settings**.
-2. Enter an owner and classification. To enable checks, select a branch,
-   one column, minimum rows, maximum null percentage and optional uniqueness.
-3. Save to queue a check. Open **Checks** for in-app alerts and the last
-   20 results. **Audit** shows administrators the last 20 policy changes.
+2. Enter an owner and classification. Enable **Schedule server checks**
+   and select a branch. The editor loads columns from that branch, even
+   when you opened a historical snapshot. Choose a column and thresholds.
+3. Optionally choose **Test rule**. This runs one foreground SQL scan at
+   the displayed commit and leaves the schedule unchanged. Adjust the row
+   and null thresholds to reuse those counts. **Refresh branch** loads the
+   latest commit and clears the preview.
+4. Save to queue a check. **Checks** shows alerts and the last 20 results.
+   Open a linked commit to inspect the table as checked. Links require
+   the matching policy in the current settings or retained audit history.
+
+Drafts survive switching tabs and closing the dialog on the same table.
+Reloading the page or leaving the table can discard them. If another
+administrator saves first, choose **Review saved settings** before
+discarding the draft. **Audit** shows the last 20 policy changes.
+
+On save, the server checks that the selected column still exists in the
+branch's current schema. A missing column leaves the previous policy and
+schedule intact. Refresh the branch, select a current column and save again.
+Checks follow the column by name. Review the schedule after schema changes,
+including replacing a column under the same name.
 
 Each enabled save schedules a SQL scan under the saving administrator.
 The repository owner runs one due check per maintenance pass. Hourly,
@@ -536,6 +553,9 @@ control access to the underlying data.
 Repository administrators can open **SQL compute access** in the Tables list
 to grant or revoke compute for direct members. Users also need current table
 and S3 access. Removing membership pauses a grant until the account rejoins.
+Set **Weight** from 1 to 8 to adjust a member’s share of background worker
+time during contention. The change applies to new saved submissions.
+A higher weight does not increase concurrency limits.
 
 - Start with the sample query or enter one read-only SELECT against `data`.
   Add a second table by name, such as `analytics.customers`, to join it as
@@ -559,11 +579,21 @@ and S3 access. Removing membership pauses a grant until the account rejoins.
   history for the original SQL or comparison request. Check for the run
   before resubmitting an unconfirmed request. Open **Query history** and choose
   **Refresh history** to see status, commit, input snapshots, scan bytes and retained
-  size. **View result** opens a completed background result up to 4 MiB.
-  History keeps up to 24 runs per account and repository. Active runs
-  and up to six favorites keep their slots. **Delete run** removes a
+  size. **View result** loads up to 1,000 rows. Navigate with **Next page**
+  and **Previous page**. Charts, filters and downloads apply to the current
+  page. Select **Load all rows** to work with the full result up to 4 MiB.
+  For larger results, **Download Arrow** saves the complete stream. Retry an
+  interrupted download from the beginning. Local background queries can
+  return up to 4,096 pages within the shared 1 GiB repository budget.
+- History holds up to 24 runs per account and repository. Active runs and
+  up to six favorites keep their slots. Background SQL and comparison
+  results expire after 24 hours, including favorites. Ordinary history
+  expires after seven days or earlier on rotation. A favorite keeps the
+  receipt and any saved SQL until you remove it. **Delete run** removes a
   finished receipt, its saved SQL and retained results.
-  **Cancel run** stops a running background query. If completion wins,
+  Saved background SQL can wait in the queue for up to two minutes.
+  SQL result IDs remain usable through the API after history rotation.
+  **Cancel run** stops a queued or running background query. If completion wins,
   the result stays available. Refresh history after a failed cancellation
   to check the winning state before retrying.
   **Reopen** copies a retained statement into a fresh tab. For a different
@@ -726,6 +756,34 @@ as JSON pinned to the repository ID, commit, configuration and split.
 The report uses the loaded profile without scanning rows. Unprofiled
 fields remain unknown.
 
+**Check duplicates** reads small pinned splits locally (up to 10,000 rows,
+100 pages and 16 MiB). Larger or sharded splits run on the server. Match complete records or a non-null
+scalar field. Open example row links to investigate. Download after a
+successful scan to require the same check on future reports. The report
+includes the field and duplicate count without row values.
+
+Select a trusted **Baseline quality report** to require identical field
+names and observed types. Choose the maximum allowed increase in missing
+rates in percentage points. PR comparisons run this schema check against
+the base profile with zero tolerance. It is advisory in the browser.
+Class label changes are reviewed separately.
+
+For a repository rule and scheduled monitoring, [require a dataset quality
+check](checks.md#require-a-dataset-quality-check). Downloading the workflow
+leaves repository settings unchanged.
+
+For CI, use trusted reports from the same repository and split. Run with
+Node 24 from the repository root, substituting the candidate commit for
+`$HEAD_SHA` and the allowed increase for `1`.
+
+```sh
+node packages/ui/scripts/dataset-quality.mjs baseline.json candidate.json "$HEAD_SHA" 1
+```
+
+Exit 0 means the contract passed. Exit 1 means drift or a uniqueness
+violation. Exit 2 means missing, partial, invalid or mismatched evidence.
+The command compares local reports and does not authenticate their origin.
+
 **Server SQL** can count the split or group by the indexed field when its
 values are in 0–511. The browser SQL workbench requires a version-1 split.
 
@@ -769,8 +827,19 @@ For a shared, non-sharded split with a viewer, enter a one-based starting
 row and choose **Compare rows**. The review reads up to ten source positions
 on each side. Reordering can shift records. Follow a base or head link to
 inspect the original row. A matching window says nothing about later rows.
-Open a
-profile in Data Studio to prepare an unindexed revision. On a writable
+For reordered data, choose shared primary key fields and **Compare by key**.
+Only unique, non-null scalar keys qualify. The browser reads each pinned
+split on demand (up to 10,000 rows, 100 pages and 16 MiB per side). An
+incomplete scan gives no totals. Download the JSON report for all changed
+records including their values and zero-based source indices.
+
+For larger or sharded splits, the server compares up to 16 key fields in
+one repository. The server returns complete totals and links to up to 20
+examples. Both server checks require prepared revisions and stop without
+totals above 250,000 rows, 512 pages or 256 MiB per side, or after 25 seconds.
+Use smaller splits if a review exceeds those limits.
+
+Open a profile in Data Studio to prepare an unindexed revision. On a writable
 branch, **Draft dataset release tag** opens the existing release form with
 the selected commit and training reference. Review the tag and publish there.
 
@@ -812,13 +881,36 @@ Download the original selection as JSONL for exact integers and nested
 values. CSV supports up to 256 fields and prefixes formula-like text with
 an apostrophe. These local downloads create no export job.
 
+For larger selections, administrators can open **Analyze & export →
+Background export · All matches**. Choose JSONL, CSV or Parquet, then
+**Queue all matches**. The job starts at the beginning of the pinned view
+and follows the same filters or search, sort order and projected fields.
+It exports viewer rows, not SQL results. Reopen export history to download.
+
+Jobs stop without publishing partial data above 100,000 matches, 256 pages,
+64 MiB of JSON Lines or 64 MiB of output. CSV and Parquet require columns
+and at most 8 million cells. CSV protects spreadsheet-sensitive text with
+an apostrophe. Parquet uses JSON for nested and mixed fields. Use JSONL to
+preserve the distinction between absent fields and nulls.
+
+For a larger source-ordered view, clear sorting and choose **Partition by
+source row**. This divides up to 800,000 source rows into at most 16 parts
+of 50,000 rows, including rows excluded by the filter. Up to three workers
+can claim independent ranges. Each part has its own byte, cell, page and
+time budgets. No files appear until every part completes.
+
+Download nonempty parts in numerical order. Each has its own row count,
+BLAKE3 and authorization check. CSV headers and inferred Parquet types may
+vary by part. Choose JSONL when fields are sparse. Revoke the job to stop
+access to all its parts.
+
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
 and all fields regardless of projection, filtering or sort.
 
 The requesting admin can download, inspect download authorization counts and revoke the
 export. Access ends after 24 hours. Revocation cannot recall downloaded copies.
-The export controls apply only to this background operation. They do not
+The export controls apply only to these background operations. They do not
 restrict Git clones, direct downloads, SQL or the regular read APIs.
 
 Switch from **Table** to **Charts** to choose a histogram, line chart, scatter

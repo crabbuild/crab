@@ -76,6 +76,7 @@ export function DeletedVersions({
                     <Button
                       variant="outline"
                       size="sm"
+                      disabled={registry.writes_paused}
                       onClick={() => setTarget(item)}
                     >
                       <HistoryIcon /> Restore
@@ -120,7 +121,7 @@ export function DeletedVersions({
           </>
         )}
       </Result>
-      {target && (
+      {target && !registry.writes_paused && (
         <VersionActionDialog
           registry={registry}
           csrf={csrf}

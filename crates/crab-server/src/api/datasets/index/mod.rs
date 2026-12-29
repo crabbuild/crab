@@ -29,6 +29,7 @@ use crate::{
 mod columnar;
 mod convert;
 pub(super) use columnar::{SCAN_FILES, sql};
+pub(super) use convert::{export_csv, export_parquet};
 mod db;
 pub(super) use db::scalar;
 #[cfg_attr(

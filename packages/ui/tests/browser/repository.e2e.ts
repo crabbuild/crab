@@ -7476,6 +7476,20 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
       });
     expect(searchParams.get("config")).toBe("default");
     expect(searchParams.get("split")).toBe("train");
+    if (action === "review") {
+      expect(searchParams.get("keys")).toBe("[]");
+      return route.fulfill({
+        json: {
+          commit: oid,
+          base: null,
+          config: "default",
+          split: "train",
+          keys: [],
+          rows: 120000,
+          result: { duplicates: 1, examples: [{ first: 1, repeat: 120000 }] },
+        },
+      });
+    }
     if (action === "profile") {
       profileReads++;
       return profileReads === 1
@@ -7622,6 +7636,15 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
     await report.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
   ).toBe(true);
   await expectNoAccessibilityViolations(page);
+  await report.getByText("Check duplicates").click();
+  await expect(
+    report.getByText("Duplicate rows beyond first occurrences · 1"),
+  ).toBeVisible();
+  await expect(report.getByText("Row 120000")).toHaveAttribute(
+    "href",
+    /row=120000/,
+  );
+  await report.getByText("Clear scan").click();
   await profile.getByRole("searchbox", { name: "Find a column" }).fill("lang");
   await expect(profile.getByRole("link", { name: "score Number" })).toHaveCount(
     0,
@@ -7631,7 +7654,7 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
   await expect(
     profile.getByRole("region", { name: "Top values" }),
   ).toContainText("79,999");
-  expect(reads).toEqual(["splits", "profile", "profile"]);
+  expect(reads).toEqual(["splits", "profile", "profile", "review"]);
   await expectNoAccessibilityViolations(page);
   await profile.getByRole("link", { name: "Filter rows" }).click();
   const filter = studio.getByRole("form", { name: "Filter dataset rows" });
@@ -12496,6 +12519,108 @@ for (const unsaved of [false, true])
       ).toContainText("Newer authored draft");
   });
 
+test("Data Studio queues partitioned views and downloads only complete parts", async ({
+  page,
+}) => {
+  const source = { commit: oid, config: "default", split: "train" };
+  let status = "empty";
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...source, files: ["train.jsonl"], viewer: true }],
+        },
+      });
+    if (pathname.endsWith("/profile") || pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          ...source,
+          state: "ready",
+          rows: 110000,
+          columns: pathname.endsWith("/profile") ? [] : undefined,
+        },
+      });
+    if (pathname.endsWith("/exports/one")) {
+      expect(searchParams.get("part")).toBe("3");
+      return route.fulfill({
+        contentType: "application/x-ndjson",
+        body: '{"id":109999}\n',
+      });
+    }
+    if (pathname.endsWith("/exports")) {
+      if (route.request().method() === "POST") {
+        expect(route.request().postDataJSON().view).toMatchObject({
+          partitioned: true,
+          format: "jsonl",
+          conditions: '[{"column":"id","op":"ge","value":12}]',
+        });
+        status = "running";
+        return route.fulfill({ status: 202, json: { id: "one" } });
+      }
+      return route.fulfill({
+        json: {
+          items:
+            status === "empty"
+              ? []
+              : [
+                  {
+                    id: "one",
+                    source,
+                    state: status,
+                    matched: status === "ready" ? 109988 : null,
+                    selection: true,
+                    format: "jsonl",
+                    part_count: 3,
+                    completed: status === "ready" ? 3 : 1,
+                    created: 0,
+                    expires: 90000,
+                    bytes: null,
+                    releases: 0,
+                    attempts: 3,
+                    parts: [1, 2, 3].map((number) => ({
+                      number,
+                      matched:
+                        number === 3 ? 10000 : number === 1 ? 49988 : 50000,
+                      bytes: 44000,
+                      blake3: "a".repeat(64),
+                    })),
+                  },
+                ],
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ...source,
+        rows: [{ row_idx: 12, row: { id: 12 } }],
+        next_offset: 13,
+      },
+    });
+  });
+  const criteria = JSON.stringify([{ column: "id", op: "ge", value: "12" }]);
+  await page.goto(
+    "/team/project/datasets/main?criteria=" + encodeURIComponent(criteria),
+  );
+  await page.getByText("Analyze & export").click();
+  const dialog = page.getByRole("dialog", { name: "Analyze & export" });
+  await dialog.getByText("Background export · All matches").click();
+  await dialog
+    .getByRole("checkbox", { name: /Partition by source row/ })
+    .check();
+  await dialog.getByText("Queue all matches").click();
+  await expect(dialog.getByText("1 of 3 parts complete")).toBeVisible();
+  await expect(dialog.getByText(/Download part/)).toHaveCount(0);
+  status = "ready";
+  await dialog.getByText("Refresh history").click();
+  const pending = page.waitForEvent("download");
+  await dialog.getByText("Download part 3 · JSONL").click();
+  const file = await pending;
+  expect(file.suggestedFilename()).toBe("dataset-one-part-3.jsonl");
+  expect(await readFile(await file.path(), "utf8")).toBe('{"id":109999}\n');
+});
+
 test("Data Studio projects sharded columns and keeps paging and filters revision-pinned", async ({
   page,
 }) => {
@@ -12589,8 +12714,16 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     });
   });
 
-  await page.goto(`/team/project/datasets/${oid}`);
+  await page.goto(`/team/project/datasets/${oid}?scenario=huggingface`);
   const studio = page.getByRole("region", { name: "Data Studio" });
+  await studio.getByRole("button", { name: "Use with…" }).click();
+  await page.getByRole("menuitem", { name: "Dataset Viewer API" }).click();
+  const viewer = page.getByRole("dialog", {
+    name: "Use with Dataset Viewer API",
+  });
+  await expect(viewer).toContainText("Rows use logical field names");
+  await expect(viewer).toContainText("revision=" + oid);
+  await page.keyboard.press("Escape");
   await expect(
     studio.getByRole("columnheader", { name: "label" }),
   ).toBeVisible();
@@ -14970,6 +15103,25 @@ test("Data Studio analyzes and exports the complete pinned selection without lea
   let mismatch = false;
   await page.route("**/api/repos/team/project/datasets/**", (route) => {
     const { pathname, searchParams: p } = new URL(route.request().url());
+    if (pathname.endsWith("/exports")) {
+      if (route.request().method() === "POST") {
+        const request = route.request().postDataJSON();
+        expect(request).toMatchObject({
+          rev: oid,
+          config: "default",
+          split: "train",
+          view: {
+            format: "parquet",
+            sort: "id",
+            descending: true,
+            conditions: '[{"column":"id","op":"ge","value":9007199254740992}]',
+          },
+        });
+        expect(request).not.toHaveProperty("offset");
+        return route.fulfill({ status: 202, json: { id: request.request_id } });
+      }
+      return route.fulfill({ json: { items: [] } });
+    }
     expect(p.get("rev")).toBe(oid);
     if (pathname.endsWith("/splits"))
       return route.fulfill({
@@ -15027,6 +15179,20 @@ test("Data Studio analyzes and exports the complete pinned selection without lea
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Analyze & export" }).click();
   const dialog = page.getByRole("dialog", { name: "Analyze & export" });
+  await dialog.getByText("Background export · All matches").click();
+  await dialog.getByRole("combobox", { name: "Background format" }).click();
+  await page.getByRole("option", { name: "Parquet" }).click();
+  const submitted = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname.endsWith("/exports"),
+  );
+  await dialog.getByText("Queue all matches").click();
+  expect((await submitted).status()).toBe(202);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await dialog.getByText("Background export · All matches").click();
   await dialog.getByRole("button", { name: "Use this page (1)" }).click();
   await expect(dialog.getByText(/This page · 1 row/)).toBeVisible();
   expect(offsets).toEqual([]);
@@ -15067,4 +15233,109 @@ test("Data Studio analyzes and exports the complete pinned selection without lea
   await expect(
     dialog.getByRole("button", { name: "Download JSONL" }),
   ).toHaveCount(0);
+});
+
+test("Data Studio checks duplicates and applies a pinned contract without sharing values", async ({
+  page,
+}) => {
+  const split = { config: "default", split: "train" };
+  let reads = 0;
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...split,
+          state: "ready",
+          commit: oid,
+          rows: 2,
+          truncated: false,
+          columns: [
+            {
+              name: "id",
+              absent: 0,
+              nulls: 0,
+              types: { text: 2 },
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    if (pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          rows: 2,
+          converted_parquet: false,
+        },
+      });
+    reads++;
+    return route.fulfill({
+      json: {
+        ...split,
+        commit: oid,
+        next_offset: null,
+        rows: [0, 1].map((row_idx) => ({
+          row_idx,
+          row: { id: "sensitive", row_idx },
+        })),
+      },
+    });
+  });
+  await page.goto(`/team/project/datasets/${oid}?panel=profile`);
+  await page.getByRole("button", { name: "Quality report" }).click();
+  const report = page.getByRole("region", { name: "Dataset quality report" });
+  await report.getByText("Require a quality check").click();
+  await report.getByRole("combobox", { name: "Drift schedule" }).click();
+  await page.getByRole("option", { name: "Mondays" }).click();
+  await report.getByText("Approved split · 1 file · 2 rows").click();
+  await expect(report.getByText("train.jsonl")).toBeVisible();
+  await report.getByRole("combobox", { name: "Allowed row decrease" }).click();
+  await page.getByRole("option", { name: "5%", exact: true }).click();
+  const workflow = page.waitForEvent("download");
+  await report.getByText("Download workflow").click();
+  const yaml = await readFile(await (await workflow).path(), "utf8");
+  expect(
+    JSON.parse(
+      Buffer.from(
+        yaml.split("python3 -I - '")[1].split("'")[0],
+        "base64",
+      ).toString(),
+    ).shrink,
+  ).toBe(5);
+  expect(yaml).toContain("30 5 * * 1");
+  expect(yaml).toContain("opened, synchronize, reopened");
+  expect(yaml).not.toContain("sensitive");
+  await report.getByRole("combobox", { name: "Match duplicates by" }).click();
+  await page.getByRole("option", { name: "id", exact: true }).click();
+  expect(reads).toBe(0);
+  await report.getByText("Check duplicates").click();
+  await expect(
+    report.getByText("Duplicate rows beyond first occurrences · 1"),
+  ).toBeVisible();
+  await expect(report.getByRole("link", { name: "Row 2" })).toHaveAttribute(
+    "href",
+    new RegExp(oid + ".*row=2"),
+  );
+  const pending = page.waitForEvent("download");
+  await report.getByText("Download report").click();
+  const file = await (await pending).path();
+  expect(await readFile(file, "utf8")).not.toContain("sensitive");
+  await report.getByLabel("Baseline quality report").setInputFiles(file);
+  await expect(report.getByText(/Schema gate failed/)).toBeVisible();
+  await expect(report.getByText(/Resolve duplicate keys/)).toBeVisible();
+  await expect(report.getByText("Download workflow")).toHaveCount(0);
+  await report.getByText("Clear scan").click();
+  await expect(report.getByText(/Run the same duplicate scan/)).toBeVisible();
+  expect(reads).toBe(1);
 });

@@ -8,6 +8,7 @@ mod projection;
 mod ranges;
 #[path = "../iceberg/scan_plan.rs"]
 mod scan_plan;
+mod stream;
 mod sum;
 
 use bytes::Bytes;
@@ -167,6 +168,9 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
     let operation: Operation = serde_json::from_slice(&receive(1024)?)?;
     if matches!(operation, Operation::Explain) {
         return explain(query).await;
+    }
+    if matches!(operation, Operation::Stream) && kind == InputKind::Iceberg {
+        return stream::send(query).await;
     }
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
@@ -360,7 +364,12 @@ async fn explain(query: Query) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&steps)?)
 }
 
-async fn execute(query: Query) -> Result<Vec<u8>> {
+async fn rows(
+    query: Query,
+) -> Result<(
+    datafusion::physical_plan::SendableRecordBatchStream,
+    Option<String>,
+)> {
     let Query {
         ctx, plan, dataset, ..
     } = query;
@@ -375,6 +384,12 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
         .await?
         .execute_stream()
         .await?;
+    Ok((stream, lineage))
+}
+
+async fn execute(query: Query) -> Result<Vec<u8>> {
+    let dataset = query.dataset;
+    let (stream, lineage) = rows(query).await?;
     if dataset {
         return dataset_rows(stream).await;
     }

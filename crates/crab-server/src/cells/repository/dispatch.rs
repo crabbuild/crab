@@ -365,6 +365,8 @@ pub(in crate::cells) fn dispatch_mutation(
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
         iceberg_controls::Change::ID => invoke_mutation::<iceberg_controls::Change>(context, input),
         iceberg_compute::Set::ID => invoke_mutation::<iceberg_compute::Set>(context, input),
+        #[cfg(test)]
+        iceberg_history::Age::ID => invoke_mutation::<iceberg_history::Age>(context, input),
         iceberg_history::Cancel::ID => invoke_mutation::<iceberg_history::Cancel>(context, input),
         iceberg_query::Change::ID => invoke_mutation::<iceberg_query::Change>(context, input),
         iceberg_maintenance::Configure::ID => {
@@ -828,6 +830,7 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<iceberg_history::ResultBlocks>(context, input)
         }
         iceberg_results::Fetch::ID => invoke_read::<iceberg_results::Fetch>(context, input),
+        iceberg_query::Admission::ID => invoke_read::<iceberg_query::Admission>(context, input),
         iceberg_query::Reader::ID => invoke_read::<iceberg_query::Reader>(context, input),
         iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
         iceberg_maintenance::Status::ID => {

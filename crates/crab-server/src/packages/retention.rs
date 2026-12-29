@@ -13,9 +13,10 @@ use crate::{
             PolicyUpdateOutcome, RegistryRecord,
             retention::{
                 ApplyRetention, ApplyRetentionInput, PreviewRetention, PreviewRetentionInput,
-                RetentionApplied, RetentionPolicy, RetentionPreview, SetRetentionPolicy,
-                SetRetentionPolicyInput,
+                RetentionApplied, RetentionDue, RetentionPolicy, RetentionPreview,
+                SetRetentionPolicy, SetRetentionPolicyInput, SweepWork,
             },
+            uploads::{AckPartDeletes, DELETE_BATCH, ReapUploads},
         },
         package_registry_catalog::{ClaimDueRetention, NextRetentionDue, ScheduleRetention},
         unix_now_ms,
@@ -208,16 +209,8 @@ pub(crate) async fn sweep(server: &Server) -> Result<Duration, PackageError> {
 }
 
 async fn apply_due(server: &Server, registry_id: Uuid) -> Result<(), PackageError> {
-    // Preview first: it reads, so a registry with nothing due costs no write.
-    let preview = match cells(server)?
-        .query::<PreviewRetention>(
-            Address::PackageRegistry(registry_id),
-            None,
-            PreviewRetentionInput {
-                policy: None,
-                limit: 0,
-            },
-        )
+    let due = match cells(server)?
+        .query::<RetentionDue>(Address::PackageRegistry(registry_id), None, ())
         .await
     {
         Ok(observed) => observed.output,
@@ -225,8 +218,81 @@ async fn apply_due(server: &Server, registry_id: Uuid) -> Result<(), PackageErro
         Err(CellError::NotInitialized) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if preview.total == 0 {
-        return Ok(());
+    let result = match due {
+        None => return Ok(()),
+        Some(SweepWork::Versions) => apply(server, registry_id, SWEEP_ACTOR).await.map(drop),
+        Some(SweepWork::Uploads) => reap_uploads(server, registry_id).await,
+    };
+    // An owner can pause content writes after the read.
+    match result {
+        Err(PackageError::Cell(CellError::AccessDenied)) => Ok(()),
+        result => result,
     }
-    apply(server, registry_id, SWEEP_ACTOR).await.map(drop)
+}
+
+async fn reap_uploads(server: &Server, registry_id: Uuid) -> Result<(), PackageError> {
+    let cells = cells(server)?;
+    let address = Address::PackageRegistry(registry_id);
+    for _ in 0..PASS_BATCHES {
+        let keys = cells
+            .command::<ReapUploads>(address, cell_identity()?, ())
+            .await?
+            .output;
+        delete_parts(server, registry_id, &keys).await?;
+        if cells
+            .query::<RetentionDue>(address, None, ())
+            .await?
+            .output
+            .is_none()
+        {
+            return Ok(());
+        }
+    }
+    cells
+        .command::<ScheduleRetention>(
+            Address::PackageRegistryCatalog,
+            cell_identity()?,
+            registry_id,
+        )
+        .await?;
+    Ok(())
+}
+
+// A completed upload is already durable. Return its original result even
+// if cleanup has to finish on another replica during the next sweep.
+pub(super) async fn discard_parts(server: &Server, registry_id: Uuid, keys: &[String]) {
+    if let Err(error) = delete_parts(server, registry_id, keys).await {
+        server.metrics.registry_retention_failure();
+        tracing::warn!(%registry_id, %error, "upload part deletion deferred");
+    }
+}
+
+async fn delete_parts(
+    server: &Server,
+    registry_id: Uuid,
+    keys: &[String],
+) -> Result<(), PackageError> {
+    let storage = super::package_storage(server)?;
+    for batch in keys.chunks(DELETE_BATCH) {
+        for key in batch {
+            match storage
+                .store
+                .delete(&object_store::path::Path::from(key.clone()))
+                .await
+            {
+                Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {}
+                Err(error) => {
+                    return Err(super::storage::PackageStorageError::Storage(error).into());
+                }
+            }
+        }
+        cells(server)?
+            .command::<AckPartDeletes>(
+                Address::PackageRegistry(registry_id),
+                cell_identity()?,
+                batch.to_vec(),
+            )
+            .await?;
+    }
+    Ok(())
 }

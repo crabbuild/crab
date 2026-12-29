@@ -391,6 +391,13 @@ jobs:
           # Exercise the same binary as both SQL child and HTTP server.
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
             iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
+            iceberg::query::quota::tests::fleet_weight_follows_the_account_across_coordinators_and_refunds_a_fence \
+            iceberg::tests::preview::query::distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan \
+            iceberg::tests::preview::query::distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets \
+            iceberg::tests::preview::query::comparison_pages_changes_beyond_preview_limit_and_releases_results \
+            iceberg::tests::preview::query::weighted_queue_promotes_the_higher_share_first_then_drains_both_accounts \
+            iceberg::tests::preview::query::streamed_sql_pages_match_a_multi_object_export_and_delete_without_rescanning \
+            iceberg::tests::preview::query::durable_sql_queue_runs_the_pinned_commit_after_capacity_returns \
             iceberg::tests::preview::query::arrow_pages_repeat_without_rescanning_and_match_the_sealed_export \
             iceberg::tests::preview::query::sql_alarm_reopens_the_accepted_commit_after_coordinator_loss \
             iceberg::tests::preview::query::background_retries_keep_one_private_result_and_recheck_access \
@@ -709,6 +716,7 @@ jobs:
           run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_release_gate
           run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_mixed_compaction_failover
           run_case crab-server server::peer_e2e_tests::iceberg::rustfs_iceberg_query_coordinator_loss
+          run_case crab-server iceberg::tests::preview::query::native_monitor_records_duplicate_alerts_and_plans_small_files
           run_case crab-server iceberg::tests::lifecycle::rustfs_table_lifecycle_preserves_file_access
           run_case crab-server iceberg::tests::preview::rustfs_scheduled_compaction_rewrites_files_and_preserves_tagged_rows
           run_case crab-cli cmd::gc::captured_index_tests::iceberg_tables::rustfs_repository_sweep_preserves_tagged_rows

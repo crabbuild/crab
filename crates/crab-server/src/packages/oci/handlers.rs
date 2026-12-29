@@ -189,6 +189,7 @@ async fn handle_upload_initiate(
                 .await
                 .is_ok()
         {
+            auth.grant.recheck(server, &auth.registry).await?;
             let cells = cells(server)?;
             let outcome = cells
                 .command::<MountBlob>(
@@ -285,8 +286,7 @@ async fn handle_upload_initiate(
         )
         .await?
         .output;
-    package_storage(server)?
-        .delete_keys_best_effort(&started.expired_part_keys)
+    crate::packages::retention::discard_parts(server, auth.registry.id, &started.expired_part_keys)
         .await;
     let mut response = StatusCode::ACCEPTED.into_response();
     set_upload_progress_headers(&mut response, repo, started.upload.upload_id, 0)?;
@@ -318,6 +318,9 @@ async fn handle_upload_status(
             "upload session not found",
         ));
     };
+    if upload.actor != auth.actor {
+        return Err(OciError::denied("upload belongs to another publisher"));
+    }
     if upload.state != UploadState::Active {
         return Err(OciError::new(
             OciErrorCode::BlobUploadUnknown,
@@ -526,6 +529,7 @@ async fn handle_upload_put(
                 Address::PackageRegistry(auth.registry.id),
                 cell_identity()?,
                 CompleteUploadInput {
+                    expected_revision: upload.revision,
                     upload_id,
                     image: repo.image.clone(),
                     digest: staged.digest.clone(),
@@ -560,12 +564,13 @@ async fn handle_upload_put(
                     )
                     .await;
             }
-            storage.delete_keys_best_effort(&part_object_keys).await;
+            crate::packages::retention::discard_parts(server, auth.registry.id, &part_object_keys)
+                .await;
             let mut response = StatusCode::CREATED.into_response();
             set_blob_created_headers(&mut response, repo, &blob.digest)?;
             Ok(with_v2_header(response))
         }
-        CompleteUploadOutcome::NotFound | CompleteUploadOutcome::Closed => {
+        rejected => {
             storage
                 .delete_blob_best_effort(
                     auth.registry.id,
@@ -574,6 +579,9 @@ async fn handle_upload_put(
                     staged.storage_kind,
                 )
                 .await;
+            if let CompleteUploadOutcome::Changed { committed_offset } = rejected {
+                return Err(OciError::range_not_satisfiable(committed_offset));
+            }
             Err(OciError::new(
                 OciErrorCode::BlobUploadUnknown,
                 "upload session closed before completion",
@@ -595,6 +603,7 @@ async fn handle_upload_delete(
             Address::PackageRegistry(auth.registry.id),
             cell_identity()?,
             CancelUploadInput {
+                actor: auth.actor,
                 upload_id,
                 image: repo.image.clone(),
             },
@@ -603,8 +612,7 @@ async fn handle_upload_delete(
         .output;
     match outcome {
         CancelUploadOutcome::Cancelled { part_object_keys } => {
-            package_storage(server)?
-                .delete_keys_best_effort(&part_object_keys)
+            crate::packages::retention::discard_parts(server, auth.registry.id, &part_object_keys)
                 .await;
             Ok(with_v2_header(StatusCode::NO_CONTENT.into_response()))
         }

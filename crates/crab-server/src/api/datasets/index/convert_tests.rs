@@ -674,3 +674,12 @@ fn declared_csv_integers_use_numeric_index_keys_and_profile() {
             .unwrap();
     assert_eq!(profile["columns"][0]["types"]["number"], 2);
 }
+
+#[test]
+fn selection_writers_reject_empty_and_over_budget_outputs() {
+    let cancel = CancellationToken::new();
+    for write in [super::export_csv, super::export_parquet] {
+        assert!(write("", 1024, &cancel).is_err());
+        assert!(write(r#"{"id":9007199254740993}"#, 4, &cancel).is_err());
+    }
+}

@@ -171,9 +171,15 @@ async fn a_busy_registry_does_not_block_other_registries_or_send_expired_reads()
     let (client, script) = fixture(vec![
         reply(StatusCode::OK, None),
         reply(StatusCode::OK, None),
+        reply(StatusCode::OK, None),
     ]);
     let target = Address::PackageRegistry(Uuid::from_u128(1));
-    let held = client.registry_reads.queue(target).unwrap().lock().await;
+    let held = client
+        .registry_reads
+        .queue(target)
+        .unwrap()
+        .lock_owned()
+        .await;
     let read = |address| {
         client.call(
             address,
@@ -187,14 +193,15 @@ async fn a_busy_registry_does_not_block_other_registries_or_send_expired_reads()
     read(Address::PackageRegistry(Uuid::from_u128(2)))
         .await
         .unwrap();
-    // Registries sharing the low byte must also time out without dispatch.
+    // A shared UUID suffix must not tie unrelated registries together.
     let collision = Address::PackageRegistry(Uuid::from_u128(257));
-    assert!(matches!(read(collision).await, Err(Error::Runtime { .. })));
+    read(collision).await.unwrap();
     assert!(matches!(read(target).await, Err(Error::Runtime { .. })));
-    assert_eq!(script.bodies.lock().unwrap().len(), 1);
+    assert_eq!(script.bodies.lock().unwrap().len(), 2);
     drop(held);
     read(target).await.unwrap();
-    assert_eq!(script.bodies.lock().unwrap().len(), 2);
+    assert_eq!(script.bodies.lock().unwrap().len(), 3);
+    assert_eq!(client.registry_reads.registries.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import { mockPullRequest } from "./fixture";
 
@@ -264,4 +265,178 @@ test("dataset review compares pinned row windows and refuses incomplete pairs on
   await expect(review.getByText("null", { exact: true })).toBeVisible();
   await expect(review.getByText("Absent", { exact: true })).toBeVisible();
   expect(reads).toHaveLength(6);
+});
+
+test("dataset review compares complete reordered splits and rejects ambiguous keys", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const { head_oid } = fixture.pull();
+  let duplicate = true,
+    partial = false,
+    reads = 0;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url()),
+      commit = url.searchParams.get("rev"),
+      head = commit === head_oid;
+    const split = { config: "default", split: "train" };
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit,
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (url.pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...split,
+          commit,
+          state: "ready",
+          rows: 3,
+          columns: [
+            {
+              name: "id",
+              types: { number: 3 },
+              absent: 0,
+              nulls: 0,
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    reads++;
+    const offset = Number(url.searchParams.get("offset"));
+    const ids = head ? [2, duplicate ? 2 : 1, 4] : [1, 2, 3];
+    const rows = ids
+      .map((id, row_idx) => ({
+        row_idx,
+        row: { id, label: id === 1 && head ? "after" : "before" },
+      }))
+      .slice(offset, offset + 2);
+    return route.fulfill({
+      json: {
+        ...split,
+        commit,
+        rows,
+        next_offset: offset === 0 && !partial ? 2 : null,
+      },
+    });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/team/project/pull/1");
+  await page.getByText("Dataset changes", { exact: true }).click();
+  const review = page.getByRole("region", { name: "Primary key comparison" });
+  await expect(review).toBeVisible();
+  expect(reads).toBe(0);
+  const run = () => review.getByText("Compare by key", { exact: true }).click();
+  await run();
+  await expect(review.getByRole("alert")).toContainText(
+    "Duplicate key on rows 1 and 2",
+  );
+  await review.getByText("Close key comparison").click();
+  duplicate = false;
+  partial = true;
+  await run();
+  await expect(review.getByRole("alert")).toContainText("Incomplete split");
+  await review.getByText("Close key comparison").click();
+  partial = false;
+  await run();
+  await expect(review.getByRole("status")).toHaveText(
+    "1 added · 1 removed · 1 modified · 1 unchanged",
+  );
+  await expect(
+    review.getByRole("link", { name: /Head row 2/ }),
+  ).toHaveAttribute("href", new RegExp(head_oid + ".*row=2"));
+  const pending = page.waitForEvent("download");
+  await review.getByText("Download all changes (JSON)").click();
+  const report = JSON.parse(
+    await readFile(await (await pending).path(), "utf8"),
+  );
+  expect(report.head.commit).toBe(head_oid);
+  expect(report.changes).toHaveLength(3);
+  expect(report.changes[0].head.row.label).toBe("after");
+  expect(
+    await review.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+});
+
+test("dataset review requests large splits on the server and checks complete pinned counts", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const { base_oid, head_oid } = fixture.pull();
+  let reads = 0;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url()),
+      commit = url.searchParams.get("rev");
+    const split = { config: "default", split: "train" };
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit,
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (url.pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          ...split,
+          commit,
+          state: "ready",
+          rows: 10001,
+          columns: [
+            {
+              name: "id",
+              types: { number: 10001 },
+              absent: 0,
+              nulls: 0,
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    expect(url.pathname).toMatch(/\/review$/);
+    expect(url.searchParams.get("base")).toBe(base_oid);
+    expect(url.searchParams.get("keys")).toBe('["id"]');
+    reads++;
+    return route.fulfill({
+      json: {
+        commit,
+        base: base_oid,
+        ...split,
+        keys: ["id"],
+        rows: 10001,
+        result: {
+          base_rows: 10001,
+          counts: {
+            modified: 1,
+            unchanged: reads === 1 ? 0 : 10000,
+            added: 0,
+            removed: 0,
+          },
+          examples: [{ kind: "modified", base: 1, head: 10001 }],
+        },
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1");
+  await page.getByText("Dataset changes", { exact: true }).click();
+  const region = page.getByRole("region", { name: "Primary key comparison" });
+  await region.getByText("Compare by key").click();
+  await expect(region.getByRole("alert")).toContainText(
+    "Incomplete comparison",
+  );
+  await region.getByText("Close key comparison").click();
+  await region.getByText("Compare by key").click();
+  await expect(region.getByRole("status")).toContainText(
+    "1 modified · 10000 unchanged",
+  );
+  await expect(region.getByText("Head row 10001")).toHaveAttribute(
+    "href",
+    new RegExp(head_oid + ".*row=10001"),
+  );
+  expect(reads).toBe(2);
 });
