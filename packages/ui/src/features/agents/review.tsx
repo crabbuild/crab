@@ -8,12 +8,57 @@ import type {
   AgentChanges,
   AgentEvent,
   AgentFile,
+  AgentText,
   AgentSessionView,
 } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { CommandReview } from "./commands";
 import { Preview } from "./preview";
+
+type ReviewedFile = Omit<AgentFile, "before" | "after"> & {
+  before: string | null;
+  after: string | null;
+};
+export type ReviewChanges = Omit<AgentChanges, "files"> & {
+  files: ReviewedFile[];
+};
+
+async function reviewedText(value: AgentText | null) {
+  if (value === null || typeof value === "string") return value;
+  const { zlib, bytes } = value;
+  if (
+    typeof zlib !== "string" ||
+    zlib.length > 23 * 1024 ||
+    !Number.isSafeInteger(bytes) ||
+    bytes < 1 ||
+    bytes > 64 * 1024
+  )
+    throw new Error("Invalid file size.");
+  const compressed = Uint8Array.from(atob(zlib), (c) => c.charCodeAt(0));
+  const reader = new Blob([compressed])
+    .stream()
+    .pipeThrough(new DecompressionStream("deflate"))
+    .getReader();
+  // Enforce the expansion limit while streaming, including the last
+  // checksum read. Preserve a leading UTF-8 BOM in the exact contents.
+  const buffer = new Uint8Array(bytes);
+  let size = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    if (chunk.value.length > bytes - size) {
+      await reader.cancel();
+      throw new Error("File exceeds its declared size.");
+    }
+    buffer.set(chunk.value, size);
+    size += chunk.value.length;
+  }
+  if (size !== bytes) throw new Error("Incomplete file.");
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+    buffer,
+  );
+}
 
 // A partial diff must never reach approval or the app preview. Keep all
 // reads bound to the same account, repository and request lifetime.
@@ -47,13 +92,13 @@ export async function loadChanges(
           part.expected_blob !== original.expected_blob ||
           part.mode !== original.mode ||
           part.before !== null ||
-          typeof part.after !== "string"
+          part.after == null
         )
           throw new Error("The file changed while loading.");
         files.push({ ...original, after: part.after });
         original = undefined;
       } else {
-        if (typeof part.before !== "string" || part.after !== null)
+        if (part.before == null || part.after !== null)
           throw new Error("Missing original file.");
         original = part;
       }
@@ -89,10 +134,18 @@ export async function loadChanges(
     new Set(files.map((f) => f.path)).size !== count
   )
     throw new Error("Incomplete change list.");
-  return { ...result, data: { ...first, files, partial_file: null } };
+  const reviewed: ReviewedFile[] = [];
+  for (const file of files) {
+    reviewed.push({
+      ...file,
+      before: await reviewedText(file.before),
+      after: await reviewedText(file.after),
+    });
+  }
+  return { ...result, data: { ...first, files: reviewed, partial_file: null } };
 }
 
-function Change({ file }: { file: AgentFile }) {
+function Change({ file }: { file: ReviewedFile }) {
   const diff = useMemo(
     () =>
       parseDiffFromFile(
@@ -145,7 +198,7 @@ export function Review({
   repo: Repository;
   csrf: string;
   detail: AgentSessionView;
-  changes: AgentChanges;
+  changes: ReviewChanges;
   events: AgentEvent[];
   commandsAvailable: boolean;
   showResult: (seq: number) => void;

@@ -44,6 +44,7 @@ fn listing_cursor_binds_the_raw_boundary_to_one_directory_and_revision() {
         result: page.to_string(),
         files: None,
         listing_after: Some(after.as_str().unwrap().into()),
+        workspace_snapshot: None,
     });
     assert_eq!(listing_boundary(&log, 1, "src", 2).unwrap(), boundary);
     for (cursor, directory, revision) in [(0, "src", 2), (2, "src", 2), (1, "", 2), (1, "src", 3)] {
@@ -94,6 +95,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         result: page.to_string(),
         files,
         listing_after: None,
+        workspace_snapshot: None,
     });
     let saved = Workspace::load(&log).unwrap();
     assert_eq!(
@@ -134,6 +136,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         result: json!({"exit":1}).to_string(),
         files: None,
         listing_after: None,
+        workspace_snapshot: None,
     });
     assert!(
         Workspace::load(&log)
@@ -401,6 +404,109 @@ fn replacement_rechecks_the_expanded_file() {
 }
 
 #[test]
+fn byte_windows_preserve_unicode_and_escaped_line_endings() {
+    let source = "✓\r\n\"\\\t".repeat(7000);
+    assert!(window(&source, Some(0), None).is_none());
+    assert!(window(&source, Some(1), Some(0)).is_none());
+    assert!(window(&source, None, Some(1)).is_none());
+    assert_eq!(window(&source, Some(2), None).unwrap().start, 5);
+    let mut joined = String::new();
+    while let Some(part) = window(&source, None, Some(joined.len())) {
+        assert!(!part.is_empty());
+        assert!(json!(&source[part.clone()]).to_string().len() <= 4098);
+        joined.push_str(&source[part]);
+    }
+    assert_eq!(source, joined);
+}
+
+#[test]
+fn incompressible_text_cannot_consume_the_entire_review() {
+    let mut bytes = vec![0; 32 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let text = STANDARD.encode(bytes);
+    assert!(text.len() < FILE_BYTES);
+    assert!(AgentText::new(text).is_none());
+}
+
+#[test]
+fn packed_reads_require_a_single_bounded_zlib_stream() {
+    let source = "x".repeat(FILE_BYTES);
+    let Some(AgentText::Packed { zlib, .. }) = AgentText::new(source.clone()) else {
+        panic!("expected a packed file");
+    };
+    assert_eq!(unpack(&zlib), Some(source.clone()));
+    assert!(unpack(&zlib[..zlib.len() - 4]).is_none());
+    let mut trailing = STANDARD.decode(zlib).unwrap();
+    trailing.push(0);
+    assert!(unpack(&STANDARD.encode(trailing)).is_none());
+    assert!(AgentText::new(source + "x").is_none());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&vec![b'x'; FILE_BYTES + 1]).unwrap();
+    assert!(unpack(&STANDARD.encode(encoder.finish().unwrap())).is_none());
+}
+
+#[test]
+fn replay_checks_each_excerpt_and_allows_only_seen_passages() {
+    let mut log = journal();
+    let source = format!(
+        "first\n{}\nsecret line\n{}\nlast\n",
+        "x".repeat(12000),
+        "y".repeat(12000)
+    );
+    let Some(AgentText::Packed { zlib, .. }) = AgentText::new(source.clone()) else {
+        panic!("expected a packed file");
+    };
+    let version = blake3::hash(source.as_bytes()).to_string();
+    for (start, workspace_snapshot) in [(1, Some(zlib)), (5, None)] {
+        let range = window(&source, Some(start), None).unwrap();
+        let id = start.to_string();
+        log.records.push(Record::Decision {
+            part: Part::ToolCall {
+                id: id.clone(),
+                name: "read_workspace".into(),
+                arguments: json!({"path":"a","start":start}),
+            },
+            usage: Default::default(),
+        });
+        log.records.push(Record::Observation {
+            id,
+            result: json!({"revision":0,"text":&source[range.clone()],"offset":range.start,
+                "version":version,"truncated":true})
+            .to_string(),
+            files: None,
+            listing_after: None,
+            workspace_snapshot,
+        });
+    }
+    let saved = Workspace::load(&log).unwrap();
+    for find in ["secret line", "not present"] {
+        let attempt = replace(&source, find, "changed");
+        assert!(matches!(
+            saved.clone().apply(&[attempt], &base()),
+            Err(EditRefusal::PassageRequired)
+        ));
+    }
+    let mut overwrite = replace(&source, "last", "changed");
+    overwrite.find = None;
+    assert!(matches!(
+        saved.clone().apply(&[overwrite], &base()),
+        Err(EditRefusal::PassageRequired)
+    ));
+    let edits = [
+        replace(&source, "first", "one"),
+        replace(&source, "last", "two"),
+    ];
+    let changed = saved.apply(&edits, &base()).unwrap();
+    let expected = source.replace("first", "one").replace("last", "two");
+    assert_eq!(changed.files["a"].text.as_deref(), Some(expected.as_str()));
+    assert!(changed.windows.is_empty());
+    if let Record::Observation { result, .. } = &mut log.records[3] {
+        *result = result.replace("last", "other");
+    }
+    assert!(Workspace::load(&log).is_err());
+}
+
+#[test]
 fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
     let mut log = journal();
     let mut edit = replace("old", "old", "new");
@@ -417,6 +523,7 @@ fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
         result: json!({"revision":0,"text":"old","version":edit.expected}).to_string(),
         files: None,
         listing_after: None,
+        workspace_snapshot: None,
     });
     let saved = Workspace::load(&log).unwrap();
     assert_eq!(

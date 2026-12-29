@@ -335,6 +335,7 @@ async fn decision_and_tool_receipt_survive_restart_and_fence_other_attempts() {
             result: "saved".into(),
             files: None,
             listing_after: None,
+            workspace_snapshot: None,
         })
     };
     assert!(matches!(
@@ -383,7 +384,7 @@ async fn decision_and_tool_receipt_survive_restart_and_fence_other_attempts() {
         .output;
     assert_eq!(history.usage().microusd, 10);
     assert!(
-        matches!(history.records.last(),Some(Record::Observation{id,result, files:None,listing_after:None}) if id=="one" && result=="saved")
+        matches!(history.records.last(),Some(Record::Observation{id,result, files:None,listing_after:None,workspace_snapshot:None}) if id=="one" && result=="saved")
     );
     stop(restored.node).await;
 }

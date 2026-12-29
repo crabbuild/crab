@@ -69,9 +69,9 @@ pub(super) fn schemas(source: &Source, command_seconds: Option<u16>) -> Vec<Valu
         tools.extend([
             schema("list_files","List workspace paths recursively. Use an empty directory for root. Pass next as cursor with the same directory for more, even after an empty page. Restart after edits.",
                 json!({"directory":string,"cursor":{"type":"integer","minimum":1}}),json!(["directory"])),
-            schema("read_workspace","Read an editable text file (up to 20 KiB) and its version. Missing files have version absent.",json!({"path":string}),json!(["path"])),
+            schema("read_workspace","Read editable text and its full-file version. Missing files have version absent. Larger files (up to 64 KiB) return an exact excerpt. Set start to a 1-based line or pass next as byte offset for another excerpt. Use find for partial edits.",json!({"path":string,"start":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}),json!(["path"])),
             schema("edit_files",
-                "Atomic edits. Use expected from read_workspace. To change passages, read the file at this revision. Set find to an exact unique substring, text to its replacement and delete=false. Repeat a path only for disjoint passages in that same original text with the same expected version. Omit find to replace a whole file or, with delete=true and empty text, delete it.",
+                "Atomic edits. Use expected from read_workspace. To change passages, read the file at this revision. Set find to an exact unique substring, text to its replacement and delete=false. Repeat a path only for disjoint passages in that same original text with the same expected version. For truncated reads each find must fit in one excerpt. Only for complete reads, omit find to replace a whole file or, with delete=true and empty text, delete it.",
                 json!({"revision":version,"edits":{"type":"array","minItems":1,"maxItems":8,
                     "items":{"type":"object","additionalProperties":false,
                         "properties":{"path":string,"expected":string,"text":string,"delete":{"type":"boolean"},

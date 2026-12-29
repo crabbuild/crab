@@ -27,6 +27,7 @@ fn typescript() -> String {
         super::agents::views::AgentCitation::decl(&config),
         super::agents::views::AgentEvent::decl(&config),
         super::agents::workspace::Proposal::decl(&config),
+        super::agents::workspace::AgentText::decl(&config),
         super::agents::review::AgentFile::decl(&config),
         super::agents::review::AgentChanges::decl(&config),
         crate::cells::agents::PreviewFrame::decl(&config),

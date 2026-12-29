@@ -96,6 +96,10 @@ const editRefusals = new Map([
     "Edit skipped. The agent must read this workspace revision first.",
   ],
   ["stale_file", "Edit skipped. The file version has changed."],
+  [
+    "passage_required",
+    "Edit skipped. Change an exact passage inside a workspace excerpt.",
+  ],
   ["unchanged_files", "Edit skipped. The files already match the workspace."],
   [
     "stale_or_empty_proposal",

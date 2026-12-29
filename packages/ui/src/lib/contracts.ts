@@ -38,7 +38,10 @@ export type AgentEvent = { "type": "user", seq: number, request_id: string, text
 export type AgentProposal = { revision: number, message: string, title: string, body: string, };
 
 // prettier-ignore
-export type AgentFile = { path: string, expected_blob: string | null, mode: number, before: string | null, after: string | null, };
+export type AgentText = string | { bytes: number, zlib: string, };
+
+// prettier-ignore
+export type AgentFile = { path: string, expected_blob: string | null, mode: number, before: AgentText | null, after: AgentText | null, };
 
 // prettier-ignore
 export type AgentChanges = { revision: number, workspace_revision: number, browser_preview: boolean, digest: string, branch: string, branch_exists: boolean, current_head: string | null, file_count: number, files: Array<AgentFile>, partial_file: AgentFile | null, proposal: AgentProposal | null, request_id: string | null, commit: string | null, pull: number | null, };

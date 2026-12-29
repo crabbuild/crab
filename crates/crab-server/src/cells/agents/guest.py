@@ -1,4 +1,5 @@
 """One command per offline gVisor guest. Invoked with python3 -I -S -c."""
+import base64
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 JOB = Path("/tmp/job")
@@ -26,6 +28,21 @@ class CheckoutSpace(Exception):
 def require(ok):
     if not ok:
         raise ValueError("invalid checkout")
+
+
+def unpack_text(value):
+    if isinstance(value, str):
+        require(len(value.encode()) <= 20 * 1024)
+        return value
+    require(set(value) == {"bytes", "zlib"} and len(value["zlib"]) <= 23 * 1024)
+    size = value["bytes"]
+    require(type(size) is int and 0 < size <= 64 * 1024)
+    # Bound expansion before checking the claimed size. A trailing stream
+    # or an incomplete checksum must never produce a partial checkout.
+    decoder = zlib.decompressobj()
+    data = decoder.decompress(base64.b64decode(value["zlib"], validate=True), size + 1)
+    require(len(data) == size and decoder.eof and not decoder.unused_data)
+    return data.decode()
 
 
 def git(*args, stdin=None):
@@ -92,7 +109,8 @@ def checkout(commit, files):
         if edit["text"] is None:
             require(name in entries)
         else:
-            require(len(edit["text"].encode()) <= 20 * 1024 and "\0" not in edit["text"])
+            edit["text"] = unpack_text(edit["text"])
+            require("\0" not in edit["text"])
 
     # All writes finish before any links are created or untrusted code starts.
     links = []

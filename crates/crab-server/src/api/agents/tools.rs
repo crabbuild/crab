@@ -33,6 +33,8 @@ pub(super) enum Tool {
     },
     ReadWorkspace {
         path: String,
+        start: Option<usize>,
+        offset: Option<usize>,
     },
     EditFiles {
         revision: u32,

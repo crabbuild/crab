@@ -1,5 +1,7 @@
 """Exercise the embedded guest with synthetic packs and an optional Crab checkout."""
 import argparse
+import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -8,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import zlib
 
 
 # Run the byte comparison in the guest before executing the repository tests.
@@ -208,6 +211,19 @@ def main():
         large = "x" * (20 * 1024)
         run('test "$(wc -c <large)" = 20480', {"large": edit(None, large)}, 0)
         run("exit 0", {"large": edit(None, large + "x")}, 125)
+        raw = "✓\r\nabc".encode() * 8192
+        encoded = zlib.compress(raw)
+        packed = {"bytes": len(raw), "zlib": base64.b64encode(encoded).decode()}
+        check_bytes = f"echo '{hashlib.sha256(raw).hexdigest()}  large' | sha256sum -c -"
+        run(check_bytes, {"large": edit(None, packed)}, 0)
+        for invalid in [
+            {**packed, "bytes": len(raw) - 1},
+            {**packed, "bytes": len(raw) + 1},
+            {**packed, "zlib": base64.b64encode(encoded[:-1]).decode()},
+            {**packed, "zlib": base64.b64encode(encoded + b"x").decode()},
+            {"bytes": 1, "zlib": base64.b64encode(zlib.compress(b"\xff")).decode()},
+        ]:
+            run("exit 0", {"large": edit(None, invalid)}, 125)
         generated = run("echo repaired >src/answer; echo new >generated; echo unselected >temp",
                         {}, 0, outputs=["src/answer", "generated"])
         assert generated["files"] == {

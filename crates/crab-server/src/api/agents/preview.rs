@@ -60,7 +60,11 @@ pub(super) async fn control(
             None => {
                 let _slot = crate::api::read_admission::acquire_bulk(&server)
                     .map_err(|_| Error::CellUnavailable)?;
-                let tool = tools::Tool::ReadWorkspace { path: path.clone() };
+                let tool = tools::Tool::ReadWorkspace {
+                    path: path.clone(),
+                    start: None,
+                    offset: None,
+                };
                 let entry = tools::read(&writer, &source, tool, Some(&log)).await?;
                 entry["text"].is_string()
             }

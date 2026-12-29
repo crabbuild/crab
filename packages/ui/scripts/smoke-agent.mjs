@@ -1,5 +1,6 @@
 // Only the disposable Rust HTTP fixture supplies this origin and identity provider.
 import { chromium, expect } from "@playwright/test";
+import { inflateSync } from "node:zlib";
 
 const baseURL = process.argv[2];
 if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL))
@@ -43,7 +44,8 @@ try {
   await page.goto("/auth/login?return_to=%2Fteam%2Fprivate");
   const investigate = process.argv[3] === "failure";
   const recover = process.argv[3] === "recover";
-  const large = process.argv[3] === "large";
+  const packed = process.argv[3] === "packed";
+  const large = packed || process.argv[3] === "large";
   const fromIssue = process.argv[3] === "issue" || large;
   const comparison = process.argv[3] === "comparison";
   const restart = ["moved", "occupied"].includes(process.argv[3]);
@@ -527,7 +529,9 @@ try {
       await expect(page.getByLabel("Branch", { exact: true })).toBeDisabled();
     }
     const prompt = fromIssue
-      ? "Repair the selected issue"
+      ? packed
+        ? "Repair the long source"
+        : "Repair the selected issue"
       : investigate
         ? "Investigate failure"
         : "Implement this repair";
@@ -649,7 +653,25 @@ try {
         page.getByRole("heading", { name: /discarded\.md/ }),
       ).toHaveCount(0);
       const line = '> "✓"\r\n';
-      const tail = line.repeat(large ? 1500 : 640);
+      const tail = packed
+        ? Array.from({ length: 1550 }, (_, i) => {
+            const value = (Math.imul(i, 2654435761) >>> 0)
+              .toString(16)
+              .padStart(8, "0");
+            return `const row${i} = "${value}"; // ✓\r\n`;
+          }).join("")
+        : line.repeat(large ? 1500 : 640);
+      if (packed) {
+        for (const side of ["before", "after"]) {
+          const { bytes, zlib } = reviewed[0][side];
+          expect(bytes).toBeGreaterThan(52 * 1024);
+          const data = inflateSync(Buffer.from(zlib, "base64"), {
+            maxOutputLength: 65536,
+          });
+          expect(data.length).toBe(bytes);
+          reviewed[0][side] = data.toString("utf8");
+        }
+      }
       expect(reviewed[0].before).toBe(
         "first\nneedle and thread\nlast\n" + tail,
       );

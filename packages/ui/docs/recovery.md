@@ -131,6 +131,12 @@ in two responses. The browser discards incomplete or mismatched versions
 and keeps preview and approval unavailable until the full review loads.
 Use **Exact contents** to check both versions, including line endings.
 
+For a larger source file, tell Develop which line to read and which unique
+passage to replace. It can change only passages it read at the current
+revision. The browser checks the complete compressed contents before
+enabling approval. Files up to 64 KiB must also fit the
+[encoded review limits](../../../crates/crab-server/docs/repository-apis.md#edit-a-passage).
+
 Before publishing, you can ask Develop to undo one or more edits in a
 follow-up. Restored files disappear from the diff. If all edits are
 undone, the review closes and the conversation stays open for follow-ups.

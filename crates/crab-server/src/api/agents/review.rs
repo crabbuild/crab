@@ -1,6 +1,6 @@
 //! Only the live browser principal may request publication. Each external owner
 //! recovers its original identity before evaluating mutable branch predicates.
-use super::workspace::{Proposal, Workspace};
+use super::workspace::{AgentText, Proposal, Workspace};
 use super::*;
 use crate::{
     api::{contents, pulls},
@@ -19,8 +19,8 @@ pub(crate) struct AgentFile {
     path: String,
     expected_blob: Option<String>,
     mode: u32,
-    before: Option<String>,
-    after: Option<String>,
+    before: Option<AgentText>,
+    after: Option<AgentText>,
 }
 
 #[derive(Serialize)]
@@ -364,7 +364,7 @@ async fn publication(
             .into_iter()
             .map(|file| contents::UploadFileInput {
                 path_hex: crate::api::encode_hex(file.path.as_bytes()),
-                content: file.after,
+                content: file.after.map(AgentText::into_string),
                 expected_blob: file.expected_blob,
                 content_base64: None,
                 lfs: None,

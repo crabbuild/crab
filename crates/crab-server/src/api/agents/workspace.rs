@@ -11,6 +11,7 @@ use crab_remote_git::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +39,7 @@ fn literal<'de, D: serde::Deserializer<'de>>(
 enum EditRefusal {
     InvalidReplacement,
     WorkspaceReadRequired,
+    PassageRequired,
     StaleFile,
     TextNotFound,
     AmbiguousText,
@@ -131,7 +133,101 @@ pub(super) struct Base {
 #[derive(Clone, Serialize)]
 pub(super) struct File {
     pub base: Base,
-    pub text: Option<String>,
+    pub text: Option<AgentText>,
+}
+
+// Keep room for the path and metadata in a 24 KiB review half.
+const ENCODED_TEXT_BYTES: usize = 23 * 1024;
+
+// The guest, review and digest share one bounded representation. Only
+// the server needs the original bytes to validate versions and publish.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) enum AgentText {
+    Plain(String),
+    Packed {
+        bytes: usize,
+        zlib: String,
+        #[serde(skip)]
+        original: String,
+    },
+}
+
+impl std::ops::Deref for AgentText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Plain(text) | Self::Packed { original: text, .. } => text,
+        }
+    }
+}
+
+impl AgentText {
+    fn new(text: String) -> Option<Self> {
+        if text.len() > FILE_BYTES {
+            return None;
+        }
+        if text.len() <= 20 * 1024 && json!(text).to_string().len() <= ENCODED_TEXT_BYTES {
+            return Some(Self::Plain(text));
+        }
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text.as_bytes()).ok()?;
+        let zlib = STANDARD.encode(encoder.finish().ok()?);
+        (zlib.len() <= ENCODED_TEXT_BYTES).then_some(Self::Packed {
+            bytes: text.len(),
+            zlib,
+            original: text,
+        })
+    }
+
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::Plain(text) | Self::Packed { original: text, .. } => text,
+        }
+    }
+}
+
+fn unpack(snapshot: &str) -> Option<String> {
+    if snapshot.len() > ENCODED_TEXT_BYTES {
+        return None;
+    }
+    let input = STANDARD.decode(snapshot).ok()?;
+    let mut decoder = flate2::Decompress::new(true);
+    let mut bytes = vec![0; FILE_BYTES + 1];
+    let status = decoder
+        .decompress(&input, &mut bytes, flate2::FlushDecompress::Finish)
+        .ok()?;
+    if status != flate2::Status::StreamEnd || decoder.total_in() != input.len() as u64 {
+        return None;
+    }
+    bytes.truncate(decoder.total_out() as usize);
+    String::from_utf8(bytes).ok().filter(|text| ordinary(text))
+}
+
+fn window(
+    text: &str,
+    start: Option<usize>,
+    offset: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let lo = match (start, offset) {
+        (Some(line), None) if line > 1 => text.match_indices('\n').nth(line - 2)?.0 + 1,
+        (Some(1), None) => 0,
+        (None, offset) => offset.unwrap_or(0),
+        _ => return None,
+    };
+    if lo >= text.len() || !text.is_char_boundary(lo) {
+        return None;
+    }
+    let mut hi = text.floor_char_boundary((lo + 4096).min(text.len()));
+    // Count JSON escaping as well as raw bytes. Keep the excerpt and
+    // optional first snapshot together within one observation.
+    while json!(&text[lo..hi]).to_string().len() > 4098 {
+        hi = text.floor_char_boundary(lo + (hi - lo) / 2);
+    }
+    Some(lo..hi)
 }
 
 impl File {
@@ -155,6 +251,8 @@ pub(super) struct Workspace {
     // never changes the manifest digest or adds another stored file copy.
     #[serde(skip)]
     reads: BTreeMap<String, String>,
+    #[serde(skip)]
+    windows: BTreeMap<String, Vec<std::ops::Range<usize>>>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -195,9 +293,9 @@ fn supported(path: &str) -> bool {
     })
 }
 
-// Leave room in the 24 KiB guest overlay for metadata and JSON escaping.
-// Keep the guest's per-file check in sync.
-const FILE_BYTES: usize = 20 * 1024;
+// Independent of the wire budget. The guest and UI enforce this before
+// materializing an expanded file.
+const FILE_BYTES: usize = 64 * 1024;
 
 fn ordinary(text: &str) -> bool {
     text.len() <= FILE_BYTES
@@ -301,6 +399,7 @@ pub(super) async fn base_file(
     let Some(text) = code_index::text(entry.oid, op)
         .await?
         .filter(|text| ordinary(text))
+        .and_then(AgentText::new)
     else {
         return Ok(None);
     };
@@ -391,6 +490,7 @@ impl Workspace {
                     id: call,
                     result,
                     files,
+                    workspace_snapshot,
                     ..
                 },
             ] = pair
@@ -402,8 +502,34 @@ impl Workspace {
             }
             let mut receipt: Value = serde_json::from_str(result)?;
             if name == "read_workspace" {
-                if let Some(Value::String(text)) = receipt.get_mut("text").map(Value::take) {
+                if let Some(Value::String(mut text)) = receipt.get_mut("text").map(Value::take) {
                     let path = arguments["path"].as_str().ok_or(Error::Conflict)?;
+                    if receipt.get("offset").is_some() {
+                        let Some(Tool::ReadWorkspace { start, offset, .. }) =
+                            gateway::tool(name, arguments)
+                        else {
+                            return Err(Error::Conflict);
+                        };
+                        let full = match workspace_snapshot {
+                            Some(snapshot)
+                                if !saved.reads.contains_key(path)
+                                    && !saved.files.contains_key(path) =>
+                            {
+                                unpack(snapshot)
+                            }
+                            Some(_) => return Err(Error::Conflict),
+                            None => saved.reads.remove(path).or_else(|| {
+                                saved.files.get(path)?.text.as_deref().map(str::to_owned)
+                            }),
+                        }
+                        .ok_or(Error::Conflict)?;
+                        let range = window(&full, start, offset).ok_or(Error::Conflict)?;
+                        if receipt["offset"] != range.start || full[range.clone()] != text {
+                            return Err(Error::Conflict);
+                        }
+                        saved.windows.entry(path.into()).or_default().push(range);
+                        text = full;
+                    }
                     if receipt["revision"] != saved.revision
                         || receipt["version"] != blake3::hash(text.as_bytes()).to_string()
                     {
@@ -511,6 +637,25 @@ impl Workspace {
             let [edit, rest @ ..] = group.as_slice() else {
                 return Err(EditRefusal::InvalidOrOverlappingEdits);
             };
+            // Check visibility before matching against the whole file. A
+            // refusal must not distinguish unseen matches from missing text.
+            if let Some(windows) = self.windows.get(path) {
+                let read = self
+                    .reads
+                    .get(path)
+                    .ok_or(EditRefusal::WorkspaceReadRequired)?;
+                for op in &group {
+                    let Some(find) = op.find.as_deref() else {
+                        return Err(EditRefusal::PassageRequired);
+                    };
+                    if !windows
+                        .iter()
+                        .any(|range| read[range.clone()].contains(find))
+                    {
+                        return Err(EditRefusal::PassageRequired);
+                    }
+                }
+            }
             let text = edit.replacement(&self.reads, rest)?;
             if !supported(&edit.path)
                 || edit.imported_mode.is_some_and(|mode| mode != base.mode)
@@ -534,7 +679,15 @@ impl Workspace {
             };
             if restored {
                 changed |= self.files.remove(path).is_some();
-            } else if self.files.get(path).is_none_or(|file| file.text != text) {
+            } else if self
+                .files
+                .get(path)
+                .is_none_or(|file| file.text.as_deref() != text.as_deref())
+            {
+                let text = match text {
+                    Some(text) => Some(AgentText::new(text).ok_or(EditRefusal::ReviewLimit)?),
+                    None => None,
+                };
                 self.files.insert(
                     path.clone(),
                     File {
@@ -564,6 +717,7 @@ impl Workspace {
         }
         self.revision += 1;
         self.reads.clear();
+        self.windows.clear();
         self.proposal = None;
         self.capture = None;
         Ok(self)
@@ -695,7 +849,34 @@ impl Workspace {
                     log.revision() + 1,
                 ));
             }
-            Tool::ReadWorkspace { path } => {
+            Tool::ReadWorkspace {
+                path,
+                start,
+                offset,
+            } => {
+                let excerpt = |original: &str, snapshot: Option<&str>| {
+                    let Some(range) = window(original, *start, *offset) else {
+                        return refused("range_outside_file");
+                    };
+                    let version = blake3::hash(original.as_bytes()).to_string();
+                    let mut page = json!({"revision":revision,"version":version,
+                        "offset":range.start,"text":&original[range.clone()],"truncated":true});
+                    if range.end < original.len() {
+                        page["next"] = json!(range.end);
+                    }
+                    if let Some(snapshot) = snapshot {
+                        page["workspace_snapshot"] = json!(snapshot);
+                    }
+                    page
+                };
+                // Overlay bytes already belong to a saved edit. Keep one
+                // snapshot of an untouched base across consecutive windows.
+                if self.windows.contains_key(path)
+                    && let Some(text) = self.reads.get(path)
+                {
+                    return Ok(excerpt(text, None));
+                }
+                let snapshot_needed = !self.files.contains_key(path);
                 let file = match self.files.remove(path) {
                     Some(file) => file,
                     None => match base_file(snapshot, op, path).await? {
@@ -703,6 +884,9 @@ impl Workspace {
                         None => return Ok(refused("unsupported_file")),
                     },
                 };
+                if let Some(AgentText::Packed { original, zlib, .. }) = &file.text {
+                    return Ok(excerpt(original, snapshot_needed.then_some(zlib.as_str())));
+                }
                 return Ok(json!({"revision":revision,"version":file.version(),"text":file.text}));
             }
             Tool::EditFiles {
@@ -730,6 +914,11 @@ impl Workspace {
                     };
                     if file.version() != edit.expected || (edit.delete && file.text.is_none()) {
                         return Ok(refused("stale_file"));
+                    }
+                    if matches!(file.text, Some(AgentText::Packed { .. }))
+                        && !self.windows.contains_key(&edit.path)
+                    {
+                        return Ok(refused("workspace_read_required"));
                     }
                     if edit
                         .imported_mode

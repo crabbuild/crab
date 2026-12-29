@@ -2039,8 +2039,15 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
             json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
         );
     }
-    let from_issue = prompt == "Repair the selected issue";
+    let packed = prompt == "Repair the long source";
+    let from_issue = packed || prompt == "Repair the selected issue";
     let count = if from_issue {
+        if packed {
+            let sent = body["messages"].to_string();
+            assert!(!sent.contains("workspace_snapshot"));
+            assert!(!sent.contains("zlib"));
+            assert!(!sent.contains("row1500 ="));
+        }
         if count == 2 {
             let read = call("issue", "read_issue", json!({"number":1}));
             return Json(
@@ -2058,6 +2065,11 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
         if count == 6 {
             let file: Value =
                 serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+            if packed {
+                assert_eq!(file["truncated"], true);
+                assert!(file["next"].is_number());
+                assert!(file["text"].as_str().unwrap().len() <= 4096);
+            }
             let attempt = call(
                 "ambiguous",
                 "edit_files",
@@ -2103,7 +2115,31 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
                     json!({"choices":[{"message":read,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
                 );
             }
-            count - 8
+            if packed && count == 14 {
+                let read = call(
+                    "tail",
+                    "read_workspace",
+                    json!({"path":"asset","start":1553}),
+                );
+                return Json(
+                    json!({"choices":[{"message":read,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+                );
+            }
+            if packed && count >= 16 {
+                let tail: Value =
+                    serde_json::from_str(messages[15]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(tail["revision"], 1);
+                assert!(
+                    tail["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("const row1549 = ")
+                );
+                assert!(tail.get("next").is_none());
+                count - 10
+            } else {
+                count - 8
+            }
         } else {
             count - 2
         }
@@ -2274,15 +2310,31 @@ async fn pi_embedded_browser_assembles_large_edits_before_approval() {
     browser_publication("large").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_embedded_browser_edits_packed_source_and_publishes_the_reviewed_bytes() {
+    browser_publication("packed").await;
+}
+
 async fn browser_publication(mode: &str) {
     let (h, _file, task, cleanup, store) = develop_fixture(false).await;
     let repo = h.server.repositories.values()[0].clone();
-    let issue = matches!(mode, "issue" | "large");
+    let issue = matches!(mode, "issue" | "large" | "packed");
     let head = if issue {
         // Both overlays fit a command. In the large case even the first
         // pair alone exceeds one HTTP response after JSON escaping.
         let line = "> \"✓\"\r\n";
-        let (tail, notes) = if mode == "large" {
+        let (tail, notes) = if mode == "packed" {
+            let tail = (0..1550u32)
+                .map(|i| {
+                    format!(
+                        "const row{i} = \"{:08x}\"; // ✓\r\n",
+                        i.wrapping_mul(2654435761)
+                    )
+                })
+                .collect::<String>();
+            (tail, line.repeat(160))
+        } else if mode == "large" {
             (line.repeat(1500), line.repeat(160))
         } else {
             (line.repeat(640), line.repeat(640))

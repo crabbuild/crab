@@ -136,6 +136,7 @@ async fn unconfirmed_command_pauses_atomically_after_exact_retirement() {
                         result: receipt.to_string(),
                         files,
                         listing_after: None,
+                        workspace_snapshot: None,
                     })
                 };
                 assert!(matches!(

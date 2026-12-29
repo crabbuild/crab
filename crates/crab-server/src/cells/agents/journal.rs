@@ -87,6 +87,10 @@ pub(crate) enum Record {
         // A seek boundary may be a filtered or non-UTF-8 Git path.
         #[serde(skip_serializing_if = "Option::is_none")]
         listing_after: Option<String>,
+        // Retain the screened file for exact passage replay. Only the
+        // selected window in result may cross the model boundary.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workspace_snapshot: Option<String>,
     },
     Done,
     Waiting(Question),

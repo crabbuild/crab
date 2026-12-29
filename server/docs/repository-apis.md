@@ -778,7 +778,13 @@ contains the original in `before`. Fetch the same revision and offset
 with `&after=true` for the replacement in `partial_file.after`. Both
 responses must name the same path, expected blob and mode. The other
 side is null in each response. **Neither response represents a deletion
-or addition.** Count one file only after receiving both strings.
+or addition.** Count one file only after receiving both sides.
+
+A non-null side is a UTF-8 string or an object with `bytes` and `zlib`.
+For the latter, decode standard base64 and inflate a single zlib stream
+within the declared byte count (maximum 64 KiB). Require an exact length,
+a valid checksum, no trailing input and valid UTF-8. Preserve any byte
+order mark and line endings. Discard the review on a decoding error.
 
 All pages share one approval digest. Discard the partial review if a path
 repeats or if the digest, current head, `branch_exists`, publication
@@ -795,7 +801,17 @@ To change part of a file, ask Develop to replace a unique passage. After
 `read_workspace`, Pi can use `edit_files` with the same path, revision and
 file version. It sets `find` to the exact passage, `text` to its replacement
 and `delete` to false. An empty replacement removes only the passage.
-Omitting `find` keeps whole-file edits, creation and deletion available.
+Omit `find` for creation or to replace or delete a file read in full.
+
+Larger or heavily escaped files return `truncated: true` with a full-file
+version and an excerpt of up to 4096 bytes. The response gives the zero-based
+byte `offset` and, when more remains, `next`. Pass `next` as `offset` to
+continue or set `start` to a one-based line number. Use only one selector.
+Crab saves the original privately. Pi receives only the requested excerpts.
+Each `find` must fit inside a single excerpt read at this revision and
+match exactly once in the entire file. Otherwise Crab refuses the batch.
+Whole-file replacements, imports and deletions cannot overwrite a file
+read in excerpts.
 
 Pi can change several passages in one file with a single read. Each
 operation uses the same file version. Crab finds all passages in the
@@ -819,8 +835,10 @@ returns `unchanged_files` without advancing the revision. As with other
 refusals, the tool attempt still counts. A zero-file workspace cannot
 be proposed or published.
 
-The pilot limits ordinary UTF-8 files to 20 KiB each, eight operations per
-edit and 24 changed files. The encoded workspace manifest has a 24 KiB
+The pilot limits ordinary UTF-8 files to 64 KiB each, eight operations per
+edit and 24 changed files. Files over 20 KiB or over 23 KiB as JSON strings
+must fit in 23 KiB of base64 after zlib compression. Poorly compressible
+files can reach this limit sooner. The encoded workspace manifest has a 24 KiB
 limit. Original and replacement text, paths and file metadata have a
 separate 48 KiB review budget. Each side must fit within 24 KiB after
 JSON encoding with the file metadata. Command captures still share 8 KiB.
@@ -922,7 +940,8 @@ Choose a changed HTML file or an existing page such as `public/index.html`
 for a script or stylesheet change. On open, a saved edit takes precedence.
 A deletion blocks the page. An unchanged page must pass the same bounded
 text and disclosure checks as `read_workspace` at the retained commit.
-Use an ordinary UTF-8 `.html` or `.htm` file up to 20 KiB, with no hidden
+Use an ordinary UTF-8 `.html` or `.htm` file within the
+[workspace limits](#edit-a-passage), with no hidden
 path components. The check neither sends the page to Pi nor adds a tool
 call. A rejected path does not spend a view. The UI keeps the path in
 memory so the author can correct it.

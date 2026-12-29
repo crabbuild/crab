@@ -1196,8 +1196,9 @@ python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID
 ```
 
 Add `--long-command` to include a 31-second sleep under a 90-second
-limit. Expect a failing test, a successful 20 KiB replacement, refusal at one
-byte over the limit, two successful reconstructions, the original failure
+limit. Expect a failing test, a successful 20 KiB plain replacement, refusal
+one byte over that limit, a byte-verified 64 KiB compressed replacement,
+refused length, stream and UTF-8 errors, two successful reconstructions, the original failure
 on a clean base, refused checkouts, selective capture, refused links and
 oversized outputs, timeout, truncated output and zero
 remaining trial containers. This probe bypasses enrollment and exercises
@@ -1612,7 +1613,7 @@ for a required workflow in a Linux guest.
    Both peers must use the same workspace rules. The changes for targeted
    edits, [paged reviews](docs/repository-apis.md#load-the-complete-review),
    [workspace path paging](docs/repository-apis.md#inspect-workspace-paths)
-   and [20 KiB edits](docs/repository-apis.md#edit-a-passage)
+   and [compressed workspace edits](docs/repository-apis.md#edit-a-passage)
    each changed the digest. Before crossing any of these changes,
    [drain the pilot](#drain-the-agent-pilot) and retire existing Ask and
    Develop sessions on the old build. Repositories with an explicit

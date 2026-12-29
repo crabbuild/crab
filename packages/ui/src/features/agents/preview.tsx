@@ -5,7 +5,7 @@ import { Monitor, RotateCcw, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
 import { endpoint, type Repository } from "@/lib/api";
-import type { AgentFile, AgentSessionView } from "@/lib/contracts";
+import type { AgentSessionView } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 
 // Only native controls are interactive. The empty sandbox gives this document
@@ -109,7 +109,7 @@ export function Preview({
 }: {
   repo: Repository;
   detail: AgentSessionView;
-  files: AgentFile[];
+  files: { path: string; after: string | null }[];
   csrf: string;
   liveWorkspace?: number;
   reconnect: () => void;

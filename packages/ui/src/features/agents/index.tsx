@@ -33,12 +33,11 @@ import type {
   AgentCapabilities,
   AgentEvent,
   AgentSessionView,
-  AgentChanges,
 } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 import { retrySeconds, useConversation } from "./conversation";
-import { loadChanges, Review } from "./review";
+import { loadChanges, Review, type ReviewChanges } from "./review";
 import { useSelectedIssue } from "./issue";
 import { useSelectedSource } from "./selection";
 import { Transcript } from "./messages";
@@ -253,7 +252,7 @@ export default function Agents({
       detail.status === "queued" ||
       detail.status === "running" ||
       events.length > detail.last_seq);
-  const changes = useRequest<AgentChanges>(
+  const changes = useRequest<ReviewChanges>(
     id && develop && caughtUp && !active
       ? endpoint(repo, path + "/changes", { revision: String(detail.revision) })
       : null,

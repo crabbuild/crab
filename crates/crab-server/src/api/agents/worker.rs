@@ -803,7 +803,7 @@ impl Run<'_> {
                         let tool = gateway::tool(&name, &arguments).ok_or(Failure::Worker)?;
                         let start = Instant::now();
                         let mut page = self.read(tool).await?;
-                        // Keep generated files and raw Git cursors out of the
+                        // Keep private file snapshots and raw Git cursors out of the
                         // transcript on both the first dispatch and replay.
                         let files = page
                             .as_object_mut()
@@ -814,6 +814,12 @@ impl Run<'_> {
                             .map(serde_json::from_value)
                             .transpose()
                             .map_err(|_| Failure::Worker)?;
+                        let workspace_snapshot = page
+                            .as_object_mut()
+                            .and_then(|p| p.remove("workspace_snapshot"))
+                            .map(serde_json::from_value)
+                            .transpose()
+                            .map_err(|_| Failure::Worker)?;
                         let result = page.to_string();
                         let bytes = result.len();
                         self.save(Record::Observation {
@@ -821,6 +827,7 @@ impl Run<'_> {
                             result,
                             files,
                             listing_after,
+                            workspace_snapshot,
                         })
                         .await?;
                         self.observation.tool(start.elapsed(), bytes);

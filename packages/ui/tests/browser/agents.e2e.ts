@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { deflateSync } from "node:zlib";
 import { mockPullRequest } from "./pulls/fixture";
 import { expectNoAccessibilityViolations } from "./accessibility";
 import type { AgentEvent, AgentSessionView } from "@/lib/contracts";
@@ -1729,12 +1730,23 @@ test("a split edit needs both versions of the same file before review", async ({
   const { head } = await previewSession(page);
   const approve = page.getByLabel(/I reviewed/);
   await expect(approve).toBeVisible();
+  const packed = (value: Buffer) => ({
+    zlib: deflateSync(value).toString("base64"),
+    bytes: value.length,
+  });
+  const replacement = "\uFEFFcorrected ✓\r\n";
+  const body = packed(Buffer.from(replacement));
   const mutations = [
     { branch_exists: true },
     { file: { path: "another.ts" } },
     { file: { mode: 33261 } },
     { file: { expected_blob: "b".repeat(40) } },
     { file: { after: null } },
+    { file: { after: { ...body, bytes: 65537 } } },
+    { file: { after: { ...body, bytes: body.bytes - 1 } } },
+    { file: { after: { ...body, bytes: body.bytes + 1 } } },
+    { file: { after: { ...body, zlib: body.zlib.slice(0, -4) } } },
+    { file: { after: packed(Buffer.from([255])) } },
   ];
   let attempt = 0;
   await page.route(
@@ -1766,7 +1778,7 @@ test("a split edit needs both versions of the same file before review", async ({
             mode: 33188,
             expected_blob: "a".repeat(40),
             before: after ? null : "original",
-            after: after ? "corrected" : null,
+            after: after ? body : null,
             ...mutation?.file,
           },
         },
@@ -1788,7 +1800,7 @@ test("a split edit needs both versions of the same file before review", async ({
   await page.getByText("Exact contents", { exact: true }).click();
   await expect(file.locator("..").locator("details pre")).toHaveText([
     '"original"',
-    '"corrected"',
+    JSON.stringify(replacement),
   ]);
 });
 
