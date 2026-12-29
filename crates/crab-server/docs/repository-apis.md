@@ -2014,7 +2014,8 @@ Data Studio remembers the job ID for the split in tab session storage.
 
 The existing dataset dispatcher checks for work on its regular pass.
 Up to three replicas process separate shard positions within each page.
-For one or two shards they divide row groups instead. This can open
+The starting lane rotates by page. In inventories with at most two pages,
+workers divide row groups on pages with one or two shards. This can open
 each footer on three workers. Status includes `completed_lanes` and
 `total_lanes` to track partition completion independently of checkpoints.
 One replica can drain all three lanes. Each worker rechecks account access,

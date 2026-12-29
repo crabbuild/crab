@@ -3314,3 +3314,66 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
     h.close().await;
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-server binary first"]
+async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
+    use reqwest::{Method, StatusCode};
+    let h = Harness::new_with_store(
+        false,
+        false,
+        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
+    )
+    .await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let shard = |start| {
+        parquet(
+            &(start..start + 75)
+                .map(|id| (id, "sample"))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (a, mut catalog) = native_parquet(&repo.layout, &shard(0)).await;
+    let (b, second) = native_parquet(&repo.layout, &shard(75)).await;
+    catalog.apply(&second).unwrap();
+    let rev = publish_sharded(&repo.layout, "refs/heads/main", &a, &b, catalog).await;
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    ready(
+        &h,
+        root,
+        &format!("rev={rev}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let id = uuid::Uuid::now_v7();
+    let path = format!("{root}/queries");
+    let request = json!({"request_id":id,"rev":rev,"config":"default","split":"train","query":"SELECT COUNT(*) AS n, SUM(key) AS total FROM data"});
+    let response = h.write(Method::POST, &path, &cookie, request).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let view = h.json(&format!("{path}/{id}"), &cookie).await;
+            if view["state"] != "running" {
+                assert_eq!(view["rows"], json!([{"n":"150","total":"11175"}]), "{view}");
+                assert_eq!(view["completed_lanes"], 3);
+                assert_eq!(view["total_lanes"], 3);
+                // Each lane fits one 64-group slice only with balanced ownership.
+                assert_eq!(view["checkpoints"], 3);
+                break;
+            }
+            assert!(view["rows"].is_null());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}

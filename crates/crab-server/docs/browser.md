@@ -921,6 +921,9 @@ Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
 and all fields regardless of projection, filtering or sort.
 
+The repository keeps up to four active or retained exports. Its history
+holds up to 12 entries, evicting removed jobs first.
+
 The requesting admin can download, inspect download authorization counts and revoke the
 export. Access ends after 24 hours. Revocation cannot recall downloaded copies.
 The export controls apply only to these background operations. They do not

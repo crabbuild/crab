@@ -268,6 +268,32 @@ async fn independent_partition_leases_publish_only_after_all_parts_finish() {
         panic!("expected a large export")
     };
     assert_eq!(job.range(39), 1_950_000..2_000_000);
+    let mut retained = *job;
+    let padding = 4096 - serde_json::to_vec(&retained.plan).unwrap().len();
+    retained.plan.actor.name.push_str(&"x".repeat(padding));
+    retained.parts = vec![
+        Part {
+            artifact: Some(Artifact {
+                digest: [255; 32],
+                bytes: VIEW_BYTES
+            }),
+            matched: PART_ROWS,
+            attempts: 3,
+            range: Some(1_950_000..2_000_000),
+            lease: None,
+        };
+        MAX_PARTS
+    ];
+    retained.matched = Some(PARTITIONED_ROWS);
+    retained.releases = u32::MAX;
+    retained.last_release = Some(i64::MAX);
+    retained.revoked = Some(i64::MAX);
+    let mut history = vec![retained.clone(); 4];
+    retained.parts.clear();
+    history.resize(HISTORY, retained);
+    assert!(
+        serde_json::to_vec(&history).unwrap().len() < crate::cells::application::MAX_DOCUMENT_BYTES
+    );
     assert!(matches!(
         send(Action::Split(lease)).await.unwrap().output,
         Outcome::Accepted

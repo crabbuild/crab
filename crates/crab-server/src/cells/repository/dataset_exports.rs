@@ -19,6 +19,9 @@ pub(crate) const MAX_ROWS: usize = 10_000;
 pub(crate) const PART_ROWS: usize = 50_000;
 pub(crate) const PARTITIONED_ROWS: usize = 40 * PART_ROWS;
 const MAX_PARTS: usize = 64;
+// Reserve room in the 128 KiB Cell document for four 64-part jobs,
+// including full digests, alongside retained request IDs and their plans.
+const HISTORY: usize = 12;
 pub(crate) const VIEW_ROWS: usize = 100_000;
 pub(crate) const VIEW_BYTES: u64 = 64 << 20;
 
@@ -340,7 +343,7 @@ impl Mutation for Change {
             {
                 return reject(Outcome::Busy);
             }
-            if jobs.len() >= 16 {
+            while jobs.len() >= HISTORY {
                 let Some(pos) = jobs.iter().position(|j| j.state == State::Removed) else {
                     return reject(Outcome::Busy);
                 };
