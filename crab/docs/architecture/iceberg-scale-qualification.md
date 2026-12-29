@@ -450,6 +450,16 @@ flags for the injected admission stall. For the 16.39 GiB variant, generate
 hosts. Run `CRAB_ICEBERG_RUNS=8` then `CRAB_ICEBERG_RUNS=12` on the
 checksum command while the two-account test runs.
 
+The two-account test mixes counts and sums, grouped counts and descending
+top-1 queries. Every tenth request starting with the first goes through the
+durable background queue. The test checks each commit and result, denies
+cross-account exports and polls history during bulk saturation. Allow time
+for at least one three-query cycle per tenant. Each `iceberg_load` JSON line
+reports completed queries, peer assignments, ordered work, reducers,
+replays, logical reads, bytes and end-to-end p50, p95 and p99 in milliseconds.
+The latency includes polling and the access check for saved results.
+Use the history timing lines to evaluate control-plane latency separately.
+
 By default the tests use Cellar’s development bucket and object durability.
 For fleet durability, use a dedicated local RustFS bucket with at least
 three replicas in the test. Set `CRAB_HTTP_CELL_TEST_BUCKET`,

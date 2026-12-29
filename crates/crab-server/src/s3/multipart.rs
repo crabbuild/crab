@@ -937,24 +937,112 @@ pub(crate) async fn sweep_once(server: &Server) -> S3Result<()> {
             .await
             .map_err(admission_error);
     }
+    let mut failure = None;
     for repository in server.repositories.values() {
         let prefix = repository.layout.table_upload_prefix();
-        if let Some(objects) = repository
-            .store
-            .list_prefix_bounded(&prefix, 10_000)
-            .await
-            .map_err(storage_error)?
-        {
-            for object in objects {
-                if object.last_modified.timestamp() < cutoff as i64 {
-                    remove(&repository.store, &object.location).await?;
+        tokio::select! {
+            biased;
+            () = server.cancellation.cancelled() => break,
+            result = sweep_staging(&repository.store, &prefix, cutoff) => {
+                if let Err(error) = result {
+                    failure.get_or_insert(error);
                 }
             }
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
+}
+
+async fn sweep_staging(
+    store: &crab_storage::Store,
+    prefix: &ObjectPath,
+    cutoff: u64,
+) -> S3Result<()> {
+    // Uploads and shuffle attempts use unique staging keys. LIST timestamps
+    // suffice without a HEAD per key, even when other replicas also sweep.
+    let mut pending = store
+        .list_stream(prefix)
+        .map(|entry| async move {
+            let object = entry.map_err(storage_error)?;
+            if object.last_modified.timestamp() < cutoff as i64 {
+                remove(store, &object.location).await?;
+            }
+            Ok(())
+        })
+        .buffer_unordered(8);
+    let mut failure = None;
+    while let Some(result) = pending.next().await {
+        if let Err(error) = result {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crab_storage::{Store, test_support::CountingObjectStore};
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an isolated RustFS bucket"]
+    async fn rustfs_staging_sweep_deletes_across_provider_pages() {
+        let store = crate::tests::http::rustfs_store("iceberg-sweep");
+        let prefix = ObjectPath::from("repo/table-uploads");
+        futures_util::stream::iter(0..1001)
+            .for_each_concurrent(8, |i| {
+                let key = prefix.clone().join(i.to_string());
+                let store = &store;
+                async move {
+                    store
+                        .put(&key, Bytes::from_static(b"staged"))
+                        .await
+                        .unwrap()
+                }
+            })
+            .await;
+        assert_eq!(store.list_prefix(&prefix).await.unwrap().len(), 1001);
+        sweep_staging(&store, &prefix, now().unwrap() + LIFETIME_SECONDS)
+            .await
+            .unwrap();
+        assert!(store.list_prefix(&prefix).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn staging_sweep_streams_large_prefixes_and_respects_grace_and_scope() {
+        let counter = Arc::new(CountingObjectStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let store = Store::new(counter.clone());
+        let prefix = ObjectPath::from("repo/table-uploads");
+        let neighbor = ObjectPath::from("repo/table-uploads-other/live");
+        store.put(&neighbor, Bytes::new()).await.unwrap();
+        let cutoff = now().unwrap();
+        for i in 0..10_001 {
+            store
+                .put(
+                    &prefix.clone().join("shuffle-v1").join(i.to_string()),
+                    Bytes::new(),
+                )
+                .await
+                .unwrap();
+        }
+        counter.reset();
+        sweep_staging(&store, &prefix, cutoff).await.unwrap();
+        assert_eq!(counter.request_count(), 1);
+
+        counter.reset();
+        sweep_staging(&store, &prefix, now().unwrap() + 1)
+            .await
+            .unwrap();
+        assert_eq!(counter.request_count(), 1 + 10_001);
+        assert!(counter.requests().is_empty());
+        let left = store.list_prefix(&ObjectPath::from("repo")).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].location, neighbor);
+    }
 }

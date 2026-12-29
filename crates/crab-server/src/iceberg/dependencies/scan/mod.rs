@@ -38,9 +38,9 @@ use super::{
 // DataFusion consumes one frame at a time. Bound total I/O separately
 // from the resident frame and decompression limits.
 const MAX_READ: u64 = 1 << 30;
-// Only distributed scalar scans can spend the larger streaming allowance.
+// Only independent distributed scans can spend the larger streaming allowance.
 // Neither a local fallback nor the two sides of a join inherit it.
-const SCALAR_READ: u64 = 2 << 30;
+const INDEPENDENT_READ: u64 = 2 << 30;
 const MAX_DELETES: u64 = 1_000_000;
 const MAX_REQUESTS: u64 = 16_384;
 const MAX_EXPANDED: u64 = 64 << 20;
@@ -716,10 +716,10 @@ impl Scan {
             prefetch: plan.prefetch,
             ..Default::default()
         };
-        let limit = if plan.exchange.is_some() {
-            MAX_READ
+        let limit = if plan.independent() {
+            INDEPENDENT_READ
         } else {
-            SCALAR_READ
+            MAX_READ
         };
         scan.budget.scan_limit.store(limit, Ordering::Relaxed);
         for Assignment {
@@ -870,10 +870,12 @@ impl Scan {
         index: usize,
         count: usize,
         slots: Vec<usize>,
-        scalar: bool,
+        independent: bool,
     ) {
-        if scalar {
-            self.budget.scan_limit.store(SCALAR_READ, Ordering::Relaxed);
+        if independent {
+            self.budget
+                .scan_limit
+                .store(INDEPENDENT_READ, Ordering::Relaxed);
         }
         self.max_rows /= count as u64;
         if let Some(open) = &mut self.cursors[0].open {

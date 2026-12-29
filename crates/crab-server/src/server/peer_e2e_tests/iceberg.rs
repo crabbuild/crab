@@ -1100,6 +1100,38 @@ async fn iceberg_gate(scenario: Gate) {
                 assert_eq!(reply.headers()["x-crab-commit"], ready);
                 reply.bytes().await.unwrap()
             };
+            if round == 0 {
+                let ordered = build(
+                    coordinator,
+                    Uuid::now_v7(),
+                    "export_rows",
+                    "SELECT id FROM t ORDER BY id DESC LIMIT 3",
+                );
+                let reply = fixture
+                    .client
+                    .execute(ordered)
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                assert_eq!(reply.headers()["x-crab-commit"], ready);
+                let inputs: Value =
+                    serde_json::from_slice(reply.headers()["x-crab-table-inputs"].as_bytes())
+                        .unwrap();
+                assert_eq!(inputs[0]["scan"]["remote_tasks"], 1, "{inputs}");
+                let bytes = reply.bytes().await.unwrap();
+                let mut ids = Vec::new();
+                for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                    let batch = batch.unwrap();
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    ids.extend(column.iter().map(Option::unwrap));
+                }
+                assert_eq!(ids, [300000, 299999, 299998]);
+            }
             let mut large = build(
                 coordinator,
                 Uuid::now_v7(),

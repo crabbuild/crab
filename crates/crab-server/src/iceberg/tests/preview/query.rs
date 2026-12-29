@@ -711,6 +711,73 @@ async fn five_replicas_scan_disjoint_groups_and_over_a_thousand_manifests() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug worker first"]
+async fn distributed_ordered_limits_merge_once_and_offset_stays_local() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 2], async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        populate(
+            &h,
+            &s3,
+            &key,
+            &path,
+            "first",
+            &[[9, 6, 2], [8, 8, 3], [1, 7, 5]],
+        )
+        .await;
+        for (sql, peers, expected) in [
+            (
+                "SELECT id AS x FROM t WHERE id < 9 ORDER BY x DESC LIMIT 3",
+                2,
+                vec![8, 8, 7],
+            ),
+            ("SELECT id FROM t ORDER BY id LIMIT 2", 2, vec![1, 2]),
+            (
+                "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1",
+                0,
+                vec![2, 3],
+            ),
+        ] {
+            let response = h
+                .write(
+                    Method::POST,
+                    "/api/repos/team/private/tables/query",
+                    &alice,
+                    json!({
+                        "request_id":Uuid::now_v7(), "rev":"dev", "sql":sql,
+                        "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
+                    }),
+                )
+                .await
+                .error_for_status()
+                .unwrap();
+            let inputs: Value =
+                serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes())
+                    .unwrap();
+            let scan = &inputs[0]["scan"];
+            assert_eq!(scan["remote_tasks"], peers, "{inputs}");
+            assert_eq!(scan["remote_reducers"], 0);
+            assert_eq!(scan["reads"], 3);
+            let bytes = response.bytes().await.unwrap();
+            let mut ids = Vec::new();
+            for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                let batch = batch.unwrap();
+                let column = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                ids.extend(column.iter().map(Option::unwrap));
+            }
+            assert_eq!(ids, expected, "{sql}");
+        }
+        h.close().await;
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "build the debug worker first; waits for the real query lease"]
 async fn three_replicas_exchange_rows_and_resume_a_stopped_coordinator() {
     use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
