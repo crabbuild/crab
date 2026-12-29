@@ -35,6 +35,7 @@ use cellar::fleet::management::{FleetClient, NodeView, PageRequest};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -193,14 +194,11 @@ pub(super) async fn join_split(
             }
         }
     }
-    let Some((split, helper)) = placement::split_join(&rows, bytes) else {
+    let Some(split) = placement::split_join(&rows, bytes, bucket) else {
         return Ok((None, Vec::new()));
     };
     if bucket == split.hot {
         return Ok((Some(split), Vec::new()));
-    }
-    if bucket != helper {
-        return Ok((None, Vec::new()));
     }
     let select = Select::Task(job.partitions + split.hot);
     let stage = inspect(&catalog.server, &catalog.repository, attempt, select).await?;
@@ -411,7 +409,6 @@ async fn run_remote(
     task: Task,
     page: Option<Page>,
 ) -> Result<(), CatalogError> {
-    let _bulk = read_admission::acquire_bulk(&server).map_err(|_| busy())?;
     let repo = server.repositories.by_id(task.repo).ok_or_else(busy)?;
     let Stage { job, parts } = inspect(&server, &repo, task.lease, Select::Task(task.slot)).await?;
     if task.background != job.background
@@ -487,38 +484,52 @@ async fn run_remote(
     checkpoint(&catalog, task, &job, bytes, metrics).await
 }
 
-// A persisted plan can outlive the fleet that sized it. Reuse a peer
-// only after its previous dispatch succeeds, at most one RPC per slot.
-async fn assign_pending<F: Future<Output = bool>>(
+enum Dispatch {
+    Accepted,
+    Declined,
+    Unknown,
+}
+
+// Only an explicit pre-execution refusal can move work immediately. A
+// timeout or lost acknowledgement may hide a committed checkpoint. Inspect
+// those slots at the stage barrier before considering any local replay.
+async fn assign_pending<F: Future<Output = Dispatch>>(
     pending: &[usize],
     workers: usize,
     send: impl Fn(usize, usize) -> F,
 ) -> Vec<bool> {
-    let dispatch = |index: usize, peer| {
-        let reply = send(pending[index], peer);
-        async move { (index, peer, reply.await) }
-    };
+    let mut available: VecDeque<_> = (0..workers).collect();
+    let mut queue: VecDeque<_> = (0..pending.len()).map(|i| (i, false)).collect();
     let mut running = FuturesUnordered::new();
     let mut replies = Vec::with_capacity(pending.len());
-    for peer in 0..workers.min(pending.len()) {
-        running.push(dispatch(peer, peer));
-        replies.push(false);
-    }
-    // Refill each successful peer immediately. A slow or skewed slot cannot
-    // hold up the rest of a takeover, and replies stay in assignment order.
-    while let Some((index, peer, ok)) = running.next().await {
-        replies[index] = ok;
-        if ok && replies.len() < pending.len() {
-            running.push(dispatch(replies.len(), peer));
-            replies.push(false);
+    loop {
+        while !queue.is_empty()
+            && let Some(peer) = available.pop_front()
+            && let Some((index, retried)) = queue.pop_front()
+        {
+            if !retried {
+                replies.push(false);
+            }
+            let reply = send(pending[index], peer);
+            running.push(async move { (index, peer, retried, reply.await) });
+        }
+        let Some((index, peer, retried, outcome)) = running.next().await else {
+            return replies;
+        };
+        match outcome {
+            Dispatch::Accepted => {
+                replies[index] = true;
+                available.push_back(peer);
+            }
+            Dispatch::Declined if !retried => queue.push_back((index, true)),
+            Dispatch::Declined | Dispatch::Unknown => {}
         }
     }
-    replies
 }
 
-async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page>) -> bool {
+async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page>) -> Dispatch {
     let Ok(authority) = peer.address.parse::<axum::http::uri::Authority>() else {
-        return false;
+        return Dispatch::Unknown;
     };
     let request = fleet
         .client
@@ -527,7 +538,12 @@ async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page
         .json(&(task, page))
         .send();
     match timeout(remote_time(page, task.background), request).await {
-        Ok(Ok(response)) if response.status() == StatusCode::NO_CONTENT => true,
+        Ok(Ok(response)) if response.status() == StatusCode::NO_CONTENT => Dispatch::Accepted,
+        Ok(Ok(response)) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+            tracing::debug!(repository=%task.repo, request=%task.lease.request, slot=task.slot,
+                "Iceberg peer declined before execution");
+            Dispatch::Declined
+        }
         result => {
             let reason = match result {
                 Err(_) => "deadline",
@@ -536,7 +552,7 @@ async fn dispatch(fleet: &Fleet, peer: &NodeView, task: Task, page: Option<&Page
             };
             tracing::warn!(repository=%task.repo, request=%task.lease.request, slot=task.slot,
                 reason, "Iceberg peer did not acknowledge task");
-            false
+            Dispatch::Unknown
         }
     }
 }
@@ -555,16 +571,18 @@ async fn receive(
         return refused;
     };
     if server.billing.is_some()
-        || server.iceberg.pressure.stalled()
-        || !server.accepts_new_cells()
-        || !has_capacity(&server)
         || request.headers().get(TARGET).and_then(|v| v.to_str().ok())
             != Some(&fleet.node.generation)
     {
         return refused;
     }
+    // This private status promises that no worker started and no slot was
+    // written. Once execution begins every failure is ambiguous to the owner.
+    if server.iceberg.pressure.stalled() || !server.accepts_new_cells() || !has_capacity(&server) {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
     let Ok(_permit) = server.iceberg.queries.clone().try_acquire_owned() else {
-        return refused;
+        return StatusCode::TOO_MANY_REQUESTS;
     };
     let work = async {
         let start = tokio::time::Instant::now();
@@ -577,19 +595,25 @@ async fn receive(
         .map_err(|_| busy())?;
         let (task, page): (Task, Option<Page>) =
             serde_json::from_slice(&bytes).map_err(|_| busy())?;
-        let _class = task
+        let Ok(_class) = task
             .background
             .then(|| server.iceberg.background.clone().try_acquire_owned())
             .transpose()
-            .map_err(|_| busy())?;
+        else {
+            return Ok(StatusCode::TOO_MANY_REQUESTS);
+        };
+        let Ok(_bulk) = read_admission::acquire_bulk(&server) else {
+            return Ok(StatusCode::TOO_MANY_REQUESTS);
+        };
         let deadline = start + remote_time(page.as_ref(), task.background);
         tokio::time::timeout_at(deadline, run_remote(server.clone(), task, page))
             .await
-            .map_err(|_| busy())?
+            .map_err(|_| busy())??;
+        Ok::<_, CatalogError>(StatusCode::NO_CONTENT)
     };
     tokio::select! {
         _=server.cancellation.cancelled()=>refused,
-        result=work=>if result.is_ok(){StatusCode::NO_CONTENT}else{refused}
+        result=work=>result.unwrap_or(refused)
     }
 }
 
@@ -829,14 +853,16 @@ impl Assignment<'_, '_> {
             // must not strand a healthy peer while another slot is outstanding.
             let pending: Vec<_> = (1..partitions).filter(|&i| !reused[i]).collect();
             let peers = assign_pending(&pending, self.peers.len(), |i, peer| async move {
-                has_capacity(&self.catalog.server)
-                    && dispatch(
-                        self.fleet,
-                        &self.peers[peer],
-                        task(i),
-                        if stage == 0 { self.pages.get(i) } else { None },
-                    )
-                    .await
+                if !has_capacity(&self.catalog.server) {
+                    return Dispatch::Unknown;
+                }
+                dispatch(
+                    self.fleet,
+                    &self.peers[peer],
+                    task(i),
+                    if stage == 0 { self.pages.get(i) } else { None },
+                )
+                .await
             });
             let owner = async {
                 if reused[0] {

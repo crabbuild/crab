@@ -3510,49 +3510,39 @@ async fn distributed_hot_join_exceeds_one_reducer_and_preserves_cold_pairs() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "starts five native hosts and sorts private Arrow checkpoints"]
-async fn distributed_external_sort_merges_five_runs_and_expands_narrow_slots() {
+#[ignore = "starts four SQL hosts and forces a mapper and reducer reassignment"]
+async fn distributed_join_shares_two_hot_buckets_while_a_peer_is_busy() {
     use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
     let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
     let store = crab_storage::Store::new(provider.clone());
-    crate::server::peer_e2e_tests::query_cluster_on(&[2 << 30; 4], store, false, async |h, _| {
-        let (h, s3, key, alice, path) = tables(h).await;
-        for (name, width, rows, fields) in
-            [("first", 5usize, 5000usize, 1), ("second", 2, 150_000, 60)]
-        {
-            let files = (0..width)
-                .map(|i| {
-                    let values = (0..rows)
-                        .rev()
-                        .map(|v| (v * width + i) as i64)
-                        .collect::<Vec<_>>();
-                    parquet_rows(&values)
-                })
-                .collect();
-            publish_files(
-                &h,
-                &s3,
-                &key,
-                &format!("{path}/{name}"),
-                files,
-                rows as i64,
-                1,
-            )
-            .await;
-            let inputs = json!([{"alias":"t","namespace":["analytics"],"table":name}]);
-            let columns = (0..fields)
-                .map(|i| format!("id AS k{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!("SELECT {columns} FROM t ORDER BY k0");
-            let run = background_query(&h, &alice, &sql, inputs, width - 1, 0).await;
+    crate::server::peer_e2e_tests::query_cluster_on(
+        &[2 << 30; 3],
+        store,
+        false,
+        async |h, hosts| {
+            let (h, s3, key, alice, path) = tables(h).await;
+            for name in ["first", "second"] {
+                // 0, 1, 2 and 9 hash to four distinct buckets at this width.
+                let mut ids = vec![0; 75];
+                ids.extend([1; 75]);
+                ids.extend([2, 9]);
+                let files = (0..4).map(|_| parquet_rows(&ids)).collect();
+                publish_files(&h, &s3, &key, &format!("{path}/{name}"), files, 152, 1).await;
+            }
+            let peer = hosts[0].server.as_ref().unwrap();
+            let permit = peer.iceberg.queries.clone().try_acquire_owned().unwrap();
+            assert_eq!(peer.iceberg.queries.available_permits(), 0);
+            let inputs = json!([{"alias":"t","namespace":["analytics"],"table":"first"},
+                            {"alias":"u","namespace":["analytics"],"table":"second"}]);
+            let sql = "SELECT t.id FROM t JOIN u ON t.id=u.id";
+            // All three remote slots must finish on two available peers at both
+            // barriers, with neither a coordinator replay nor local fallback.
+            let run = background_query(&h, &alice, sql, inputs, 3, 3).await;
+            drop(permit);
+            // Four halves exceed the inline limit. Without sharing, only two
+            // buckets spill. Each chunk requires one verification and one merge GET.
+            assert_eq!(provider.take_requests(), (8, 0));
             let id = run["id"].as_str().unwrap();
-            // The five inline runs use no shuffle storage for intermediate passes.
-            // Each larger run needs nine chunks, above the old eight-chunk cap.
-            assert_eq!(
-                provider.take_requests(),
-                (if width == 5 { 0 } else { 36 }, 0)
-            );
             let bytes = h
                 .http
                 .get(format!(
@@ -3568,26 +3558,124 @@ async fn distributed_external_sort_merges_five_runs_and_expands_narrow_slots() {
                 .bytes()
                 .await
                 .unwrap();
-            if width == 2 {
-                assert!(bytes.len() > 128 << 20);
-            }
-            let mut next = 0;
+            let mut counts = [0usize; 10];
             for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
                 let batch = batch.unwrap();
-                let values = batch
+                let column = batch
                     .column(0)
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .unwrap();
-                for value in values.iter() {
-                    assert_eq!(value, Some(next));
-                    next += 1;
+                for key in column.iter() {
+                    counts[key.unwrap() as usize] += 1;
                 }
             }
-            assert_eq!(next as usize, rows * width);
-        }
-        h.close().await;
-    })
+            assert_eq!(counts, [90_000, 90_000, 16, 0, 0, 0, 0, 0, 0, 16]);
+            h.close().await;
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts five native hosts and sorts private Arrow checkpoints"]
+async fn distributed_external_sort_merges_five_runs_and_expands_narrow_slots() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let store = crab_storage::Store::new(provider.clone());
+    crate::server::peer_e2e_tests::query_cluster_on(
+        &[2 << 30; 4],
+        store,
+        false,
+        async |h, hosts| {
+            let (h, s3, key, alice, path) = tables(h).await;
+            for (name, width, rows, fields) in
+                [("first", 5usize, 5000usize, 1), ("second", 2, 150_000, 60)]
+            {
+                let files = (0..width)
+                    .map(|i| {
+                        let values = (0..rows)
+                            .rev()
+                            .map(|v| (v * width + i) as i64)
+                            .collect::<Vec<_>>();
+                        parquet_rows(&values)
+                    })
+                    .collect();
+                publish_files(
+                    &h,
+                    &s3,
+                    &key,
+                    &format!("{path}/{name}"),
+                    files,
+                    rows as i64,
+                    1,
+                )
+                .await;
+                let inputs = json!([{"alias":"t","namespace":["analytics"],"table":name}]);
+                let columns = (0..fields)
+                    .map(|i| format!("id AS k{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("SELECT {columns} FROM t ORDER BY k0");
+                // The fifth run must be reassigned without changing its slot or
+                // the number of runs consumed by the final ordered merge.
+                let busy = (width == 5).then(|| {
+                    hosts[0]
+                        .server
+                        .as_ref()
+                        .unwrap()
+                        .iceberg
+                        .queries
+                        .clone()
+                        .try_acquire_owned()
+                        .unwrap()
+                });
+                let run = background_query(&h, &alice, &sql, inputs, width - 1, 0).await;
+                drop(busy);
+                let id = run["id"].as_str().unwrap();
+                // The five inline runs use no shuffle storage for intermediate passes.
+                // Each larger run needs nine chunks, above the old eight-chunk cap.
+                assert_eq!(
+                    provider.take_requests(),
+                    (if width == 5 { 0 } else { 36 }, 0)
+                );
+                let bytes = h
+                    .http
+                    .get(format!(
+                        "{}/api/repos/team/private/tables/queries?result={id}",
+                        h.origin
+                    ))
+                    .header("cookie", &alice)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                if width == 2 {
+                    assert!(bytes.len() > 128 << 20);
+                }
+                let mut next = 0;
+                for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                    let batch = batch.unwrap();
+                    let values = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    for value in values.iter() {
+                        assert_eq!(value, Some(next));
+                        next += 1;
+                    }
+                }
+                assert_eq!(next as usize, rows * width);
+            }
+            h.close().await;
+        },
+    )
     .await;
 }
 
