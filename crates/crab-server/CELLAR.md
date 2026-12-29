@@ -52,6 +52,10 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
+- The serving lease is six seconds across the fleet. Normal renewal every
+  two seconds budgets 30 conditional writes per node per minute, up from
+  18 for a ten-second lease. Slow renewals can increase traffic. Check
+  renewal latency and false evictions under storage pressure before rollout.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
   qualified. Do not roll back to 0.4.0: it cannot read the journals in which
   followers now keep the latest commits.

@@ -1,5 +1,8 @@
 import {
   ChevronDownIcon,
+  Columns3Icon,
+  GitCompareArrowsIcon,
+  GitPullRequestIcon,
   EllipsisIcon,
   FolderPlusIcon,
   PencilIcon,
@@ -31,9 +34,13 @@ import { Field, FieldLabel, FieldSet } from "@/components/ui/field";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useMutation } from "@/components/discussion/mutations";
-import { endpoint, type Repository } from "@/lib/api";
-import type { IcebergSnapshot } from "@/lib/contracts";
+import { useTableWrite } from "./table-write";
+import { type Refs, type Repository } from "@/lib/api";
+import { repoHref } from "@/lib/repository-route";
+import { TablePull } from "./table-pull";
+import { SchemaEditor } from "./table-schema-editor";
+import { useTableCatalog } from "./table-read";
+import type { IcebergSnapshot, IcebergTableView } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 
 const actions = {
@@ -68,13 +75,28 @@ type Props = {
   expectedHead: string;
   namespace?: string;
   table?: string;
-  snapshots?: IcebergSnapshot[];
+  detail?: IcebergTableView;
+  refs: Refs;
   onRefresh: () => void;
   onComplete: (namespace?: string, table?: string) => void;
 };
 
 export function TableActions(props: Props) {
   const { namespace, table } = props;
+  const [pull, setPull] = useState(false);
+  const branches = props.refs.refs
+    .filter(
+      (branch) =>
+        branch.name.startsWith("refs/heads/") &&
+        branch.name !== props.reference &&
+        branch.oid !== props.expectedHead,
+    )
+    .sort(
+      (a, b) =>
+        Number(b.name === props.refs.head?.name) -
+        Number(a.name === props.refs.head?.name),
+    );
+  const [editing, setEditing] = useState(false);
   const [action, setAction] = useState<Action>();
   return (
     <>
@@ -91,15 +113,31 @@ export function TableActions(props: Props) {
               <ChevronDownIcon className="hidden sm:block" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-48">
+          <DropdownMenuContent align="end" className="w-56">
+            {!!props.detail?.schema && (
+              <DropdownMenuItem onSelect={() => setEditing(true)}>
+                <Columns3Icon />
+                Edit schema
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={() => setAction("rename_table")}>
               <PencilIcon />
               Rename table
             </DropdownMenuItem>
-            {!!props.snapshots?.length && (
-              <DropdownMenuItem onSelect={() => setAction("restore_snapshot")}>
-                <RotateCcwIcon />
-                Restore snapshot
+            {props.detail &&
+              props.detail.snapshot_count >
+                Number(!!props.detail.current_snapshot) && (
+                <DropdownMenuItem
+                  onSelect={() => setAction("restore_snapshot")}
+                >
+                  <RotateCcwIcon />
+                  Restore snapshot
+                </DropdownMenuItem>
+              )}
+            {branches.length > 0 && props.detail && (
+              <DropdownMenuItem onSelect={() => setPull(true)}>
+                <GitPullRequestIcon />
+                Data pull request
               </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
@@ -131,6 +169,30 @@ export function TableActions(props: Props) {
           )}
         </div>
       )}
+      {pull && table && namespace && props.detail && branches.length > 0 && (
+        <TablePull
+          {...props}
+          detail={props.detail}
+          table={table}
+          namespace={namespace}
+          branches={branches}
+          onClose={() => setPull(false)}
+        />
+      )}
+      {editing && table && namespace && props.detail && (
+        <SchemaEditor
+          {...props}
+          detail={props.detail}
+          table={table}
+          namespace={namespace}
+          types={types}
+          onClose={() => setEditing(false)}
+          onComplete={() => {
+            setEditing(false);
+            props.onComplete(namespace, table);
+          }}
+        />
+      )}
       {action && (
         <TableCommand
           {...props}
@@ -147,7 +209,7 @@ function TableCommand({
   csrf,
   reference,
   expectedHead,
-  snapshots,
+  detail,
   namespace,
   table,
   action,
@@ -155,8 +217,9 @@ function TableCommand({
   onRefresh,
   onComplete,
 }: Props & { action: Action; onClose: () => void }) {
-  const mutation = useMutation(csrf, repo);
+  const mutation = useTableWrite(repo, csrf);
   const [title, Icon] = actions[action];
+  const { uncertain } = mutation;
   const [name, setName] = useState(
     action === "rename_table" ? (table ?? "") : "",
   );
@@ -170,6 +233,20 @@ function TableCommand({
   const confirmName = dropping || restoring;
   const snapshotId = useId();
   const [snapshot, setSnapshot] = useState("");
+  const [offset, setOffset] = useState(0);
+  const older = useTableCatalog(
+    repo,
+    restoring && offset
+      ? { rev: expectedHead, namespace, table, snapshot_offset: String(offset) }
+      : null,
+  );
+  const pageSize = detail?.snapshots.length ?? 0;
+  const snapshots = (offset ? older.data?.table : detail)?.snapshots.filter(
+    (item) => item.id !== detail?.current_snapshot,
+  );
+  const current = detail?.snapshots
+    .concat(detail.snapshot_context)
+    .find((item) => item.id === detail.current_snapshot);
   const target = snapshots?.find((item) => item.id === snapshot);
   const branch = reference.replace(/^refs\/heads\//, "");
 
@@ -204,11 +281,10 @@ function TableCommand({
     if (attempt.current?.payload !== payload) {
       attempt.current = { payload, id: crypto.randomUUID() };
     }
-    const result = await mutation.run<{ committed: boolean }>(
-      endpoint(repo, "tables"),
-      "POST",
-      { ...input, request_id: attempt.current.id },
-    );
+    const result = await mutation.submit({
+      ...input,
+      request_id: attempt.current.id,
+    });
     if (!result?.committed) return;
     onClose();
     onComplete(
@@ -286,7 +362,10 @@ function TableCommand({
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={(event) => void submit(event)} className="space-y-4">
-          <FieldSet disabled={mutation.pending} className="min-w-0">
+          <FieldSet
+            disabled={mutation.pending || uncertain}
+            className="min-w-0"
+          >
             {restoring && (
               <Field className="gap-1.5">
                 <FieldLabel htmlFor={snapshotId}>
@@ -306,10 +385,73 @@ function TableCommand({
                     })),
                   ]}
                 />
+                {detail && detail.snapshot_count > pageSize && (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={!offset || older.loading}
+                      onClick={() => {
+                        setSnapshot("");
+                        setOffset(offset - pageSize);
+                      }}
+                    >
+                      Newer
+                    </Button>
+                    {offset + 1}–
+                    {Math.min(offset + pageSize, detail.snapshot_count)} of{" "}
+                    {detail.snapshot_count}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={
+                        offset + pageSize >= detail.snapshot_count ||
+                        older.loading
+                      }
+                      onClick={() => {
+                        setSnapshot("");
+                        setOffset(offset + pageSize);
+                      }}
+                    >
+                      Older
+                    </Button>
+                  </div>
+                )}
+                {offset > 0 && older.error && (
+                  <p role="alert">
+                    Could not load these snapshots.{" "}
+                    <Button
+                      size="sm"
+                      variant="link"
+                      type="button"
+                      onClick={older.retry}
+                    >
+                      Retry
+                    </Button>
+                  </p>
+                )}
                 {target && (
                   <span className="block text-xs text-muted-foreground">
                     {new Date(target.timestamp_ms).toLocaleString()}
                   </span>
+                )}
+                {target && (
+                  <RollbackPreview
+                    current={current}
+                    target={target}
+                    href={repoHref(repo, {
+                      view: "tables",
+                      rev: expectedHead,
+                      namespace,
+                      table,
+                      panel: "compare",
+                      from_commit: expectedHead,
+                      to_commit: expectedHead,
+                      to_snapshot: target.id,
+                    })}
+                  />
                 )}
               </Field>
             )}
@@ -421,6 +563,12 @@ function TableCommand({
           {mutation.error && (
             <p role="alert" className="text-destructive">
               {mutation.error}
+              {uncertain && (
+                <span className="mt-1 block text-muted-foreground">
+                  Write unconfirmed. Retry the original write here or recover it
+                  from the Tables header.
+                </span>
+              )}
             </p>
           )}
           <DialogFooter className="sm:-mx-6 sm:-mb-6 sm:px-6">
@@ -450,7 +598,7 @@ function TableCommand({
               disabled={
                 mutation.pending ||
                 (confirmName && name !== table) ||
-                (restoring && !snapshot)
+                (restoring && !target)
               }
             >
               {mutation.pending ? "Committing…" : title}
@@ -459,5 +607,72 @@ function TableCommand({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function RollbackPreview({
+  current,
+  target,
+  href,
+}: {
+  current?: IcebergSnapshot;
+  target: IcebergSnapshot;
+  href: string;
+}) {
+  const metrics = [
+    ["total-records", "Physical records"],
+    ["total-data-files", "Data files"],
+    ["total-delete-files", "Delete files"],
+  ];
+  return (
+    <section
+      aria-label="Rollback preview"
+      className="mt-2 space-y-3 rounded-lg border bg-muted/30 p-3 text-sm"
+    >
+      <h3 className="m-0 font-semibold">Rollback preview</h3>
+      <p className="text-xs text-muted-foreground">
+        Current <code>{current?.id ?? "—"}</code> → <code>{target.id}</code>
+      </p>
+      <dl className="space-y-2">
+        {metrics.map(([key, label]) => {
+          const before = current?.totals[key],
+            after = target.totals[key];
+          const delta =
+            before && after ? BigInt(after) - BigInt(before) : undefined;
+          return (
+            <div
+              key={key}
+              className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs"
+            >
+              <dt>{label}</dt>
+              <dd className="tabular-nums">
+                {before ? BigInt(before).toLocaleString() : "—"} →{" "}
+                {after ? BigInt(after).toLocaleString() : "—"}{" "}
+                {delta !== undefined && (
+                  <strong>
+                    ({delta > 0n ? "+" : ""}
+                    {delta.toLocaleString()})
+                  </strong>
+                )}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+      <p className="text-xs text-muted-foreground">
+        Totals come from snapshot summaries. A dash means no total was reported.
+      </p>
+      {current && (
+        <a
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 text-xs font-medium hover:underline"
+        >
+          <GitCompareArrowsIcon className="size-4" />
+          Compare rows in a new tab
+        </a>
+      )}
+    </section>
   );
 }

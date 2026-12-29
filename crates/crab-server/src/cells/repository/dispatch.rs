@@ -61,6 +61,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::schedules::Refuse::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
+        || id == iceberg_replay::Reserve::ID
+        || id == iceberg_replay::Reclaim::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
         || id == file_commands::FreezeIceberg::ID
@@ -363,6 +365,10 @@ pub(in crate::cells) fn dispatch_mutation(
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
         #[cfg(test)]
+        file_commands::ReclaimLater::ID => {
+            invoke_mutation::<file_commands::ReclaimLater>(context, input)
+        }
+        #[cfg(test)]
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
         lance_releases::Activate::ID => invoke_mutation::<lance_releases::Activate>(context, input),
@@ -458,6 +464,8 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<dataset_jobs::RetireReceipt>(context, input)
         }
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
+        iceberg_replay::Reserve::ID => invoke_mutation::<iceberg_replay::Reserve>(context, input),
+        iceberg_replay::Reclaim::ID => invoke_mutation::<iceberg_replay::Reclaim>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
         file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
         file_commands::FreezeIceberg::ID => {

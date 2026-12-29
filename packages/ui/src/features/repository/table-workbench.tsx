@@ -1,6 +1,18 @@
-import { useContext, useId, useMemo, useRef, useState, useEffect } from "react";
+import {
+  useContext,
+  useId,
+  useMemo,
+  useRef,
+  useLayoutEffect,
+  useState,
+  useEffect,
+} from "react";
 import {
   ChevronDownIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  CopyPlusIcon,
+  TextSelectIcon,
   Columns3Icon,
   SaveIcon,
   SquareTerminalIcon,
@@ -25,6 +37,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { CopyButton } from "@/features/packages/copy-button";
 import { useMediaQuery } from "@/lib/media-query";
+import { cn } from "@/lib/utils";
 import { Link } from "@/components/navigation/link";
 import { repoHref } from "@/lib/repository-route";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
@@ -70,6 +83,36 @@ const fresh = (id: number, projection?: string[]): Tab => ({
   name: `Query ${id}`,
   sql: defaultDataQuery("data", projection),
 });
+
+function restoreTabs(key: string) {
+  try {
+    const record = JSON.parse(sessionStorage.getItem(key) ?? "null");
+    if (
+      !Array.isArray(record?.tabs) ||
+      record.tabs.length < 1 ||
+      record.tabs.length > 8 ||
+      typeof record.other !== "string" ||
+      (record.other && !/^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/.test(record.other)) ||
+      !Number.isSafeInteger(record.active) ||
+      record.active < 0 ||
+      record.active >= record.tabs.length
+    )
+      return;
+    const tabs: Tab[] = [];
+    for (const item of record.tabs) {
+      if (typeof item?.name !== "string" || typeof item.sql !== "string")
+        return;
+      tabs.push({ id: tabs.length + 1, name: item.name, sql: item.sql });
+    }
+    return {
+      tabs,
+      active: tabs[record.active].id,
+      other: record.other as string,
+    };
+  } catch {
+    return;
+  }
+}
 
 function savedQueries(key: string): Draft[] {
   const value: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
@@ -162,7 +205,30 @@ export default function ServerSQL(props: Props) {
     current,
     csrf,
   } = props;
-  const [other, setOther] = useState(props.other ?? "");
+  const account = useContext(RequestIdentity);
+  // A pinned link, recovery or new projection must never inherit another
+  // input binding. Restoring a session never submits its statements.
+  const sessionKey = JSON.stringify([
+    "crab:table-tabs",
+    account,
+    repo.id,
+    commit,
+    namespace,
+    table,
+    snapshot,
+    props.other,
+    props.shared,
+    props.recovery,
+  ]);
+  const [restored] = useState(() =>
+    account && !props.shared && !props.recovery && !props.projection
+      ? restoreTabs(sessionKey)
+      : undefined,
+  );
+  const [remember, setRemember] = useState(!!restored);
+  const [storageIssue, setStorageIssue] = useState(false);
+  const [large, setLarge] = useState(false);
+  const [other, setOther] = useState(restored?.other ?? props.other ?? "");
   const parts = other.split(".");
   const secondName = parts.pop();
   const second = useTableCatalog(
@@ -203,7 +269,6 @@ export default function ServerSQL(props: Props) {
   const [showSchema, setShowSchema] = useState<boolean>();
   const expanded = showSchema ?? wide;
   const schemaId = useId();
-  const account = useContext(RequestIdentity);
   const key = JSON.stringify([
     "crab:table-sql",
     account,
@@ -219,9 +284,27 @@ export default function ServerSQL(props: Props) {
     }
   });
   const [opened, setOpened] = useState(props.projection);
-  const [tabs, setTabs] = useState<Tab[]>(() => [fresh(1, opened)]);
-  const [active, setActive] = useState(1);
-  const [next, setNext] = useState(2);
+  const [tabs, setTabs] = useState<Tab[]>(
+    () => restored?.tabs ?? [fresh(1, opened)],
+  );
+  const [active, setActive] = useState(restored?.active ?? 1);
+  const [next, setNext] = useState(tabs.length + 1);
+  useLayoutEffect(() => {
+    if (!remember) return;
+    try {
+      sessionStorage.setItem(
+        sessionKey,
+        JSON.stringify({
+          active: tabs.findIndex((t) => t.id === active),
+          other,
+          tabs: tabs.map(({ name, sql }) => ({ name, sql })),
+        }),
+      );
+      setStorageIssue(false);
+    } catch {
+      setStorageIssue(true);
+    }
+  }, [tabs, active, other, remember, sessionKey]);
   const tab = tabs.find((t) => t.id === active)!;
   const [view, setView] = useSqlResultView();
   const recoveryKey = JSON.stringify([
@@ -309,8 +392,8 @@ export default function ServerSQL(props: Props) {
     add(draft);
     requestAnimationFrame(() => editor.current?.focus());
   }
-  async function execute(background = false) {
-    if (!ready || controller.current || !tab.sql.trim()) return;
+  async function execute(background = false, sql = tab.sql) {
+    if (!ready || controller.current || !sql.trim()) return;
     const request = new AbortController();
     controller.current = request;
     const lifetime = capture(() => !request.signal.aborted);
@@ -323,7 +406,7 @@ export default function ServerSQL(props: Props) {
         csrf,
         commit,
         inputs,
-        tab.sql,
+        sql,
         request.signal,
         lifetime,
         background,
@@ -351,6 +434,15 @@ export default function ServerSQL(props: Props) {
         setRunning(undefined);
       }
     }
+  }
+  function runSelection() {
+    const sql = editor.current?.selection().trim();
+    if (!sql) {
+      change({ notice: "Select SQL in the editor first." });
+      editor.current?.focus();
+      return;
+    }
+    void execute(false, sql);
   }
   const existing = saved?.find((d) => d.name === tab.name.trim());
   const busy = running === active;
@@ -490,7 +582,7 @@ export default function ServerSQL(props: Props) {
         />
       </div>
       <div className="grid grid-cols-1 border-b bg-muted lg:grid-cols-[auto_minmax(0,1fr)]">
-        <div className="flex flex-wrap items-center gap-2 p-3 lg:col-start-2 lg:pb-0">
+        <div className="flex flex-wrap items-center gap-2 p-3 max-sm:gap-1 lg:col-start-2 lg:pb-0">
           <Button
             size="sm"
             variant="outline"
@@ -502,7 +594,10 @@ export default function ServerSQL(props: Props) {
             Schema
           </Button>
           <div
-            className="flex min-w-0 flex-wrap items-center gap-1"
+            className={cn(
+              "flex min-w-0 flex-wrap items-center gap-1",
+              tabs.length > 1 && "max-sm:order-last max-sm:basis-full",
+            )}
             role="group"
             aria-label="Query tabs"
           >
@@ -547,6 +642,28 @@ export default function ServerSQL(props: Props) {
               <PlusIcon />
             </Button>
           </div>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={tabs.length >= 8}
+            aria-label="Duplicate query"
+            title="Duplicate query"
+            onClick={() =>
+              add({ name: (tab.name + " copy").slice(0, 100), sql: tab.sql })
+            }
+          >
+            <CopyPlusIcon />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-pressed={large}
+            aria-label={large ? "Compact SQL editor" : "Expand SQL editor"}
+            title={large ? "Compact SQL editor" : "Expand SQL editor"}
+            onClick={() => setLarge(!large)}
+          >
+            {large ? <Minimize2Icon /> : <Maximize2Icon />}
+          </Button>
           {!!saved?.length && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -593,19 +710,37 @@ export default function ServerSQL(props: Props) {
           </div>
         </div>
         <div className="min-w-0 px-3 pb-3 lg:col-start-2 lg:pt-3">
-          <SqlEditor
-            key={active}
-            ref={editor}
-            format="iceberg"
-            describedBy={help}
-            relations={relations}
-            defaultRelation={selected}
-            value={tab.sql}
-            onChange={(sql) => change({ sql, notice: undefined })}
-            onRun={() => void execute()}
-          />
+          <div
+            className={
+              large ? "[&_.cm-editor]:min-h-[min(38dvh,360px)]" : undefined
+            }
+          >
+            <SqlEditor
+              key={active}
+              ref={editor}
+              format="iceberg"
+              describedBy={help}
+              relations={relations}
+              defaultRelation={selected}
+              value={tab.sql}
+              onChange={(sql) => change({ sql, notice: undefined })}
+              onRun={(selection) =>
+                selection ? runSelection() : void execute()
+              }
+            />
+          </div>
           <div className="data-query-actions flex-wrap">
-            <div className="data-query-presets">
+            <div className="data-query-presets" data-table-tools>
+              <Button
+                size="xs"
+                variant="ghost"
+                title="Run selected SQL (Ctrl/⌘+Shift+Enter)"
+                disabled={!ready || !!running}
+                onClick={runSelection}
+              >
+                <TextSelectIcon />
+                Run selection
+              </Button>
               <QueryPlan
                 disabled={!ready || !!running || !tab.sql.trim()}
                 sql={tab.sql}
@@ -719,10 +854,41 @@ export default function ServerSQL(props: Props) {
           </div>
           <p id={help} className="mt-2 mb-0 text-xs text-muted-foreground">
             <span className="hidden sm:inline">
-              Ctrl+Space to complete · ⌘/Ctrl+Enter to run ·{" "}
+              Ctrl+Space to complete · ⌘/Ctrl+Enter to run · Add Shift for
+              selection ·{" "}
             </span>
             Saved queries stay in this browser.
           </p>
+          {account && !props.shared && !props.recovery && (
+            <>
+              <Label className="mt-2 flex w-fit cursor-pointer items-center gap-2 text-xs">
+                <Checkbox
+                  checked={remember}
+                  onCheckedChange={(v) => {
+                    if (v !== true)
+                      try {
+                        sessionStorage.removeItem(sessionKey);
+                        setStorageIssue(false);
+                      } catch {
+                        setStorageIssue(true);
+                        return;
+                      }
+                    setRemember(v === true);
+                  }}
+                />
+                Keep SQL tabs on reload in this browser tab
+              </Label>
+              {storageIssue ? (
+                <p role="alert" className="text-xs text-destructive">
+                  Could not update this tab’s saved SQL. Review browser storage.
+                </p>
+              ) : restored && remember ? (
+                <p role="status" className="mt-1 text-xs text-muted-foreground">
+                  Drafts restored. Review SQL before running.
+                </p>
+              ) : null}
+            </>
+          )}
           <Label className="mt-2 flex w-fit cursor-pointer items-center gap-2 text-xs">
             <Checkbox
               checked={recover}
@@ -759,6 +925,19 @@ export default function ServerSQL(props: Props) {
           {tab.notice}
         </div>
       )}
+      {tab.result && tab.result.sql !== tab.sql && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-y bg-muted px-3 py-2 text-xs">
+          <span>Results show a different statement.</span>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!!running || tabs.length >= 8}
+            onClick={() => add({ name: "Executed SQL", sql: tab.result!.sql })}
+          >
+            Open executed SQL
+          </Button>
+        </div>
+      )}
       {tab.result && <Profile sql={tab.result.sql} bound={tab.result.bound} />}
       {tab.result?.lineage && (
         <ColumnLineage
@@ -773,6 +952,20 @@ export default function ServerSQL(props: Props) {
       )}
       {tab.result ? (
         <QueryResults
+          layoutKey={
+            account
+              ? JSON.stringify([
+                  "crab:grid:sql",
+                  account,
+                  repo.id,
+                  commit,
+                  namespace,
+                  table,
+                  snapshot,
+                  other,
+                ])
+              : undefined
+          }
           tableTools
           stale={tab.result.sql !== tab.sql}
           data={tab.result.data}

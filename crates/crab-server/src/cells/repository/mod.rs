@@ -43,6 +43,7 @@ pub(crate) mod iceberg_maintenance;
 pub(crate) mod iceberg_outputs;
 pub(crate) mod iceberg_query;
 pub(crate) mod iceberg_queue;
+pub(crate) mod iceberg_replay;
 pub(crate) mod iceberg_results;
 pub(crate) mod iceberg_wakes;
 pub(crate) mod integrations;

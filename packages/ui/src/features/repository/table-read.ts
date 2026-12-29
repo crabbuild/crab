@@ -7,6 +7,15 @@ import {
 } from "@/lib/api";
 import type { IcebergBrowserView } from "@/lib/contracts";
 
+export function tablePointer(path: string) {
+  const match = /^\.iceberg\/((?:[a-z0-9_]+\/)+)([a-z0-9_]+)\.json$/.exec(path);
+  if (!match) return null;
+  return {
+    namespace: match[1].slice(0, -1).replaceAll("/", "."),
+    table: match[2],
+  };
+}
+
 export function useTableCatalog(
   repo: Pick<Repository, "owner" | "name"> & { id?: string },
   params: Record<string, string | undefined> | null,
@@ -32,7 +41,7 @@ export async function readTableMetadata<T>(
         error instanceof RequestFailure
           ? [502, 503, 504].includes(error.status)
           : error instanceof TypeError;
-      if (!transient || attempt === 3 || signal.aborted) throw error;
+      if (!transient || attempt === 4 || signal.aborted) throw error;
       await new Promise<void>((resolve) => {
         const timer = window.setTimeout(done, 500 * 2 ** attempt);
         function done() {

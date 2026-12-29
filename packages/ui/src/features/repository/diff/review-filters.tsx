@@ -1,3 +1,4 @@
+import { tablePointer } from "../table-read";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -13,6 +14,7 @@ import { reviewAsset } from "./asset-review";
 
 export interface ReviewFilters {
   assets?: boolean;
+  tables?: boolean;
   kind?: string;
   extensions?: string[];
   open?: boolean;
@@ -28,6 +30,7 @@ function extension(path: string) {
 
 export function matchesReviewFilters(file: Change, filters: ReviewFilters) {
   return (
+    (!filters.tables || !!tablePointer(file.path)) &&
     (!filters.assets || !!reviewAsset(file)) &&
     (!filters.kind || changeCategory(file.kind) === filters.kind) &&
     (!filters.extensions?.length ||
@@ -54,6 +57,7 @@ export function ReviewFileFilters({
     }
     return [...counts].sort(([a, n], [b, m]) => m - n || a.localeCompare(b));
   }, [changes]);
+  const tables = changes.filter((file) => !!tablePointer(file.path)).length;
   const selected = filters.extensions ?? [];
   function toggle(ext: string) {
     onChange({
@@ -68,7 +72,11 @@ export function ReviewFileFilters({
       <PopoverTrigger asChild>
         <Button
           size="icon-sm"
-          variant={filters.open || selected.length ? "secondary" : "ghost"}
+          variant={
+            filters.open || filters.tables || selected.length
+              ? "secondary"
+              : "ghost"
+          }
           aria-label="Filter by file type or conversation"
           title="Filter by file type or conversation"
         >
@@ -90,6 +98,21 @@ export function ReviewFileFilters({
           />
           Open conversations only
         </label>
+        {!!tables && (
+          <label className="flex items-center gap-2 px-1 py-1 text-sm">
+            <Checkbox
+              checked={!!filters.tables}
+              onCheckedChange={(checked) =>
+                onChange({
+                  ...filters,
+                  tables: checked === true,
+                  assets: false,
+                })
+              }
+            />
+            Tables only ({tables})
+          </label>
+        )}
         {partial && (
           <p className="px-1 text-xs text-muted-foreground">
             Only loaded conversations are included.
@@ -129,9 +152,21 @@ export function ActiveReviewFilters({
   onChange,
 }: FilterProps) {
   const types = filters.extensions?.join(", ");
-  if (!filters.open && !types) return null;
+  if (!filters.tables && !filters.open && !types) return null;
   return (
     <div className="flex flex-wrap gap-1 border-b px-2 py-1.5">
+      {filters.tables && (
+        <Button
+          variant="secondary"
+          size="sm"
+          className="text-xs"
+          aria-label="Remove tables filter"
+          onClick={() => onChange({ ...filters, tables: false })}
+        >
+          Tables
+          <XIcon />
+        </Button>
+      )}
       {filters.open && (
         <Button
           variant="secondary"

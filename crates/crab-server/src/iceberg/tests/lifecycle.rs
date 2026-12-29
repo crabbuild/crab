@@ -32,7 +32,41 @@ async fn archived_repository_withholds_a_frozen_no_op_until_write_access_returns
     let catalog = Catalog::open(h.server.clone(), &principal, &prefix)
         .await
         .unwrap();
-    let id = replay::Key::maintenance(Uuid::now_v7());
+    // Reserve a real maintenance job. A completed job must never get
+    // another reservation after its replay files have been reclaimed.
+    use crate::cells::repository::iceberg_maintenance as jobs;
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let scope = maintenance::scope(&repo);
+    cell.client
+        .command::<jobs::Configure>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            jobs::ConfigureInput {
+                scope,
+                actor: actor.clone(),
+                retention: None,
+                compact: true,
+                reference: Some(catalog.reference.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let claim = cell
+        .client
+        .command::<jobs::Claim>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            jobs::ClaimInput {
+                scope,
+                lease: Uuid::now_v7(),
+                reference: catalog.reference.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let id = replay::Key::maintenance(claim.id);
     let branch = catalog.branch().unwrap();
     let lifecycle = load_lifecycle(&h.server, &repo).await.unwrap();
     let result = catalog
@@ -115,8 +149,43 @@ async fn assert_browser_commands(h: Harness) {
         .error_for_status()
         .unwrap();
     let table_head = h.json(&view, &alice).await["commit"].clone();
-    let rename = command(
+    let edit = command(
         &table_head,
+        json!({"kind":"evolve_schema","namespace":"analytics","name":"events",
+        "patches":[{"op":"rename","id":2,"name":"event_name"},{"op":"add","name":"region","data_type":"string","required":false}]}),
+    );
+    let mut preview = edit.clone();
+    preview["preview"] = json!(true);
+    let checked: Value = h
+        .write(Method::POST, path, &alice, preview.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(checked, json!({"schema_id":1,"committed":false}));
+    assert_eq!(h.json(&view, &alice).await["commit"], table_head);
+    for _ in 0..2 {
+        h.write(Method::POST, path, &alice, edit.clone())
+            .await
+            .error_for_status()
+            .unwrap();
+    }
+    assert_eq!(
+        h.write(Method::POST, path, &alice, preview).await.status(),
+        StatusCode::CONFLICT
+    );
+    let evolved = h
+        .json(&format!("{view}&namespace=analytics&table=events"), &alice)
+        .await;
+    assert_eq!(
+        evolved["table"]["schema"]["fields"][1]["name"],
+        "event_name"
+    );
+    assert_eq!(evolved["table"]["schema"]["fields"][2]["id"], 3);
+    let rename = command(
+        &evolved["commit"],
         json!({
             "kind":"rename_table","namespace":"analytics","name":"events","destination":"renamed"
         }),

@@ -265,12 +265,23 @@ with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-list
 
 ## Check Iceberg Tables
 
+At 1280 pixels and wider, use **Toggle table explorer** to show or hide
+the sidebar. **Find tables** focuses the search field or opens a dialog
+on smaller screens. **Browse namespace** loads siblings on demand. Use
+the up arrow to visit the parent and **More entries** to page through it.
+
 **Filter names on this page** narrows the visible catalog. Use **Find tables**
 to search across namespaces at the selected commit. Each **Search** or
 **Continue** makes one request for up to 100 matches. A partial response
 can contain zero matches. **Cancel** preserves earlier results. Narrow the
 search locally or submit a new term for a different result set. Open a
 match and verify the URL uses the displayed commit.
+
+Signed-in readers can pin up to 20 table revisions and save up to 20 search
+terms per repository and account in this browser. A pin opens the original
+commit. A saved search runs against the displayed commit. Reload to check
+that this browser tab remembers the last search text for the commit.
+Press Enter to fetch matches. Reloading alone starts no search.
 
 **Connect** offers copyable settings and PyIceberg and PySpark examples.
 Choose **Pin to commit** to keep a branch or tag from moving under a read.
@@ -281,7 +292,8 @@ The row limit does not cap bytes scanned.
 
 Open **Table maintenance** from the catalog. Verify the target branch,
 next run and recent outcomes. Filter failed runs and copy a run ID for
-investigation. Administrators can schedule compaction and snapshot expiry
+investigation. **Write recovery** shows interrupted jobs and the next and
+last replay cleanup times. Administrators can schedule compaction and snapshot expiry
 on one branch. Changing an enabled schedule makes it due immediately when
 idle. Clearing both tasks stops future runs. An active run keeps its policy.
 
@@ -317,6 +329,35 @@ truncated download from the same result. After a worker interruption, check
 the pinned versions and ordered key before selecting **Retry comparison**.
 This creates a new run and keeps the interrupted receipt.
 
+### Review table writes
+
+On a writable branch, open **Table actions**.
+
+- **Edit schema** stages up to 64 edits by field ID. Add or rename a column,
+  widen its type, make it optional or drop it. **Preview changes** checks
+  the pinned schema before committing. A required addition needs a compatible
+  v3 default. A new column with a reused name gets a new ID.
+- **Restore snapshot** pages through retained history. Check the reported
+  totals, compare rows if needed and type the table name to confirm.
+  The restore keeps the current schema and writes a new Git commit.
+- **Data pull request** prepares a review of the whole branch. Check
+  the pinned comparison before opening the PR. In **Files changed**,
+  choose **Tables only** to focus on table changes.
+
+If a reply is lost, reopen Tables in the same tab and account. Choose
+**Unconfirmed table write** and review the branch, commit and changes.
+**Retry original write** can complete an unsent request. The original
+request body stays in tab session storage until resolved or discarded.
+After the 30-minute replay window, check the branch before discarding.
+If the saved record is unreadable, inspect it and check the branch history.
+**Confirm discard** clears only that copy. It cannot undo a commit.
+
+In a same-repository PR, **Resolve conflicts** can combine
+independent appends to an unpartitioned, unsorted v2 Parquet table.
+**Check append compatibility** shows file and record counts. **Stage
+combined snapshot** writes immutable files. Review the combined result
+for duplicate records before **Commit merge** updates the branch.
+
 In a PR, expand **Iceberg table changes** to check field IDs, renames and
 snapshot totals. Choose **Check impact** to inspect the team library. Choose
 **Quality** to check row count, null rate and non-null uniqueness on a pinned
@@ -336,11 +377,33 @@ across schema pages or searches and choose **Open in SQL**. Review the draft
 at the selected commit and snapshot before running it. Each selection opens
 a separate tab and leaves existing queries intact.
 
-In previews and SQL results, pick a column to filter loaded rows. Select a
-row number to read its full values. Charts and **Copy CSV** use all matching rows across pages. For filtered
-SQL results, choose **Filtered rows** or **All loaded rows** when downloading.
-**Reset** clears filtering and sorting.
-These actions do not run SQL or fetch more rows.
+### Work with loaded rows
+
+1. Pick a column in Preview or SQL results. Choose a text match, numeric
+   threshold or null check. **Keep filter** adds a condition. Every
+   condition must match. Remove a chip to drop just that condition.
+2. Choose **Sort** to order by several columns. On desktop, Shift-click
+   a header to add a tiebreaker. Null values come last in either direction.
+3. Select a row number to inspect its full values. Use 25, 50 or 100 rows
+   per page. **Grid** → **Save layout** stores column preferences on this
+   device for the same account, revision, snapshot and matching column list.
+4. Check **Copy CSV** and charts against all matching rows across pages.
+   For SQL downloads choose **Filtered rows** or **All loaded rows**.
+   **Reset** clears filters and sorting without running SQL or fetching rows.
+
+### Resume SQL drafts
+
+Use **Duplicate query** to edit a copy. To run part of a draft, highlight
+one statement and choose **Run selection** (Cmd/Ctrl+Shift+Enter).
+**Open executed SQL** opens that statement separately when it differs
+from the draft.
+
+**Keep SQL tabs on reload in this browser tab** is off by default.
+Turning it on stores up to eight drafts, their names, the active tab and
+the second table in browser session storage. SQL can include sensitive
+literals. Reload the same table, commit and snapshot to check that drafts
+return without results or automatic execution. Clear the checkbox to remove
+that saved session. Private server history has a separate recovery setting.
 
 From **SQL**, choose **Explain**. Check the commit, physical operators
 and selected files. Enter a price in **Scan cost** and confirm that changing

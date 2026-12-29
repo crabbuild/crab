@@ -1,3 +1,4 @@
+import { tablePointer } from "../repository/table-read";
 import { lazy, Suspense, useEffect, useState } from "react";
 import type { EditorState } from "@codemirror/state";
 import {
@@ -25,6 +26,7 @@ import { short } from "@/lib/format";
 import { Result } from "@/components/request/result";
 import { useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
+import { AppendResolution } from "./append-resolution";
 import type { UpdateInput } from "./branch-update";
 
 const ConflictEditor = lazy(() => import("./conflict-editor"));
@@ -97,6 +99,8 @@ export function ResolveConflicts({
   const draft =
     current &&
     (drafts[current.path_hex] ?? { text: current.text, resolved: false });
+  const tableConflict =
+    current && !url.includes("/upstream-pulls/") && tablePointer(current.path);
   const changed =
     preview.data &&
     (!update ||
@@ -122,7 +126,7 @@ export function ResolveConflicts({
     0,
   );
   const tooLarge = total > 512 * 1024;
-  const dirty = !publishedBranch && Object.keys(drafts).length > 0;
+  const dirty = !publishedBranch && Object.values(drafts).some(Boolean);
   useEffect(() => {
     if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -243,8 +247,9 @@ export function ResolveConflicts({
                     })}
                   </ul>
                   <p className="mt-4 hidden px-1 text-xs leading-5 text-muted-foreground md:block">
-                    Choose which lines to keep or edit the file directly. Remove
-                    all markers, then mark the file as resolved.
+                    {tableConflict
+                      ? "Review both appends, then stage the combined snapshot. For incompatible changes, resolve the table in your data engine."
+                      : "Choose which lines to keep or edit the file directly. Remove all markers, then mark the file as resolved."}
                   </p>
                 </div>
                 <div className="flex min-h-0 min-w-0 flex-col">
@@ -265,43 +270,66 @@ export function ResolveConflicts({
                       </span>
                     </div>
                   </div>
-                  <Suspense
-                    fallback={
-                      <p className="p-4" role="status">
-                        Loading editor…
-                      </p>
-                    }
-                  >
-                    <ConflictEditor
+                  {tableConflict && update ? (
+                    <AppendResolution
                       key={current.path_hex}
-                      fileId={current.path_hex}
-                      path={current.path}
-                      text={draft.text}
-                      histories={histories}
-                      frozen={frozen}
+                      repo={head}
+                      csrf={csrf}
+                      url={url}
+                      update={update}
+                      file={current}
+                      {...tableConflict}
+                      disabled={frozen || mutation.pending}
                       resolved={draft.resolved}
-                      onEdit={(text) => {
-                        if (frozen) return;
+                      onChange={(pointer) => {
                         resetError();
-                        setDrafts({
-                          ...drafts,
-                          [current.path_hex]: { text, resolved: false },
-                        });
-                      }}
-                      onResolve={() => {
-                        setDrafts({
-                          ...drafts,
-                          [current.path_hex]: { ...draft, resolved: true },
-                        });
-                        const next = files.find(
-                          (file) =>
-                            file.path_hex !== current.path_hex &&
-                            !drafts[file.path_hex]?.resolved,
-                        );
-                        if (next) setSelected(next.path_hex);
+                        setDrafts((previous) => ({
+                          ...previous,
+                          [current.path_hex]: pointer
+                            ? { text: pointer, resolved: true }
+                            : undefined,
+                        }));
                       }}
                     />
-                  </Suspense>
+                  ) : (
+                    <Suspense
+                      fallback={
+                        <p className="p-4" role="status">
+                          Loading editor…
+                        </p>
+                      }
+                    >
+                      <ConflictEditor
+                        key={current.path_hex}
+                        fileId={current.path_hex}
+                        path={current.path}
+                        text={draft.text}
+                        histories={histories}
+                        frozen={frozen}
+                        resolved={draft.resolved}
+                        onEdit={(text) => {
+                          if (frozen) return;
+                          resetError();
+                          setDrafts({
+                            ...drafts,
+                            [current.path_hex]: { text, resolved: false },
+                          });
+                        }}
+                        onResolve={() => {
+                          setDrafts({
+                            ...drafts,
+                            [current.path_hex]: { ...draft, resolved: true },
+                          });
+                          const next = files.find(
+                            (file) =>
+                              file.path_hex !== current.path_hex &&
+                              !drafts[file.path_hex]?.resolved,
+                          );
+                          if (next) setSelected(next.path_hex);
+                        }}
+                      />
+                    </Suspense>
+                  )}
                 </div>
               </div>
             ) : (

@@ -188,6 +188,7 @@ export function ChangeWorkspace({
   );
   const fileSummary = filters.open ? review?.fileSummary : undefined;
   const extraFilters = !!(
+    filters.tables ||
     filters.assets ||
     filters.kind ||
     filters.extensions?.length ||
@@ -679,7 +680,11 @@ export function ChangeWorkspace({
                   aria-pressed={!!filters.assets}
                   title="Filter to images, PDFs, audio and video"
                   onClick={() =>
-                    updateFilters({ ...filters, assets: !filters.assets })
+                    updateFilters({
+                      ...filters,
+                      assets: !filters.assets,
+                      tables: false,
+                    })
                   }
                 >
                   Assets {assetCount}
