@@ -1,12 +1,12 @@
 # Lance and LanceDB in Crab Datasets
 
 **Development status, 28 December 2026.** Start with
-[the local Python import](../../../crates/crab-server/docs/browser.md#use-a-dataset-in-python),
+[the Data Studio editor](#review-and-publish-in-data-studio),
 [implementation limits](#implementation-and-production-considerations)
 and [qualification results](#initial-qualification). The [delivery plan](#delivery-plan)
 records the release gates. The REST catalog remains read-only.
 The [coordinator](../../../crates/crab-server/docs/repository-apis.md#publish-one-lancedb-transaction)
-accepts one bounded LanceDB edit per Git commit.
+publishes a batch of up to 100 row changes as one Lance version and one Git commit.
 
 Git selects the published repository state. [Lance](https://lance.org/format/table/)
 describes a table at one version. [LanceDB](https://docs.lancedb.com/oss/v0-42-1/search/vector-search)
@@ -23,7 +23,8 @@ repository, embedding service, separate database daemon or new CLI is required.
 | Query a Lance split with SQL | Phase 3b, projected scans | Phase 3a and isolated worker proof |
 | Find similar examples | Phase 4, optional search | Phase 0 and an eligible Parquet source or phase 3a |
 | Review retrieval changes | Phase 5, PR comparison | Phase 4 and comparable evaluation inputs |
-| Discover or publish through a catalog | Phase 6a reads, then 6b writes | Phases 2 and 3, then publication and cleanup proof |
+| Discover a table through a catalog | Phase 6a, read-only namespace | Phases 2 and 3 |
+| Edit rows in Data Studio | Phase 6b, native preview and publication | Writable branch, eligible split and isolated Lance worker |
 
 ## What exists today
 
@@ -56,7 +57,7 @@ catalog routes. The following choices narrow the initial implementation.
 | Exact retrieval | [Preparation](../../../crates/crab-server/src/api/datasets/search/build.rs) seals a self-describing Lance 2.0 file per partition. [Retrieval](../../../crates/crab-server/src/api/datasets/search/mod.rs) scores verified vectors in float64 | Qualify larger partitions, approximate indexes, full-text and hybrid ranking separately |
 | Review and reuse | Compare schema, table versions, model, metric and indexed row counts. Reuse verified partitions within one ownership and placement scope | Require a declared, verified unique key for per-record comparison and a judged evaluation set for relevance metrics |
 | REST catalog | [Read routes](../../../crates/crab-server/src/api/datasets/lance/catalog.rs) expose one version per binding | Require catalog-managed version support and separately authorized S3. Reject write operations |
-| Coordinated writes | [Inline coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) for append, update and delete | Qualify replica loss, transfer, storage faults and large-file staging before production |
+| Coordinated writes | [Inline coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) and [native writer](../../../crates/crab-server/lance-reader/src/edit.rs) for mixed row edits | Qualify replica loss, transfer, storage faults and large-file staging before production |
 
 ### Bounded search cost
 
@@ -193,20 +194,30 @@ Its distances say nothing about semantic relevance.
 ![Data Studio with the first embedding selected and its nearest rows ranked by cosine distance](lance/search.png)
 
 Select a vector preview to open **Find similar**. Select a result to
-open its pinned row. For a write, stage one edit in Python and inspect
-the proposed immutable files in the [desktop review](lance/review.png)
-or [mobile review](lance/mobile.png). The server validates file contents
-on submission. The preview shows file and version changes. Row-level diffs remain a follow-up.
+open its pinned row. On a writable branch, **Edit rows** starts a draft.
+The [row form](lance/form.png) in the [editor](../../../packages/ui/src/features/repository/datasets/lance-rows.tsx)
+fetches a single parent row for each update or deletion. It submits only
+changed fields for updates, even when the grid hides some columns.
 
-![Receipt showing one Git commit, 19 to 21 rows and links to both snapshots](lance/success.png)
+![Draft with an update, a deletion and an append](lance/edit.png)
 
-The browser published a two-row append on the survey branch. Fetching
-the branch confirmed the sole parent, and opening the receipt showed both
-added rows. In one local fixture window around the POST, counters recorded
-52 full GETs, 5 range GETs, 17 HEADs, 10 LISTs, 27 PUTs, 2 DELETEs and
-70,215 read bytes including metadata. This window includes concurrent
-activity. It excludes the subsequent count check, which uses at most one
-additional index request when the original row count is known.
+**Preview changes** checks the values against the Arrow schema. The review
+shows the normalized values and keeps long vectors expandable.
+The same [mobile review](lance/mobile.png) works on a narrow display.
+
+![Row-level preview on a pinned branch before publication](lance/review.png)
+
+**Publish one commit** submits the exact previewed files. The receipt
+links to the original and published rows. **Review update** accepts a
+downloaded recovery file or an external writer's proposal.
+
+![Receipt showing the parent and published row counts and one Git commit](lance/success.png)
+
+In the private browser run, preview left the survey branch unchanged.
+Publishing replaced Alpine meadow with Alpine sunrise, removed Glacier
+lake and added Cloud forest. The row count stayed at 19. Opening the
+receipt confirmed the new values and the deletion. Fetching the branch
+confirmed that the published commit had exactly the reviewed parent.
 
 **Usability gate.** Compare with the [LanceDB Console](https://docs.lancedb.com/enterprise/v1-16-1/enterprise/console)
 on matched tasks before claiming better usability. Measure completion rate,
@@ -216,6 +227,37 @@ response. Use the same fixture, account permissions and experience levels.
 Record unavailable actions separately. The
 [browser tests](../../../packages/ui/tests/browser/repository.e2e.ts)
 cover interaction and error handling. User preference needs separate study.
+
+### Preview read costs
+
+The following local server counters cover the two POST windows for that
+19-row table. They include concurrent metadata work. The row form reads
+and subsequent count check are separate. No retry was needed.
+
+| Action | Full GET | Range GET | HEAD | LIST | PUT | DELETE | Bytes read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preview | 3 | 0 | 3 | 0 | 0 | 0 | 1,554 |
+| Publish | 52 | 5 | 17 | 10 | 27 | 2 | 71,502 |
+
+In a sandboxed local probe, one LanceDB table with 200,000 integer IDs
+and 24-component float32 embeddings occupied 19,654,942 bytes. An update
+changed the ID at offset 100,000 and preserved its embedding. The deletion
+targeted the next row. The new row included a full embedding.
+
+| Draft | Worker ranges | Bytes read | New files | Decoded bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Append only | 2 | 968 | 3 | 1,321 |
+| Update, delete and append | 7 | 20,050 | 4 | 2,308 |
+
+These are worker requests before broker reuse. Both append reads were
+manifest bytes. Counts exclude page loads, Git metadata, publication and
+retries. The [private qualification](../../scripts/e2e/qualify_dataset_lance_private.py)
+separately bounds cold LFS payload reads on a small table with prior deletions
+and a column stored separately. An update and deletion read 2,868 payload
+bytes in four ranges with four payload HEADs and no full payload GET.
+Including metadata, the window recorded 4,974 read bytes, seven full GETs,
+four ranges, eleven HEADs and no LIST, PUT or DELETE. The test caps cold
+payload reads at eight ranges and 256 KiB.
 
 ### Private transaction results
 
@@ -231,10 +273,13 @@ through the private catalog and account S3.
 | Winning append | 3 | 884 | 1 |
 | Update | 4 | 1,879 | 1 |
 | Delete | 3 | 1,389 | 1 |
+| Native mixed update, delete and append | 3 | 894 | 1 |
 | Replay after discarding the update response body | 0 | 1,879 resubmitted | 0 |
 
-The byte counts exclude base64, headers, Git metadata and the server-generated
-declaration. Replay after a later branch advance returned the original append
+The native batch targeted live positions after two earlier deletions.
+It preserved the exact integer 9,007,199,254,740,993. Submitting its proposal
+twice advanced the branch once. The byte counts exclude base64, headers,
+Git metadata and the server-generated declaration. Replay after a later branch advance returned the original append
 commit. A stale parent, a changed request under the same UUID, a mismatched
 repository or epoch, invalid files, protected branch and revoked credential
 produced no additional commits. Read-only Git credentials failed on both
@@ -791,18 +836,23 @@ can preserve the binding. Test direct lookup and paginated listing separately.
 
 Ordinary [S3 writes](../../../crates/crab-server/docs/s3.md#write-objects)
 can publish a commit per object. A Lance transaction can write many objects.
-The separate [writer](../../scripts/lance_commit.py) runs stock LanceDB
-against a private temporary directory. Only the final operation contacts
-the publication endpoint. The REST catalog continues to serve reads.
+The separate coordinator accepts a frozen proposal from Data Studio or
+the optional [Python writer](../../scripts/lance_commit.py). The REST
+catalog continues to serve reads.
 
 1. Resolve the exact Git parent and split under current write access. Record
    repository UUID, ownership epoch, placement generation and table version.
-   Copy ordinary Git blobs from the fetched parent. Expose only the selected
-   manifest to the local writer, even when other splits pin different versions.
-2. Save one new version's immutable files with the parent, branch and request
-   UUID in a private recovery file. Ignore mutable latest-version hints.
-   A failed edit leaves the remote branch untouched. The client owns removal
-   of its recovery file after confirmation.
+   In Data Studio the [preview endpoint](../../../crates/crab-server/src/api/datasets/lance/commit.rs)
+   sends up to 100 changes to the isolated Rust worker over a private pipe.
+   The worker reads selected live rows through Crab, validates the Arrow
+   values and maps live ordinals through existing deletion vectors.
+2. Copy the parent manifest and affected deletion files into a private
+   in-memory Lance store. One transaction combines removed positions with
+   newly written rows. Updated rows move to the end. Return the before and
+   after values plus exactly the new immutable files, a request UUID and
+   the target. The worker exits without changing Git. The browser keeps
+   this proposal in memory and can save it for recovery. The optional
+   Python path uses a private local checkout and writes a recovery file.
 3. On POST, hold the delta in request memory. Reject both forms of a
    pre-existing successor manifest. The isolated [validator](../../../crates/crab-server/lance-reader/src/transaction.rs)
    replays the transaction against its predecessor and checks the proposed
@@ -819,8 +869,11 @@ the publication endpoint. The REST catalog continues to serve reads.
    results for reconciliation. The coordinator has no durable staging area,
    orphan sweeper or extra GC path. Keep prior versions reachable through Git.
 
-**Cost budget.** Each edit uses one metadata GET, one POST and one normal
-multi-file Git publication, plus local Git reads and any explicit fetches.
+**Cost budget.** Data Studio adds one single-row GET per opened update or
+deletion, one preview POST per review and one publication POST. A receipt
+can request the new row count once. Preview and publication each have
+their own read budget. The Python path uses one metadata GET, one POST
+and local Git reads plus any explicit fetches.
 A small append introduces a data file, transaction, manifest and declaration.
 The largest request has 64 additions plus the declaration, at most 4 MiB
 decoded. Each retry repeats validation. The server checks two possible
@@ -947,6 +1000,7 @@ snapshot after compaction and cleanup.
   and prove it sees the declared version even when later manifests exist.
 - **6b.** Exercise the [bounded writer](../../scripts/e2e/qualify_lance_commit.py)
   with competing writers, replay, protected branches and private reads.
+  Review mixed changes against the same Git parent in Data Studio.
   Before production, interrupt a replica on both sides of the ref update,
   inject storage failures, transfer a repository during publication and
   verify retained versions after cleanup.

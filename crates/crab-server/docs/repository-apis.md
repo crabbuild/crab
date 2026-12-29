@@ -1780,12 +1780,58 @@ newer manifest is present. Compare the row count with Data Studio.
 
 ### Publish one LanceDB transaction
 
-Use the [Python coordinator](../../../crab/scripts/lance_commit.py) with
-Git, LanceDB 0.38.0, requests and a repository Git **write** token.
-The server needs the matching isolated Lance reader. Start with a
-viewer-enabled, unindexed version 3 split in regular Git blobs. Fetch its
-branch into a trusted local checkout. The helper reads the exact commit
-from Git and ignores working-tree changes.
+Start with a viewer-enabled, unindexed Lance split in a version 3
+declaration. The server needs the matching isolated Lance reader.
+[Data Studio](browser.md#review-a-lancedb-update) supports a mixed draft
+directly on a writable branch.
+
+#### Preview rows from a browser session
+
+Send `POST /datasets/lance/preview` under the repository API with the
+session CSRF token and `X-Crab-Repository-Id`. Use the full parent Git
+commit and a full branch ref. This endpoint requires write access.
+The request body allows 1–100 changes and at most 1 MiB.
+
+```json
+{
+  "branch": "refs/heads/survey",
+  "parent": {
+    "rev": "1234567890abcdef1234567890abcdef12345678",
+    "config": "default",
+    "split": "train"
+  },
+  "table_version": "4",
+  "changes": [
+    { "op": "update", "row_idx": 0, "values": "{\"id\":9007199254740993}" },
+    { "op": "delete", "row_idx": 1 },
+    { "op": "append", "values": "{\"id\":12}" }
+  ]
+}
+```
+
+`row_idx` counts live rows from zero at the parent, before any changes.
+Target each existing row at most once. `values` is a JSON object encoded
+as a string so that browsers can preserve large integer tokens. An update
+merges fields into the original row. Missing nullable fields on append
+become null. Use UTF-8 strings, booleans, signed or unsigned integers,
+float32, float64 and lists of supported values. Fixed-size lists must
+match their declared lengths. Invalid types, unknown fields and updates
+that leave the stored row unchanged fail preview.
+
+The private response contains an ordered `diff` and a `proposal`. Each
+diff entry includes the original `row_idx` and `before` for existing
+rows, and `after` for written rows. Both images are JSON strings.
+Preview builds one Lance version in isolation and leaves Git unchanged.
+POST the exact `proposal` to `/datasets/lance/commit` for validation
+and publication. Reuse it unchanged for retries. Preview does not reserve
+a branch or waive publication checks.
+
+#### Stage an update in Python
+
+The optional [Python coordinator](../../../crab/scripts/lance_commit.py)
+requires Git, LanceDB 0.38.0, requests, a repository Git **write** token
+and a table in regular Git blobs. Fetch its branch into a trusted local
+checkout. The helper reads the exact commit from Git and ignores working-tree changes.
 
 Run Python with `crab/scripts` on `PYTHONPATH`. Substitute the API address,
 checkout, existing branch, fetched commit and a private recovery path outside
@@ -1822,6 +1868,8 @@ then remove it. For a lost response or uncertain publication, call
 Do not rerun the edit or change the UUID. Reconciliation needs access to
 the original parent. On a confirmed head conflict, fetch and replan.
 
+#### Shared publication contract
+
 | Operation under the repository API | Contract |
 | --- | --- |
 | `GET /datasets/lance/commit?rev=<full-sha>&config=default&split=train` | Returns `scope` with repository UUID, ownership epoch and placement generation, plus `table` with path and version |
@@ -1829,7 +1877,7 @@ the original parent. On a confirmed head conflict, fetch and replan.
 | `201` | Receipt includes `request_id`, `repository_id`, `branch` and `commit`. A verified replay returns the original commit |
 | Conflict or rejection | A moved branch, changed scope, conflicting UUID, protected branch or invalid delta cannot publish a replacement |
 
-The client materializes up to 64 MiB of local table files. Submit exactly
+The Python helper materializes up to 64 MiB of local table files. Submit exactly
 the new immutable files, including the transaction and successor manifest.
 The server supplies the updated declaration. Limits are 2–64 submitted
 files, 900 KiB each, 4 MiB decoded including the declaration, and 6 MiB

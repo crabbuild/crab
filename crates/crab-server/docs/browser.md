@@ -1110,20 +1110,34 @@ Parquet source or a prepared conversion.
 
 ### Review a LanceDB update
 
-1. Open the target **branch** in Data Studio with write access. Select
-   **Review update** and expand **Stage an append in Python** or follow
-   the [writer guide](repository-apis.md#publish-one-lancedb-transaction)
-   for an update or deletion.
-2. Choose the JSON saved by the writer. Keep this private file outside Git.
-   The browser checks the target locally. Confirm the branch, parent commit,
-   version change and file sizes. Expand a file role to see its path.
-3. Choose **Publish one commit**. Crab validates the Lance transaction,
-   applies the current repository rules and advances the split and its
-   immutable files together. If the response is lost, retry with the same
-   JSON. If the branch moved, check the original outcome before replanning.
-4. Use **View parent** or **Open published rows** to inspect the exact
-   commits. When the original count is available the receipt also checks
-   the new count. A net count cannot identify which records changed.
+Open a writable branch and select an [eligible Lance split](repository-apis.md#publish-one-lancedb-transaction).
+The native editor needs no Python, checkout or Git token.
+
+1. Choose **Edit rows**. Use **Append row** for a new record or enter a
+   one-based row number and choose **Update row** or **Delete row**.
+   You can also start from **Edit row** or **Delete row** in the row inspector.
+2. Enter plain text, numbers, booleans or JSON arrays for list and vector
+   columns. Select **NULL** for a missing value in a nullable field.
+   Queue up to 100 changes. Each existing row can appear once. Use **Remove**
+   to undo a queued change. Closing the dialog retains queued changes while
+   you stay on this snapshot. Leaving or reloading can discard them.
+3. Choose **Preview changes**. Check the branch, Git parent, Lance version
+   and before/after values. Expand a vector to inspect every component.
+   Updates show changed fields only. Appends and deletions show entire rows.
+   The branch has not moved. **Back to draft** lets you revise the batch.
+4. For recovery across reloads, choose **Save private recovery file** before
+   publishing. Keep the file outside Git. Choose **Publish one commit**.
+   Crab checks the branch and publishes the table files and split version
+   together. Updated rows move to the end alongside appended rows.
+5. Check the receipt and use **View parent** or **Open published rows** to
+   inspect the exact commits. If the response is lost, choose **Retry same
+   update**. After a conflict, check the original outcome before replanning.
+
+**Review update** also accepts a saved recovery file or a proposal from the
+[Python writer](repository-apis.md#publish-one-lancedb-transaction). Open
+the original branch snapshot, select the JSON file and verify the target
+and file sizes. File import shows a file summary. Row-level review is
+available when preparing changes in the native editor.
 
 ### Use a dataset in Python
 
