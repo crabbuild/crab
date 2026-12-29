@@ -108,7 +108,9 @@ impl ViewerError {
         let detail = format!("{problem:?}");
         let message = problem.to_string();
         let reply = match problem {
-            Problem::Busy | Problem::Content(StatusCode::TOO_MANY_REQUESTS) => {
+            Problem::Busy
+            | Problem::Capacity(_)
+            | Problem::Content(StatusCode::TOO_MANY_REQUESTS) => {
                 Reply::not_ready(BUSY_MESSAGE, BUSY_RETRY)
             }
             Problem::ParquetPending | Problem::SearchPending => {

@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from lance_ranges import pinned_reader, scan, serve
+from lance_ranges import pinned_reader, sandbox, scan, serve
 
 DATA = "table/data/part.lance"
 
@@ -24,6 +24,31 @@ def messages(*commands):
 
 
 class ReaderProtocol(unittest.TestCase):
+    def test_unknown_platform_has_no_unconfined_launcher(self):
+        with (
+            patch("lance_ranges.sys.platform", "unknown"),
+            self.assertRaisesRegex(RuntimeError, "No Lance sandbox"),
+        ):
+            sandbox(Path("reader"), Path("scratch"))
+
+    def test_incompatible_reader_cannot_request_private_input(self):
+        fetch = Mock()
+        with (
+            patch("lance_ranges.shutil.which", return_value="/usr/bin/true"),
+            self.assertRaisesRegex(RuntimeError, "Unsupported or unavailable"),
+        ):
+            scan({DATA: 4}, fetch, 1)
+        fetch.assert_not_called()
+
+    def test_missing_reader_names_the_required_binary_before_fetching(self):
+        fetch = Mock()
+        with (
+            patch("lance_ranges.shutil.which", return_value=None),
+            self.assertRaisesRegex(FileNotFoundError, "crab-lance-reader"),
+        ):
+            scan({}, fetch, 1)
+        fetch.assert_not_called()
+
     def test_rejects_unverified_http_bytes_before_replying_to_reader(self):
         for status, header, body in [
             (200, None, b"data"),

@@ -51,7 +51,7 @@ pub(super) async fn indices(dataset: &Dataset) -> Result<Vec<IndexMetadata>> {
     Ok(indices)
 }
 
-pub(super) async fn validate(dataset: &Dataset) -> Result<Vec<u8>> {
+pub(super) async fn validate(dataset: &Dataset, append_only: bool) -> Result<Vec<u8>> {
     let next = dataset.manifest();
     if next.version <= 1 {
         return Err("expected a successor".into());
@@ -65,6 +65,29 @@ pub(super) async fn validate(dataset: &Dataset) -> Result<Vec<u8>> {
         .read_transaction()
         .await?
         .ok_or("missing transaction")?;
+    if append_only
+        && (parent.index_section.is_some()
+            || next.index_section.is_some()
+            || !matches!(transaction.operation, Operation::Append { .. })
+            || next.fragments.len() <= parent.fragments.len()
+            || next
+                .fragments
+                .iter()
+                .any(|fragment| fragment.deletion_file.is_some())
+            || next
+                .fragments
+                .iter()
+                .skip(parent.fragments.len())
+                .flat_map(|fragment| &fragment.files)
+                .any(|file| {
+                    parent
+                        .fragments
+                        .iter()
+                        .any(|fragment| fragment.files.iter().any(|old| old.path == file.path))
+                }))
+    {
+        return Err("expected new immutable append fragments".into());
+    }
     if transaction.read_version != parent.version
         || !matches!(
             transaction.operation,

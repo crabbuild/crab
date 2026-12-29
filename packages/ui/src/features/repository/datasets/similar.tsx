@@ -3,6 +3,7 @@ import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { endpoint, useRequest } from "@/lib/api";
+import { parseExactJson } from "@/lib/exact-json";
 import type {
   DatasetJob,
   DatasetJobRequest,
@@ -41,7 +42,7 @@ export function Similar({
   const [open, setOpen] = useState(initialOpen);
   const [job, setJob] = useState<string>();
   const [results, setResults] = useState<Results>();
-  const mutation = useMutation(csrf, repo);
+  const mutation = useMutation(csrf, repo, undefined, parseExactJson);
   const selector = { rev, config, split };
   const task = useRequest<DatasetJob>(
     job ? endpoint(repo, `datasets/jobs/${job}`) : null,

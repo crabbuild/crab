@@ -5,20 +5,59 @@ use bytes::Bytes;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit},
 };
 
 use super::*;
+use crate::api::dataset_timing::Phase;
 use crate::api::datasets::index::Error;
 
 const MAX_RANGE: u64 = 4 << 20;
 const MAX_BYTES: u64 = 16 << 20;
 const MAX_IPC: usize = 8 << 20;
 
+pub(in crate::api::datasets) struct Workers {
+    global: Semaphore,
+    owners: Mutex<HashMap<String, std::sync::Weak<Semaphore>>>,
+}
+
+impl Workers {
+    pub(in crate::api::datasets) fn new() -> Self {
+        Self {
+            global: Semaphore::new(4),
+            owners: Mutex::default(),
+        }
+    }
+
+    async fn acquire(
+        &self,
+        owner: &str,
+    ) -> Result<(OwnedSemaphorePermit, SemaphorePermit<'_>), Problem> {
+        // Acquire the owner slot first. A burst from one owner must leave
+        // a decoder available for another owner, including background jobs.
+        let limit = {
+            let mut owners = self.owners.lock().await;
+            owners.retain(|_, slot| slot.strong_count() != 0);
+            let slot = owners.entry(owner.to_ascii_lowercase()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let limit = Arc::new(Semaphore::new(3));
+                *slot = Arc::downgrade(&limit);
+                limit
+            })
+        };
+        let local = limit.acquire_owned().await.map_err(|_| Error::Cancelled)?;
+        let global = self.global.acquire().await.map_err(|_| Error::Cancelled)?;
+        Ok((local, global))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn sandbox(exe: &FsPath, scratch: &FsPath) -> Result<Command, Problem> {
     let path = |p: &FsPath| serde_json::to_string(p).map_err(Error::from);
     let binary = path(exe)?;
     let directory = path(scratch)?;
+    // Lance creates a temporary spill directory when constructing a session,
+    // even with spilling disabled. Only directories may be created here.
     let profile = format!(
         r#"(version 1)
         (deny default)
@@ -26,7 +65,9 @@ fn sandbox(exe: &FsPath, scratch: &FsPath) -> Result<Command, Problem> {
         (allow process-exec (literal {binary}))
         (allow sysctl-read)
         (allow file-read* (literal "/dev/urandom") (literal {binary}))
-        (allow file-read* file-write* (subpath {directory}))"#
+        (allow file-read* (subpath {directory}))
+        (allow file-write-create file-write-unlink
+            (require-all (subpath {directory}) (vnode-type DIRECTORY)))"#
     );
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.args(["-p", &profile]).arg(exe);
@@ -119,6 +160,33 @@ pub(in crate::api::datasets) async fn scan(
     table: Option<&Declaration>,
     scan: Scan<'_>,
 ) -> Result<(u64, Vec<u8>), Problem> {
+    let workers = &reader.server.dataset_indexes.lance_workers;
+    let permit = Phase::LanceQueue.measure(reader.timing, async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            workers.acquire(&reader.repo.config.owner),
+        )
+        .await
+    });
+    let _slot = tokio::select! {
+        _ = reader.cancel.cancelled() => return Err(Error::Cancelled.into()),
+        result = permit => result.map_err(|_| Problem::Capacity("lance_worker"))??,
+    };
+    // Include startup, both pipe directions and exit in the deadline. Dropping
+    // the exchange kills the child even while it is blocked on a partial frame.
+    let _elapsed = Phase::LanceWorker.start(reader.timing);
+    tokio::select! {
+        _ = reader.cancel.cancelled() => Err(Error::Cancelled.into()),
+        result = tokio::time::timeout(Duration::from_secs(20), exchange(reader, table, scan)) =>
+            result.map_err(|_| Problem::Timeout)?,
+    }
+}
+
+async fn exchange(
+    reader: &sharded::Reader<'_>,
+    table: Option<&Declaration>,
+    scan: Scan<'_>,
+) -> Result<(u64, Vec<u8>), Problem> {
     #[cfg(test)]
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("lance-reader/target/debug/crab-lance-reader");
@@ -147,6 +215,7 @@ pub(in crate::api::datasets) async fn scan(
     command.env("TMPDIR", &scratch);
     let (offset, length, columns) = match scan {
         Scan::Page(offset, length, columns) => (offset, length, columns),
+        Scan::Snapshot(_, offset, length) => (offset, length, &[][..]),
         Scan::Profile(ids) => (0, 0, ids),
         _ => (0, 0, &[][..]),
     };
@@ -157,6 +226,10 @@ pub(in crate::api::datasets) async fn scan(
         .arg(length.to_string());
     let staged = match scan {
         Scan::Validate(files) => Some(files),
+        _ => None,
+    };
+    let mut overlay = match scan {
+        Scan::Append(entry) | Scan::Snapshot(entry, ..) => Some(managed::Overlay::new(entry)),
         _ => None,
     };
     let (encoding, args): (_, &[&[u8]]) = match scan {
@@ -175,6 +248,10 @@ pub(in crate::api::datasets) async fn scan(
         }
         Scan::Validate(_) => {
             command.arg("--validate");
+            ("files", &[])
+        }
+        Scan::Append(_) => {
+            command.arg("--append");
             ("files", &[])
         }
         Scan::Profile(_) => {
@@ -202,8 +279,16 @@ pub(in crate::api::datasets) async fn scan(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(Error::from)?;
+        .map_err(|_| Problem::Capability)?;
     let mut output = BufReader::new(child.stdout.take().ok_or(Error::Invalid)?);
+    let mut hello = [0; b"crab-lance/1\n".len()];
+    output
+        .read_exact(&mut hello)
+        .await
+        .map_err(|_| Problem::Capability)?;
+    if &hello != b"crab-lance/1\n" {
+        return Err(Problem::Capability);
+    }
     let mut input = child.stdin.take().ok_or(Error::Invalid)?;
     for body in args {
         if !(1..=MAX_IPC).contains(&body.len()) {
@@ -225,11 +310,11 @@ pub(in crate::api::datasets) async fn scan(
     let mut transferred = MAX_BYTES;
     for _ in 0..128 {
         let mut line = Vec::new();
-        let read = (&mut output).take(512);
-        tokio::select! {
-            _ = reader.cancel.cancelled() => return Err(Error::Cancelled.into()),
-            result = async { let mut read = read; read.read_until(b'\n', &mut line).await } => result.map_err(Error::from)?,
-        };
+        (&mut output)
+            .take(512)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(Error::from)?;
         if !line.ends_with(b"\n") {
             return Err(Error::Input("Missing or unsupported Lance table data").into());
         }
@@ -272,18 +357,22 @@ pub(in crate::api::datasets) async fn scan(
                 let table = table.ok_or(Error::Invalid)?;
                 // The validator can read the proposed delta and its exact parent.
                 // Never let a staged key fall through to a different commit.
+                if let Some(size) = overlay.as_ref().and_then(|o| o.size(&key)) {
+                    input.write_u64_le(size).await.map_err(Error::from)?;
+                    continue;
+                }
                 if let Some(file) = staged.and_then(|s| s.get(&key)) {
                     input.write_u64_le(file.size()).await.map_err(Error::from)?;
                     continue;
                 }
-                if staged.is_some()
+                if (staged.is_some() || overlay.is_some())
                     && key.starts_with("table/_versions/")
                     && relative(&key, &table.table_version).is_ok()
                 {
                     input.write_u64_le(0).await.map_err(Error::from)?;
                     continue;
                 }
-                let version = if staged.is_some() {
+                let version = if staged.is_some() || overlay.is_some() {
                     (table
                         .table_version
                         .parse::<u64>()
@@ -315,6 +404,18 @@ pub(in crate::api::datasets) async fn scan(
             Message::Read(op, key, start, end) if op == "read" => {
                 let size = end.checked_sub(start).ok_or(Error::Invalid)?;
                 transferred = transferred.checked_sub(size).ok_or(Problem::Budget)?;
+                if let Some(overlay) = overlay.as_mut()
+                    && let Some(length) = overlay.size(&key)
+                {
+                    if size == 0 || size > MAX_RANGE || end > length {
+                        return Err(Error::Invalid.into());
+                    }
+                    let bytes = overlay
+                        .range(reader.repo, &key, start..end, &mut remaining)
+                        .await?;
+                    input.write_all(&bytes).await.map_err(Error::from)?;
+                    continue;
+                }
                 if let Some(file) = staged.and_then(|s| s.get(&key)) {
                     if size > MAX_RANGE {
                         return Err(Error::Invalid.into());
@@ -370,5 +471,20 @@ mod tests {
         ] {
             assert!(index_path(&key).is_none());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_owner_wait_releases_capacity_for_the_next_read() {
+        let workers = Workers::new();
+        let a = workers.acquire("team").await.unwrap();
+        let b = workers.acquire("team").await.unwrap();
+        let c = workers.acquire("team").await.unwrap();
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(10), workers.acquire("TEAM")).await;
+        assert!(cancelled.is_err());
+        let other = workers.acquire("another").await.unwrap();
+        drop((a, b, c, other));
+        assert_eq!(workers.global.available_permits(), 4);
+        assert!(workers.acquire("team").await.is_ok());
     }
 }

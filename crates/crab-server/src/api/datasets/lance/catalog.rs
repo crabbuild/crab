@@ -94,7 +94,8 @@ async fn read(
     if options.delimiter.as_deref().is_some_and(|d| d != "$") {
         return Err(Problem::Capability);
     }
-    let admission = read_admission::acquire_metadata(server).map_err(|_| Problem::Busy)?;
+    let admission =
+        read_admission::acquire_metadata(server).map_err(|_| Problem::Capacity("metadata"))?;
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {

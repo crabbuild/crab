@@ -1661,6 +1661,32 @@ limits and verifies file and network denial before reading table bytes.
 cargo build --locked --manifest-path crates/crab-server/lance-reader/Cargo.toml
 ```
 
+The image probe runs the installed decoder as the deployment user. It
+requires a successful Lance session, the Linux seccomp checks and a
+matching protocol handshake. From the repository root set `IMAGE` to
+the candidate image and test it under its deployment restrictions.
+
+```sh
+docker run --rm -i --entrypoint /bin/sh "$IMAGE" -s < crab/scripts/e2e/check_lance_image.sh
+```
+
+For a native installation with both binaries in `/usr/local/bin`, run
+`sh crab/scripts/e2e/check_lance_image.sh` as the service user.
+
+Expect both binary digests, a nonzero UID and `crab-lance/1`. Keep
+isolation enabled if the probe fails. Deploy the server and reader
+together. macOS permits directory creation and removal only within
+the worker's private scratch. The worker sets a zero file size limit.
+Run the [private qualification
+suite](../../../crab/docs/architecture/crab-datasets-lance.md#qualification-commands)
+for actual reads.
+
+At most four workers run at once, three per owner. Queue admission waits
+up to two seconds. A worker exchange has a 20-second deadline and a
+15-second CPU limit. Look for `dataset_lance_queue` and
+`dataset_lance_worker` in `Server-Timing`. Capacity responses identify
+the exhausted stage in `crab-dataset-busy`.
+
 1. Choose the pinned split in Data Studio or call `GET /index` with
    `rev`, `config` and `split`. A successful response reports `state=ready`,
    `lance`, live `rows` and one-based column IDs. No preparation job runs.
@@ -1715,6 +1741,26 @@ and model information with the source's values.
    with source order breaking ties. Metrics are squared Euclidean distance
    (`l2`), cosine distance (`cosine`) and negative inner product (`dot`).
    A stale binding returns 409. Model, dimension or query mismatches return 400.
+
+For [paired retrieval checks](checks.md#compare-pinned-retrieval-results),
+`POST /retrieve` also accepts a repository Git read token with HTTP Basic
+authentication. Supply the exact commit and prepared specification.
+Browser sessions still require the usual mutation headers. The read token
+cannot start a preparation job.
+
+Set `"unique_key": "id"` to require a projected column with one distinct,
+non-null signed 64-bit integer or nonempty string per row. Use one key
+type throughout the split. Validation covers all prepared partitions before
+filters and ranking. A successful response includes `unique_key` with
+`column`, the repository UUID in `repository` and the validated split's
+full row count in `rows`. Invalid keys
+return 400. Omit the option for ordinary search. Decode integer keys
+losslessly and use them to match documents
+across commits. Row positions may change.
+
+For the isolated attachment and append preview, see
+[managed Lance snapshots](managed-lance.md). Managed requests use a
+browser session and separate grants.
 
 The bounded implementation accepts one native Lance table or up to 32 inline
 Parquet files. A prepared conversion also needs a compatible physical vector

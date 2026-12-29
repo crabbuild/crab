@@ -99,6 +99,89 @@ The scan allows 16 levels and 256 nested signatures. Contracts must fit
 Scheduled runs report drift in Actions.
 Only the PR run supplies required merge evidence.
 
+## Compare pinned retrieval results
+
+Run the [retrieval checker](../examples/ci/retrieval_checks.py) in a trusted
+control checkout with Python and `requests`. The default job returns a
+JSON report and an exit code. Use `--confirm` only in a trusted pipeline
+that requires retrieval evidence. Keep the script, judgments and runner settings outside
+the candidate's control. Never execute candidate code in this job.
+
+1. Have a writer [prepare exact search](repository-apis.md#exact-vector-search)
+   at the base and candidate commits. Include a stable unique key in the
+   stored columns. Record both 40-character Git IDs and both 64-character
+   `spec` values from those completed builds. Use lowercase hex.
+2. Save a reviewed policy in the control checkout. Each query has one
+   slice, a list of relevant keys and a vector for each model. All keys
+   must share one type, signed integers or nonempty text. Match the model,
+   revision and dimension on each side. Start with the
+   [example policy](../examples/ci/retrieval_policy.json) for two
+   `survey` builds with two-dimensional vectors. The example judges key 4
+   as relevant to `[5, 1]`. Replace it with approved judgments for your split.
+3. Give the job a repository Git read token in `CRAB_READ_TOKEN`. Use the
+   trusted HTTPS origin, repository and pins from step 1. From the control
+   checkout root, run the command below with the policy saved as
+   `queries/survey.json`. Plain HTTP is limited to numeric loopback for tests.
+
+```sh
+python3 crates/crab-server/examples/ci/retrieval_checks.py \
+  --server "$CRAB_ORIGIN" --repository team/private \
+  --base "$CRAB_BASE_SHA" --candidate "$CRAB_HEAD_SHA" \
+  --base-spec "$BASE_SPEC" --candidate-spec "$CANDIDATE_SPEC" \
+  queries/survey.json
+```
+
+The checker uses binary normalized discounted cumulative gain (nDCG).
+Each relevant hit receives `1 / log2(rank + 1)` at one-based rank. Divide
+the sum by the best possible sum for up to `k` relevant hits. Mean scores
+must meet the positive candidate floor and stay within the allowed drop
+from base, both overall and in **every** slice. Both thresholds use a
+zero-to-one scale. Store the report privately. It includes model identities,
+pins, policy digest, slice scores and regressing query labels.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | All comparisons passed. |
+| 2 | A quality threshold failed. Inspect the JSON report. Invalid command-line syntax also exits 2 without a report. |
+| 1 | Policy, authorization, transport or response validation failed. No score is certified. |
+
+Treat every nonzero exit or missing report as a failed job. Limit the
+policy to 4 MiB, 1–32 queries and `k` of 1–100. Each judgment requires
+two sequential exhaustive reads. The runner performs no retries, follows
+no redirects and uses a 35-second request timeout. Set a job deadline.
+Use the [private fixture](../../../crab/docs/architecture/lancedb-enterprise-plan.md#reproduce-the-first-changes)
+to verify a known regression and repair.
+
+### Require retrieval evidence
+
+1. Use a dedicated [trusted pipeline](#require-policy-results-from-a-trusted-job).
+   Configure `"policies":["retrieval"]`. Require this connection's ID on
+   the destination branch. Restrict the job to a control checkout. Keep
+   the read token separate from the pipeline confirmation token. Prepare
+   both commits in an independent writer step before dispatch.
+2. Pin `CRAB_ORIGIN` and `CRAB_RETRIEVAL_POLICY_SHA256` in the control job.
+   The latter is the lowercase SHA-256 of the exact policy file bytes.
+   Change the authorized job revision whenever the runner, policy or
+   prepared specification changes. The connection trusts the job to select
+   these inputs. Reusing a revision can leave an old success eligible.
+3. Use the dispatch's `CRAB_RUN_URL`, `CRAB_HEAD_SHA` and `CRAB_BASE_SHA`
+   with `CRAB_CI_TOKEN`. For a synthetic merge candidate the base input
+   is empty. Set `CRAB_RETRIEVAL_QUEUE_BASE` independently to the prospective
+   parent and pass that SHA to `--base`. Add `--confirm` to the command above.
+   Same-repository comparisons only. A fork cannot supply the second pin.
+4. Check **Retrieval quality** on the PR. A failing query shows the two
+   scores and the first relevant hit on each side, when present. The links
+   reopen the exact source row under current repository permissions.
+   Use opaque query and slice labels. Every repository reader can see them.
+   Keep the full report private.
+
+The confirmation includes both preparation IDs and digests of the policy,
+runner and report. It shares the 4096-byte confirmation limit. Shorten
+labels or reduce the number of judgments if it does not fit. Missing or
+invalid evidence cannot satisfy the connection. A failed score confirms
+a failure and exits 2. Replaying a different verdict on that run fails.
+Re-evaluate after either revision changes.
+
 ## Require a Crab Tables quality check
 
 For scheduled checks and in-app alerts, use [native table monitoring](browser.md#monitor-a-table).

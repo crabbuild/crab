@@ -7,6 +7,8 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Queue,
+    LanceQueue,
+    LanceWorker,
     Snapshot,
     Query,
     Grant,
@@ -23,8 +25,10 @@ pub(super) enum Phase {
     Finish,
 }
 
-const PHASES: [(Phase, &str); 15] = [
+const PHASES: [(Phase, &str); 17] = [
     (Phase::Queue, "dataset_queue"),
+    (Phase::LanceQueue, "dataset_lance_queue"),
+    (Phase::LanceWorker, "dataset_lance_worker"),
     (Phase::Snapshot, "dataset_snapshot"),
     (Phase::Query, "dataset_query"),
     (Phase::Grant, "dataset_grant"),

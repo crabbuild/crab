@@ -1,4 +1,4 @@
-"""Serve bounded, verified ranges to the isolated qualification reader."""
+"""Serve bounded, verified ranges to the isolated qualification reader on macOS and Linux."""
 
 import json
 import shutil
@@ -9,40 +9,48 @@ import tempfile
 from pathlib import Path
 from threading import Timer
 
-import pyarrow as pa
+
+def sandbox(binary, scratch):
+    if sys.platform == "linux":
+        return [str(binary), "--sandbox"]
+    if sys.platform == "darwin":
+        policy = f"""
+        (version 1)
+        (deny default)
+        (import "dyld-support.sb")
+        (allow process-exec (literal {json.dumps(str(binary))}))
+        (allow sysctl-read)
+        (allow file-read* (literal "/dev/urandom")
+                          (literal {json.dumps(str(binary))}))
+        (allow file-read* (subpath {json.dumps(str(scratch))}))
+        (allow file-write-create file-write-unlink
+            (require-all (subpath {json.dumps(str(scratch))}) (vnode-type DIRECTORY)))
+        """
+        return [
+            "/bin/sh",
+            "-ec",
+            'ulimit -t 15 && ulimit -f 16384 && ulimit -n 128 && exec "$@"',
+            "limits",
+            "/usr/bin/sandbox-exec",
+            "-p",
+            policy,
+            str(binary),
+        ]
+    raise RuntimeError("No Lance sandbox on this platform")
 
 
 def scan(
     files, fetch, version, page=False, *, changes=None, validate=False, nearest=None
 ):
-    binary = Path(shutil.which("crab-lance-reader")).resolve()
+    reader = shutil.which("crab-lance-reader")
+    if not reader:
+        raise FileNotFoundError("Build crab-lance-reader and add its directory to PATH")
+    binary = Path(reader).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         parent = Path(tmp).resolve()
         scratch = parent / "work"
         scratch.mkdir(mode=0o700)
-        if sys.platform == "linux":
-            args = [str(binary), "--sandbox"]
-        else:
-            policy = f"""
-            (version 1)
-            (deny default)
-            (import "dyld-support.sb")
-            (allow process-exec (literal {json.dumps(str(binary))}))
-            (allow sysctl-read)
-            (allow file-read* (literal "/dev/urandom")
-                              (literal {json.dumps(str(binary))}))
-            (allow file-read* file-write* (subpath {json.dumps(str(scratch))}))
-            """
-            args = [
-                "/bin/sh",
-                "-ec",
-                'ulimit -t 15 && ulimit -f 16384 && ulimit -n 128 && exec "$@"',
-                "limits",
-                "/usr/bin/sandbox-exec",
-                "-p",
-                policy,
-                str(binary),
-            ]
+        args = sandbox(binary, scratch)
         result = "draft" if changes is not None else "files" if validate else "ipc"
         if nearest is not None:
             result = "nearest"
@@ -70,6 +78,8 @@ def scan(
             deadline = Timer(30, child.kill)
             deadline.start()
             try:
+                if child.stdout.readline(32) != b"crab-lance/1\n":
+                    raise RuntimeError("Unsupported or unavailable Lance reader")
                 if changes is not None or nearest is not None:
                     payload = json.dumps(
                         changes if nearest is None else nearest
@@ -104,6 +114,8 @@ def serve(child, files, fetch, result="ipc"):
                 raise RuntimeError("Incomplete reader result")
             if result != "ipc":
                 return json.loads(data), trace
+            import pyarrow as pa
+
             return pa.ipc.open_stream(data).read_all(), trace
         if action == "size" and not bounds:
             reply = struct.pack("<Q", files.get(key, 0))
