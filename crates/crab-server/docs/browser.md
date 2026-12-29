@@ -912,7 +912,12 @@ time budgets. No files appear until every part completes.
 **Download manifest** saves the pinned source, filters, projection and
 nonempty parts with zero-based offsets, source counts and digests.
 Treat it as sensitive if you filtered on private values.
-Download nonempty parts in numerical order. Each has its own row count,
+For JSONL, choose **Save one JSONL file** in browsers with a file save
+picker. Keep the panel open. The browser streams nonempty parts in order
+and checks byte and row counts before closing the file. Canceling or losing
+access discards the write. A newly created empty file may remain.
+For individual downloads, save nonempty parts in numerical order.
+Each has its own row count,
 BLAKE3 and authorization check. CSV headers and inferred Parquet types may
 vary by part. Choose JSONL when fields are sparse. Revoke the job to stop
 access to all its parts.

@@ -15517,3 +15517,145 @@ test("Data Studio validates large monitoring scans before downloading the schedu
   expect(yaml).toContain("30 5 * * *");
   expect({ scans, reads }).toEqual({ scans: 2, reads: 0 });
 });
+
+test("Data Studio saves sparse JSONL parts in source order and aborts incomplete downloads", async ({
+  page,
+}) => {
+  // Use a real browser filesystem stream in place of the OS picker.
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "showSaveFilePicker", {
+      value: async () => {
+        const root = await navigator.storage.getDirectory();
+        return root.getFileHandle("matches.jsonl", { create: true });
+      },
+    });
+  });
+  const source = { commit: oid, config: "default", split: "train" };
+  const parts = [1, 10, 18].map((number) => {
+    const offset = (number - 1) * 50000;
+    const matched = number === 1 ? 1 : 50000;
+    const body = Array.from(
+      { length: matched },
+      (_, i) => '{"id":' + (9007199254740993n + BigInt(offset + i)) + "}\n",
+    ).join("");
+    return {
+      number,
+      offset,
+      count: 50000,
+      matched,
+      body,
+      bytes: body.length,
+      blake3: "a".repeat(64),
+    };
+  });
+  const calls: number[] = [];
+  let mode = "short";
+  let release: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/repos/team/project/datasets/**", async (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          splits: [{ ...source, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (pathname.endsWith("/index") || pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: { ...source, state: "ready", rows: 900000, columns: [] },
+      });
+    if (pathname.endsWith("/exports"))
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              id: "sparse",
+              source,
+              format: "jsonl",
+              selection: true,
+              state: "ready",
+              matched: 100001,
+              part_count: 18,
+              completed: 18,
+              count: 900000,
+              view: { partitioned: true },
+              parts: parts.map(({ body, ...part }) => part),
+              bytes: null,
+              created: 0,
+              expires: 90000,
+              attempts: 18,
+              releases: 0,
+            },
+          ],
+        },
+      });
+    if (pathname.endsWith("/exports/sparse")) {
+      const number = Number(searchParams.get("part"));
+      calls.push(number);
+      expect(route.request().method()).toBe("POST");
+      const body = parts.find((p) => p.number === number)!.body;
+      if (mode === "revoke" && number === 10)
+        return route.fulfill({ status: 404 });
+      if (mode === "hold" && number === 10) {
+        await held;
+        return route.abort();
+      }
+      return route.fulfill({
+        contentType: "application/x-ndjson",
+        body: mode === "short" && number === 18 ? body.slice(0, -1) : body,
+      });
+    }
+    return route.fulfill({
+      json: {
+        ...source,
+        rows: [{ row_idx: 0, row: { id: 1 } }],
+        next_offset: null,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  await page.getByText("Analyze & export").click();
+  const dialog = page.getByRole("dialog", { name: "Analyze & export" });
+  await dialog.getByText("Background export · All matches").click();
+  const save = dialog.getByRole("button", { name: /Save one JSONL file/ });
+  const contents = () =>
+    page.evaluate(async () => {
+      const file = await (
+        await navigator.storage.getDirectory()
+      ).getFileHandle("matches.jsonl");
+      return (await file.getFile()).text();
+    });
+  await page.evaluate(async () => {
+    const file = await (
+      await navigator.storage.getDirectory()
+    ).getFileHandle("matches.jsonl", { create: true });
+    const writer = await file.createWritable();
+    await writer.write("original");
+    await writer.close();
+  });
+  for (const failure of ["short", "revoke", "hold"]) {
+    mode = failure;
+    calls.length = 0;
+    await save.click();
+    if (mode === "hold") {
+      await expect.poll(() => calls.length).toBe(2);
+      await dialog.getByRole("button", { name: "Cancel save" }).click();
+      release!();
+      await expect(save).toBeEnabled();
+    } else
+      await expect(
+        dialog.getByText(/Could not save the complete file/),
+      ).toBeVisible();
+    expect(calls).toEqual(mode === "short" ? [1, 10, 18] : [1, 10]);
+    expect(await contents()).toBe("original");
+  }
+  calls.length = 0;
+  mode = "success";
+  await save.click();
+  await expect(dialog.getByText("Saved all 100,001 rows")).toBeVisible();
+  expect(calls).toEqual([1, 10, 18]);
+  expect(await contents()).toBe(parts.map((p) => p.body).join(""));
+});

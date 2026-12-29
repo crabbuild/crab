@@ -1,7 +1,8 @@
 import { Disclosure } from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
-import { useState } from "react";
+import { Progress } from "@/components/ui/progress";
+import { useEffect, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -48,6 +49,73 @@ type Job = {
   attempts: number;
 };
 
+async function saveJsonl(
+  job: Job,
+  file: FileSystemFileHandle,
+  load: (part: number) => Promise<Response>,
+  signal: AbortSignal,
+  check: () => void,
+  progress: (done: number) => void,
+) {
+  const output = await file.createWritable();
+  try {
+    // Missing part numbers denote empty filtered ranges. Verify the
+    // nonempty ranges in source order before committing the file.
+    let last = 0,
+      end = 0,
+      matched = 0;
+    for (const [i, p] of job.parts.entries()) {
+      if (
+        p.number <= last ||
+        p.number > job.part_count ||
+        p.offset < end ||
+        p.offset + p.count > job.count ||
+        p.matched <= 0 ||
+        p.matched > p.count
+      )
+        throw new Error();
+      last = p.number;
+      end = p.offset + p.count;
+      const response = await load(p.number);
+      if (!response.body) throw new Error();
+      let size = 0,
+        rows = 0,
+        finalByte: number | undefined;
+      await response.body.pipeTo(
+        new WritableStream<Uint8Array<ArrayBuffer>>({
+          async write(chunk) {
+            check();
+            size += chunk.length;
+            if (size > p.bytes) throw new Error();
+            for (
+              let j = chunk.indexOf(10);
+              j >= 0;
+              j = chunk.indexOf(10, j + 1)
+            )
+              rows++;
+            if (chunk.length) finalByte = chunk.at(-1);
+            await output.write(chunk);
+          },
+        }),
+        { signal },
+      );
+      check();
+      if (size !== p.bytes || rows !== p.matched || finalByte !== 10)
+        throw new Error();
+      matched += rows;
+      progress(i + 1);
+    }
+    signal.throwIfAborted();
+    if (matched !== job.matched || job.completed !== job.part_count)
+      throw new Error();
+    check();
+    await output.close();
+  } catch (error) {
+    await output.abort().catch(() => {});
+    throw error;
+  }
+}
+
 export function Exports({
   view,
   rows,
@@ -82,11 +150,31 @@ export function Exports({
     },
   );
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
-  async function download({ id, format }: Job, part?: number) {
+  const [saving, setSaving] = useState<{
+    id: string;
+    cancel: AbortController;
+    done: number;
+  }>();
+  const [saved, setSaved] = useState("");
+  const cancel = saving?.cancel;
+  useEffect(() => () => cancel?.abort(), [cancel]);
+  const picker = (
+    window as Window & {
+      showSaveFilePicker?: (options: {
+        suggestedName: string;
+      }) => Promise<FileSystemFileHandle>;
+    }
+  ).showSaveFilePicker;
+  async function download(job: Job, part?: number | "all") {
+    const { id, format } = job;
     const lifetime = capture();
+    const active = new AbortController();
+    const { signal } = active;
     setDownloading(true);
+    setSaved("");
     setError("");
-    try {
+    async function load(part?: number) {
+      signal.throwIfAborted();
       const response = await lifetime.fetch(
         endpoint(repo, "datasets/exports/" + id, { part: part?.toString() }),
         {
@@ -97,7 +185,7 @@ export function Exports({
             "Content-Type": "application/json",
           },
           body: "{}",
-          signal: AbortSignal.timeout(35000),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(35000)]),
         },
       );
       if (
@@ -105,6 +193,23 @@ export function Exports({
         !response.headers.get("content-type")?.startsWith(formats[format])
       )
         throw new Error();
+      return response;
+    }
+    try {
+      if (part === "all") {
+        if (!picker || format !== "jsonl") return;
+        const file = await picker.call(window, {
+          suggestedName: "dataset-" + id + ".jsonl",
+        });
+        lifetime.check();
+        setSaving({ id, cancel: active, done: 0 });
+        await saveJsonl(job, file, load, signal, lifetime.check, (done) =>
+          setSaving({ id, cancel: active, done }),
+        );
+        if (lifetime.current()) setSaved(id);
+        return;
+      }
+      const response = await load(part);
       const blob = await lifetime.read(() => response.blob());
       lifetime.check();
       const link = document.createElement("a");
@@ -113,13 +218,20 @@ export function Exports({
         "dataset-" + id + (part ? "-part-" + part : "") + "." + format;
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-    } catch {
-      if (lifetime.current())
+    } catch (reason) {
+      if (
+        lifetime.current() &&
+        !signal.aborted &&
+        !(reason instanceof DOMException && reason.name === "AbortError")
+      )
         setError(
-          "Download unavailable. Check export expiry and repository access.",
+          part === "all"
+            ? "Could not save the complete file. Check access, expiry and available disk space, then retry."
+            : "Download unavailable. Check export expiry and repository access.",
         );
     } finally {
       if (lifetime.current()) {
+        setSaving(undefined);
         setDownloading(false);
         history.retry();
       }
@@ -128,7 +240,10 @@ export function Exports({
   return (
     <Disclosure
       className="border-b px-3 py-2 text-sm"
-      onOpenChange={setOpen}
+      onOpenChange={(visible) => {
+        if (!visible) cancel?.abort();
+        setOpen(visible);
+      }}
       summaryClassName="font-medium"
       summary={
         matches
@@ -340,6 +455,55 @@ export function Exports({
                   Download manifest
                 </Button>
                 {!job.parts.length && <p>No matching rows.</p>}
+                {job.format === "jsonl" &&
+                  job.parts.length > 1 &&
+                  (picker ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {saving?.id === job.id ? (
+                        <>
+                          <Progress
+                            aria-label="Parts saved"
+                            value={saving.done}
+                            max={job.parts.length}
+                          />
+                          <span role="status">
+                            Saving {saving.done} of {job.parts.length} files
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={saving.done === job.parts.length}
+                            onClick={() => saving.cancel.abort()}
+                          >
+                            Cancel save
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={downloading}
+                            onClick={() => download(job, "all")}
+                          >
+                            Save one JSONL file ·{" "}
+                            {formatBytes(
+                              job.parts.reduce((sum, p) => sum + p.bytes, 0),
+                            )}
+                          </Button>
+                          {saved === job.id && (
+                            <span role="status">
+                              Saved all {job.matched?.toLocaleString()} rows
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      This browser supports individual downloads. Combine the
+                      nonempty JSONL parts in numerical order.
+                    </p>
+                  ))}
                 {job.parts.map((p) => (
                   <div className="break-all" key={p.number}>
                     <Button
@@ -374,6 +538,7 @@ export function Exports({
                 variant="outline"
                 disabled={mutation.pending}
                 onClick={async () => {
+                  if (saving?.id === job.id) saving.cancel.abort();
                   await mutation.run(
                     endpoint(repo, "datasets/exports/" + job.id),
                     "DELETE",
