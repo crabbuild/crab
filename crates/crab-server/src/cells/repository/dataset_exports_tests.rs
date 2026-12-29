@@ -178,9 +178,30 @@ async fn independent_partition_leases_publish_only_after_all_parts_finish() {
         };
         assert_eq!(job.partition(*lease), Some(i));
         if i == 0 {
+            let mut split = job.clone();
+            assert!(matches!(
+                split.split(*lease, split.created),
+                Outcome::Accepted
+            ));
+            assert!(matches!(
+                split.split(*lease, split.created),
+                Outcome::Unavailable
+            ));
+            let ranges: Vec<_> = split.order().into_iter().map(|i| split.range(i)).collect();
+            assert_eq!(
+                ranges,
+                [
+                    0..25000,
+                    25000..50000,
+                    50000..100000,
+                    100000..150000,
+                    150000..150001
+                ]
+            );
             let mut retry = *job;
             let now = retry.created + LEASE_MS + 1000;
             let fresh = Uuid::now_v7();
+            assert!(matches!(retry.split(*lease, now), Outcome::Unavailable));
             retry.claim(fresh, now, true);
             assert_eq!(retry.partition(fresh), Some(0));
             assert!(matches!(
@@ -215,8 +236,45 @@ async fn independent_partition_leases_publish_only_after_all_parts_finish() {
         }
     }
     assert!(matches!(
-        send(Action::Release(actor)).await.unwrap().output,
+        send(Action::Release(actor.clone())).await.unwrap().output,
         Outcome::Accepted
+    ));
+    let mut plan = node
+        .client
+        .query::<Inspect>(repository, None, (scope, actor))
+        .await
+        .unwrap()
+        .output
+        .remove(0)
+        .plan;
+    plan.count = 2_000_000;
+    let large = Uuid::now_v7();
+    let send = |action| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (scope, large, action),
+        )
+    };
+    assert!(matches!(
+        send(Action::Submit(Box::new(plan), Uuid::now_v7()))
+            .await
+            .unwrap()
+            .output,
+        Outcome::Accepted
+    ));
+    let lease = Uuid::now_v7();
+    let Outcome::Task(job) = send(Action::Claim(lease)).await.unwrap().output else {
+        panic!("expected a large export")
+    };
+    assert_eq!(job.range(39), 1_950_000..2_000_000);
+    assert!(matches!(
+        send(Action::Split(lease)).await.unwrap().output,
+        Outcome::Accepted
+    ));
+    assert!(matches!(
+        send(Action::Split(lease)).await.unwrap().output,
+        Outcome::Unavailable
     ));
     runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }

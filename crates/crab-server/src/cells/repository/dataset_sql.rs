@@ -37,6 +37,8 @@ pub(crate) struct Position {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Task {
     pub plan: Plan,
+    #[serde(default)]
+    pub stripe_small_splits: bool,
     pub lane: usize,
     pub start: Position,
 }
@@ -53,6 +55,10 @@ struct Lane {
 struct Job {
     id: Uuid,
     plan: Plan,
+    // Persist assignment with the cursor. Switching an in-flight shard
+    // scan to row groups would double-count previously reduced groups.
+    #[serde(default)]
+    stripe_small_splits: bool,
     lanes: [Lane; LANES],
     values: Vec<Option<String>>,
     checkpoints: u64,
@@ -65,6 +71,8 @@ pub(crate) struct View {
     pub commit: String,
     pub source_rows: u64,
     pub checkpoints: u64,
+    pub completed_lanes: usize,
+    pub total_lanes: usize,
     pub state: String,
     pub rows: Option<Vec<std::collections::BTreeMap<String, Option<String>>>>,
     pub error: Option<String>,
@@ -147,6 +155,8 @@ impl Job {
             commit: self.plan.target.split.commit,
             source_rows: self.plan.rows,
             checkpoints: self.checkpoints,
+            completed_lanes: self.lanes.iter().filter(|l| l.done).count(),
+            total_lanes: LANES,
             state: state.into(),
             rows,
             error: self.error,
@@ -175,6 +185,7 @@ impl Job {
                 ));
                 return Ok(Outcome::Claimed(Box::new(Task {
                     plan: self.plan.clone(),
+                    stripe_small_splits: self.stripe_small_splits,
                     lane: index,
                     start: lane.start,
                 })));
@@ -323,6 +334,7 @@ impl Mutation for Change {
                     id,
                     values: vec![None; plan.reductions.len()],
                     plan,
+                    stripe_small_splits: true,
                     lanes: Default::default(),
                     checkpoints: 0,
                     error: None,

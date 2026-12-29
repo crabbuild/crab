@@ -93,6 +93,7 @@ async fn restart_resumes_the_next_group_once_and_keeps_partial_rows_private() {
     };
     let view = status().await.unwrap().output.unwrap();
     assert_eq!(view.checkpoints, 1);
+    assert_eq!((view.completed_lanes, view.total_lanes), (0, LANES));
     assert!(view.rows.is_none());
     assert!(matches!(
         send(finish()).await.unwrap().output,
@@ -146,6 +147,7 @@ fn takeover_and_cancellation_fence_late_completions() {
         id: Uuid::now_v7(),
         plan: plan(Uuid::now_v7()),
         values: vec![None],
+        stripe_small_splits: true,
         lanes: Default::default(),
         checkpoints: 0,
         error: None,

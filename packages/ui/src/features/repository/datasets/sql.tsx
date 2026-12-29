@@ -474,6 +474,8 @@ export function ServerSql({
     state?: "running" | "failed" | "cancelled" | "complete";
     error?: string;
     checkpoints?: number;
+    completed_lanes?: number;
+    total_lanes?: number;
     rows: Record<string, string | boolean | number | null>[] | null;
   }>(
     job
@@ -530,6 +532,13 @@ export function ServerSql({
       : resultFull
         ? "Full split"
         : "Interactive";
+  const progress =
+    job && data?.total_lanes ? (
+      <span>
+        {data.completed_lanes} of {data.total_lanes} partitions complete ·{" "}
+        {data.checkpoints} checkpoints
+      </span>
+    ) : null;
   const scanStatus = (
     <span
       role="status"
@@ -538,6 +547,7 @@ export function ServerSql({
       <strong className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
         {scanLabel}
       </strong>
+      {progress}
       {scopeChanged && (
         <>
           <span className="font-medium text-warning-foreground">
@@ -684,7 +694,7 @@ export function ServerSql({
                 role="status"
                 className="mt-2 flex flex-wrap items-center gap-2"
               >
-                Query running · {data?.checkpoints} checkpoints
+                Query running · {progress}
                 <Button
                   size="sm"
                   variant="outline"

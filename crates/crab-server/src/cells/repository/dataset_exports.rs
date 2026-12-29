@@ -17,7 +17,8 @@ const LEASE_MS: i64 = 180_000;
 pub(crate) const MAX_BYTES: u64 = 16 << 20;
 pub(crate) const MAX_ROWS: usize = 10_000;
 pub(crate) const PART_ROWS: usize = 50_000;
-pub(crate) const PARTITIONED_ROWS: usize = 16 * PART_ROWS;
+pub(crate) const PARTITIONED_ROWS: usize = 40 * PART_ROWS;
+const MAX_PARTS: usize = 64;
 pub(crate) const VIEW_ROWS: usize = 100_000;
 pub(crate) const VIEW_BYTES: u64 = 64 << 20;
 
@@ -69,6 +70,8 @@ pub(crate) enum State {
 pub(crate) struct Part {
     pub artifact: Option<Artifact>,
     pub matched: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    range: Option<std::ops::Range<usize>>,
     attempts: u8,
     lease: Option<(Uuid, i64)>,
 }
@@ -86,7 +89,7 @@ pub(crate) struct Job {
     pub artifact: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched: Option<usize>,
-    pub attempts: u8,
+    pub attempts: u16,
     pub releases: u32,
     pub last_release: Option<i64>,
     pub revoked: Option<i64>,
@@ -98,6 +101,47 @@ impl Job {
         self.parts
             .iter()
             .position(|part| part.lease.is_some_and(|(key, _)| key == lease))
+    }
+
+    pub(crate) fn range(&self, index: usize) -> std::ops::Range<usize> {
+        self.parts[index]
+            .range
+            .clone()
+            .unwrap_or_else(|| index * PART_ROWS..((index + 1) * PART_ROWS).min(self.plan.count))
+    }
+
+    // Object slots stay fixed across splits so a concurrent writer's lease
+    // and cleanup path never change. Present the final files in source order.
+    pub(crate) fn order(&self) -> Vec<usize> {
+        let mut indices = (0..self.parts.len()).collect::<Vec<_>>();
+        indices.sort_by_key(|&i| self.range(i).start);
+        indices
+    }
+
+    fn split(&mut self, lease: Uuid, now: i64) -> Outcome {
+        let Some(index) = self.partition(lease) else {
+            return Outcome::Unavailable;
+        };
+        if self.parts[index]
+            .lease
+            .is_none_or(|(_, until)| until <= now)
+        {
+            return Outcome::Unavailable;
+        }
+        let range = self.range(index);
+        if range.len() < 2 || self.parts.len() >= MAX_PARTS {
+            self.parts[index].lease = None;
+            self.state = State::Failed;
+            return Outcome::Accepted;
+        }
+        let mid = range.start + range.len() / 2;
+        let child = |range| Part {
+            range: Some(range),
+            ..Part::default()
+        };
+        self.parts[index] = child(range.start..mid);
+        self.parts.push(child(mid..range.end));
+        Outcome::Accepted
     }
 
     fn next(&self, now: i64) -> Option<usize> {
@@ -164,6 +208,7 @@ impl Job {
         let Some(index) = self.partition(lease) else {
             return Ok(Outcome::Unavailable);
         };
+        let count = self.range(index).len();
         let part = &mut self.parts[index];
         if part.lease.is_none_or(|(_, until)| until <= now) {
             return Ok(Outcome::Unavailable);
@@ -173,9 +218,7 @@ impl Job {
             self.state = State::Failed;
             return Ok(Outcome::Accepted);
         };
-        if artifact.bytes > VIEW_BYTES
-            || matched > (self.plan.count - index * PART_ROWS).min(PART_ROWS)
-            || (matched == 0) != (artifact.bytes == 0)
+        if artifact.bytes > VIEW_BYTES || matched > count || (matched == 0) != (artifact.bytes == 0)
         {
             return Err(Error::Invalid("Invalid export part"));
         }
@@ -198,6 +241,7 @@ pub(crate) enum Action {
     Submit(Box<Plan>, Uuid),
     Claim(Uuid),
     Finish(Uuid, Option<(Artifact, usize)>),
+    Split(Uuid),
     Remove(Uuid),
     Release(Identity),
     Revoke(Identity),
@@ -335,6 +379,15 @@ impl Mutation for Change {
             };
             match action {
                 Action::Claim(lease) if job.due(now, current) => job.claim(lease, now, current),
+                Action::Split(lease)
+                    if current && job.state == State::Running && now < job.expires =>
+                {
+                    let outcome = job.split(lease, now);
+                    if matches!(outcome, Outcome::Unavailable) {
+                        return reject(outcome);
+                    }
+                    outcome
+                }
                 Action::Finish(lease, result)
                     if current
                         && !job.parts.is_empty()

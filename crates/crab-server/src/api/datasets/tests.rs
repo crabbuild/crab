@@ -3204,7 +3204,10 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             labels
                 .typed::<ByteArrayType>()
                 .write_batch(
-                    &vec![ByteArray::from(vec![b'a'; 700]); chunk.len()],
+                    &vec![
+                        ByteArray::from(vec![b'a'; if start == 0 { 1400 } else { 700 }]);
+                        chunk.len()
+                    ],
                     None,
                     None,
                 )
@@ -3237,7 +3240,11 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             match job["state"].as_str() {
                 Some("ready") => {
                     assert_eq!(job["matched"], 100001);
-                    assert_eq!(job["parts"].as_array().unwrap().len(), 3);
+                    assert_eq!(job["parts"].as_array().unwrap().len(), 4);
+                    assert_eq!(job["view"]["columns"], "1,2");
+                    assert_eq!(job["parts"][1]["offset"], 25000);
+                    assert_eq!(job["parts"][1]["count"], 25000);
+                    assert_eq!(job["parts"][2]["offset"], 50000);
                     break;
                 }
                 Some("queued" | "running") => {
@@ -3258,7 +3265,7 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
     );
     let mut total = 0;
     let mut next = 1;
-    for i in 1..=3 {
+    for i in 1..=4 {
         let response = h
             .write(Method::POST, &format!("{url}?part={i}"), &cookie, json!({}))
             .await;
@@ -3268,7 +3275,10 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
         for row in std::str::from_utf8(&body).unwrap().lines() {
             let item = serde_json::from_str::<Value>(row).unwrap();
             assert_eq!(item["key"], next.to_string());
-            assert_eq!(item["label"].as_str().unwrap().len(), 700);
+            assert_eq!(
+                item["label"].as_str().unwrap().len(),
+                if next < 50001 { 1400 } else { 700 }
+            );
             assert!(item.get("description").is_none());
             next += 1;
         }
@@ -3281,7 +3291,7 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             .iter()
             .filter(|r| r.location.contains("dataset-exports-v1/"))
             .count(),
-        3
+        4
     );
     eprintln!(
         "Partitioned export: {total} bytes, {:?}, {} PUTs, {} response bytes",

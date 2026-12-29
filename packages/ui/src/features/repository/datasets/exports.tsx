@@ -24,7 +24,15 @@ type Job = {
   matched: number | null;
   part_count: number;
   completed: number;
-  parts: { number: number; bytes: number; matched: number; blake3: string }[];
+  view: Record<string, unknown> | null;
+  parts: {
+    offset: number;
+    count: number;
+    number: number;
+    bytes: number;
+    matched: number;
+    blake3: string;
+  }[];
   id: string;
   source: { commit: string; config: string; split: string };
   state: string;
@@ -130,7 +138,7 @@ export function Exports({
     >
       <p className="my-2 text-xs text-muted-foreground">
         {partitioned
-          ? "Each part covers 50,000 source rows and up to 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV and Parquet schemas may differ between parts."
+          ? "Up to 64 parts. Ranges start at 50,000 source rows and split if JSONL exceeds 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV and Parquet schemas may differ between parts."
           : matches
             ? "Keeps the applied filters, sorting and projected fields from the beginning. Up to 100,000 matches, 256 pages and 64 MiB. Narrow the selection if it exceeds a limit."
             : "In source order, ignoring filters and sorting. Up to 10,000 rows and 16 MiB."}{" "}
@@ -145,7 +153,7 @@ export function Exports({
               setRequestId(crypto.randomUUID());
             }}
           />
-          Partition by source row · Up to 800,000 rows
+          Partition by source row · Up to 2,000,000 rows
         </Label>
       )}
       {matches?.sort && (
@@ -302,6 +310,35 @@ export function Exports({
             </div>
             {job.state === "ready" && job.part_count > 0 && (
               <div className="w-full space-y-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const { id, source, view, count, matched, parts, expires } =
+                      job;
+                    const manifest = {
+                      repository: repo.id,
+                      id,
+                      source,
+                      view,
+                      count,
+                      matched,
+                      parts,
+                      expires,
+                    };
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(
+                      new Blob([JSON.stringify(manifest, null, 2)], {
+                        type: "application/json",
+                      }),
+                    );
+                    link.download = "dataset-" + id + "-manifest.json";
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+                  }}
+                >
+                  Download manifest
+                </Button>
                 {!job.parts.length && <p>No matching rows.</p>}
                 {job.parts.map((p) => (
                   <div className="break-all" key={p.number}>
@@ -313,6 +350,8 @@ export function Exports({
                     >
                       Download part {p.number} · {job.format.toUpperCase()}
                     </Button>{" "}
+                    Source rows {(p.offset + 1).toLocaleString()}–
+                    {(p.offset + p.count).toLocaleString()} ·{" "}
                     {p.matched.toLocaleString()} rows · {formatBytes(p.bytes)}
                     <code className="block text-xs">BLAKE3 {p.blake3}</code>
                   </div>
