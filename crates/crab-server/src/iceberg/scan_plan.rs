@@ -159,6 +159,15 @@ pub(crate) const MAP_BYTES: usize = 32 << 20;
 
 pub(crate) const MERGE_FAN_IN: usize = 4;
 
+// Each intermediate group of k runs frees k - 1 inputs in the final merge.
+// Only rewrite enough of the smallest runs to fit the final fan-in.
+pub(crate) fn intermediate_runs(partitions: usize) -> usize {
+    // More levels would need separate scratch accounting for live files.
+    const { assert!(MAX_SLOTS <= MERGE_FAN_IN * MERGE_FAN_IN) }
+    let excess = partitions.saturating_sub(MERGE_FAN_IN);
+    excess + excess.div_ceil(MERGE_FAN_IN - 1)
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct JoinSplit {
     pub hot: usize,

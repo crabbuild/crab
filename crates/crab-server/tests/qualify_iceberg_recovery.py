@@ -29,6 +29,7 @@ RECOVERY = (
     "distributed_external_sort_interleaves_runs_across_chunks_and_keeps_duplicates",
     "distributed_external_sort_merges_five_runs_and_expands_narrow_slots",
     "distributed_hot_join_exceeds_one_reducer_and_preserves_cold_pairs",
+    "distributed_join_shares_two_hot_buckets_while_a_peer_is_busy",
     "distributed_ordered_limits_merge_once_and_offset_stays_local",
     "distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan",
     "distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets",
