@@ -46,6 +46,9 @@ pub(crate) struct Manifest {
     pub runner_sha256: String,
     pub report_sha256: String,
     pub search: SearchSpec,
+    #[serde(default)]
+    pub k: u16,
+    pub nprobes: Option<u8>,
     pub root_blake3: String,
     pub rows: u64,
 }
@@ -147,6 +150,8 @@ fn approved(cx: &mut Transaction<'_>, scope: Scope, data: &Candidate) -> Result<
         data: data.clone(),
         connection,
         search: index.spec,
+        k: report.k,
+        nprobes: report.nprobes,
         rows: index.rows,
         root_blake3: blake3::Hash::from_bytes(index.root.digest)
             .to_hex()

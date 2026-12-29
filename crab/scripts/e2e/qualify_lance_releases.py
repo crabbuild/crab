@@ -86,9 +86,9 @@ def run(config, ci):
     builds, runs = {}, {}
     remote = origin + "/git/team/private.git"
     git("init", "-q", "-b", "main")
-    vectors = pa.array([[4, 1], [5, 1], [10, 1]], type=pa.list_(pa.float32(), 2))
+    vectors = pa.array([[0, 1], [4, 1], [5, 1], [7, 1], [9, 1]], type=pa.list_(pa.float32(), 2))
     table = lance.write_dataset(
-        pa.table({"id": [4, 5, 10], "vector": vectors}), "data.lance"
+        pa.table({"id": [0, 4, 5, 7, 9], "vector": vectors}), "data.lance"
     )
     table.delete("id = 5")
 
@@ -310,6 +310,20 @@ def run(config, ci):
     assert pa.ipc.open_file(pa.BufferReader(result)).read_all().to_pylist() == [
         {"id": 4, "_distance": 1.0}
     ]
+    assert restored["manifest"]["k"] == 1
+    assert restored["manifest"]["nprobes"] is None
+    for change in ({"nprobes": 1}, {"offset": 1}, {"filter": "id > 4"}, {"k": 2}):
+        denied = requests.post(
+            uri + "/v1/table/default%24train/query",
+            json={**query, **change},
+            headers={
+                "Authorization": auth,
+                "x-crab-search-spec": builds[fixed],
+                "x-crab-release": restored["id"],
+            },
+            timeout=15,
+        )
+        assert denied.status_code == 409, (change, denied.status_code)
     stale = requests.post(
         uri + "/v1/table/default%24train/query",
         json=query,

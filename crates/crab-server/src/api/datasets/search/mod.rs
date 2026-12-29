@@ -238,7 +238,17 @@ async fn execute(
                 .ok_or(Problem::SearchPending)?;
             if let Some(id) = release {
                 let manifest = active(&server, &repo, id).await?;
-                if manifest.data.commit != request.rev
+                // The runner scores unfiltered top-k vectors. A row seed excludes
+                // itself and a smaller probe budget can change the winning hit.
+                let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
+                if usize::from(manifest.k) != request.k
+                    || manifest.nprobes.map(usize::from) != probes
+                    || !request.conditions.is_empty()
+                    || matches!(
+                        request.query,
+                        QueryInput::Row { .. } | QueryInput::Namespace { offset: 1.., .. }
+                    )
+                    || manifest.data.commit != request.rev
                     || manifest.data.config != request.config
                     || manifest.data.split != request.split
                     || manifest.data.spec != item.id
