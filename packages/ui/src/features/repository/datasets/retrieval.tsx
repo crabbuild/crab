@@ -118,26 +118,34 @@ export function Retrieval({ repo, rev, base, split, csrf }: Props) {
       return;
     }
     const k = Number(form.get("k"));
-    const answer = await request.run<Answer>(
-      endpoint(repo, "datasets/lance/nearest"),
-      "POST",
-      {
-        target: { rev, config: split.config, split: split.split },
-        base,
-        field,
-        key: form.get("key"),
-        vector,
-        k,
-      },
-    );
+    const answer = await request.run<
+      Answer & Pick<DatasetSplit, "config" | "split">
+    >(endpoint(repo, "datasets/lance/nearest"), "POST", {
+      target: { rev, config: split.config, split: split.split },
+      base,
+      field,
+      key: form.get("key"),
+      vector,
+      k,
+    });
     if (!answer) return;
-    if (answer.head.commit !== rev || answer.base?.commit !== base) {
+    if (
+      answer.config !== split.config ||
+      answer.split !== split.split ||
+      answer.head.commit !== rev ||
+      answer.base?.commit !== base
+    ) {
       setError(
         "The result does not match the selected revisions. Run it again.",
       );
       return;
     }
-    setResult({ ...answer, k, required: String(form.get("required") ?? "") });
+    setResult({
+      base: answer.base,
+      head: answer.head,
+      k,
+      required: String(form.get("required") ?? ""),
+    });
   }
   return (
     <details className="min-w-0 rounded-md border bg-background p-3 text-sm">

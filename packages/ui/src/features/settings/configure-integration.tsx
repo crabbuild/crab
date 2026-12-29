@@ -747,7 +747,8 @@ export function ConfigureIntegration({
               </label>
             ))}
           </div>
-          {selected.includes("retrieval") || selected.includes("retrieval_release") ? (
+          {selected.includes("retrieval") ||
+          selected.includes("retrieval_release") ? (
             <Field className="mt-3">
               <FieldLabel htmlFor="retrieval-pin">
                 Retrieval policy pin
