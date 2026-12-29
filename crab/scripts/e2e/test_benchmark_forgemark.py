@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import qualify_forgemark
 from benchmark_forgemark import (
-    accepted_groups, backend, benchmark, failure_counts, hosted, push_costs, push_stock_branches, read_level,
+    accepted_groups, backend, benchmark, failure_counts, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
     receive_slices, server_events, stock_sessions, successful_level, verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
@@ -154,9 +154,9 @@ class BranchProgressTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "130 attempts"):
             verify_branch_progress(self.subjects, [(2, "fm1", 100, 131)])
 
-    def test_control_without_proxy_counts_must_cover_timed_pushes(self):
+    def test_matching_proxy_count_must_cover_timed_pushes(self):
         with self.assertRaisesRegex(AssertionError, "132 timed successes"):
-            verify_branch_progress(self.subjects, [(2, "fm1", 132, None)])
+            verify_branch_progress(self.subjects, [(2, "fm1", 132, 131)])
 
     def test_correct_count_with_wrong_ref_or_agent_fails(self):
         with self.assertRaisesRegex(AssertionError, "writer tip"):
@@ -167,6 +167,17 @@ class BranchProgressTest(unittest.TestCase):
 
 
 class GitControlTest(unittest.TestCase):
+    def test_retries_and_auth_challenges_do_not_lower_successful_rpc_latency(self):
+        requests = [("refs", 1, 0, 401), ("refs", 5, 1, 200), ("git-receive-pack", 2, 2, 503),
+                    ("git-receive-pack", 8, 3, 200), ("git-upload-pack", 9, 4, 200)]
+        self.assertEqual(git_http_metrics(requests, {"clone_ok": 1}),
+                         dict(receive_pack_http_200=1, upload_pack_http_200=1, http_errors={"401": 1, "503": 1},
+                              git_ms={"refs": [5, 5, 5], "git-receive-pack": [8, 8, 8], "git-upload-pack": [9, 9, 9]}))
+
+    def test_missing_clone_rpc_fails_even_when_the_client_reports_success(self):
+        with self.assertRaisesRegex(RuntimeError, "Missing clone responses"):
+            git_http_metrics([("git-upload-pack", 1, 0, 401)], {"clone_ok": 1})
+
     def test_cgi_accepts_a_seed_larger_than_the_default_git_post_buffer(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

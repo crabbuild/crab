@@ -140,6 +140,23 @@ def receive_slices(requests, start, seconds):
             for i, values in enumerate(intervals)]
 
 
+def git_http_metrics(requests, result):
+    """Count the whole level, including warmup. ForgeMark owns the timed score."""
+    durations = {}
+    errors = Counter()
+    for kind, elapsed, _, status in requests:
+        if status == 200:
+            durations.setdefault(kind, []).append(elapsed)
+        elif status >= 400:
+            errors[str(status)] += 1
+    uploads = len(durations.get("git-upload-pack", ()))
+    if uploads < result.get("clone_ok", 0):
+        raise RuntimeError("Missing clone responses in the proxy log")
+    return dict(receive_pack_http_200=len(durations.get("git-receive-pack", ())),
+                upload_pack_http_200=uploads, http_errors=errors,
+                git_ms={kind: percentiles(values) for kind, values in durations.items()})
+
+
 def failure_counts(lines):
     # A Git client sees the same HTTP 503 for different owner and receive errors.
     # Keep only known event names. Error details can identify the repository.
@@ -234,7 +251,7 @@ def verify_branch_progress(subjects, levels):
             if not match:
                 raise AssertionError(f"Missing or incorrect writer tip for {ref}")
             attempts += int(match[1]) + 1
-        if attempts < ok or (receives is not None and attempts != receives):
+        if attempts < ok or attempts != receives:
             raise AssertionError(f"{writers} writers reached {attempts} attempts, "
                                  f"observed {ok} timed successes and {receives} HTTP 200 receives")
 
@@ -398,9 +415,9 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         print(json.dumps(dict(target=name, verified_branches=1)), flush=True)
         return
     if args.strategy == "stock":
-        before = traffic.counts.copy() if traffic else None
+        before = traffic.counts.copy() if log is not None else None
         expected = push_stock_branches(git, url, args.writers, args.refs_per_push)
-        counts = dict(traffic.counts - before) if traffic else None
+        counts = dict(traffic.counts - before) if log is not None else None
         verify_mirror(git, url, restart, expected)
         print(json.dumps(dict(target=name, strategy="stock", writers=args.writers,
                               refs_per_push=args.refs_per_push, storage=counts,
@@ -416,15 +433,12 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             print(json.dumps(dict(target=name, strategy=args.strategy, **metrics)), flush=True)
             continue
         output = home / f"result-{writers}.json"
-        if traffic:
-            time.sleep(0.3)
+        time.sleep(0.3)
+        git_start = len(traffic.git_ms)
+        if log is not None:
             start = os.fstat(log.fileno()).st_size
             before = traffic.counts.copy()
             storage_start = len(traffic.storage_ms)
-            git_start = len(traffic.git_ms)
-            window = [time.time()]
-            receives = traffic.receives
-            errors = traffic.http_errors.copy()
         command = ["forgemark", "-remote", f"https://{uri.netloc}", "-repos", uri.path.lstrip("/"),
                    "-insecure", "-token-file", "-", "-ref-namespace", "refs/heads/",
                    "-strategy", args.strategy, "-branch-prefix", f"load{writers}/",
@@ -432,14 +446,20 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
                    "-files-min", "1", "-files-max", "1", "-file-size", "1024", "-out", str(output)]
         if args.strategy != "branch":
             command += ["-base-ref", "main", "-clone-depth", str(args.clone_depth)]
+        window = [time.time()]
         subprocess.run(command, env=env, cwd=home, input=secret, capture_output=True, check=True,
                        timeout=args.seconds + args.warmup + 180)
+        window.append(time.time())
         report = json.loads(output.read_bytes())
         result = report["levels"][0]
+        time.sleep(0.3)
+        git_requests = traffic.git_ms[git_start:]
+        http = git_http_metrics(git_requests, result)
+        if args.strategy == "branch":
+            # Proxy completions approximate the timed window.
+            http["receive_slices"] = receive_slices(git_requests, window[0] + args.warmup, args.seconds)
         counts = None
-        if traffic:
-            window.append(time.time())
-            time.sleep(0.3)
+        if log is not None:
             end = traffic.counts.copy()
             # Read only this writer level without moving the live server's
             # file offset. Never emit raw log lines or repository identities.
@@ -448,18 +468,8 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             groups = accepted_groups(lines)
             counts = dict(end - before)
             counts.update(server_events(lines))
-            counts["receive_pack_http_200"] = traffic.receives - receives
-            counts["http_errors"] = traffic.http_errors - errors
             durations = traffic.storage_ms[storage_start:]
             counts["storage_ms"] = percentiles(durations) if durations else []
-            requests = {}
-            git_requests = traffic.git_ms[git_start:]
-            for kind, elapsed, _, _ in git_requests:
-                requests.setdefault(kind, []).append(elapsed)
-            counts["git_ms"] = {k: percentiles(v) for k, v in requests.items()}
-            if args.strategy == "branch":
-                # Proxy completions are approximate windows. ForgeMark owns the score.
-                counts["receive_slices"] = receive_slices(git_requests, window[0] + args.warmup, args.seconds)
             # Even an idle node renews its lease, so a long gap is a stall.
             times = sorted([*window, *(t for t in traffic.storage_at if window[0] < t < window[1])])
             counts["longest_storage_gap_s"] = round(max(b - a for a, b in zip(times, times[1:])), 3)
@@ -472,10 +482,9 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         if args.strategy == "session":
             metrics["clones_per_sec"] = result.get("clone_ok", 0) / result["window_sec"]
         metrics["nodes"] = args.nodes if name in ("crab", "enroute-fleet") else 1
-        print(json.dumps(dict(target=name, strategy=args.strategy, storage=counts, **metrics)), flush=True)
+        print(json.dumps(dict(target=name, strategy=args.strategy, http=http, storage=counts, **metrics)), flush=True)
         if args.strategy == "branch":
-            total = counts["receive_pack_http_200"] if counts else None
-            levels.append((writers, report["run_id"], result["ok"], total))
+            levels.append((writers, report["run_id"], result["ok"], http["receive_pack_http_200"]))
         if not successful_level(result):
             failed = True
     advertised = sorted(git("-C", "seed", "ls-remote", "--heads", url).splitlines())
@@ -504,12 +513,11 @@ def verify_mirror(git, url, restart, expected):
 
 
 @contextmanager
-def proxy(root, env, upstreams, strategy):
+def proxy(root, env, upstreams):
     """Serve the given local ports under one HTTPS origin, as Crab's harness does for its nodes."""
     front = port()
     origin = f"https://127.0.0.1:{front}"
-    traffic = Traffic() if strategy in ("fetch", "pull") else None
-    access_log = "log {\n  output stdout\n  format json\n }" if traffic else ""
+    traffic = Traffic()
     (root / "Caddyfile").write_text(f"""{{
  admin off
  auto_https off
@@ -517,13 +525,16 @@ def proxy(root, env, upstreams, strategy):
 {origin} {{
  bind 127.0.0.1
  tls "{root}/public.crt" "{root}/public.key"
- {access_log}
+ log {{
+  output stdout
+  format json
+ }}
  reverse_proxy {" ".join(f"127.0.0.1:{upstream}" for upstream in upstreams)}
 }}
 """)
     with process(root, env, front, "caddy", "run", "--config", "Caddyfile", traffic=traffic):
         yield origin, traffic
-    if traffic and traffic.git_server_errors:
+    if traffic.git_server_errors:
         raise RuntimeError("Git HTTP failures during verification")
 
 
@@ -538,7 +549,7 @@ def control(args, name, root):
 
     certificates(run, root, "public", "rsa:2048")
     upstream = port()
-    with backend(name, root, env, upstream, run), proxy(root, env, [upstream], args.strategy) as (origin, traffic):
+    with backend(name, root, env, upstream, run), proxy(root, env, [upstream]) as (origin, traffic):
         benchmark(args, name, root, env, f"{origin}/alice/perf.git", traffic=traffic)
 
 
@@ -590,7 +601,7 @@ api = "127.0.0.1:{api}"
         run("enroute", "repo", "create", "--api", f"http://127.0.0.1:{nodes[0][2]}", "alice/perf")
         wait(lambda: all(replicas(internal) for *_, internal in nodes), "The repository lacks a replica")
         ports = [git for _, git, *_ in nodes]
-        origin, traffic = stack.enter_context(proxy(root, env, ports, args.strategy))
+        origin, traffic = stack.enter_context(proxy(root, env, ports))
         benchmark(args, "enroute-fleet", root, env, f"{origin}/alice/perf.git", traffic=traffic)
 
 
