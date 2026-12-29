@@ -676,15 +676,21 @@ pub(crate) async fn query_cluster_on(
     } else {
         crate::CellDurabilityMode::Object
     };
-    let first = Host::start(local.path(), "query-owner", &files, buckets(), mode).await;
+    let mut first = Host::start(local.path(), "query-owner", &files, buckets(), mode).await;
     let fleet = crate::iceberg::scheduler::Fleet::new(
         first.cells.fleet.clone(),
         first.cells.owner.clone(),
         first.transport.stream_http.clone(),
     );
-    let harness =
+    let mut harness =
         crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet, store)
             .await;
+    // The coordinator borrows the owner's Cell client. Give it the matching
+    // alarm receiver too so load tests can run the real queue dispatcher.
+    harness.sql_work = Some(std::mem::replace(
+        &mut first.cells.sql_work,
+        tokio::sync::mpsc::channel(1).1,
+    ));
     let mut hosts = Vec::new();
     for (i, &memory) in peer_memory.iter().enumerate() {
         hosts.push(

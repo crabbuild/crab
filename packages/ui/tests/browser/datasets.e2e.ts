@@ -4,6 +4,53 @@ import { expectNoAccessibilityViolations } from "./accessibility";
 const commit = "a".repeat(40);
 const repositoryId = "00000000-0000-4000-8000-000000000099";
 
+test("dataset catalog looks beyond cold windows, stops at three and preserves the next cursor", async ({
+  page,
+}) => {
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "oidc" } }),
+  );
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname === "/api/datasets",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.getAll("tag")).toEqual(["language:fr", "license:mit"]);
+      const after = params.get("after");
+      if (after) expect(after).toBe("lab/3");
+      const hit = ++reads === 5;
+      return route.fulfill({
+        json: {
+          matches: hit ? 1 : 0,
+          partial: true,
+          unavailable: 0,
+          items: hit
+            ? [
+                {
+                  id: repositoryId,
+                  owner: "lab",
+                  name: "movies",
+                  commit,
+                  configurations: 1,
+                  splits: 1,
+                },
+              ]
+            : [],
+          next: hit ? null : "lab/" + reads,
+        },
+      });
+    },
+  );
+  await page.goto("/-/datasets?tag=language%3Afr&tag=license%3Amit");
+  const next = page.getByRole("link", { name: "Next page" });
+  await expect(next).toHaveAttribute("href", /after=lab%2F3$/);
+  expect(reads).toBe(3);
+  await next.click();
+  await expect(page.getByRole("link", { name: "lab/movies" })).toBeVisible();
+  expect(reads).toBe(5);
+  await expect(page).toHaveURL(/after=lab%2F3$/);
+});
+
 test("signed-out readers search the dataset catalog and follow a pinned result", async ({
   page,
 }) => {
@@ -32,6 +79,8 @@ test("signed-out readers search the dataset catalog and follow a pinned result",
                     splits: 3,
                   },
                 ],
+          matches: query && !after ? 0 : 1,
+          partial: !!query,
           next: query && !after ? "lab/archive" : null,
           unavailable: 0,
         },
@@ -50,6 +99,7 @@ test("signed-out readers search the dataset catalog and follow a pinned result",
     .fill("movie");
   await catalog.getByRole("button", { name: "Search", exact: true }).click();
   await expect(catalog.getByText("No datasets on this page.")).toBeVisible();
+  await expect(catalog.getByText("0 matches in checked results")).toBeVisible();
   await catalog.getByRole("link", { name: "Next page" }).click();
   await expect(result).toBeVisible();
   await expect(page).toHaveURL(/q=movie&after=lab%2Farchive$/);
@@ -85,6 +135,8 @@ test("catalog filters persist across empty windows and reset from mobile", async
                 },
               ],
           facets: ["language:fr", "license:mit"],
+          matches: empty ? 0 : 1,
+          partial: filtered,
           next: empty ? "lab/archive" : null,
           unavailable: 0,
         },
@@ -97,6 +149,7 @@ test("catalog filters persist across empty windows and reset from mobile", async
     .getByRole("link", { name: "Find datasets · Language · fr" })
     .click();
   await expect(catalog.getByText("No datasets on this page.")).toBeVisible();
+  await expect(catalog.getByText("0 matches in checked results")).toBeVisible();
   await catalog.getByRole("link", { name: "Next page" }).click();
   await expect(page).toHaveURL(
     /q=reviews&tag=language%3Afr&after=lab%2Farchive/,
@@ -152,6 +205,8 @@ test("dataset catalog applies multiple facets once and restores a saved list on 
             },
           ],
           facets: ["language:en", "language:fr", "license:mit"],
+          partial: false,
+          matches: 1,
           counts: { "language:en": 0, "language:fr": 1, "license:mit": 1 },
           next: null,
           unavailable: 0,
@@ -163,6 +218,7 @@ test("dataset catalog applies multiple facets once and restores a saved list on 
   const catalog = page.getByRole("region", { name: "Dataset catalog" });
   await catalog.getByRole("button", { name: "Filters", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Filter datasets" });
+  await expect(dialog).toContainText("across the catalog");
   await dialog.getByRole("checkbox", { name: "fr" }).check();
   await dialog.getByRole("checkbox", { name: "mit" }).check();
   await expect(

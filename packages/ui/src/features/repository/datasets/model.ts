@@ -23,6 +23,7 @@ export type DatasetSplit = {
   files: string[];
   viewer: boolean;
   sharded?: boolean;
+  lance?: { format: "lance"; path: string; table_version: string };
 };
 
 export type DatasetManifest = {

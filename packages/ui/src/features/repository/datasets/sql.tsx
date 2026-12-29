@@ -1,3 +1,4 @@
+import { SavedResult } from "./exports";
 import { Reproduce } from "./reproduce";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -199,6 +200,7 @@ type SplitProps = {
   view: StudioView;
   files: string[];
   sharded?: boolean;
+  lance?: boolean;
   params: URLSearchParams;
   csrf: string;
   historyId: string;
@@ -206,13 +208,13 @@ type SplitProps = {
 };
 
 export function SplitSql(props: SplitProps) {
-  const { view, viewer, files, sharded, csrf } = props;
+  const { view, viewer, files, sharded, lance, csrf } = props;
   const { repo, rev, config, split } = view;
   const native =
     files.length > 0 &&
     files.every((path) => queryFormat(displayHex(path)) === "parquet");
   const state = useRequest<Index>(
-    viewer && !sharded
+    viewer && !sharded && !lance
       ? endpoint(repo, "datasets/index", { rev, config, split })
       : null,
     repo.id,
@@ -250,7 +252,8 @@ export function SplitSql(props: SplitProps) {
       </div>
     );
   }
-  if (native || sharded) return <SqlEngines {...props} data={state.data} />;
+  if (native || sharded || lance)
+    return <SqlEngines {...props} data={state.data} />;
   // Only the prepared file combines every shard with the card's dialect,
   // compression and declared types. Never query the first raw file alone.
   return (
@@ -293,6 +296,7 @@ function SqlEngines({
   viewer,
   files,
   sharded,
+  lance,
   params,
   csrf,
   historyId,
@@ -301,9 +305,10 @@ function SqlEngines({
 }: SplitProps & { data?: Index; converted?: Conversion }) {
   const { repo, rev, config, split } = view;
   const canServer =
+    lance ||
     sharded ||
     (data?.state === "ready" && data.commit === rev && data.columnar);
-  const initialServer = sharded || params.get("engine") === "server";
+  const initialServer = lance || sharded || params.get("engine") === "server";
   const [server, setServer] = useState(initialServer);
   const initialChart =
     params.has("chart") && server === initialServer ? params : undefined;
@@ -313,7 +318,7 @@ function SqlEngines({
   return (
     <section className="min-w-0 space-y-2" aria-label="SQL workbench">
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        {!sharded && (
+        {!sharded && !lance && (
           <Button
             size="sm"
             variant={server ? "outline" : "secondary"}
@@ -346,7 +351,9 @@ function SqlEngines({
           </Button>
         )}
         <span className="text-muted-foreground">
-          {server ? (
+          {lance ? (
+            "Lance · projected server scan"
+          ) : server ? (
             sharded ? (
               "Interactive or full split scan"
             ) : (
@@ -382,11 +389,12 @@ function SqlEngines({
             {...view}
             csrf={csrf}
             sharded={sharded}
+            lance={lance}
             expanded
             initialSql={initialSql}
             initialChart={initialChart}
             expected={expected}
-            initialFull={params.get("scan") === "full"}
+            initialFull={!!sharded && params.get("scan") === "full"}
           />
         ) : (
           <p role="status">
@@ -423,9 +431,11 @@ export function ServerSql({
   config,
   split,
   sharded,
+  lance,
   csrf,
 }: StudioView & {
   sharded?: boolean;
+  lance?: boolean;
   csrf: string;
   initialSql?: string;
   expanded?: boolean;
@@ -445,6 +455,13 @@ export function ServerSql({
   const background = sharded && repo.can_admin && !repo.archived;
   const key = `crab:sql-job:${scope}`;
   type Job = { id: string; query: string };
+  const [recent, setRecent] = useState(false);
+  const history = useRequest<Job[]>(
+    recent && background
+      ? endpoint(repo, "datasets/queries", { rev, config, split })
+      : null,
+    repo.id,
+  );
   const [job, setJob] = useState<Job | null>(() => {
     if (!background || initialSql !== undefined) return null;
     try {
@@ -459,6 +476,7 @@ export function ServerSql({
     }
   });
   const remember = (next: Job | null) => {
+    setRecent(false);
     setJob(next);
     try {
       if (next) sessionStorage.setItem(key, JSON.stringify(next));
@@ -474,6 +492,8 @@ export function ServerSql({
     state?: "running" | "failed" | "cancelled" | "complete";
     error?: string;
     checkpoints?: number;
+    completed_lanes?: number;
+    total_lanes?: number;
     rows: Record<string, string | boolean | number | null>[] | null;
   }>(
     job
@@ -530,6 +550,13 @@ export function ServerSql({
       : resultFull
         ? "Full split"
         : "Interactive";
+  const progress =
+    job && data?.total_lanes ? (
+      <span>
+        {data.completed_lanes} of {data.total_lanes} partitions complete ·{" "}
+        {data.checkpoints} checkpoints
+      </span>
+    ) : null;
   const scanStatus = (
     <span
       role="status"
@@ -538,6 +565,7 @@ export function ServerSql({
       <strong className="rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">
         {scanLabel}
       </strong>
+      {progress}
       {scopeChanged && (
         <>
           <span className="font-medium text-warning-foreground">
@@ -560,12 +588,14 @@ export function ServerSql({
       expanded={expanded}
       className={`min-w-0 px-3 py-2 text-sm ${expanded ? "rounded-lg border" : "border-b"}`}
       summaryClassName="font-medium"
-      summary="Server SQL · Whole-split counts"
+      summary={lance ? "Server SQL · Lance" : "Server SQL · Whole-split counts"}
     >
       <p className="mt-2 text-xs text-muted-foreground">
-        {sharded
-          ? "Count all rows or group by the indexed field. Select columns from data, filter, aggregate and sort. Use WHERE on the indexed field and LIMIT to keep scans small."
-          : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
+        {lance
+          ? "Select columns from data, filter, aggregate and sort. Use LIMIT to keep results small. Each query can read up to 16 MiB."
+          : sharded
+            ? "Count all rows or group by the indexed field. Select columns from data, filter, aggregate and sort. Use WHERE on the indexed field and LIMIT to keep scans small."
+            : "Count all rows or use COUNT, MIN, MAX or SUM on one integer column with values from 0 to 511. You can filter that column with WHERE. For other queries, open the browser SQL workbench."}
       </p>
       <form
         className="my-2 flex flex-wrap items-center gap-2 max-sm:sticky max-sm:top-0 max-sm:z-10 max-sm:bg-background max-sm:py-1"
@@ -650,6 +680,18 @@ export function ServerSql({
             Run in background
           </Button>
         )}
+        {background && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={running || mutation.pending}
+            aria-expanded={recent}
+            onClick={() => setRecent(!recent)}
+          >
+            Recent results
+          </Button>
+        )}
       </form>
       <div className="my-2">
         <ViewTools
@@ -666,9 +708,46 @@ export function ServerSql({
       {background && (
         <p className="mt-2 text-xs text-muted-foreground">
           Background queries scan the full split and resume after interruption.
-          Use COUNT or integer SUM, MIN or MAX with optional filters and no
-          grouping.
+          Use COUNT or integer SUM, MIN or MAX with optional filters. To group,
+          select one text or integer key and include it in GROUP BY. Results are
+          limited to 256 groups and 64 KiB. For ordered rows, select text or
+          integer columns including all ORDER BY keys and use LIMIT 1–256. Add a
+          unique final key to break ties.
         </p>
+      )}
+      {recent && background && (
+        <div className="my-2 grid min-w-0 gap-1 rounded-md border p-2">
+          <p className="text-xs text-muted-foreground">
+            Your completed queries for this split and commit. The repository
+            keeps the latest nine jobs. Opening a result keeps your draft.
+          </p>
+          <Result state={history}>
+            {(items) =>
+              items.length ? (
+                items.map((item) => (
+                  <Button
+                    key={item.id}
+                    size="sm"
+                    variant="ghost"
+                    className="min-w-0 justify-start"
+                    disabled={running || mutation.pending}
+                    onClick={() => {
+                      setRequest(undefined);
+                      remember(item);
+                    }}
+                  >
+                    <span className="truncate font-mono">{item.query}</span>
+                    <span className="text-muted-foreground">
+                      {item.id.slice(-8)}
+                    </span>
+                  </Button>
+                ))
+              ) : (
+                <p role="status">No saved results for this split.</p>
+              )
+            }
+          </Result>
+        </div>
       )}
       {mutation.error && <p role="alert">{mutation.error}</p>}
       <SqlStatus
@@ -684,7 +763,7 @@ export function ServerSql({
                 role="status"
                 className="mt-2 flex flex-wrap items-center gap-2"
               >
-                Query running · {data?.checkpoints} checkpoints
+                Query running · {progress}
                 <Button
                   size="sm"
                   variant="outline"
@@ -710,6 +789,14 @@ export function ServerSql({
               <p role="status">Query cancelled.</p>
             ) : table && data ? (
               <div className="mt-2 min-w-0 overflow-clip rounded-md border">
+                {job && data.state === "complete" && (
+                  <SavedResult
+                    key={job.id}
+                    repo={repo}
+                    id={job.id}
+                    empty={!table.rows.length}
+                  />
+                )}
                 {executed && (
                   <Reproduce
                     view={{ account, repo, rev, config, split }}

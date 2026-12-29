@@ -2,7 +2,7 @@
 use super::{Catalog, CatalogError, Principal, Repository, Server, TableName, app, compact, scope};
 use crate::{
     cells::repository::iceberg_controls::{
-        Change, IcebergCheck, IcebergPolicy, Inspect, Outcome, Run, Update,
+        Change, IcebergCheck, IcebergPolicy, Inspect, Monitors, Outcome, Run, Update,
     },
     iceberg::{app_failure, browser::namespace, query, writable},
 };
@@ -27,6 +27,21 @@ fn response(value: impl Serialize) -> Response {
         Json(value),
     )
         .into_response()
+}
+
+pub(super) async fn monitors(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String)>,
+) -> Result<Response, CatalogError> {
+    let repo = app::repository(&server, &principal, &address).map_err(app_failure)?;
+    query::access::require(&server, &repo, &principal).await?;
+    let mut views = query::read::<Monitors>(&server, &repo, scope(&repo)).await?;
+    let current = query::access::require(&server, &repo, &principal).await?;
+    if !current.can_admin(repo.id) {
+        views.retain(|(_, view)| view.policy.share_results);
+    }
+    Ok(response(views))
 }
 
 pub(super) async fn status(

@@ -419,6 +419,60 @@ Do not treat a passing checksum as a lease or availability pass. Repeat
 with the coordination store on independent storage, record each lease
 readback and run the full mixed workload before promotion.
 
+#### Durable admission with ordered limits
+
+Two three-minute debug runs used the same three-host fixture with Cellar
+0.4.0 on a shared Mac. Each tenant queried 49,152 in-memory rows in three
+small Parquet files. RustFS backed Cellar only. The initial fixture
+left alarm delivery disconnected. Under contention an accepted job expired
+after two minutes on each backend. Connecting the owner's alarm receiver
+to the normal SQL dispatcher let both runs finish with the same deadline.
+
+| Cellar store | Tenant | Queries | Ordered | Durable | p50 ms | p95 ms | p99 ms | History p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Development | 0 | 753 | 251 | 76 | 184 | 664 | 693 | 116 |
+| Development | 1 | 677 | 225 | 68 | 179 | 660 | 701 | 60 |
+| RustFS | 0 | 144 | 48 | 15 | 1,082 | 2,290 | 3,321 | 895 |
+| RustFS | 1 | 133 | 44 | 14 | 1,064 | 2,775 | 4,231 | 1,563 |
+
+Every ordered query used both peers. The mixed workloads averaged three
+logical scan reads and 837 bytes per query with zero task replays.
+All returned rows and pinned commits matched. History polls overlapped
+full bulk admission 346 and 369 times respectively. RustFS coordination
+showed long tail latency. Recheck on the deployed Cellar revision and
+independent storage before setting a service objective. These small inputs
+exercise scheduling and result integrity only.
+
+#### Skewed files and background external sorting
+
+The [HTTP tests](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+ran on one Mac with native worker processes and an in-memory object store.
+Both checks require peer acknowledgements.
+
+| Trial | Observed result |
+| --- | --- |
+| Three hosts, one 60-group file and one single-group file | Two peers participated. The plan read two manifests. Four data GETs covered the shared file on all three hosts and the other file on one host. All 61 groups contributed once and all 120 rows matched. |
+| Two hosts, each input file containing the same 150,000 distinct keys, eight projected columns | Two sorted runs produced four private chunks. Verification and merge used eight shuffle GETs and zero HEADs. Publication wrote two result objects. Download read both without fetching the shuffle again. Each ID appeared twice in descending order across all 300,000 rows. |
+
+The [coordinator loss test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+passed four successive process kills in 565.70 seconds on local RustFS.
+The fourth interrupted the second result PUT for an ordered export.
+The partial export remained private. After 115 seconds without a client
+retry the survivor reported both slots reused and returned all 300,001
+IDs in descending order at the original commit.
+
+A separate three-minute run on the small three-host fixture above
+completed 218 queries per tenant with RustFS coordination. Each tenant
+ran 72 ordered limits and 22 durable queries, with zero task replays.
+Query p99 was 1,839 and 1,908 ms respectively. History p99 was 846
+and 813 ms. The load mix used top-one queries for ordering. It does
+not measure sustained external sort throughput.
+
+These tests cover file imbalance and a multichunk merge. They do not
+measure skew within a hash bucket or force DataFusion to exhaust its
+in-memory sort pool. See [external sorting](iceberg-query.md#distributed-external-sorting)
+for the run and staging limits.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
@@ -449,6 +503,16 @@ flags for the injected admission stall. For the 16.39 GiB variant, generate
 64 files with `--files 64`, select `CRAB_ICEBERG_FILES=64` and keep 16
 hosts. Run `CRAB_ICEBERG_RUNS=8` then `CRAB_ICEBERG_RUNS=12` on the
 checksum command while the two-account test runs.
+
+The two-account test mixes counts and sums, grouped counts and descending
+top-1 queries. Every tenth request starting with the first goes through the
+durable background queue. The test checks each commit and result, denies
+cross-account exports and polls history during bulk saturation. Allow time
+for at least one three-query cycle per tenant. Each `iceberg_load` JSON line
+reports completed queries, peer assignments, ordered work, reducers,
+replays, logical reads, bytes and end-to-end p50, p95 and p99 in milliseconds.
+The latency includes polling and the access check for saved results.
+Use the history timing lines to evaluate control-plane latency separately.
 
 By default the tests use Cellar’s development bucket and object durability.
 For fleet durability, use a dedicated local RustFS bucket with at least
@@ -737,18 +801,44 @@ append while a reader scans that tag and the moving branch. The test kills
 the owner during the compacted Parquet PUT. After the peer takes over and
 rebuilds the compaction, the test kills that peer after the storage commit
 and before acknowledgement. Both recoveries use the normal maintenance
-lease. Clients switch endpoints after each kill.
+lease. Clients switch endpoints after each kill. Each producer keeps its
+own [append journal](iceberg-tables.md#resume-a-producer-after-a-restart).
+Reconnection can repeat an interrupted upload before submission. After
+submission, a missing receipt permits only the exact keyed REST request.
+The reader can restart a scan when its endpoint disappears.
 
+After recovery, producers and readers continue through two more compactions.
+Before each rewrite the test waits for three complete waves, then disables
+and re-enables compaction in the isolated repository to advance the schedule.
+Each rewrite must consume at least two files. The final branch must contain
+exactly three replacement snapshots and each published row once. The
+original tag must still return exactly the first four rows.
+
+For an extended local run, set `CRAB_ICEBERG_MIXED_ENDURANCE=1` on the
+same command. This continues the mixed workload for at least 23 minutes
+in total within the 25-minute mixed-phase deadline. After the third
+rewrite, leave the schedule alone. The ordinary ten-minute compaction
+queue must produce a fourth replacement. The test requires at least three
+complete waves in this additional phase. Use a disposable repository.
+Each wave adds two attempted appends plus a full tag and branch scan.
+The growing branch makes later scans more expensive.
+
+The first complete wave started after each kill measures time from the
+endpoint switch through both writes and scans, including any pause between
+waves. In that same wave, `scan_ms` measures when both scans finished and
+`first_append_ms` measures when the first append returned. These elapsed
+times include client work and do not measure server downtime.
 For each phase the test reports complete waves over attempted waves and,
 with at least two successes, p50, p95 and p99 elapsed milliseconds for
 complete waves. A wave runs a tagged and current scan alongside two
 independent writes. The timings exclude the pause between waves. Review
 the completion counts alongside percentiles because failures do not enter
 latency samples. Each acknowledged snapshot must carry a distinct append
-ID. Uncertain writes count only if their IDs appear in published history.
+ID. An unresolved journal blocks the next batch and fails the test. The
+set of published append IDs must exactly match acknowledged snapshots.
 
-The local RustFS run sustained traffic for 381.8 seconds. A successful
-wave requires both writes and both reads. One wave completed before
+The earlier single-rewrite RustFS run sustained traffic for 381.8 seconds.
+A successful wave requires both writes and both reads. One wave completed before
 the first failure, 19 on the peer and 17 after the second failure.
 All 74 acknowledged appends survived exactly once. The final scan returned
 78 unique rows, the tag still returned four, and history contained one
@@ -766,8 +856,104 @@ with 72 unique rows and the tag retained four. Four waves were incomplete.
 | Peer owns repository | 18 / 19 | 6,605 | 9,166 | 11,593 |
 | Original owner returns | 15 / 17 | 7,419 | 11,516 | 11,718 |
 
-The small sample sizes make these timings useful for diagnosing this run.
-Measure deployment latency on the target storage provider.
+The integrated three-rewrite trial used a local RustFS instance, two
+debug replicas and two Tokio threads per process under shared host load.
+The workload ran for 509.7 seconds. All 75 acknowledged appends appeared
+exactly once, the branch contained 79 rows and the tag retained four.
+The first complete waves after the kills took 22.4 and 46.4 seconds.
+
+| Phase | Complete / attempted | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Before first interruption | 1 / 2 | — | — | — |
+| Peer owns repository | 15 / 15 | 7,871 | 13,078 | 16,484 |
+| Original owner returns | 13 / 14 | 7,604 | 10,901 | 11,555 |
+| Second rewrite | 4 / 4 | 10,471 | 13,197 | 13,481 |
+| Third rewrite | 4 / 4 | 9,919 | 12,604 | 12,915 |
+
+Two waves were incomplete. PyIceberg reported denied metadata deletes.
+The server owns orphan cleanup, which this trial did not measure.
+The small samples, different host load and changed workload preclude
+a latency comparison. Measure deployment latency on the target provider.
+
+The extended local RustFS run lasted 1,263.8 seconds. The fourth
+replacement came from the ordinary scheduler. All 188 acknowledged
+appends appeared once, with 192 rows on the branch and four on the tag.
+The first complete waves after the kills took 18.1 and 49.3 seconds.
+
+| Phase | Complete / attempted | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Before first interruption | 1 / 2 | — | — | — |
+| Peer owns repository | 15 / 16 | 8,463 | 10,195 | 10,425 |
+| Original owner returns | 10 / 10 | 11,395 | 12,396 | 12,435 |
+| Second rewrite | 4 / 4 | 13,278 | 16,017 | 16,071 |
+| Third rewrite | 4 / 4 | 12,468 | 14,422 | 14,685 |
+| Scheduled rewrite | 59 / 59 | 9,564 | 11,891 | 13,283 |
+
+One append failed with a storage error before submission. Another had
+an unknown outcome and no matching receipt at final reconciliation. The
+client did not replay it. This run required an endpoint change to retry
+opaque storage errors. A surviving gateway can retain the same address.
+
+With one pre-submission retry through a fresh catalog session at the
+same address, the standard three-rewrite trial ran for 491.8 seconds.
+It completed 37 of 38 waves. No upload failed before submission. One
+submitted append still had no receipt. All 75 acknowledged appends
+appeared once, with 79 rows on the branch and four on the tag. The first
+complete waves took 23.5 and 45.8 seconds. Both trials used local debug
+servers. Neither establishes a handoff latency bound or uninterrupted
+service. Resolving an uncertain submission still requires a durable
+outcome or an explicit investigation before replay.
+
+### Durable producer trials
+
+Two more local debug runs used one journal per producer and the normal
+scheduled fourth rewrite. Both retained the four tagged rows, published
+each acknowledged row once and ended with zero uncertain submissions.
+
+| Trial | Seconds | Complete waves | Acknowledged | Branch rows | Peer / return (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exact replay | 1,391.8 | 78 / 79 | 157 | 161 | 19.7 / 46.8 |
+| Rebuild after proven rejection | 1,382.6 | 95 / 95 | 190 | 194 | 21.4 / 57.6 |
+
+The first trial reported one definite conflict. In the second trial,
+all 64 waves in the scheduled phase completed. Their p50, p95 and p99
+durations were 10.3, 13.6 and 16.2 seconds. In the first complete wave
+after failback, the scans finished at 46.0 seconds and the first append
+at 50.2 seconds. These results establish recovery for those submissions.
+They do not establish faster failback.
+
+The [producer check](../../../crates/crab-server/tests/qualify_iceberg.py)
+also interrupts submission on both sides of the REST request. Reopening
+must recover identical request bytes and the same key or find the
+original snapshot. A separate local run killed the Python producer
+process before transmission and after publication. Both restarts
+recovered the expected receipt with two rows in two snapshots.
+
+### Shorter keyed publication leases
+
+An instrumented three-rewrite run with 30-second leases saw the catalog
+return after 9.8 seconds. Commit requests continued to return 503 before
+the first success at 33.7 seconds. One proposal lost a conflict and the
+first complete wave on the returning owner finished at 44.1 seconds.
+
+The next local debug build used 15-second keyed publication leases
+and held the append turn for up to two retries on a 503 with
+`Retry-After: 1`. The two-table transaction recovery test passed. The
+mixed test ran for 1,389 seconds through four replacements. All 114 waves
+completed, including 71 during the scheduled phase. The branch had 232
+unique rows, including all 228 acknowledged appends. The tag retained
+four rows. The client trace counted 228 successful commit POSTs, one
+409 and two 503s. Neither writer ended with an unresolved submission.
+
+| First complete wave | Scans (s) | First append (s) | Both appends and scans (s) |
+| --- | ---: | ---: | ---: |
+| Peer takes over | 19.4 | 22.0 | 25.2 |
+| Original owner returns | 9.9 | 18.2 | 22.2 |
+
+Failback finished sooner than in the preceding extended trial. Initial
+takeover took longer. Host load, kill timing and the fraction of a lease
+remaining at interruption vary. Repeat on the target deployment before
+setting a recovery objective.
 
 ## Evidence required before promotion
 

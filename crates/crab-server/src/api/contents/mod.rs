@@ -118,13 +118,16 @@ struct UploadFileInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LfsInput {
+pub(super) struct LfsInput {
     sha256: String,
     size: u64,
 }
 
 impl LfsInput {
-    fn pointer(&self, store: &crab_storage::Store) -> Result<crab_git::LfsPointer, Error> {
+    pub(super) fn pointer(
+        &self,
+        store: &crab_storage::Store,
+    ) -> Result<crab_git::LfsPointer, Error> {
         if self.size == 0 {
             return Err(Error::Input("Empty files must use inline content"));
         }
@@ -569,7 +572,102 @@ async fn change(
     name: String,
     input: ChangeInput,
 ) -> Result<impl IntoResponse, Error> {
-    let repo = app::repository(&server, &principal, &(owner.clone(), name.clone()))?;
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    publish(server, principal, repo, input).await
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum TableFile {
+    Inline(String),
+    Lfs(LfsInput),
+}
+
+pub(super) struct TableUpdate {
+    pub request_id: uuid::Uuid,
+    pub branch: String,
+    pub expected_head: String,
+    pub manifest: (String, ObjectId, String),
+    pub files: BTreeMap<String, TableFile>,
+}
+
+pub(super) async fn publish_table(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<crate::repository::Repository>,
+    update: TableUpdate,
+) -> Response {
+    let (manifest, oid, content) = update.manifest;
+    let mut files = vec![UploadFileInput {
+        path_hex: super::representation::encode_hex(manifest.as_bytes()),
+        content: Some(content),
+        expected_blob: Some(oid.to_string()),
+        content_base64: None,
+        lfs: None,
+    }];
+    files.extend(update.files.into_iter().map(|(path, file)| {
+        let (content_base64, lfs) = match file {
+            TableFile::Inline(bytes) => (Some(bytes), None),
+            TableFile::Lfs(pointer) => (None, Some(pointer)),
+        };
+        UploadFileInput {
+            path_hex: super::representation::encode_hex(path.as_bytes()),
+            content_base64,
+            expected_blob: None,
+            content: None,
+            lfs,
+        }
+    }));
+    let input = ChangeInput::Upload(UploadInput {
+        request_id: update.request_id,
+        message: format!("Publish Lance transaction {}", update.request_id),
+        branch: update.branch,
+        expected_head: update.expected_head,
+        new_branch: None,
+        files,
+    });
+    publish(server, principal, repo, input)
+        .await
+        .into_response()
+}
+
+// The marker is reviewable in Git. Only a committed file-command receipt
+// can activate the matching snapshot in the repository Cell.
+pub(super) async fn publish_snapshot(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<crate::repository::Repository>,
+    entry: &crate::cells::repository::lance::Entry,
+) -> Result<String, Error> {
+    let plan = &entry.plan;
+    let path = format!(".crab/lance/{}/{}.json", plan.table, plan.request_id);
+    let content = json!({"table": plan.table, "intent":entry.digest,
+        "parent":plan.parent, "version":plan.version + 1})
+    .to_string();
+    let input = ChangeInput::Upload(UploadInput {
+        request_id: plan.request_id,
+        message: format!("Publish managed Lance snapshot {}", plan.request_id),
+        branch: plan.branch.clone(),
+        expected_head: plan.parent.clone(),
+        new_branch: None,
+        files: vec![UploadFileInput {
+            path_hex: super::representation::encode_hex(path.as_bytes()),
+            content: Some(content),
+            expected_blob: None,
+            content_base64: None,
+            lfs: None,
+        }],
+    });
+    let (_, Json(result)) = publish(server, principal, repo, input).await?;
+    Ok(result.commit)
+}
+
+async fn publish(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<crate::repository::Repository>,
+    input: ChangeInput,
+) -> Result<(StatusCode, Json<ChangeOutput>), Error> {
     let current = app::membership(&server, &principal, &repo).await?;
     if !current.principal.can_write(repo.id) {
         return Err(Error::Permission);
@@ -783,7 +881,7 @@ async fn change(
     receive::publish_file_command(
         Arc::clone(&server),
         principal,
-        (owner, name),
+        (repo.config.owner.clone(), repo.config.name.clone()),
         crab_git::receive_plan::RefUpdate {
             name: frozen.reference.clone(),
             old,

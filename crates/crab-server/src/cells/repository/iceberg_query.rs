@@ -31,7 +31,7 @@ pub(crate) struct Attempt {
 pub(crate) struct Job {
     #[serde(default)]
     pub background: bool,
-    // A retry must read the same reducer encoding as the original assignment.
+    // Paged slots hold sorted runs for one stage or disjoint reducers for two.
     #[serde(default)]
     pub paged: bool,
     pub actor: Identity,
@@ -49,6 +49,10 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    pub(crate) fn ordered(&self) -> bool {
+        self.paged && self.exchange.is_none()
+    }
+
     pub(crate) fn part_limit(&self) -> usize {
         // Preserve the 1 MiB raw stage read budget at every width.
         MAX_PART.min((1 << 20) / self.partitions)
@@ -343,7 +347,7 @@ impl Ledger {
             }
             Action::Start(job)
                 if self.work.is_none()
-                    && (!job.paged || job.background && job.exchange.is_some())
+                    && (!job.paged || job.background)
                     && (2..=MAX_SLOTS).contains(&job.partitions)
                     && (job.pages.is_empty()
                         || (job.pages.len() == job.partitions
@@ -418,7 +422,7 @@ impl Ledger {
             || match &spill {
                 Some(Spill::Reduced(chunks)) => {
                     !work.job.paged
-                        || slot < n
+                        || (slot < n && !work.job.ordered())
                         || !buckets.is_empty()
                         || !(1..=REDUCE_CHUNKS).contains(&chunks.len())
                         || chunks

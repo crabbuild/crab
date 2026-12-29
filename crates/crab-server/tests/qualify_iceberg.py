@@ -24,10 +24,11 @@ import requests
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from pyiceberg.catalog import load_catalog
-from pyiceberg.exceptions import CommitFailedException, ServiceUnavailableError
+from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ServiceUnavailableError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
-from iceberg_append import TableAppender
+from iceberg_append import TableAppender, during_handoff
+from iceberg_journal import new_request_id
 
 SERVER, S3 = os.environ["CRAB_ICEBERG_SERVER"], os.environ["CRAB_ICEBERG_S3"]
 PUBLIC_HOST = os.environ.get("CRAB_ICEBERG_PUBLIC_HOST", urlsplit(SERVER).netloc)
@@ -228,12 +229,6 @@ def spark_distributed_scan(spark):
             print("Spark pinned scan", partitions, "tasks", len(executors), "executors", len(rows), "rows", flush=True)
             return
     raise AssertionError("Missing pinned scan stage")
-
-
-def new_request_id():
-    # Qualification uses Python 3.12, before uuid.uuid7 was added.
-    bits = (time.time_ns() // 1_000_000) << 80 | 7 << 76 | 2 << 62
-    return uuid.UUID(int=bits | (uuid.uuid4().int & ((1 << 62) - 1)))
 
 
 def timed_query(response, start, received):
@@ -1649,6 +1644,8 @@ def append_recovery_gate(tables):
     """Distinguish a lost reply from a rolled-back or unpublished write."""
     from unittest.mock import patch
 
+    from pyiceberg.table import Transaction
+
     table = tables.create_table("qualification.recovery", schema=SCHEMA, properties={"commit.retry.num-retries": "0"})
     writer = TableAppender(table)
     commit = tables.commit_table
@@ -1728,7 +1725,257 @@ def append_recovery_gate(tables):
             raise AssertionError("queued batch passed an unresolved append")
         assert send.call_count == 1
     assert_ids(tables.load_table("qualification.recovery"), [1, 2, 4, 6, 7])
-    print("Verified lost replies at head and after another write, rollback, stale parent and unresolved write fence", flush=True)
+
+    def reload():
+        return tables.load_table("qualification.recovery")
+
+    unresolved = TableAppender(reload())
+    with (patch.object(tables, "commit_table", side_effect=requests.Timeout) as send,
+          patch("iceberg_append.time.sleep") as pause):
+        try:
+            unresolved.append(rows(12), reconnect=reload)
+        except CommitStateUnknownException:
+            assert unresolved.pending_id and send.call_count == 1 and pause.call_count == 7
+        else:
+            raise AssertionError("missing receipt was confirmed")
+
+    handoff = reload()
+    coordinated = TableAppender(handoff, server_coordinated=True)
+    forbidden = requests.Response()
+    forbidden.status_code = 403
+    with patch.object(tables._session, "post", return_value=forbidden) as denied:
+        try:
+            coordinated.append(rows(13), reconnect=reload)
+        except requests.HTTPError:
+            assert denied.call_count == 1 and coordinated.pending_id is None
+        else:
+            raise AssertionError("denied append grant was accepted")
+
+    with patch.object(tables._session, "post", side_effect=requests.ConnectionError), patch("iceberg_append.time.sleep"):
+        try:
+            coordinated.append(rows(14), reconnect=lambda: separate)
+        except ValueError:
+            assert coordinated.pending_id is None
+        else:
+            raise AssertionError("handoff accepted a different table")
+
+    post = tables._session.post
+    attempts = 0
+
+    def lose_turn(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise requests.ConnectionError("owner unavailable")
+        return post(*args, **kwargs)
+
+    with patch.object(tables._session, "post", side_effect=lose_turn), patch("iceberg_append.time.sleep"):
+        coordinated.append(rows(10), reconnect=reload)
+    assert attempts >= 2
+    handoff = reload()
+    with (patch.object(tables, "commit_table", side_effect=lose_response) as send,
+          patch.object(handoff, "refresh", side_effect=requests.ConnectionError),
+          patch("iceberg_append.time.sleep")):
+        confirmed = TableAppender(handoff).append(rows(11), reconnect=reload)
+        assert send.call_count == 1
+    assert reload().current_snapshot().snapshot_id == confirmed
+    stage = Transaction.append
+    staged = 0
+
+    def interrupt_upload(transaction, *args, **kwargs):
+        nonlocal staged
+        stage(transaction, *args, **kwargs)
+        staged += 1
+        if staged == 1:
+            raise requests.ConnectionError("lost storage connection before submission")
+
+    with (patch.object(Transaction, "append", interrupt_upload),
+          patch.object(tables, "commit_table", wraps=commit) as send,
+          patch("iceberg_append.time.sleep")):
+        confirmed = coordinated.append(rows(15), reconnect=reload)
+        assert staged == 2 and send.call_count == 1 and coordinated.pending_id is None
+    assert reload().current_snapshot().snapshot_id == confirmed
+
+    with patch.object(Transaction, "append", side_effect=OSError("storage failure")) as upload:
+        try:
+            coordinated.append(rows(16), reconnect=reload)
+        except OSError:
+            assert upload.call_count == 1 and coordinated.pending_id is None
+        else:
+            raise AssertionError("storage failure hidden without a new catalog session")
+
+    # A gateway can survive owner loss at the same address. Recover with
+    # a distinct session, without requiring the endpoint URL to change.
+    ref = tables.properties["warehouse"].removeprefix(WAREHOUSE)
+    obsolete = catalog(ref).load_table("qualification.recovery")
+    moved = TableAppender(obsolete, server_coordinated=True)
+    with (patch.object(obsolete, "transaction", side_effect=OSError("storage connection lost")),
+          patch.object(tables, "commit_table", wraps=commit) as send):
+        confirmed = moved.append(rows(17), reconnect=reload)
+        assert send.call_count == 1 and moved.pending_id is None
+    assert reload().current_snapshot().snapshot_id == confirmed
+    submitted = TableAppender(reload())
+    with patch.object(tables, "commit_table", side_effect=OSError("submission interrupted")) as send:
+        try:
+            submitted.append(rows(18), reconnect=reload)
+        except OSError:
+            assert submitted.pending_id and send.call_count == 1
+        else:
+            raise AssertionError("unconfirmed submission was retried")
+    assert_ids(reload(), [1, 2, 4, 6, 7, 10, 11, 15, 17])
+    print("Verified handoff during grant, upload and commit, lost replies, rollback, stale parent and unresolved write fence", flush=True)
+    with tempfile.TemporaryDirectory() as folder:
+        durable_append_gate(tables, Path(folder) / "producer.sqlite")
+
+
+def durable_append_gate(tables, path):
+    """Lose the client on either side of the signed request, then reopen its journal."""
+    from unittest.mock import patch
+
+    name = "qualification.durable"
+    table = tables.create_table(name, schema=SCHEMA)
+    send = tables._session.post
+
+    def reopen():
+        return TableAppender(tables.load_table(name), journal=path)
+
+    def crash(writer, value, publish):
+        captured = []
+
+        def interrupt(url, **kwargs):
+            captured.append((url, kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+            if publish:
+                send(url, **kwargs).raise_for_status()
+            raise SystemExit("producer stopped")
+
+        with patch.object(tables._session, "post", side_effect=interrupt):
+            try:
+                writer.append(rows(value))
+            except SystemExit:
+                assert writer.pending_id and len(captured) == 1
+            else:
+                raise AssertionError("producer did not stop at submission")
+        return captured[0]
+
+    proposal = crash(TableAppender(table, journal=path), 1, False)
+    restarted = reopen()
+    try:
+        TableAppender(tables.load_table("qualification.recovery"), journal=path)
+    except ValueError:
+        assert restarted.pending_id
+    else:
+        raise AssertionError("journal opened against a different table")
+    now = time.time_ns()
+    with (patch("iceberg_journal.time.time_ns", return_value=now + 30 * 60 * 10**9),
+          patch.object(tables._session, "post", wraps=send) as retry):
+        try:
+            restarted.recover()
+        except RuntimeError as error:
+            assert "replay window" in str(error) and retry.call_count == 0 and restarted.pending_id
+        else:
+            raise AssertionError("expired submission replayed")
+    try:
+        restarted.append(rows(9))
+    except RuntimeError:
+        assert restarted.pending_id
+    else:
+        raise AssertionError("new producer passed an outstanding submission")
+    with patch.object(tables._session, "post", wraps=send) as retry:
+        receipt = restarted.recover()
+        assert retry.call_count == 1
+        args, kwargs = retry.call_args
+        assert (args[0], kwargs["headers"]["Idempotency-Key"], kwargs["data"]) == proposal
+    assert receipt == tables.load_table(name).current_snapshot().snapshot_id
+    assert reopen().recover() is None and reopen().last_confirmed == receipt
+
+    crash(restarted, 2, True)
+    other = tables.load_table(name)
+    second = other.current_snapshot().snapshot_id
+    other.append(rows(3))
+    with patch.object(tables._session, "post", wraps=send) as retry:
+        assert reopen().recover() == second and retry.call_count == 0
+
+    crash(reopen(), 4, False)
+    other.append(rows(5))
+    try:
+        reopen().recover()
+    except CommitFailedException:
+        assert reopen().pending_id is None
+    else:
+        raise AssertionError("stale proposal was acknowledged")
+    assert_ids(tables.load_table(name), [1, 2, 3, 5])
+    # The same live writer must reconnect without refreshing a dead owner,
+    # and must keep the same key through repeated transport failures.
+    requests_sent = []
+
+    def disconnect(url, **kwargs):
+        requests_sent.append((url, kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+        if len(requests_sent) < 3:
+            raise requests.ConnectionError("commit transport unavailable")
+        return send(url, **kwargs)
+
+    first = tables.load_table(name)
+    with (patch.object(first, "refresh", side_effect=AssertionError("used the failed endpoint")),
+          patch.object(tables._session, "post", side_effect=disconnect),
+          patch("iceberg_append.time.sleep")):
+        receipt = TableAppender(first, journal=path).append(rows(6), reconnect=lambda: tables.load_table(name))
+    assert len(requests_sent) == 3 and len(set(requests_sent)) == 1
+    assert receipt == reopen().last_confirmed
+    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6])
+    # An intervening writer forces PyIceberg to rebuild its manifest. A
+    # changed proposal must never reuse the rejected request's key.
+    stale = reopen()
+    tables.load_table(name).append(rows(7))
+    with patch.object(tables._session, "post", wraps=send) as post:
+        committed = stale.append(rows(8))
+    keys = [call.kwargs["headers"]["Idempotency-Key"] for call in post.call_args_list]
+    assert len(keys) == len(set(keys)) == 2
+    assert reopen().last_confirmed == committed
+    stale = reopen()
+    tables.load_table(name).append(rows(9))
+    proposals = []
+
+    def lose_first(url, **kwargs):
+        proposals.append((kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+        if len(proposals) == 1:
+            raise requests.ConnectionError("lost request during handoff")
+        return send(url, **kwargs)
+
+    with (patch.object(tables._session, "post", side_effect=lose_first),
+          patch("iceberg_append.time.sleep")):
+        committed = stale.append(rows(11), reconnect=lambda: tables.load_table(name))
+    assert len(proposals) == 3 and proposals[0] == proposals[1] and proposals[1][0] != proposals[2][0]
+    assert reopen().last_confirmed == committed
+    turns, attempts = [], []
+
+    def recovering(url, **kwargs):
+        if url.endswith("/append-turns"):
+            turns.append(url)
+        else:
+            attempts.append((kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+            if len(attempts) <= 2:
+                busy = requests.Response()
+                busy.status_code = 503
+                busy.headers["Retry-After"] = "1"
+                return busy
+        return send(url, **kwargs)
+
+    coordinated = TableAppender(tables.load_table(name), journal=path, server_coordinated=True)
+    with (patch.object(tables._session, "post", side_effect=recovering),
+          patch("iceberg_journal.time.sleep") as sleep):
+        committed = coordinated.append(rows(12))
+    assert len(turns) == 1 and len(attempts) == 3 and len(set(attempts)) == 1
+    assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
+    crash(reopen(), 10, True)
+    tables.load_table(name).manage_snapshots().rollback_to_snapshot(committed).commit()
+    try:
+        reopen().recover()
+    except CommitStateUnknownException:
+        assert reopen().pending_id
+    else:
+        raise AssertionError("stored response confirmed a rolled-back row")
+    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11, 12])
+    print("Verified producer restart before and after commit, exact replay and durable rejection", flush=True)
 
 
 def writer_gate(tables, *, coordinated=False, independent_catalog=None):
@@ -1810,13 +2057,14 @@ def writer_gate(tables, *, coordinated=False, independent_catalog=None):
 
 def mixed_compaction_gate():
     """Keep independent producers and current and tagged scans active across both owner kills."""
-    from pyiceberg.exceptions import CommitStateUnknownException, ServerError
+    from pyiceberg.exceptions import ServerError
     from pyiceberg.table.snapshots import Operation
 
     original = (SERVER, S3)
     peer = (os.environ["CRAB_ICEBERG_PEER_SERVER"], os.environ["CRAB_ICEBERG_PEER_S3"])
     name = "qualification.compaction"
     tag = "refs/tags/maintenance-before"
+    endurance = os.environ.get("CRAB_ICEBERG_MIXED_ENDURANCE") == "1"
     transient = (OSError, CommitFailedException, CommitStateUnknownException, ServiceUnavailableError, ServerError)
 
     def load(endpoint, ref="maintenance"):
@@ -1824,63 +2072,114 @@ def mixed_compaction_gate():
         tables.properties["s3.request-timeout"] = "60"
         return tables.load_table(name)
 
+    def survivor(endpoint):
+        if Path("mixed-return").exists():
+            return original
+        return peer if Path("mixed-peer").exists() else endpoint
+
     def append(endpoint, value):
+        journal = Path(f"mixed-writer-{value % 2}.sqlite")
         writer = None
+
+        def reconnect():
+            return load(survivor(endpoint))
+
         try:
-            writer = TableAppender(load(endpoint), server_coordinated=True)
-            return writer.append(rows(value)), None
+            writer = TableAppender(during_handoff(reconnect), server_coordinated=True, journal=journal)
+            return writer.append(rows(value), reconnect=reconnect)
         except transient as error:
-            if isinstance(error, requests.HTTPError) and error.response.status_code < 500:
+            if isinstance(error, requests.HTTPError) and (error.response is None or error.response.status_code < 500):
                 raise
-            # A failed response may follow a successful publication. Keep
-            # the ID for final reconciliation and never reuse this row.
-            return None, writer.pending_id if writer else None
+            print(f"Mixed append row={value} error={type(error).__name__}", flush=True)
+            if writer is None or writer.pending_id is None:
+                return None
+            # Reopen the producer's durable slot. An unresolved submission
+            # must fail the run before another row can occupy that slot.
+            return TableAppender(during_handoff(reconnect), journal=journal).recover()
 
     def scan(endpoint):
+        def read():
+            active = survivor(endpoint)
+            try:
+                assert_ids(load(active, tag), range(4))
+                return load(active).scan().to_arrow()["id"].to_pylist()
+            except OSError as error:
+                if type(error) is OSError and active != survivor(endpoint):
+                    raise requests.ConnectionError("scan lost its replica") from error
+                raise
+
         try:
-            assert_ids(load(endpoint, tag), range(4))
-            return load(endpoint).scan().to_arrow()["id"].to_pylist()
-        except transient:
+            return during_handoff(read)
+        except transient as error:
+            if isinstance(error, requests.HTTPError) and (error.response is None or error.response.status_code < 500):
+                raise
+            print(f"Mixed scan error={type(error).__name__}", flush=True)
             return None
 
+    def timed_operation(operation, *args):
+        # Capture completion in the worker. Waiting for the scan in the
+        # coordinator would otherwise inflate the first append measurement.
+        return operation(*args), time.time_ns()
+
     began = time.monotonic()
-    acknowledged, uncertain = {}, {}
+    acknowledged = {}
     seen = set(range(4))
-    completed = [[], [], []]
-    attempts = [0, 0, 0]
+    phases = ("initial", "peer", "return", "rewrite-2", "rewrite-3")
+    if endurance:
+        phases += ("scheduled",)
+    completed = [[] for _ in phases]
+    attempts = [0] * len(phases)
     value = 4
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        while not Path("mixed-finished").exists():
+        while True:
             stage = 2 if Path("mixed-return").exists() else int(Path("mixed-peer").exists())
+            if Path("mixed-round-2").exists():
+                stage = 4 if Path("mixed-round-3").exists() else 3
+            if Path("mixed-finished").exists():
+                # Keep both producers active past the normal ten-minute
+                # scheduling delay, within the harness's 25-minute deadline.
+                if not endurance or time.monotonic() - began >= 23 * 60:
+                    break
+                stage = 5
             endpoint = peer if stage == 1 else original
             started = time.monotonic()
             attempts[stage] += 1
-            read = pool.submit(scan, endpoint)
-            writes = [pool.submit(append, endpoint, value), pool.submit(append, peer if stage == 0 else endpoint, value + 1)]
-            current = read.result()
+            read = pool.submit(timed_operation, scan, endpoint)
+            writes = [
+                pool.submit(timed_operation, append, endpoint, value),
+                pool.submit(timed_operation, append, peer if stage == 0 else endpoint, value + 1),
+            ]
+            current, scanned = read.result()
             if current is not None:
                 assert len(current) == len(set(current))
                 assert seen <= set(current) and acknowledged.keys() <= set(current)
                 seen = set(current)
-            committed = 0
+            committed = []
             for future in writes:
-                receipt, pending = future.result()
+                receipt, finished = future.result()
                 if receipt is not None:
                     acknowledged[value] = receipt
-                    committed += 1
-                elif pending:
-                    uncertain[value] = pending
+                    committed.append(finished)
                 value += 1
-            if current is not None and committed == 2:
+            if current is not None and len(committed) == 2:
                 completed[stage].append((time.monotonic() - started) * 1000)
+                if stage in (1, 2) and len(completed[stage]) == 1:
+                    marker = Path("mixed-" + phases[stage])
+                    killed = marker.stat().st_mtime_ns
+                    elapsed = (time.time_ns() - killed) / 1_000_000
+                    print(f"Mixed {phases[stage]} first complete wave after kill ms={elapsed:.1f} "
+                          f"scan_ms={(scanned - killed) / 1e6:.1f} first_append_ms={(min(committed) - killed) / 1e6:.1f}",
+                          flush=True)
                 if stage == 0:
                     Path("mixed-ready").touch()
+                elif stage in (3, 4) and len(completed[stage]) == 3:
+                    Path(f"mixed-loaded-{stage - 1}").touch()
             time.sleep(3)
 
     # A passing run needs repeated successful reads and writes on each
     # survivor, not just connection attempts during the recovery windows.
     waves = [len(times) for times in completed]
-    for label, total, times in zip(("initial", "peer", "return"), attempts, completed):
+    for label, total, times in zip(phases, attempts, completed):
         print(f"Mixed {label}: {len(times)}/{total} complete waves", flush=True)
         if len(times) >= 2:
             percentiles = statistics.quantiles(times, n=100, method="inclusive")
@@ -1889,22 +2188,23 @@ def mixed_compaction_gate():
     assert waves[0] and min(waves[1:]) >= 3, waves
     table = load(original)
     history = table.snapshots()
-    assert sum(s.summary.operation == Operation.REPLACE for s in history) == 1
+    replacements = sum(s.summary.operation == Operation.REPLACE for s in history)
+    assert replacements == (4 if endurance else 3), replacements
     by_id = {s.snapshot_id: s.summary.get("crab.append-id") for s in history}
     # A duplicated receipt could otherwise mask another writer's unacknowledged
     # publication even when the final row set and snapshot count look right.
     confirmed = {by_id.get(receipt) for receipt in acknowledged.values()}
     assert None not in confirmed and len(confirmed) == len(acknowledged)
     published = {value for value in by_id.values() if value}
-    recovered = {row for row, pending in uncertain.items() if pending in published}
-    assert len(published) == len(acknowledged) + len(recovered)
-    expected = set(range(4)) | acknowledged.keys() | recovered
+    assert published == confirmed
+    expected = set(range(4)) | acknowledged.keys()
     assert seen <= expected
-    assert len(history) == 3 + len(acknowledged) + len(recovered)
+    assert len(history) == 2 + replacements + len(acknowledged)
     assert_ids(table, sorted(expected))
     assert_ids(load(original, tag), range(4))
     print(f"Verified mixed compaction in {time.monotonic() - began:.1f}s, waves={waves}, "
-          f"acknowledged={len(acknowledged)}, recovered={len(recovered)}, rows={len(expected)}", flush=True)
+          f"acknowledged={len(acknowledged)}, failed={value - 4 - len(acknowledged)}, "
+          f"replacements={replacements}, rows={len(expected)}", flush=True)
 
 
 def native_scale(tables):

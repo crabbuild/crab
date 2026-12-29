@@ -107,6 +107,39 @@ pub(super) enum Selection {
     },
 }
 
+fn contains(value: &Value, term: &str) -> bool {
+    match value {
+        Value::String(v) => v.to_lowercase().contains(term),
+        Value::Object(map) => map.values().any(|v| contains(v, term)),
+        Value::Array(list) => list.iter().any(|v| contains(v, term)),
+        _ => false,
+    }
+}
+
+pub(super) fn matches_row(row: &Value, selection: &Selection) -> bool {
+    match selection {
+        Selection::Rows => true,
+        Selection::Search { term, column } => column.as_ref().map_or_else(
+            || contains(row, term),
+            |name| {
+                row.get(name)
+                    .or_else(|| row.pointer(name))
+                    .is_some_and(|v| contains(v, term))
+            },
+        ),
+        Selection::Filter { predicates, .. } => {
+            predicates.iter().all(|Predicate { column, op, value }| {
+                row.get(column)
+                    .or_else(|| row.pointer(column))
+                    .is_some_and(|actual| op.matches(actual, value))
+            })
+        }
+        Selection::Where { condition, .. } => {
+            condition.as_ref().is_none_or(|c| c.eval(row) == Some(true))
+        }
+    }
+}
+
 pub(super) struct Sort {
     pub(super) column: String,
     pub(super) descending: bool,
@@ -463,7 +496,7 @@ impl<'a> PageAdmission<'a> {
         let admission = Phase::Queue
             .measure(Some(self.timing), read_admission::acquire_dataset(server))
             .await
-            .map_err(|_| Problem::Busy)?;
+            .map_err(|_| Problem::Capacity("page"))?;
         *self.active.lock().await = Some(admission);
         Ok(())
     }
@@ -490,11 +523,15 @@ async fn page(
     // Bound the whole request while it moves between the page and
     // projection queues. The page slot can be released during setup.
     let Ok(_request) = server.dataset_requests.try_acquire() else {
-        return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
+        return Ok((
+            [("server-timing", timing.header())],
+            Problem::Capacity("request"),
+        )
+            .into_response());
     };
     let admission = PageAdmission::new(&timing);
-    if admission.acquire(&server).await.is_err() {
-        return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
+    if let Err(error) = admission.acquire(&server).await {
+        return Ok(([("server-timing", timing.header())], error).into_response());
     }
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
@@ -571,9 +608,10 @@ async fn page(
             let admission = admission.active.into_inner().ok_or(index::Error::Invalid)?;
             read_admission::retain(response, admission)
         }
-        Err(error @ (Problem::Busy | Problem::Content(StatusCode::TOO_MANY_REQUESTS))) => {
-            error.into_response()
+        Err(error @ Problem::Content(StatusCode::TOO_MANY_REQUESTS)) => {
+            ([("crab-dataset-busy", "content")], error).into_response()
         }
+        Err(error @ (Problem::Busy | Problem::Capacity(_))) => error.into_response(),
         Err(error) => return Err(error),
     };
     Ok(([("server-timing", timing.header())], response).into_response())

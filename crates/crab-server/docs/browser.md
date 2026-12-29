@@ -500,6 +500,29 @@ before editing existing rules. **Commit updated rules** checks the branch head
 and file version so another writer's changes cannot be overwritten.
 See [required quality checks](checks.md#require-a-crab-tables-quality-check).
 
+### Review repository quality
+
+Open **Quality** in Tables to see scheduled checks across the repository.
+Administrators see all active rules. Other users need compute access and see
+only shared checks. Filter by status or search for a table, column, branch
+or owner. Select a table name to open its configured branch or the commit
+link to inspect the exact revision that was checked. A changed rule
+stays pending until it has a result for the new policy.
+
+**Watch alerts** shows a banner in Tables. Dismiss it to silence the current
+results. A later failed check can notify you again. Watching ends when you
+turn it off, leave Tables or reload. No email or desktop notification is sent.
+
+The dashboard reads one schedule index and up to 64 policy records. It
+opens no table files. While visible, the open dashboard or an active watch
+refreshes once a minute. Closing it with watching off stops polling.
+Catalog and dashboard reads retry transient connection errors and HTTP
+502–504 up to three times. This covers Finder pages, snapshot history,
+comparison revisions, file diffs, scheduled column selection and the
+second table in SQL. Each retry keeps the original request parameters.
+Canceling a search stops retries. SQL execution and edits are never
+resubmitted by this policy.
+
 ### Monitor a table
 
 1. Open **Quality & access** beside the table name. On phones, use the
@@ -607,7 +630,12 @@ A higher weight does not increase concurrency limits.
   a source to trace affected outputs or a result to trace its inputs.
   The graph shows up to ten columns per side. The list below includes
   every match. Columns used to decide which rows, groups or ordering
-  appear are listed separately.
+  appear are listed separately. Select one to inspect its influence even
+  when it has no direct output. **Check impact** scans up to 20 team files
+  at the executed commit when the original bindings are available. It
+  verifies the revision and file identities before displaying matches.
+  Dashboard bindings identify tables. Panel and SQL matches include simple wildcard projections. These hints
+  can miss complex expressions or include comments. No SQL runs during a scan.
 - **Team library** reads SQL and dashboard definitions under `queries/` at
   the displayed commit. On a writable branch, select **New dashboard**,
   name it, choose query tabs and set each to chart or table. **Commit
@@ -648,8 +676,11 @@ Open **Browse datasets** in the repository catalog or visit `/-/datasets`
 to search repositories by name or description. Select **Filters** to combine
 formats, modalities, languages, licenses, tasks and sizes. Choosing French
 and English plus MIT finds either language under the MIT license. Counts
-reflect this page with the other groups applied. Filters stay active across
-pages, including empty ones.
+reflect the other groups applied across the catalog. During indexing or
+on a continuation page, **in checked results** marks partial counts.
+When a page is empty during indexing, the browser checks up to two more
+windows automatically as the index advances. It stops on a match, a read
+failure or a repeated cursor. Choose **Next page** to keep the same filters.
 
 Sort by repository address, relevance or repository metadata update time.
 Switch between grid and list without losing your place. **Save search** keeps
@@ -851,9 +882,16 @@ or an object with a `path` field. Media previews use the file viewer's
 
 Conversation messages and named trace events show up to
 100 entries alongside the original JSON. Writers viewing a branch can edit
-one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
-literal and a new branch name. Crab checks the original commit and blob
-before opening the pull request form.
+top-level scalars in a single inline Git JSON Lines file. Enter a JSON
+literal of the same type or null. Choose **Stage change** to edit more
+fields or use **Next row** to continue on the current page. Review up to
+100 staged changes and remove unwanted ones before leaving the table.
+Staged values stay in memory and are discarded when the table closes.
+
+Enter a new branch name and choose **Commit and review**. Crab checks
+the original commit and blob before writing all changes in one commit
+and opening the pull request form. If the branch has moved, reopen the
+latest revision and review the affected rows again.
 
 After a completed split SQL query, open **Reproduce analysis**. Review the
 executed SQL and choose **Copy analysis link** or **Download analysis record**.
@@ -894,19 +932,37 @@ an apostrophe. Parquet uses JSON for nested and mixed fields. Use JSONL to
 preserve the distinction between absent fields and nulls.
 
 For a larger source-ordered view, clear sorting and choose **Partition by
-source row**. This divides up to 800,000 source rows into at most 16 parts
-of 50,000 rows, including rows excluded by the filter. Up to three workers
+source row**. This divides up to 2,000,000 source rows into ranges of
+50,000 rows, including rows excluded by the filter. A range exceeding
+64 MiB of JSON Lines is halved and retried until it fits or the job
+reaches 64 parts. Up to three workers
 can claim independent ranges. Each part has its own byte, cell, page and
 time budgets. No files appear until every part completes.
 
-Download nonempty parts in numerical order. Each has its own row count,
-BLAKE3 and authorization check. CSV headers and inferred Parquet types may
-vary by part. Choose JSONL when fields are sparse. Revoke the job to stop
+**Download manifest** saves the pinned source, filters, projection and
+nonempty parts with zero-based offsets, source counts and digests.
+Treat it as sensitive if you filtered on private values.
+For JSONL, choose **Save one JSONL file** in browsers with a file save
+picker. Keep the panel open. The browser streams nonempty parts in order
+and checks byte and row counts before closing the file. Canceling or losing
+access discards the write. A newly created empty file may remain.
+For individual downloads, save nonempty parts in numerical order.
+Each has its own row count,
+BLAKE3 and authorization check. CSV headers and Parquet types are fixed
+when you queue the job. Absent values become empty CSV cells or Parquet nulls.
+Sharded Parquet exports use the declared types. Mixed or nested fields and
+numbers with ambiguous types use JSON logical values. For older or incomplete
+profiles without an export schema, prepare a new split or use JSONL.
+Choose JSONL if the selection and schema exceed
+the 4 KiB job plan limit. Revoke the job to stop
 access to all its parts.
 
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
 and all fields regardless of projection, filtering or sort.
+
+The repository keeps up to four active or retained exports. Its history
+holds up to 12 entries, evicting removed jobs first.
 
 The requesting admin can download, inspect download authorization counts and revoke the
 export. Access ends after 24 hours. Revocation cannot recall downloaded copies.
@@ -1059,13 +1115,87 @@ Matplotlib figures, Markdown with Mermaid diagrams, and inline Vega charts.
 For explicit rich output, pass a MIME bundle such as
 `display({"text/markdown": "## Results"}, raw=True)`.
 
+### Browse a pinned Lance table
+
+Choose a [native Lance split](repository-apis.md#native-lance-splits) in
+Data Studio. The LanceDB panel shows the table directory and exact version.
+Choose **Connect in Python** for a
+[read-only catalog example](repository-apis.md#read-only-lance-rest-catalog)
+bound to this commit, configuration and split.
+
+1. Open a row and select **Find similar**, or select a vector preview in the
+   table. The bars show signed components scaled within that row. Longer
+   vectors show the strongest component per group.
+2. Select **Find nearest rows**. Writers can first prepare an
+   [exact search index](repository-apis.md#exact-vector-search) from existing
+   embeddings. Results show the distance measure and rank. Lower distances
+   rank first.
+3. Open a match and copy its row link to share that exact snapshot.
+
+Use **Server SQL** for bounded queries or **Profile** for a full summary
+of a small split. Parquet download and Python import actions require a
+Parquet source or a prepared conversion.
+
+### Compare retrieval before merging
+
+1. Open **Dataset changes** on a same-repository pull request. Choose a
+   Lance split present on both sides and expand **Compare retrieval**.
+   In Data Studio, open **Lineage, quality and releases** and choose a
+   comparison revision. Without a comparison, use **Search native vector index**.
+2. Enter the indexed vector column, a record key and the number of results.
+   Enter a one-based row number or choose **Paste a vector**. Row mode
+   reads the base row once and uses that vector on both commits. The query
+   row may itself be a match.
+3. Optionally enter a key in **Required result**. Select **Compare rankings**.
+   Inspect the index coverage and records entering or leaving the top results.
+   Select a rank to open that record at its exact Git revision.
+
+Use an [eligible IVF_FLAT index](repository-apis.md#native-indexed-vector-retrieval)
+on each side and embeddings from the same model. A record can leave the
+results without being deleted. A missing required result is a review warning.
+It does not block merge or create a persistent check.
+
+### Review a LanceDB update
+
+Open a writable branch and select an [eligible Lance split](repository-apis.md#publish-one-lancedb-transaction).
+The native editor needs no Python, checkout or Git token.
+
+1. Choose **Edit rows**. Use **Append row** for a new record or enter a
+   one-based row number and choose **Update row** or **Delete row**.
+   You can also start from **Edit row** or **Delete row** in the row inspector.
+2. Enter plain text, numbers, booleans or JSON arrays for list and vector
+   columns. Select **NULL** for a missing value in a nullable field.
+   Queue up to 100 changes. Each existing row can appear once. Use **Remove**
+   to undo a queued change. Closing the dialog retains queued changes while
+   you stay on this snapshot. Leaving or reloading can discard them.
+3. Choose **Preview changes**. Check the branch, Git parent, Lance version
+   and before/after values. Expand a vector to inspect every component.
+   Updates show changed fields only. Appends and deletions show entire rows.
+   The branch has not moved. **Back to draft** lets you revise the batch.
+4. For recovery across reloads, choose **Save private recovery file** before
+   publishing. Keep the file outside Git. Choose **Publish one commit**.
+   Data Studio stages data fragments over 900 KiB in Git LFS. If staging
+   fails, retry the same update. The branch stays unchanged until Crab
+   publishes the file pointers, table files and split version together.
+   Existing indexes remain in place. Updated rows move to the end alongside
+   appended rows.
+5. Check the receipt and use **View parent** or **Open published rows** to
+   inspect the exact commits. If the response is lost, choose **Retry same
+   update**. After a conflict, check the original outcome before replanning.
+
+**Review update** also accepts a saved recovery file or a proposal from the
+[Python writer](repository-apis.md#publish-one-lancedb-transaction). Open
+the original branch snapshot, select the JSON file and verify the target
+and file sizes. File import shows a file summary. Row-level review is
+available when preparing changes in the native editor.
+
 ### Use a dataset in Python
 
 Select a configuration and split in Data Studio. Open **Use with…**, choose
-Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
-or Spark, then select **Copy Python**. For a README configuration on a server
-with a configured Hub URL, the Hugging Face example uses the repository ID,
-configuration, split and full commit hash.
+Hugging Face Datasets, pandas, Polars, PyArrow, LanceDB, NumPy, PyTorch,
+TensorFlow, JAX, or Spark, then select **Copy Python**.
+For a README configuration on a server with a configured Hub URL, the Hugging
+Face example uses the repository ID, configuration, split and full commit hash.
 
 For a version-1 split on a server with a Hub URL, choose **Dataset Viewer API**
 to preview the selected commit with the Python standard library. The example
@@ -1081,9 +1211,20 @@ Hugging Face Datasets, pandas, Polars, PyArrow, and NumPy also offer
 browser sample. Install `datasets` in **Dependencies** before running the
 Hugging Face example.
 
-Data Studio includes the ordered, commit-pinned Parquet URLs for small file
-lists. When the inventory spans multiple pages or its URLs are long, the same
-block discovers the files as it runs. Both use Hugging Face's
+For LanceDB, run the copied block in a fresh external Python 3.10+ environment.
+Allow disk space for the full split. The example reads the pinned inventory,
+streams Arrow batches in file order and creates a local `data` table in
+`crab-lancedb/`. All shards must share one Arrow schema. The example refuses
+an existing directory. Choose a new destination for a retry or another split.
+
+Check the printed row count and `source.json` for the repository, commit,
+configuration and split. If the table has fixed-size float32 vectors, call
+`similar(column, query)` with a listed column and a vector from the same model.
+This scans the local table. The copy remains on disk after access is revoked.
+
+For the other Parquet examples, Data Studio includes the ordered, commit-pinned
+URLs for small file lists. When the inventory spans multiple pages or its URLs
+are long, the same block discovers the files as it runs. Both use Hugging Face's
 `datasets.load_dataset`. For a private dataset, create a read token under
 **Git access** and enter it when prompted.
 

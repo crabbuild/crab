@@ -961,7 +961,7 @@ impl Logical {
         let mut hash = blake3::Hasher::new();
         // Page-bound mappers and reducers also need the bucket protocol
         // version. They do not reconstruct the coordinator's physical plan.
-        hash.update(b"weighted-groups-lz4-v4");
+        hash.update(b"ordered-runs-groups-v5");
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
         for schema in &self.schemas {
@@ -993,8 +993,8 @@ impl Prepared {
             right.scan.join_limit(&left.scan);
         }
         if let [input] = inputs.as_mut_slice()
-            && plan.plans[0].scalar()
-            && plan.plans[0].exchange.is_none()
+            && plan.plans[0].independent()
+            && (!plan.plans[0].ordered || request.background)
             && catalog.server.iceberg.fleet.is_some()
         {
             input
@@ -1191,7 +1191,7 @@ impl Worker {
         self.feed(op, None, maps, Some((catalog, request))).await?;
         if job.paged {
             return self
-                .checkpoint_pages(catalog, request, job.part_limit())
+                .checkpoint_pages(catalog, request, job.part_limit(), &mut [])
                 .await;
         }
         self.control(DONE).await?;

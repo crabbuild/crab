@@ -440,7 +440,12 @@ impl Mutation for Confirm {
         let Some((mut run, connection)) = Get::execute(context, input.id)? else {
             return Ok(Rejected(false));
         };
-        if run.target.oid != input.oid || !policies::complete(&connection.policies, &input.results)
+        if run.target.oid != input.oid
+            || !policies::complete(&connection.policies, &input.results)
+            || !input
+                .results
+                .iter()
+                .all(|result| result.applies_to(&input.oid, run.target.base.as_deref()))
         {
             return Ok(Rejected(false));
         }
@@ -561,13 +566,50 @@ fn save_check(
 pub(super) fn required_result(
     context: &Transaction<'_>,
     connection: &Connection,
-    pull: u64,
+    input: &checks::required::Input,
     oid: &str,
     candidate: bool,
     include_evidence: bool,
 ) -> crate::cells::Result<Option<checks::required::Run>> {
-    let key = check_key(connection.id, connection.credential, pull, oid, candidate);
-    Ok(context
-        .document::<ResultIndex>(&key)?
-        .map(|record| checks::required::Run::from_record(record.check, include_evidence)))
+    let key = check_key(
+        connection.id,
+        connection.credential,
+        input.pull,
+        oid,
+        candidate,
+    );
+    let Some(record) = context.document::<ResultIndex>(&key)? else {
+        return Ok(None);
+    };
+    // A comparison is a property of both revisions. A head-only check index
+    // must not reuse a green verdict after the target or queue prefix moved.
+    if connection.policies.iter().any(|id| id == "retrieval") {
+        let Some(comparison) = &input.comparison else {
+            return Ok(None);
+        };
+        let base = if candidate {
+            comparison
+                .queue
+                .as_ref()
+                .map_or(&comparison.base, |queue| &queue.prefix)
+        } else {
+            &comparison.base
+        };
+        let Some(run) = context.document::<Run>(&run_key(record.dispatch))? else {
+            return Ok(None);
+        };
+        if !run.confirmed
+            || !policies::complete(&connection.policies, &run.results)
+            || !run
+                .results
+                .iter()
+                .all(|item| item.applies_to(oid, Some(base)))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(checks::required::Run::from_record(
+        record.check,
+        include_evidence,
+    )))
 }

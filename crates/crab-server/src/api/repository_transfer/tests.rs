@@ -18,6 +18,10 @@ async fn fixture() -> (Harness, Uuid) {
     crate::tests::server::init_test_tracing();
     let store =
         crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    fixture_with_store(store).await
+}
+
+async fn fixture_with_store(store: crab_storage::Store) -> (Harness, Uuid) {
     let h = Harness::new_with_store_and_prefix(false, false, store, "repository-transfer").await;
     h.initialize_directory().await;
     let id = h.server.repositories.values()[0].id;
@@ -107,6 +111,146 @@ async fn git_remote(h: &Harness, cookie: &str, owner: &str, name: &str) -> url::
     url.set_username("crab").unwrap();
     url.set_password(token["token"].as_str()).unwrap();
     url
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the isolated reader and Python with LanceDB"]
+async fn lance_receipt_recovers_before_transfer_and_old_draft_cannot_follow_the_move() {
+    let (store, disconnect) = crate::git::receive::fault_plan_receipt();
+    let (h, id) = fixture_with_store(store).await;
+    let alice = h.login().await;
+    let bob = member(&h).await;
+    let remote = git_remote(&h, &alice, "team", "private").await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let status = tokio::process::Command::new("python")
+        .args([
+            "-c",
+            "import lancedb; lancedb.connect('.').create_table('data', data=[{'id':1}])",
+        ])
+        .current_dir(path)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let split = json!({"name":"train","format":"lance","path":"data.lance","table_version":"1"});
+    let declaration = json!({"version":3,"configurations":[{"name":"default","splits":[split]}]});
+    std::fs::write(path.join("crab-datasets.json"), declaration.to_string()).unwrap();
+    git::success(
+        path,
+        &[
+            "init",
+            "--initial-branch=survey",
+            "--object-format=sha1",
+            ".",
+        ],
+    )
+    .await;
+    git::success(path, &["add", "."]).await;
+    git::success(path, &["commit", "-m", "Table"]).await;
+    let url = format!("{}/git/team/private.git", h.origin);
+    assert!(
+        git::with_http_token(path, remote.password().unwrap(), &["push", &url, "survey"]).await
+    );
+    let head = git::success(path, &["rev-parse", "HEAD"]).await;
+    let branch = "refs/heads/survey";
+    let preview = |rev: String, version: &str| {
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/datasets/lance/preview",
+            &alice,
+            json!({
+                "branch": branch, "parent":{"rev":rev,"config":"default","split":"train"},
+                "table_version":version,"changes":[{"op":"append","values":"{\"id\":2}"}]
+            }),
+        )
+    };
+    let draft: Value = preview(head.clone(), "1")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let commit = || {
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/datasets/lance/commit",
+            &alice,
+            draft["proposal"].clone(),
+        )
+    };
+    let repo = h.server.repositories.by_id(id).unwrap();
+    repo.push_log.flushed().await;
+    disconnect(true);
+    let first = commit().await;
+    assert!(first.status().is_success() || first.status().is_server_error());
+    let published = repo.ref_oid(branch).await.unwrap().unwrap();
+    assert_ne!(published, head);
+    assert!(commit().await.status().is_server_error());
+    disconnect(false);
+    let receipt: Value = commit()
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(receipt["commit"], published);
+
+    // The new owner can write and the Git parent still matches. Only the
+    // ownership change should invalidate the second, otherwise valid draft.
+    let pending: Value = preview(published.clone(), "2")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (offer, _) = propose(
+        &h,
+        &alice,
+        id,
+        json!({"kind":"account","handle":"bob"}),
+        "moved",
+    )
+    .await;
+    h.write(Method::PUT, &offer, &bob, json!({"decision":"accept"}))
+        .await
+        .error_for_status()
+        .unwrap();
+    let session = h.json("/api/session", &bob).await;
+    let stale = h
+        .http
+        .post(format!(
+            "{}/api/repos/bob/moved/datasets/lance/commit",
+            h.origin
+        ))
+        .header(header::COOKIE, &bob)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-crab-repository-id", id.to_string())
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .json(&pending["proposal"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["error"]["code"],
+        "repository_changed"
+    );
+    let moved = h.server.repositories.by_id(id).unwrap();
+    assert_eq!(moved.ref_oid(branch).await.unwrap().unwrap(), published);
+    for (rev, rows) in [(head, 1), (published, 2)] {
+        let path = format!(
+            "/api/repos/bob/moved/datasets/rows?rev={rev}&config=default&split=train&offset=0&length=10"
+        );
+        assert_eq!(
+            h.json(&path, &bob).await["rows"].as_array().unwrap().len(),
+            rows
+        );
+    }
+    h.close().await;
 }
 
 #[tokio::test]

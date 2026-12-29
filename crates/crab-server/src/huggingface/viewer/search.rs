@@ -29,10 +29,9 @@ pub(super) async fn filter(hub: &Hub, request: &Request) -> Result<Answer, Viewe
     let window = rows::window(&request.query)?;
     let (config, name) = split;
     let server = &hub.server;
-    // Column names and types for the allowlist come from the conversion
-    // footers, so an invalid predicate is rejected before any row read.
-    let conversion = request.snapshot.conversion(server, config, name).await;
-    let schema = rows::ready(hub, request, split, conversion).await?.schema;
+    // Resolve declared names before any row read, including inventory renames.
+    let schema = request.snapshot.filter_schema(server, config, name).await;
+    let schema = rows::ready(hub, request, split, schema).await?;
     let parameters = &request.query.parameters;
     let filter = filter::parse(
         parameters.get("where").map(String::as_str),

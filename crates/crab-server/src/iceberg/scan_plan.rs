@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // Both ends are built from this module. Reject a different wire version
 // before sending SQL, schemas or data to a child.
-pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x03";
+pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x05";
 
 // Only these fixed codes cross the process boundary. DataFusion errors
 // can contain SQL literals, file names and row values.
@@ -89,9 +89,18 @@ pub(crate) struct ScanPlan {
     // in the persisted plan fingerprint so attempts cannot mix encodings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grouped_key: Option<usize>,
+    // Ordered candidates must never be mistaken for concatenable rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_n: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
 }
 
 impl ScanPlan {
+    pub(crate) fn independent(&self) -> bool {
+        self.exchange.is_none() && (self.scalar() || self.top_n.is_some() || self.ordered)
+    }
+
     pub(crate) fn scalar(&self) -> bool {
         self.additive || !self.averages.is_empty()
     }
@@ -99,6 +108,14 @@ impl ScanPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Reduction {
+    Order {
+        limit: usize,
+        integer: bool,
+        asc: bool,
+        nulls_first: bool,
+    },
+    Project,
+    Group,
     Add,
     Min,
     Max,
@@ -129,6 +146,13 @@ pub(crate) enum Comparison {
 }
 
 pub(crate) const MAX_SLOTS: usize = 16;
+
+// Only the server chooses the private working directory. Never accept a
+// path or a table name from a query as a merge input.
+pub(crate) fn run_name(slot: usize) -> String {
+    format!("run-{slot}.arrow")
+}
+
 // Buckets borrow from a single mapper allowance. Width changes the
 // number of streams and never multiplies the mapper's working set.
 pub(crate) const MAP_BYTES: usize = 32 << 20;
@@ -147,6 +171,9 @@ pub(crate) enum Operation {
         stream: bool,
         partitions: usize,
         bucket: usize,
+    },
+    MergeSorted {
+        partitions: usize,
     },
     Merge {
         partitions: usize,

@@ -1,7 +1,9 @@
-import { workflow } from "./quality-workflow";
+import { maxScanRows, useWholeSplit } from "./whole-split";
+import { useServerReview, serverRows } from "./server-review";
+import { capture, workflow } from "./quality-workflow";
 import { useDuplicates, Contract } from "./quality-checks";
 import type { Repository } from "@/lib/api";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { DownloadIcon, GraphIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
@@ -152,6 +154,7 @@ export function QualityReport({
         <Contract current={report} />
         <Disclosure summary="Require a quality check">
           <Workflow
+            repo={repo}
             report={report}
             definition={definition}
             files={files}
@@ -206,11 +209,13 @@ function download(name: string, content: string, type: string) {
 }
 
 function Workflow({
+  repo,
   report,
   definition,
   files,
   blocked,
 }: {
+  repo: Repository;
   report: ReturnType<typeof qualityReport>;
   definition: import("./model").DatasetManifest["definition"];
   files: string[];
@@ -219,7 +224,39 @@ function Workflow({
   const [shrink, setShrink] = useState("0");
   const [cadence, setCadence] = useState("daily");
   const [tolerance, setTolerance] = useState("0");
-  let source;
+  const [active, setActive] = useState(false);
+  const [shift, setShift] = useState("5");
+  const hasClasses = Object.keys(report.class_names).length > 0;
+  const detailed =
+    hasClasses || report.fields.some((f) => f.types.array || f.types.object);
+  const large = report.rows > maxScanRows;
+  const scan = useWholeSplit(repo, report, active && !large);
+  const remote = useServerReview<ReturnType<typeof capture>>(
+    repo,
+    report,
+    [],
+    active && large,
+    undefined,
+    true,
+  );
+  const evidence = useMemo(() => {
+    if (!active) return;
+    if (large) return remote.result;
+    if (!scan.data) return;
+    try {
+      return capture(scan.data, report.class_names);
+    } catch (error) {
+      return {
+        error:
+          error instanceof Error ? error.message : "Cannot capture schema.",
+      };
+    }
+  }, [scan.data, active, report.class_names, large, remote.result]);
+  const scanFailure =
+    remote.error ||
+    scan.error ||
+    (evidence && "error" in evidence ? evidence.error : undefined);
+  let source, failure;
   try {
     source = workflow(
       report,
@@ -228,15 +265,13 @@ function Workflow({
       Number(tolerance),
       definition,
       Number(shrink),
+      evidence && !("error" in evidence)
+        ? { ...evidence, shift: Number(shift) }
+        : undefined,
     );
   } catch (error) {
-    return (
-      <p role="alert">
-        {error instanceof Error
-          ? error.message
-          : "Cannot generate this contract."}
-      </p>
-    );
+    failure =
+      error instanceof Error ? error.message : "Cannot generate this contract.";
   }
   return (
     <div className="grid gap-3 text-sm">
@@ -257,6 +292,59 @@ function Workflow({
           ))}
         </ul>
       </Disclosure>
+      {detailed &&
+        !report.partial &&
+        (report.rows <= serverRows ? (
+          <div className="grid gap-2 rounded-md border p-3">
+            <p>
+              Scan all rows to check nested fields, types and declared class
+              shares. Includes nested field names in the workflow.{" "}
+              {large
+                ? "Crab Server scans up to 250,000 rows, 512 pages and 256 MiB. Only counts and field types return to your browser."
+                : "Up to 100 pages and 16 MiB."}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setActive(!active)}
+              >
+                {active ? "Clear detailed checks" : "Scan for detailed checks"}
+              </Button>
+              {active && hasClasses && (
+                <>
+                  Allowed class share change
+                  <FieldSelect
+                    label="Allowed class share change"
+                    value={shift}
+                    onValueChange={setShift}
+                    options={["0", "1", "5", "10", "25"].map((value) => ({
+                      value,
+                      label: value + " pp",
+                    }))}
+                  />
+                </>
+              )}
+            </div>
+            {active &&
+              (scanFailure ? (
+                <p role="alert">{scanFailure}</p>
+              ) : (
+                <p role="status">
+                  {evidence && !failure
+                    ? "Detailed checks included"
+                    : failure
+                      ? "Detailed checks unavailable"
+                      : "Reading the pinned split…"}
+                </p>
+              ))}
+          </div>
+        ) : (
+          <p>
+            Detailed checks require at most 250,000 rows. Top-level monitoring
+            is still available.
+          </p>
+        ))}
       <div className="flex flex-wrap items-center gap-2">
         Monitor at 05:30 UTC
         <FieldSelect
@@ -288,17 +376,20 @@ function Workflow({
             label: value + "%",
           }))}
         />
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={blocked}
-          onClick={() =>
-            download("dataset-quality.yml", source, "application/yaml")
-          }
-        >
-          <DownloadIcon />
-          Download workflow
-        </Button>
+        {source && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={blocked || (active && (!evidence || !!scanFailure))}
+            onClick={() =>
+              download("dataset-quality.yml", source, "application/yaml")
+            }
+          >
+            <DownloadIcon />
+            Download workflow
+          </Button>
+        )}
+        {failure && <p role="alert">{failure}</p>}
       </div>
       <p className="text-muted-foreground">
         Save in <code>.github/workflows/</code>. Have an operator approve PRs

@@ -38,9 +38,9 @@ use super::{
 // DataFusion consumes one frame at a time. Bound total I/O separately
 // from the resident frame and decompression limits.
 const MAX_READ: u64 = 1 << 30;
-// Only distributed scalar scans can spend the larger streaming allowance.
+// Only independent distributed scans can spend the larger streaming allowance.
 // Neither a local fallback nor the two sides of a join inherit it.
-const SCALAR_READ: u64 = 2 << 30;
+const INDEPENDENT_READ: u64 = 2 << 30;
 const MAX_DELETES: u64 = 1_000_000;
 const MAX_REQUESTS: u64 = 16_384;
 const MAX_EXPANDED: u64 = 64 << 20;
@@ -649,12 +649,46 @@ struct Assignment {
     mask: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     validator: Option<Validator>,
+    // Only a split file carries selected physical row-group ordinals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub(in crate::iceberg) struct Page(Vec<Assignment>);
 
 impl Page {
+    fn assign(&mut self, file: &File, groups: Vec<u32>, remaining: &mut usize) -> bool {
+        let Ok(validator) = file.source.validator() else {
+            return false;
+        };
+        // Peers reopen a shared file. Its footer must belong to the generation
+        // that supplied the group ordinals. Otherwise verify the full plan.
+        if !groups.is_empty() && validator.is_none() {
+            return false;
+        }
+        let mut mask = Vec::new();
+        if !file.deleted.is_empty() {
+            let size = file.deleted.serialized_size().div_ceil(3) * 4;
+            let Some(left) = remaining.checked_sub(size) else {
+                return false;
+            };
+            *remaining = left;
+            if file.deleted.serialize_into(&mut mask).is_err() {
+                return false;
+            }
+        }
+        self.0.push(Assignment {
+            path: file.path.clone(),
+            size: file.source.size,
+            rows: file.rows,
+            mask: STANDARD.encode(mask),
+            validator,
+            groups,
+        });
+        true
+    }
+
     // A peer may queue for the process read budget on every demand.
     // Allow multi-window assignments time to finish before replaying them.
     pub(in crate::iceberg) fn exceeds_read_window(&self) -> bool {
@@ -667,40 +701,39 @@ impl Page {
 
 impl Scan {
     pub(in crate::iceberg) fn pages(&self, slots: &[usize], count: usize) -> Vec<Page> {
-        if self.cursors[0].open.is_some() || slots.len() != self.files.len() {
-            return Vec::new();
-        }
         let mut pages: Vec<_> = (0..count).map(|_| Page::default()).collect();
         let mut remaining = vec![PAGE_BYTES; count];
-        for (file, &slot) in self.files.iter().zip(slots) {
-            let Ok(validator) = file.source.validator() else {
+        let mut files = self.files.iter();
+        let mut slots = slots.iter().copied();
+        if let Some(open) = &self.cursors[0].open {
+            let Some(file) = files.next() else {
                 return Vec::new();
             };
-            // Bound allocation before serializing dense masks. The scheduler
-            // checks the complete JSON frame before committing any digest.
-            let mut mask = Vec::new();
-            if !file.deleted.is_empty() {
-                let size = file.deleted.serialized_size().div_ceil(3) * 4;
-                let Some(left) = remaining[slot].checked_sub(size) else {
+            let mut groups = vec![Vec::new(); count];
+            for group in open.groups.as_slice() {
+                let Some(slot) = slots.next() else {
                     return Vec::new();
                 };
-                remaining[slot] = left;
-                if file.deleted.serialize_into(&mut mask).is_err() {
+                groups[slot].push(group.index);
+            }
+            for (slot, indices) in groups.into_iter().enumerate() {
+                if !indices.is_empty() && !pages[slot].assign(file, indices, &mut remaining[slot]) {
                     return Vec::new();
                 }
             }
-            pages[slot].0.push(Assignment {
-                path: file.path.clone(),
-                size: file.source.size,
-                rows: file.rows,
-                mask: STANDARD.encode(mask),
-                validator,
-            });
+        }
+        if slots.len() != files.len() {
+            return Vec::new();
+        }
+        for (file, slot) in files.zip(slots) {
+            if !pages[slot].assign(file, Vec::new(), &mut remaining[slot]) {
+                return Vec::new();
+            }
         }
         pages
     }
 
-    pub(in crate::iceberg) fn from_page(
+    pub(in crate::iceberg) async fn from_page(
         repository: Uuid,
         layout: &StoreLayout<Store>,
         table: Uuid,
@@ -716,10 +749,10 @@ impl Scan {
             prefetch: plan.prefetch,
             ..Default::default()
         };
-        let limit = if plan.exchange.is_some() {
-            MAX_READ
+        let limit = if plan.independent() {
+            INDEPENDENT_READ
         } else {
-            SCALAR_READ
+            MAX_READ
         };
         scan.budget.scan_limit.store(limit, Ordering::Relaxed);
         for Assignment {
@@ -728,6 +761,7 @@ impl Scan {
             rows,
             mask,
             validator,
+            groups,
         } in page.0
         {
             let object = key(repository, layout, &root, &path)?;
@@ -749,14 +783,37 @@ impl Scan {
                 }
                 bitmap
             };
-            scan.files.push(File {
+            let file = File {
                 path,
                 source: Arc::new(source),
                 rows,
                 deleted,
-            });
+            };
+            if !groups.is_empty() {
+                if !scan.files.is_empty()
+                    || !plan.independent()
+                    || file.source.validator().ok().flatten().is_none()
+                {
+                    return Err(unsupported("Invalid shared file assignment"));
+                }
+                let mut open = file
+                    .open(layout.store(), &scan.projection, &mut Metrics::default())
+                    .await?;
+                let mut expected = groups.into_iter().peekable();
+                open.groups = open
+                    .groups
+                    .filter(|g| expected.next_if_eq(&g.index).is_some())
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                if expected.next().is_some() {
+                    return Err(unsupported("Invalid row group assignment"));
+                }
+                scan.cursors[0].open = Some(open);
+            } else {
+                scan.metrics.files += 1;
+            }
+            scan.files.push(file);
         }
-        scan.metrics.files = scan.files.len();
         Ok(scan)
     }
 
@@ -805,15 +862,23 @@ impl Scan {
         self.max_rows = self.max_rows.max(MAX_SUM_ROWS / rows.max(1));
     }
 
-    // A single selected file can still supply many independent tasks.
-    // Open it once per reader so split placement and reads share a validator.
+    // Inspect at most one dominant file. Keep its open cursor first so the
+    // same footer and generation govern placement, local reads and replay.
     pub(in crate::iceberg) async fn split_groups(
         &mut self,
         store: &Store,
     ) -> Result<(), CatalogError> {
-        if let [file] = self.files.as_slice() {
+        let cost = |file: &File| u128::from(file.source.size) + 8 * u128::from(file.rows);
+        let total = self.files.iter().map(cost).sum::<u128>();
+        if let Some(index) = self
+            .files
+            .iter()
+            .position(|file| cost(file) >= 2 * (total - cost(file)))
+        {
+            self.files[..=index].rotate_right(1);
             self.cursors[0].open = Some(
-                file.open(store, &self.projection, &mut self.metrics)
+                self.files[0]
+                    .open(store, &self.projection, &mut self.metrics)
                     .await?,
             );
         }
@@ -821,21 +886,17 @@ impl Scan {
     }
 
     pub(in crate::iceberg) fn workload(&self) -> Vec<(u64, u64)> {
+        let mut files = self.files.iter();
+        let mut units = Vec::new();
         if let Some(open) = &self.cursors[0].open {
-            return open
-                .groups
-                .as_slice()
-                .iter()
-                .map(|g| {
-                    let bytes = g.columns.iter().map(|r| r.end - r.start).sum();
-                    (bytes, g.rows.end - g.rows.start)
-                })
-                .collect();
+            files.next();
+            units.extend(open.groups.as_slice().iter().map(|g| {
+                let bytes = g.columns.iter().map(|r| r.end - r.start).sum();
+                (bytes, g.rows.end - g.rows.start)
+            }));
         }
-        self.files
-            .iter()
-            .map(|file| (file.source.size, file.rows))
-            .collect()
+        units.extend(files.map(|file| (file.source.size, file.rows)));
+        units
     }
 
     pub(in crate::iceberg) fn row_limit(&self) -> u64 {
@@ -870,34 +931,41 @@ impl Scan {
         index: usize,
         count: usize,
         slots: Vec<usize>,
-        scalar: bool,
+        independent: bool,
     ) {
-        if scalar {
-            self.budget.scan_limit.store(SCALAR_READ, Ordering::Relaxed);
+        if independent {
+            self.budget
+                .scan_limit
+                .store(INDEPENDENT_READ, Ordering::Relaxed);
         }
         self.max_rows /= count as u64;
+        let mut slots = slots.into_iter();
+        let mut files = std::mem::take(&mut self.files).into_iter();
+        self.metrics.files = 0;
         if let Some(open) = &mut self.cursors[0].open {
             open.groups = open
                 .groups
                 .by_ref()
-                .zip(slots)
+                .zip(&mut slots)
                 .filter_map(|(group, slot)| (slot == index).then_some(group))
                 .collect::<Vec<_>>()
                 .into_iter();
-            // Count a shared physical file and its pruned groups only once.
-            if index != 0 {
-                self.metrics.files = 0;
+            // Count shared metadata once. Even an empty assignment consumes
+            // the first cursor before advancing to the whole files.
+            if index == 0 {
+                self.metrics.files = 1;
+            } else {
                 self.metrics.selected_files = 0;
                 self.metrics.groups = 0;
             }
-            return;
+            self.files.extend(files.next());
         }
-        self.files = std::mem::take(&mut self.files)
-            .into_iter()
-            .zip(slots)
-            .filter_map(|(file, slot)| (slot == index).then_some(file))
-            .collect();
-        self.metrics.files = self.files.len();
+        for (file, slot) in files.zip(slots) {
+            if slot == index {
+                self.files.push(file);
+                self.metrics.files += 1;
+            }
+        }
     }
 
     pub(in crate::iceberg) fn metrics(mut self) -> Metrics {

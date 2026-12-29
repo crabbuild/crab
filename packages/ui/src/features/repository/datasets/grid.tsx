@@ -3,10 +3,13 @@ import { FieldSelect } from "@/components/ui/field-select";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
+import type { CellEdit } from "./cell";
+import { Similar } from "./similar";
 import { EditRow, type EditTarget } from "./edit";
 import { DatasetValue, richCell } from "./media";
 import { classNameFor } from "./model";
-import { useRef, useState } from "react";
+import { useContext, useRef, useState } from "react";
+import { RowActions } from "./lance-rows";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -181,8 +184,45 @@ function Distribution({
   );
 }
 
+function VectorPreview({ values }: { values: number[] }) {
+  // Each bucket shows its strongest signed component. Scale within the row
+  // so a large embedding still fits the same cell as a short one.
+  const bins = Array<number>(Math.min(24, values.length)).fill(0);
+  let peak = 0;
+  for (let i = 0; i < values.length; i++) {
+    const j = Math.floor((i * bins.length) / values.length);
+    if (Math.abs(values[i]) > Math.abs(bins[j])) bins[j] = values[i];
+    peak = Math.max(peak, Math.abs(values[i]));
+  }
+  const bars = bins
+    .map((n, i) => `M${i * 4 + 2} 11v${(-n * 10) / (peak || 1)}`)
+    .join(" ");
+  return (
+    <span className="inline-flex max-w-full items-center gap-2 align-middle">
+      <svg
+        aria-hidden="true"
+        className="h-6 w-24 min-w-8 text-info"
+        viewBox="0 0 96 22"
+        preserveAspectRatio="none"
+      >
+        <path d="M0 11H96" stroke="currentColor" opacity=".25" />
+        <path
+          d={bars}
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+        />
+      </svg>
+      <span className="shrink-0 font-mono text-xs text-muted-foreground">
+        {values.length}d
+      </span>
+    </span>
+  );
+}
+
 export function RowsTable({
   grid,
+  searchCsrf,
   edit,
   declared,
   rows,
@@ -198,6 +238,7 @@ export function RowsTable({
 }: {
   grid: ReturnType<typeof useGrid>;
   edit?: EditTarget;
+  searchCsrf?: string;
   declared?: { name: string; type?: string }[];
   rows: DatasetRow[];
   columns: string[];
@@ -210,11 +251,20 @@ export function RowsTable({
   projection?: string;
   sqlSort?: (column: string, descending: boolean) => string;
 }) {
+  const editLance = useContext(RowActions);
   const [selected, setSelected] = useState(initial);
+  const [staged, setStaged] = useState<CellEdit[]>([]);
+  const [similarRow, setSimilarRow] = useState<number>();
   const position = rows.findIndex((r) => r.row_idx === selected);
   const current = rows[position];
   const trigger = useRef<HTMLButtonElement | null>(null);
   const inspector = useRef<HTMLElement>(null);
+  function inspect(button: HTMLButtonElement, row: number, similar = false) {
+    trigger.current = button;
+    setSelected(row);
+    setSimilarRow(similar ? row : undefined);
+    requestAnimationFrame(() => inspector.current?.focus());
+  }
   const close = () => {
     setSelected(undefined);
     trigger.current?.focus();
@@ -380,18 +430,18 @@ export function RowsTable({
             {rows.map(({ row_idx, row }) => (
               <tr
                 key={row_idx}
-                className={row_idx === selected ? "bg-accent" : ""}
+                className={
+                  row_idx === selected
+                    ? "[&>td]:!bg-info/10 [&>th]:!bg-info/10 [&>th]:text-info"
+                    : ""
+                }
               >
                 <th className="data-row-number" scope="row">
                   <Button
                     size="xs"
                     variant="ghost"
                     aria-label={`Inspect row ${(row_idx + 1).toLocaleString()}`}
-                    onClick={(e) => {
-                      trigger.current = e.currentTarget;
-                      setSelected(row_idx);
-                      requestAnimationFrame(() => inspector.current?.focus());
-                    }}
+                    onClick={(e) => inspect(e.currentTarget, row_idx)}
                   >
                     {(row_idx + 1).toLocaleString()} <EyeIcon />
                   </Button>
@@ -399,6 +449,10 @@ export function RowsTable({
                 {grid.indices.map((i, pos) => {
                   const column = columns[i];
                   const value = row[column];
+                  const vector =
+                    Array.isArray(value) &&
+                    value.length > 8 &&
+                    value.every(Number.isFinite);
                   const raw =
                     value !== null && typeof value === "object"
                       ? exactJson(value)
@@ -421,11 +475,27 @@ export function RowsTable({
                             ? "—"
                             : row[column] === null
                               ? "NULL"
-                              : displayCell(raw)
+                              : vector
+                                ? `Vector · ${value.length} values`
+                                : displayCell(raw)
                       }
                     >
                       {name && typeof value === "number" ? (
                         <ClassBadge name={name} id={value} />
+                      ) : vector && searchCsrf !== undefined ? (
+                        <button
+                          type="button"
+                          aria-label={`Find similar to row ${row_idx + 1}`}
+                          title="Find similar rows"
+                          onClick={(e) =>
+                            inspect(e.currentTarget, row_idx, true)
+                          }
+                          className="max-w-full cursor-pointer rounded px-1 align-middle hover:bg-info/10 focus-visible:ring-2"
+                        >
+                          <VectorPreview values={value} />
+                        </button>
+                      ) : vector ? (
+                        <VectorPreview values={value} />
                       ) : (
                         richCell(view, value)
                       )}
@@ -482,11 +552,51 @@ export function RowsTable({
               label="Copy row link"
             />
           </div>
+          {editLance && (
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  editLance({ op: "update", row_idx: current.row_idx })
+                }
+              >
+                Edit row
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  editLance({ op: "delete", row_idx: current.row_idx })
+                }
+              >
+                Delete row
+              </Button>
+            </div>
+          )}
           {edit && (
             <EditRow
-              key={current.row_idx}
+              staged={staged}
+              setStaged={setStaged}
+              classes={profile?.class_names}
               target={edit}
               view={view}
+              current={current}
+            />
+          )}
+          {searchCsrf !== undefined && (
+            <Similar
+              initialOpen={similarRow === current.row_idx}
+              key={JSON.stringify([
+                similarRow,
+                view.repo.id,
+                view.rev,
+                view.config,
+                view.split,
+                current.row_idx,
+              ])}
+              view={view}
+              csrf={searchCsrf}
               current={current}
             />
           )}

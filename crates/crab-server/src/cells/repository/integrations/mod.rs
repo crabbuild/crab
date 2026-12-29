@@ -553,14 +553,7 @@ pub(super) fn required_connections(
                     .contains(&(pipeline.binding, pipeline.revision))
             };
             let run = if eligible {
-                pipelines::required_result(
-                    context,
-                    &row,
-                    input.pull,
-                    oid,
-                    candidate,
-                    include_evidence,
-                )?
+                pipelines::required_result(context, &row, input, oid, candidate, include_evidence)?
             } else {
                 None
             };

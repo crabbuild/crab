@@ -13,6 +13,20 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const LANES: usize = 3;
+pub(crate) const MAX_ROWS: usize = 256;
+pub(crate) const RESULT_BYTES: usize = 64 * 1024;
+pub(crate) type Row = Vec<Option<String>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Batch {
+    // Existing scalar checkpoints persist a flat array. An object keeps
+    // an empty grouped result distinct from a scalar with no columns.
+    Scalar(Row),
+    Multiple { rows: Vec<Row> },
+}
+
+const LIMIT_MESSAGE: &str = "Background result exceeds 256 rows or 64 KiB. Narrow the query.";
 const HISTORY: usize = 8;
 const LEASE_MS: i64 = 180_000;
 
@@ -37,6 +51,8 @@ pub(crate) struct Position {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Task {
     pub plan: Plan,
+    #[serde(default)]
+    pub stripe_small_splits: bool,
     pub lane: usize,
     pub start: Position,
 }
@@ -53,8 +69,12 @@ struct Lane {
 struct Job {
     id: Uuid,
     plan: Plan,
+    // Persist assignment with the cursor. Switching an in-flight shard
+    // scan to row groups would double-count previously reduced groups.
+    #[serde(default)]
+    stripe_small_splits: bool,
     lanes: [Lane; LANES],
-    values: Vec<Option<String>>,
+    values: Batch,
     checkpoints: u64,
     error: Option<String>,
 }
@@ -63,8 +83,12 @@ struct Job {
 pub(crate) struct View {
     pub id: Uuid,
     pub commit: String,
+    pub config: String,
+    pub split: String,
     pub source_rows: u64,
     pub checkpoints: u64,
+    pub completed_lanes: usize,
+    pub total_lanes: usize,
     pub state: String,
     pub rows: Option<Vec<std::collections::BTreeMap<String, Option<String>>>>,
     pub error: Option<String>,
@@ -79,7 +103,10 @@ pub(crate) enum Action {
     Complete {
         lease: Uuid,
         next: Option<Position>,
-        values: Vec<Option<String>>,
+        values: Batch,
+    },
+    TooLarge {
+        lease: Uuid,
     },
     Fail {
         lease: Uuid,
@@ -110,6 +137,112 @@ fn prefix(scope: Scope) -> String {
     )
 }
 
+// Budget repeated aliases as well as values. The status response
+// materializes names for every row even though the Cell stores them once.
+pub(crate) fn result_bytes(ops: &[(String, Reduction)], rows: &[Row]) -> Result<usize> {
+    let names: Vec<_> = ops.iter().map(|(name, _)| name).collect();
+    Ok(serde_json::to_vec(rows)?.len() + rows.len() * serde_json::to_vec(&names)?.len())
+}
+
+fn compare(ops: &[(String, Reduction)], left: &Row, right: &Row) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for ((_, op), (a, b)) in ops.iter().zip(left.iter().zip(right)) {
+        let Reduction::Order {
+            integer,
+            asc,
+            nulls_first,
+            ..
+        } = *op
+        else {
+            break;
+        };
+        let order = match (a, b) {
+            (Some(a), Some(b)) => {
+                let cmp = if integer {
+                    a.parse::<i64>().ok().cmp(&b.parse::<i64>().ok())
+                } else {
+                    a.cmp(b)
+                };
+                if asc { cmp } else { cmp.reverse() }
+            }
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) if nulls_first => Ordering::Less,
+            (Some(_), None) if !nulls_first => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    left.cmp(right)
+}
+
+fn merge(ops: &[(String, Reduction)], rows: &mut Vec<Row>, incoming: Vec<Row>) -> Result<()> {
+    if incoming.iter().any(|row| row.len() != ops.len()) {
+        return Err(Error::Invalid("Invalid SQL row"));
+    }
+    if let Some((_, Reduction::Order { limit, .. })) = ops.first() {
+        // Every omitted row already has at least N predecessors in its
+        // slice. Only the N best candidates survive each checkpoint.
+        for (i, (_, op)) in ops.iter().enumerate() {
+            if matches!(op, Reduction::Order { integer: true, .. })
+                && incoming
+                    .iter()
+                    .any(|row| row[i].as_ref().is_some_and(|n| n.parse::<i64>().is_err()))
+            {
+                return Err(Error::Invalid("Invalid integer order key"));
+            }
+        }
+        rows.extend(incoming);
+        rows.sort_by(|left, right| compare(ops, left, right));
+        rows.truncate(*limit);
+        return Ok(());
+    }
+    let key = ops
+        .iter()
+        .position(|(_, op)| *op == Reduction::Group)
+        .ok_or(Error::Invalid("Missing group key"))?;
+    for row in incoming {
+        match rows.binary_search_by(|old| old[key].cmp(&row[key])) {
+            Ok(i) => fold(ops, &mut rows[i], row)?,
+            Err(i) => rows.insert(i, row),
+        }
+    }
+    Ok(())
+}
+
+fn fold(ops: &[(String, Reduction)], totals: &mut Row, values: Row) -> Result<()> {
+    if values.len() != ops.len() || totals.len() != ops.len() {
+        return Err(Error::Invalid("Invalid SQL checkpoint"));
+    }
+    for ((total, value), (_, op)) in totals.iter_mut().zip(values).zip(ops) {
+        if *op == Reduction::Group {
+            continue;
+        }
+        let parse = |text: &str| {
+            text.parse::<i128>()
+                .map_err(|_| Error::Invalid("Invalid integer aggregate"))
+        };
+        let Some(value) = value else { continue };
+        let n = parse(&value)?;
+        let merged = match total.as_deref().map(parse).transpose()? {
+            None => n,
+            Some(old) => match op {
+                Reduction::Group | Reduction::Order { .. } | Reduction::Project => {
+                    return Err(Error::Invalid("Invalid aggregate"));
+                }
+                Reduction::Add => old
+                    .checked_add(n)
+                    .ok_or(Error::Invalid("Aggregate overflow"))?,
+                Reduction::Min => old.min(n),
+                Reduction::Max => old.max(n),
+            },
+        };
+        *total = Some(merged.to_string());
+    }
+    Ok(())
+}
+
 impl Job {
     fn active(&self) -> bool {
         self.error.is_none() && self.lanes.iter().any(|l| !l.done)
@@ -133,20 +266,30 @@ impl Job {
             None => "complete",
         };
         let rows = (state == "complete").then(|| {
-            vec![
-                self.plan
-                    .reductions
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .zip(self.values)
-                    .collect(),
-            ]
+            let rows = match self.values {
+                Batch::Scalar(row) => vec![row],
+                Batch::Multiple { rows } => rows,
+            };
+            rows.into_iter()
+                .map(|row| {
+                    self.plan
+                        .reductions
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .zip(row)
+                        .collect()
+                })
+                .collect()
         });
         View {
             id: self.id,
             commit: self.plan.target.split.commit,
+            config: self.plan.target.split.config,
+            split: self.plan.target.split.split,
             source_rows: self.plan.rows,
             checkpoints: self.checkpoints,
+            completed_lanes: self.lanes.iter().filter(|l| l.done).count(),
+            total_lanes: LANES,
             state: state.into(),
             rows,
             error: self.error,
@@ -175,6 +318,7 @@ impl Job {
                 ));
                 return Ok(Outcome::Claimed(Box::new(Task {
                     plan: self.plan.clone(),
+                    stripe_small_splits: self.stripe_small_splits,
                     lane: index,
                     start: lane.start,
                 })));
@@ -183,7 +327,9 @@ impl Job {
                 self.error = Some("cancelled".into());
                 return Ok(Outcome::Accepted);
             }
-            Action::Fail { lease } | Action::Complete { lease, .. } => lease,
+            Action::TooLarge { lease }
+            | Action::Fail { lease }
+            | Action::Complete { lease, .. } => lease,
             _ => return Ok(Outcome::Stale),
         };
         let Some(lane) = self
@@ -194,38 +340,31 @@ impl Job {
             return Ok(Outcome::Stale);
         };
         lane.lease = None;
+        if matches!(action, Action::TooLarge { .. }) {
+            self.error = Some(LIMIT_MESSAGE.into());
+            return Ok(Outcome::Accepted);
+        }
         let Action::Complete { next, values, .. } = action else {
             if lane.attempts >= 3 {
                 self.error = Some("partition failed or access changed".into())
             }
             return Ok(Outcome::Accepted);
         };
-        if values.len() != self.values.len() || next.is_some_and(|pos| pos <= lane.start) {
+        if next.is_some_and(|pos| pos <= lane.start) {
             return Err(Error::Invalid("Invalid SQL checkpoint"));
         }
-        for ((total, value), (_, op)) in self
-            .values
-            .iter_mut()
-            .zip(values)
-            .zip(&self.plan.reductions)
-        {
-            let parse = |text: &str| {
-                text.parse::<i128>()
-                    .map_err(|_| Error::Invalid("Invalid integer aggregate"))
-            };
-            let Some(value) = value else { continue };
-            let n = parse(&value)?;
-            let merged = match total.as_deref().map(parse).transpose()? {
-                None => n,
-                Some(old) => match op {
-                    Reduction::Add => old
-                        .checked_add(n)
-                        .ok_or(Error::Invalid("Aggregate overflow"))?,
-                    Reduction::Min => old.min(n),
-                    Reduction::Max => old.max(n),
-                },
-            };
-            *total = Some(merged.to_string());
+        let ops = &self.plan.reductions;
+        match (&mut self.values, values) {
+            (Batch::Scalar(total), Batch::Scalar(row)) => fold(ops, total, row)?,
+            (Batch::Multiple { rows }, Batch::Multiple { rows: incoming }) => {
+                merge(ops, rows, incoming)?;
+                if rows.len() > MAX_ROWS || result_bytes(ops, rows)? > RESULT_BYTES {
+                    rows.clear();
+                    self.error = Some(LIMIT_MESSAGE.into());
+                    return Ok(Outcome::Accepted);
+                }
+            }
+            _ => return Err(Error::Invalid("Invalid SQL batch")),
         }
         if let Some(next) = next {
             lane.start = next
@@ -250,6 +389,46 @@ pub(super) fn pending(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Work>
             export: None,
         }),
     )
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Saved {
+    id: Uuid,
+    query: String,
+}
+
+pub(crate) struct History;
+
+impl Read for History {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 538;
+    type Input = (Target, Identity);
+    type Output = Vec<Saved>;
+
+    fn execute(cx: &mut Transaction<'_>, (target, actor): Self::Input) -> Result<Self::Output> {
+        target.scope.validate(cx)?;
+        let key = prefix(target.scope);
+        let ids = cx
+            .document::<Vec<Uuid>>(&format!("{key}/history"))?
+            .unwrap_or_default();
+        let mut results = Vec::new();
+        for path in
+            std::iter::once(key.clone()).chain(ids.iter().rev().map(|id| format!("{key}/{id}")))
+        {
+            if let Some(job) = cx.document::<Job>(&path)?
+                && job.owned(&actor)
+                && job.plan.target == target
+                && job.error.is_none()
+                && !job.active()
+            {
+                results.push(Saved {
+                    id: job.id,
+                    query: job.plan.sql,
+                });
+            }
+        }
+        Ok(results)
+    }
 }
 
 pub(crate) struct Inspect;
@@ -321,8 +500,17 @@ impl Mutation for Change {
             (
                 Job {
                     id,
-                    values: vec![None; plan.reductions.len()],
+                    values: if plan
+                        .reductions
+                        .iter()
+                        .any(|(_, op)| matches!(op, Reduction::Group | Reduction::Order { .. }))
+                    {
+                        Batch::Multiple { rows: Vec::new() }
+                    } else {
+                        Batch::Scalar(vec![None; plan.reductions.len()])
+                    },
                     plan,
+                    stripe_small_splits: true,
                     lanes: Default::default(),
                     checkpoints: 0,
                     error: None,

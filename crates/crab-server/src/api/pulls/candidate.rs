@@ -956,9 +956,9 @@ pub(in crate::api) async fn require_check_target(
     repo: &Repository,
     number: u64,
     oid: ObjectId,
-) -> Result<()> {
+) -> Result<ObjectId> {
     match current_candidate(server, repo, number).await? {
-        Some((candidate, _)) if candidate.oid == oid => Ok(()),
+        Some((candidate, _)) if candidate.oid == oid => Ok(candidate.base),
         _ => Err(Error::CommitNotFound),
     }
 }

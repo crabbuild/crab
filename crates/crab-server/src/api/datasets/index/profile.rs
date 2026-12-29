@@ -4,6 +4,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Number, Value};
 
 use super::*;
+use crate::cells::repository::dataset_exports::{Field as ExportField, Schema as ExportSchema};
 
 const MAX_COLUMNS: usize = 256;
 const MAX_NAME_BYTES: usize = 256;
@@ -19,6 +20,7 @@ pub(super) struct Profiles {
 
 #[derive(Default)]
 struct ObservedColumn {
+    source: Option<ExportField>,
     nulls: u64,
     counts: TypeCounts,
     numeric: Option<Extrema>,
@@ -40,6 +42,8 @@ struct TypeCounts {
 
 #[derive(Deserialize, Serialize)]
 struct Profile {
+    #[serde(default)]
+    export_schema: Option<ExportSchema>,
     #[serde(default, skip_serializing_if = "ClassNames::is_empty")]
     class_names: ClassNames,
     rows: u64,
@@ -78,7 +82,13 @@ struct Category {
 }
 
 impl Profiles {
-    pub(super) fn observe(&mut self, name: &str, value: &Value, scalar: Option<&[u8]>) {
+    pub(super) fn observe(
+        &mut self,
+        name: &str,
+        value: &Value,
+        top_level: bool,
+        scalar: Option<&[u8]>,
+    ) {
         let column = if let Some(column) = self.columns.get_mut(name) {
             column
         } else {
@@ -88,6 +98,12 @@ impl Profiles {
             }
             self.columns.entry(name.to_owned()).or_default()
         };
+        // Filter paths and literal field names can both look like /a/b.
+        // Only source fields belong in exports, with their original types.
+        if top_level {
+            let kind = ExportField::of(value);
+            column.source = Some(column.source.map_or(kind, |old| old.merge(kind)));
+        }
         match value {
             Value::Null => column.nulls += 1,
             Value::Bool(_) => column.counts.boolean += 1,
@@ -129,10 +145,14 @@ impl Profiles {
             "SELECT count(*) FROM scalar
              WHERE column_name = ?1 AND kind = 2 AND value >= ?2 AND value < ?3",
         )?;
+        let mut export_schema = ExportSchema::new();
         let mut columns = Vec::with_capacity(self.columns.len());
         for (name, observed) in self.columns {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
+            }
+            if let Some(kind) = observed.source {
+                export_schema.insert(name.clone(), kind);
             }
             let types = observed.counts;
             let present = observed.nulls
@@ -174,6 +194,7 @@ impl Profiles {
             });
         }
         let profile = Profile {
+            export_schema: (!self.truncated).then_some(export_schema),
             class_names,
             rows,
             truncated: self.truncated,
@@ -254,6 +275,66 @@ async fn load(
     Ok(profile)
 }
 
+pub(in crate::api::datasets) async fn export_schema(
+    server: &Server,
+    repo: &Repository,
+    key: &Key,
+    receipt: &Receipt,
+    columns: Option<&str>,
+) -> Result<ExportSchema, Problem> {
+    match receipt {
+        Receipt::Sharded { root, .. } => {
+            sharded::export_schema(&server.dataset_indexes.sharded, repo, root, columns).await
+        }
+        _ if columns.is_some() => Err(Problem::Capability),
+        Receipt::Ready { profile, rows, .. } => {
+            let profile = load(repo, key, profile, *rows).await?;
+            profile.export_schema.ok_or_else(||input("This profile has no complete export schema. Prepare the split again or choose JSONL."))
+        }
+        Receipt::Columnar { root, rows, .. } => {
+            let stats = columnar::load(server, repo, root).await?.stats;
+            if stats.rows != *rows {
+                return Err(Error::Invalid.into());
+            }
+            Ok(stats.export_schema())
+        }
+        Receipt::Failed { message } => Err(Problem::Conversion(message.clone())),
+        Receipt::Search { .. } => Err(Problem::Capability),
+    }
+}
+
+pub(in crate::api::datasets) async fn monitor_classes(
+    server: &Server,
+    repo: &Repository,
+    key: &Key,
+    receipt: &Receipt,
+) -> Result<BTreeMap<String, Vec<u64>>, Problem> {
+    let names = match receipt {
+        Receipt::Ready { profile, rows, .. } => {
+            let profile = load(repo, key, profile, *rows).await?;
+            if profile.truncated {
+                return Err(input("Detailed checks need a complete profile"));
+            }
+            profile.class_names
+        }
+        Receipt::Columnar { root, rows, .. } => {
+            let summary = columnar::load(server, repo, root).await?.stats;
+            if summary.rows != *rows {
+                return Err(Error::Invalid.into());
+            }
+            summary.class_names
+        }
+        _ => return Err(input("Detailed checks require a version 1 split")),
+    };
+    if names.values().map(Vec::len).sum::<usize>() > 4096 {
+        return Err(Problem::Budget);
+    }
+    Ok(names
+        .into_iter()
+        .map(|(name, labels)| (name, vec![0; labels.len()]))
+        .collect())
+}
+
 /// Returns the profile columns of a prepared Split in the Data Studio
 /// `/profile` shape, and whether the profile leaves anything out.
 ///
@@ -290,6 +371,7 @@ pub(in crate::api::datasets) async fn statistics(
             let partial = summary.fields.is_empty() && *rows > 0;
             Ok((summary.profile(), partial))
         }
+        Receipt::Search { .. } => Err(Problem::Capability),
         Receipt::Failed { message } => Err(Problem::Conversion(message.clone())),
     }
 }
@@ -307,7 +389,18 @@ pub(in crate::api::datasets) async fn read(
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let read = async {
-        let key = resolve(&server, &repo, &params, &cancel).await?;
+        let (key, data) = resolve_open(&server, &repo, &params, &cancel).await?;
+        if let Some(table) = data.lance(&key).cloned() {
+            let result = lance::profile(&server, &principal, &repo, &data, &table, &cancel).await;
+            data.operation.finish(Ok(())).await?;
+            let summary = result?;
+            app::membership(&server, &principal, &repo).await?;
+            return Ok(no_store(Json(json!({
+                "state":"ready","commit":key.commit.to_string(),"config":key.config,"split":key.split,
+                "rows":summary.rows,"truncated":false,"lance":table,"columns":summary.profile(),
+            }))));
+        }
+        data.operation.finish(Ok(())).await?;
         let state = observe(&server, &repo, &key).await?;
         app::membership(&server, &principal, &repo).await?;
         let (artifact, rows) = match state {

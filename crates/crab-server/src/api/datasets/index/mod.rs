@@ -49,7 +49,7 @@ mod stats;
 mod worker;
 pub(super) use stats::Stats;
 const MAX_COLUMN_COUNT: usize = 128;
-pub(super) use profile::{read as read_profile, statistics};
+pub(super) use profile::{export_schema, monitor_classes, read as read_profile, statistics};
 pub(super) use worker::PreparationLease;
 #[cfg(test)]
 pub(crate) use worker::prepare_due;
@@ -204,6 +204,7 @@ impl Key {
         dataset_jobs::Target {
             scope: self.scope,
             split: dataset_jobs::Split {
+                search: None,
                 commit: self.commit.to_string(),
                 config: self.config.clone(),
                 split: self.split.clone(),
@@ -221,6 +222,7 @@ impl Artifact {
 pub(crate) struct IndexService {
     pub(super) distributed: bool,
     pub(crate) compute: Arc<tokio::sync::Semaphore>,
+    pub(super) lance_workers: lance::worker::Workers,
     worker: uuid::Uuid,
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
@@ -234,6 +236,7 @@ impl IndexService {
         Self {
             distributed,
             compute: Arc::new(tokio::sync::Semaphore::new(slots)),
+            lance_workers: lance::worker::Workers::new(),
             worker: uuid::Uuid::now_v7(),
             wake: Notify::new(),
             cache: Default::default(),
@@ -452,7 +455,12 @@ pub(super) async fn resolve(
     cancel: &CancellationToken,
 ) -> Result<Key, Problem> {
     let (key, data) = resolve_open(server, repo, params, cancel).await?;
+    let native = data.lance(&key).is_some();
     data.operation.finish(Ok(())).await?;
+    // Receipt-based jobs and converted downloads do not own a native Lance split.
+    if native {
+        return Err(Problem::Capability);
+    }
     Ok(key)
 }
 
@@ -538,7 +546,19 @@ pub(super) async fn status(
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
-    let key = resolve(&server, &repo, &params, &cancel).await?;
+    let (key, data) = resolve_open(&server, &repo, &params, &cancel).await?;
+    if let Some(table) = data.lance(&key) {
+        let result = tokio::time::timeout(
+            DEADLINE,
+            lance::status(&server, &principal, &repo, &data, table, &cancel),
+        )
+        .await;
+        data.operation.finish(Ok(())).await?;
+        let response = result.map_err(|_| Problem::Timeout)??;
+        app::membership(&server, &principal, &repo).await?;
+        return Ok(read_admission::retain(response, admission));
+    }
+    data.operation.finish(Ok(())).await?;
     let state = observe(&server, &repo, &key).await?;
     app::membership(&server, &principal, &repo).await?;
     let response = match state {
@@ -667,6 +687,9 @@ pub(super) async fn page(
         cancel,
         ..
     } = *reader;
+    if let Some(table) = reader.data.lance(key) {
+        return lance::page(reader, table, selection, query).await;
+    }
     let index_timing = Phase::Index.start(reader.timing);
     let staging = if let Some(staging) = server.dataset_indexes.cached(key).await {
         staging
@@ -777,7 +800,9 @@ pub(super) async fn window(
         (Receipt::Columnar { root, .. }, selection) => {
             columnar::window(reader, root, selection, skip, length).await
         }
-        (Receipt::Sharded { .. } | Receipt::Failed { .. }, _) => Err(Problem::Capability),
+        (Receipt::Search { .. } | Receipt::Sharded { .. } | Receipt::Failed { .. }, _) => {
+            Err(Problem::Capability)
+        }
     }
 }
 
@@ -940,7 +965,10 @@ async fn prepare(
             .find(|split| split.config == key.config && split.split == key.split)
             .ok_or(app::Error::NotFound)?;
         let options = split.options()?;
-        if let Some(declaration) = split.inventory {
+        if let Some(spec) = &lease.target.split.search {
+            let update = search::build(server, repo, &data, &split, spec, lease, cancel).await?;
+            Ok(Prepared::Sharded(update))
+        } else if let Some(declaration) = split.inventory {
             let update = sharded::build(server, repo, &data, declaration, lease, cancel).await?;
             Ok::<_, Problem>(Prepared::Sharded(update))
         } else {
@@ -1025,6 +1053,12 @@ async fn prepare(
         Ok(update) => return Ok(update),
         Err(Problem::Index(Error::Input(message))) => message,
         Err(Problem::Manifest(_)) => "Dataset schema or shard inventory is invalid",
+        Err(Problem::Budget) if lease.target.split.search.is_some() => {
+            "The selected vectors exceed the exact search budget"
+        }
+        Err(Problem::Capability) if lease.target.split.search.is_some() => {
+            "Unsupported vector source or unavailable Lance worker"
+        }
         Err(Problem::Budget) => "A Parquet shard exceeds the dataset preparation limits",
         Err(Problem::Index(Error::Json(_))) => {
             "Invalid JSON. Use an array of objects or one object per line in JSON Lines."

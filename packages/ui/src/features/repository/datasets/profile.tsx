@@ -48,6 +48,7 @@ export type Column = {
 };
 export type Ready = {
   class_names?: Record<string, string[]>;
+  lance?: import("./model").DatasetSplit["lance"];
   state: "ready";
   commit: string;
   config: string;

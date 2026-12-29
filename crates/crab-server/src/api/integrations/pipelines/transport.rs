@@ -301,6 +301,28 @@ async fn confirm(
     if input.sha != run.target.oid {
         return Err(Error::Conflict);
     }
+    if let Some(evidence) = input.results.iter().find_map(|r| r.retrieval.as_ref()) {
+        server.catch_up(&repo).await?;
+        let base = if run.target.base.is_some() {
+            let live = live_head(&server, &repo, run.target.pull)
+                .await?
+                .ok_or(Error::Conflict)?;
+            if live.fork.is_some() || live.head != input.sha {
+                return Err(Error::Conflict);
+            }
+            live.base
+        } else {
+            // Queue promotion can replace the prospective base without changing
+            // the PR head. Verify the actual two-parent candidate at confirmation.
+            let oid = statuses::parse_oid(&input.sha)?;
+            pulls::candidate::require_check_target(&server, &repo, run.target.pull, oid)
+                .await?
+                .to_string()
+        };
+        if evidence.repository != repository || evidence.base != base {
+            return Err(Error::Conflict);
+        }
+    }
     let routed = app::repository_cell(&server, &repo)?;
     let confirmed = app::command_output(
         routed

@@ -948,7 +948,7 @@ async fn iceberg_gate(scenario: Gate) {
             ]))
             .await;
             let mut peer = fixture.start(&fixture.second).await;
-            let marker = |name| fixture.local.path().join(name);
+            let marker = |name: &str| fixture.local.path().join(name);
             let failover = async {
                 tokio::time::timeout(Duration::from_secs(120), async {
                     while !marker("mixed-ready").exists() {
@@ -958,21 +958,25 @@ async fn iceberg_gate(scenario: Gate) {
                 .await
                 .expect("mixed traffic did not start");
                 gate.pause.store(COMPACTION_OUTPUT, Ordering::Release);
-                request(
-                    &fixture.client,
-                    a,
-                    &cookie,
-                    &session,
-                    Method::PUT,
-                    &format!("{REPOSITORY}/tables/maintenance"),
-                )
-                .header("x-crab-repository-id", repository)
-                .json(&json!({"reference":branch, "compact":true}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
+                let configure = async |settings: Value| {
+                    request(
+                        &fixture.client,
+                        a,
+                        &cookie,
+                        &session,
+                        Method::PUT,
+                        &format!("{REPOSITORY}/tables/maintenance"),
+                    )
+                    .header("x-crab-repository-id", repository)
+                    .json(&settings)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                };
+                let compact = json!({"reference":branch, "compact":true});
+                configure(compact.clone()).await;
                 tokio::time::timeout(Duration::from_secs(150), gate.hit.notified())
                     .await
                     .expect("missing compaction output PUT");
@@ -1000,10 +1004,33 @@ async fn iceberg_gate(scenario: Gate) {
                     recovered["compacted_files"].as_u64().unwrap() >= 2,
                     "{recovered}"
                 );
+                // Accumulate new files under concurrent traffic before each
+                // rewrite. Re-enable the schedule to avoid a daily wait.
+                for round in 2..=3 {
+                    std::fs::write(marker(&format!("mixed-round-{round}")), []).unwrap();
+                    tokio::time::timeout(Duration::from_secs(150), async {
+                        while !marker(&format!("mixed-loaded-{round}")).exists() {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    })
+                    .await
+                    .expect("mixed load did not recover");
+                    configure(json!({"compact":false})).await;
+                    configure(compact.clone()).await;
+                    let state =
+                        wait_for_maintenance(&fixture, &cookie, repository, a, round, 150).await;
+                    let rewrite = &state["history"][0];
+                    assert_eq!(rewrite["reference"], branch);
+                    assert!(
+                        rewrite["compacted_files"].as_u64().unwrap() >= 2,
+                        "{rewrite}"
+                    );
+                    eprintln!("Completed mixed compaction round {round}");
+                }
                 std::fs::write(marker("mixed-finished"), []).unwrap();
             };
             let traffic = engine_phase(&fixture, &key, a, &s3_a, &s3_b, "mixed");
-            tokio::time::timeout(Duration::from_secs(900), async {
+            tokio::time::timeout(Duration::from_secs(1500), async {
                 tokio::join!(traffic, failover)
             })
             .await
@@ -1016,19 +1043,28 @@ async fn iceberg_gate(scenario: Gate) {
         // crash B owns the repository and A rejoins as a worker. Gate each
         // owner separately so killing a forwarding client cannot cancel B.
         let (other_gate, other_endpoint, _other_proxy) = storage_gate().await;
-        let first_endpoint = std::mem::replace(&mut fixture.storage_endpoint, other_endpoint);
+        let first_endpoint =
+            std::mem::replace(&mut fixture.storage_endpoint, other_endpoint.clone());
         let mut peer = fixture.start(&fixture.second).await;
         fixture.storage_endpoint = first_endpoint;
-        for (round, coordinator, survivor, gate) in
-            [(0, a, b, &gate), (1, b, a, &other_gate), (2, a, b, &gate)]
-        {
+        for (round, coordinator, survivor, gate) in [
+            (0, a, b, &gate),
+            (1, b, a, &other_gate),
+            (2, a, b, &gate),
+            (3, b, a, &other_gate),
+        ] {
             let grouped = round == 1;
             if round > 0 {
-                owner = if grouped {
-                    fixture.start(&fixture.first).await
-                } else {
-                    fixture.storage_endpoint = gate.upstream.clone();
+                owner = if round == 2 {
+                    // B must still go through its own gate when it takes
+                    // over the final ordered merge.
+                    fixture.storage_endpoint = other_endpoint.clone();
                     fixture.start(&fixture.second).await
+                } else {
+                    if round == 3 {
+                        fixture.storage_endpoint = gate.upstream.clone();
+                    }
+                    fixture.start(&fixture.first).await
                 };
                 std::mem::swap(&mut owner, &mut peer);
             }
@@ -1100,13 +1136,49 @@ async fn iceberg_gate(scenario: Gate) {
                 assert_eq!(reply.headers()["x-crab-commit"], ready);
                 reply.bytes().await.unwrap()
             };
+            if round == 0 {
+                let ordered = build(
+                    coordinator,
+                    Uuid::now_v7(),
+                    "export_rows",
+                    "SELECT id FROM t ORDER BY id DESC LIMIT 3",
+                );
+                let reply = fixture
+                    .client
+                    .execute(ordered)
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                assert_eq!(reply.headers()["x-crab-commit"], ready);
+                let inputs: Value =
+                    serde_json::from_slice(reply.headers()["x-crab-table-inputs"].as_bytes())
+                        .unwrap();
+                assert_eq!(inputs[0]["scan"]["remote_tasks"], 1, "{inputs}");
+                let bytes = reply.bytes().await.unwrap();
+                let mut ids = Vec::new();
+                for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                    let batch = batch.unwrap();
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    ids.extend(column.iter().map(Option::unwrap));
+                }
+                assert_eq!(ids, [300000, 299999, 299998]);
+            }
             let mut large = build(
                 coordinator,
                 Uuid::now_v7(),
                 "export_rows",
-                "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id",
+                if round == 3 {
+                    "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY id DESC"
+                } else {
+                    "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id"
+                },
             );
-            if round == 2 {
+            if round >= 2 {
                 gate.pause.store(DURING_EXPORT, Ordering::Release);
                 large
                     .url_mut()
@@ -1169,9 +1241,13 @@ async fn iceberg_gate(scenario: Gate) {
                             .values(),
                     );
                 }
+                if round == 3 {
+                    assert!(ids.into_iter().eq((0..300_001).rev()));
+                    break;
+                }
                 ids.sort_unstable();
                 assert!(ids.into_iter().eq(0..300_001));
-                break;
+                continue;
             }
             let mut results = Vec::new();
             for mut background in [submit(coordinator, Uuid::now_v7()), large] {

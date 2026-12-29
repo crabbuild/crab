@@ -34,6 +34,21 @@ RUN --mount=type=cache,id=crab-server-registry,target=/usr/local/cargo/registry,
     GIT_SHA="$GIT_SHA" cargo build --release --locked --jobs 1 -p crab-server --features provider-cdn \
     && install -D target/release/crab-server /out/crab-server
 
+# Build the isolated decoder independently of the server dependency graph.
+FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS lance-worker
+
+RUN apt-get update && apt-get install --yes --no-install-recommends protobuf-compiler libprotobuf-dev
+WORKDIR /build/crates/crab-server/lance-reader
+COPY crates/crab-server/lance-reader/ ./
+COPY crates/crab-server/src/sql_worker/ ../src/sql_worker/
+# BuildKit preserves checkout mtimes. A source change can predate a cached
+# artifact, so refresh the binary crate when this layer runs.
+ARG TARGETARCH
+RUN --mount=type=cache,id=crab-server-registry,target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=crab-lance-1.97-${TARGETARCH},target=/build/crates/crab-server/lance-reader/target,sharing=private \
+    touch src/main.rs && cargo build --release --locked --jobs 1 \
+    && install -D target/release/crab-lance-reader /out/crab-lance-reader
+
 FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS proxy-builder
 
 # Pin both the Go standard library and Caddy's upstream x/net security update.
@@ -85,6 +100,7 @@ RUN apt-get update \
     && install -d -o 10001 -g 10001 /etc/crab /var/lib/crab /var/lib/crab/tmp /var/lib/crab/cells /var/lib/crab/server
 
 COPY --from=builder /out/crab-server /usr/local/bin/crab-server
+COPY --from=lance-worker /out/crab-lance-reader /usr/local/bin/crab-lance-reader
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY --chmod=0644 crates/crab-server/deploy/compose.Caddyfile /etc/crab/container.Caddyfile

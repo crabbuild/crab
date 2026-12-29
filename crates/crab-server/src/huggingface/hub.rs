@@ -479,10 +479,10 @@ struct ListKey {
     address: String,
 }
 
-/// A `GET /api/datasets` request. Hub options Crab cannot answer from the
-/// catalog alone, such as `filter`, `expand` and `full`, are ignored so a
-/// listing never reads repository contents.
+/// A Hub listing, optionally narrowed to resolved dataset metadata.
 struct Listing {
+    filters: Vec<String>,
+    metadata: bool,
     search: Vec<String>,
     author: Option<String>,
     gated: bool,
@@ -496,6 +496,8 @@ impl Listing {
     fn parse(query: &str) -> Result<Self, HubError> {
         let invalid = |message: &str| HubError::bad_request(message);
         let mut listing = Self {
+            filters: Vec::new(),
+            metadata: false,
             search: Vec::new(),
             author: None,
             gated: false,
@@ -507,6 +509,33 @@ impl Listing {
         let (mut direction, mut cursor) = (None, None);
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
+                "filter" => {
+                    let Some((group, label)) = value.split_once(':') else {
+                        return Err(invalid(
+                            "Use a qualified dataset filter such as language:fr",
+                        ));
+                    };
+                    if listing.filters.len() >= 16
+                        || value.len() > 128
+                        || label.trim().is_empty()
+                        || value.chars().any(char::is_control)
+                        || !matches!(
+                            group,
+                            "language"
+                                | "task_categories"
+                                | "license"
+                                | "size_categories"
+                                | "modality"
+                                | "format"
+                        )
+                    {
+                        return Err(invalid("Unsupported dataset filter or too many filters"));
+                    }
+                    listing.filters.push(value.into_owned());
+                    listing.metadata = true;
+                }
+                "expand" if matches!(value.as_ref(), "tags" | "sha") => listing.metadata = true,
+                "expand" | "full" => return Err(invalid("Use expand=tags or expand=sha")),
                 "search" | "author"
                     if value.chars().count() > 200 || value.contains(char::is_control) =>
                 {
@@ -637,8 +666,8 @@ impl Listing {
     }
 }
 
-/// Lists Readable repositories as Hub datasets, a page at a time. The page
-/// reads only the catalog: one snapshot and current grants, never Git. The
+/// Plain listings include empty upload destinations. Metadata requests
+/// require resolved datasets and use the browser discovery index. The
 /// next page's URL repeats the request with a cursor in a `Link` header,
 /// because `huggingface_hub` follows it without resending parameters.
 pub(super) async fn list_datasets(
@@ -673,8 +702,37 @@ pub(super) async fn list_datasets(
         })
         .collect();
     rows.sort_by(|left, right| listing.order(&left.0, &right.0));
-    let more = rows.len() > listing.limit;
-    rows.truncate(listing.limit);
+    let mut continuation = None;
+    let metadata = if listing.metadata {
+        let candidates = rows.iter().map(|(_, row)| row.repository.clone()).collect();
+        let checked = crate::api::datasets::lookup(&hub.server, &reader, candidates)
+            .await
+            .map_err(|error| HubError::from_response(&error.into_response()))?;
+        if checked.unavailable > 0 {
+            return Err(HubError::unavailable());
+        }
+        // A cold window may contain zero matches. Continue from the last
+        // examined candidate so the stock paginator still reaches later hits.
+        if checked.checked < rows.len() {
+            rows.truncate(checked.checked);
+            continuation = rows.last().map(|(key, _)| listing.encode(key));
+        }
+        rows.retain(|(_, row)| {
+            checked.items.get(&row.repository.id).is_some_and(|item| {
+                listing
+                    .filters
+                    .iter()
+                    .all(|filter| item.tags.contains(filter))
+            })
+        });
+        Some(checked.items)
+    } else {
+        None
+    };
+    if rows.len() > listing.limit {
+        rows.truncate(listing.limit);
+        continuation = rows.last().map(|(key, _)| listing.encode(key));
+    }
     let items = rows
         .iter()
         .map(|(key, visible)| {
@@ -690,6 +748,13 @@ pub(super) async fn list_datasets(
                 "likes": 0,
                 "trendingScore": 0,
             });
+            if let Some(data) = metadata
+                .as_ref()
+                .and_then(|items| items.get(&repository.id))
+            {
+                item["sha"] = json!(data.commit);
+                item["tags"] = json!(data.tags);
+            }
             if let Some(created) = repository
                 .created_at_ms
                 .and_then(|ms| i64::try_from(ms / 1000).ok())
@@ -701,14 +766,14 @@ pub(super) async fn list_datasets(
         })
         .collect();
     let mut response = Json(Value::Array(items)).into_response();
-    if let Some((last, _)) = rows.last().filter(|_| more) {
+    if let Some(cursor) = continuation {
         let mut url = url::Url::parse(&format!("{}{}", hub.base(&headers), uri.path()))
             .map_err(|_| HubError::internal("The next page's address is invalid"))?;
         url.query_pairs_mut()
             .extend_pairs(
                 url::form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "cursor"),
             )
-            .append_pair("cursor", &listing.encode(last));
+            .append_pair("cursor", &cursor);
         if let Ok(value) = HeaderValue::from_str(&format!("<{url}>; rel=\"next\"")) {
             response.headers_mut().insert(header::LINK, value);
         }

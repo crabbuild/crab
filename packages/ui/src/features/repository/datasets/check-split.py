@@ -25,26 +25,69 @@ def selected(items, name, key="name"):
     return matches[0]
 
 
+def class_names(dtype):
+    names = dtype["class_label"]["names"]
+    if isinstance(names, dict):
+        ordered = [None] * len(names)
+        for key, name in names.items():
+            require(type(key) in (int, str) and str(key).isascii()
+                    and str(key).removeprefix("+").isdigit(), "Invalid class ID")
+            index = int(key)
+            require(index < len(names) and ordered[index] is None
+                    and isinstance(name, str), "Invalid class mapping")
+            ordered[index] = name
+        names = ordered
+    require(isinstance(names, list) and all(isinstance(n, str) for n in names),
+            "Invalid class names")
+    return names
+
+
 def labels(features):
-    result = {}
-    for feature in features:
-        dtype = feature.get("dtype")
-        if isinstance(dtype, dict) and "class_label" in dtype:
-            names = dtype["class_label"]["names"]
-            if isinstance(names, dict):
-                ordered = [None] * len(names)
-                for key, name in names.items():
-                    require(type(key) in (int, str) and str(key).isascii()
-                            and str(key).removeprefix("+").isdigit(), "Invalid class ID")
-                    index = int(key)
-                    require(index < len(names) and ordered[index] is None
-                            and isinstance(name, str), "Invalid class mapping")
-                    ordered[index] = name
-                names = ordered
-            require(isinstance(names, list) and all(isinstance(n, str) for n in names),
-                    "Invalid class names")
-            result[feature["name"]] = names
-    return result
+    return {f["name"]: class_names(f["dtype"]) for f in features
+            if isinstance(f.get("dtype"), dict) and "class_label" in f["dtype"]}
+
+
+def encoder(feature):
+    # Mirror the prepared Arrow rows: keep undeclared keys visible to the
+    # schema check, materialize sparse struct fields and resolve label names.
+    if isinstance(feature, str):
+        return lambda v: v
+    if isinstance(feature, list):
+        children = {f["name"]: encoder(f) for f in feature}
+        def struct(value):
+            if value is None:
+                return None
+            require(isinstance(value, dict), "Invalid struct")
+            return {**value, **{k: convert(value.get(k)) for k, convert in children.items()}}
+        return struct
+    if "dtype" in feature or "struct" in feature:
+        return encoder(feature.get("dtype", feature.get("struct")))
+    if "class_label" in feature:
+        names = class_names(feature)
+        ids = {name: i for i, name in enumerate(names)}
+        def label(v):
+            if v is None:
+                return None
+            if isinstance(v, str):
+                v = ids.get(v, ids.get(v.strip(), v.strip()))
+                if isinstance(v, str) and v.isascii() and v.lstrip("+-").isdigit():
+                    v = int(v)
+            require(type(v) is int and -1 <= v < len(names), "Invalid class ID")
+            return v
+        return label
+    item = feature.get("list", feature.get("sequence"))
+    if item is not None:
+        if "sequence" in feature and isinstance(item, list) and not all(
+                "list" in f or "sequence" in f for f in item):
+            return encoder([{"name": f["name"], "list": f} for f in item])
+        convert = encoder(item)
+        def array(v):
+            if v is None:
+                return None
+            require(isinstance(v, list), "Invalid list")
+            return [convert(child) for child in v]
+        return array
+    return lambda v: v
 
 
 def candidate(policy):
@@ -63,7 +106,7 @@ def candidate(policy):
         require(data["version"] == 1, "Unsupported dataset inventory")
         config = selected(data["configurations"], policy["config"])
         require(not config.get("options"), "Unsupported manifest options")
-        return selected(config["splits"], policy["split"])["files"]
+        return selected(config["splits"], policy["split"])["files"], None
 
     from datasets.data_files import DataFilesList, get_data_patterns, sanitize_patterns
     from datasets.packaged_modules import _ALL_ALLOWED_EXTENSIONS
@@ -94,10 +137,11 @@ def candidate(policy):
         local(pattern)
     paths = DataFilesList.from_patterns(patterns, base_path=base,
                                         allowed_extensions=_ALL_ALLOWED_EXTENSIONS)
-    return [str(Path(path).relative_to(Path.cwd())) for path in paths]
+    features = config.get("features", info.get("features"))
+    return [str(Path(path).relative_to(Path.cwd())) for path in paths], features
 
 
-def records(filename, expected):
+def records(filename, expected, encode):
     path = Path(filename)
     require(not path.is_absolute() and ".." not in path.parts and
             path.resolve() == Path.cwd() / path and path.is_file(),
@@ -117,7 +161,7 @@ def records(filename, expected):
     with path.open(encoding="utf8") as lines:
         for line in lines:
             if line.strip():
-                yield json.loads(line, object_pairs_hook=object_fields)
+                yield encode(json.loads(line, object_pairs_hook=object_fields))
 
 
 def normalize(value):
@@ -133,12 +177,33 @@ def normalize(value):
     return value
 
 
+def inspect(value, path, expected, seen, types):
+    if len(path) > 1:
+        kind = "null" if value is None else types.get(type(value))
+        signature = (*path, kind)
+        require(signature in expected, "Unapproved nested field or type")
+        seen.add(signature)
+        if isinstance(value, float):
+            require(math.isfinite(value), "Non-finite nested number")
+    if isinstance(value, list):
+        for item in value:
+            inspect(item, (*path, None), expected, seen, types)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            inspect(item, (*path, key), expected, seen, types)
+
+
 def main():
     policy = json.loads(base64.b64decode(sys.argv[1], validate=True))
     types = {str: "text", bool: "boolean", int: "number", float: "number",
              list: "array", dict: "object"}
-    files = candidate(policy)
+    files, features = candidate(policy)
+    encode = encoder(features or [])
     require(files == policy["files"], "Split membership or order changed. Review and reapprove.")
+    evidence = policy.get("evidence", {})
+    expected_shapes = {tuple(entry) for entry in evidence.get("shapes", [])}
+    shapes = set()
+    counts = {k: [0] * len(v) for k, v in evidence.get("counts", {}).items()}
     fields = policy["fields"]
     seen = set()
     observed = {key: set() for key in fields}
@@ -148,7 +213,7 @@ def main():
     db = sqlite3.connect("")
     db.execute("CREATE TABLE keys (value TEXT PRIMARY KEY) WITHOUT ROWID")
     for path in files:
-        for row in records(path, policy["labels"]):
+        for row in records(path, policy["labels"], encode):
             require(isinstance(row, dict), "Expected JSON object")
             rows += 1
             for name, value in row.items():
@@ -160,6 +225,12 @@ def main():
                         require(math.isfinite(value), "Non-finite value")
                     observed[name].add(types[type(value)])
                     populated[name] += 1
+                    if evidence:
+                        inspect(value, (name,), expected_shapes, shapes, types)
+                    if name in counts:
+                        require(type(value) is int and 0 <= value < len(counts[name]),
+                                "Invalid class ID")
+                        counts[name][value] += 1
             if "unique" in policy:
                 field = policy["unique"]
                 value = row if field is None else row.get(field)
@@ -171,6 +242,14 @@ def main():
     db.close()
     require(rows > 0, "Empty split")
     drift = []
+    if shapes != expected_shapes:
+        drift.append(["nested", "missing field or type"])
+    for name, current in counts.items():
+        for index, count in enumerate(current):
+            before = evidence["counts"][name][index]
+            if 100 * abs(count * policy["rows"] - before * rows) > (
+                    evidence["shift"] * rows * policy["rows"]):
+                drift.append([name, "class share", index])
     if rows * 100 < policy["rows"] * (100 - policy["shrink"]):
         drift.append(["rows", "decrease", rows])
     for name, (expected, missing) in fields.items():

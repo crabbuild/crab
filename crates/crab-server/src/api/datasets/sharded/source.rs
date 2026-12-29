@@ -27,7 +27,7 @@ impl Source {
         data: &Dataset,
         path: &str,
     ) -> Result<Self, Problem> {
-        Self::bounded(data, path, MAX_INLINE).await
+        Self::bounded(data, path, MAX_INLINE, 12).await
     }
 
     // Prepared native splits already passed the Git blob admission limit.
@@ -36,22 +36,34 @@ impl Source {
         data: &Dataset,
         path: &str,
     ) -> Result<Self, Problem> {
-        Self::bounded(data, path, crate::server::MAX_BLOB_BYTES).await
+        Self::bounded(data, path, crate::server::MAX_BLOB_BYTES, 12).await
     }
 
-    async fn bounded(data: &Dataset, path: &str, limit: u64) -> Result<Self, Problem> {
+    pub(in crate::api::datasets) async fn open(
+        data: &Dataset,
+        path: &str,
+    ) -> Result<Self, Problem> {
+        Self::bounded(data, path, MAX_INLINE, 1).await
+    }
+
+    async fn bounded(
+        data: &Dataset,
+        path: &str,
+        limit: u64,
+        minimum: u64,
+    ) -> Result<Self, Problem> {
         let path = dataset_path(path)?;
         let metadata = data.snapshot.blob_metadata(&path, &data.operation).await?;
         let size = metadata
             .logical_size
-            .filter(|size| metadata.kind == EntryKind::Blob && *size >= 12)
-            .ok_or(Error::Input("Parquet shards must be regular files"))?;
+            .filter(|size| metadata.kind == EntryKind::Blob && *size >= minimum)
+            .ok_or(Error::Input("Dataset sources must be regular files"))?;
         match metadata.classification {
             ContentClassification::OrdinaryGit if size <= limit => {}
             ContentClassification::CrabPointer | ContentClassification::LfsPointer => {}
             _ => {
                 return Err(Error::Input(
-                    "Large Parquet shards require native Crab storage or Git LFS",
+                    "Large dataset files require native Crab storage or Git LFS",
                 )
                 .into());
             }
@@ -64,6 +76,14 @@ impl Source {
             ranges: None,
             projected: None,
         })
+    }
+
+    // Preparing the footer already loads a small Git blob or the LFS
+    // pointer. Never hydrate a native Crab object to derive a download tag.
+    pub(super) fn download_hash(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        self.lfs_oid
+            .or_else(|| self.inline.as_ref().map(|blob| Sha256::digest(blob).into()))
     }
 
     pub(in crate::api::datasets) async fn read(

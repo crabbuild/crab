@@ -22,11 +22,12 @@ import {
   InputGroupInput,
 } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
-import { endpoint, request, type Repository } from "@/lib/api";
+import { endpoint, type Repository } from "@/lib/api";
 import type { IcebergBrowserView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { useRequestLifetime } from "@/lib/request-lifetime";
+import { readTableMetadata } from "./table-read";
 
 type Results = { term: string; names: string[]; cursor: string | null };
 
@@ -89,7 +90,7 @@ function Finder({
     try {
       const find = loaded?.term ?? term;
       const cursor = loaded?.cursor ?? undefined;
-      const { data } = await request<IcebergBrowserView>(
+      const { data } = await readTableMetadata<IcebergBrowserView>(
         endpoint(repo, "tables", { rev: commit, find, cursor }),
         controller.signal,
         repo.id,

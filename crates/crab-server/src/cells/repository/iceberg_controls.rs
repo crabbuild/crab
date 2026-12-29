@@ -162,6 +162,30 @@ impl Read for Overview {
     }
 }
 
+pub(crate) struct Monitors;
+
+impl Read for Monitors {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 537;
+    type Input = Scope;
+    type Output = Vec<(Uuid, IcebergControls)>;
+
+    fn execute(cx: &mut Transaction<'_>, scope: Scope) -> Result<Self::Output> {
+        // The calendar indexes at most MAX_ACTIVE tables. Read their policies
+        // in the same transaction without walking Git or opening table files.
+        let calendar = cx.document::<Calendar>(&index(scope))?.unwrap_or_default();
+        let mut monitors = Vec::with_capacity(calendar.len());
+        for id in calendar.into_keys() {
+            let mut view = record(cx, scope, id)?.view;
+            view.audit.clear();
+            view.history.truncate(1);
+            view.history.retain(|check| check.revision == view.revision);
+            monitors.push((id, view));
+        }
+        Ok(monitors)
+    }
+}
+
 pub(crate) struct Inspect;
 
 impl Read for Inspect {

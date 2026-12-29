@@ -373,15 +373,18 @@ impl<'a> Pinned<'a> {
                 .is_some_and(|name| plan.columns.contains(name))
         });
         let scan = match (snapshot, assignment) {
-            (Some(_), Some((page, count))) => scan::Scan::from_page(
-                repository.id,
-                &repository.layout,
-                metadata.table_uuid,
-                &bound.schema,
-                plan,
-                page,
-                count,
-            )?,
+            (Some(_), Some((page, count))) => {
+                scan::Scan::from_page(
+                    repository.id,
+                    &repository.layout,
+                    metadata.table_uuid,
+                    &bound.schema,
+                    plan,
+                    page,
+                    count,
+                )
+                .await?
+            }
             (Some(snapshot), None) => {
                 scan::plan_scan(
                     repository.id,

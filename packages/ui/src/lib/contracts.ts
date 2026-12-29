@@ -113,10 +113,13 @@ export type IcebergMaintenanceResult = { id: string, started_ms: number, finishe
 export type IcebergMaintenanceView = { retention: IcebergRetention | null, compact: boolean, reference: string | null, due_ms: number | null, running_since_ms: number | null, history: Array<IcebergMaintenanceResult>, };
 
 // prettier-ignore
-export type DatasetJobOperation = "prepare";
+export type DatasetJobOperation = "prepare" | "prepare_search";
 
 // prettier-ignore
-export type DatasetJobRequest = { operation: DatasetJobOperation, rev: string, config: string, split: string, request_id: string, };
+export type SearchSpec = { field: string, dimension: number, metric: string, model: string, revision: string, columns: Array<string>, };
+
+// prettier-ignore
+export type DatasetJobRequest = { operation: DatasetJobOperation, search?: SearchSpec, rev: string, config: string, split: string, request_id: string, };
 
 // prettier-ignore
 export type DatasetJobState = "queued" | "running" | "retrying" | "ready" | "failed" | "cancelled";

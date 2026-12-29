@@ -1,24 +1,39 @@
 import { parseExactJson } from "@/lib/exact-json";
-// Replace a single scalar token. Re-serializing the row would round unrelated
-// 64-bit identifiers and change whitespace, escaping and key order.
-export function editCell(
+import { classNameFor } from "./model";
+
+export type CellEdit = {
+  row: number;
+  field: string;
+  expected: unknown;
+  input: string;
+};
+
+export function editCells(
   text: string,
-  row: number,
-  field: string,
-  expected: unknown,
-  input: string,
+  changes: CellEdit[],
+  classes?: Record<string, string[]>,
 ) {
+  if (!changes.length || changes.length > 100)
+    throw new Error("Stage 1 to 100 changes.");
+  // Viewer ordinals ignore blank lines and survive sorting and filtering.
   const lines = text.split("\n");
-  let index = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
-    if (row-- === 0) {
-      index = i;
-      break;
-    }
+  const positions: number[] = [];
+  for (let i = 0; i < lines.length; i++) if (lines[i].trim()) positions.push(i);
+  for (const change of changes) {
+    const index = positions[change.row];
+    if (index === undefined) throw new Error("Row missing from source.");
+    lines[index] = editLine(lines[index], change, classes);
   }
-  if (index < 0) throw new Error("Row missing from source.");
-  const line = lines[index];
+  return lines.join("\n");
+}
+
+// Replace only the scalar token. Serializing the row would round unrelated
+// identifiers and change whitespace, escaping and key order.
+function editLine(
+  line: string,
+  { field, expected, input }: CellEdit,
+  classes?: Record<string, string[]>,
+) {
   const original = parseExactJson(line);
   if (
     !original ||
@@ -35,6 +50,24 @@ export function editCell(
       (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER))
   )
     throw new Error("Enter a JSON string, safe number, boolean or null.");
+  if (
+    value !== null &&
+    expected !== null &&
+    typeof value !== typeof expected &&
+    !(
+      typeof expected === "bigint" &&
+      typeof value === "number" &&
+      Number.isSafeInteger(value)
+    )
+  )
+    throw new Error("Keep the original JSON type or use null.");
+  if (
+    value !== null &&
+    classes &&
+    Object.hasOwn(classes, field) &&
+    classNameFor(classes, field, value) === undefined
+  )
+    throw new Error("Choose a declared class ID or -1 for unlabeled.");
   let depth = 0;
   let start = -1,
     end = -1;
@@ -70,6 +103,5 @@ export function editCell(
   }
   if (start < 0 || value === expected)
     throw new Error("Enter a different value.");
-  lines[index] = line.slice(0, start) + input.trim() + line.slice(end);
-  return lines.join("\n");
+  return line.slice(0, start) + input.trim() + line.slice(end);
 }

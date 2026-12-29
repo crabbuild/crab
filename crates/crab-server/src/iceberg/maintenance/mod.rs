@@ -44,6 +44,10 @@ const MAX_NAMESPACES: usize = 256;
 pub(crate) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
+            "/api/repos/{owner}/{name}/tables/monitors",
+            get(controls::monitors),
+        )
+        .route(
             "/api/repos/{owner}/{name}/tables/controls",
             get(controls::status).put(controls::configure),
         )
