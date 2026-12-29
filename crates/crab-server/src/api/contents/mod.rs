@@ -631,12 +631,43 @@ pub(super) async fn publish_table(
         .into_response()
 }
 
+// The marker is reviewable in Git. Only a committed file-command receipt
+// can activate the matching snapshot in the repository Cell.
+pub(super) async fn publish_snapshot(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<crate::repository::Repository>,
+    entry: &crate::cells::repository::lance::Entry,
+) -> Result<String, Error> {
+    let plan = &entry.plan;
+    let path = format!(".crab/lance/{}/{}.json", plan.table, plan.request_id);
+    let content = json!({"table": plan.table, "intent":entry.digest,
+        "parent":plan.parent, "version":plan.version + 1})
+    .to_string();
+    let input = ChangeInput::Upload(UploadInput {
+        request_id: plan.request_id,
+        message: format!("Publish managed Lance snapshot {}", plan.request_id),
+        branch: plan.branch.clone(),
+        expected_head: plan.parent.clone(),
+        new_branch: None,
+        files: vec![UploadFileInput {
+            path_hex: super::representation::encode_hex(path.as_bytes()),
+            content: Some(content),
+            expected_blob: None,
+            content_base64: None,
+            lfs: None,
+        }],
+    });
+    let (_, Json(result)) = publish(server, principal, repo, input).await?;
+    Ok(result.commit)
+}
+
 async fn publish(
     server: Arc<Server>,
     principal: Principal,
     repo: Arc<crate::repository::Repository>,
     input: ChangeInput,
-) -> Result<impl IntoResponse, Error> {
+) -> Result<(StatusCode, Json<ChangeOutput>), Error> {
     let current = app::membership(&server, &principal, &repo).await?;
     if !current.principal.can_write(repo.id) {
         return Err(Error::Permission);

@@ -177,7 +177,9 @@ async fn main() -> Result<()> {
         };
         limit(Resource::Core, 0)?;
         limit(Resource::Cpu, 15)?;
-        limit(Resource::Fsize, 8 << 20)?;
+        limit(Resource::Nofile, 128)?;
+        // All edits use an in-memory object store and SQL spilling is disabled.
+        limit(Resource::Fsize, 0)?;
         #[cfg(target_os = "linux")]
         limit(Resource::As, 1 << 30)?;
     }
@@ -205,6 +207,12 @@ async fn main() -> Result<()> {
         {
             return Err("expected file and network denials".into());
         }
+    }
+    // The parent must verify the protocol before sending private input.
+    io::stdout().write_all(b"crab-lance/1\n")?;
+    io::stdout().flush()?;
+    if args.peek().is_some_and(|arg| arg == "--probe") {
+        return Ok(());
     }
     if let Some(mode @ ("--seal" | "--unseal")) = args.peek().map(String::as_str) {
         return partition::process(mode == "--seal").await;
@@ -257,8 +265,8 @@ async fn main() -> Result<()> {
             .ok_or("unknown row count")?;
         rows = rows.checked_add(live).ok_or("row count overflow")?;
     }
-    if args.peek().is_some_and(|mode| mode == "--validate") {
-        let result = transaction::validate(&dataset).await?;
+    if let Some(mode @ ("--validate" | "--append")) = args.peek().map(String::as_str) {
+        let result = transaction::validate(&dataset, mode == "--append").await?;
         let mut output = io::stdout().lock();
         writeln!(output, "{}", json!(["files", result.len(), rows]))?;
         output.write_all(&result)?;

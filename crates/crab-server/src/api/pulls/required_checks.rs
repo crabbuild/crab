@@ -163,7 +163,8 @@ pub(super) async fn load(
     }
     // One selected-ref read covers every required workflow. The final
     // publication pass observes both tips under the comparison leases.
-    let comparison = if !rule.required_workflows.is_empty()
+    let comparison = if (!rule.required_workflows.is_empty()
+        || !rule.required_integrations.is_empty())
         && pull.head_repository.is_none()
         && let Some(base) = base
     {

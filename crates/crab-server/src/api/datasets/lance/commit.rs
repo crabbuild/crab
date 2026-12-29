@@ -104,7 +104,8 @@ async fn prepare(
     Query(selector): Query<index::Selector>,
 ) -> Result<Response, Problem> {
     let repo = writer(&server, &principal, &address).await?;
-    let admission = read_admission::acquire_metadata(&server).map_err(|_| Problem::Busy)?;
+    let admission =
+        read_admission::acquire_metadata(&server).map_err(|_| Problem::Capacity("metadata"))?;
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let (key, data) = tokio::time::timeout(
@@ -188,7 +189,7 @@ async fn commit(
     let _permit = server
         .dataset_requests
         .try_acquire()
-        .map_err(|_| Problem::Busy)?;
+        .map_err(|_| Problem::Capacity("request"))?;
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let proposal = tokio::time::timeout(DEADLINE, async {

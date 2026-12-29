@@ -10,6 +10,7 @@ use index::Error;
 
 mod catalog;
 mod commit;
+mod managed;
 mod nearest;
 pub(super) mod worker;
 
@@ -18,6 +19,7 @@ pub(crate) use catalog::catalog_read;
 pub(super) fn routes() -> Router<Arc<Server>> {
     catalog::routes()
         .merge(commit::routes())
+        .merge(managed::routes())
         .merge(nearest::routes())
 }
 
@@ -55,6 +57,8 @@ pub(super) enum Scan<'a> {
     Nearest(&'a [u8]),
     Edit(&'a [u8]),
     Validate(&'a commit::Files),
+    Append(&'a crate::cells::repository::lance::Entry),
+    Snapshot(&'a crate::cells::repository::lance::Entry, u64, usize),
     Seal(&'a [u8]),
     Unseal(&'a [u8]),
     Parquet(&'a [u8], &'a [u8]),
@@ -85,7 +89,7 @@ async fn run(
     let _request = server
         .dataset_requests
         .try_acquire()
-        .map_err(|_| Problem::Busy)?;
+        .map_err(|_| Problem::Capacity("request"))?;
     let timing = ReadTiming::default();
     let admission = rows::PageAdmission::new(&timing);
     admission.acquire(server).await?;

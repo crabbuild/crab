@@ -111,6 +111,16 @@ fn cases() -> Vec<Case> {
         Case {
             retry_after: Some("1"),
             ..case(
+                "Lance worker busy",
+                || problem(Problem::Capacity("lance_worker")),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ResponseNotReadyError",
+                BUSY_MESSAGE,
+            )
+        },
+        Case {
+            retry_after: Some("1"),
+            ..case(
                 "projection busy",
                 || problem(Problem::Content(StatusCode::TOO_MANY_REQUESTS)),
                 StatusCode::SERVICE_UNAVAILABLE,

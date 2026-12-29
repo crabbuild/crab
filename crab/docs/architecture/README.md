@@ -39,6 +39,8 @@ to see what stays fixed during a read. Then compare
 | [S3 gateway design](crab-s3-gateway.md) | Logical crabfs URIs, S3 protocol, durable multipart design, phased implementation and acceptance gates |
 | [Iceberg Tables on Crab Repositories](iceberg-tables.md) | Iceberg REST catalog with Git-ref commits and rename-stable table storage: preview status, design, cleanup, and delivery milestones |
 | [Native Iceberg production plan](iceberg-production.md) | Implementation order and release gates for compatibility, scale, access, maintenance, retention, recovery and managed billing |
+| [LanceDB Enterprise gap analysis](lancedb-enterprise.md) | Data Studio baseline, managed Lance tables, retrieval checks, operating costs and competitive benchmarks |
+| [LanceDB Enterprise implementation plan](lancedb-enterprise-plan.md) | Proposed PR dependencies, acceptance criteria, qualification commands, rollout and rollback |
 | [Server-side SQL production plan](iceberg-sql-production.md) | Durable jobs, Arrow results, resource isolation, compute workers, distributed execution, SQL correctness and release gates |
 | [Lance and LanceDB in Crab Datasets](crab-datasets-lance.md) | Local LanceDB imports, native row edits, atomic Git publication, vector search and measured costs |
 | [Enterprise Lance workloads](crab-datasets-lance-enterprise.md) | LanceDB Enterprise 1.17 comparison, retrieval review, serving architecture, cost budgets and qualification plan |

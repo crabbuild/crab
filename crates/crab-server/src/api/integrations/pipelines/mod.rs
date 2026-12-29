@@ -341,7 +341,10 @@ fn policy_steps(
                 name: policy.name.into(),
                 status: super::super::checks::status_code(CheckStatus::Completed),
                 conclusion: Some(super::super::checks::conclusion_code(conclusion)),
-                log: None,
+                log: result
+                    .retrieval
+                    .as_ref()
+                    .map(|report| serde_json::json!(report).to_string()),
             });
         }
     }

@@ -496,7 +496,7 @@ impl<'a> PageAdmission<'a> {
         let admission = Phase::Queue
             .measure(Some(self.timing), read_admission::acquire_dataset(server))
             .await
-            .map_err(|_| Problem::Busy)?;
+            .map_err(|_| Problem::Capacity("page"))?;
         *self.active.lock().await = Some(admission);
         Ok(())
     }
@@ -523,11 +523,15 @@ async fn page(
     // Bound the whole request while it moves between the page and
     // projection queues. The page slot can be released during setup.
     let Ok(_request) = server.dataset_requests.try_acquire() else {
-        return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
+        return Ok((
+            [("server-timing", timing.header())],
+            Problem::Capacity("request"),
+        )
+            .into_response());
     };
     let admission = PageAdmission::new(&timing);
-    if admission.acquire(&server).await.is_err() {
-        return Ok(([("server-timing", timing.header())], read_admission::busy()).into_response());
+    if let Err(error) = admission.acquire(&server).await {
+        return Ok(([("server-timing", timing.header())], error).into_response());
     }
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
@@ -604,9 +608,10 @@ async fn page(
             let admission = admission.active.into_inner().ok_or(index::Error::Invalid)?;
             read_admission::retain(response, admission)
         }
-        Err(error @ (Problem::Busy | Problem::Content(StatusCode::TOO_MANY_REQUESTS))) => {
-            error.into_response()
+        Err(error @ Problem::Content(StatusCode::TOO_MANY_REQUESTS)) => {
+            ([("crab-dataset-busy", "content")], error).into_response()
         }
+        Err(error @ (Problem::Busy | Problem::Capacity(_))) => error.into_response(),
         Err(error) => return Err(error),
     };
     Ok(([("server-timing", timing.header())], response).into_response())

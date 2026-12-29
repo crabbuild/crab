@@ -44,7 +44,9 @@ impl FixtureStore {
 // writes and directory operations without storing repository paths in evidence.
 fn record(counts: &std::sync::Mutex<BTreeMap<String, usize>>, method: &str, path: Option<&Path>) {
     let key = path.map_or("", |p| p.as_ref());
-    let scope = if key.contains("/lfs/objects") || key.contains("/derived/dataset-") {
+    let scope = if key.contains("/managed/lance/") {
+        "managed"
+    } else if key.contains("/lfs/objects") || key.contains("/derived/dataset-") {
         "dataset"
     } else if key.contains("/cellar/") {
         "cellar"
@@ -90,6 +92,16 @@ impl ObjectStore for FixtureStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if location.as_ref().contains("/managed/lance/") {
+            let kind = if options.head {
+                "head"
+            } else if options.range.is_some() {
+                "range"
+            } else {
+                "get"
+            };
+            record(&self.operations, kind, Some(location));
+        }
         if location.as_ref().contains("/lfs/objects/") {
             let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
             self.peak.fetch_max(active, Ordering::Relaxed);

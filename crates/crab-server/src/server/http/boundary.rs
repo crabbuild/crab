@@ -191,8 +191,12 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         crate::api::pipelines::machine_path(request.method(), request.uri().path())
             || crate::auth::scim::machine_path(request.uri().path())
             || crate::auth::device::machine_path(request.method(), request.uri().path());
-    let catalog_read = repository_tail(request.uri().path())
-        .is_some_and(|tail| crate::api::datasets::catalog_read(request.method(), tail));
+    // Catalog metadata and ranked retrieval accept repository read tokens.
+    // Browser POSTs still pass the ordinary CSRF and repository ID checks.
+    let dataset_token_read = repository_tail(request.uri().path()).is_some_and(|tail| {
+        crate::api::datasets::catalog_read(request.method(), tail)
+            || (request.method() == axum::http::Method::POST && tail == "datasets/retrieve")
+    });
     // Only the explicit coordinator accepts a repository Git write token.
     // It remains a mutation and takes the normal archive and publication checks.
     let lance_commit = matches!(
@@ -202,7 +206,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             Some("datasets/lance/commit")
         )
     );
-    let dataset_request = catalog_read
+    let dataset_request = dataset_token_read
         || lance_commit
         || matches!(
             *request.method(),
@@ -559,14 +563,11 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
     }
-    // Catalog metadata and ranked retrieval use POST for read requests.
-    // Browser clients still pass the ordinary CSRF and repository ID checks.
-    let dataset_read = catalog_read
+    // Native nearest queries are browser reads. They retain the CSRF and
+    // repository ID checks without opting in to Git token authentication.
+    let dataset_read = dataset_token_read
         || (request.method() == axum::http::Method::POST
-            && matches!(
-                repository_tail(request.uri().path()),
-                Some("datasets/retrieve" | "datasets/lance/nearest")
-            ));
+            && repository_tail(request.uri().path()) == Some("datasets/lance/nearest"));
     let writes_repository = unsafe_method
         && !dataset_read
         && !git_read

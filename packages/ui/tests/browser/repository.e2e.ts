@@ -6849,13 +6849,13 @@ test("Data Studio pins Lance row links and finds nearest rows without Parquet ac
         query: { row_idx: 2 },
         k: 10,
       });
+      // Keep the integer tokens intact until the browser decodes the response.
       return route.fulfill({
-        json: {
-          ...selector,
-          commit: oid,
-          spec,
-          rows: [{ row_idx: 0, row: { id: 8 }, distance: 1 }],
-        },
+        contentType: "application/json",
+        body: `{"config":"default","split":"train","commit":"${oid}","spec":"${spec}","rows":[
+          {"row_idx":0,"row":{"id":9007199254740993},"distance":1},
+          {"row_idx":1,"row":{"id":9007199254740992},"distance":2}
+        ]}`,
       });
     }
     expect(searchParams.get("rev")).toBe(oid);
@@ -6883,15 +6883,11 @@ test("Data Studio pins Lance row links and finds nearest rows without Parquet ac
       });
     if (action === "search-index") return route.fulfill({ json: binding });
     const idx = Number(searchParams.get("offset"));
+    const id = ["9007199254740993", "9007199254740992", "7"][idx];
     return route.fulfill({
-      json: {
-        commit: oid,
-        ...selector,
-        rows: [
-          { row_idx: idx, row: { id: idx ? 7 : 8, vector: [idx ? 7 : 8, 1] } },
-        ],
-        next_offset: null,
-      },
+      contentType: "application/json",
+      body: `{"commit":"${oid}","config":"default","split":"train","next_offset":null,
+        "rows":[{"row_idx":${idx},"row":{"id":${id},"vector":[${idx},1]}}]}`,
     });
   });
   await page.goto(
@@ -6907,11 +6903,15 @@ test("Data Studio pins Lance row links and finds nearest rows without Parquet ac
   await inspector.getByText("Find similar").click();
   await inspector.getByRole("button", { name: "Find nearest rows" }).click();
   const neighbor = inspector.getByRole("link", { name: /Row 1 ·/ });
+  await expect(neighbor).toContainText("9007199254740993");
+  await expect(inspector.getByRole("link", { name: /Row 2 ·/ })).toContainText(
+    "9007199254740992",
+  );
   await expect(neighbor).toHaveAttribute("href", new RegExp(`${oid}.*row=1`));
   await neighbor.click();
   await expect(
     page.getByRole("dialog", { name: "Row 1", exact: true }),
-  ).toBeVisible();
+  ).toContainText("9007199254740993");
   expect(calls).not.toContain("source");
   expect(calls).not.toContain("jobs");
 });

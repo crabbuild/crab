@@ -455,7 +455,8 @@ reuse its own last 128 KiB of a manifest or 64 KiB of a data file. This
 combines adjacent reads without carrying authority into another request.
 
 The macOS launcher denies access by default and allows loader support,
-the executable, randomness and private scratch. The [Linux worker](../../../crates/crab-server/lance-reader/src/linux.rs)
+the executable, randomness and private scratch directory creation and removal.
+The [Linux worker](../../../crates/crab-server/lance-reader/src/linux.rs)
 sets a 1 GiB address-space ceiling. It initializes the
 [default spill store](https://docs.rs/crate/lance-io/11.0.0/source/src/spill.rs)
 in private scratch, then applies a [seccomp](https://docs.rs/seccompiler/0.5.0/seccompiler/)
@@ -463,7 +464,7 @@ allowlist to all threads. It cannot open files to spill after that point.
 The parent owns scratch cleanup. Both workers check that opening the hosts
 file and binding a loopback socket fail before reading private input.
 CPU time is limited to 15 seconds. The qualification broker allows 30 seconds
-of wall time. The server broker accepts up to 8 MiB of results or 16 MiB
+of wall time. The server broker allows 20 seconds after admission and accepts up to 8 MiB of results or 16 MiB
 for a draft containing both the diff and base64 files.
 
 To exercise the worker from the repository root, build it as described in
@@ -478,8 +479,9 @@ python -B -m unittest discover -s crab/scripts/e2e -p test_lance_ranges.py -v
 
 ### Reproduce the measurements
 
-Use macOS with the Rust toolchain, protoc, Git, Python 3.14, Chromium and
-the [built UI](../../../packages/ui/README.md#checks). From the repository
+Use macOS or Linux with the Rust toolchain, protoc, Git, Python 3.14,
+Chromium and the [built UI](../../../packages/ui/README.md#checks).
+On Linux the reader requires seccomp thread synchronization. From the repository
 root in a fresh virtual environment, choose an unused output directory.
 Allow about 1 GB for 100,000 rows or 100 GB for 10 million rows, plus build
 outputs. The fixtures and reports stay in that directory. Only run this

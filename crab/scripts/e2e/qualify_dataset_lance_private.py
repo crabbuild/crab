@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import aiohttp
 import fsspec
+import managed_lance
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
@@ -52,10 +53,11 @@ def copy_example(origin, cookie):
             value: {async writeText(value) { window.example = value }}
         })""")
         page.goto(origin + "/team/private/datasets/survey")
-        page.get_by_role("button", name="Use with…").click()
-        page.get_by_role("menuitem", name="LanceDB", exact=True).click()
-        page.get_by_role("button", name="Copy Python").click()
-        page.wait_for_function("typeof window.example === 'string'")
+        page.get_by_role("button", name="Use with…").press("Enter")
+        page.get_by_role("menuitem", name="LanceDB", exact=True).press("Enter")
+        dialog = page.get_by_role("dialog", name="Use with LanceDB")
+        dialog.get_by_role("button", name="Copy Python").press("Enter")
+        dialog.get_by_text("Copied", exact=True).wait_for()
         example = page.evaluate("window.example")
         browser.close()
         return example
@@ -212,6 +214,7 @@ def native_manifest():
         "labels", data=[{"id": 1, "description": "original"}]
     )
     labels.create_index("id", config=BTree())
+    managed_lance.seed()
     splits = [
         {
             "name": name,
@@ -225,6 +228,7 @@ def native_manifest():
             ("git", "git.lance", table.version),
             ("unsupported", "stable.lance", 1),
             ("labels", "labels.lance", labels.version),
+            ("managed", "managed.lance", 1),
         ]
     ]
     splits.append(
@@ -232,10 +236,17 @@ def native_manifest():
     )
     body = {"version": 3, "configurations": [{"name": "default", "splits": splits}]}
     Path("crab-datasets.json").write_text(json.dumps(body))
-    git("add", "crab-datasets.json", "git.lance", "stable.lance", "labels.lance")
+    git(
+        "add",
+        "crab-datasets.json",
+        "git.lance",
+        "stable.lance",
+        "labels.lance",
+        "managed.lance",
+    )
 
 
-def verify_search(browser, endpoint, selector, headers, writer, repo_id):
+def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id):
     params = dict(selector)
     spec = {
         "field": "vector",
@@ -360,9 +371,54 @@ def verify_search(browser, endpoint, selector, headers, writer, repo_id):
         )
         assert [hit["distance"] for hit in hits] == expected
     post("retrieve", {**search, "query": {**vector, "vector": [0.0, 0.0]}}, 400)
+
+    # v1 includes the distractor at [5, 1]. Reinstating v3 restores the
+    # judged nearest document even though the candidate commit has changed.
+    params["split"] = "train"
+    examples = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
+    comparisons = []
+    for version, expected in [("1", 2), ("3", 0)]:
+        doc["configurations"][0]["splits"][0]["table_version"] = version
+        path.write_text(json.dumps(doc))
+        params["rev"] = push(headers["Origin"], writer)
+        binding, _ = prepare()
+        measure("cold")
+        result = subprocess.run(
+            [
+                sys.executable,
+                examples / "retrieval_checks.py",
+                "--server",
+                headers["Origin"],
+                "--repository",
+                "team/private",
+                "--base",
+                selector["rev"],
+                "--base-spec",
+                identifier,
+                "--candidate",
+                params["rev"],
+                "--candidate-spec",
+                binding,
+                examples / "retrieval_policy.json",
+            ],
+            env={**os.environ, "CRAB_READ_TOKEN": reader},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=80,
+        )
+        assert result.returncode == expected, result.stderr
+        report = json.loads(result.stdout)
+        assert report["overall"]["base"] == 1
+        assert report["overall"]["candidate"] == (1 if expected == 0 else 0)
+        usage = measure()
+        assert usage["payload_get"] == usage["payload_range"] == 0
+        assert "dataset_put" not in usage["operations"]
+        comparisons.append({"report": report, "usage": usage})
     assert post("retrieve", query, 200)["rows"] == matches
     print("Verified exact search and partition reuse", file=sys.stderr)
     return query, {
+        "comparisons": comparisons,
         "native": counts,
         "retrieve": retrieval,
         "parquet": original,
@@ -447,7 +503,7 @@ def publish_large_row(page, browser, api, origin, writer, parent):
     return usage
 
 
-def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
+def verify_native(browser, api, rev, writer, reader, headers, cookie, repo_id):
     origin = headers["Origin"]
     endpoint = api + "/datasets/"
     selector = {"rev": rev, "config": "default", "split": "train"}
@@ -533,7 +589,7 @@ def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
     assert json.loads(edit["after"]) == {**before, "label": "revised"}
     assert json.loads(deletion["before"])["id"] == 8
     query, costs["search"] = verify_search(
-        browser, endpoint, selector, headers, writer, repo_id
+        browser, endpoint, selector, headers, writer, reader, repo_id
     )
     for path in Path("git.lance/data").glob("*.lance"):
         path.unlink()
@@ -553,14 +609,14 @@ def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
         page.get_by_label("Row 3", exact=True).wait_for()
         page.get_by_text("Lance v3", exact=True).first.wait_for()
         assert not page.get_by_role("button", name="Use with…").count()
-        page.get_by_text("Find similar", exact=True).click()
-        page.get_by_role("button", name="Find nearest rows").click()
-        page.get_by_role("link", name="Row 2 ·", exact=False).first.click()
+        page.get_by_text("Find similar", exact=True).press("Enter")
+        page.get_by_role("button", name="Find nearest rows").press("Enter")
+        page.get_by_role("link", name="Row 2 ·", exact=False).first.press("Enter")
         page.get_by_label("Row 2", exact=True).wait_for()
         # Build from the inspector on the second split, which has no index.
         page.goto(url.replace("split=train", "split=git") + "&row=3")
-        page.get_by_text("Find similar", exact=True).click()
-        page.get_by_text("Prepare vector search", exact=True).click()
+        page.get_by_text("Find similar", exact=True).press("Enter")
+        page.get_by_text("Prepare vector search", exact=True).press("Enter")
         page.get_by_label("Vector column", exact=True).fill("vector")
         page.get_by_label("Dimensions", exact=True).fill("2")
         page.get_by_label("Embedding model").fill("survey")
@@ -569,10 +625,10 @@ def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
         with page.expect_response(
             lambda response: response.url.rstrip("?") == endpoint + "jobs"
         ) as submitted:
-            page.get_by_role("button", name="Prepare search index").click()
+            page.get_by_role("button", name="Prepare search index").press("Enter")
         assert submitted.value.status == 202
         measure("prepare")
-        page.get_by_role("button", name="Find nearest rows").click()
+        page.get_by_role("button", name="Find nearest rows").press("Enter")
         page.get_by_role("link", name="Row 2 ·").first.wait_for()
         page.goto(url + "&panel=sql")
         page.get_by_label("Server SQL", exact=True).first.wait_for()
@@ -582,6 +638,12 @@ def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
         )
         client.close()
     read("rows")
+    assert browser.delete(origin + "/api/git-token", headers=headers).status_code == 204
+    measure("audit")
+    denied = requests.post(
+        endpoint + "retrieve", auth=("crab", reader), json=query, timeout=35
+    )
+    assert denied.status_code == 401
     browser.post(origin + "/auth/logout", headers=headers, json={}).raise_for_status()
     read("rows", 401)
     assert (
@@ -668,7 +730,16 @@ def run():
         native_manifest()
     git("add", ".gitattributes", str(REFERENCE))
     if scale:
-        git("add", str(SCALE))
+        manifest(
+            {
+                "name": "train",
+                "format": "lance",
+                "path": str(SCALE),
+                "table_version": "1",
+            },
+            3,
+        )
+        git("add", str(SCALE), "crab-datasets.json")
     git("commit", "-qm", "Pin versioned Lance inputs")
     git("push", "-q", origin + "/git/team/private.git", "survey", token=writer)
     rev = git("rev-parse", "HEAD")
@@ -686,10 +757,51 @@ def run():
             browser, api, rev, writer, headers, config["id"], scale, parquet
         )
     else:
-        evidence["native"] = verify_native(
-            browser, api, rev, writer, headers, cookie, config["id"]
+        git(
+            "push",
+            "-q",
+            origin + "/git/team/private.git",
+            "HEAD:refs/heads/managed",
+            token=writer,
         )
-    evidence["max_rss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        measure()
+        evidence["managed"] = managed_lance.verify(
+            browser,
+            api + "/datasets/",
+            {**headers, "x-crab-repository-id": config["id"]},
+            rev,
+        )
+        evidence["managed"]["origin"] = measure()
+        operations = evidence["managed"]["origin"]["operations"]
+        assert operations["managed_put"] == 2 * evidence["managed"]["parts"] + 1
+        assert (
+            operations.get("managed_list", 0)
+            == operations.get("managed_delete", 0)
+            == 0
+        )
+        # Inspect the actual branch after replay. Neither private parts nor a
+        # second publication may appear in the cloneable history.
+        managed = evidence["managed"]
+        git(
+            "fetch",
+            "-q",
+            origin + "/git/team/private.git",
+            "refs/heads/managed",
+            token=writer,
+        )
+        assert git("rev-parse", "FETCH_HEAD") == managed["commit"]
+        assert git("rev-parse", "FETCH_HEAD^") == rev
+        assert git("diff", "--name-only", rev, "FETCH_HEAD") == managed["marker"]
+        marker = json.loads(git("show", "FETCH_HEAD:" + managed["marker"]))
+        assert marker["intent"] == managed["intent"]
+        evidence["native"] = verify_native(
+            browser, api, rev, writer, issue("read"), headers, cookie, config["id"]
+        )
+    # The macOS counter reports bytes. Linux reports KiB. This is the
+    # qualification client, not the server or its isolated subprocesses.
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    evidence["client_max_rss_bytes"] = rss * (1024 if sys.platform == "linux" else 1)
+    evidence["client_platform"] = sys.platform
     # Preserve measured counts for investigation even when a budget fails.
     (FIXTURE / "private.json").write_text(json.dumps(evidence, indent=2) + "\n")
     if scale:
@@ -714,7 +826,20 @@ def check_costs(results, shards):
         for kind in ("parquet", "lance"):
             name = f"{kind}_{state}"
             observations.extend(results[name])
-            observations.append(results[name + "_wave"]["origin"])
+            waves = results[name + "_waves"]
+            assert Counter(w["clients"] for w in waves) == {1: 10, 8: 10, 32: 10}
+            for wave in waves:
+                observations.append(wave["origin"])
+                assert len(wave["samples"]) == wave["clients"]
+                assert set(wave["busy"]) <= {
+                    "request",
+                    "page",
+                    "content",
+                    "lance_worker",
+                }, wave
+                if wave["clients"] <= (3 if kind == "lance" else 8):
+                    assert not wave["busy"], wave
+                assert any(s["status"] == 200 for s in wave["samples"]), wave
     for observation in observations:
         assert not any(
             key.startswith("dataset_") for key in observation["operations"]
@@ -777,6 +902,17 @@ def baseline(browser, api, rev, writer, headers, repo_id, scale, parquet):
         )
         response.raise_for_status()
         assert [r["row"] for r in response.json()["rows"]] == expected_json
+        return response
+
+    def server_page(session):
+        response = session.get(
+            api + "/datasets/rows",
+            params={**selection, "rev": rev, "length": 25, "columns": "1,2,3"},
+            timeout=35,
+        )
+        response.raise_for_status()
+        assert [r["row"] for r in response.json()["rows"]] == expected.to_pylist()
+        return response
 
     def native_page(session):
         actual, trace = pinned_reader(
@@ -804,16 +940,47 @@ def baseline(browser, api, rev, writer, headers, repo_id, scale, parquet):
                     assert counts["payload_bytes"] <= 192 << 10
                 samples.append({"ns": elapsed, **counts})
             results[name + "_" + state] = samples
-            if trace:
+            if name == "lance":
                 results["trace"] = trace
             print(name, state, samples[0], file=sys.stderr)
-            results[name + "_" + state + "_wave"] = wave(action, browser, state)
+            # Use the authenticated server route on both sides for admission.
+            # The standalone range trace above remains the storage cost control.
+            request = server_page if name == "lance" else parquet_page
+            waves = [
+                wave(request, browser, state, clients)
+                for clients in (1, 8, 32)
+                for _ in range(10)
+            ]
+            results[name + "_" + state + "_waves"] = waves
+            results[name + "_" + state + "_summary"] = [
+                summarize_waves(waves, clients) for clients in (1, 8, 32)
+            ]
     results["import"] = bulk_import(api, selection, browser, headers, len(parquet))
     return results
 
 
-def wave(action, browser, state):
-    ready = Barrier(32, timeout=30)
+def summarize_waves(waves, clients):
+    samples = [
+        sample
+        for wave in waves
+        if wave["clients"] == clients
+        for sample in wave["samples"]
+    ]
+    latency = sorted(s["ns"] for s in samples if s["status"] == 200)
+    return {
+        "clients": clients,
+        "successes": len(latency),
+        "rejections": Counter(s["stage"] for s in samples if s["status"] == 429),
+        "success_ns": {
+            f"p{p}": latency[(p * len(latency) - 1) // 100] for p in (50, 95, 99)
+        }
+        if latency
+        else {},
+    }
+
+
+def wave(action, browser, state, clients):
+    ready = Barrier(clients, timeout=30)
 
     def run_one(_):
         with requests.Session() as client:
@@ -821,17 +988,23 @@ def wave(action, browser, state):
             ready.wait()
             start = time.perf_counter_ns()
             try:
-                action(client)
+                response = action(client)
             except requests.HTTPError as error:
                 if error.response.status_code != 429:
                     raise
-                return None
-            return time.perf_counter_ns() - start
+                response = error.response
+            return {
+                "status": response.status_code,
+                "ns": time.perf_counter_ns() - start,
+                "stage": response.headers.get("crab-dataset-busy", "unattributed"),
+                "timing": response.headers.get("server-timing"),
+            }
 
     measure("cold" if state == "cold" else "measure")
-    with ThreadPoolExecutor(max_workers=32) as pool:
-        samples = list(pool.map(run_one, range(32)))
-    return {"origin": measure(), "ns": samples, "busy": samples.count(None)}
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        samples = list(pool.map(run_one, range(clients)))
+    busy = Counter(s["stage"] for s in samples if s["status"] == 429)
+    return {"clients": clients, "origin": measure(), "samples": samples, "busy": busy}
 
 
 def bulk_import(api, selection, browser, headers, shards):

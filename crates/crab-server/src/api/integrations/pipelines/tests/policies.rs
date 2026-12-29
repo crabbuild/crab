@@ -169,3 +169,87 @@ async fn sonar_gate_uses_the_matching_revision_and_never_the_latest_gate() {
     task.abort();
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retrieval_confirmation_requires_live_pins_and_replays_only_the_same_verdict() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
+    let alice = h.login().await;
+    let (_source, _write, head, base) = open_pull(&h, &alice).await;
+    let id = Uuid::now_v7();
+    let repository = h.server.repositories.values()[0].id;
+    let setup = json!({"id":id,"name":"Search quality","configuration":{
+        "job":{"provider":"external","label":"Trusted runner","endpoint":endpoint,"job":"checks","revision":"v1"},
+        "secret":"fixture-token","policies":["retrieval"]}});
+    let response: Value = h
+        .write(
+            Method::POST,
+            &format!("{SETTINGS}/configure"),
+            &alice,
+            setup,
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = response["ci_token"].as_str().unwrap().to_owned();
+    require(&h, &alice, id, false).await;
+    let dispatch = move |Json(body): Json<Value>| async move {
+        let env = &body["inputs"];
+        let run = env["CRAB_RUN_URL"].as_str().unwrap();
+        let sha = env["CRAB_HEAD_SHA"].as_str().unwrap();
+        assert_eq!(env["CRAB_BASE_SHA"], base);
+        let hash = "c".repeat(64);
+        let mut report = json!({
+            "repository":repository,"base":base,"candidate":sha,
+            "base_spec":hash,"candidate_spec":hash,"policy_sha256":hash,
+            "runner_sha256":hash,"report_sha256":hash,"config":"default",
+            "split":"train","k":1,"passed":true,
+            "queries":[{"id":"survey","slice":"all","scores":[1000000,1000000],"hits":[[1,2],[1,3]]}]
+        });
+        let send = async |evidence: Value| {
+            let result = json!({"provider":"retrieval","state":"success","retrieval":evidence});
+            reqwest::Client::new()
+                .post(format!("{run}/confirm"))
+                .bearer_auth(&token)
+                .json(&json!({"sha":sha,"results":[result]}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        };
+        for (field, wrong) in [
+            ("repository", json!(Uuid::now_v7())),
+            ("candidate", json!(base)),
+            ("base", json!(sha)),
+        ] {
+            let mut stale = report.clone();
+            stale[field] = wrong;
+            assert_eq!(send(stale).await, StatusCode::CONFLICT);
+        }
+        assert_eq!(send(report.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(send(report.clone()).await, StatusCode::NO_CONTENT);
+        report["policy_sha256"] = json!("a".repeat(64));
+        assert_eq!(send(report).await, StatusCode::CONFLICT);
+        Json(
+            json!({"dispatch_id":body["dispatch_id"],"job":"checks","revision":"v1","run_id":"job-1","status":"completed","conclusion":"success"}),
+        )
+    };
+    let api = Router::new().route("/v1/runs", post(dispatch));
+    let task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    sweep(&h.server, &h.server.repositories.values()[0], None)
+        .await
+        .unwrap();
+    assert_eq!(required_check(&h, &alice).await["state"], "success");
+    let checks = format!("{ROOT}/commits/{head}/check-runs");
+    let number = h.json(&format!("{checks}?pull=1"), &alice).await["items"][0]["id"]
+        .as_u64()
+        .unwrap();
+    let detail = h.json(&format!("{checks}/{number}?pull=1"), &alice).await;
+    assert_eq!(detail["output"]["steps"][0]["name"], "Retrieval quality");
+    task.abort();
+    h.close().await;
+}

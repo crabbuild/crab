@@ -112,6 +112,8 @@ pub(crate) enum Problem {
     Timeout,
     #[error("Dataset page capacity is busy")]
     Busy,
+    #[error("Dataset capacity is busy ({0})")]
+    Capacity(&'static str),
     #[error("Stored dataset content could not be read")]
     Content(StatusCode),
     #[error("The selected split uses a format that requires Data Studio")]
@@ -158,6 +160,9 @@ impl IntoResponse for Problem {
             Self::Api(error) => return (*error).into_response(),
             Self::Access(error) => return error.into_response(),
             Self::Busy => return read_admission::busy().into_response(),
+            Self::Capacity(stage) => {
+                return ([("crab-dataset-busy", stage)], read_admission::busy()).into_response();
+            }
             Self::Manifest(_) | Self::Layout(_) | Self::Card(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest")
             }

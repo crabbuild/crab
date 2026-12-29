@@ -45,6 +45,7 @@ struct Request {
     #[serde(default)]
     conditions: Vec<rows::Predicate>,
     columns: Option<Vec<String>>,
+    unique_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +119,8 @@ async fn status(
     Query(selector): Query<index::Selector>,
 ) -> Result<Response, Problem> {
     let repo = app::repository(&server, &principal, &address)?;
-    let admission = read_admission::acquire_metadata(&server).map_err(|_| Problem::Busy)?;
+    let admission =
+        read_admission::acquire_metadata(&server).map_err(|_| Problem::Capacity("metadata"))?;
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let result =
@@ -154,14 +156,15 @@ async fn retrieve(
     {
         return Err(input("Invalid search specification or result limit"));
     }
-    let admission = read_admission::acquire_metadata(&server).map_err(|_| Problem::Busy)?;
+    let admission =
+        read_admission::acquire_metadata(&server).map_err(|_| Problem::Capacity("metadata"))?;
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let result = tokio::time::timeout(DEADLINE, async {
         let _permit = server
             .dataset_requests
             .try_acquire()
-            .map_err(|_| Problem::Busy)?;
+            .map_err(|_| Problem::Capacity("request"))?;
         let timing = ReadTiming::default();
         let page = rows::PageAdmission::new(&timing);
         page.acquire(&server).await?;
@@ -211,7 +214,8 @@ async fn retrieve(
             if total != item.rows {
                 return Err(Error::Invalid.into());
             }
-            tokio::task::spawn_blocking(move || rank(request, item.spec, batches))
+            let repository = repo.id;
+            tokio::task::spawn_blocking(move || rank(repository, request, item.spec, batches))
                 .await
                 .map_err(Error::from)?
         }
@@ -228,10 +232,19 @@ async fn retrieve(
     ))
 }
 
-fn rank(request: Request, spec: SearchSpec, batches: Vec<RecordBatch>) -> Result<Vec<u8>, Problem> {
+fn rank(
+    repository: uuid::Uuid,
+    request: Request,
+    spec: SearchSpec,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<u8>, Problem> {
     let columns = request.columns.as_ref().unwrap_or(&spec.columns);
     if columns.len() > spec.columns.len()
         || columns.iter().any(|name| !spec.columns.contains(name))
+        || request
+            .unique_key
+            .as_ref()
+            .is_some_and(|key| !columns.contains(key))
         || request
             .conditions
             .iter()
@@ -275,8 +288,16 @@ fn rank(request: Request, spec: SearchSpec, batches: Vec<RecordBatch>) -> Result
             records.extend(serde_json::from_slice::<Vec<Value>>(&json).map_err(Error::from)?);
         }
     }
-    if vectors.len() != records.len() {
+    let row_count = records.len();
+    if vectors.len() != row_count {
         return Err(Error::Invalid.into());
+    }
+    // A duplicate outside the filtered top k would make a judgment ambiguous
+    // when rows move between revisions. Check the entire prepared split.
+    if let Some(column) = request.unique_key.as_deref()
+        && !unique_keys(&records, column)
+    {
+        return Err(input("Expected a unique integer or non-empty text key"));
     }
     let (query, exclude) = match &request.query {
         QueryInput::Row { row_idx } => (
@@ -318,9 +339,33 @@ fn rank(request: Request, spec: SearchSpec, batches: Vec<RecordBatch>) -> Result
         .take(request.k)
         .map(|(distance, i, row)| json!({"row_idx":i,"distance":distance,"row":row}))
         .collect();
-    let body = serde_json::to_vec(&json!({"commit":request.rev,"config":request.config,"split":request.split,"spec":request.spec,"mode":"exact","search":spec,"rows":rows})).map_err(Error::from)?;
+    let mut result = json!({
+        "commit":request.rev, "config":request.config, "split":request.split,
+        "spec":request.spec, "mode":"exact", "search":spec, "rows":rows
+    });
+    if let Some(column) = request.unique_key {
+        result["unique_key"] = json!({"column":column, "rows":row_count, "repository":repository});
+    }
+    let body = serde_json::to_vec(&result).map_err(Error::from)?;
     if body.len() > 4 << 20 {
         return Err(Problem::Budget);
     }
     Ok(body)
 }
+
+fn unique_keys(records: &[Value], column: &str) -> bool {
+    let mut seen = HashSet::with_capacity(records.len());
+    let text = records.first().is_some_and(|row| row[column].is_string());
+    records.iter().all(|row| {
+        let key = &row[column];
+        let valid = if text {
+            key.as_str().is_some_and(|s| !s.is_empty())
+        } else {
+            key.is_i64()
+        };
+        valid && seen.insert(key)
+    })
+}
+
+#[cfg(test)]
+mod tests;

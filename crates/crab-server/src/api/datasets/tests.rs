@@ -114,6 +114,37 @@ async fn dataset_read_token(h: &Harness) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dataset_read_token_can_query_a_pinned_spec_but_cannot_start_jobs() {
+    use reqwest::StatusCode;
+
+    let h = Harness::new(false).await;
+    let (commit, _) = publish(&h, "private").await;
+    let token = dataset_read_token(&h).await;
+    let root = format!("{}/api/repos/team/private/datasets", h.origin);
+    let query = json!({
+        "rev": commit, "config": "default", "split": "train", "spec": "a".repeat(64),
+        "k": 1, "query": {"row_idx": 0}, "columns": ["id"], "unique_key": "id"
+    });
+    let post = |path: &str| h.http.post(format!("{root}/{path}")).json(&query);
+    assert_eq!(
+        post("retrieve").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (path, expected) in [
+        ("retrieve", StatusCode::CONFLICT),
+        ("jobs", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = post(path)
+            .basic_auth("crab", Some(&token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn external_dataset_reads_pin_inventory_and_stream_private_parquet() {
     let h = Harness::new(false).await;
     let repo = h
