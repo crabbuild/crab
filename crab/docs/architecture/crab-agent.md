@@ -1825,6 +1825,42 @@ trial below. Each restore used seven loopback decisions, 14 fixture
 microdollars and no paid provider or sandbox. No source pins, private
 histories, occupied slots or open reservations remained.
 
+**2026-12-29, review navigation and dense files.** At `346e3085d`, the
+[review pane](../../../packages/ui/src/features/agents/review.tsx) kept
+keyboard focus in the selected file or draft. It bounded synchronous
+diff work before parsing. Each side can have up to 4,096 newline-separated
+entries including a trailing empty entry. After dropping identical edges,
+the combined span can use 1,024 entries per file and 4,096 per review.
+Over those display limits, the complete versions remain readable in
+scrollable text boxes with UTF-8 byte counts and escaped contents.
+
+At 375 CSS pixels the [browser test](../../../packages/ui/tests/browser/agents.e2e.ts)
+compared a 65,536-byte blank file with its replacement, navigated to a
+single edit surrounded by 3,000 unchanged lines and expanded context
+by keyboard. It used one review request, no publication request and no
+external image fetch. Revocation cleared the open menu. The automated
+accessibility scan first reported unnamed expand controls, low contrast
+and inaccessible scrolling. Both themes passed after sharing the
+repository diff controls and making exact text keyboard accessible.
+
+On macOS ARM64 with Cellar `2f1bf7fbc`, Node 24.15.0, Pi 1.4.0 and the
+loopback provider, [Chromium](../../../crates/crab-server/tests/qualify_agent_develop.mjs)
+jumped to all three files and the draft. A Git fetch verified the exact
+repair at `a94e669911db` over `0fbb1f1b56f0`. The separate
+[packed file trial](../../../packages/ui/scripts/smoke-agent.mjs) compared
+both complete versions before approval and read all three published
+blobs. Both trials left `main` unchanged and recovered the published draft.
+
+The packed trial stayed within 4,096 requests and 16 MiB received
+from the in-memory store. No COPY or multipart upload started. The earlier
+fixture used one line per record. The new fixture uses three.
+
+| Packed fixture | Full GET | Range | HEAD | PUT | LIST + delete | Total | Response bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier | 1,443 | 197 | 312 | 149 | 104 | 2,205 | 1,576,057 |
+| Dense, focused | 1,455 | 197 | 310 | 149 | 104 | 2,215 | 1,579,095 |
+| Dense, suite | 1,446 | 197 | 312 | 149 | 104 | 2,208 | 1,577,600 |
+
 1. Add the immutable proposal and approval transition. Reuse the existing
    file-command owner for one multi-file branch creation. Keep every HTTP
    caller on the same validation, lease and receipt paths.
