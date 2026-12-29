@@ -36,12 +36,15 @@ def measure(clustered):
             if p.is_file()
         }
         sizes = {k: len(v) for k, v in files.items()}
-        overlap = 0
+        overlap = fixed_overlap = 0
+        probes = []
         ranges = []
         sizes_read = []
         for query in queries:
             distances = ((vectors.astype(np.float64) - query) ** 2).sum(axis=1)
             exact = np.argsort(distances)[:10]
+            fixed = table.search(query).nprobes(4).limit(10).to_arrow()["id"]
+            fixed_overlap += len(set(fixed.to_pylist()).intersection(exact))
             result, trace = scan(
                 sizes,
                 lambda key, start, end: files[key][start:end],
@@ -56,10 +59,13 @@ def measure(clustered):
             )
             hits = {int(row["key"]) for row in result["hits"]}
             overlap += len(hits.intersection(exact))
+            probes.append(result["probes"])
             ranges.append(len(trace))
             sizes_read.append(sum(end - start for _, start, end in trace))
         return {
             "queries": len(queries),
+            "four_probe_recall_at_10": fixed_overlap / (len(queries) * 10),
+            "probe_range": [min(probes), max(probes)],
             "recall_at_10": overlap / (len(queries) * 10),
             "max_worker_ranges": max(ranges),
             "max_worker_bytes": max(sizes_read),

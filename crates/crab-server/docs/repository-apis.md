@@ -1755,7 +1755,8 @@ build. Cross-commit reuse requires the same repository scope and source bytes.
 ### Native indexed vector retrieval
 
 Use `POST /datasets/lance/nearest` under the repository API with a browser
-session, CSRF token and repository UUID. The request body is limited to
+session, CSRF token and repository UUID, or Basic authentication with a
+repository Git read token. The request body is limited to
 128 KiB. Replace the example IDs with full Git commit IDs in this repository.
 Omit `base` for a single ranked lookup.
 
@@ -1777,12 +1778,16 @@ Use 1–4,096 finite components, 1–100 results and a string or integer key.
 Use distinct top-level column names without dots, backticks or leading
 underscores. Unsupported indexes fail without preparing a new one.
 
-The response contains `head` and a nullable `base`. Each includes `commit`,
+The response identifies the repository UUID, config and split. It includes
+`head` and a nullable `base`. Each includes `commit`, live `rows`,
 `table_version` and a `ranking` with the Lance metric, key type, covered
 and total fragment counts, and ordered `hits`. A hit contains a string
 `key` (including exact decimal integers), `distance` and nullable `row_idx`.
-Treat distances as Lance values for the returned metric. The worker probes
-up to four IVF partitions, applies deletions and searches uncovered fragments.
+Treat distances as Lance values for the returned metric. The ranking includes
+`probes` and total `partitions`. The worker selects up to 32 partitions by
+estimated payload and requested k. It stops early across a large L2 centroid
+gap, applies deletions and searches uncovered fragments. The 16 MiB and
+128-message budgets still apply to each side.
 Full fragment coverage still yields approximate results.
 
 Comparison scans the live key column in order at both revisions. Each side
