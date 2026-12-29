@@ -697,6 +697,33 @@ snapshot history and resolve the original request before starting a new
 writer. Blindly retrying can duplicate rows. The writer keeps no durable
 record across process restarts.
 
+### Recover during replica handoff
+
+Use a catalog loader that resolves the current replica for the same
+warehouse and branch. Reopen through a healthy endpoint on each call.
+The optional `reconnect` callback adds no requests on a successful append.
+
+```python
+from iceberg_append import TableAppender, during_handoff
+
+def load_events():
+    return catalog.load_table("analytics.events")
+
+writer = TableAppender(during_handoff(load_events), server_coordinated=True)
+snapshot_id = writer.append(batch, reconnect=load_events)
+```
+
+The writer verifies the warehouse, identifier and table UUID on reconnect.
+It can reacquire a turn before a batch starts. Once the batch has an ID,
+recovery only checks for its receipt on the current branch. A missing
+receipt leaves the writer blocked. Keep the original batch for investigation.
+
+Use `during_handoff` only for repeatable operations. It makes at most eight
+attempts with up to 31.5 seconds of jittered waits plus request time. Each
+retry can repeat the catalog reads or scan inside the callback. Avoid
+wrapping a full scan when retrying just the lookup will suffice. Permission
+errors and validation failures stop immediately.
+
 ### Endpoints
 
 | Route | Milestone |

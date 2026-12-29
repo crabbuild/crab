@@ -763,6 +763,8 @@ export default function ServerSQL(props: Props) {
       {tab.result && <Profile sql={tab.result.sql} bound={tab.result.bound} />}
       {tab.result?.lineage && (
         <ColumnLineage
+          repo={repo}
+          commit={commit}
           key={tab.result.elapsed}
           columns={tab.result.data.columns}
           lineage={tab.result.lineage}

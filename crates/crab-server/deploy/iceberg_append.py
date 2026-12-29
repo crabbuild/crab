@@ -1,16 +1,38 @@
 """Coordinate PyIceberg appends locally or through the Crab repository owner."""
 
 import logging
+import random
+import time
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from threading import Lock
+from typing import TypeVar
 from uuid import UUID, uuid4
 
 import pyarrow as pa
 from pyiceberg.catalog.rest import Endpoints, RestCatalog
-from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
+from pyiceberg.exceptions import (
+    CommitFailedException, CommitStateUnknownException, ServerError, ServiceUnavailableError, ValidationException,
+)
 from pyiceberg.table import Table
 from pyiceberg.table.snapshots import Snapshot
-from requests.exceptions import ChunkedEncodingError, ConnectionError, RequestException, Timeout
+from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError, RequestException, Timeout
+
+T = TypeVar("T")
+
+
+def during_handoff(operation: Callable[[], T]) -> T:
+    """Retry a repeatable operation across transient outages. Never wrap an unguarded write."""
+    for delay in (0.5, 1, 2, 4, 8, 8, 8, None):
+        try:
+            return operation()
+        except (ConnectionError, Timeout, ChunkedEncodingError, HTTPError, ServiceUnavailableError,
+                ServerError, CommitStateUnknownException) as error:
+            if isinstance(error, HTTPError) and (error.response is None or error.response.status_code < 500):
+                raise
+            if delay is None:
+                raise
+            time.sleep(random.uniform(delay / 2, delay))
 
 
 @contextmanager
@@ -52,7 +74,7 @@ class TableAppender:
         """Snapshot property to investigate after an unconfirmed write."""
         return self._pending
 
-    def append(self, batch: pa.Table) -> int:
+    def append(self, batch: pa.Table, *, reconnect: Callable[[], Table] | None = None) -> int:
         """Commit one nonempty batch and return its confirmed snapshot ID."""
         if not batch.num_rows:
             raise ValueError("Prepare a nonempty batch before appending")
@@ -60,8 +82,37 @@ class TableAppender:
             if self._pending:
                 raise RuntimeError(f"Check snapshot history for crab.append-id={self._pending} before resuming")
 
-            with _server_turn(self._table) if self._server_coordinated else nullcontext():
-                return self._commit(batch)
+            def write():
+                with _server_turn(self._table) if self._server_coordinated else nullcontext():
+                    return self._commit(batch)
+
+            if reconnect is None:
+                return write()
+            first = True
+
+            def attempt():
+                nonlocal first
+                if first:
+                    first = False
+                    return write()
+                fresh = reconnect()
+                warehouse = self._table.catalog.properties.get("warehouse")
+                if (not warehouse or warehouse != fresh.catalog.properties.get("warehouse")
+                        or fresh.name() != self._table.name()
+                        or fresh.metadata.table_uuid != self._table.metadata.table_uuid):
+                    raise ValueError("Handoff changed the warehouse, branch or table")
+                self._table = fresh
+                # Only setup can be repeated. Once _commit assigns an ID, even
+                # an empty history is not proof that publication failed.
+                if self._pending is None:
+                    return write()
+                snapshot = self._confirmed()
+                if snapshot is None:
+                    raise CommitStateUnknownException(f"Unconfirmed crab.append-id={self._pending}")
+                self._pending = None
+                return snapshot.snapshot_id
+
+            return during_handoff(attempt)
 
     def _commit(self, batch: pa.Table) -> int:
         # PyIceberg updates this handle with the committed metadata. Hold the

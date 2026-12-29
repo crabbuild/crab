@@ -28,6 +28,8 @@ import { short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
 import { TableActions } from "./table-actions";
 import { TableConnection } from "./table-connection";
+import { readTableMetadata } from "./table-read";
+import { TableMonitors } from "./table-monitors";
 import { TableFinder } from "./table-finder";
 import { ComputeAccess } from "./table-compute";
 import { TableDetails } from "./table-details";
@@ -70,6 +72,7 @@ export default function RepositoryTables({
       snapshot,
     }),
     repo.id,
+    readTableMetadata<IcebergBrowserView>,
   );
   const commit = state.data?.commit;
   return (
@@ -103,6 +106,9 @@ export default function RepositoryTables({
             );
           })}
         </nav>
+        {account && (state.loading || state.data?.connection) && (
+          <TableMonitors key={repo.id} repo={repo} />
+        )}
         <div className="flex min-w-0 items-center gap-2 max-sm:w-full sm:flex-wrap [&_.revision-picker-anchor]:shrink">
           {revision && (
             <RevisionPicker

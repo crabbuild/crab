@@ -2629,6 +2629,120 @@ test("server preview is explicit, pinned, searchable and rejects stale results",
   expect(files).toBe(0);
 });
 
+test("reopens the catalog through handoff but never retries denied reads", async ({
+  page,
+}) => {
+  await mockSnapshots(page, previewSchema, true);
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables"),
+    (route) => {
+      reads++;
+      if (reads === 1) return route.fulfill({ status: 503 });
+      if (reads === 2) return route.fallback();
+      return route.fulfill({
+        status: 403,
+        json: { error: { message: "No table access" } },
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  await expect(page.getByRole("button", { name: "Find tables" })).toBeVisible();
+  expect(reads).toBe(2);
+  await page.reload();
+  await expect(page.getByText("No table access")).toBeVisible();
+  expect(reads).toBe(3);
+});
+
+test("monitors repository quality and notifies only when a new check fails", async ({
+  page,
+}) => {
+  const lifecycle = await mockSnapshots(page, previewSchema, true);
+  await grantAdmin(page, lifecycle.repositoryId);
+  const now = new Date("2026-12-28T10:30:00Z");
+  await page.clock.install({ time: now });
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/tables/monitors"),
+    (route) => {
+      reads++;
+      return route.fulfill({
+        json: ["events", "orders", "sessions"].map((table, i) => [
+          table,
+          {
+            policy: {
+              owner: i === 1 ? "Commerce" : "Data platform",
+              rule: {
+                reference: "refs/heads/main",
+                namespace: "analytics",
+                table,
+                column: ["event_id", "order_id", "user_id"][i],
+                hours: 1,
+              },
+            },
+            history:
+              i === 2
+                ? []
+                : [
+                    {
+                      commit: lifecycle.head,
+                      checked_ms: now.getTime() + reads * 60000,
+                      alerts: i ? [] : ["12 repeated values in event_id"],
+                    },
+                  ],
+          },
+        ]),
+      });
+    },
+  );
+  await page.goto("/team/project/tables/main?namespace=analytics&table=events");
+  const open = page.getByRole("button", { name: "Quality dashboard" });
+  await expect(open).toBeVisible();
+  expect(reads).toBe(0);
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "Quality dashboard" });
+  const tables = dialog.getByRole("link", { name: /^(Alerts|Passed|Pending)/ });
+  await expect(tables).toHaveCount(3);
+  await expect(tables.first()).toContainText("analytics.events");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectNoAccessibilityViolations(page);
+  await expect(
+    dialog.getByRole("link", {
+      name: "Open checked revision of analytics.events",
+    }),
+  ).toHaveAttribute(
+    "href",
+    new RegExp(
+      "/tables/" + lifecycle.head + "\\?namespace=analytics&table=events",
+    ),
+  );
+  await dialog.getByRole("button", { name: "Refresh monitors" }).click();
+  await expect.poll(() => reads).toBe(2);
+  const search = dialog.getByRole("searchbox");
+  await search.fill("commerce");
+  await expect(tables).toHaveCount(1);
+  await expect(tables).toContainText("analytics.orders");
+  await search.fill("");
+  await dialog.getByRole("button", { name: "Watch alerts" }).click();
+  await page.keyboard.press("Escape");
+  const alerts = page.getByRole("button", { name: "View alerts" });
+  await expect(alerts).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss alerts" }).click();
+  await expect(alerts).toBeHidden();
+  await page.clock.fastForward(60_001);
+  await alerts.click();
+  await expect(tables).toHaveCount(1);
+  await expect(tables).toHaveAttribute(
+    "href",
+    /namespace=analytics&table=events/,
+  );
+  await dialog.getByRole("button", { name: "Watch alerts" }).click();
+  await page.keyboard.press("Escape");
+  const stopped = reads;
+  await page.clock.fastForward(61_000);
+  expect(reads).toBe(stopped);
+});
+
 test("recovers private SQL after reload, traces results and reruns edits with a fresh request", async ({
   page,
 }) => {
@@ -2712,6 +2826,61 @@ test("recovers private SQL after reload, traces results and reruns edits with a 
   await expect(
     page.getByText("1 affected output", { exact: true }),
   ).toBeVisible();
+  const impact = page.getByRole("region", { name: "Downstream impact" });
+  const path = "queries/Report.dashboard.json";
+  const oid = "d".repeat(40);
+  await page.route(
+    (url) => url.pathname.endsWith("/tree"),
+    (route) => {
+      expect(new URL(route.request().url()).searchParams.get("rev")).toBe(
+        lifecycle.head,
+      );
+      return route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          items: [
+            {
+              path,
+              oid,
+              path_hex: Buffer.from(path).toString("hex"),
+              kind: "Blob",
+              size: 150,
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/file-preview"),
+    (route) =>
+      route.fulfill({
+        json: {
+          commit: lifecycle.head,
+          oid,
+          preview: {
+            state: "inline",
+            text: JSON.stringify({
+              inputs: [{ table: "analytics.events" }],
+              panels: [
+                { name: "Daily activity", sql: "SELECT event_id FROM data" },
+              ],
+            }),
+          },
+        },
+      }),
+  );
+  await impact.getByRole("button", { name: "Check impact" }).click();
+  await expect(impact.getByRole("link")).toContainText("Daily activity");
+  expect(statements).toHaveLength(1);
+  await page
+    .getByRole("button", { name: "analytics.events.payload", exact: true })
+    .click();
+  await expect(impact).toContainText("0 direct outputs");
+  await expect(impact.getByRole("link")).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "analytics.events.payload", exact: true })
+    .click();
   await page.getByRole("button", { name: "Trace result id" }).click();
   await expect(
     page.getByText("1 source column", { exact: true }),

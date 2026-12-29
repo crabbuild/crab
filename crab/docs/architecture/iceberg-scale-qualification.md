@@ -771,8 +771,19 @@ append while a reader scans that tag and the moving branch. The test kills
 the owner during the compacted Parquet PUT. After the peer takes over and
 rebuilds the compaction, the test kills that peer after the storage commit
 and before acknowledgement. Both recoveries use the normal maintenance
-lease. Clients switch endpoints after each kill.
+lease. Clients switch endpoints after each kill. Reconnection can retry
+setup or confirm a pending receipt without resending the rows.
 
+After recovery, producers and readers continue through two more compactions.
+Before each rewrite the test waits for three complete waves, then disables
+and re-enables compaction in the isolated repository to advance the schedule.
+Each rewrite must consume at least two files. The final branch must contain
+exactly three replacement snapshots and each published row once. The
+original tag must still return exactly the first four rows.
+
+The first complete wave started after each kill measures time from the
+endpoint switch through both writes and scans, including any pause between
+waves. This is a recovery observation, not a server downtime estimate.
 For each phase the test reports complete waves over attempted waves and,
 with at least two successes, p50, p95 and p99 elapsed milliseconds for
 complete waves. A wave runs a tagged and current scan alongside two
@@ -781,8 +792,8 @@ the completion counts alongside percentiles because failures do not enter
 latency samples. Each acknowledged snapshot must carry a distinct append
 ID. Uncertain writes count only if their IDs appear in published history.
 
-The local RustFS run sustained traffic for 381.8 seconds. A successful
-wave requires both writes and both reads. One wave completed before
+The earlier single-rewrite RustFS run sustained traffic for 381.8 seconds.
+A successful wave requires both writes and both reads. One wave completed before
 the first failure, 19 on the peer and 17 after the second failure.
 All 74 acknowledged appends survived exactly once. The final scan returned
 78 unique rows, the tag still returned four, and history contained one
@@ -800,8 +811,24 @@ with 72 unique rows and the tag retained four. Four waves were incomplete.
 | Peer owns repository | 18 / 19 | 6,605 | 9,166 | 11,593 |
 | Original owner returns | 15 / 17 | 7,419 | 11,516 | 11,718 |
 
-The small sample sizes make these timings useful for diagnosing this run.
-Measure deployment latency on the target storage provider.
+The integrated three-rewrite trial used a local RustFS instance, two
+debug replicas and two Tokio threads per process under shared host load.
+The workload ran for 509.7 seconds. All 75 acknowledged appends appeared
+exactly once, the branch contained 79 rows and the tag retained four.
+The first complete waves after the kills took 22.4 and 46.4 seconds.
+
+| Phase | Complete / attempted | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Before first interruption | 1 / 2 | — | — | — |
+| Peer owns repository | 15 / 15 | 7,871 | 13,078 | 16,484 |
+| Original owner returns | 13 / 14 | 7,604 | 10,901 | 11,555 |
+| Second rewrite | 4 / 4 | 10,471 | 13,197 | 13,481 |
+| Third rewrite | 4 / 4 | 9,919 | 12,604 | 12,915 |
+
+Two waves were incomplete. PyIceberg reported denied metadata deletes.
+The server owns orphan cleanup, which this trial did not measure.
+The small samples, different host load and changed workload preclude
+a latency comparison. Measure deployment latency on the target provider.
 
 ## Evidence required before promotion
 

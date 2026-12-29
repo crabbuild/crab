@@ -3041,6 +3041,16 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     );
     assert_eq!(plan["inputs"], 2);
     assert_eq!(plan["outputs"], 1);
+    let monitors = format!("{base}/monitors");
+    let dashboard = h.json(&monitors, &alice).await;
+    assert_eq!(dashboard[0][0], id);
+    assert_eq!(dashboard[0][1]["history"][0], *check);
+    assert_eq!(dashboard[0][1]["audit"], json!([]));
+    assert_eq!(
+        provider.take_requests(),
+        (0, 0),
+        "dashboard read table files"
+    );
     let access = format!("{base}/compute");
     let policy = h.json(&access, &alice).await;
     h.write(
@@ -3060,6 +3070,7 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     let restricted = h.json(&path, &bob).await;
     assert_eq!(restricted["audit"], json!([]));
     assert_eq!(restricted["history"], json!([]));
+    assert_eq!(h.json(&monitors, &bob).await, json!([]));
     assert_eq!(restricted["policy"]["rule"], Value::Null);
     let request = json!({"request_id":Uuid::now_v7(),"rev":commit,"inputs":[{"alias":"data","namespace":["analytics"],"table":"first"}],"sql":"SELECT * FROM data"});
     assert_eq!(
@@ -3072,10 +3083,13 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     settings["revision"] = status["revision"].clone();
     settings["policy"]["rule"]["unique"] = json!(false);
     settings["policy"]["share_results"] = json!(true);
-    h.write(Method::PUT, &path, &alice, settings)
+    h.write(Method::PUT, &path, &alice, settings.clone())
         .await
         .error_for_status()
         .unwrap();
+    // A newly shared policy must not surface the previous private alert.
+    let pending = h.json(&monitors, &bob).await;
+    assert_eq!(pending[0][1]["history"], json!([]));
     crate::iceberg::maintenance::run_repository(&h.server, &repo)
         .await
         .unwrap();
@@ -3086,6 +3100,16 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     assert_eq!(latest["duplicates"], Value::Null);
     assert_eq!(latest["alerts"], json!([]));
     assert_eq!(shared["audit"], json!([]));
+    let visible = h.json(&monitors, &bob).await;
+    assert_eq!(visible[0][1]["history"], json!([latest]));
+    assert_eq!(visible[0][1]["audit"], json!([]));
+    settings["revision"] = shared["revision"].clone();
+    settings["policy"]["rule"] = Value::Null;
+    h.write(Method::PUT, &path, &alice, settings)
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(h.json(&monitors, &alice).await, json!([]));
     h.close().await;
 }
 
