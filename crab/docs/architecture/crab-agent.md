@@ -1353,6 +1353,41 @@ including Ask. [Drain existing sessions](../../../crates/crab-server/CELLAR.md#d
 before replacing peers. Reapprove the new profile selections. Sessions
 pinned to the previous digest cannot continue on the new build.
 
+**2026-12-29, undoing edits.** At `8349cc927`, [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
+checked the approval box on a two-file proposal, then sent a follow-up
+to undo both edits. A whole-file write with identical bytes returned
+`unchanged_files` at revision one. Pi restored the original Git blob
+and removed the new file in one batch. The tool reported zero changed
+files at revision two. After reload the composer stayed open with no
+review. The [publication test](../../../crates/crab-server/src/api/agents/publication_tests.rs)
+received 409 for both revisions. The base stayed unchanged and no branch
+or PR appeared.
+
+From sign-in through reload, the two runs used the same limits and
+counters as the passage tests. Neither started a COPY or multipart upload.
+
+| Run | Requests | Full GET | Range | HEAD | PUT | LIST + DELETE | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Focused | 1,157 | 814 | 77 | 187 | 34 | 45 | 511,795 |
+| Integration suite | 988 | 723 | 52 | 178 | 6 | 29 | 408,959 |
+
+The [profile change drill](../../../crates/crab-server/CELLAR.md#recover-after-a-profile-change)
+used three local peers, fleet durability and RustFS on macOS ARM64.
+The previous peer (`d4f1c75dd`) lost the branch receipt with a draft
+still pending. The replacement peer (SHA-256
+`c182a6947a732768c8bb2e1319f555ea941e746414955ac6aa6910d6480ee914`)
+refused the earlier grant without another model call. Restoring a fresh
+copy with the original peer recovered the same commit and one draft.
+The validation fixture passed after publication and the failing required
+check blocked merge. Both trials used seven loopback decisions, Node
+24.15.0, Pi 1.4.0 and Cellar 0.4.1 at `2f1bf7fbc`. No paid provider,
+Linux guest or independent host participated.
+
+| Extra folders | Base → reviewed commit | Refusal reads (full GET / range / HEAD) | LIST / PUT / POST / DELETE | Bytes sent / received | Rollback to verified read |
+| ---: | --- | --- | --- | --- | ---: |
+| 0 | `f3c535e59011` → `a707db7dde32` | 325 / 7 / 5 | 27 / 15 / 0 / 1 | 6,268 / 210,472 | 6.42 s |
+| 1,200 | `0364582f9216` → `f2cbafd75958` | 339 / 0 / 4 | 22 / 16 / 0 / 1 | 28,519 / 204,611 | 8.55 s |
+
 The [signed session trial](../../../crates/crab-server/src/api/agents/tests.rs)
 ran on a disposable Ubuntu 24.04 arm64 VM with Docker 29.1.3, runsc
 20261225.0, Node 24.15.0, local Cellar 0.4.0 and a loopback model.
