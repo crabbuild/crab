@@ -1,3 +1,4 @@
+import { Retrieval } from "./retrieval";
 import { qualityReport } from "./quality";
 import { GateResult } from "./quality-checks";
 import { KeyReview } from "./key-review";
@@ -454,7 +455,15 @@ export function ProfileComparison({
   );
 }
 
-export function PullDatasets({ before, after }: { before: Side; after: Side }) {
+export function PullDatasets({
+  before,
+  after,
+  csrf,
+}: {
+  before: Side;
+  after: Side;
+  csrf: string;
+}) {
   const [open, setOpen] = useState(false);
   const [chosen, choose] = useState("");
   const address = ({ repo, rev }: Side) =>
@@ -518,6 +527,20 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
                 };
               })}
             />
+            {before.repo.id === after.repo.id &&
+              a.get(selection)?.lance &&
+              b.get(selection)?.lance &&
+              a.get(selection)?.viewer &&
+              b.get(selection)?.viewer && (
+                <Retrieval
+                  key={selection}
+                  repo={after.repo}
+                  rev={after.rev}
+                  base={before.rev}
+                  split={split}
+                  csrf={csrf}
+                />
+              )}
             <ProfileComparison
               key={selection}
               review={

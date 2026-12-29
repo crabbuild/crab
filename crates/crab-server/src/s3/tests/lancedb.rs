@@ -17,7 +17,7 @@ async fn private_lance_catalog_pins_the_declared_version() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the Lance reader, Python with LanceDB, pylance, pyarrow and requests"]
+#[ignore = "requires the Lance reader, Python with LanceDB, pylance, pyarrow, requests and Playwright Chromium"]
 async fn lancedb_transaction_publishes_one_commit() {
     qualify("qualify_lance_commit.py").await;
 }
@@ -43,7 +43,13 @@ async fn qualify(script: &str) {
     assert_eq!(response.status(), StatusCode::OK);
 
     let scratch = tempfile::tempdir().unwrap();
-    let mut client = tokio::process::Command::new("python")
+    let mut python = tokio::process::Command::new("python");
+    python.env_clear();
+    // The temporary HOME cannot resolve Playwright's preinstalled browser cache.
+    if let Some(path) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+        python.env("PLAYWRIGHT_BROWSERS_PATH", path);
+    }
+    let mut client = python
         .arg("-B")
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -51,7 +57,6 @@ async fn qualify(script: &str) {
                 .join(script),
         )
         .current_dir(scratch.path())
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", scratch.path())
         .env("TMPDIR", scratch.path())

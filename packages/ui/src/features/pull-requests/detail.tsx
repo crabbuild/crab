@@ -597,6 +597,7 @@ export function PullDetail({
           )}
           {tab !== "checks" && data.branches_available && (
             <PullDatasets
+              csrf={csrf}
               key={data.base_oid + data.head_oid}
               before={{ repo, rev: data.base_oid }}
               after={{ repo: data.head_repository ?? repo, rev: data.head_oid }}

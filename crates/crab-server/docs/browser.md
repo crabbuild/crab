@@ -1136,6 +1136,25 @@ Use **Server SQL** for bounded queries or **Profile** for a full summary
 of a small split. Parquet download and Python import actions require a
 Parquet source or a prepared conversion.
 
+### Compare retrieval before merging
+
+1. Open **Dataset changes** on a same-repository pull request. Choose a
+   Lance split present on both sides and expand **Compare retrieval**.
+   In Data Studio, open **Lineage, quality and releases** and choose a
+   comparison revision. Without a comparison, use **Search native vector index**.
+2. Enter the indexed vector column, a record key and the number of results.
+   Enter a one-based row number or choose **Paste a vector**. Row mode
+   reads the base row once and uses that vector on both commits. The query
+   row may itself be a match.
+3. Optionally enter a key in **Required result**. Select **Compare rankings**.
+   Inspect the index coverage and records entering or leaving the top results.
+   Select a rank to open that record at its exact Git revision.
+
+Use an [eligible IVF_FLAT index](repository-apis.md#native-indexed-vector-retrieval)
+on each side and embeddings from the same model. A record can leave the
+results without being deleted. A missing required result is a review warning.
+It does not block merge or create a persistent check.
+
 ### Review a LanceDB update
 
 Open a writable branch and select an [eligible Lance split](repository-apis.md#publish-one-lancedb-transaction).

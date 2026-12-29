@@ -1,6 +1,7 @@
 # Lance and LanceDB in Crab Datasets
 
-**Development status, 28 December 2026.** Start with
+**Development status, 29 December 2026.** Start with
+[native indexed retrieval](#native-indexed-retrieval),
 [the Data Studio editor](#review-and-publish-in-data-studio),
 [implementation limits](#implementation-and-production-considerations)
 and [qualification results](#initial-qualification). The [delivery plan](#delivery-plan)
@@ -59,6 +60,57 @@ catalog routes. The following choices narrow the initial implementation.
 | REST catalog | [Read routes](../../../crates/crab-server/src/api/datasets/lance/catalog.rs) expose one version per binding | Require catalog-managed version support and separately authorized S3. Reject write operations |
 | Coordinated writes | [Transaction coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) and [native writer](../../../crates/crab-server/lance-reader/src/edit.rs) for mixed row edits | Existing local indexes and staged LFS fragments share the file publisher. Qualify failure recovery on each deployment |
 
+### Native indexed retrieval
+
+The first [enterprise roadmap](crab-datasets-lance-enterprise.md) change
+adds a [retrieval comparison](../../../crates/crab-server/docs/browser.md#compare-retrieval-before-merging)
+to same-repository pull requests and Data Studio. [The endpoint](../../../crates/crab-server/docs/repository-apis.md#native-indexed-vector-retrieval)
+uses a local IVF_FLAT index at the selected Git tree and Lance version.
+The separate prepared exact path below stays available. Neither path
+silently switches to the other.
+
+The [browser test](../../../packages/ui/tests/browser/pulls/datasets.e2e.ts)
+uses simulated responses for the desktop and [mobile](lance/retrieval-mobile.png)
+examples. Here the required article left the top two. The warning is advisory.
+
+![PR retrieval comparison with a missing required article and links to each pinned row](lance/retrieval.png)
+
+The broker permits only `index.idx` and `auxiliary.idx` below a canonical
+index UUID for this read. The writer still rejects new index files. A worker
+retains up to 8 MiB of index data for the request. Passing all pinned fragments
+alongside the chosen index segment keeps unindexed additions searchable.
+An explicit comparison additionally reads every live key on each side.
+Opening the comparison adds no search requests until the reviewer runs it.
+
+| [Sandbox qualification](../../scripts/e2e/test_lance_ranges.py) | Worker range reads | Bytes in one macOS run | Test ceiling |
+| --- | ---: | ---: | --- |
+| 32,768 rows × 128 float32, 32 partitions, top two by vector | 22 | 2,041,118 | 64 ranges, below 4 MiB |
+| 512 live rows after a delete and append, key verification on one side | 25 | 30,533 | 32 ranges, below 256 KiB |
+
+These counts precede broker reuse. The first fixture recovered the queried
+record. The second recovered a new key above the safe JavaScript integer range
+and excluded the deleted row. They do not measure general recall. Budget two
+bounded worker invocations per comparison plus one ordinary row page when
+using a base row. At most 16 MiB of range payload per worker, zero index
+LIST, PUT or DELETE operations and zero retained artifacts. Measure origin
+GETs, HEADs, metadata traffic, retries and latency separately for each store.
+
+Run `python -B crab/scripts/e2e/qualify_lance_retrieval.py` from the root with
+the debug worker on PATH. The [recall probe](../../scripts/e2e/qualify_lance_retrieval.py)
+compares four-probe results with exhaustive float64 squared L2 over 32,768
+float32 vectors of dimension 128. Each workload uses 32 held-out queries.
+
+| Synthetic distribution | Mean recall@10 | Max worker ranges | Max worker bytes |
+| --- | ---: | ---: | ---: |
+| Uniform random | 24.1% | 26 | 2,288,222 |
+| 32 separated clusters | 100% | 26 | 5,864,936 |
+
+Index training varies between builds. The uniform run missed the proposed
+95% recall gate by a wide margin. Do not require this comparison for release
+approval. Validate representative queries against an exact reference before
+choosing a probe budget. A changed rank can reflect an index rebuild even
+when the underlying row is unchanged.
+
 ### Bounded search cost
 
 The partition key includes the source Git tree or file object ID, exact table
@@ -90,7 +142,10 @@ on streaming, partition quotas, checkpoint recovery and measured recall.
 
 From the repository root, use the Python environment described under
 [reproduction](#reproduce-the-measurements) and install
-`lance-namespace==0.8.6`. Build the embedded UI first and put the debug
+`lance-namespace==0.8.6`. For the private PR test, export
+`PLAYWRIGHT_BROWSERS_PATH` pointing at the Python Playwright browser cache
+and run `python -m playwright install chromium` there. The test uses an
+isolated home directory. Build the embedded UI first and put the debug
 decoder on PATH. Use a fresh fixture directory. Omitting `--rows` selects
 the small Git, LFS, native storage, search and browser checks.
 
