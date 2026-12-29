@@ -25,6 +25,8 @@ RECOVERY = (
     "background_retries_keep_one_private_result_and_recheck_access",
     "replacement_coordinator_publishes_once_to_the_original_background_run",
     "two_replicas_reduce_once_after_losing_a_completed_task",
+    "distributed_skew_splits_the_dominant_file_beside_an_intact_neighbor",
+    "distributed_external_sort_interleaves_runs_across_chunks_and_keeps_duplicates",
     "distributed_ordered_limits_merge_once_and_offset_stays_local",
     "distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan",
     "distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets",

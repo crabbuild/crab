@@ -1043,19 +1043,28 @@ async fn iceberg_gate(scenario: Gate) {
         // crash B owns the repository and A rejoins as a worker. Gate each
         // owner separately so killing a forwarding client cannot cancel B.
         let (other_gate, other_endpoint, _other_proxy) = storage_gate().await;
-        let first_endpoint = std::mem::replace(&mut fixture.storage_endpoint, other_endpoint);
+        let first_endpoint =
+            std::mem::replace(&mut fixture.storage_endpoint, other_endpoint.clone());
         let mut peer = fixture.start(&fixture.second).await;
         fixture.storage_endpoint = first_endpoint;
-        for (round, coordinator, survivor, gate) in
-            [(0, a, b, &gate), (1, b, a, &other_gate), (2, a, b, &gate)]
-        {
+        for (round, coordinator, survivor, gate) in [
+            (0, a, b, &gate),
+            (1, b, a, &other_gate),
+            (2, a, b, &gate),
+            (3, b, a, &other_gate),
+        ] {
             let grouped = round == 1;
             if round > 0 {
-                owner = if grouped {
-                    fixture.start(&fixture.first).await
-                } else {
-                    fixture.storage_endpoint = gate.upstream.clone();
+                owner = if round == 2 {
+                    // B must still go through its own gate when it takes
+                    // over the final ordered merge.
+                    fixture.storage_endpoint = other_endpoint.clone();
                     fixture.start(&fixture.second).await
+                } else {
+                    if round == 3 {
+                        fixture.storage_endpoint = gate.upstream.clone();
+                    }
+                    fixture.start(&fixture.first).await
                 };
                 std::mem::swap(&mut owner, &mut peer);
             }
@@ -1163,9 +1172,13 @@ async fn iceberg_gate(scenario: Gate) {
                 coordinator,
                 Uuid::now_v7(),
                 "export_rows",
-                "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id",
+                if round == 3 {
+                    "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY id DESC"
+                } else {
+                    "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id"
+                },
             );
-            if round == 2 {
+            if round >= 2 {
                 gate.pause.store(DURING_EXPORT, Ordering::Release);
                 large
                     .url_mut()
@@ -1228,9 +1241,13 @@ async fn iceberg_gate(scenario: Gate) {
                             .values(),
                     );
                 }
+                if round == 3 {
+                    assert!(ids.into_iter().eq((0..300_001).rev()));
+                    break;
+                }
                 ids.sort_unstable();
                 assert!(ids.into_iter().eq(0..300_001));
-                break;
+                continue;
             }
             let mut results = Vec::new();
             for mut background in [submit(coordinator, Uuid::now_v7()), large] {

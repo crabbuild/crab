@@ -140,6 +140,31 @@ async fn shrinking_fleet_reuses_only_successful_peers_for_pending_slots() {
     assert_eq!(replies, [false, true, true, true]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_peer_takes_another_slot_while_a_straggler_is_running() {
+    let done = tokio::sync::Notify::new();
+    let replies = super::assign_pending(&[1, 2, 3], 2, |slot, peer| {
+        let done = &done;
+        async move {
+            if slot == 1 {
+                done.notified().await;
+                return false;
+            }
+            assert_eq!(peer, 1);
+            if slot == 3 {
+                done.notify_one();
+            }
+            true
+        }
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), replies)
+            .await
+            .unwrap(),
+        [false, true, true]
+    );
+}
+
 #[tokio::test]
 async fn peer_failures_leave_unassigned_slots_for_checkpoint_reconciliation() {
     let replies = super::assign_pending(&[1, 2, 3], 1, |_, _| std::future::ready(false)).await;

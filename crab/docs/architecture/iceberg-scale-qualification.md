@@ -443,6 +443,36 @@ showed long tail latency. Recheck on the deployed Cellar revision and
 independent storage before setting a service objective. These small inputs
 exercise scheduling and result integrity only.
 
+#### Skewed files and background external sorting
+
+The [HTTP tests](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+ran on one Mac with native worker processes and an in-memory object store.
+Both checks require peer acknowledgements.
+
+| Trial | Observed result |
+| --- | --- |
+| Three hosts, one 60-group file and one single-group file | Two peers participated. The plan read two manifests. Four data GETs covered the shared file on all three hosts and the other file on one host. All 61 groups contributed once and all 120 rows matched. |
+| Two hosts, each input file containing the same 150,000 distinct keys, eight projected columns | Two sorted runs produced four private chunks. Verification and merge used eight shuffle GETs and zero HEADs. Publication wrote two result objects. Download read both without fetching the shuffle again. Each ID appeared twice in descending order across all 300,000 rows. |
+
+The [coordinator loss test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+passed four successive process kills in 565.70 seconds on local RustFS.
+The fourth interrupted the second result PUT for an ordered export.
+The partial export remained private. After 115 seconds without a client
+retry the survivor reported both slots reused and returned all 300,001
+IDs in descending order at the original commit.
+
+A separate three-minute run on the small three-host fixture above
+completed 218 queries per tenant with RustFS coordination. Each tenant
+ran 72 ordered limits and 22 durable queries, with zero task replays.
+Query p99 was 1,839 and 1,908 ms respectively. History p99 was 846
+and 813 ms. The load mix used top-one queries for ordering. It does
+not measure sustained external sort throughput.
+
+These tests cover file imbalance and a multichunk merge. They do not
+measure skew within a hash bucket or force DataFusion to exhaust its
+in-memory sort pool. See [external sorting](iceberg-query.md#distributed-external-sorting)
+for the run and staging limits.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)

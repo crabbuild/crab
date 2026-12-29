@@ -20,7 +20,11 @@ pub(super) fn order(plan: &LogicalPlan) -> Option<(usize, Vec<SortExpr>)> {
     let SkipType::Literal(0) = limit.get_skip_type().ok()? else {
         return None;
     };
-    let LogicalPlan::Sort(sort) = limit.input.as_ref() else {
+    Some((n, keys(&limit.input)?))
+}
+
+pub(super) fn keys(plan: &LogicalPlan) -> Option<Vec<SortExpr>> {
+    let LogicalPlan::Sort(sort) = plan else {
         return None;
     };
     let LogicalPlan::Projection(project) = sort.input.as_ref() else {
@@ -51,7 +55,7 @@ pub(super) fn order(plan: &LogicalPlan) -> Option<(usize, Vec<SortExpr>)> {
             Expr::Column(Column::new_unqualified(field.name())).sort(key.asc, key.nulls_first),
         );
     }
-    Some((n, keys))
+    Some(keys)
 }
 
 pub(super) async fn merge(

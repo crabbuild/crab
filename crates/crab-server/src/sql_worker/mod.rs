@@ -2,6 +2,7 @@
 mod compare;
 mod exchange;
 mod lineage;
+mod ordered;
 mod partial;
 mod planner;
 mod policy;
@@ -172,6 +173,10 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
     if matches!(operation, Operation::Stream) && kind == InputKind::Iceberg {
         return stream::send(query).await;
     }
+    if let Operation::MergeSorted { partitions } = operation {
+        let stream = ordered::merge(&query, partitions, std::path::Path::new("."))?;
+        return stream::send_rows(stream, lineage::metadata(&query.plan)).await;
+    }
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
     }
@@ -308,6 +313,7 @@ async fn prepare(
         && let [scan] = plans.as_mut_slice()
         && !scan.additive
     {
+        scan.ordered = top_n::keys(&plan).is_some();
         scan.top_n = top_n::order(&plan).map(|(limit, _)| limit);
         partial::averages(&plan, scan)?
     } else {
