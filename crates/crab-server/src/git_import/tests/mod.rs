@@ -59,6 +59,7 @@ async fn published_snapshot_worker_loss(legacy: bool) {
         fork_head: None,
         default_branch_only: false,
         mirror: false,
+        include_issues_and_pulls: false,
         source: "https://127.0.0.1:1/offline-source.git".into(),
         owner: "team".into(),
         name: "imported".into(),

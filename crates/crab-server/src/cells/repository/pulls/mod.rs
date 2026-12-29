@@ -493,6 +493,7 @@ pub(crate) use lifecycle::{
 
 mod reviews;
 pub(crate) use reviews::dismissals as review_dismissals;
+pub(super) use reviews::insert_statement as review_statement;
 pub(crate) use reviews::pending as pending_reviews;
 pub(crate) use reviews::{
     CreatePullReview, GetPullReview, GetPullReviewSubmission, ListPullReviews, UpdatePullReview,
@@ -512,7 +513,7 @@ use storage::{
     pull_child_digest, review_from_row, update_pull_row,
 };
 
-pub(super) use operations::validate_oid;
+pub(super) use operations::{insert, validate_oid, validate_ref};
 
 pub(super) mod review_threads;
 

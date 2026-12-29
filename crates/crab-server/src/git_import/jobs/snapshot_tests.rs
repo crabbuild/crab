@@ -119,6 +119,7 @@ async fn snapshot_fixture_store(store: Store) -> (Jobs, Writer) {
         fork_head: None,
         default_branch_only: false,
         mirror: false,
+        include_issues_and_pulls: false,
         token: Some("replaceable-secret".into()),
     };
     let writer = jobs

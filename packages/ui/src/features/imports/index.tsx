@@ -62,7 +62,7 @@ import {
   type RepositoryVisibility,
 } from "@/lib/api";
 import { VisibilityFieldSet } from "@/features/repository/destination-fields";
-import { parseGitRepository } from "./source";
+import { isGitHubRepository, parseGitRepository } from "./source";
 import {
   readImportIntent,
   readAbandonedImportIntent,
@@ -91,6 +91,7 @@ export interface ImportDraft {
   source: string;
   name: string;
   nameEdited: boolean;
+  includeIssuesAndPulls: boolean;
   description: string;
 }
 
@@ -270,6 +271,11 @@ export function GitImport({
       ? loadedIntent.value.body.default_branch_only
       : true,
   );
+  const [includeIssuesAndPulls, setIncludeIssuesAndPulls] = useState(
+    loadedIntent.value?.kind === "git"
+      ? !!loadedIntent.value.body.include_issues_and_pulls
+      : !!draft?.includeIssuesAndPulls,
+  );
   const [mirror, setMirror] = useState(
     loadedIntent.value?.kind === "git" && !!loadedIntent.value.body.mirror,
   );
@@ -286,6 +292,10 @@ export function GitImport({
   const [showToken, setShowToken] = useState(false);
   const [nameEdited, setNameEdited] = useState(draft?.nameEdited ?? false);
   const [job, setJob] = useState<GitImportJob>();
+  const github = job?.github;
+  const importingHistory =
+    job?.state === "succeeded" &&
+    (github?.state === "queued" || github?.state === "running");
   const forkJob = Boolean(fork || job?.fork_source);
   const operation = forkJob ? "fork" : "import";
   const visibilities: RepositoryVisibility[] = job
@@ -328,7 +338,10 @@ export function GitImport({
       !jobId ||
       submitting ||
       cancelling ||
-      (job && job.state !== "queued" && job.state !== "running")
+      (job &&
+        job.state !== "queued" &&
+        job.state !== "running" &&
+        !importingHistory)
     )
       return;
     const controller = new AbortController();
@@ -366,7 +379,7 @@ export function GitImport({
             }
           });
       },
-      job ? 1_500 : 0,
+      importingHistory ? 5_000 : job ? 1_500 : 0,
     );
     return () => {
       controller.abort();
@@ -374,6 +387,7 @@ export function GitImport({
     };
   }, [
     cancelling,
+    importingHistory,
     job,
     jobId,
     operation,
@@ -386,6 +400,7 @@ export function GitImport({
     if (
       job?.state === "succeeded" &&
       job.repository &&
+      (!job.github || job.github.state === "succeeded") &&
       notifiedJob.current !== job.id
     ) {
       notifiedJob.current = job.id;
@@ -400,7 +415,7 @@ export function GitImport({
       } catch {
         // The catalog can still open the imported repository.
       }
-      onImported(job.repository);
+      if (!job.github) onImported(job.repository);
     }
   }, [job, onImported, storageKey]);
 
@@ -425,6 +440,9 @@ export function GitImport({
     setDescription(original?.body.description ?? "");
     setDefaultBranchOnly(
       original?.kind === "fork" ? original.body.default_branch_only : true,
+    );
+    setIncludeIssuesAndPulls(
+      original?.kind === "git" && !!original.body.include_issues_and_pulls,
     );
     setMirror(original?.kind === "git" && !!original.body.mirror);
     setVisibility(
@@ -642,6 +660,9 @@ export function GitImport({
       name: repositoryName.trim(),
       description: description.trim() || undefined,
       visibility: selectedVisibility ?? "private",
+      ...(!fork && includeIssuesAndPulls && isGitHubRepository(sourceValue)
+        ? { include_issues_and_pulls: true }
+        : {}),
       ...(!fork && mirror ? { mirror: true } : {}),
       ...(jobOrganization && Object.keys(properties).length
         ? { properties }
@@ -812,7 +833,9 @@ export function GitImport({
             : job?.resumable
               ? forkJob
                 ? "Resume fork"
-                : "Resume import"
+                : job.state === "succeeded"
+                  ? "Resume GitHub history"
+                  : "Resume import"
               : frozen
                 ? "Retry original import submission"
                 : forkJob
@@ -1100,6 +1123,7 @@ export function GitImport({
                   source,
                   name,
                   nameEdited,
+                  includeIssuesAndPulls,
                   description,
                 })
               : !forkJob && (
@@ -1217,7 +1241,33 @@ export function GitImport({
           ))}
         {!forkJob && (
           <FieldSet>
-            <FieldLegend variant="label">Sync options</FieldLegend>
+            <FieldLegend variant="label">Import options</FieldLegend>
+            {isGitHubRepository(job?.source ?? source) && (
+              <Field orientation="horizontal" className="rounded-md border p-3">
+                <Checkbox
+                  id="git-import-github"
+                  aria-describedby="git-import-github-help"
+                  checked={job ? !!github : includeIssuesAndPulls}
+                  disabled={fixedDestination}
+                  onCheckedChange={(checked) =>
+                    setIncludeIssuesAndPulls(checked === true)
+                  }
+                />
+                <FieldContent>
+                  <FieldLabel htmlFor="git-import-github">
+                    Import GitHub issues and pull requests
+                  </FieldLabel>
+                  <FieldDescription id="git-import-github-help">
+                    Open the repository as soon as Git is ready. Crab copies
+                    issues, pull requests, labels, assignees, comments and
+                    submitted reviews once in the background. GitHub approvals
+                    do not count toward Crab merge requirements.
+                    {selectedVisibility === "public" &&
+                      " Imported issues and pull requests will be public."}
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+            )}
             <div className="rounded-md border p-3">
               <Field orientation="horizontal">
                 <Checkbox
@@ -1406,6 +1456,24 @@ export function GitImport({
               <AlertIcon aria-hidden="true" />
             )}
             <span>{job.message}</span>
+            {github && job.state === "succeeded" && (
+              <span>
+                {importingHistory
+                  ? "Importing GitHub history"
+                  : github.state === "succeeded"
+                    ? "GitHub import complete"
+                    : "GitHub import paused"}
+                {" · "}
+                {github.issues} issues, {github.pulls} pull requests,{" "}
+                {github.labels} labels, {github.assignments} assignments,{" "}
+                {github.comments} comments, {github.reviews} reviews.{" "}
+                {importingHistory &&
+                  github.stage === "reviews" &&
+                  `Checked ${github.reviewed_pulls} of ${github.pulls} pull requests for reviews. `}
+                {github.skipped > 0 && `${github.skipped} items skipped. `}
+                {github.message}
+              </span>
+            )}
             {job.recovery && (
               <span>
                 This job needs offline operator inspection. Keep its original
@@ -1416,6 +1484,14 @@ export function GitImport({
               {jobOrganization ? (destinationName ?? job.owner) : job.owner}/
               {job.name}
             </code>
+            {github && importedHref && (
+              <Link
+                href={`/-/repositories/import?${new URLSearchParams({ ...(jobOrganization ? { organization: jobOrganization } : {}), import: job.id })}`}
+                className="git-import-result"
+              >
+                Import status link
+              </Link>
+            )}
             {jobOrganization && organizationPage && !importedHref && (
               <Link
                 href={

@@ -71,11 +71,14 @@ function intent(
           "visibility",
           "properties",
           "mirror",
+          "include_issues_and_pulls",
         ]) ||
         typeof value.body.source !== "string" ||
         !parseGitRepository(value.body.source) ||
         (value.body.owner !== undefined &&
           typeof value.body.owner !== "string") ||
+        (value.body.include_issues_and_pulls !== undefined &&
+          typeof value.body.include_issues_and_pulls !== "boolean") ||
         (value.body.mirror !== undefined &&
           typeof value.body.mirror !== "boolean") ||
         !["public", "private"].includes(String(value.body.visibility))
@@ -243,6 +246,7 @@ export function archiveAbandonedImport(
           ? original.body.owner !== job.owner
           : original.body.owner !== undefined) ||
         original.body.visibility !== job.visibility ||
+        (original.body.include_issues_and_pulls ?? false) !== !!job.github ||
         (original.body.mirror ?? false) !== (job.mirror ?? false) ||
         !sameGitSource(original.body.source, job.source))
   )

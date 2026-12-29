@@ -141,6 +141,7 @@ async fn pending_tagged_root_refuses_import_before_pack_lfs_or_mirror_credential
         fork_head: None,
         default_branch_only: false,
         mirror: true,
+        include_issues_and_pulls: false,
         source: host.url("source"),
         owner: "team".into(),
         name: "imported".into(),
