@@ -1,6 +1,8 @@
 //! A worker can pull only the next projected group of the pinned split.
 use super::*;
-use crate::cells::repository::dataset_sql::{LANES, Position, Task};
+use crate::cells::repository::dataset_sql::{
+    Batch, LANES, MAX_ROWS, Position, RESULT_BYTES, Row, Task, result_bytes,
+};
 use crate::iceberg::scan_plan::{Operation, Reduction};
 use crate::iceberg::{
     CatalogError,
@@ -257,7 +259,7 @@ pub(in crate::api::datasets) async fn reductions(
     let plan = bind(&mut worker, sql, &root.schema, InputKind::Dataset).await?;
     if plan.reductions.is_empty() || plan.join {
         return Err(input(
-            "Background queries require ungrouped COUNT or integer SUM, MIN or MAX with optional filters",
+            "Background queries require COUNT or integer SUM, MIN or MAX, optionally grouped by one projected text or integer key",
         ));
     }
     Ok(plan.reductions)
@@ -283,22 +285,34 @@ pub(in crate::api::datasets) async fn execute(
 pub(in crate::api::datasets) async fn partition(
     reader: &Reader<'_>,
     task: &Task,
-) -> Result<(Option<Position>, Vec<Option<String>>), Problem> {
+) -> Result<(Option<Position>, Option<Batch>), Problem> {
     let (rows, next) = scan(reader, &task.plan.root, &task.plan.sql, true, Some(task)).await?;
-    let [row] = rows.as_slice() else {
-        return Err(Error::Invalid.into());
+    let ops = &task.plan.reductions;
+    if rows.len() > MAX_ROWS {
+        return Ok((next, None));
+    }
+    let decode = |row: &Value| -> Result<Row, Error> {
+        ops.iter()
+            .map(|(name, _)| match row.get(name) {
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(Value::Null) => Ok(None),
+                _ => Err(Error::Invalid),
+            })
+            .collect()
     };
-    let values = task
-        .plan
-        .reductions
-        .iter()
-        .map(|(name, _)| match row.get(name) {
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(Value::Null) => Ok(None),
-            _ => Err(Error::Invalid),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((next, values))
+    let batch = if ops.iter().any(|(_, op)| *op == Reduction::Group) {
+        let rows = rows.iter().map(decode).collect::<Result<Vec<_>, _>>()?;
+        if result_bytes(ops, &rows).map_err(app::Error::Cell)? > RESULT_BYTES {
+            return Ok((next, None));
+        }
+        Batch::Multiple { rows }
+    } else {
+        let [row] = rows.as_slice() else {
+            return Err(Error::Invalid.into());
+        };
+        Batch::Scalar(decode(row)?)
+    };
+    Ok((next, Some(batch)))
 }
 
 async fn scan(
@@ -365,7 +379,7 @@ async fn scan(
             2 if plan.join => &mut cursors[1],
             _ => return Err(Error::Invalid.into()),
         };
-        // Only a proven scalar reduction may see a synthetic EOF. The Cell
+        // Only a proven mergeable plan may see a synthetic EOF. The Cell
         // merges its exact state and advances the pinned cursor atomically.
         if task.is_some()
             && groups > 0

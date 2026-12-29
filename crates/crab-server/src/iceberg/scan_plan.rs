@@ -108,6 +108,7 @@ impl ScanPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Reduction {
+    Group,
     Add,
     Min,
     Max,

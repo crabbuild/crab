@@ -2364,9 +2364,12 @@ These local tests do not measure live fleet latency or cost.
 #### Resumable background SQL
 
 Repository administrators can select **Run in background** on a prepared
-version-2 split. Submit an ungrouped `COUNT` or integer-column `SUM`,
+version-2 split. Submit a `COUNT` or integer-column `SUM`,
 `MIN` or `MAX` with optional filters. Multiple reductions and aliases are
-supported. Grouping, joins, DISTINCT, AVG, sorting and LIMIT require the
+supported. For up to 256 groups and 64 KiB of results, project a single
+text or integer group key, as in `SELECT label, COUNT(*) AS n FROM data GROUP BY label`.
+Null keys form one group. Oversized results fail without publishing partial rows.
+Joins, DISTINCT, AVG, sorting and LIMIT require the
 synchronous endpoint. The planner rejects expressions that cannot be
 merged exactly before a job is queued.
 

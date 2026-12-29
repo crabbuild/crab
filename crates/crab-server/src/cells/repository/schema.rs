@@ -115,6 +115,7 @@ pub(in crate::cells) fn ensure_ready(
             | (iceberg_query::Reader::ID, false)
             | (iceberg_query::Inspect::ID, false)
             | (dataset_jobs::Get::ID, false)
+            | (dataset_jobs::GetSearch::ID, false)
             | (dataset_jobs::Summaries::ID, false)
             | (dataset_jobs::Assistance::ID, false)
             | (dataset_jobs::Due::ID, false)
