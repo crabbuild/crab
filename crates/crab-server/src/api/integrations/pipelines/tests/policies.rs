@@ -314,6 +314,16 @@ async fn retrieval_regression_blocks_merge_until_repaired_head_is_confirmed() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the sandboxed Lance reader and Python qualification environment"]
 async fn private_lance_retrieval_release_cycle() {
+    qualify_release("qualify_lance_releases.py").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the Lance reader, Python with LanceDB, pyarrow and requests"]
+async fn private_lance_release_requires_verified_promotion_and_rollback() {
+    qualify_release("qualify_lance_release.py").await;
+}
+
+async fn qualify_release(script: &str) {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -322,14 +332,17 @@ async fn private_lance_retrieval_release_cycle() {
     let repo = &h.server.repositories.values()[0];
     let scratch = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new("python")
-        .args([
-            "-B",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../crab/scripts/e2e/qualify_lance_releases.py"
-            ),
-        ])
+        .arg("-B")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crab/scripts/e2e")
+                .join(script),
+        )
         .current_dir(scratch.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", scratch.path())
+        .env("TMPDIR", scratch.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -342,70 +355,26 @@ async fn private_lance_retrieval_release_cycle() {
         .write_all(format!("{session}\n").as_bytes())
         .await
         .unwrap();
-    while let Some(command) = commands.next_line().await.unwrap() {
-        match command.as_str() {
-            "prepare" => {
-                while crate::api::datasets::prepare_due(&h.server, repo)
-                    .await
-                    .unwrap()
-                {}
-            }
-            "audit" => h.drain_account_audit().await,
-            "sweep" => {
-                sweep(&h.server, repo, None).await.unwrap();
-            }
-            _ => panic!("unexpected qualification command"),
-        }
-        input.write_all(b"ok\n").await.unwrap();
-    }
-    let result = child.wait().await.unwrap();
-    h.close().await;
-    assert!(result.success());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the Lance reader, Python with LanceDB, pyarrow and requests"]
-async fn private_lance_release_requires_verified_promotion_and_rollback() {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-
-    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
-    let cookie = h.login().await;
-    let repo = &h.server.repositories.values()[0];
-    let scratch = tempfile::tempdir().unwrap();
-    let mut client = tokio::process::Command::new("python")
-        .arg("-B")
-        .arg(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../crab/scripts/e2e/qualify_lance_release.py"),
-        )
-        .current_dir(scratch.path())
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", scratch.path())
-        .env("TMPDIR", scratch.path())
-        .stdin(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let setup = json!({"origin": h.origin, "repository":repo.id, "cookie":cookie});
-    client
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(setup.to_string().as_bytes())
-        .await
-        .unwrap();
-    // The harness doesn't start the production pipeline worker.
+    // This harness has no background workers. Drain audit and drive jobs at
+    // the same boundaries as the clients, before issuing dependent requests.
     let status = tokio::time::timeout(Duration::from_secs(180), async {
-        loop {
-            tokio::select! {
-                status = client.wait() => break status.unwrap(),
-                _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                    sweep(&h.server,repo,None).await.unwrap();
+        while let Some(command) = commands.next_line().await.unwrap() {
+            match command.as_str() {
+                "prepare" => {
+                    while crate::api::datasets::prepare_due(&h.server, repo)
+                        .await
+                        .unwrap()
+                    {}
                 }
+                "audit" => h.drain_account_audit().await,
+                "sweep" => {
+                    sweep(&h.server, repo, None).await.unwrap();
+                }
+                _ => panic!("unexpected qualification command"),
             }
+            input.write_all(b"ok\n").await.unwrap();
         }
+        child.wait().await.unwrap()
     })
     .await;
     h.close().await;

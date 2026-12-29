@@ -20,6 +20,11 @@ from lancedb.index import IvfFlat
 CI = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
 
 
+def step(command):
+    print(command, flush=True)
+    assert input() == "ok"
+
+
 def qualify(config):
     origin = config["origin"]
     api = origin + "/api/repos/team/private"
@@ -34,6 +39,7 @@ def qualify(config):
             json={"owner": "team", "repository": "private", "access": access},
         )
         auth.raise_for_status()
+        step("audit")
         return auth.json()["token"]
 
     token, reader = issue("write"), issue("read")
@@ -203,6 +209,7 @@ def qualify(config):
         url = api + "/pulls/" + str(response.json()["number"])
         deadline = time.monotonic() + 65
         while True:
+            step("sweep")
             assert not errors, errors
             pull = browser.get(url).json()
             checks = pull["merge_requirements"]["checks"]
@@ -249,6 +256,7 @@ def qualify(config):
                     subprocess.check_output(
                         [
                             sys.executable,
+                            "-B",
                             CI / "retrieval_checks.py",
                             "--print-pin",
                             CI / "native_retrieval.json",
@@ -315,11 +323,12 @@ def qualify(config):
         )
         assert denied.status_code == 401
         print(
-            "Verified blocked regression, protected promotion, retry and forward rollback"
+            "Verified blocked regression, protected promotion, retry and forward rollback",
+            file=sys.stderr,
         )
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Qualification requires assertions")
-    qualify(json.load(sys.stdin))
+    qualify(json.loads(input()))

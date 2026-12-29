@@ -134,7 +134,7 @@ def run(config, ci):
     git("checkout", "-qb", "feature")
     failed = publish("feature", 1, "distractor")
     pin = json.loads(
-        subprocess.check_output([sys.executable, RUNNER, "--print-pin", POLICY])
+        subprocess.check_output([sys.executable, "-B", RUNNER, "--print-pin", POLICY])
     )
     connection = uid()
     setup = {
@@ -186,6 +186,7 @@ def run(config, ci):
         check = subprocess.run(
             [
                 sys.executable,
+                "-B",
                 RUNNER,
                 "--confirm",
                 "--server",
