@@ -975,7 +975,6 @@ impl RemoteGitRepository {
                                                         self,
                                                         &operation,
                                                         &unique,
-                                                        None,
                                                         &mut thin_bases,
                                                         cancellation,
                                                     )
@@ -1010,10 +1009,9 @@ impl RemoteGitRepository {
                                 }
                             } else {
                                 // A negotiated thin response can still be the exact union of
-                                // complete immutable members. Keep those packed entries and their
-                                // proven cross-member REF_DELTA bases intact instead of inflating
-                                // every entry through the response writer. Any overlap, missing
-                                // member, or unproven base falls through to the bounded generator.
+                                // complete immutable members, which is cheaper to send as such.
+                                // Any overlap, missing member, or base that the client is not
+                                // known to have falls through to the bounded generator.
                                 let selected_object_set =
                                     unique.iter().copied().collect::<HashSet<_>>();
                                 if unique.len() >= SELECTED_PACK_UNION_MIN_OBJECTS {
@@ -1025,7 +1023,6 @@ impl RemoteGitRepository {
                                         self,
                                         &operation,
                                         &unique,
-                                        Some(&selected_object_set),
                                         &mut thin_bases,
                                         cancellation,
                                     )
@@ -1110,12 +1107,12 @@ impl RemoteGitRepository {
         Ok(Some(pack))
     }
 
-    /// Deltas in one member can build on `selected_objects` of the others, if given.
+    /// No member may build on another one. Members that build on each other could make an
+    /// object depend on itself, which only [`generate_pack_with_operation`] rules out.
     async fn try_concatenate_selected_packs(
         repository: &RemoteGitRepository,
         operation: &crate::OperationContext,
         object_ids: &[ObjectId],
-        selected_objects: Option<&HashSet<ObjectId>>,
         thin_bases: &mut ThinBases<'_>,
         cancellation: &CancellationToken,
     ) -> Result<Option<GeneratedPack>> {
@@ -1139,9 +1136,7 @@ impl RemoteGitRepository {
             let Some((_, bases)) = pack.await? else {
                 return Ok(None);
             };
-            let is_sent =
-                |base: &ObjectId| selected_objects.is_some_and(|sent| sent.contains(base));
-            outside.extend(bases.into_iter().filter(|base| !is_sent(base)));
+            outside.extend(bases);
         }
         if !thin_bases.hold(&outside, cancellation).await? {
             return Ok(None);
@@ -1183,7 +1178,7 @@ impl RemoteGitRepository {
             selected_objects = object_ids.len(),
             source_bytes = source_artifact_bytes,
             response_bytes = pack.size,
-            thin_pack = selected_objects.is_some(),
+            thin_pack = !thin_bases.held.is_empty(),
             pack_generation_ms = started.elapsed().as_millis() as u64,
             "remote Git response pack concatenated from complete selected members"
         );
@@ -3209,14 +3204,7 @@ async fn generate_pack_with_operation(
     } else {
         None
     };
-    let mut selected_packs = locator_plan
-        .as_ref()
-        .map(|plan| {
-            plan.iter()
-                .map(|(oid, locator)| (*oid, locator.pack_id))
-                .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_default();
+    let mut chains = DeltaChains::default();
     let part_bytes = (runtime.resident.maximum() / GENERATION_PART_SHARE) as u64;
     for (batch_index, batch) in object_ids.chunks(OBJECT_BATCH_SIZE).enumerate() {
         if cancellation.is_cancelled() {
@@ -3254,24 +3242,25 @@ async fn generate_pack_with_operation(
             if locator_plan.is_none() {
                 // Earlier conservative parts already emitted their bases;
                 // only the current part can introduce a new dependency cycle.
-                selected_packs.clear();
-            }
-            for entry in &entries {
-                selected_packs.insert(entry.oid, entry.pack_id);
+                chains = DeltaChains::default();
             }
             // Combining representations from different packs can turn two valid
-            // physical chains into an OID cycle. Materialize the displaced edges
+            // physical chains into an OID cycle. Materialize the entry that closes it
             // before rewriting local deltas into the response's OID namespace.
-            let displaced = entries
+            let closes_cycle = |entry: &&crate::reader::RemoteGitPackedEntry| {
+                let base = entry.base_oid;
+                base.is_some_and(|base| !chains.link(entry.oid, base))
+            };
+            let cyclic = entries
                 .iter()
-                .filter(|entry| delta_base_is_displaced(entry, &selected_packs))
+                .filter(closes_cycle)
                 .map(|entry| entry.oid)
                 .collect::<HashSet<_>>();
             // Selected dense responses preserve REF_DELTA dependencies by object
             // ID. Conservative responses order entries for their historical
             // OFS_DELTA handling.
             let entries = if selected_objects.is_none() {
-                order_packed_entries(entries, &displaced)?
+                order_packed_entries(entries, &cyclic)?
             } else {
                 entries
             };
@@ -3285,7 +3274,7 @@ async fn generate_pack_with_operation(
                 .iter()
                 .map(|entry| {
                     let sent = selected_objects.unwrap_or(&emitted);
-                    let materialize = displaced.contains(&entry.oid)
+                    let materialize = cyclic.contains(&entry.oid)
                         || should_materialize_entry(entry, sent, &thin_bases.held);
                     if selected_objects.is_none() {
                         emitted.insert(entry.oid);
@@ -3429,14 +3418,40 @@ fn should_materialize_entry(
         .is_some_and(|base| !sent.contains(&base) && !thin_bases.contains(&base))
 }
 
-fn delta_base_is_displaced(
-    entry: &crate::reader::RemoteGitPackedEntry,
-    selected_packs: &HashMap<ObjectId, MerkleHash>,
-) -> bool {
-    entry
-        .base_oid
-        .and_then(|base| selected_packs.get(&base))
-        .is_some_and(|pack| *pack != entry.pack_id)
+/// What the deltas of one response build on.
+#[derive(Default)]
+struct DeltaChains {
+    /// For each delta an object that it builds on, not always the direct one.
+    below: HashMap<ObjectId, ObjectId>,
+}
+
+impl DeltaChains {
+    /// Let the delta `oid` build on `base`, unless `base` builds on `oid` already.
+    ///
+    /// Call this once for each delta.
+    fn link(&mut self, oid: ObjectId, base: ObjectId) -> bool {
+        // So far nothing is known below `oid`, so a chain through it ends there.
+        let is_new = self.end(base) != oid;
+        if is_new {
+            self.below.insert(oid, base);
+        }
+        is_new
+    }
+
+    /// Follow a chain as far as it is known.
+    fn end(&mut self, start: ObjectId) -> ObjectId {
+        let mut end = start;
+        while let Some(below) = self.below.get(&end) {
+            end = *below;
+        }
+        // The next walk from any of these objects takes one step.
+        let mut oid = start;
+        while oid != end {
+            let below = self.below.insert(oid, end);
+            oid = below.unwrap_or(end);
+        }
+        end
+    }
 }
 
 fn order_packed_entries(

@@ -4,6 +4,7 @@ use super::*;
 use crate::PackInventory;
 use bytes::Bytes;
 use crab_xet::hash::MerkleHash;
+use proptest::strategy::Strategy as _;
 
 #[tokio::test]
 async fn generated_pack_lease_drains_work_on_cancellation_and_lease_loss() {
@@ -1156,6 +1157,29 @@ fn pack_entries_are_ordered_base_first_across_a_deep_chain() {
     );
 }
 
+proptest::proptest! {
+    #[test]
+    fn a_link_is_refused_only_if_it_closes_a_circle(
+        links in proptest::collection::btree_map(0..12_u8, 0..12_u8, 0..12),
+        order in proptest::strategy::Just((0..12_u8).collect::<Vec<_>>()).prop_shuffle(),
+    ) {
+        let mut chains = DeltaChains::default();
+        let mut linked = HashMap::<u8, u8>::new();
+        for oid in order {
+            let Some(base) = links.get(&oid).copied() else {
+                continue;
+            };
+            let chain = std::iter::successors(Some(base), |oid| linked.get(oid).copied());
+            let closes_circle = { chain }.any(|below| below == oid);
+            let is_linked = chains.link(ObjectId::from([oid; 20]), ObjectId::from([base; 20]));
+            proptest::prop_assert_eq!(is_linked, !closes_circle);
+            if is_linked {
+                linked.insert(oid, base);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_delta_stays_only_if_the_client_gets_or_has_its_base() {
     let entry = packed_entry(2, Some(1));
@@ -1492,7 +1516,7 @@ fn valid_packed_entry(
 }
 
 #[tokio::test]
-async fn response_packs_preserve_bytes_across_displaced_delta_bases() {
+async fn copies_that_build_on_each_other_keep_all_deltas_but_one() {
     for representation in crate::reader::duplicate_representation_tests::Representation::ALL {
         for selected in [true, false] {
             let (repository, session, oids) =
@@ -1534,6 +1558,16 @@ async fn response_packs_preserve_bytes_across_displaced_delta_bases() {
             let index = gix_pack::index::File::at(&index_path, gix_hash::Kind::Sha1).unwrap();
             let actual = index.iter().map(|entry| entry.oid).collect::<HashSet<_>>();
             assert_eq!(actual, selected_oids);
+            let entries = gix_pack::data::File::at(&path, gix_hash::Kind::Sha1).unwrap();
+            let deltas = index.iter().filter(|entry| {
+                let entry = entries.entry(entry.pack_offset).unwrap();
+                entry.header.is_delta()
+            });
+            assert_eq!(
+                deltas.count(),
+                1,
+                "representation={representation:?}, selected={selected}"
+            );
         }
     }
 }
