@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use gix_hash::ObjectId;
 
 use super::OperationContext;
+use crate::budget::OperationBudget;
 use crate::objects::SharedTree;
 use crate::runtime::ObjectCacheKey;
 use crate::{BudgetDimension, EntryKind, Error, Result};
@@ -65,19 +66,36 @@ impl OperationContext {
         self.budget
             .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
             .await?;
-        let maximum = self.state.options.object_limits().max_object_bytes;
         let mut trees = HashMap::with_capacity(oids.len());
+        let collect = |oid, tree| {
+            trees.insert(oid, tree);
+        };
+        self.visit_trees_within(oids, &self.budget, collect).await?;
+        Ok(trees)
+    }
+
+    /// Hand the trees to `visit`, one after the other and in no certain order.
+    ///
+    /// A decoded tree takes several times the memory of its object. What `visit` does not
+    /// keep stays in the cache only, where it gives way to other reads.
+    pub(super) async fn visit_trees_within(
+        &self,
+        oids: BTreeSet<ObjectId>,
+        budget: &OperationBudget,
+        mut visit: impl FnMut(ObjectId, SharedTree),
+    ) -> Result<()> {
+        let maximum = self.state.options.object_limits().max_object_bytes;
         let mut missing = Vec::new();
         for oid in oids {
             let key = ObjectCacheKey::new(&self.state.identity, self.state.generation, oid);
             if let Some(tree) = self.state.runtime.cached_tree(&key, maximum).await {
-                trees.insert(oid, tree);
+                visit(oid, tree);
             } else {
                 missing.push(oid);
             }
         }
         if !missing.is_empty() {
-            for object in Box::pin(self.read_objects_uncharged(&missing)).await? {
+            for object in Box::pin(self.read_objects_within(&missing, budget)).await? {
                 let tree = self.parse_shared_tree(&object).await?;
                 let key =
                     ObjectCacheKey::new(&self.state.identity, self.state.generation, object.oid);
@@ -85,9 +103,9 @@ impl OperationContext {
                     .runtime
                     .insert_tree(key, tree.clone(), object.data.len() as u64)
                     .await;
-                trees.insert(object.oid, tree);
+                visit(object.oid, tree);
             }
         }
-        Ok(trees)
+        Ok(())
     }
 }

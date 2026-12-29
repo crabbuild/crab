@@ -4,6 +4,7 @@ mod delta_plan;
 mod edge_batch;
 mod edge_entry;
 mod index_batch;
+mod local_files;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;

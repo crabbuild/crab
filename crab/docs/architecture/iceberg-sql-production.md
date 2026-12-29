@@ -77,9 +77,13 @@ checkpointed Arrow runs from local disk in passes of up to four inputs.
 The 1 GiB checkpoint budget is divided among active sort slots.
 Placement splits a dominant file into row groups and considers remaining
 row capacity. Eligible ungrouped joins can
-[share one dominant bucket](iceberg-query.md#sharing-a-hot-join-bucket)
-between two reducers. Grouped join skew, multiple hot buckets, more
-logical tasks than slots and sustained mixed-fleet qualification remain open.
+[share multiple hot buckets](iceberg-query.md#sharing-a-hot-join-bucket)
+using disjoint pairs of reducers. An idle peer can accept a slot declined
+before execution. With more than four ordered runs, only the smallest runs
+needed to reach the final fan-in pass through intermediate files.
+The [elastic execution plan](iceberg-sql-elastic-execution.md) covers
+grouped join skew, more logical tasks than slots and sustained mixed-fleet
+qualification. These remain open.
 All release gates below remain open.
 
 ### Constraints at the baseline

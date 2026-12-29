@@ -98,6 +98,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
 | `api/fork_sync.rs`, `git/receive/fork_sync.rs` | Copy a missing upstream branch or fast-forward an existing one. |
 | `git_import/authority.rs` | Applies current creation visibility policy to the acting member of an organization Git import. |
+| `git_import/github/` | Optional GitHub history after Git publication. The Repository Cell command in `cells/repository/github_import/` imports bounded batches and records source identities atomically. Historical reviews never authorize a merge. |
 | `git_import/jobs/` | Actor-scoped durable import status and worker heartbeats. |
 | `git_import/workflow.rs` | Publishes the selected visibility at catalog readiness, after snapshot verification. |
 | `repository/commit_closures.rs` | Reconciles live and interrupted commit-closure writes. |

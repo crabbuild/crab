@@ -96,9 +96,13 @@ impl RemoteGitSnapshot {
         let budget_before = operation.budget_usage().await;
         let head_blob = read_blame_blob(self, path, operation).await?;
         let path_index = self.repository.path_state(operation).await?;
-        let head_oid = match &path_index {
-            Some(index) => index
-                .last_change(self.commit_oid, path, operation)
+        let mut changes = path_index.map(|index| {
+            let bytes = head_blob.bytes.len() as u64;
+            PathChanges::versions(index, path, bytes)
+        });
+        let head_oid = match &mut changes {
+            Some(changes) => changes
+                .last_change(self.commit_oid, operation)
                 .await?
                 .ok_or(Error::Corrupt {
                     stage: CorruptionStage::PathState,
@@ -168,10 +172,9 @@ impl RemoteGitSnapshot {
         visited.insert(current_commit.oid);
 
         'history: while let Some(parent_oid) = current_commit.parents.first().copied() {
-            let parent_commits = match &path_index {
-                Some(index) => {
-                    let Some(changed) = index.last_change(parent_oid, path, operation).await?
-                    else {
+            let parent_commits = match &mut changes {
+                Some(changes) => {
+                    let Some(changed) = changes.last_change(parent_oid, operation).await? else {
                         break;
                     };
                     let commits = vec![history_commit(changed, operation).await?];

@@ -429,6 +429,31 @@ request/byte budgets, the operation deadline, caller cancellation and runtime
 shutdown. This reader contract does not publish or discover capsule browse
 indexes; the maintenance owner must first bind them to the captured v2 state.
 
+First-parent history and blame of a path go from one change to the next. With path state
+they [read ahead](src/snapshot/path_changes.rs): they look up the next 8 changes, then 64,
+then up to 256, and fetch the commits, trees and versions of all of them together. Each
+such wave waits for storage once for the commits, once per directory level and once for
+the versions, plus any delta bases that lie apart.
+
+- A wave aims at a sixteenth of the object cache and of the remaining budget. A history
+  page looks up no more changes than it can show. If the changes of a wave took many
+  requests, the next wave is shorter, so that it takes about 256 of them.
+- A wave can need more than it aims at, because older versions can be far larger than the
+  current one. It ends before it takes more than a quarter of the remaining requests and
+  bytes, or inflates more than a sixteenth of the memory that all reads share.
+- Four waves of a process fetch at once, and others wait for their turn. A fetch fails if
+  it does not find its memory, so all pages together leave most of it alone.
+- Reads ahead count as requests and bytes. The walk still verifies and charges each object
+  that it uses, so logical limits and blame results are the same as without them.
+- A failed read ahead does not fail the walk, but nothing more is read ahead in it. The
+  walk meets the error itself if it gets to that object. What a failed wave took stays
+  charged, so a walk that needs over three quarters of its budget can run out of it.
+- Without an object cache, nothing is read ahead.
+
+When a server attaches [local copies](../crab-storage/docs/transport.md#keep-copies-on-the-local-disk)
+to its store, the first use of path state loads its files, the object index and the packs
+of a small repository there in the background.
+
 `walk_root_entry_commits` attributes listed root entries without path state. It
 reads first-parent waves of up to 256 graph-selected commits, confirms every raw
 parent link, and batch-reads each wave's root trees. Only pending entries are
@@ -460,9 +485,9 @@ latency; cold/warm request counts, bytes, CPU, memory, and tail latency still
 need measurement against a representative large repository.
 
 Point reads and bulk traversal have different cost shapes. A deep path has one
-dependent tree lookup per component on a cold runtime. History and blame can
-perform many small random reads, while an uncached archive may read every tree
-and blob. Services should reserve separate admission for these expensive
+dependent tree lookup per component on a cold runtime. Without path state, history
+and blame can perform many small random reads, while an uncached archive may read
+every tree and blob. Services should reserve separate admission for these expensive
 operations and should not infer archive or blame latency from root-listing
 latency.
 

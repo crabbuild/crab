@@ -87,7 +87,8 @@ dependency source before asserting provider behavior.
   `drop_local_blocks` when that check fails. They skip what verified retention skips,
   and pending objects. Wrap the origin that fills them together with `inner`, or a load
   escapes its observers. Each reader pays for its own range, never for the neighbours
-  that a load brings along.
+  that a load brings along. `load_local_blocks` can leave ranges out or fail, and tells
+  nobody. So nothing may rely on what it loads.
   Source: `crates/crab-storage/src/store/local_blocks.rs`.
 
 - Explicit CDN diagnostics use only admitted immutable read forms. They

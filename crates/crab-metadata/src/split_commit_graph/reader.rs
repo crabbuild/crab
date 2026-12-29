@@ -30,6 +30,19 @@ impl CommitGraphView<'_> {
         }
     }
 
+    /// Every file that a query can read pages of, with its length. A materialized graph
+    /// reads none.
+    pub fn files(&self) -> impl Iterator<Item = (&object_store::path::Path, u64)> {
+        let paged = match self {
+            Self::Materialized(_) => None,
+            Self::Paged(graph) => Some(graph),
+        };
+        paged.into_iter().flat_map(|graph| {
+            let lengths = graph.descriptor.layers.iter().map(|layer| layer.bytes);
+            graph.paths.iter().zip(lengths)
+        })
+    }
+
     pub(crate) fn ordinal_digest(&self) -> Result<std::borrow::Cow<'_, str>> {
         match self {
             Self::Materialized(graph) => Ok(graph.ordinal_digest().into()),

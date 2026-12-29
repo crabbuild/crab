@@ -942,6 +942,47 @@ async fn ordered_scan_spills_and_reclaims_disk_after_streaming_all_rows() {
     assert_eq!(runtime.disk_manager.used_disk_space(), 0);
 }
 
+#[test]
+fn ordered_merge_carries_large_runs_without_rewriting_them() {
+    use scan_plan::{MAX_SLOTS, MERGE_FAN_IN, intermediate_runs};
+    for width in 2..=MAX_SLOTS {
+        let rewrite = intermediate_runs(width);
+        let final_width = |n: usize| width - n + n.div_ceil(MERGE_FAN_IN);
+        assert!(final_width(rewrite) <= MERGE_FAN_IN);
+        assert!(rewrite == 0 || final_width(rewrite - 1) > MERGE_FAN_IN);
+        assert_ne!(rewrite % MERGE_FAN_IN, 1);
+    }
+}
+
+#[tokio::test]
+async fn five_runs_fit_scratch_for_only_two_small_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "select renamed from t order by renamed";
+    for (slot, count) in [1, 1, 500, 500, 500].into_iter().enumerate() {
+        let values = vec![Some(slot as i64); count];
+        let bytes = fixture(input(sql, &values, &[]), false).await.unwrap();
+        std::fs::write(dir.path().join(scan_plan::run_name(slot)), bytes).unwrap();
+    }
+    let query = prepared(input(sql, &[], &[])).await.unwrap();
+    // Rewriting four runs would require over 8 KiB for the values alone.
+    let mut stream = ordered::merge(&query, 5, dir.path(), 4096).await.unwrap();
+    let mut actual = Vec::new();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        actual.extend(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter(),
+        );
+    }
+    let expected = [Some(0), Some(1)]
+        .into_iter()
+        .chain((2..5).flat_map(|key| std::iter::repeat_n(Some(key), 500)));
+    assert!(actual.into_iter().eq(expected));
+}
+
 #[tokio::test]
 async fn multiple_passes_bound_scratch_and_preserve_null_order_across_all_slots() {
     let dir = tempfile::tempdir().unwrap();

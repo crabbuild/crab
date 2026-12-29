@@ -126,6 +126,7 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         git_log::tests::Exercise::ID => invoke_mutation::<git_log::tests::Exercise>(context, input),
         git_log::Settle::ID => invoke_mutation::<git_log::Settle>(context, input),
+        github_import::Import::ID => invoke_mutation::<github_import::Import>(context, input),
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
@@ -576,6 +577,9 @@ pub(in crate::cells) fn dispatch_read(
     input: serde_json::Value,
 ) -> crate::cells::Result<serde_json::Value> {
     match id {
+        github_import::ReviewSources::ID => {
+            invoke_read::<github_import::ReviewSources>(context, input)
+        }
         asset_retention::List::ID => invoke_read::<asset_retention::List>(context, input),
         asset_retention::Baseline::ID => invoke_read::<asset_retention::Baseline>(context, input),
         git_publication::Admit::ID => invoke_read::<git_publication::Admit>(context, input),

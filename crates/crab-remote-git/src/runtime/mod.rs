@@ -379,6 +379,8 @@ pub struct RemoteGitRuntime {
     /// them. A part takes them in this order.
     pub(crate) packed_room: crate::resident::Room,
     pub(crate) expanded_room: crate::resident::Room,
+    /// Room for what pages read ahead of their walks along a history.
+    pub(crate) ahead_room: crate::resident::Room,
     blame_flights: Arc<ReadFlights<BlameCacheKey, SharedBlame>>,
     blame_flight_admission: Arc<Semaphore>,
 }
@@ -526,6 +528,7 @@ impl RemoteGitRuntime {
             shutdown: CancellationToken::new(),
             packed_room: crate::resident::Room::new(resident.maximum()),
             expanded_room: crate::resident::Room::new(resident.maximum()),
+            ahead_room: crate::resident::Room::new(resident.maximum()),
             resident,
             blame_flights: ReadFlights::new(CacheAccess::Blame),
             blame_flight_admission: Arc::new(Semaphore::new(options.max_decode_concurrency)),
@@ -539,6 +542,7 @@ impl RemoteGitRuntime {
             resident: crate::resident::ResidentBudget::new(bytes, Arc::new(crate::NoopMetrics)),
             packed_room: crate::resident::Room::new(bytes),
             expanded_room: crate::resident::Room::new(bytes),
+            ahead_room: crate::resident::Room::new(bytes),
             ..Self::default()
         };
         runtime.resident.reclaim_from(&runtime.caches);

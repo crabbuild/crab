@@ -69,6 +69,7 @@ pub(crate) async fn recovery_job(
         fork_head: document.status.fork_head.clone(),
         default_branch_only: document.status.default_branch_only,
         mirror: document.status.mirror,
+        include_issues_and_pulls: document.status.github.is_some(),
         token: None,
     };
     if digest(&request)? != document.digest {
@@ -163,7 +164,8 @@ impl Jobs {
             status.recovery = None;
             status.repository = None;
             status.message = "An offline operator retired this unpublished reservation. Its original job and data are retained. Review a new import to create a distinct repository.".into();
-        } else if !active
+        } else if status.state != State::Succeeded
+            && !active
             && catalog.repositories.iter().any(|record| {
                 record.id == destination
                     && record.owner == status.owner
@@ -176,7 +178,11 @@ impl Jobs {
             // terminal or expired attempt recovers committed catalog evidence
             // here, without rediscovery or Git/Cell writes.
             status.state = State::Succeeded;
-            status.resumable = false;
+            // Publication may have outlived the worker before the GitHub phase started.
+            if let Some(progress) = &mut status.github {
+                progress.state = State::Interrupted;
+            }
+            status.resumable = status.github.is_some();
             status.recovery = None;
             status.repository = Some(Repository {
                 owner: status.owner.clone(),

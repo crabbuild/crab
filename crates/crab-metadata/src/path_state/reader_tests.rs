@@ -405,8 +405,8 @@ async fn paged_graph_binding_matches_materialized_attribution_without_layer_load
     );
 }
 
-#[tokio::test]
-async fn deletion_and_reset_candidates_survive_unrelated_commits_and_old_roots() {
+/// Six commits that delete and reset `foo` and the files in it.
+async fn resets() -> (Store, SplitCommitGraph, PathStateReader) {
     let graph = super::super::tests::graph_with_commits(6);
     let mutation = |path: &[u8], present, reset| PathStateMutation {
         path: path.to_vec(),
@@ -448,6 +448,63 @@ async fn deletion_and_reset_candidates_survive_unrelated_commits_and_old_roots()
     )
     .await
     .unwrap();
+    (store, graph, reader)
+}
+
+#[tokio::test]
+async fn changes_are_what_repeated_lookups_find() {
+    let (store, graph, reader) = resets().await;
+    let view = CommitGraphView::Materialized(&graph);
+    let mut expected = Vec::new();
+    let mut next = Some([6; 20]);
+    while let Some(start) = next {
+        let change = reader.changes(&store, view, &start, b"foo/b", 1);
+        let change = change.await.unwrap()[0];
+        // Commit n has n - 1 as its parent here.
+        next = change.commit.filter(|oid| oid[0] > 1);
+        next = next.map(|oid| [oid[0] - 1; 20]);
+        expected.push(change);
+    }
+    let changes = reader.changes(&store, view, &[6; 20], b"foo/b", 10);
+    assert_eq!(changes.await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn changes_end_at_their_limit() {
+    let (store, graph, reader) = resets().await;
+    let view = CommitGraphView::Materialized(&graph);
+    let changes = reader.changes(&store, view, &[6; 20], b"foo/b", 2);
+    let commits = changes
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|change| change.commit);
+    assert_eq!(commits.collect::<Vec<_>>(), [Some([6; 20]), Some([5; 20])]);
+}
+
+#[tokio::test]
+async fn changes_end_before_one_that_cannot_be_read() {
+    let (store, layout, graph, write) = fixture().await;
+    let view = CommitGraphView::Materialized(&graph);
+    let hash = &write.descriptor_hash;
+    let reader = PathStateReader::load(&store, &layout, hash, view, DEFAULT_MAX_PATH_STATE_BYTES);
+    let reader = reader.await.unwrap();
+    // The first of both commits stands alone in this layer.
+    let path = layout.repo_path(&write.index.descriptor.layers[0].path);
+    store.inner().delete(&path).await.unwrap();
+    let changes = reader.changes(&store, view, &[2; 20], b"tree/name-0001", 2);
+    let newest = PathChange {
+        start: [2; 20],
+        commit: Some([2; 20]),
+    };
+    assert_eq!(changes.await.unwrap(), [newest]);
+    let changes = reader.changes(&store, view, &[1; 20], b"tree/name-0001", 2);
+    assert!(changes.await.is_err());
+}
+
+#[tokio::test]
+async fn deletion_and_reset_candidates_survive_unrelated_commits_and_old_roots() {
+    let (store, graph, reader) = resets().await;
     for (commit, expected) in [
         (1, [1, 1]),
         (2, [2, 2]),
@@ -456,19 +513,14 @@ async fn deletion_and_reset_candidates_survive_unrelated_commits_and_old_roots()
         (5, [3, 5]),
         (6, [6, 6]),
     ] {
-        let actual = reader
-            .last_change(
-                &store,
-                CommitGraphView::Materialized(&graph),
-                &[commit; 20],
-                &[b"foo/a", b"foo/b"],
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            actual.into_iter().map(Option::unwrap).collect::<Vec<_>>(),
-            expected.map(|value| [value; 20])
-        );
+        let view = CommitGraphView::Materialized(&graph);
+        let mut actual = Vec::new();
+        let start = [commit; 20];
+        for path in [b"foo/a", b"foo/b"] {
+            let change = reader.changes(&store, view, &start, path, 1);
+            actual.push(change.await.unwrap()[0].commit.unwrap());
+        }
+        assert_eq!(actual, expected.map(|value| [value; 20]));
     }
     let visible = reader
         .latest(

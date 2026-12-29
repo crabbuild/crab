@@ -133,7 +133,11 @@ async fn shrinking_fleet_reuses_only_successful_peers_for_pending_slots() {
     let calls = std::cell::RefCell::new(Vec::new());
     let replies = super::assign_pending(&[1, 3, 4, 6], 2, |slot, peer| {
         calls.borrow_mut().push((slot, peer));
-        std::future::ready(peer != 0)
+        std::future::ready(if peer == 0 {
+            Dispatch::Unknown
+        } else {
+            Dispatch::Accepted
+        })
     })
     .await;
     assert_eq!(calls.into_inner(), [(1, 0), (3, 1), (4, 1), (6, 1)]);
@@ -148,13 +152,13 @@ async fn fast_peer_takes_another_slot_while_a_straggler_is_running() {
         async move {
             if slot == 1 {
                 done.notified().await;
-                return false;
+                return Dispatch::Unknown;
             }
             assert_eq!(peer, 1);
             if slot == 3 {
                 done.notify_one();
             }
-            true
+            Dispatch::Accepted
         }
     });
     assert_eq!(
@@ -167,7 +171,41 @@ async fn fast_peer_takes_another_slot_while_a_straggler_is_running() {
 
 #[tokio::test]
 async fn peer_failures_leave_unassigned_slots_for_checkpoint_reconciliation() {
-    let replies = super::assign_pending(&[1, 2, 3], 1, |_, _| std::future::ready(false)).await;
+    let replies =
+        super::assign_pending(&[1, 2, 3], 1, |_, _| std::future::ready(Dispatch::Unknown)).await;
+    assert_eq!(replies, [false]);
+}
+
+#[tokio::test]
+async fn refusal_moves_only_unstarted_work_to_an_idle_peer() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let replies = assign_pending(&[1, 3, 4], 3, |slot, peer| {
+        calls.borrow_mut().push((slot, peer));
+        async move {
+            match peer {
+                0 => {
+                    tokio::task::yield_now().await;
+                    Dispatch::Declined
+                }
+                1 => Dispatch::Unknown,
+                _ => Dispatch::Accepted,
+            }
+        }
+    })
+    .await;
+    assert_eq!(calls.into_inner(), [(1, 0), (3, 1), (4, 2), (1, 2)]);
+    assert_eq!(replies, [true, false, true]);
+}
+
+#[tokio::test]
+async fn repeated_refusals_stop_after_one_reassignment() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let replies = assign_pending(&[7], 4, |slot, peer| {
+        calls.borrow_mut().push((slot, peer));
+        std::future::ready(Dispatch::Declined)
+    })
+    .await;
+    assert_eq!(calls.into_inner(), [(7, 0), (7, 1)]);
     assert_eq!(replies, [false]);
 }
 

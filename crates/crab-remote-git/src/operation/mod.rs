@@ -1,5 +1,6 @@
 mod directory;
 mod tree_prefetch;
+mod version_prefetch;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -1016,6 +1017,14 @@ impl OperationContext {
         self.budget
             .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
             .await?;
+        self.read_commits_within(oids, &self.budget).await
+    }
+
+    async fn read_commits_within(
+        &self,
+        oids: &[gix_hash::ObjectId],
+        budget: &OperationBudget,
+    ) -> Result<Vec<crate::objects::SharedCommit>> {
         let mut retained = Vec::new();
         retained
             .try_reserve_exact(oids.len())
@@ -1046,7 +1055,7 @@ impl OperationContext {
         let objects = if missing.is_empty() {
             Vec::new()
         } else {
-            self.read_objects_uncharged(&missing).await?
+            self.read_objects_within(&missing, budget).await?
         };
         let mut objects = objects.into_iter();
         for slot in retained.iter_mut().filter(|slot| slot.is_none()) {
@@ -1192,18 +1201,25 @@ impl OperationContext {
         self.budget
             .charge(BudgetDimension::LogicalObjects, unique_oids.len() as u64)
             .await?;
-        let objects = self.read_objects_uncharged(&unique_oids).await?;
-        let mut unique_found = Vec::new();
-        unique_found
-            .try_reserve_exact(objects.len())
-            .map_err(|source| Error::Allocation {
-                requested: objects
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Option<TreeEntry>>()),
-                source,
-            })?;
+        let maximum = self.state.options.object_limits().max_object_bytes;
+        let mut unique_found = std::collections::HashMap::with_capacity(unique_oids.len());
         let mut comparisons = 0u64;
-        for object in objects {
+        let mut missing = Vec::new();
+        for oid in unique_oids {
+            let key = crate::runtime::ObjectCacheKey::new(
+                &self.state.identity,
+                self.state.generation,
+                oid,
+            );
+            let Some(tree) = self.state.runtime.cached_tree(&key, maximum).await else {
+                missing.push(oid);
+                continue;
+            };
+            let (entry, entry_comparisons) = find_tree_entry(&tree, parent, name)?;
+            comparisons = comparisons.saturating_add(entry_comparisons);
+            unique_found.insert(oid, entry);
+        }
+        for object in self.read_objects_uncharged(&missing).await? {
             let source_bytes = object.data.len() as u64;
             let tree = self.parse_shared_tree(&object).await?;
             let key = crate::runtime::ObjectCacheKey::new(
@@ -1217,7 +1233,7 @@ impl OperationContext {
                 .await;
             let (entry, entry_comparisons) = find_tree_entry(&tree, parent, name)?;
             comparisons = comparisons.saturating_add(entry_comparisons);
-            unique_found.push(entry);
+            unique_found.insert(object.oid, entry);
         }
         self.budget
             .charge(BudgetDimension::Entries, comparisons)
@@ -1232,14 +1248,8 @@ impl OperationContext {
                 source,
             })?;
         for oid in oids {
-            let position = unique_oids
-                .iter()
-                .position(|candidate| candidate == oid)
-                .ok_or(Error::InternalInvariant {
-                    invariant: "tree batch lost a requested object ID",
-                })?;
-            let entry = unique_found.get(position).ok_or(Error::InternalInvariant {
-                invariant: "tree batch result did not match requested object IDs",
+            let entry = unique_found.get(oid).ok_or(Error::InternalInvariant {
+                invariant: "tree batch lost a requested object ID",
             })?;
             found.push(entry.clone());
         }
@@ -1574,6 +1584,12 @@ impl OperationContext {
 
     pub(crate) async fn remaining_response_bytes(&self) -> u64 {
         self.budget.remaining(BudgetDimension::ResponseBytes).await
+    }
+
+    /// How many requests this made so far.
+    pub(crate) async fn requests(&self) -> u64 {
+        let usage = self.budget.usage().await;
+        usage.amount(BudgetDimension::StorageRequests)
     }
 
     pub(crate) async fn remaining_history_reads(&self) -> u64 {
