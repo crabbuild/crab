@@ -533,7 +533,7 @@ export function PullDatasets({
               a.get(selection)?.viewer &&
               b.get(selection)?.viewer && (
                 <Retrieval
-                  key={selection}
+                  key={"retrieval:" + selection}
                   repo={after.repo}
                   rev={after.rev}
                   base={before.rev}

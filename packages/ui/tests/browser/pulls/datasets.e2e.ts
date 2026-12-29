@@ -488,19 +488,17 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
       return route.fulfill({
         json: {
           commit,
-          splits: [
-            {
-              config,
-              split,
-              viewer: true,
-              files: [],
-              lance: {
-                format: "lance",
-                path: "articles.lance",
-                table_version: commit === head_oid ? "4" : "3",
-              },
+          splits: ["train", split].map((name) => ({
+            config,
+            split: name,
+            viewer: true,
+            files: [],
+            lance: {
+              format: "lance",
+              path: name + ".lance",
+              table_version: commit === head_oid ? "4" : "3",
             },
-          ],
+          })),
         },
       });
     if (url.pathname.endsWith("/rows")) {
@@ -548,6 +546,8 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
   });
   await page.goto("/team/project/pull/1");
   await page.getByText("Dataset changes", { exact: true }).click();
+  await page.getByRole("combobox", { name: "Compare dataset split" }).click();
+  await page.getByRole("option", { name: "default / articles" }).click();
   await page.getByText("Compare retrieval", { exact: true }).click();
   await page.getByLabel("Top results").fill("2");
   await page.getByLabel("Required result").fill("A17");
