@@ -563,7 +563,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     // Browser clients still pass the ordinary CSRF and repository ID checks.
     let dataset_read = catalog_read
         || (request.method() == axum::http::Method::POST
-            && repository_tail(request.uri().path()) == Some("datasets/retrieve"));
+            && matches!(
+                repository_tail(request.uri().path()),
+                Some("datasets/retrieve" | "datasets/lance/nearest")
+            ));
     let writes_repository = unsafe_method
         && !dataset_read
         && !git_read

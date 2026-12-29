@@ -22,6 +22,7 @@ use serde_json::json;
 mod edit;
 #[cfg(target_os = "linux")]
 mod linux;
+mod nearest;
 mod partition;
 #[path = "../../src/sql_worker/policy.rs"]
 mod policy;
@@ -183,8 +184,15 @@ async fn main() -> Result<()> {
     // Lance creates an empty spill directory per session. Allocate these under
     // parent-owned scratch before seccomp denies filesystem access. The parent
     // removes the directories even if this process exits during a scan.
-    let reader = session();
-    let writer = args.peek().is_some_and(|arg| arg == "--edit").then(session);
+    let reader = session(if args.peek().is_some_and(|mode| mode == "--nearest") {
+        8 << 20
+    } else {
+        0
+    });
+    let writer = args
+        .peek()
+        .is_some_and(|arg| arg == "--edit")
+        .then(|| session(0));
     #[cfg(target_os = "linux")]
     linux::confine()?;
     // Fail closed if the launcher accidentally runs this probe without confinement.
@@ -208,6 +216,7 @@ async fn main() -> Result<()> {
     // Read private inputs before the first object request. Never expose them in argv.
     let payload = match args.peek().map(String::as_str) {
         Some("--edit") => Some(read_input(4 << 20)?),
+        Some("--nearest") => Some(read_input(128 << 10)?),
         Some("--sql") => Some(read_input(16384)?),
         _ => None,
     };
@@ -258,6 +267,9 @@ async fn main() -> Result<()> {
     if let Some(input) = payload {
         if let Some(writer) = writer {
             return edit::process(&dataset, rows, &input, writer).await;
+        }
+        if args.peek().is_some_and(|mode| mode == "--nearest") {
+            return nearest::process(&dataset, rows, &input).await;
         }
         let query = String::from_utf8(input)?;
         let result = sql::query(dataset, &query).await?;
@@ -311,10 +323,10 @@ fn read_input(max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn session() -> Arc<Session> {
+fn session(index_cache: usize) -> Arc<Session> {
     let registry = ObjectStoreRegistry::empty();
     registry.insert("memory", Arc::new(MemoryStoreProvider));
-    Arc::new(Session::new(0, 8 << 20, Arc::new(registry)))
+    Arc::new(Session::new(index_cache, 8 << 20, Arc::new(registry)))
 }
 
 async fn open(

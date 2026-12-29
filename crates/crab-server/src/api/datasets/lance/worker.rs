@@ -68,6 +68,19 @@ pub(super) fn relative<'a>(key: &'a str, version: &str) -> Result<&'a str, Probl
     allowed.then_some(path).ok_or(Error::Invalid.into())
 }
 
+// Index paths are read-only capabilities for nearest queries. Keeping them
+// out of relative() also keeps the transaction writer from accepting segments.
+fn index_path(key: &str) -> Option<&str> {
+    let path = key.strip_prefix("table/")?;
+    let (segment, file) = path.strip_prefix("_indices/")?.split_once('/')?;
+    if !matches!(file, "index.idx" | "auxiliary.idx")
+        || uuid::Uuid::parse_str(segment).ok()?.to_string() != segment
+    {
+        return None;
+    }
+    Some(path)
+}
+
 struct File {
     source: sharded::Source,
     tail: Option<Bytes>,
@@ -152,6 +165,10 @@ pub(in crate::api::datasets) async fn scan(
             command.arg("--sql");
             ("json", &[sql.as_bytes()])
         }
+        Scan::Nearest(query) => {
+            command.arg("--nearest");
+            ("nearest", &[query])
+        }
         Scan::Edit(changes) => {
             command.arg("--edit");
             ("draft", &[changes])
@@ -224,6 +241,18 @@ pub(in crate::api::datasets) async fn scan(
             Batch(String, usize, u64),
         }
         match serde_json::from_slice(&line).map_err(Error::from)? {
+            Message::Size(op, code) if op == "invalid" && encoding == "nearest" => {
+                return Err(super::input(match code.as_str() {
+                    "key" => {
+                        "Use a nonempty string or integer key. Comparisons require unique keys on both revisions."
+                    }
+                    "index" => {
+                        "Choose a vector column with one local IVF_FLAT index covering live fragments."
+                    }
+                    "limit" => "Key verification supports up to 16,384 live rows per revision.",
+                    _ => "Check the float32 vector column, dimension and query values.",
+                }));
+            }
             Message::Size(op, code) if op == "invalid" && encoding == "draft" => {
                 return Err(super::input(match code.as_str() {
                     "schema" => {
@@ -264,7 +293,11 @@ pub(in crate::api::datasets) async fn scan(
                 } else {
                     table.table_version.clone()
                 };
-                let path = relative(&key, &version)?;
+                let path = if encoding == "nearest" && key.starts_with("table/_indices/") {
+                    index_path(&key).ok_or(Error::Invalid)?
+                } else {
+                    relative(&key, &version)?
+                };
                 if !files.contains_key(&key) {
                     let path = format!("{}/{path}", table.path);
                     match sharded::Source::open(reader.data, &path).await {
@@ -315,4 +348,27 @@ pub(in crate::api::datasets) async fn scan(
         }
     }
     Err(Problem::Budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearest_reads_only_canonical_index_files_and_never_stages_them() {
+        let dir = "table/_indices/01234567-89ab-cdef-0123-456789abcdef";
+        for file in ["index.idx", "auxiliary.idx"] {
+            let path = format!("{dir}/{file}");
+            assert!(index_path(&path).is_some());
+            assert!(relative(&path, "1").is_err());
+        }
+        for key in [
+            format!("{dir}/other.idx"),
+            format!("{dir}/../index.idx"),
+            "table/_indices/../index.idx".into(),
+            "table/_indices/0123456789abcdef0123456789abcdef/index.idx".into(),
+        ] {
+            assert!(index_path(&key).is_none());
+        }
+    }
 }
