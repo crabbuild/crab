@@ -1966,6 +1966,33 @@ activity through publication and blob verification. Scheduling affects the
 difference. Both fit the 4,096-request and 16 MiB response budgets.
 No external model or guest ran.
 
+**File attachment replay, 2026-12-29 at `dfd8603c9` (rebased as `499737570`).** The
+[event projection](../../../crates/crab-server/src/api/agents/views.rs)
+uses the existing journal record and sequence for `file_context`.
+It exposes the selected text, original citation and truncation flag.
+Ordinary file reads keep citation-only results. The projection test
+covers a blank line and a 4 KiB excerpt whose JSON escapes expand to
+24 KiB. Both fit a 32 KiB event response. The [phone test](../../../packages/ui/tests/browser/agents.e2e.ts)
+opened the saved text and its escaped representation at 375 CSS pixels
+without requesting any repository data. Revocation cleared both.
+
+[Embedded Chromium](../../../packages/ui/scripts/smoke-agent.mjs) on macOS
+ARM64 recovered the selected line after a lost Ask reply and reload.
+An expired reader lost the attachment. The [Develop test](../../../crates/crab-server/src/api/agents/publication_tests.rs)
+received the file event over SSE, replaced the source branch and reopened
+the saved conversation. It showed the original text and commit URL.
+A new conversation started on the current tip with no inherited selection
+or approval. For branch movement and an occupied proposal branch, the
+browser spans used 833 and 807 store requests respectively, reading
+534,561 and 528,090 bytes. Neither published a branch or PR.
+
+The issue-to-draft trial showed the same selected guidance after reload
+and checked the published blobs. Its in-memory store recorded 1,390 full
+GETs, 193 range GETs, 299 HEADs, 150 PUTs, 104 combined LIST and DELETE
+stream calls, zero copies and zero multipart starts. All three trials
+stayed under 4,096 requests and 16 MiB of response data each. They used a
+loopback model.
+
 **2026-12-28, pinned HTML selection at `b4e429fb7`.** The
 [Pi fixture](../../../crates/crab-server/src/api/agents/tests.rs)
 added a stylesheet and deleted a page. After the branch moved, the HTTP
