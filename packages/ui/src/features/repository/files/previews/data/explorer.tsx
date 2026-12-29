@@ -9,6 +9,14 @@ import {
 import { FieldSelect } from "@/components/ui/field-select";
 import { CopyButton } from "@/features/packages/copy-button";
 import { serializeQueryResult } from "./query";
+import { ListFilterPlusIcon } from "lucide-react";
+import { SortControls } from "./sort-controls";
+import {
+  filterRows,
+  operators,
+  numericOrder,
+  type RowFilter,
+} from "./row-filters";
 import { GridCell, useGrid } from "./grid-controls";
 import { formatCount } from "@/lib/format";
 import {
@@ -60,53 +68,74 @@ function compareCells(
 }
 
 export function matchingRows(rows: TableData["rows"], query: string) {
-  const term = query.trim().toLocaleLowerCase();
-  if (!term) return rows;
-  return rows.filter((row) =>
-    row.some((value) => displayCell(value).toLocaleLowerCase().includes(term)),
-  );
+  return filterRows(rows, { query, column: "all", match: "contains" });
 }
 
 export function useTableRows(
   data?: TableData,
   initial?: { search?: string; sort?: Sort },
+  layoutKey?: string,
 ) {
-  const grid = useGrid(data?.columns ?? []);
+  const grid = useGrid(data?.columns ?? [], 52, layoutKey);
   const [query, setQuery] = useState(initial?.search ?? "");
   const [column, setColumn] = useState("all");
-  const [match, setMatch] = useState("contains");
+  const [match, setMatch] = useState<RowFilter["match"]>("contains");
+  const [filters, setFilters] = useState<RowFilter[]>([]);
   const checkNull = match === "null" || match === "present";
   const [page, setPage] = useState(0);
-  const [sort, setSort] = useState<Sort | undefined>(initial?.sort);
+  const [sorts, setSorts] = useState<Sort[]>(
+    initial?.sort ? [initial.sort] : [],
+  );
+  const sort = sorts[0];
   useEffect(() => {
     setColumn("all");
     setMatch("contains");
     setQuery(initial?.search ?? "");
     setPage(0);
-    setSort(initial?.sort);
+    setSorts(initial?.sort ? [initial.sort] : []);
+    setFilters([]);
   }, [data, initial]);
   const ordered = useMemo(() => {
     const rows = data?.rows ?? [];
-    if (!sort) return rows;
-    return [...rows].sort((left, right) =>
-      compareCells(left[sort.column], right[sort.column], sort.direction),
+    if (!sorts.length) return rows;
+    // Mixed text columns retain their natural collation. Only use exact
+    // arithmetic if every non-null cell in the column is numeric text.
+    const numeric = sorts.map(({ column }) =>
+      rows.every((row) => {
+        const value = row[column];
+        return (
+          value == null ||
+          (typeof value === "string" && numericOrder(value, "0") !== undefined)
+        );
+      }),
     );
-  }, [data, sort]);
+    return [...rows].sort((left, right) => {
+      for (const [i, { column, direction }] of sorts.entries()) {
+        const a = left[column],
+          b = right[column];
+        const delta =
+          numeric[i] && typeof a === "string" && typeof b === "string"
+            ? (numericOrder(a, b) ?? 0) * (direction === "ascending" ? 1 : -1)
+            : compareCells(a, b, direction);
+        if (delta) return delta;
+      }
+      return 0;
+    });
+  }, [data, sorts]);
   // Only the grid paginates. Charts and downloads consume every matching row.
-  const term = (match === "equals" ? query : query.trim()).toLocaleLowerCase();
-  const filtered = useMemo(() => {
-    if (column === "all") return matchingRows(ordered, query);
-    function matches(value: unknown) {
-      if (match === "null") return value == null;
-      if (match === "present") return value != null;
-      if (value == null) return false;
-      const text = displayCell(value).toLocaleLowerCase();
-      return match === "equals" ? text === term : text.includes(term);
-    }
-    return term || checkNull
-      ? ordered.filter((row) => matches(row[Number(column)]))
-      : ordered;
-  }, [ordered, query, term, checkNull, column, match]);
+  const kept = useMemo(
+    () => filters.reduce(filterRows, ordered),
+    [filters, ordered],
+  );
+  const filtered = useMemo(
+    () => filterRows(kept, { column, match, query }),
+    [kept, column, match, query],
+  );
+  const editing = !!(match === "equals" ? query : query.trim()) || checkNull;
+  const invalid =
+    (match === "above" || match === "below") &&
+    editing &&
+    numericOrder(query.trim(), "0") === undefined;
   return {
     grid,
     column,
@@ -114,12 +143,30 @@ export function useTableRows(
     match,
     setMatch,
     checkNull,
+    filters,
+    editing,
+    invalid,
+    keep() {
+      setFilters([
+        ...filters,
+        { column, match, query: checkNull ? "" : query },
+      ]);
+      setQuery("");
+      setColumn("all");
+      setMatch("contains");
+      setPage(0);
+    },
+    remove(index: number) {
+      setFilters(filters.filter((_, i) => i !== index));
+      setPage(0);
+    },
     reset() {
       setQuery("");
       setColumn("all");
       setMatch("contains");
       setPage(0);
-      setSort(undefined);
+      setSorts([]);
+      setFilters([]);
     },
     query,
     setQuery(value: string) {
@@ -127,12 +174,16 @@ export function useTableRows(
       setPage(0);
     },
     sort,
-    setSort,
+    sorts,
+    updateSort(next: Sort[]) {
+      setSorts(next);
+      setPage(0);
+    },
     page,
     setPage,
     ordered,
     filtered,
-    searching: !!term || checkNull,
+    searching: editing || filters.length > 0,
   };
 }
 
@@ -142,12 +193,14 @@ export function DataTable({
   data,
   name,
   tableTools,
+  layoutKey,
 }: {
+  layoutKey?: string;
   tableTools?: boolean;
   data: TableData;
   name: string;
 }) {
-  const state = useTableRows(data);
+  const state = useTableRows(data, undefined, layoutKey);
   return (
     <DataExplorer
       tableTools={tableTools}
@@ -223,15 +276,10 @@ export function DataExplorer({
             {column !== "all" && (
               <FieldSelect
                 label="Match values"
-                options={{
-                  contains: "Contains",
-                  equals: "Equals",
-                  null: "Is null",
-                  present: "Is not null",
-                }}
+                options={operators}
                 value={match}
                 onValueChange={(value) => {
-                  setMatch(value);
+                  setMatch(value as RowFilter["match"]);
                   setPage(0);
                 }}
               />
@@ -245,7 +293,7 @@ export function DataExplorer({
               aria-label="Search rows"
               type="search"
               value={query}
-              placeholder="Search loaded rows"
+              placeholder={tableTools ? "Filter rows" : "Search loaded rows"}
               onChange={(event) => setQuery(event.target.value)}
             />
             <InputGroupAddon>
@@ -267,11 +315,23 @@ export function DataExplorer({
             )}
           </InputGroup>
         )}
-        {tableTools && (sort || query || column !== "all") && (
-          <Button size="sm" variant="ghost" onClick={reset}>
-            Reset
+        {tableTools && state.editing && !state.invalid && (
+          <Button
+            size="sm"
+            variant="outline"
+            title="Keep this condition and add another"
+            onClick={state.keep}
+          >
+            <ListFilterPlusIcon />
+            Keep filter
           </Button>
         )}
+        {tableTools &&
+          !!(sort || query || column !== "all" || state.filters.length) && (
+            <Button size="sm" variant="ghost" onClick={reset}>
+              Reset
+            </Button>
+          )}
         <div className="grid-summary flex flex-wrap items-center justify-between gap-2">
           <span className="muted text-sm tabular-nums" role="status">
             {searching &&
@@ -292,10 +352,55 @@ export function DataExplorer({
               }
             />
           )}
+          {tableTools && (
+            <SortControls
+              columns={data.columns}
+              sorts={state.sorts}
+              update={state.updateSort}
+            />
+          )}
           {!children && state.grid.tools}
         </div>
+        {tableTools && state.filters.length > 0 && (
+          <div
+            role="group"
+            aria-label="Applied filters"
+            className="flex w-full min-w-0 flex-wrap items-center gap-1.5"
+          >
+            <span className="text-xs text-muted-foreground">Match all</span>
+            {state.filters.map((rule, i) => {
+              const text = [
+                rule.column === "all"
+                  ? "Any"
+                  : data.columns[Number(rule.column)],
+                operators[rule.match].toLowerCase(),
+                rule.query,
+              ]
+                .join(" ")
+                .trim();
+              return (
+                <Button
+                  key={i}
+                  size="xs"
+                  variant="secondary"
+                  className="min-w-0 max-w-full"
+                  title={text}
+                  aria-label={"Remove filter " + text}
+                  onClick={() => state.remove(i)}
+                >
+                  <span className="truncate">{text}</span>
+                  <XIcon />
+                </Button>
+              );
+            })}
+          </div>
+        )}
       </header>
-      {searching && !filtered.length ? (
+      {state.invalid ? (
+        <p role="alert" className="p-3 text-sm text-destructive">
+          Enter an integer or decimal without separators.
+        </p>
+      ) : searching && !filtered.length ? (
         <p className="m-0 px-3 py-6 text-center text-sm text-muted-foreground">
           No loaded rows match this search.
         </p>
@@ -327,17 +432,27 @@ function TableGrid({
   tableTools?: boolean;
   server?: boolean;
 }) {
-  const { grid, sort, setSort, page, setPage, filtered, searching, query } =
+  const { grid, sort, sorts, page, setPage, filtered, searching, query } =
     state;
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const [pageSize, setPageSize] = useState(PAGE_SIZE);
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const current = Math.min(page, pages - 1);
   const scroll = useRef<HTMLDivElement>(null);
   // The grid stays mounted across pages. Reset only its vertical position.
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0;
-  }, [current, data, query, sort, state.column, state.match]);
-  const start = current * PAGE_SIZE;
-  const rows = filtered.slice(start, start + PAGE_SIZE);
+  }, [
+    current,
+    data,
+    query,
+    sorts,
+    state.column,
+    state.match,
+    state.filters,
+    pageSize,
+  ]);
+  const start = current * pageSize;
+  const rows = filtered.slice(start, start + pageSize);
   const summary =
     pages > 1
       ? `Showing ${(start + 1).toLocaleString()}–${(start + rows.length).toLocaleString()} of ${filtered.length.toLocaleString()}`
@@ -360,6 +475,8 @@ function TableGrid({
               </th>
               {grid.indices.map((columnIndex) => {
                 const column = data.columns[columnIndex];
+                const rank = sorts.findIndex((s) => s.column === columnIndex);
+                const rule = sorts[rank];
                 return (
                   <th
                     style={grid.style(columnIndex)}
@@ -374,25 +491,33 @@ function TableGrid({
                       className="data-sort"
                       variant="ghost"
                       size="xs"
-                      onClick={() => {
-                        setSort((current) => ({
+                      onClick={(event) => {
+                        const next: Sort = {
                           column: columnIndex,
                           direction:
-                            current?.column === columnIndex &&
-                            current.direction === "ascending"
+                            rule?.direction === "ascending"
                               ? "descending"
                               : "ascending",
-                        }));
-                        setPage(0);
+                        };
+                        if (tableTools && event.shiftKey)
+                          state.updateSort(
+                            rule
+                              ? sorts.map((s) => (s === rule ? next : s))
+                              : [...sorts, next],
+                          );
+                        else state.updateSort([next]);
                       }}
                     >
                       <span title={column}>{column}</span>
-                      {sort?.column === columnIndex &&
-                        (sort.direction === "ascending" ? (
+                      {rule &&
+                        (rule.direction === "ascending" ? (
                           <SortAscIcon data-icon="inline-end" />
                         ) : (
                           <SortDescIcon data-icon="inline-end" />
                         ))}
+                      {rule && sorts.length > 1 && (
+                        <span className="text-xs text-info">{rank + 1}</span>
+                      )}
                     </Button>
                     {grid.handle(columnIndex)}
                   </th>
@@ -438,6 +563,17 @@ function TableGrid({
       </div>
       <footer className="data-explorer-footer">
         <span className="muted">{data.note ?? summary}</span>
+        {tableTools && filtered.length > 25 && (
+          <FieldSelect
+            label="Rows per page"
+            value={String(pageSize)}
+            options={{ 25: "25 rows", 50: "50 rows", 100: "100 rows" }}
+            onValueChange={(v) => {
+              setPageSize(Number(v));
+              setPage(0);
+            }}
+          />
+        )}
         {pages > 1 && (
           <div className="data-pagination">
             <Button

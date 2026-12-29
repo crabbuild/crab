@@ -536,3 +536,94 @@ for (const writer of ["fork", "upstream"]) {
     });
   });
 }
+
+test("table conflicts stage a checked snapshot before committing the branch update", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const pull = (await mockPullRequest(page)).pull();
+  const path = ".iceberg/analytics/events.json";
+  const path_hex = Buffer.from(path).toString("hex");
+  const file = { path, path_hex, text: "conflict" };
+  const comparison = {
+    version: pull.version,
+    head_oid: pull.head_oid,
+    base_oid: pull.base_oid,
+  };
+  const update = {
+    ...comparison,
+    request_id: "019b21da-55c0-7000-8000-000000000128",
+  };
+  const address = "/api/repos/team/project/pulls/1";
+  const resolution = '{"format":"iceberg"}';
+  let published: unknown;
+  await page.route(
+    (url) => url.pathname === address,
+    (route) => route.fulfill({ json: { ...pull, can_update_branch: true } }),
+  );
+  await page.route(
+    (url) => url.pathname === address + "/update-branch",
+    (route) => {
+      const request = route.request();
+      if (request.method() === "GET")
+        return route.fulfill({
+          json: {
+            update,
+            conflicts: new URL(request.url()).searchParams.has("conflicts")
+              ? [file]
+              : [],
+          },
+        });
+      const input = request.postDataJSON();
+      if (!input.resolutions)
+        return route.fulfill({
+          status: 409,
+          json: {
+            error: {
+              code: "branch_update_conflict",
+              message: "Resolve conflicts",
+            },
+          },
+        });
+      published = input;
+      return route.fulfill({ json: { commit: "f".repeat(40) } });
+    },
+  );
+  await page.route("**/update-branch/appends", (route) => {
+    const input = route.request().postDataJSON();
+    expect(input).toEqual({
+      ...comparison,
+      path_hex,
+      stage: expect.any(Boolean),
+    });
+    return route.fulfill({
+      json: {
+        base_records: "2",
+        head_records: "3",
+        total_records: "6",
+        files: 3,
+        resolution: input.stage ? resolution : null,
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1");
+  await page.getByRole("button", { name: "Update branch" }).click();
+  await page.getByRole("button", { name: "Resolve conflicts" }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const editor = page.getByRole("dialog", { name: "Resolve conflicts" });
+  const publish = editor.getByRole("button", { name: "Commit merge" });
+  await editor
+    .getByRole("button", { name: "Check append compatibility" })
+    .click();
+  await expect(editor.getByText("Total records")).toBeVisible();
+  await expect(publish).toBeDisabled();
+  await editor.getByRole("button", { name: "Stage combined snapshot" }).click();
+  await expect(publish).toBeEnabled();
+  expect(published).toBeUndefined();
+  await publish.click();
+  await expect(editor).toBeHidden();
+  expect(published).toEqual({
+    ...update,
+    resolutions: [{ path_hex, text: resolution }],
+  });
+});

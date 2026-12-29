@@ -40,6 +40,7 @@ import type { QueryFormat, QueryRelation } from "./query";
 
 export type SqlEditorHandle = {
   focus: () => void;
+  selection: () => string;
   insertIdentifier: (name: string) => void;
 };
 
@@ -247,6 +248,12 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
     () => ({
       focus() {
         view.current?.focus();
+      },
+      selection() {
+        const state = view.current?.state;
+        return state
+          ? state.sliceDoc(state.selection.main.from, state.selection.main.to)
+          : "";
       },
       insertIdentifier(name) {
         const editor = view.current;

@@ -8,6 +8,7 @@ function object(value: unknown): value is Record<string, unknown> {
 
 export function submissionJournal<T extends Submission>(
   kind:
+    | "table"
     | "project"
     | "team"
     | "fork"

@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import {
   CalendarClockIcon,
+  ShieldCheckIcon,
   CheckCircle2Icon,
   CircleAlertIcon,
   Clock3Icon,
@@ -57,8 +58,13 @@ export function TableMaintenance(props: Props) {
     {
       interval: (status) => {
         if (status.running_since_ms !== null) return 10_000;
-        if (status.due_ms === null) return null;
-        return Math.max(10_000, status.due_ms - Date.now());
+        const next = Math.min(
+          status.due_ms ?? Infinity,
+          status.cleanup_due_ms ?? Infinity,
+        );
+        return Number.isFinite(next)
+          ? Math.max(10_000, next - Date.now())
+          : null;
       },
     },
   );
@@ -98,7 +104,9 @@ export function TableMaintenance(props: Props) {
                     }
                   >
                     {running
-                      ? "Running"
+                      ? status.recovering
+                        ? "Recovering"
+                        : "Running"
                       : due
                         ? "Due"
                         : enabled
@@ -164,6 +172,49 @@ export function TableMaintenance(props: Props) {
                       : "Future runs are off. The active run will finish."}
                   </p>
                 )}
+              </section>
+              <section
+                aria-label="Write recovery"
+                className="space-y-2 rounded-lg border p-3 sm:p-4"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <ShieldCheckIcon className="size-4 text-muted-foreground" />
+                  <h3 className="m-0 text-sm font-semibold">Write recovery</h3>
+                  <Badge variant="secondary">30 min replay window</Badge>
+                </div>
+                {status.recovering && (
+                  <p role="status" className="text-sm">
+                    Resuming interrupted maintenance with the original job ID.
+                    No action needed.
+                  </p>
+                )}
+                <p className="text-xs text-muted-foreground">
+                  Retry an unconfirmed write with its original request ID and
+                  unchanged content. Cleanup removes expired replay files and
+                  keeps table data intact.
+                </p>
+                <dl className="grid gap-2 border-t pt-2 text-xs sm:grid-cols-2">
+                  <div>
+                    <dt className="text-muted-foreground">
+                      Last cleanup batch
+                    </dt>
+                    <dd className="mt-1 font-medium">
+                      {status.last_cleanup_ms
+                        ? new Date(status.last_cleanup_ms).toLocaleString()
+                        : "No completed batches"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-muted-foreground">Next cleanup</dt>
+                    <dd className="mt-1 font-medium">
+                      {status.cleanup_due_ms
+                        ? status.cleanup_due_ms <= Date.now()
+                          ? "Pending cleanup"
+                          : new Date(status.cleanup_due_ms).toLocaleString()
+                        : "Queue empty"}
+                    </dd>
+                  </div>
+                </dl>
               </section>
               <RunHistory runs={status.history} />
             </div>
