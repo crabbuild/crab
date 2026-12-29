@@ -105,9 +105,11 @@ for the authorization boundary.
   order even when dataset preparation is disabled.
   The storage mover must first preserve the repository UUID, Cell, Git
   capsule receipts and private part keys. Install the destination in the
-  catalog with a higher generation. Crab verifies the frozen command and
-  exact ref transaction there. On a placement change it also checks the
-  length and SHA-256 of every part before activating the receipt.
+  catalog with a higher generation. Crab checks the copied receipt against
+  the original prefix in the frozen command and verifies the exact ref
+  transaction. It reads evidence only at the destination, without repairing
+  Git records. It also checks the length and SHA-256 of every part before
+  activating the receipt.
 - Inspect `entry.scope` for the verified destination. `entry.plan.scope`
   and the intent digest remain unchanged. A scope change clears reader
   grants. A current admin can grant access again. Reattach Git-only pins
@@ -142,8 +144,10 @@ publication add their existing costs. Reclaim uses at most one DELETE
 per planned part per attempt.
 
 Reconciliation adds one bounded ledger query per installed scope per server
-startup or scope change. Each receipt needs a Git proof lookup. At a new
-placement add one GET per retained part, up to 256 MiB per repository.
-A 64 MiB file with two small dependencies adds 18 GETs. A failed pass is
-eligible again after five minutes. Verified entries skip further part GETs.
-An idle reconciled scope issues no further recovery requests.
+startup or scope change. At a new placement, each Git proof needs two
+GETs for a terminal receipt and commit marker. A missing terminal receipt
+adds one GET for the intent. A missing marker adds one GET for the
+coordinator. Verification adds one GET per retained part, up to 256 MiB
+per repository. A 64 MiB file with two small dependencies adds 18 GETs. A failed
+pass is eligible again after five minutes. Verified entries skip further
+part GETs. An idle reconciled scope issues no further recovery requests.

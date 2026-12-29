@@ -148,9 +148,13 @@ async fn private_lance_qualification() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 })
-                .await
-                .unwrap();
+                .await;
                 drop(worker);
+                if saved.is_err() {
+                    // Surface the worker's failure without accepting a manual recovery.
+                    lance::reconcile(&h.server, &moved).await.unwrap();
+                }
+                let saved = saved.expect("worker did not reconcile the copied publication");
                 assert_eq!(saved.scope, index::scope(&moved));
                 assert!(saved.readers.is_empty() && saved.plan == original.plan);
                 origin.take_operations();

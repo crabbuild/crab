@@ -65,7 +65,7 @@ pub async fn ensure_capsule_plan_unattempted(
         read_optional(store, &receipt_path),
     )?;
     for record in intent.iter().chain(receipt.iter()) {
-        validate(router, record)?;
+        validate(router.repo_prefix(), record)?;
         if record.plan_id() != plan_id {
             return Err(corrupt(
                 "capsule publication admission",
@@ -104,7 +104,7 @@ pub fn bind_capsule_plan(
         committed_activation_id: None,
         transaction: transaction.clone(),
     };
-    validate(router, &intent)?;
+    validate(router.repo_prefix(), &intent)?;
     encode(&intent)?;
     Ok(intent)
 }
@@ -128,7 +128,7 @@ pub async fn publish_capsule_plan_receipt(
     router: &StoreLayout<Store>,
     intent: &CapsulePlanReceipt,
 ) -> Result<CapsulePlanReceipt> {
-    validate(router, intent)?;
+    validate(router.repo_prefix(), intent)?;
     validate_commit(store, router, intent).await?;
     write_exact(
         store,
@@ -146,7 +146,7 @@ pub async fn publish_capsule_plan_repair_receipt(
     intent: &CapsulePlanReceipt,
     committed_activation_id: &str,
 ) -> Result<CapsulePlanReceipt> {
-    validate(router, intent)?;
+    validate(router.repo_prefix(), intent)?;
     validate_content_hash(
         committed_activation_id,
         "committed activation id",
@@ -171,10 +171,19 @@ pub async fn read_capsule_plan_intent(
     router: &StoreLayout<Store>,
     plan_id: &str,
 ) -> Result<Option<CapsulePlanReceipt>> {
+    read_intent(store, router, plan_id, router.repo_prefix()).await
+}
+
+async fn read_intent(
+    store: &Store,
+    router: &StoreLayout<Store>,
+    plan_id: &str,
+    repo_prefix: &str,
+) -> Result<Option<CapsulePlanReceipt>> {
     validate_content_hash(plan_id, "plan id", "capsule mirror plan intent")?;
     let intent = read_optional(store, &router.capsule_plan_intent_path(plan_id)).await?;
     if let Some(intent) = &intent {
-        validate(router, intent)?;
+        validate(repo_prefix, intent)?;
         if intent.plan_id() != plan_id || intent.committed_activation_id.is_some() {
             return Err(corrupt(
                 "capsule mirror plan intent",
@@ -194,21 +203,37 @@ pub async fn read_capsule_plan_receipt(
     router: &StoreLayout<Store>,
     plan_id: &str,
 ) -> Result<Option<CapsulePlanReceipt>> {
+    read_copied_capsule_plan_receipt(store, router, plan_id, router.repo_prefix()).await
+}
+
+/// Verify historical commitment after an exact copy to a new placement.
+///
+/// The original prefix must come from the frozen command, independent of the
+/// receipt. Only the destination layout selects keys. Missing or uncommitted
+/// evidence returns `None` and no repairs are made in either placement.
+pub async fn read_copied_capsule_plan_receipt(
+    store: &Store,
+    router: &StoreLayout<Store>,
+    plan_id: &str,
+    original_repo_prefix: &str,
+) -> Result<Option<CapsulePlanReceipt>> {
     validate_content_hash(plan_id, "plan id", "capsule plan receipt")?;
     let receipt = match read_optional(store, &router.capsule_plan_receipt_path(plan_id)).await? {
-        Some(receipt) => receipt,
-        None => match read_capsule_plan_intent(store, router, plan_id).await? {
+        Some(receipt) => {
+            validate(original_repo_prefix, &receipt)?;
+            if receipt.plan_id() != plan_id {
+                return Err(corrupt(
+                    "capsule plan receipt",
+                    "object key differs from plan identity",
+                ));
+            }
+            receipt
+        }
+        None => match read_intent(store, router, plan_id, original_repo_prefix).await? {
             Some(intent) => intent,
             None => return Ok(None),
         },
     };
-    validate(router, &receipt)?;
-    if receipt.plan_id() != plan_id {
-        return Err(corrupt(
-            "capsule plan receipt",
-            "object key differs from plan identity",
-        ));
-    }
     Ok(read_committed_record(store, router, &receipt)
         .await?
         .map(|_| receipt))
@@ -222,7 +247,7 @@ pub async fn resolve_capsule_plan_receipt(
 ) -> Result<Option<CapsulePlanReceipt>> {
     validate_content_hash(plan_id, "plan id", "capsule mirror plan receipt")?;
     if let Some(receipt) = read_optional(store, &router.capsule_plan_receipt_path(plan_id)).await? {
-        validate(router, &receipt)?;
+        validate(router.repo_prefix(), &receipt)?;
         if receipt.plan_id() != plan_id {
             return Err(corrupt(
                 "capsule mirror plan receipt",
@@ -236,7 +261,7 @@ pub async fn resolve_capsule_plan_receipt(
     else {
         return Ok(None);
     };
-    validate(router, &intent)?;
+    validate(router.repo_prefix(), &intent)?;
     if intent.plan_id() != plan_id || !commit_is_visible(store, router, &intent).await? {
         return Ok(None);
     }
@@ -355,8 +380,8 @@ async fn ensure_commit_marker(
     }
 }
 
-fn validate(router: &StoreLayout<Store>, receipt: &CapsulePlanReceipt) -> Result<()> {
-    if receipt.version != CAPSULE_PLAN_VERSION || receipt.repo_prefix != router.repo_prefix() {
+fn validate(repo_prefix: &str, receipt: &CapsulePlanReceipt) -> Result<()> {
+    if receipt.version != CAPSULE_PLAN_VERSION || receipt.repo_prefix != repo_prefix {
         return Err(corrupt(
             "capsule mirror plan receipt",
             "receipt version or repository identity is invalid",

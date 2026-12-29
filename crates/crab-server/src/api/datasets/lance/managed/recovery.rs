@@ -55,7 +55,7 @@ async fn settle(
         .try_acquire()
         .map_err(|_| Problem::Capacity("request"))?;
     current_placement(server, repo).await?;
-    if !receive::frozen_file_committed(repo, &binding, &intended)
+    if !receive::frozen_file_committed(server, repo, &binding, &intended)
         .await
         .map_err(|source| Error::Publication(Box::new(source)))?
     {
