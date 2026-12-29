@@ -111,6 +111,7 @@ pub(in crate::cells) fn ensure_ready(
             | (iceberg_history::Cancel::ID, true)
             | (iceberg_query::Change::ID, true)
             | (dataset_sql::Inspect::ID, false)
+            | (dataset_sql::History::ID, false)
             | (iceberg_results::Fetch::ID, false)
             | (iceberg_query::Reader::ID, false)
             | (iceberg_query::Inspect::ID, false)

@@ -83,6 +83,8 @@ struct Job {
 pub(crate) struct View {
     pub id: Uuid,
     pub commit: String,
+    pub config: String,
+    pub split: String,
     pub source_rows: u64,
     pub checkpoints: u64,
     pub completed_lanes: usize,
@@ -282,6 +284,8 @@ impl Job {
         View {
             id: self.id,
             commit: self.plan.target.split.commit,
+            config: self.plan.target.split.config,
+            split: self.plan.target.split.split,
             source_rows: self.plan.rows,
             checkpoints: self.checkpoints,
             completed_lanes: self.lanes.iter().filter(|l| l.done).count(),
@@ -385,6 +389,46 @@ pub(super) fn pending(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Work>
             export: None,
         }),
     )
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Saved {
+    id: Uuid,
+    query: String,
+}
+
+pub(crate) struct History;
+
+impl Read for History {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 538;
+    type Input = (Target, Identity);
+    type Output = Vec<Saved>;
+
+    fn execute(cx: &mut Transaction<'_>, (target, actor): Self::Input) -> Result<Self::Output> {
+        target.scope.validate(cx)?;
+        let key = prefix(target.scope);
+        let ids = cx
+            .document::<Vec<Uuid>>(&format!("{key}/history"))?
+            .unwrap_or_default();
+        let mut results = Vec::new();
+        for path in
+            std::iter::once(key.clone()).chain(ids.iter().rev().map(|id| format!("{key}/{id}")))
+        {
+            if let Some(job) = cx.document::<Job>(&path)?
+                && job.owned(&actor)
+                && job.plan.target == target
+                && job.error.is_none()
+                && !job.active()
+            {
+                results.push(Saved {
+                    id: job.id,
+                    query: job.plan.sql,
+                });
+            }
+        }
+        Ok(results)
+    }
 }
 
 pub(crate) struct Inspect;

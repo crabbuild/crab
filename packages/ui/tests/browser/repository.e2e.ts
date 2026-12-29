@@ -13215,6 +13215,15 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   ).toBeVisible();
   await studio.getByRole("textbox", { name: "Server SQL" }).fill(grouped);
   await page.route("**/api/repos/team/project/datasets/queries?*", (route) => {
+    if (route.request().method() === "GET") {
+      const params = new URL(route.request().url()).searchParams;
+      expect(Object.fromEntries(params)).toEqual({
+        rev: oid,
+        config: "default",
+        split: "train",
+      });
+      return route.fulfill({ json: [{ id: job, query: grouped }] });
+    }
     expect(route.request().method()).toBe("POST");
     expect(route.request().postDataJSON()).toMatchObject({
       rev: oid,
@@ -13261,6 +13270,41 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     studio.getByRole("columnheader", { name: "background_count" }),
   ).toBeVisible();
   await expect(studio.getByText("SQL edited.")).toBeVisible();
+  await page.evaluate(() => {
+    for (const key of Object.keys(sessionStorage))
+      if (key.startsWith("crab:sql-job:")) sessionStorage.removeItem(key);
+  });
+  await page.reload();
+  await studio.getByText("Server SQL · Whole-split counts").click();
+  await studio.getByRole("button", { name: "Recent results" }).click();
+  await studio
+    .getByRole("button", { name: /SELECT label AS category/ })
+    .click();
+  await expect(studio.getByText("group-beta")).toBeVisible();
+  await expect(studio.getByRole("textbox", { name: "Server SQL" })).toHaveValue(
+    "SELECT MAX(key) FROM data",
+  );
+  await page.route(
+    `**/datasets/queries/${job}/export?format=parquet`,
+    (route) =>
+      route.fulfill({
+        headers: {
+          "Content-Disposition": "attachment; filename=result.parquet",
+        },
+        contentType: "application/vnd.apache.parquet",
+        body: "PAR1",
+      }),
+  );
+  const saved = page.waitForEvent("download");
+  await studio.getByRole("button", { name: "Saved PARQUET" }).click();
+  expect((await saved).suggestedFilename()).toBe(`query-${job}.parquet`);
+  await page.route(`**/datasets/queries/${job}/export?format=csv`, (route) =>
+    route.fulfill({ status: 404 }),
+  );
+  await studio.getByRole("button", { name: "Saved CSV" }).click();
+  await expect(
+    studio.getByText(/Download unavailable. Check recent results/),
+  ).toBeVisible();
   await expect(
     studio.getByRole("checkbox", { name: /Scan entire split/ }),
   ).not.toBeChecked();

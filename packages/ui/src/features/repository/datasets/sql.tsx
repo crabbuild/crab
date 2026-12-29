@@ -1,3 +1,4 @@
+import { SavedResult } from "./exports";
 import { Reproduce } from "./reproduce";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -454,6 +455,13 @@ export function ServerSql({
   const background = sharded && repo.can_admin && !repo.archived;
   const key = `crab:sql-job:${scope}`;
   type Job = { id: string; query: string };
+  const [recent, setRecent] = useState(false);
+  const history = useRequest<Job[]>(
+    recent && background
+      ? endpoint(repo, "datasets/queries", { rev, config, split })
+      : null,
+    repo.id,
+  );
   const [job, setJob] = useState<Job | null>(() => {
     if (!background || initialSql !== undefined) return null;
     try {
@@ -468,6 +476,7 @@ export function ServerSql({
     }
   });
   const remember = (next: Job | null) => {
+    setRecent(false);
     setJob(next);
     try {
       if (next) sessionStorage.setItem(key, JSON.stringify(next));
@@ -671,6 +680,18 @@ export function ServerSql({
             Run in background
           </Button>
         )}
+        {background && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={running || mutation.pending}
+            aria-expanded={recent}
+            onClick={() => setRecent(!recent)}
+          >
+            Recent results
+          </Button>
+        )}
       </form>
       <div className="my-2">
         <ViewTools
@@ -693,6 +714,40 @@ export function ServerSql({
           integer columns including all ORDER BY keys and use LIMIT 1–256. Add a
           unique final key to break ties.
         </p>
+      )}
+      {recent && background && (
+        <div className="my-2 grid min-w-0 gap-1 rounded-md border p-2">
+          <p className="text-xs text-muted-foreground">
+            Your completed queries for this split and commit. The repository
+            keeps the latest nine jobs. Opening a result keeps your draft.
+          </p>
+          <Result state={history}>
+            {(items) =>
+              items.length ? (
+                items.map((item) => (
+                  <Button
+                    key={item.id}
+                    size="sm"
+                    variant="ghost"
+                    className="min-w-0 justify-start"
+                    disabled={running || mutation.pending}
+                    onClick={() => {
+                      setRequest(undefined);
+                      remember(item);
+                    }}
+                  >
+                    <span className="truncate font-mono">{item.query}</span>
+                    <span className="text-muted-foreground">
+                      {item.id.slice(-8)}
+                    </span>
+                  </Button>
+                ))
+              ) : (
+                <p role="status">No saved results for this split.</p>
+              )
+            }
+          </Result>
+        </div>
       )}
       {mutation.error && <p role="alert">{mutation.error}</p>}
       <SqlStatus
@@ -734,6 +789,14 @@ export function ServerSql({
               <p role="status">Query cancelled.</p>
             ) : table && data ? (
               <div className="mt-2 min-w-0 overflow-clip rounded-md border">
+                {job && data.state === "complete" && (
+                  <SavedResult
+                    key={job.id}
+                    repo={repo}
+                    id={job.id}
+                    empty={!table.rows.length}
+                  />
+                )}
                 {executed && (
                   <Reproduce
                     view={{ account, repo, rev, config, split }}

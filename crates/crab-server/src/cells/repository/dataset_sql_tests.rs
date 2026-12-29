@@ -129,8 +129,23 @@ async fn restart_resumes_the_next_group_once_and_keeps_partial_rows_private() {
     }
     let view = status().await.unwrap().output.unwrap();
     assert_eq!(view.rows.unwrap()[0]["n"].as_deref(), Some("143"));
+    let saved = node
+        .client
+        .query::<History>(repository, None, (plan.target.clone(), plan.actor.clone()))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(saved[0].id, id);
     let mut stranger = plan.actor.clone();
     stranger.subject = "other".into();
+    assert!(
+        node.client
+            .query::<History>(repository, None, (plan.target.clone(), stranger.clone()))
+            .await
+            .unwrap()
+            .output
+            .is_empty()
+    );
     assert!(
         node.client
             .query::<Inspect>(repository, None, (scope, id, stranger))
