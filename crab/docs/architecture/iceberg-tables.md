@@ -714,9 +714,17 @@ snapshot_id = writer.append(batch, reconnect=load_events)
 ```
 
 The writer verifies the warehouse, identifier and table UUID on reconnect.
-It can reacquire a turn before a batch starts. Once the batch has an ID,
-recovery only checks for its receipt on the current branch. A missing
-receipt leaves the writer blocked. Keep the original batch for investigation.
+Before submitting a catalog commit, it can reacquire a turn and stage the
+Arrow batch again after a transient failure. For an opaque Arrow storage
+error, return a new catalog session from `reconnect` to allow one extra
+attempt. The surviving gateway can keep its original address.
+Restaging can upload the data and manifests again. Abandoned files remain
+subject to [normal cleanup](#maintenance-and-cleanup).
+
+Once catalog submission starts, recovery checks the current branch for
+the original receipt. It never sends a second transaction for an uncertain
+commit. A missing receipt leaves the writer blocked. Keep the original
+batch and its pending ID for investigation.
 
 Use `during_handoff` only for repeatable operations. It makes at most eight
 attempts with up to 31.5 seconds of jittered waits plus request time. Each

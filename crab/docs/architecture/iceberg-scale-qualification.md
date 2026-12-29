@@ -771,8 +771,9 @@ append while a reader scans that tag and the moving branch. The test kills
 the owner during the compacted Parquet PUT. After the peer takes over and
 rebuilds the compaction, the test kills that peer after the storage commit
 and before acknowledgement. Both recoveries use the normal maintenance
-lease. Clients switch endpoints after each kill. Reconnection can retry
-setup or confirm a pending receipt without resending the rows.
+lease. Clients switch endpoints after each kill. Reconnection can repeat
+an interrupted upload before submission or confirm a pending receipt after
+submission. The reader can restart a scan when its endpoint disappears.
 
 After recovery, producers and readers continue through two more compactions.
 Before each rewrite the test waits for three complete waves, then disables
@@ -780,6 +781,15 @@ and re-enables compaction in the isolated repository to advance the schedule.
 Each rewrite must consume at least two files. The final branch must contain
 exactly three replacement snapshots and each published row once. The
 original tag must still return exactly the first four rows.
+
+For an extended local run, set `CRAB_ICEBERG_MIXED_ENDURANCE=1` on the
+same command. This continues the mixed workload for at least 21 minutes
+in total within the 25-minute mixed-phase deadline. After the third
+rewrite, leave the schedule alone. The ordinary ten-minute compaction
+queue must produce a fourth replacement. The test requires at least three
+complete waves in this additional phase. Use a disposable repository.
+Each wave adds two attempted appends plus a full tag and branch scan.
+The growing branch makes later scans more expensive.
 
 The first complete wave started after each kill measures time from the
 endpoint switch through both writes and scans, including any pause between
@@ -829,6 +839,35 @@ Two waves were incomplete. PyIceberg reported denied metadata deletes.
 The server owns orphan cleanup, which this trial did not measure.
 The small samples, different host load and changed workload preclude
 a latency comparison. Measure deployment latency on the target provider.
+
+The extended local RustFS run lasted 1,263.8 seconds. The fourth
+replacement came from the ordinary scheduler. All 188 acknowledged
+appends appeared once, with 192 rows on the branch and four on the tag.
+The first complete waves after the kills took 18.1 and 49.3 seconds.
+
+| Phase | Complete / attempted | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Before first interruption | 1 / 2 | — | — | — |
+| Peer owns repository | 15 / 16 | 8,463 | 10,195 | 10,425 |
+| Original owner returns | 10 / 10 | 11,395 | 12,396 | 12,435 |
+| Second rewrite | 4 / 4 | 13,278 | 16,017 | 16,071 |
+| Third rewrite | 4 / 4 | 12,468 | 14,422 | 14,685 |
+| Scheduled rewrite | 59 / 59 | 9,564 | 11,891 | 13,283 |
+
+One append failed with a storage error before submission. Another had
+an unknown outcome and no matching receipt at final reconciliation. The
+client did not replay it. This run required an endpoint change to retry
+opaque storage errors. A surviving gateway can retain the same address.
+
+With one pre-submission retry through a fresh catalog session at the
+same address, the standard three-rewrite trial ran for 491.8 seconds.
+It completed 37 of 38 waves. No upload failed before submission. One
+submitted append still had no receipt. All 75 acknowledged appends
+appeared once, with 79 rows on the branch and four on the tag. The first
+complete waves took 23.5 and 45.8 seconds. Both trials used local debug
+servers. Neither establishes a handoff latency bound or uninterrupted
+service. Resolving an uncertain submission still requires a durable
+outcome or an explicit investigation before replay.
 
 ## Evidence required before promotion
 

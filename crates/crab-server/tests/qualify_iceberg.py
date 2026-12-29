@@ -1649,6 +1649,8 @@ def append_recovery_gate(tables):
     """Distinguish a lost reply from a rolled-back or unpublished write."""
     from unittest.mock import patch
 
+    from pyiceberg.table import Transaction
+
     table = tables.create_table("qualification.recovery", schema=SCHEMA, properties={"commit.retry.num-retries": "0"})
     writer = TableAppender(table)
     commit = tables.commit_table
@@ -1782,8 +1784,51 @@ def append_recovery_gate(tables):
         confirmed = TableAppender(handoff).append(rows(11), reconnect=reload)
         assert send.call_count == 1
     assert reload().current_snapshot().snapshot_id == confirmed
-    assert_ids(reload(), [1, 2, 4, 6, 7, 10, 11])
-    print("Verified handoff before grant and after commit, lost replies, rollback, stale parent and unresolved write fence", flush=True)
+    stage = Transaction.append
+    staged = 0
+
+    def interrupt_upload(transaction, *args, **kwargs):
+        nonlocal staged
+        stage(transaction, *args, **kwargs)
+        staged += 1
+        if staged == 1:
+            raise requests.ConnectionError("lost storage connection before submission")
+
+    with (patch.object(Transaction, "append", interrupt_upload),
+          patch.object(tables, "commit_table", wraps=commit) as send,
+          patch("iceberg_append.time.sleep")):
+        confirmed = coordinated.append(rows(15), reconnect=reload)
+        assert staged == 2 and send.call_count == 1 and coordinated.pending_id is None
+    assert reload().current_snapshot().snapshot_id == confirmed
+
+    with patch.object(Transaction, "append", side_effect=OSError("storage failure")) as upload:
+        try:
+            coordinated.append(rows(16), reconnect=reload)
+        except OSError:
+            assert upload.call_count == 1 and coordinated.pending_id is None
+        else:
+            raise AssertionError("storage failure hidden without a new catalog session")
+
+    # A gateway can survive owner loss at the same address. Recover with
+    # a distinct session, without requiring the endpoint URL to change.
+    ref = tables.properties["warehouse"].removeprefix(WAREHOUSE)
+    obsolete = catalog(ref).load_table("qualification.recovery")
+    moved = TableAppender(obsolete, server_coordinated=True)
+    with (patch.object(obsolete, "transaction", side_effect=OSError("storage connection lost")),
+          patch.object(tables, "commit_table", wraps=commit) as send):
+        confirmed = moved.append(rows(17), reconnect=reload)
+        assert send.call_count == 1 and moved.pending_id is None
+    assert reload().current_snapshot().snapshot_id == confirmed
+    submitted = TableAppender(reload())
+    with patch.object(tables, "commit_table", side_effect=OSError("submission interrupted")) as send:
+        try:
+            submitted.append(rows(18), reconnect=reload)
+        except OSError:
+            assert submitted.pending_id and send.call_count == 1
+        else:
+            raise AssertionError("unconfirmed submission was retried")
+    assert_ids(reload(), [1, 2, 4, 6, 7, 10, 11, 15, 17])
+    print("Verified handoff during grant, upload and commit, lost replies, rollback, stale parent and unresolved write fence", flush=True)
 
 
 def writer_gate(tables, *, coordinated=False, independent_catalog=None):
@@ -1872,6 +1917,7 @@ def mixed_compaction_gate():
     peer = (os.environ["CRAB_ICEBERG_PEER_SERVER"], os.environ["CRAB_ICEBERG_PEER_S3"])
     name = "qualification.compaction"
     tag = "refs/tags/maintenance-before"
+    endurance = os.environ.get("CRAB_ICEBERG_MIXED_ENDURANCE") == "1"
     transient = (OSError, CommitFailedException, CommitStateUnknownException, ServiceUnavailableError, ServerError)
 
     def load(endpoint, ref="maintenance"):
@@ -1898,29 +1944,49 @@ def mixed_compaction_gate():
                 raise
             # A failed response may follow a successful publication. Keep
             # the ID for final reconciliation and never reuse this row.
-            return None, writer.pending_id if writer else None
+            pending = writer.pending_id if writer else None
+            print(f"Mixed append row={value} error={type(error).__name__} pending={bool(pending)}", flush=True)
+            return None, pending
 
     def scan(endpoint):
+        def read():
+            active = survivor(endpoint)
+            try:
+                assert_ids(load(active, tag), range(4))
+                return load(active).scan().to_arrow()["id"].to_pylist()
+            except OSError as error:
+                if type(error) is OSError and active != survivor(endpoint):
+                    raise requests.ConnectionError("scan lost its replica") from error
+                raise
+
         try:
-            during_handoff(lambda: assert_ids(load(survivor(endpoint), tag), range(4)))
-            return during_handoff(lambda: load(survivor(endpoint)).scan().to_arrow()["id"].to_pylist())
+            return during_handoff(read)
         except transient as error:
             if isinstance(error, requests.HTTPError) and error.response.status_code < 500:
                 raise
+            print(f"Mixed scan error={type(error).__name__}", flush=True)
             return None
 
     began = time.monotonic()
     acknowledged, uncertain = {}, {}
     seen = set(range(4))
     phases = ("initial", "peer", "return", "rewrite-2", "rewrite-3")
+    if endurance:
+        phases += ("scheduled",)
     completed = [[] for _ in phases]
     attempts = [0] * len(phases)
     value = 4
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        while not Path("mixed-finished").exists():
+        while True:
             stage = 2 if Path("mixed-return").exists() else int(Path("mixed-peer").exists())
             if Path("mixed-round-2").exists():
                 stage = 4 if Path("mixed-round-3").exists() else 3
+            if Path("mixed-finished").exists():
+                # Keep both producers active past the normal ten-minute
+                # scheduling delay, within the harness's 25-minute deadline.
+                if not endurance or time.monotonic() - began >= 21 * 60:
+                    break
+                stage = 5
             endpoint = peer if stage == 1 else original
             started = time.monotonic()
             attempts[stage] += 1
@@ -1948,7 +2014,7 @@ def mixed_compaction_gate():
                     print(f"Mixed {phases[stage]} first complete wave after kill ms={elapsed:.1f}", flush=True)
                 if stage == 0:
                     Path("mixed-ready").touch()
-                elif stage >= 3 and len(completed[stage]) == 3:
+                elif stage in (3, 4) and len(completed[stage]) == 3:
                     Path(f"mixed-loaded-{stage - 1}").touch()
             time.sleep(3)
 
@@ -1964,7 +2030,8 @@ def mixed_compaction_gate():
     assert waves[0] and min(waves[1:]) >= 3, waves
     table = load(original)
     history = table.snapshots()
-    assert sum(s.summary.operation == Operation.REPLACE for s in history) == 3
+    replacements = sum(s.summary.operation == Operation.REPLACE for s in history)
+    assert replacements == (4 if endurance else 3), replacements
     by_id = {s.snapshot_id: s.summary.get("crab.append-id") for s in history}
     # A duplicated receipt could otherwise mask another writer's unacknowledged
     # publication even when the final row set and snapshot count look right.
@@ -1975,11 +2042,12 @@ def mixed_compaction_gate():
     assert len(published) == len(acknowledged) + len(recovered)
     expected = set(range(4)) | acknowledged.keys() | recovered
     assert seen <= expected
-    assert len(history) == 5 + len(acknowledged) + len(recovered)
+    assert len(history) == 2 + replacements + len(acknowledged) + len(recovered)
     assert_ids(table, sorted(expected))
     assert_ids(load(original, tag), range(4))
     print(f"Verified mixed compaction in {time.monotonic() - began:.1f}s, waves={waves}, "
-          f"acknowledged={len(acknowledged)}, recovered={len(recovered)}, rows={len(expected)}", flush=True)
+          f"acknowledged={len(acknowledged)}, recovered={len(recovered)}, "
+          f"unresolved={len(uncertain) - len(recovered)}, replacements={replacements}, rows={len(expected)}", flush=True)
 
 
 def native_scale(tables):

@@ -89,37 +89,54 @@ class TableAppender:
             if reconnect is None:
                 return write()
             first = True
+            restaged = False
 
-            def attempt():
-                nonlocal first
-                if first:
-                    first = False
-                    return write()
+            def reconnect_checked():
                 fresh = reconnect()
                 warehouse = self._table.catalog.properties.get("warehouse")
                 if (not warehouse or warehouse != fresh.catalog.properties.get("warehouse")
                         or fresh.name() != self._table.name()
                         or fresh.metadata.table_uuid != self._table.metadata.table_uuid):
                     raise ValueError("Handoff changed the warehouse, branch or table")
-                self._table = fresh
-                # Only setup can be repeated. Once _commit assigns an ID, even
-                # an empty history is not proof that publication failed.
-                if self._pending is None:
+                return fresh
+
+            def attempt():
+                nonlocal first, restaged
+                if not first:
+                    self._table = reconnect_checked()
+                first = False
+                if self._pending is not None:
+                    snapshot = self._confirmed()
+                    if snapshot is None:
+                        raise CommitStateUnknownException(f"Unconfirmed crab.append-id={self._pending}")
+                    self._pending = None
+                    return snapshot.snapshot_id
+                try:
                     return write()
-                snapshot = self._confirmed()
-                if snapshot is None:
-                    raise CommitStateUnknownException(f"Unconfirmed crab.append-id={self._pending}")
-                self._pending = None
-                return snapshot.snapshot_id
+                except OSError as error:
+                    # Arrow may omit the HTTP status. Allow one fresh session
+                    # before submission, even if the surviving gateway keeps
+                    # its address while the repository owner changes.
+                    if type(error) is not OSError or self._pending is not None or restaged:
+                        raise
+                    fresh = reconnect_checked()
+                    if fresh.catalog is self._table.catalog:
+                        raise
+                    restaged = True
+                    self._table = fresh
+                    return write()
 
             return during_handoff(attempt)
 
     def _commit(self, batch: pa.Table) -> int:
-        # PyIceberg updates this handle with the committed metadata. Hold the
-        # lock through manifest creation so queued writers see the new parent.
-        self._pending = str(uuid4())
+        # A transaction stages files without publishing. A failed upload can
+        # be restaged, but once submission starts only its receipt can resolve it.
+        batch_id = str(uuid4())
+        transaction = self._table.transaction()
+        transaction.append(batch, snapshot_properties={"crab.append-id": batch_id})
+        self._pending = batch_id
         try:
-            self._table.append(batch, snapshot_properties={"crab.append-id": self._pending})
+            transaction.commit_transaction()
         except (CommitFailedException, ValidationException):
             # PyIceberg guarantees that these rejections did not publish.
             # Refresh the stale parent before accepting another batch.
