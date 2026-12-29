@@ -948,7 +948,7 @@ async fn iceberg_gate(scenario: Gate) {
             ]))
             .await;
             let mut peer = fixture.start(&fixture.second).await;
-            let marker = |name| fixture.local.path().join(name);
+            let marker = |name: &str| fixture.local.path().join(name);
             let failover = async {
                 tokio::time::timeout(Duration::from_secs(120), async {
                     while !marker("mixed-ready").exists() {
@@ -958,21 +958,25 @@ async fn iceberg_gate(scenario: Gate) {
                 .await
                 .expect("mixed traffic did not start");
                 gate.pause.store(COMPACTION_OUTPUT, Ordering::Release);
-                request(
-                    &fixture.client,
-                    a,
-                    &cookie,
-                    &session,
-                    Method::PUT,
-                    &format!("{REPOSITORY}/tables/maintenance"),
-                )
-                .header("x-crab-repository-id", repository)
-                .json(&json!({"reference":branch, "compact":true}))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
+                let configure = async |settings: Value| {
+                    request(
+                        &fixture.client,
+                        a,
+                        &cookie,
+                        &session,
+                        Method::PUT,
+                        &format!("{REPOSITORY}/tables/maintenance"),
+                    )
+                    .header("x-crab-repository-id", repository)
+                    .json(&settings)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                };
+                let compact = json!({"reference":branch, "compact":true});
+                configure(compact.clone()).await;
                 tokio::time::timeout(Duration::from_secs(150), gate.hit.notified())
                     .await
                     .expect("missing compaction output PUT");
@@ -1000,10 +1004,33 @@ async fn iceberg_gate(scenario: Gate) {
                     recovered["compacted_files"].as_u64().unwrap() >= 2,
                     "{recovered}"
                 );
+                // Accumulate new files under concurrent traffic before each
+                // rewrite. Re-enable the schedule to avoid a daily wait.
+                for round in 2..=3 {
+                    std::fs::write(marker(&format!("mixed-round-{round}")), []).unwrap();
+                    tokio::time::timeout(Duration::from_secs(150), async {
+                        while !marker(&format!("mixed-loaded-{round}")).exists() {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    })
+                    .await
+                    .expect("mixed load did not recover");
+                    configure(json!({"compact":false})).await;
+                    configure(compact.clone()).await;
+                    let state =
+                        wait_for_maintenance(&fixture, &cookie, repository, a, round, 150).await;
+                    let rewrite = &state["history"][0];
+                    assert_eq!(rewrite["reference"], branch);
+                    assert!(
+                        rewrite["compacted_files"].as_u64().unwrap() >= 2,
+                        "{rewrite}"
+                    );
+                    eprintln!("Completed mixed compaction round {round}");
+                }
                 std::fs::write(marker("mixed-finished"), []).unwrap();
             };
             let traffic = engine_phase(&fixture, &key, a, &s3_a, &s3_b, "mixed");
-            tokio::time::timeout(Duration::from_secs(900), async {
+            tokio::time::timeout(Duration::from_secs(1500), async {
                 tokio::join!(traffic, failover)
             })
             .await

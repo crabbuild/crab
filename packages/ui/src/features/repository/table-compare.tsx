@@ -29,7 +29,8 @@ import {
   type Commit,
   type Page,
 } from "@/lib/api";
-import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
+import type { IcebergTableView } from "@/lib/contracts";
+import { useTableCatalog } from "./table-read";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
@@ -58,16 +59,16 @@ function useVersion(
   const valid =
     commitId.test(version.commit) &&
     (version.snapshot === undefined || snapshotId.test(version.snapshot));
-  const state = useRequest<IcebergBrowserView>(
+  const state = useTableCatalog(
+    repo,
     reuse || !valid
       ? null
-      : endpoint(repo, "tables", {
+      : {
           rev: version.commit,
           namespace,
           table,
           snapshot: version.snapshot,
-        }),
-    repo.id,
+        },
   );
   if (reuse) return { detail };
   if (!valid) return { error: "Invalid commit or snapshot ID." };

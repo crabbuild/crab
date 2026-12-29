@@ -591,6 +591,8 @@ export function QueryHistory({
                               )}
                               {data?.lineage && (
                                 <ColumnLineage
+                                  repo={repo}
+                                  commit={run.commit}
                                   columns={data.data.columns}
                                   lineage={data.lineage}
                                   sources={run.statement?.inputs}

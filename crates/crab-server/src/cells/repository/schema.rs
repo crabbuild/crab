@@ -101,6 +101,7 @@ pub(in crate::cells) fn ensure_ready(
             | (iceberg_compute::Set::ID, true)
             | (iceberg_controls::Overview::ID, false)
             | (iceberg_controls::Inspect::ID, false)
+            | (iceberg_controls::Monitors::ID, false)
             | (iceberg_compute::Get::ID, false)
             | (iceberg_history::History::ID, false)
             | (iceberg_history::ResultBlocks::ID, false)

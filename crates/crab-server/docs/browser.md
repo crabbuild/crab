@@ -505,6 +505,29 @@ before editing existing rules. **Commit updated rules** checks the branch head
 and file version so another writer's changes cannot be overwritten.
 See [required quality checks](checks.md#require-a-crab-tables-quality-check).
 
+### Review repository quality
+
+Open **Quality** in Tables to see scheduled checks across the repository.
+Administrators see all active rules. Other users need compute access and see
+only shared checks. Filter by status or search for a table, column, branch
+or owner. Select a table name to open its configured branch or the commit
+link to inspect the exact revision that was checked. A changed rule
+stays pending until it has a result for the new policy.
+
+**Watch alerts** shows a banner in Tables. Dismiss it to silence the current
+results. A later failed check can notify you again. Watching ends when you
+turn it off, leave Tables or reload. No email or desktop notification is sent.
+
+The dashboard reads one schedule index and up to 64 policy records. It
+opens no table files. While visible, the open dashboard or an active watch
+refreshes once a minute. Closing it with watching off stops polling.
+Catalog and dashboard reads retry transient connection errors and HTTP
+502–504 up to three times. This covers Finder pages, snapshot history,
+comparison revisions, file diffs, scheduled column selection and the
+second table in SQL. Each retry keeps the original request parameters.
+Canceling a search stops retries. SQL execution and edits are never
+resubmitted by this policy.
+
 ### Monitor a table
 
 1. Open **Quality & access** beside the table name. On phones, use the
@@ -612,7 +635,12 @@ A higher weight does not increase concurrency limits.
   a source to trace affected outputs or a result to trace its inputs.
   The graph shows up to ten columns per side. The list below includes
   every match. Columns used to decide which rows, groups or ordering
-  appear are listed separately.
+  appear are listed separately. Select one to inspect its influence even
+  when it has no direct output. **Check impact** scans up to 20 team files
+  at the executed commit when the original bindings are available. It
+  verifies the revision and file identities before displaying matches.
+  Dashboard bindings identify tables. Panel and SQL matches include simple wildcard projections. These hints
+  can miss complex expressions or include comments. No SQL runs during a scan.
 - **Team library** reads SQL and dashboard definitions under `queries/` at
   the displayed commit. On a writable branch, select **New dashboard**,
   name it, choose query tabs and set each to chart or table. **Commit

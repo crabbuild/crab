@@ -16,18 +16,14 @@ import {
 } from "@/components/ui/input-group";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
-import {
-  endpoint,
-  navigate,
-  useRequest,
-  type Refs,
-  type Repository,
-} from "@/lib/api";
+import { navigate, type Refs, type Repository } from "@/lib/api";
 import type { IcebergBrowserView } from "@/lib/contracts";
 import { short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
 import { TableActions } from "./table-actions";
 import { TableConnection } from "./table-connection";
+import { useTableCatalog } from "./table-read";
+import { TableMonitors } from "./table-monitors";
 import { TableFinder } from "./table-finder";
 import { ComputeAccess } from "./table-compute";
 import { TableDetails } from "./table-details";
@@ -61,16 +57,13 @@ export default function RepositoryTables({
     : url.searchParams.get("cursor") || undefined;
   const params = { view: "tables", rev: revision };
   const firstPage = repoHref(repo, { ...params, namespace });
-  const state = useRequest<IcebergBrowserView>(
-    endpoint(repo, "tables", {
-      rev: revision,
-      namespace,
-      table,
-      cursor,
-      snapshot,
-    }),
-    repo.id,
-  );
+  const state = useTableCatalog(repo, {
+    rev: revision,
+    namespace,
+    table,
+    cursor,
+    snapshot,
+  });
   const commit = state.data?.commit;
   return (
     <section className="mx-auto w-full max-w-7xl min-w-0 space-y-4 px-[max(0px,1rem_-_var(--page-gutter))]">
@@ -103,6 +96,9 @@ export default function RepositoryTables({
             );
           })}
         </nav>
+        {account && (state.loading || state.data?.connection) && (
+          <TableMonitors key={repo.id} repo={repo} />
+        )}
         <div className="flex min-w-0 items-center gap-2 max-sm:w-full sm:flex-wrap [&_.revision-picker-anchor]:shrink">
           {revision && (
             <RevisionPicker
