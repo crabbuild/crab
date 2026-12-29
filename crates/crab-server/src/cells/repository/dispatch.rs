@@ -841,6 +841,7 @@ pub(in crate::cells) fn dispatch_read(
         lance_releases::Serving::ID => invoke_read::<lance_releases::Serving>(context, input),
         lance::Ancestors::ID => invoke_read::<lance::Ancestors>(context, input),
         lance::Pending::ID => invoke_read::<lance::Pending>(context, input),
+        lance::History::ID => invoke_read::<lance::History>(context, input),
         lance::Inspect::ID => invoke_read::<lance::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         dataset_sql::History::ID => invoke_read::<dataset_sql::History>(context, input),

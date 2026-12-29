@@ -109,6 +109,27 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
         .unwrap()
         .output
         .unwrap();
+    // Three reservations fit, including the first one. A rejected fourth
+    // cannot leave an ID behind or consume the remainder of the quota.
+    let mut third = plan.clone();
+    third.request_id = Uuid::now_v7();
+    let reserve_plan = |plan: Plan| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (
+                scope,
+                plan.request_id,
+                actor(),
+                Action::Reserve(Box::new(plan)),
+            ),
+        )
+    };
+    assert!(reserve_plan(third.clone()).await.unwrap().output.is_some());
+    third.request_id = Uuid::now_v7();
+    assert!(reserve_plan(third.clone()).await.unwrap().output.is_none());
+    third.files.clear();
+    assert!(reserve_plan(third).await.unwrap().output.is_some());
     for part in 0..18 {
         attempt(Action::Uploaded(part))
             .await
@@ -179,10 +200,11 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
     };
     let pending = node
         .client
-        .query::<Pending>(repository, None, (destination, None))
+        .query::<Pending>(repository, None, (destination, None, 0))
         .await
         .unwrap()
-        .output;
+        .output
+        .0;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].binding, binding);
     for _ in 0..2 {
@@ -237,10 +259,11 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
     assert!(action(Action::Receipt(oid)).await.unwrap().output.is_none());
     assert!(
         node.client
-            .query::<Pending>(repository, None, (destination, None))
+            .query::<Pending>(repository, None, (destination, None, 0))
             .await
             .unwrap()
             .output
+            .0
             .is_empty()
     );
     runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();

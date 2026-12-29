@@ -30,7 +30,9 @@ pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed",
-            post(reserve).layer(DefaultBodyLimit::max(32 << 10)),
+            get(history)
+                .post(reserve)
+                .layer(DefaultBodyLimit::max(32 << 10)),
         )
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed/{id}",
@@ -261,6 +263,37 @@ pub(super) async fn manifest_hash(
         found = Some(format!("{:x}", Sha256::digest(bytes)));
     }
     found.ok_or(Problem::LanceConflict)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn history(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name)): Path<(String, String)>,
+    Query(cursor): Query<Cursor>,
+) -> Result<Response, Problem> {
+    use crate::cells::repository::lance::History;
+    let access = Access::new(server, principal, (owner, name, Uuid::nil()))?;
+    access.actor(None).await?;
+    let cell = app::repository_cell(&access.server, &access.repo)?;
+    let page = cell
+        .client
+        .query::<History>(
+            cell.target,
+            None,
+            (index::scope(&access.repo), cursor.after),
+        )
+        .await
+        .map_err(app::Error::Cell)?
+        .output;
+    access.actor(None).await?;
+    Ok(no_store(Json(page)))
 }
 
 async fn reserve(

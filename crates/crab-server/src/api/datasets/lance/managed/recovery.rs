@@ -30,11 +30,12 @@ async fn pending(
     server: &Server,
     repo: &Repository,
     id: Option<Uuid>,
-) -> Result<Vec<Publication>, Problem> {
+    after: u64,
+) -> Result<(Vec<Publication>, Option<u64>), Problem> {
     let cell = app::repository_cell(server, repo)?;
     Ok(cell
         .client
-        .query::<Pending>(cell.target, None, (index::scope(repo), id))
+        .query::<Pending>(cell.target, None, (index::scope(repo), id, after))
         .await
         .map_err(app::Error::Cell)?
         .output)
@@ -88,7 +89,10 @@ pub(super) async fn one(access: &Access) -> Result<Entry, Problem> {
     access.actor(None).await?;
     let saved = tokio::time::timeout(DEADLINE, async {
         let mut saved = None;
-        for publication in pending(&access.server, &access.repo, Some(access.id)).await? {
+        for publication in pending(&access.server, &access.repo, Some(access.id), 0)
+            .await?
+            .0
+        {
             saved = Some(settle(&access.server, &access.repo, publication).await?);
         }
         saved
@@ -106,11 +110,17 @@ pub(in crate::api::datasets) async fn reconcile(
     repo: &Repository,
 ) -> Result<(), Problem> {
     let mut failure = None;
-    for publication in pending(server, repo, None).await? {
-        // One incomplete copy must not hide other independent publications.
-        if let Err(error) = settle(server, repo, publication).await {
-            failure = Some(error);
+    let mut cursor = 0;
+    loop {
+        let (page, next) = pending(server, repo, None, cursor).await?;
+        for publication in page {
+            // One incomplete copy must not hide other independent publications.
+            if let Err(error) = settle(server, repo, publication).await {
+                failure = Some(error);
+            }
         }
+        let Some(after) = next else { break };
+        cursor = after;
     }
     failure.map_or(Ok(()), Err)
 }

@@ -126,11 +126,14 @@ for the authorization boundary.
   the digest before deleting anything. `{"action":"reclaim","digest":"<digest>"}`
   removes only that intent's part keys. Retry the same cleanup after an
   interruption. Published, attached and uncertain entries cannot be swept.
-- Capacity is bounded at 32 entries including retained IDs, 120 KiB of
-  ledger metadata and 256 MiB of reserved or retained parts per repository.
-  Each plan admits at most 32 parts. These are preview ceilings. There
-  is no automatic retention policy for receipts or abandoned publication
-  attempts.
+- Administrators can page through `GET /managed?after=0`. Pass the returned
+  `next` as `after` until null. Each page holds up to 32 request IDs in
+  reservation order. IDs remain available for replay after reclaim.
+- A repository can reserve or retain 256 MiB. Each plan admits up to 32
+  parts and each overlay up to 32 ancestors. The first successful write
+  converts the old single ledger into indexed records atomically. Drain
+  old writers before upgrading. Restoring the pre-upgrade backup is
+  required before running a version that reads only the single ledger.
 
 ## Storage budget
 

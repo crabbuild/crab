@@ -324,6 +324,28 @@ def run(config, ci):
             timeout=15,
         )
         assert denied.status_code == 409, (change, denied.status_code)
+    managed = base + "/datasets/lance/managed"
+    attach = {
+        "scope": restored["scope"],
+        "config": "default",
+        "split": "train",
+        "table": uid(),
+        "branch": "refs/heads/feature",
+        "parent": fixed,
+        "version": 2,
+        "files": {},
+        "manifest_sha256": restored["manifest"]["data"]["manifest_sha256"],
+    }
+    ids = [uid() for _ in range(33)]
+    for request_id in [*ids, ids[0]]:
+        response = browser.post(
+            managed, json=dict(attach, request_id=request_id), timeout=30
+        )
+        assert response.status_code == 200, response.status_code
+    page = browser.get(managed, timeout=15).json()
+    assert page["requests"] == ids[:32]
+    last = browser.get(managed, params={"after": page["next"]}, timeout=15).json()
+    assert last == {"requests": ids[32:], "next": None}
     stale = requests.post(
         uri + "/v1/table/default%24train/query",
         json=query,
