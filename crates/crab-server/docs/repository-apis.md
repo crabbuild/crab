@@ -1304,11 +1304,14 @@ explicit manifests without fetching a separate card.
 Repeat `tag` up to 16 times. Values in one group match as alternatives.
 Different groups must all match. For example,
 `?tag=language:fr&tag=language:en&tag=license:mit` matches MIT datasets
-in either language. `facets` lists choices in the authorized window before
-tag filtering. Each entry in `counts` uses the other groups' filters on
-that window. Counts can change between pages.
+in either language. `facets` lists choices before tag filtering. Each
+entry in `counts` uses the other groups' filters. `matches` counts all
+matches checked before pagination. With `partial: true`, counts cover
+only the checked segment after the cursor or exclude unavailable entries.
 
-Discovery checks up to 16 authorized candidates per page. `sort=name`
+The dataset follower indexes metadata for each verified source in memory.
+Discovery checks up to 16 cold candidates per request plus indexed entries
+in sort order. Each result page holds up to 16 matches. `sort=name`
 (default) orders by repository address. `sort=relevance` ranks exact name
 or address matches first, followed by name prefixes, name substrings,
 address substrings and description matches. `sort=updated` uses repository

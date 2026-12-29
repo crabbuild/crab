@@ -518,10 +518,31 @@ async fn discovery_ranks_before_opening_manifests_and_continues_across_empty_pag
     let last = h.json(&format!("{ranked}&after={next}"), &alice).await;
     assert_eq!(last["items"][0]["name"], "a-private-15");
     assert!(last["next"].is_null());
-    let updated = "/api/datasets?sort=updated&tag=format:csv";
-    let empty = h.json(updated, &alice).await;
+    assert_eq!(first["partial"], true);
+    // Both windows have now populated the projection. A different sort
+    // must find both datasets before pagination, including the late hit.
+    let warm = h
+        .json("/api/datasets?sort=updated&tag=format:parquet", &alice)
+        .await;
+    assert_eq!(warm["matches"], 2);
+    assert_eq!(warm["counts"]["format:parquet"], 2);
+    assert_eq!(warm["partial"], false);
+    assert!(warm["next"].is_null());
+    let empty = h
+        .json("/api/datasets?sort=updated&tag=format:csv", &alice)
+        .await;
     assert_eq!(empty["items"], json!([]));
-    let next = empty["next"].as_str().unwrap();
+    assert_eq!(empty["matches"], 0);
+    assert!(empty["next"].is_null());
+    // Expiring the probes must restore the cold budget even when every
+    // repository still has a projection in memory.
+    for repo in h.server.repositories.values() {
+        repo.expire_browse_probe().await;
+    }
+    let updated = "/api/datasets?sort=updated&tag=format:csv";
+    let cold = h.json(updated, &alice).await;
+    assert_eq!(cold["items"], json!([]));
+    let next = cold["next"].as_str().unwrap();
     let last = h.json(&format!("{updated}&after={next}"), &alice).await;
     assert!(last["next"].is_null());
     assert_eq!(last["items"], json!([]));

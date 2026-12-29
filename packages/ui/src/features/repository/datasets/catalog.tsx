@@ -33,6 +33,8 @@ import { repoHref } from "@/lib/repository-route";
 import { DatasetTags, tagLabel } from "./overview";
 
 type DatasetPage = {
+  matches: number;
+  partial: boolean;
   facets?: string[];
   counts?: Record<string, number>;
   items: {
@@ -66,7 +68,9 @@ function Facets({
   search,
   choices,
   counts,
+  partial,
 }: {
+  partial?: boolean;
   search: Search;
   choices: Set<string>;
   counts?: Record<string, number>;
@@ -99,7 +103,8 @@ function Facets({
           <DialogTitle>Filter datasets</DialogTitle>
           <DialogDescription>
             Match any choice within each group and all selected groups. Counts
-            reflect applied filters on this page.
+            reflect applied filters{" "}
+            {partial ? "in the checked results only" : "across the catalog"}.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 overflow-y-auto px-1">
@@ -114,7 +119,8 @@ function Facets({
                   >
                     <Checkbox
                       aria-description={
-                        counts && `${counts[tag] ?? 0} on this page`
+                        counts &&
+                        `${counts[tag] ?? 0} ${partial ? "in checked results" : "across the catalog"}`
                       }
                       checked={draft.includes(tag)}
                       disabled={draft.length >= 16 && !draft.includes(tag)}
@@ -306,6 +312,7 @@ export default function DatasetCatalog({
             search={search}
             choices={choices}
             counts={state.data?.counts}
+            partial={state.data?.partial}
           />
         )}
         {choices.size > 0 && tags.length < 2 && (
@@ -391,7 +398,9 @@ export default function DatasetCatalog({
         <SavedSearches key={account} account={account} search={search} />
         {state.data && (
           <span role="status" className="ml-auto text-xs text-muted-foreground">
-            {state.data.items.length} on this page
+            {state.data.matches}{" "}
+            {state.data.matches === 1 ? "match" : "matches"}{" "}
+            {state.data.partial ? "in checked results" : "across the catalog"}
           </span>
         )}
       </div>
@@ -465,7 +474,9 @@ export default function DatasetCatalog({
             ) : (
               <p className="notice" role="status">
                 {next || after || unavailable
-                  ? "No datasets on this page."
+                  ? next
+                    ? "No datasets on this page. Continue to check more repositories."
+                    : "No datasets on this page."
                   : tags.length
                     ? "No datasets match this filter."
                     : query

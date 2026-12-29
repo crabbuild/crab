@@ -31,12 +31,15 @@ async fn discover_head(server: &Server, repo: &Repository) {
         let data = match open_snapshot(opened, None, &cancel).await {
             Ok(data) => data,
             Err(problem) if without_manifest(&problem) => {
+                remember(repo, observed.clone(), None).await;
                 *repo.dataset_source.lock().await = Some(observed);
                 return Ok(());
             }
             Err(problem) => return Err(problem),
         };
+        let metadata = Metadata::from_dataset(&data);
         data.operation.finish(Ok(())).await?;
+        remember(repo, observed.clone(), Some(metadata)).await;
         for split in data.manifest.splits().filter(|split| split.viewer) {
             let key = Key::new(repo, data.snapshot.commit_oid(), &split);
             if observe(server, repo, &key).await?.is_none() {
@@ -53,26 +56,6 @@ async fn discover_head(server: &Server, repo: &Repository) {
     tokio::select! {
         () = cancel.cancelled() => {},
         _ = tokio::time::timeout(DEADLINE, window) => {},
-    }
-}
-
-/// Whether the default branch has no usable manifest, which only a new source can change.
-fn without_manifest(problem: &Problem) -> bool {
-    use crab_remote_git::{Error, RevisionError};
-    match problem {
-        Problem::Manifest(_) | Problem::Card(_) | Problem::Layout(_) => true,
-        Problem::Api(error) => matches!(
-            **error,
-            ApiError::Remote(
-                Error::EmptyRepository
-                    | Error::PathNotFound
-                    | Error::EntryNotBlob { .. }
-                    | Error::Revision {
-                        reason: RevisionError::NotFound
-                    }
-            )
-        ),
-        _ => false,
     }
 }
 
