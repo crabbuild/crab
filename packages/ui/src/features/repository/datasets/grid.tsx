@@ -3,6 +3,7 @@ import { FieldSelect } from "@/components/ui/field-select";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
 import { GridCell, type useGrid } from "../files/previews/data/grid-controls";
+import type { CellEdit } from "./cell";
 import { EditRow, type EditTarget } from "./edit";
 import { DatasetValue, richCell } from "./media";
 import { classNameFor } from "./model";
@@ -211,6 +212,7 @@ export function RowsTable({
   sqlSort?: (column: string, descending: boolean) => string;
 }) {
   const [selected, setSelected] = useState(initial);
+  const [staged, setStaged] = useState<CellEdit[]>([]);
   const position = rows.findIndex((r) => r.row_idx === selected);
   const current = rows[position];
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -484,7 +486,9 @@ export function RowsTable({
           </div>
           {edit && (
             <EditRow
-              key={current.row_idx}
+              staged={staged}
+              setStaged={setStaged}
+              classes={profile?.class_names}
               target={edit}
               view={view}
               current={current}
