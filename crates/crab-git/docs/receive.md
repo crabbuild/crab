@@ -149,26 +149,23 @@ without requiring the stable pack prefix to participate in the rewrite.
 
 Overlapping consolidation feeds Git the verified index OID union directly,
 avoiding `--stdin-packs`' revision/tree walk for optional packing name hints.
-Maintenance and response consolidation retain exact output-set checks; loss of
+Consolidation retains exact output-set checks; loss of
 those hints can change compression/layout and must be included in qualification.
 
-Complete response inventories with duplicate OIDs can also retain compressed
+Committed inventories with duplicate OIDs can also retain compressed
 entries: structural assembly emits the first occurrence and checks every source
 entry CRC, including discarded entries. Intact source bodies retain their OFS
 links byte-for-byte; bodies that lose entries rewrite them as OID-based REF
 links without recompression.
 
-This requires each overlapping source to be self-contained; mixing independently thin source
-representations could introduce a delta cycle. Disjoint sources retain the
-whole-body copy path, including proven cross-pack REF dependencies.
+Mixing independently thin source representations could introduce a delta cycle, so
+the header scan first proves that the chosen entries form none. Disjoint sources
+retain the whole-body copy path, including proven cross-pack REF dependencies.
 
 The first source of an object supplies its entry unless that makes a chain of more
 than eight deltas. The union then takes the shortest chain that its sources offer.
 Otherwise every push of a large file would add a step to the chain that a reader
 of its newest version follows.
-
-The caller still proves that the source OID union equals the authorized response set, and
-native Git validates the received response before making its objects visible.
 
 ### Receive validation and publication ownership
 

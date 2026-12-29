@@ -21,16 +21,6 @@ pub struct Workplace<'a> {
     pub admit: &'a dyn Fn(u64) -> bool,
 }
 
-impl<'a> Workplace<'a> {
-    /// A place for work of any size.
-    pub(super) fn unlimited(directory: &'a Path) -> Self {
-        Self {
-            directory,
-            admit: &|_| true,
-        }
-    }
-}
-
 /// Runs the commands of one work in its folder.
 pub(super) struct Watch<'a> {
     folder: &'a Path,

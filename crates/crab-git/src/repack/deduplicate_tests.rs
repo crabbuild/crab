@@ -114,11 +114,10 @@ fn overlapping_union_checks_crc_even_for_discarded_entries() {
     let checksum = Sha1::digest(&index[..checksum_start]);
     index[checksum_start..].copy_from_slice(&checksum);
     std::fs::write(&sources[1].index_path, index).unwrap();
-    let error =
-        crate::repack::concatenate_complete_pack_inventory(&sources, root.path()).unwrap_err();
+    let joined = crate::repack::concatenate_sources(&sources, &LaterSources::new());
     assert!(matches!(
-        error,
-        RepackError::SourceIntegrity { pack_id, reason }
+        joined.err(),
+        Some(RepackError::SourceIntegrity { pack_id, reason })
             if pack_id == sources[1].canonical_id
                 && reason == "entry CRC does not match its committed index"
     ));
@@ -145,19 +144,10 @@ fn overlapping_union_requires_indexed_local_delta_bases() {
         Header::OfsDelta { base_distance: 0 },
         Header::OfsDelta { base_distance: 21 },
         Header::OfsDelta { base_distance: 8 },
-        Header::RefDelta {
-            base_id: gix_hash::ObjectId::from([2; 20]),
-        },
     ] {
+        let locations = std::slice::from_ref(&location);
         assert!(
-            closed_header(
-                &source,
-                std::slice::from_ref(&location),
-                &[location.oid],
-                &location,
-                header,
-            )
-            .is_err(),
+            relocated_header(&source, locations, &location, header).is_err(),
             "unproven local base accepted: {header:?}"
         );
     }

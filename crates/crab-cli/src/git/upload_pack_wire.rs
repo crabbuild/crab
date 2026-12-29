@@ -1818,19 +1818,9 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
             &plan.object_ids,
             !thin_bases.is_empty(),
         );
-        if dense_selected_response(&request) {
-            repository
-                .generate_pack_cached_with_dense_selection(
-                    &plan.object_ids,
-                    cache_key,
-                    cancellation,
-                )
-                .await
-        } else {
-            repository
-                .generate_pack_cached(&plan.object_ids, cache_key, cancellation)
-                .await
-        }
+        repository
+            .generate_pack_cached(&plan.object_ids, cache_key, cancellation)
+            .await
     } else {
         let completed = plan.completed.as_ref();
         repository
@@ -1940,15 +1930,6 @@ fn preplanned_pack_request_digest(request: &FetchRequest) -> [u8; 32] {
         }
     }
     *hash.finalize().as_bytes()
-}
-
-fn dense_selected_response(request: &FetchRequest) -> bool {
-    request.shallow.is_empty()
-        && request.deepen.is_none()
-        && request.deepen_since.is_none()
-        && request.deepen_not.is_empty()
-        && !request.deepen_relative
-        && request.filter.is_catalog_exact()
 }
 
 fn is_likely_lazy_fetch(repository: &RemoteGitRepository, request: &FetchRequest) -> bool {

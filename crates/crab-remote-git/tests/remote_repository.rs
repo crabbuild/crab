@@ -1595,12 +1595,12 @@ async fn a_response_holds_local_disk_as_long_as_its_files() {
         .len();
     let cancel = CancellationToken::new();
     // Git builds a native response beside the packs that it reads.
-    for (kind, least) in [("reused", source), ("assembled", 1), ("native", 2 * source)] {
+    for (kind, least) in [("reused", source), ("copied", 1), ("native", 2 * source)] {
         let disk = Disk::new(u64::MAX);
         let (repository, runtime) = reopen_fixture_with(&fixture, disk.runtime()).await;
         let pack = match kind {
             "reused" => repository.generate_pack(&objects, &cancel).await,
-            "assembled" => repository.generate_pack(&objects[1..], &cancel).await,
+            "copied" => repository.generate_pack(&objects[1..], &cancel).await,
             _ => {
                 repository
                     .generate_native_fetch_pack(&native, &cancel)

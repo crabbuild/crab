@@ -186,178 +186,6 @@ fn generated_pack_selection_digest_is_order_independent() {
 }
 
 #[test]
-fn complete_pack_consolidation_requires_the_full_large_multi_pack_inventory() {
-    assert!(RemoteGitRepository::complete_pack_consolidation_candidate(
-        2,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS as u64,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS,
-    ));
-    assert!(!RemoteGitRepository::complete_pack_consolidation_candidate(
-        1,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS as u64,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS,
-    ));
-    assert!(!RemoteGitRepository::complete_pack_consolidation_candidate(
-        2,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS as u64,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS - 1,
-    ));
-    assert!(!RemoteGitRepository::complete_pack_consolidation_candidate(
-        2,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS as u64 + 1,
-        COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS,
-    ));
-}
-
-#[test]
-fn near_complete_pack_consolidation_allows_small_duplicate_slack() {
-    assert!(RemoteGitRepository::near_complete_pack_consolidation_candidate(2, 101_000, 100_000,));
-    assert!(!RemoteGitRepository::near_complete_pack_consolidation_candidate(2, 102_001, 100_000,));
-    assert!(!RemoteGitRepository::near_complete_pack_consolidation_candidate(2, 99_999, 100_000,));
-    assert!(!RemoteGitRepository::near_complete_pack_consolidation_candidate(1, 101_000, 100_000,));
-}
-
-#[test]
-fn selected_pack_groups_require_complete_unique_members() {
-    let first_pack = MerkleHash::from([1; 32]);
-    let second_pack = MerkleHash::from([2; 32]);
-    let first = ObjectId::from([1; 20]);
-    let second = ObjectId::from([2; 20]);
-    let inventory = SharedMap::from_iter([
-        (
-            first_pack,
-            GitPackInventoryEntry {
-                pack_id: first_pack,
-                object_count: 1,
-                pack_size: 100,
-            },
-        ),
-        (
-            second_pack,
-            GitPackInventoryEntry {
-                pack_id: second_pack,
-                object_count: 1,
-                pack_size: 100,
-            },
-        ),
-    ]);
-    let locator = |pack_id| GitObjectLocator {
-        ordinal: 0,
-        pack_id,
-        location: crab_metadata::git_object_locator::GitObjectLocation {
-            pack_offset: 12,
-            entry_len: 10,
-            crc32: 0,
-        },
-        metadata: Default::default(),
-    };
-
-    let complete = RemoteGitRepository::complete_selected_pack_groups(
-        &[first, second],
-        &[locator(first_pack), locator(second_pack)],
-        &inventory,
-    )
-    .expect("complete selected pack grouping");
-    assert_eq!(complete.as_ref().map(|groups| groups.len()), Some(2));
-    assert!(
-        RemoteGitRepository::complete_selected_pack_groups(
-            &[first, second],
-            &[locator(first_pack), locator(first_pack)],
-            &inventory,
-        )
-        .expect("partial selected pack grouping")
-        .is_none()
-    );
-    assert!(
-        RemoteGitRepository::complete_selected_pack_groups(
-            &[first, first],
-            &[locator(first_pack), locator(second_pack)],
-            &inventory,
-        )
-        .expect("duplicate selected pack grouping")
-        .is_none()
-    );
-}
-
-#[test]
-fn selected_repack_inventory_includes_external_delta_base_pack() {
-    let target_pack = MerkleHash::from([3; 32]);
-    let base_pack = MerkleHash::from([4; 32]);
-    let unknown_pack = MerkleHash::from([5; 32]);
-    let target = ObjectId::from([3; 20]);
-    let base = ObjectId::from([4; 20]);
-    let inventory = HashMap::from([
-        (
-            target_pack,
-            GitPackInventoryEntry {
-                pack_id: target_pack,
-                object_count: 1,
-                pack_size: 100,
-            },
-        ),
-        (
-            base_pack,
-            GitPackInventoryEntry {
-                pack_id: base_pack,
-                object_count: 1,
-                pack_size: 100,
-            },
-        ),
-    ]);
-    let locator = |pack_id, delta_base_oid| GitObjectLocator {
-        ordinal: 0,
-        pack_id,
-        location: crab_metadata::git_object_locator::GitObjectLocation {
-            pack_offset: 12,
-            entry_len: 10,
-            crc32: 0,
-        },
-        metadata: crab_metadata::git_object_locator::GitObjectMetadata {
-            delta_base_oid,
-            ..Default::default()
-        },
-    };
-    let mut queued = HashSet::from([target]);
-    let mut pending = Vec::new();
-    let mut selected_pack_ids = HashSet::new();
-    RemoteGitRepository::extend_selected_repack_inventory(
-        &inventory,
-        vec![locator(target_pack, Some([4; 20]))],
-        &mut queued,
-        &mut pending,
-        &mut selected_pack_ids,
-    )
-    .expect("target locator is in the inventory");
-    assert_eq!(selected_pack_ids, HashSet::from([target_pack]));
-    assert_eq!(pending, vec![base]);
-
-    let requested = std::mem::take(&mut pending);
-    assert_eq!(requested, vec![base]);
-    RemoteGitRepository::extend_selected_repack_inventory(
-        &inventory,
-        vec![locator(base_pack, None)],
-        &mut queued,
-        &mut pending,
-        &mut selected_pack_ids,
-    )
-    .expect("delta base locator is in the inventory");
-    assert_eq!(selected_pack_ids, HashSet::from([target_pack, base_pack]));
-    assert!(pending.is_empty());
-    assert!(matches!(
-        RemoteGitRepository::extend_selected_repack_inventory(
-            &inventory,
-            vec![locator(unknown_pack, None)],
-            &mut queued,
-            &mut pending,
-            &mut selected_pack_ids,
-        ),
-        Err(Error::Corrupt {
-            stage: crate::CorruptionStage::Inventory
-        })
-    ));
-}
-
-#[test]
 fn complete_inventory_requires_matching_fully_visible_catalog() {
     let catalog = crab_metadata::git_object_locator::GitObjectCatalogIdentity {
         generation: 7,
@@ -474,25 +302,6 @@ fn concurrent_inventory_errors_retain_the_failure_that_cancelled_its_sibling() {
             })
         ));
     }
-}
-
-#[test]
-fn selected_pack_repack_admits_large_branches_below_half_the_inventory() {
-    assert!(RemoteGitRepository::selected_pack_repack_candidate(
-        854_496, 408_915, 100_000,
-    ));
-    assert!(RemoteGitRepository::selected_pack_repack_candidate(
-        200_000, 100_000, 100_000,
-    ));
-    assert!(!RemoteGitRepository::selected_pack_repack_candidate(
-        200_000, 99_999, 100_000,
-    ));
-    assert!(!RemoteGitRepository::selected_pack_repack_candidate(
-        200_000, 200_000, 100_000,
-    ));
-    assert!(!RemoteGitRepository::selected_pack_repack_candidate(
-        200_000, 100_000, 100_001,
-    ));
 }
 
 fn index_pack(pack_path: &Path, index_path: &Path) {
@@ -755,14 +564,8 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
         let operation = repository.operation(OperationKind::UploadPack, &cancellation);
         let operation = operation.await.unwrap();
         let selected = selection.iter().copied().collect::<HashSet<_>>();
-        let pack = generate_pack_with_operation(
-            &operation,
-            &selection,
-            ThinBases::default(),
-            Some(&selected),
-            "test",
-            &cancellation,
-        );
+        let bases = ThinBases::default();
+        let pack = copy_packed_entries(&operation, &selection, &selected, bases, &cancellation);
         let pack = pack.await;
         operation.finish(pack).await
     };
@@ -774,7 +577,7 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
+async fn a_large_selection_copies_its_entries_and_reads_each_of_them_once() {
     use crate::reader::RemoteGitPackSource;
 
     let base_oid = blob_oid(b"hello world");
@@ -785,9 +588,9 @@ async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
         &[0x0b, 0x0c, 0x90, 0x0b, 0x01, b'!'],
         Some(base_oid),
     )];
-    // OID sorting scatters each batch across the same physical pack. The
-    // forward delta also requires its selected base in a later batch.
-    for number in 0..2 * OBJECT_BATCH_SIZE + 1 {
+    // The caller's order scatters each part across the pack. The delta comes
+    // first in the pack, and its base only in the last part.
+    for number in 0..2 * GENERATION_PART_OBJECTS + 1 {
         let data = format!("selected blob {number}");
         entries.push(valid_packed_entry(
             blob_oid(data.as_bytes()),
@@ -819,6 +622,8 @@ async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
         .filter(|oid| *oid != excluded)
         .collect::<Vec<_>>();
     selected.sort_unstable();
+    let selection = selected.iter().copied().collect::<HashSet<_>>();
+    let excluded = locators[excluded.as_bytes()].location.entry_len;
     let workspace = tempfile::tempdir().unwrap();
     let [index, reverse] = pack.indexes();
 
@@ -861,18 +666,15 @@ async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
             .operation(OperationKind::UploadPack, &cancellation)
             .await
             .unwrap();
-        let result = RemoteGitRepository::try_assemble_selected_pack(
-            &repository,
-            &operation,
-            &selected,
-            &cancellation,
-        )
-        .await;
+        let bases = ThinBases::default();
+        let result =
+            copy_packed_entries(&operation, &selected, &selection, bases, &cancellation).await;
         let usage = operation.budget_usage().await;
         let result = operation.finish(result).await;
         runtime.shutdown().await;
-        let generated = result.unwrap().unwrap();
+        let generated = result.unwrap();
         assert_eq!(usage.amount(BudgetDimension::FetchedBytes), pack_size - 32);
+        assert_eq!(generated.size(), pack_size - excluded);
         let output_path = workspace.path().join("selected.pack");
         let output_index = workspace.path().join("selected.idx");
         std::fs::copy(generated.path(), &output_path).unwrap();
@@ -886,7 +688,7 @@ async fn dense_selected_pack_reads_each_source_window_once_across_batches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_download_failure_finishes_pack_generation_with_its_error() {
+async fn source_download_failure_finishes_a_native_fetch_with_its_error() {
     #[derive(Default)]
     struct Metrics {
         errors: AtomicUsize,
@@ -921,7 +723,7 @@ async fn source_download_failure_finishes_pack_generation_with_its_error() {
                 pack_id,
                 GitPackInventoryEntry {
                     pack_id,
-                    object_count: COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS as u64 / 2,
+                    object_count: 1,
                     pack_size: 100,
                 },
             )
@@ -949,10 +751,7 @@ async fn source_download_failure_finishes_pack_generation_with_its_error() {
             identity,
             options: crate::RepositoryOptions::new(
                 crate::ObjectLimits::default(),
-                crate::OperationLimits {
-                    max_logical_objects: COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS as u64,
-                    ..crate::OperationLimits::default()
-                },
+                crate::OperationLimits::default(),
             )
             .unwrap(),
             generation: 1,
@@ -969,15 +768,14 @@ async fn source_download_failure_finishes_pack_generation_with_its_error() {
             shallow_closure: None,
         }),
     };
-    let selected = (0..COMPLETE_PACK_CONSOLIDATION_MIN_OBJECTS)
-        .map(|index| {
-            let mut oid = [0; 20];
-            oid[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            ObjectId::from(oid)
-        })
-        .collect::<Vec<_>>();
+    let fetch = crab_git::repack::NativeFetch {
+        wants: vec![ObjectId::from([1; 20])],
+        ..Default::default()
+    };
     let cancellation = CancellationToken::new();
-    let result = repository.generate_pack(&selected, &cancellation).await;
+    let result = repository
+        .generate_native_fetch_pack(&fetch, &cancellation)
+        .await;
     runtime.shutdown().await;
     assert!(
         matches!(
@@ -1134,29 +932,6 @@ fn packed_entry(oid: u8, base_oid: Option<u8>) -> crate::reader::RemoteGitPacked
     }
 }
 
-#[test]
-fn pack_entries_are_ordered_base_first_across_a_deep_chain() {
-    let entries = vec![
-        packed_entry(3, Some(2)),
-        packed_entry(2, Some(1)),
-        packed_entry(1, None),
-    ];
-
-    let ordered = order_packed_entries(entries, &HashSet::new()).expect("acyclic delta chain");
-
-    assert_eq!(
-        ordered
-            .into_iter()
-            .map(|entry| entry.oid)
-            .collect::<Vec<_>>(),
-        vec![
-            ObjectId::from([1; 20]),
-            ObjectId::from([2; 20]),
-            ObjectId::from([3; 20]),
-        ]
-    );
-}
-
 proptest::proptest! {
     #[test]
     fn a_link_is_refused_only_if_it_closes_a_circle(
@@ -1184,10 +959,13 @@ proptest::proptest! {
 fn a_delta_stays_only_if_the_client_gets_or_has_its_base() {
     let entry = packed_entry(2, Some(1));
     let (none, base) = (HashSet::new(), HashSet::from([ObjectId::from([1; 20])]));
+    let is_whole = |selected, thin_bases| {
+        should_materialize_entry(&entry, selected, thin_bases, &mut DeltaChains::default())
+    };
 
-    assert!(!should_materialize_entry(&entry, &base, &none));
-    assert!(!should_materialize_entry(&entry, &none, &base));
-    assert!(should_materialize_entry(&entry, &none, &none));
+    assert!(!is_whole(&base, &none));
+    assert!(!is_whole(&none, &base));
+    assert!(is_whole(&none, &none));
 }
 
 #[test]
@@ -1199,10 +977,10 @@ fn buffered_pack_slices_share_one_response_limit() {
     let cancel = CancellationToken::new();
     let (writer, _) = PackWriter::new(2, maximum, unlimited())
         .unwrap()
-        .write_entries(vec![first], HashMap::new(), &cancel)
+        .write_entries(&[first], HashMap::new(), &cancel)
         .unwrap();
     assert!(matches!(
-        writer.write_entries(vec![second], HashMap::new(), &cancel),
+        writer.write_entries(&[second], HashMap::new(), &cancel),
         Err(Error::LimitExceeded { .. })
     ));
 }
@@ -1224,7 +1002,7 @@ fn pack_writer_accepts_a_ref_delta_before_its_base() {
     let cancellation = CancellationToken::new();
     let writer = PackWriter::new(2, 1024, unlimited()).expect("pack header fits response bound");
     let (writer, stats) = writer
-        .write_entries(vec![target, base], HashMap::new(), &cancellation)
+        .write_entries(&[target, base], HashMap::new(), &cancellation)
         .expect("forward REF delta is writable");
     let generated = writer.finish(&cancellation).expect("finish generated pack");
 
@@ -1250,7 +1028,7 @@ fn pack_writer_rewrites_an_ofs_delta_before_its_base() {
     let cancellation = CancellationToken::new();
     let writer = PackWriter::new(2, 1024, unlimited()).expect("pack header fits response bound");
     let (writer, stats) = writer
-        .write_entries(vec![target, base], HashMap::new(), &cancellation)
+        .write_entries(&[target, base], HashMap::new(), &cancellation)
         .expect("forward OFS delta is writable");
     let generated = writer.finish(&cancellation).expect("finish generated pack");
 
@@ -1267,7 +1045,7 @@ fn pack_writer_finish_returns_the_checksums_streamed_during_writes() {
     let cancellation = CancellationToken::new();
     let writer = PackWriter::new(1, 1024, unlimited()).expect("pack header fits response bound");
     let (writer, _) = writer
-        .write_entries(vec![entry], HashMap::new(), &cancellation)
+        .write_entries(&[entry], HashMap::new(), &cancellation)
         .expect("write pack entry");
     let generated = writer.finish(&cancellation).expect("finish generated pack");
     let bytes = std::fs::read(generated.path()).expect("read generated pack");
@@ -1376,7 +1154,7 @@ fn sideband_test_pack() -> GeneratedPack {
     let cancellation = CancellationToken::new();
     let (writer, _) = PackWriter::new(1, data.len() as u64 + 1024, unlimited())
         .expect("pack fits response bound")
-        .write_entries(vec![entry], HashMap::new(), &cancellation)
+        .write_entries(&[entry], HashMap::new(), &cancellation)
         .expect("write generated pack");
     writer.finish(&cancellation).expect("finish generated pack")
 }
@@ -1518,70 +1296,35 @@ fn valid_packed_entry(
 #[tokio::test]
 async fn copies_that_build_on_each_other_keep_all_deltas_but_one() {
     for representation in crate::reader::duplicate_representation_tests::Representation::ALL {
-        for selected in [true, false] {
-            let (repository, session, oids) =
-                crate::reader::duplicate_representation_tests::fixture(representation, true).await;
-            session.close().await.unwrap();
-            let cancellation = CancellationToken::new();
-            let operation = repository
-                .operation(OperationKind::UploadPack, &cancellation)
-                .await
-                .unwrap();
-            let selected_oids = oids.into_iter().collect::<HashSet<_>>();
-            let result = generate_pack_with_operation(
-                &operation,
-                &oids,
-                ThinBases::default(),
-                selected.then_some(&selected_oids),
-                "test",
-                &cancellation,
-            )
-            .await;
-            let result = operation.finish(result).await;
-            repository.state.runtime.shutdown().await;
-            let pack = result.unwrap();
-            let workspace = tempfile::tempdir().unwrap();
-            let path = workspace.path().join("response.pack");
-            let index_path = workspace.path().join("response.idx");
-            std::fs::copy(pack.path(), &path).unwrap();
-            let output = std::process::Command::new("git")
-                .args(["index-pack", "--strict", "-o"])
-                .arg(&index_path)
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "representation={representation:?}, selected={selected}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let index = gix_pack::index::File::at(&index_path, gix_hash::Kind::Sha1).unwrap();
-            let actual = index.iter().map(|entry| entry.oid).collect::<HashSet<_>>();
-            assert_eq!(actual, selected_oids);
-            let entries = gix_pack::data::File::at(&path, gix_hash::Kind::Sha1).unwrap();
-            let deltas = index.iter().filter(|entry| {
-                let entry = entries.entry(entry.pack_offset).unwrap();
-                entry.header.is_delta()
-            });
-            assert_eq!(
-                deltas.count(),
-                1,
-                "representation={representation:?}, selected={selected}"
-            );
-        }
+        let (repository, session, oids) =
+            crate::reader::duplicate_representation_tests::fixture(representation, true).await;
+        session.close().await.unwrap();
+        let cancellation = CancellationToken::new();
+        let operation = repository
+            .operation(OperationKind::UploadPack, &cancellation)
+            .await
+            .unwrap();
+        let selected = oids.into_iter().collect::<HashSet<_>>();
+        let bases = ThinBases::default();
+        let result = copy_packed_entries(&operation, &oids, &selected, bases, &cancellation).await;
+        let result = operation.finish(result).await;
+        repository.state.runtime.shutdown().await;
+        let pack = result.unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("response.pack");
+        let index_path = workspace.path().join("response.idx");
+        std::fs::copy(pack.path(), &path).unwrap();
+        index_pack(&path, &index_path);
+        let index = gix_pack::index::File::at(&index_path, gix_hash::Kind::Sha1).unwrap();
+        let actual = index.iter().map(|entry| entry.oid).collect::<HashSet<_>>();
+        assert_eq!(actual, selected);
+        let entries = gix_pack::data::File::at(&path, gix_hash::Kind::Sha1).unwrap();
+        let deltas = index.iter().filter(|entry| {
+            let entry = entries.entry(entry.pack_offset).unwrap();
+            entry.header.is_delta()
+        });
+        assert_eq!(deltas.count(), 1, "{representation:?}");
     }
-}
-
-#[test]
-fn pack_entry_dependency_cycles_fail_closed() {
-    let entries = vec![packed_entry(1, Some(2)), packed_entry(2, Some(1))];
-
-    assert!(matches!(
-        order_packed_entries(entries, &HashSet::new()),
-        Err(Error::Corrupt {
-            stage: crate::CorruptionStage::Delta
-        })
-    ));
 }
 
 #[test]
@@ -1653,7 +1396,7 @@ fn pack_writer_rejects_response_limit_before_writing_an_unbounded_temp_pack() {
 }
 
 #[test]
-fn generation_parts_bound_packed_bytes_and_admit_one_oversized_entry() {
+fn generation_parts_bound_bytes_and_entries_and_admit_one_oversized_entry() {
     let locator = |entry_len| GitObjectLocator {
         ordinal: 0,
         pack_id: MerkleHash::default(),
@@ -1664,8 +1407,10 @@ fn generation_parts_bound_packed_bytes_and_admit_one_oversized_entry() {
         },
         metadata: Default::default(),
     };
+    let most = GENERATION_PART_OBJECTS;
     for (lengths, expected) in [
         (vec![], vec![]),
+        (vec![0; most + 1], vec![vec![0; most], vec![0]]),
         (vec![10, 10, 10], vec![vec![10, 10], vec![10]]),
         (vec![30, 5, 15], vec![vec![30], vec![5, 15]]),
         (vec![5, 30], vec![vec![5], vec![30]]),
@@ -1731,14 +1476,6 @@ fn materialization_slices_bound_expanded_bytes_and_admit_one_oversized_object() 
         materialization_slices(&entries, &[false; 5], 1).expect("nothing to size"),
         vec![slice(5, &[], 0)]
     );
-}
-
-#[test]
-fn generation_batch_covers_the_default_operation_object_bound() {
-    let maximum = usize::try_from(crate::OperationLimits::default().max_logical_objects)
-        .expect("default logical-object bound fits usize");
-
-    assert!(OBJECT_BATCH_SIZE >= maximum);
 }
 
 #[test]

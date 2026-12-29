@@ -255,16 +255,15 @@ pub(super) fn write_body(
     output: &mut impl Write,
     sha1: &mut Sha1,
     content: &mut blake3::Hasher,
-    committed: bool,
     later_sources: &LaterSources,
-) -> Result<(u64, Option<Vec<PackIndexEntry>>), RepackError> {
+) -> Result<Vec<PackIndexEntry>, RepackError> {
     let mut output = HashedWriter {
         output,
         sha1,
         content,
         written: 12,
     };
-    let mut index = committed.then(Vec::new);
+    let mut index = Vec::new();
     let mut emitted = HashSet::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     for (position, source) in sources.iter().enumerate() {
@@ -327,14 +326,9 @@ pub(super) fn write_body(
             if header_len >= location.entry_len || header_len > prefix_len as u64 {
                 return Err(invalid(source, "entry header exceeds its committed range"));
             }
-            // Ordinary response unions require locally closed sources. The
-            // committed owner additionally proves the chosen dependency graph
-            // acyclic and authenticates bases outside the selected inventory.
-            let header = if committed {
-                relocated_header(source, &locations, location, entry.header)?
-            } else {
-                closed_header(source, &locations, &source_objects, location, entry.header)?
-            };
+            // The owner proves the chosen dependency graph acyclic and
+            // authenticates bases outside the selected inventory.
+            let header = relocated_header(source, &locations, location, entry.header)?;
             let emit = is_supplied(&location.oid, &emitted) && emitted.insert(location.oid);
             let mut crc = crc32fast::Hasher::new();
             let mut output_crc = crc32fast::Hasher::new();
@@ -383,7 +377,7 @@ pub(super) fn write_body(
                     "entry CRC does not match its committed index",
                 ));
             }
-            if emit && let Some(index) = &mut index {
+            if emit {
                 index.push(PackIndexEntry {
                     oid: location.oid,
                     offset,
@@ -392,7 +386,7 @@ pub(super) fn write_body(
             }
         }
     }
-    Ok((emitted.len() as u64, index))
+    Ok(index)
 }
 
 fn write_entry(
@@ -403,24 +397,6 @@ fn write_entry(
     output.write_all(bytes)?;
     crc.update(bytes);
     Ok(())
-}
-
-fn closed_header(
-    source: &RepackSource,
-    locations: &[PackObjectLocation],
-    source_objects: &[gix_hash::ObjectId],
-    location: &PackObjectLocation,
-    header: Header,
-) -> Result<Header, RepackError> {
-    if let Header::RefDelta { base_id } = header
-        && source_objects.binary_search(&base_id).is_err()
-    {
-        return Err(invalid(
-            source,
-            "overlapping structural union requires self-contained sources",
-        ));
-    }
-    relocated_header(source, locations, location, header)
 }
 
 fn relocated_header(

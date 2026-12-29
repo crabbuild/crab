@@ -51,6 +51,10 @@ this crate opens no stored manifest or ref journal.
   Source: `crates/crab-remote-git/src/runtime/mod.rs`.
 - A delta in a response may name a base outside it only if the client provably has that base. It said so (`thin_bases`), or one of the `CompletedClosures` holds the object and the response leaves it out. Send any other delta as a whole object, because a client cannot install a pack whose base it lacks.
   Source: `crates/crab-remote-git/src/pack.rs`.
+- `copy_packed_entries` writes every response that needs no walk by Git itself. It
+  copies stored entries and compresses only an object that must be whole. Never
+  recompress in a request: the first clone after every push would wait for it.
+  Source: `crates/crab-remote-git/src/pack.rs`.
 - A response pack holds `ResponseSpace` for its files until they are deleted, also
   while a cancelled caller's blocking work still runs. Create those files through
   it, so that they land on the disk whose space was counted. Take the space of source

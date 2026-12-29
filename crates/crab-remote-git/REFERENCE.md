@@ -225,48 +225,43 @@ cancellation also drains the work before release without cancelling the parent
 token or replacing a real producer failure. Request-bound producer closures
 must use the supplied token, not a separately captured caller token.
 
-Catalog-exact dense filters (`blob:none` and `object:type`) can assemble a
-large selected response directly from verified packed entries, preserving
-delta payloads and materializing only bases omitted from the selection. The
-assembler resolves locators once and orders proven selections by pack identity
-and offset before bounded read batches. This prevents OID-ordered batches from
-repeatedly fetching overlapping coalesced ranges. OID-based REF_DELTA links
-preserve bases across batch boundaries; per-entry CRCs and aggregate byte limits
-remain mandatory. Negotiated thin selections share this ordering; conservative
-responses without a proven selected-base set retain dependency ordering. Every
-batch is read in parts of at most one eighth of the resident envelope in packed
-source bytes, so a part's range buffers are released before the next part reads.
-A small delta can expand to a large object, so each part is then written in
-slices whose materialized objects and their immediate delta bases, sized from
-the delta headers, fit the same share; each slice is written before the next is
-materialized. Conservative batches are sorted by pack position before
-splitting, which keeps same-pack bases in the same or an earlier part. Shallow,
-path-context, and other filters retain the conservative selected-repack path
-until their reachability proofs can bound the same optimization. Repository
-GC treats these objects as a soft acceleration cache: recent descriptors
-retain their referenced artifacts through the configured grace period, after
-which stale descriptor/artifact pairs become collectible.
+A selection that equals one stored pack is served as that pack. Every other
+response copies the stored entries of its objects, in the order of their packs, so
+that neighbors share a range read. No object is compressed again unless it must
+become whole. A response is therefore as compact as the packs that it comes from.
+
+An entry stays a delta if the response holds its base or, in a thin pack, the
+client does. The copied link names the base by its object ID, so the base may
+follow later in the response. Git accepts that. The writer sends an object whole
+in two cases:
+
+- Its base is neither in the response nor provably with the client.
+- Copies from different packs build on each other, and this link would close the
+  circle.
+
+Per-entry CRCs and aggregate byte limits stay mandatory. The writer reads one
+part of the response at a time: at most 50,000 objects, and packed source bytes of
+at most one eighth of the resident envelope. A small delta can expand to a large
+object, so each part is written in slices. The whole objects of a slice and their
+immediate delta bases, sized from the delta headers, fit the same share.
+
+Repository GC treats persisted response packs as a soft acceleration cache: recent
+descriptors retain their referenced artifacts through the configured grace period,
+after which stale descriptor/artifact pairs become collectible.
 
 GC resolves recent descriptors with bounded list-concurrency and streams
 validated pairs, keeping response-cache cleanup from turning into an
 unbounded read or memory wave as request history grows.
 
-### Source pack reuse
+### Native fetches
 
-Large response producers download committed source `.pack`, `.idx`, and `.rev`
+Git itself selects the objects of a fetch with a depth, or with a filter that needs
+a walk. Such a fetch downloads the committed source `.pack`, `.idx`, and `.rev`
 artifacts. The pack body and both sidecars are validated against the pinned
 inventory, then staged with hard links when the workspace permits it, avoiding
-the CPU and I/O cost of rebuilding a source index. Shallow selection also keeps
-the source installation bounded by skipping an OID enumeration that the
-selection planner does not consume; exact response-set validation remains in
-place.
-
-Complete-inventory response generation compares the unique source OID union
-with the authorized selection. Small overlap between self-contained packs
-uses the shared structural assembler instead of native delta recompression;
-unproven closure or a different selected set retains exact selected-object
-generation. Duplicate removal does not authorize extra objects or bypass pack,
-index, entry-CRC, response-size, or receiver integrity checks.
+the CPU and I/O cost of rebuilding a source index. The installation skips an OID
+enumeration that Git's own walk does not need; exact response-set validation
+remains in place.
 
 ### Trees and history
 

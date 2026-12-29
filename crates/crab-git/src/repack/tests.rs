@@ -82,32 +82,6 @@ fn incremental_cut_keeps_tiny_pushes_logarithmic() {
 }
 
 #[test]
-fn selected_object_repack_rejects_duplicate_ids_before_io() {
-    let oid = gix_hash::ObjectId::from([7_u8; 20]);
-    let source = RepackSource {
-        canonical_id: "source".to_owned(),
-        path: PathBuf::new(),
-        index_path: PathBuf::new(),
-        reverse_index_path: PathBuf::new(),
-        size: 0,
-        object_count: 0,
-        verified_identity: None,
-    };
-
-    let error = repack_selected_objects(
-        &[source],
-        &[oid, oid],
-        Workplace::unlimited(&std::env::temp_dir()),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        RepackError::SelectedObjectSet { reason, .. }
-            if reason == "selected object IDs must be unique"
-    ));
-}
-
-#[test]
 fn shallow_fetch_repack_includes_new_side_history_but_not_shallow_parent() -> Result<(), RepackError>
 {
     let root = tempfile::tempdir().map_err(|source| io_error("create test root", source))?;
@@ -288,7 +262,7 @@ fn shallow_fetch_repack_includes_new_side_history_but_not_shallow_parent() -> Re
             ..NativeFetch::default()
         },
         100,
-        Workplace::unlimited(root.path()),
+        unlimited(root.path()),
     )?;
     assert!(
         boundary.is_empty(),
@@ -436,7 +410,7 @@ fn native_fetch_matches_git_for_fresh_depth_and_filter_clones() -> Result<(), Re
                 ..NativeFetch::default()
             },
             1_000,
-            Workplace::unlimited(root.path()),
+            unlimited(root.path()),
         )?;
         let pack = generated
             .packs()
@@ -467,7 +441,7 @@ fn native_fetch_matches_git_for_fresh_depth_and_filter_clones() -> Result<(), Re
         ..NativeFetch::default()
     };
     let sources = std::slice::from_ref(&source);
-    let workplace = Workplace::unlimited(root.path());
+    let workplace = unlimited(root.path());
     let (generated, _) = repack_native_fetch(sources, &known, 1_000, workplace)?;
     assert!(generated.packs().is_empty());
     Ok(())
@@ -538,47 +512,18 @@ fn geometric_repack_preserves_complete_ref_object_graph() -> Result<(), RepackEr
     let selected = consolidate_pack_suffix_with_concurrency(&sources, 2)?;
     assert_eq!(selected.packs().len(), 1);
     assert!(selected.packs()[0].object_count <= sources.iter().map(|s| s.object_count).sum());
-    let response =
-        consolidate_pack_suffix_for_response(&sources, Workplace::unlimited(root.path()))?;
-    assert_eq!(response.packs().len(), 1);
-    assert!(response.packs()[0].pack_path().starts_with(root.path()));
-    assert_eq!(
-        response.packs()[0].object_count,
-        selected.packs()[0].object_count
-    );
     let committed = consolidate_committed_pack_suffix_with_concurrency(&sources, 2)?;
     assert_eq!(
         committed.packs()[0].object_count,
         selected.packs()[0].object_count
     );
-
-    let selected_oids = git_output(
-        Command::new("git")
-            .arg("-C")
-            .arg(&repository)
-            .args(["rev-list", "--objects", "HEAD"]),
-        "list selected test objects",
-    )?
-    .lines()
-    .take(2)
-    .filter_map(|line| {
-        line.split_whitespace()
-            .next()
-            .and_then(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).ok())
-    })
-    .collect::<Vec<_>>();
-    assert_eq!(selected_oids.len(), 2);
-    let selected =
-        repack_selected_objects(&sources, &selected_oids, Workplace::unlimited(root.path()))?;
-    assert_eq!(selected.packs().len(), 1);
-    assert_eq!(selected.packs()[0].object_count, selected_oids.len() as u64);
     Ok(())
 }
 
 #[test]
 fn overlapping_consolidation_uses_exact_oid_input() {
     // Run the real overlapping-pack fixture in an isolated child so Trace2
-    // observes both maintenance and response commands without global env edits.
+    // observes its commands without global env edits.
     let root = tempfile::tempdir().expect("trace workspace");
     let trace = root.path().join("git-trace.jsonl");
     let output = Command::new(std::env::current_exe().expect("test binary"))
@@ -614,8 +559,8 @@ fn overlapping_consolidation_uses_exact_oid_input() {
         .collect::<Vec<_>>();
     assert_eq!(
         commands.len(),
-        2,
-        "full and response paths rewrite; committed overlap stays compressed"
+        1,
+        "the full path rewrites; committed overlap stays compressed"
     );
     assert!(
         commands
@@ -813,23 +758,14 @@ fn overlapping_pack_union_preserves_delta_objects_without_duplicates() {
             "verify committed overlapping pack and rebuilt index",
         )
         .unwrap();
-        let merged = concatenate_complete_pack_inventory(&sources, root.path()).unwrap();
-        assert_eq!(merged.object_count, 3, "{delta_option}");
-        let merged_entries = entries(merged.pack_path());
         assert!(
-            merged_entries.iter().any(|entry| matches!(
-                entry.header,
-                gix_pack::data::entry::Header::RefDelta { base_id } if base_id == base_oid
-            )),
+            entries(committed_pack.pack_path())
+                .iter()
+                .any(|entry| matches!(
+                    entry.header,
+                    gix_pack::data::entry::Header::RefDelta { base_id } if base_id == base_oid
+                )),
             "the retained delta must reference the earlier source's base"
-        );
-        assert_eq!(
-            merged_entries
-                .into_iter()
-                .map(|entry| entry.compressed.unwrap())
-                .collect::<Vec<_>>(),
-            payloads,
-            "compressed payloads must be retained byte-for-byte"
         );
         let destination = root.path().join(format!("destination-{delta_option}.git"));
         initialize_bare_repository(&destination).unwrap();
@@ -842,7 +778,7 @@ fn overlapping_pack_union_preserves_delta_objects_without_duplicates() {
                 "--stdin",
                 "--strict",
             ],
-            &std::fs::read(merged.pack_path()).unwrap(),
+            &std::fs::read(committed_pack.pack_path()).unwrap(),
         );
         for (oid, expected) in oids.iter().zip(objects) {
             assert_eq!(
@@ -854,9 +790,9 @@ fn overlapping_pack_union_preserves_delta_objects_without_duplicates() {
             );
         }
         let reversed = [sources[1].clone(), sources[0].clone()];
-        let unchanged = concatenate_complete_pack_inventory(&reversed, root.path()).unwrap();
+        let unchanged = consolidate_committed_pack_suffix_with_concurrency(&reversed, 2).unwrap();
         assert_eq!(
-            std::fs::read(unchanged.pack_path()).unwrap(),
+            std::fs::read(unchanged.packs()[0].pack_path()).unwrap(),
             std::fs::read(&reversed[0].path).unwrap(),
             "an intact source must retain its original offset-delta headers"
         );
@@ -982,7 +918,8 @@ fn merged_pushes_to_one_large_file_keep_its_delta_chains_short() -> Result<(), R
 }
 
 #[test]
-fn concatenate_complete_pack_inventory_preserves_pack_objects() -> Result<(), RepackError> {
+fn joining_disjoint_packs_preserves_their_objects_and_indexes_them_like_git()
+-> Result<(), RepackError> {
     let root = tempfile::tempdir().map_err(|source| io_error("create test root", source))?;
     let repository = root.path().join("repository.git");
     run_git(
@@ -1119,11 +1056,16 @@ fn concatenate_complete_pack_inventory_preserves_pack_objects() -> Result<(), Re
         Err(RepackError::SourceIntegrity { .. })
     ));
 
-    let concatenated = concatenate_complete_pack_inventory(&sources, root.path())?;
-    assert_eq!(concatenated.object_count, 3);
-    let index_path = concatenated.pack_path().with_extension("idx");
-    let reverse_index_path = concatenated.pack_path().with_extension("rev");
-    assert!(!index_path.exists());
+    let committed = consolidate_committed_pack_suffix_with_concurrency(&sources, 2)?;
+    let committed = committed
+        .packs()
+        .first()
+        .ok_or_else(|| RepackError::SourceIntegrity {
+            pack_id: "committed-concatenation-fast-path".to_owned(),
+            reason: "committed disjoint consolidation produced no pack".to_owned(),
+        })?;
+    assert_eq!(committed.object_count, 3);
+    let index_path = root.path().join("git.idx");
     run_git(
         Command::new("git")
             .arg("index-pack")
@@ -1131,19 +1073,22 @@ fn concatenate_complete_pack_inventory_preserves_pack_objects() -> Result<(), Re
             .arg("--index-version=2")
             .arg("-o")
             .arg(&index_path)
-            .arg(concatenated.pack_path())
+            .arg(committed.pack_path())
             .stdout(Stdio::null()),
-        "index concatenated response pack",
+        "index concatenated pack",
     )?;
-    write_pack_reverse_index(&index_path, &reverse_index_path)?;
-    let mut locations =
-        PackLocationIter::open(&index_path, &reverse_index_path, concatenated.pack_size)?;
-    let mut actual = Vec::new();
-    for location in &mut locations {
-        let location = location?;
-        actual.push(location.oid);
-    }
-    actual.sort_unstable();
+    assert_eq!(
+        std::fs::read(committed.index_path())
+            .map_err(|source| io_error("read rebuilt concatenated index", source))?,
+        std::fs::read(&index_path)
+            .map_err(|source| io_error("read Git concatenated index", source))?,
+    );
+    let locations = PackLocationIter::open(
+        committed.index_path(),
+        committed.reverse_index_path(),
+        committed.pack_size,
+    )?;
+    let actual = locations.sorted_object_ids().collect::<Vec<_>>();
     let mut expected = vec![
         gix_hash::ObjectId::from_hex(first_oid.as_bytes()).map_err(|error| {
             io_error(
@@ -1175,173 +1120,20 @@ fn concatenate_complete_pack_inventory_preserves_pack_objects() -> Result<(), Re
                 pack_id: "concatenation-fast-path".to_owned(),
                 reason: "disjoint consolidation produced no pack".to_owned(),
             })?;
-    assert_eq!(consolidated_pack.pack_id, concatenated.pack_id);
-    assert_eq!(consolidated_pack.object_count, expected.len() as u64);
-    assert_eq!(
-        std::fs::read(consolidated_pack.index_path())
-            .map_err(|source| io_error("read rebuilt concatenated index", source))?,
-        std::fs::read(&index_path)
-            .map_err(|source| io_error("read Git concatenated index", source))?,
-    );
-    run_git(
-        Command::new("git")
-            .arg("verify-pack")
-            .arg("-v")
-            .arg(consolidated_pack.index_path())
-            .stdout(Stdio::null()),
-        "verify concatenated maintenance index with Git",
-    )?;
-    let committed = consolidate_committed_pack_suffix_with_concurrency(&sources, 2)?;
-    let committed_pack = committed
-        .packs()
-        .first()
-        .ok_or_else(|| RepackError::SourceIntegrity {
-            pack_id: "committed-concatenation-fast-path".to_owned(),
-            reason: "committed disjoint consolidation produced no pack".to_owned(),
-        })?;
-    assert_eq!(committed_pack.pack_id, concatenated.pack_id);
-    assert_eq!(committed_pack.object_count, expected.len() as u64);
-    run_git(
-        Command::new("git")
-            .arg("verify-pack")
-            .arg("-v")
-            .arg(committed_pack.index_path())
-            .stdout(Stdio::null()),
-        "verify committed concatenation index with Git",
-    )?;
-    assert!(source_pack_inventory_matches_object_ids(
-        &sources, &expected
-    )?);
+    assert_eq!(consolidated_pack.pack_id, committed.pack_id);
+    assert_eq!(consolidated_pack.index_hash, committed.index_hash);
     assert!(source_pack_inventory_covers_object_ids(
         &sources, &expected
     )?);
     let duplicate_sources = [sources[0].clone(), sources[1].clone(), sources[1].clone()];
-    assert!(!source_pack_inventory_matches_object_ids(
-        &duplicate_sources,
-        &expected,
-    )?);
     assert!(source_pack_inventory_covers_object_ids(
         &duplicate_sources,
         &expected,
     )?);
-    assert!(!source_pack_inventory_matches_object_ids(
+    assert!(!source_pack_inventory_covers_object_ids(
         &sources,
         &expected[..expected.len() - 1],
     )?);
-    Ok(())
-}
-
-#[test]
-fn concatenate_complete_pack_inventory_closes_a_cross_pack_ref_delta() -> Result<(), RepackError> {
-    let root = tempfile::tempdir().map_err(|source| io_error("create cross-pack root", source))?;
-    let limits = crate::incoming_pack::ReceiveLimits {
-        max_pack_bytes: 16 * 1024 * 1024,
-        max_objects: 4,
-        max_object_bytes: 2 * 1024 * 1024,
-        max_inflated_bytes: 4 * 1024 * 1024,
-        max_delta_depth: 8,
-    };
-    let cancelled = AtomicBool::new(false);
-    let base = vec![b'a'; 64 * 1024];
-    let mut target = base.clone();
-    target[32 * 1024] = b'b';
-    let base_oid = crate::incoming_pack::object_id(gix_object::Kind::Blob, &base);
-    let target_oid = crate::incoming_pack::object_id(gix_object::Kind::Blob, &target);
-    let base_pack = crate::incoming_pack::IncomingPack::from_generated_objects(
-        [(gix_object::Kind::Blob, base.clone())],
-        root.path(),
-        limits,
-        || false,
-    )
-    .map_err(|source| RepackError::SourceIntegrity {
-        pack_id: "concat-base".to_owned(),
-        reason: source.to_string(),
-    })?
-    .prepare(root.path(), 16 * 1024 * 1024, &cancelled)
-    .map_err(|source| RepackError::SourceIntegrity {
-        pack_id: "concat-base".to_owned(),
-        reason: source.to_string(),
-    })?
-    .ok_or_else(|| RepackError::SourceIntegrity {
-        pack_id: "concat-base".to_owned(),
-        reason: "base fixture produced no pack".to_owned(),
-    })?;
-    let dependent_pack = crate::incoming_pack::IncomingPack::from_generated_objects(
-        [(gix_object::Kind::Blob, target.clone())],
-        root.path(),
-        limits,
-        || false,
-    )
-    .map_err(|source| RepackError::SourceIntegrity {
-        pack_id: "concat-dependent".to_owned(),
-        reason: source.to_string(),
-    })?
-    .prepare_with_external_delta_bases(
-        root.path(),
-        16 * 1024 * 1024,
-        &cancelled,
-        &BTreeMap::from([(target_oid, base_oid)]),
-        &BTreeMap::from([(
-            target_oid,
-            crate::incoming_pack::ExternalDeltaBase::new(
-                base_oid,
-                gix_object::Kind::Blob,
-                base.clone(),
-                0,
-            ),
-        )]),
-        8,
-        2 * 1024 * 1024,
-    )
-    .map_err(|source| RepackError::SourceIntegrity {
-        pack_id: "concat-dependent".to_owned(),
-        reason: source.to_string(),
-    })?
-    .ok_or_else(|| RepackError::SourceIntegrity {
-        pack_id: "concat-dependent".to_owned(),
-        reason: "dependent fixture produced no pack".to_owned(),
-    })?;
-
-    let sources = [
-        source_descriptor(dependent_pack.write_files(root.path()))?,
-        source_descriptor(base_pack.write_files(root.path()))?,
-    ];
-    let concatenated = concatenate_complete_pack_inventory(&sources, root.path())?;
-    let repository = root.path().join("concatenated.git");
-    initialize_bare_repository(&repository)?;
-    let repository_arg = repository.to_str().ok_or_else(|| {
-        io_error(
-            "encode concatenated repository path",
-            io::Error::new(io::ErrorKind::InvalidData, "path is not UTF-8"),
-        )
-    })?;
-    git_with_stdin(
-        &[
-            "--git-dir",
-            repository_arg,
-            "index-pack",
-            "--fix-thin",
-            "--stdin",
-        ],
-        &std::fs::read(concatenated.pack_path())
-            .map_err(|source| io_error("read concatenated thin pack", source))?,
-    );
-    let target_hex = target_oid.to_string();
-    let base_hex = base_oid.to_string();
-    assert_eq!(
-        git_with_stdin(
-            &["--git-dir", repository_arg, "cat-file", "blob", &target_hex],
-            b"",
-        ),
-        target
-    );
-    assert_eq!(
-        git_with_stdin(
-            &["--git-dir", repository_arg, "cat-file", "blob", &base_hex],
-            b"",
-        ),
-        base
-    );
     Ok(())
 }
 
@@ -1670,6 +1462,14 @@ fn repack_git_subprocess_ignores_repository_overrides() -> Result<(), RepackErro
     assert!(!root.path().join("ambient.git").exists());
     assert!(!root.path().join("ambient-objects").exists());
     Ok(())
+}
+
+/// A place for work of any size.
+fn unlimited(directory: &Path) -> Workplace<'_> {
+    Workplace {
+        directory,
+        admit: &|_| true,
+    }
 }
 
 fn git_with_stdin(args: &[&str], input: &[u8]) -> Vec<u8> {
