@@ -118,13 +118,16 @@ struct UploadFileInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LfsInput {
+pub(super) struct LfsInput {
     sha256: String,
     size: u64,
 }
 
 impl LfsInput {
-    fn pointer(&self, store: &crab_storage::Store) -> Result<crab_git::LfsPointer, Error> {
+    pub(super) fn pointer(
+        &self,
+        store: &crab_storage::Store,
+    ) -> Result<crab_git::LfsPointer, Error> {
         if self.size == 0 {
             return Err(Error::Input("Empty files must use inline content"));
         }
@@ -573,12 +576,19 @@ async fn change(
     publish(server, principal, repo, input).await
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum TableFile {
+    Inline(String),
+    Lfs(LfsInput),
+}
+
 pub(super) struct TableUpdate {
     pub request_id: uuid::Uuid,
     pub branch: String,
     pub expected_head: String,
     pub manifest: (String, ObjectId, String),
-    pub files: BTreeMap<String, String>,
+    pub files: BTreeMap<String, TableFile>,
 }
 
 pub(super) async fn publish_table(
@@ -595,18 +605,19 @@ pub(super) async fn publish_table(
         content_base64: None,
         lfs: None,
     }];
-    files.extend(
-        update
-            .files
-            .into_iter()
-            .map(|(path, encoded)| UploadFileInput {
-                path_hex: super::representation::encode_hex(path.as_bytes()),
-                content_base64: Some(encoded),
-                expected_blob: None,
-                content: None,
-                lfs: None,
-            }),
-    );
+    files.extend(update.files.into_iter().map(|(path, file)| {
+        let (content_base64, lfs) = match file {
+            TableFile::Inline(bytes) => (Some(bytes), None),
+            TableFile::Lfs(pointer) => (None, Some(pointer)),
+        };
+        UploadFileInput {
+            path_hex: super::representation::encode_hex(path.as_bytes()),
+            content_base64,
+            expected_blob: None,
+            content: None,
+            lfs,
+        }
+    }));
     let input = ChangeInput::Upload(UploadInput {
         request_id: update.request_id,
         message: format!("Publish Lance transaction {}", update.request_id),

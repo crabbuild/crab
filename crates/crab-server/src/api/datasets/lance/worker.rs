@@ -34,30 +34,11 @@ fn sandbox(exe: &FsPath, scratch: &FsPath) -> Result<Command, Problem> {
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox(exe: &FsPath, scratch: &FsPath) -> Result<Command, Problem> {
-    let mut command = Command::new("/usr/bin/bwrap");
-    command
-        .args([
-            "--die-with-parent",
-            "--unshare-all",
-            "--new-session",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--dev",
-            "/dev",
-            "--bind",
-        ])
-        .arg(scratch)
-        .args(["/tmp", "--chdir", "/tmp", "--ro-bind"])
-        .arg(exe)
-        .args(["/reader", "/reader"]);
+fn sandbox(exe: &FsPath, _: &FsPath) -> Result<Command, Problem> {
+    // A reader predating the in-process seccomp filter must reject this
+    // invocation before requesting repository bytes.
+    let mut command = Command::new(exe);
+    command.arg("--sandbox");
     Ok(command)
 }
 
@@ -145,8 +126,11 @@ pub(in crate::api::datasets) async fn scan(
         .await
         .map_err(Error::from)?;
     let mut command = sandbox(&exe, &scratch)?;
-    command.env_clear().env("RAYON_NUM_THREADS", "2");
-    #[cfg(target_os = "macos")]
+    command
+        .env_clear()
+        .env("RAYON_NUM_THREADS", "2")
+        .env("LANCE_CPU_THREADS", "2")
+        .env("LANCE_IO_THREADS", "2");
     command.env("TMPDIR", &scratch);
     let (offset, length, columns) = match scan {
         Scan::Page(offset, length, columns) => (offset, length, columns),
@@ -214,6 +198,11 @@ pub(in crate::api::datasets) async fn scan(
             .map_err(Error::from)?;
         input.write_all(body).await.map_err(Error::from)?;
     }
+    let response_limit = if encoding == "draft" {
+        16 << 20
+    } else {
+        MAX_IPC
+    };
     let mut files = HashMap::new();
     let mut remaining = MAX_BYTES;
     let mut transferred = MAX_BYTES;
@@ -238,14 +227,14 @@ pub(in crate::api::datasets) async fn scan(
             Message::Size(op, code) if op == "invalid" && encoding == "draft" => {
                 return Err(super::input(match code.as_str() {
                     "schema" => {
-                        "This table uses unsupported types or indexes. Edit an unindexed table with JSON-compatible columns."
+                        "This table needs supported local indexes and JSON-compatible columns."
                     }
                     "row" => "Choose each existing row only once at this revision.",
                     "values" => {
                         "Check column names, required values, data types and vector lengths. Each update must change a value."
                     }
                     "limit" => {
-                        "This edit exceeds the inline Lance limits. Try fewer or smaller rows."
+                        "This edit exceeds the Lance preview limits. Try fewer or smaller rows."
                     }
                     _ => "Unable to prepare this Lance update.",
                 }));
@@ -254,11 +243,8 @@ pub(in crate::api::datasets) async fn scan(
                 let table = table.ok_or(Error::Invalid)?;
                 // The validator can read the proposed delta and its exact parent.
                 // Never let a staged key fall through to a different commit.
-                if let Some(bytes) = staged.and_then(|s| s.get(&key)) {
-                    input
-                        .write_u64_le(bytes.len() as u64)
-                        .await
-                        .map_err(Error::from)?;
+                if let Some(file) = staged.and_then(|s| s.get(&key)) {
+                    input.write_u64_le(file.size()).await.map_err(Error::from)?;
                     continue;
                 }
                 if staged.is_some()
@@ -296,14 +282,12 @@ pub(in crate::api::datasets) async fn scan(
             Message::Read(op, key, start, end) if op == "read" => {
                 let size = end.checked_sub(start).ok_or(Error::Invalid)?;
                 transferred = transferred.checked_sub(size).ok_or(Problem::Budget)?;
-                if let Some(bytes) = staged.and_then(|s| s.get(&key)) {
-                    if size == 0 || size > MAX_RANGE || end > bytes.len() as u64 {
+                if let Some(file) = staged.and_then(|s| s.get(&key)) {
+                    if size > MAX_RANGE {
                         return Err(Error::Invalid.into());
                     }
-                    input
-                        .write_all(&bytes[start as usize..end as usize])
-                        .await
-                        .map_err(Error::from)?;
+                    let bytes = file.read(start, end).await?;
+                    input.write_all(&bytes).await.map_err(Error::from)?;
                     continue;
                 }
                 let file = files.get_mut(&key).ok_or(Error::Invalid)?;
@@ -318,7 +302,7 @@ pub(in crate::api::datasets) async fn scan(
                 input.write_all(&bytes).await.map_err(Error::from)?;
             }
             Message::Batch(op, size, rows)
-                if op == encoding && (1..=MAX_IPC).contains(&size) && rows < 1 << 53 =>
+                if op == encoding && (1..=response_limit).contains(&size) && rows < 1 << 53 =>
             {
                 let mut bytes = vec![0; size];
                 output.read_exact(&mut bytes).await.map_err(Error::from)?;

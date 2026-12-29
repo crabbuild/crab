@@ -10,9 +10,36 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use super::*;
-use crate::api::contents;
+use crate::api::contents::{self, TableFile};
 
-pub(super) type Files = BTreeMap<String, Bytes>;
+pub(super) type Files = BTreeMap<String, Staged>;
+
+pub(in crate::api::datasets) enum Staged {
+    Inline(Bytes),
+    Lfs {
+        size: u64,
+        ranges: crab_lfs::object_store::VerifiedRanges,
+    },
+}
+
+impl Staged {
+    pub(super) fn size(&self) -> u64 {
+        match self {
+            Self::Inline(bytes) => bytes.len() as u64,
+            Self::Lfs { size, .. } => *size,
+        }
+    }
+
+    pub(super) async fn read(&self, start: u64, end: u64) -> Result<Bytes, Problem> {
+        if start >= end || end > self.size() {
+            return Err(Error::Invalid.into());
+        }
+        match self {
+            Self::Inline(bytes) => Ok(bytes.slice(start as usize..end as usize)),
+            Self::Lfs { ranges, .. } => Ok(ranges.read(start..end).await.map_err(Error::from)?),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +49,7 @@ struct Update {
     branch: String,
     parent: index::Selector,
     table_version: String,
-    files: BTreeMap<String, String>,
+    files: BTreeMap<String, TableFile>,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +71,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/preview",
-            post(preview).layer(DefaultBodyLimit::max(1 << 20)),
+            post(preview).layer(DefaultBodyLimit::max(4 << 20)),
         )
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/commit",
@@ -240,7 +267,8 @@ async fn validate(
     let mut staged = Files::new();
     let mut files = BTreeMap::new();
     let mut remaining = 4usize << 20;
-    for (path, encoded) in update.files {
+    let mut lfs_budget = 1u64 << 30;
+    for (path, file) in update.files {
         let name = format!("table/{path}");
         let transaction = path.strip_prefix("_transactions/").is_some_and(|file| {
             file.ends_with(".txn")
@@ -253,15 +281,46 @@ async fn validate(
         {
             return Err(input("Unexpected path in Lance transaction"));
         }
-        let bytes = STANDARD
-            .decode(&encoded)
-            .map_err(|_| input("Invalid base64 Lance file"))?;
-        if !(1..=900 * 1024).contains(&bytes.len()) {
-            return Err(Problem::Budget);
-        }
-        remaining = remaining.checked_sub(bytes.len()).ok_or(Problem::Budget)?;
-        staged.insert(name, Bytes::from(bytes));
-        files.insert(format!("{}/{path}", table.path), encoded);
+        let source = match &file {
+            TableFile::Inline(encoded) => {
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .map_err(|_| input("Invalid base64 Lance file"))?;
+                if !(1..=900 * 1024).contains(&bytes.len()) {
+                    return Err(Problem::Budget);
+                }
+                remaining = remaining.checked_sub(bytes.len()).ok_or(Problem::Budget)?;
+                Staged::Inline(Bytes::from(bytes))
+            }
+            TableFile::Lfs(object) => {
+                if !path.starts_with("data/") {
+                    return Err(input(
+                        "Only Lance data fragments can use staged LFS objects",
+                    ));
+                }
+                let repo = reader.repo;
+                let pointer = object
+                    .pointer(&repo.store)
+                    .map_err(|_| input("Invalid staged Lance fragment"))?;
+                lfs_budget = lfs_budget
+                    .checked_sub(pointer.size)
+                    .ok_or(Problem::Budget)?;
+                // Bind each read to the verified upload in this repository. Publication
+                // separately proves all LFS dependencies under the Git write fence.
+                let store = crab_lfs::LfsObjectStore::new(repo.store.clone(), &repo.config.prefix);
+                let ranges = store
+                    .verified_ranges(&pointer.oid, pointer.size)
+                    .await
+                    .map_err(Error::from)?
+                    .ok_or_else(|| input("Upload the verified Lance fragment before publishing"))?;
+                Staged::Lfs {
+                    size: pointer.size,
+                    ranges,
+                }
+            }
+        };
+        staged.insert(name, source);
+        files.insert(format!("{}/{path}", table.path), file);
     }
     let (_, body) = worker::scan(reader, Some(&table), Scan::Validate(&staged)).await?;
     let required: Vec<String> = serde_json::from_slice(&body).map_err(Error::from)?;

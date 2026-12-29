@@ -20,6 +20,8 @@ use object_store::{
 use serde_json::json;
 
 mod edit;
+#[cfg(target_os = "linux")]
+mod linux;
 mod partition;
 #[path = "../../src/sql_worker/policy.rs"]
 mod policy;
@@ -149,6 +151,10 @@ impl ObjectStore for Pipe {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
+    #[cfg(target_os = "linux")]
+    if args.next().as_deref() != Some("--sandbox") {
+        return Err("missing sandbox handshake".into());
+    }
     let version = args.next().ok_or("missing version")?.parse::<u64>()?;
     let offset = args.next().ok_or("missing offset")?.parse::<i64>()?;
     let length = args.next().ok_or("missing length")?.parse::<usize>()?;
@@ -174,6 +180,13 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         limit(Resource::As, 1 << 30)?;
     }
+    // Lance creates an empty spill directory per session. Allocate these under
+    // parent-owned scratch before seccomp denies filesystem access. The parent
+    // removes the directories even if this process exits during a scan.
+    let reader = session();
+    let writer = args.peek().is_some_and(|arg| arg == "--edit").then(session);
+    #[cfg(target_os = "linux")]
+    linux::confine()?;
     // Fail closed if the launcher accidentally runs this probe without confinement.
     #[cfg(target_os = "macos")]
     {
@@ -194,11 +207,11 @@ async fn main() -> Result<()> {
     }
     // Read private inputs before the first object request. Never expose them in argv.
     let payload = match args.peek().map(String::as_str) {
-        Some("--edit") => Some(read_input(1 << 20)?),
+        Some("--edit") => Some(read_input(4 << 20)?),
         Some("--sql") => Some(read_input(16384)?),
         _ => None,
     };
-    let dataset = open(Arc::new(Pipe), version).await?;
+    let dataset = open(Arc::new(Pipe), version, reader).await?;
     let manifest = dataset.manifest();
     if manifest.version != version
         || manifest.branch.is_some()
@@ -243,8 +256,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(input) = payload {
-        if args.peek().is_some_and(|mode| mode == "--edit") {
-            return edit::process(&dataset, rows, &input).await;
+        if let Some(writer) = writer {
+            return edit::process(&dataset, rows, &input, writer).await;
         }
         let query = String::from_utf8(input)?;
         let result = sql::query(dataset, &query).await?;
@@ -298,16 +311,23 @@ fn read_input(max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-async fn open(store: Arc<dyn WrappingObjectStore>, version: u64) -> Result<lance::Dataset> {
+fn session() -> Arc<Session> {
     let registry = ObjectStoreRegistry::empty();
     registry.insert("memory", Arc::new(MemoryStoreProvider));
-    let session = Session::new(0, 8 << 20, Arc::new(registry));
+    Arc::new(Session::new(0, 8 << 20, Arc::new(registry)))
+}
+
+async fn open(
+    store: Arc<dyn WrappingObjectStore>,
+    version: u64,
+    session: Arc<Session>,
+) -> Result<lance::Dataset> {
     let params = ObjectStoreParams {
         object_store_wrapper: Some(store),
         ..Default::default()
     };
     Ok(DatasetBuilder::from_uri("memory:///table")
-        .with_session(Arc::new(session))
+        .with_session(session)
         .with_store_params(params)
         .with_version(version)
         .load()

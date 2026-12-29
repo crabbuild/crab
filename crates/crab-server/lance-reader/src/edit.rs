@@ -106,12 +106,19 @@ fn invalid(reason: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn process(source: &Dataset, rows: usize, input: &[u8]) -> Result<()> {
+pub(super) async fn process(
+    source: &Dataset,
+    rows: usize,
+    input: &[u8],
+    writer: Arc<super::Session>,
+) -> Result<()> {
     let schema = Arc::new(Schema::from(source.schema()));
-    if source.manifest().index_section.is_some()
-        || source.manifest().version >= i64::MAX as u64
+    if source.manifest().version >= i64::MAX as u64
         || !schema.fields().iter().all(|f| supported(f.data_type()))
     {
+        return invalid("schema");
+    }
+    if super::transaction::indices(source).await.is_err() {
         return invalid("schema");
     }
     let Ok(changes) = serde_json::from_slice::<Vec<Change>>(input) else {
@@ -177,11 +184,11 @@ pub(super) async fn process(source: &Dataset, rows: usize, input: &[u8]) -> Resu
         }
         Some(batch)
     };
-    let Some(files) = stage(source, &indices, batch).await? else {
+    let Some(files) = stage(source, &indices, batch, writer).await? else {
         return invalid("limit");
     };
     let body = serde_json::to_vec(&json!({"files":files,"diff":diff}))?;
-    if body.len() > 8 << 20 {
+    if body.len() > 16 << 20 {
         return invalid("limit");
     }
     let mut output = io::stdout().lock();
@@ -200,13 +207,14 @@ async fn stage(
     source: &Dataset,
     indices: &BTreeSet<u64>,
     batch: Option<RecordBatch>,
+    writer: Arc<super::Session>,
 ) -> Result<Option<BTreeMap<String, String>>> {
     // Keep writes in a separate session. Only the parent manifest and touched
     // deletion vectors are needed here. Data files remain in the pinned repo.
     let store = Arc::new(InMemory::new());
     seed(&store, &source.manifest_location().path).await?;
     let version = source.manifest().version;
-    let local = Arc::new(open(Arc::new(Scratch(store.clone())), version).await?);
+    let local = Arc::new(open(Arc::new(Scratch(store.clone())), version, writer).await?);
     let mut removed_fragment_ids = Vec::new();
     let mut updated_fragments = Vec::new();
     let mut start = 0u64;
@@ -292,7 +300,10 @@ async fn stage(
             .await?
             .bytes()
             .await?;
-        if !(1..=900 * 1024).contains(&bytes.len()) || bytes.len() > remaining {
+        if bytes.is_empty()
+            || (!path.starts_with("data/") && bytes.len() > 900 * 1024)
+            || bytes.len() > remaining
+        {
             return Ok(None);
         }
         remaining -= bytes.len();

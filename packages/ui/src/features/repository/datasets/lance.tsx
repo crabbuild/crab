@@ -10,6 +10,8 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { endpoint, useRequest } from "@/lib/api";
+import { hashFile } from "@/lib/file-identity";
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { formatBytes, short } from "@/lib/format";
 import {
   ArrowRightIcon,
@@ -54,7 +56,7 @@ type Proposal = {
   branch: string;
   table_version: string;
   request_id: string;
-  files: Record<string, string>;
+  files: Record<string, string | { sha256: string; size: number }>;
 };
 type Receipt = {
   repository_id: string;
@@ -167,21 +169,40 @@ function inspect(
   if (files.length < 2 || files.length > 64)
     throw new Error("An update needs 2–64 immutable files.");
   let total = 0;
+  let inline = 0;
+  let staged = 0;
   const entries = files.map(([path, encoded]) => {
     if (
       !/^(?:data|_versions|_transactions|_deletions)\/[\w.-]+\.(?:lance|manifest|txn|arrow|bin)$/.test(
         path,
-      ) ||
-      typeof encoded !== "string"
+      )
     )
       throw new Error("Unexpected Lance file. Generate a fresh update.");
-    const size = atob(encoded).length;
+    const data = path.startsWith("data/") && path.endsWith(".lance");
+    const reference = typeof encoded !== "string";
+    if (
+      reference &&
+      (!data || !encoded || !/^[0-9a-f]{64}$/.test(encoded.sha256))
+    )
+      throw new Error("Invalid Git LFS fragment reference.");
+    const size = reference ? encoded.size : atob(encoded).length;
+    if (!Number.isSafeInteger(size) || size <= 0)
+      throw new Error("Expected a nonempty Lance file.");
+    const lfs = reference || (data && size > 900 * 1024);
+    if (lfs) staged += size;
+    else inline += size;
     total += size;
-    if (!size || size > 900 * 1024 || total > 4 * 1024 * 1024)
-      throw new Error("Use at most 900 KiB per file and 4 MiB in total.");
-    return { path, size };
+    if (
+      (!lfs && size > 900 * 1024) ||
+      inline > 4 * 1024 * 1024 ||
+      staged > 1024 ** 3
+    )
+      throw new Error(
+        "Use at most 4 MiB inline and 1 GiB of Git LFS fragments.",
+      );
+    return { path, size, lfs };
   });
-  return { body, entries, total };
+  return { body, entries, total, staged };
 }
 
 function PublishedCount({
@@ -226,6 +247,8 @@ function Review(
   const { view, branch, table, csrf } = props;
   const { repo, rev } = view;
   const mutation = useMutation(csrf, repo);
+  const capture = useRequestLifetime({ scope: repo.id });
+  const [uploading, setUploading] = useState(false);
   const [fileProposal, setProposal] = useState<ReturnType<typeof inspect>>();
   const proposal = props.draft?.proposal ?? fileProposal;
   const [reading, setReading] = useState(false);
@@ -249,8 +272,49 @@ function Review(
       setReading(false);
     }
   }
-  async function publish(body: Proposal) {
+  async function publish(proposal: ReturnType<typeof inspect>) {
     setError("");
+    mutation.reset();
+    const body = { ...proposal.body, files: { ...proposal.body.files } };
+    const lifetime = capture();
+    // Keep the recovery file intact. A retry hashes the same reviewed bytes
+    // and sends the same content identity even after a lost response.
+    try {
+      for (const { path, size, lfs } of proposal.entries) {
+        const encoded = body.files[path];
+        if (!lfs || typeof encoded !== "string") continue;
+        setUploading(true);
+        const signal = AbortSignal.timeout(120_000);
+        const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+        const file = new File([bytes], path);
+        const sha256 = await hashFile(file, signal);
+        const response = await lifetime.fetch(
+          endpoint(repo, "uploads/lfs", { sha256, size: String(size) }),
+          {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-CSRF-Token": csrf,
+              "X-Crab-Repository-Id": repo.id,
+            },
+            body: file,
+            signal,
+            redirect: "error",
+          },
+        );
+        if (!response.ok) throw new Error();
+        body.files[path] = { sha256, size };
+      }
+    } catch {
+      if (lifetime.current())
+        setError(
+          "Git LFS staging failed. No commit was requested. Retry this update.",
+        );
+      return;
+    } finally {
+      if (lifetime.current()) setUploading(false);
+    }
+    if (!lifetime.current()) return;
     const receipt = await mutation.run<Receipt>(
       endpoint(repo, "datasets/lance/commit"),
       "POST",
@@ -355,6 +419,12 @@ function Review(
               </span>
             </div>
           </div>
+          {proposal.staged > 0 && (
+            <p className="text-sm text-muted-foreground">
+              {formatBytes(proposal.staged)} in Git LFS · Crab verifies the
+              fragments before publishing the commit.
+            </p>
+          )}
           {props.draft ? (
             <RowDiff diff={props.draft.diff} />
           ) : (
@@ -422,7 +492,7 @@ function Review(
           <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 bg-popover py-1">
             <Button
               variant="ghost"
-              disabled={mutation.pending}
+              disabled={uploading || mutation.pending}
               onClick={() => {
                 props.back?.();
                 setProposal(undefined);
@@ -433,15 +503,19 @@ function Review(
               {props.draft ? "Back to draft" : "Change file"}
             </Button>
             <Button
-              disabled={mutation.pending || mutation.status === 409}
-              onClick={() => void publish(proposal.body)}
+              disabled={
+                uploading || mutation.pending || mutation.status === 409
+              }
+              onClick={() => void publish(proposal)}
             >
               <GitCommitIcon />
-              {mutation.pending
-                ? "Publishing…"
-                : mutation.error || error
-                  ? "Retry same update"
-                  : "Publish one commit"}
+              {uploading
+                ? "Staging in Git LFS…"
+                : mutation.pending
+                  ? "Publishing…"
+                  : mutation.error || error
+                    ? "Retry same update"
+                    : "Publish one commit"}
             </Button>
           </div>
         </>

@@ -1,9 +1,9 @@
 //! Check one immutable LanceDB delta against its exact predecessor.
 use std::collections::BTreeSet;
 
-use lance::Dataset;
+use lance::{Dataset, index::DatasetIndexExt};
 use lance_table::{
-    format::{Manifest, ManifestBuildConfig, pb},
+    format::{IndexMetadata, Manifest, ManifestBuildConfig, pb},
     io::deletion::relative_deletion_file_path,
     transaction::{Operation, Transaction, validate_operation},
 };
@@ -27,14 +27,38 @@ fn dependencies(manifest: &Manifest) -> BTreeSet<String> {
     paths
 }
 
+// Read the raw index section too. Lance can filter unknown index versions or
+// infer legacy metadata on load. Neither should silently change on a row edit.
+pub(super) async fn indices(dataset: &Dataset) -> Result<Vec<IndexMetadata>> {
+    let manifest = dataset.manifest();
+    if manifest.index_section.is_none() {
+        return Ok(Vec::new());
+    }
+    let store = dataset.object_store(None).await?;
+    let indices = lance_table::io::manifest::read_manifest_indexes(
+        &store,
+        dataset.manifest_location(),
+        manifest,
+    )
+    .await?;
+    if indices
+        .iter()
+        .any(|index| index.base_id.is_some() || index.fragment_bitmap.is_none())
+        || dataset.load_indices().await?.as_ref() != &indices
+    {
+        return Err("unsupported Lance index metadata".into());
+    }
+    Ok(indices)
+}
+
 pub(super) async fn validate(dataset: &Dataset) -> Result<Vec<u8>> {
     let next = dataset.manifest();
-    if next.version <= 1 || next.index_section.is_some() {
-        return Err("expected an unindexed successor".into());
+    if next.version <= 1 {
+        return Err("expected a successor".into());
     }
     let previous = dataset.checkout_version(next.version - 1).await?;
     let parent = previous.manifest();
-    if parent.index_section.is_some() || !parent.base_paths.is_empty() || parent.branch.is_some() {
+    if !parent.base_paths.is_empty() || parent.branch.is_some() {
         return Err("unsupported parent".into());
     }
     let transaction = dataset
@@ -75,7 +99,30 @@ pub(super) async fn validate(dataset: &Dataset) -> Result<Vec<u8>> {
         disable_transaction_file: false,
         migration_next_row_id: None,
     };
-    let (expected, _) = transaction.build_manifest(Some(parent), vec![], name, &config)?;
+    // Existing scalar and vector segments cover their original fragments.
+    // Never accept replacement metadata, or coverage of freshly written rows.
+    let original = indices(&previous).await?;
+    if !original.is_empty() {
+        // An indexed row address cannot acquire different values in place.
+        // The native writer masks old rows and puts replacements in new fragments.
+        let previous_files = parent
+            .fragments
+            .iter()
+            .map(|f| (f.id, &f.files))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if next.fragments.iter().any(|f| {
+            previous_files
+                .get(&f.id)
+                .is_some_and(|old| *old != &f.files)
+        }) {
+            return Err("indexed fragments must retain their data files".into());
+        }
+    }
+    let (expected, expected_indices) =
+        transaction.build_manifest(Some(parent), original, name, &config)?;
+    if indices(dataset).await? != expected_indices {
+        return Err("index metadata differs from transaction replay".into());
+    }
     if next.fragments != expected.fragments
         || next.schema != expected.schema
         || next.config != expected.config
