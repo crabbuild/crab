@@ -81,8 +81,9 @@ row capacity. Eligible ungrouped joins can
 using disjoint pairs of reducers. An idle peer can accept a slot declined
 before execution. With more than four ordered runs, only the smallest runs
 needed to reach the final fan-in pass through intermediate files.
-Grouped join skew, more logical tasks than slots and sustained mixed-fleet
-qualification remain open.
+The [elastic execution plan](iceberg-sql-elastic-execution.md) covers
+grouped join skew, more logical tasks than slots and sustained mixed-fleet
+qualification. These remain open.
 All release gates below remain open.
 
 ### Constraints at the baseline
