@@ -2,8 +2,9 @@ import { Disclosure } from "@/components/ui/collapsible";
 import type { DiffReviewState } from "./model";
 import { lazy, Suspense, useState } from "react";
 import { Result } from "@/components/request/result";
-import { endpoint, useRequest, type Diff, type Repository } from "@/lib/api";
-import type { IcebergBrowserView, IcebergTableView } from "@/lib/contracts";
+import { type Diff, type Repository } from "@/lib/api";
+import type { IcebergTableView } from "@/lib/contracts";
+import { useTableCatalog } from "../table-read";
 
 import { repoHref } from "@/lib/repository-route";
 const SemanticDiff = lazy(() => import("../table-review"));
@@ -56,15 +57,13 @@ function Details({
   file: Diff;
   access?: DiffReviewState["tableAccess"];
 }) {
-  const before = useRequest<IcebergBrowserView>(
-    file.base && file.old
-      ? endpoint(repo, "tables", { rev: file.base, namespace, table })
-      : null,
+  const before = useTableCatalog(
+    repo,
+    file.base && file.old ? { rev: file.base, namespace, table } : null,
   );
-  const after = useRequest<IcebergBrowserView>(
-    file.new
-      ? endpoint(repo, "tables", { rev: file.commit, namespace, table })
-      : null,
+  const after = useTableCatalog(
+    repo,
+    file.new ? { rev: file.commit, namespace, table } : null,
   );
   const display = (
     old: IcebergTableView | null,

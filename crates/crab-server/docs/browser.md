@@ -522,7 +522,11 @@ The dashboard reads one schedule index and up to 64 policy records. It
 opens no table files. While visible, the open dashboard or an active watch
 refreshes once a minute. Closing it with watching off stops polling.
 Catalog and dashboard reads retry transient connection errors and HTTP
-502–504 up to three times. This does not resubmit SQL or edits.
+502–504 up to three times. This covers Finder pages, snapshot history,
+comparison revisions, file diffs, scheduled column selection and the
+second table in SQL. Each retry keeps the original request parameters.
+Canceling a search stops retries. SQL execution and edits are never
+resubmitted by this policy.
 
 ### Monitor a table
 

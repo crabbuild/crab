@@ -34,12 +34,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { CopyButton } from "@/features/packages/copy-button";
-import { endpoint, navigate, useRequest, type Refs } from "@/lib/api";
-import type {
-  IcebergBrowserView,
-  IcebergTableView,
-  IcebergSnapshot,
-} from "@/lib/contracts";
+import { navigate, type Refs } from "@/lib/api";
+import type { IcebergTableView, IcebergSnapshot } from "@/lib/contracts";
+import { useTableCatalog } from "./table-read";
 import { formatBytes } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { TableControls } from "./table-controls";
@@ -597,16 +594,16 @@ function History({
   snapshotLink,
 }: Props & { snapshotLink: (id: string) => string }) {
   const [offset, setOffset] = useState(0);
-  const state = useRequest<IcebergBrowserView>(
+  const state = useTableCatalog(
+    repo,
     offset
-      ? endpoint(repo, "tables", {
+      ? {
           rev: commit,
           namespace,
           table,
           snapshot_offset: String(offset),
-        })
+        }
       : null,
-    repo.id,
   );
   const size = detail.snapshots.length;
   if (!size)

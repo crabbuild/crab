@@ -508,6 +508,7 @@ test("finder bounds catalog reads, resumes a canceled page and keeps links pinne
         expect(params.has("namespace")).toBe(false);
         reads.push(params.get("find") + "/" + (cursor ?? "first"));
         if (reads.length === 2) await paused;
+        if (reads.length === 3) return route.fulfill({ status: 502 });
       }
       return route.fulfill({
         json: {
@@ -556,7 +557,12 @@ test("finder bounds catalog reads, resumes a canceled page and keeps links pinne
   );
   await query.fill("archive.events");
   await expect(dialog.getByRole("link")).toHaveCount(1);
-  expect(reads).toEqual(["event/first", "event/next", "event/next"]);
+  expect(reads).toEqual([
+    "event/first",
+    "event/next",
+    "event/next",
+    "event/next",
+  ]);
   await query.fill("daily");
   await expect(dialog.getByRole("link")).toHaveCount(0);
   await query.press("Enter");
@@ -2433,7 +2439,7 @@ test("history pins older pages and compares snapshots outside the first page", a
         requests++;
         expect(offset).toBe("2");
         expect(params.get("rev")).toBe(lifecycle.head);
-        if (requests === 1)
+        if (requests <= 4)
           return route.fulfill({
             status: 503,
             json: { error: { message: "Busy" } },
@@ -2473,13 +2479,14 @@ test("history pins older pages and compares snapshots outside the first page", a
   );
   await page.getByRole("button", { name: "Older" }).click();
   await expect(page.getByRole("alert")).toContainText("Busy");
+  expect(requests).toBe(4);
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("button", { name: "Older" })).toBeDisabled();
   await page.getByRole("link", { name: "View snapshot " + older }).click();
   await expect(
     page.getByRole("row", { name: /Physical records/ }),
   ).toContainText("+2");
-  expect(requests).toBe(2);
+  expect(requests).toBe(5);
 });
 
 test("filters, inspects and copies the sorted sample without rerunning SQL", async ({

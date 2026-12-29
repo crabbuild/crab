@@ -1,4 +1,22 @@
-import { request, RequestFailure } from "@/lib/api";
+import {
+  endpoint,
+  request,
+  RequestFailure,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
+import type { IcebergBrowserView } from "@/lib/contracts";
+
+export function useTableCatalog(
+  repo: Pick<Repository, "owner" | "name"> & { id?: string },
+  params: Record<string, string | undefined> | null,
+) {
+  return useRequest<IcebergBrowserView>(
+    params && endpoint(repo, "tables", params),
+    repo.id,
+    readTableMetadata<IcebergBrowserView>,
+  );
+}
 
 // Only repeat metadata GETs. Keep the original session and route guards on
 // every attempt so a handoff cannot resume a read under a different account.
