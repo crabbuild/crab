@@ -119,7 +119,7 @@ export function Retrieval({ repo, rev, base, split, csrf }: Props) {
     }
     const k = Number(form.get("k"));
     const answer = await request.run<
-      Answer & Pick<DatasetSplit, "config" | "split">
+      Answer & Pick<DatasetSplit, "config" | "split"> & { repository: string }
     >(endpoint(repo, "datasets/lance/nearest"), "POST", {
       target: { rev, config: split.config, split: split.split },
       base,
@@ -130,13 +130,14 @@ export function Retrieval({ repo, rev, base, split, csrf }: Props) {
     });
     if (!answer) return;
     if (
+      answer.repository !== repo.id ||
       answer.config !== split.config ||
       answer.split !== split.split ||
       answer.head.commit !== rev ||
       answer.base?.commit !== base
     ) {
       setError(
-        "The result does not match the selected revisions. Run it again.",
+        "The result does not match the selected repository, split, or revisions. Run the search again.",
       );
       return;
     }
