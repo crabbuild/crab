@@ -1,4 +1,11 @@
-import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
+import {
+  Fragment,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import type { RootContent } from "mdast";
@@ -300,12 +307,14 @@ function activity(event: AgentEvent) {
 }
 
 export function Transcript({
+  ref,
   events,
   active,
   phase,
   status,
   developHref,
 }: {
+  ref: Ref<(seq: number) => void>;
   events: AgentEvent[];
   active: boolean;
   phase?: string;
@@ -315,6 +324,23 @@ export function Transcript({
   const viewport = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const position = useRef(0);
+  useImperativeHandle(
+    ref,
+    () => (seq) => {
+      const result = viewport.current?.querySelector<HTMLElement>(
+        `[data-command-result="${seq}"]`,
+      );
+      if (!result) return;
+      // Expanding a collapsed activity group also fires the resize observer.
+      // Keep the requested result in view instead of jumping back to the end.
+      following.current = false;
+      const group = result.closest("details");
+      if (group) group.open = true;
+      result.focus({ preventScroll: true });
+      result.scrollIntoView({ block: "center" });
+    },
+    [],
+  );
   useLayoutEffect(() => {
     const el = viewport.current;
     if (!el || !el.firstElementChild) return;

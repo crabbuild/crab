@@ -135,6 +135,7 @@ export function Review({
   changes,
   events,
   commandsAvailable,
+  showResult,
   issueBlocked,
   reload,
   reconnect,
@@ -146,6 +147,7 @@ export function Review({
   changes: AgentChanges;
   events: AgentEvent[];
   commandsAvailable: boolean;
+  showResult: (seq: number) => void;
   issueBlocked: boolean;
   reload: () => void;
   reconnect: () => void;
@@ -326,6 +328,7 @@ export function Review({
             events={events}
             revision={changes.workspace_revision}
             available={commandsAvailable}
+            showResult={showResult}
           />
           {proposal && (
             <div className="grid gap-2 rounded-lg border p-4">

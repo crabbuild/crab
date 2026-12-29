@@ -141,6 +141,20 @@ try {
     await page.getByRole("button", { name: "Back to changes" }).click();
   } else if (process.argv[3] === "preview") {
     await page.getByRole("link", { name: /Show one failed check/ }).click();
+    const review = page.getByRole("region", { name: "Review changes" });
+    await expect(
+      review.getByText("Offline commands at revision 1 · Exit 0"),
+    ).toBeVisible();
+    await review
+      .getByRole("button", { name: "View last outdated result" })
+      .click();
+    const earlier = page
+      .getByRole("region", { name: "Conversation history" })
+      .getByRole("region", { name: "Command result" })
+      .first();
+    await expect(earlier).toBeFocused();
+    await expect(earlier).toContainText("Failed · Exit 7");
+    await expect(earlier).toContainText("Outdated result");
     await page.getByRole("button", { name: "Preview app" }).click();
     const remote = page.getByRole("button", {
       name: "Interact with remote application",

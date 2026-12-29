@@ -1248,6 +1248,20 @@ and exit 0 in 31.21 s. Both measurements include guest startup. No trial
 containers remained. This checks the guest timer. The extended signed
 repair trial still needs a dedicated executor.
 
+**2026-12-28, command evidence in review.** The [review pane](../../../packages/ui/src/features/agents/commands.tsx)
+uses the recorded workspace revision for each command result. A refused
+command can name a revision that never existed or only exists later.
+For a stale request, the last accepted edit in the journal identifies
+the revision where the refusal belongs. Earlier results stay in the
+transcript, with a count and a shortcut in the review.
+
+The [Chromium fixture](../../../packages/ui/tests/browser/agents.e2e.ts)
+reproduced the wrong refusal in a revision-one review. After the fix,
+the review showed the skipped rerun and flagged the earlier pass as
+outdated. On a 375-pixel screen, Enter revealed the original result
+inside a collapsed group and preserved the unsent follow-up. Switching
+views made no Agent API requests. This trial used synthetic events.
+
 **2026-12-28, workspace path paging.** At `e480cef7e`, the
 [Develop listing](../../../crates/crab-server/docs/repository-apis.md#inspect-workspace-paths)
 uses the private observation sequence as a cursor. The raw Git boundary

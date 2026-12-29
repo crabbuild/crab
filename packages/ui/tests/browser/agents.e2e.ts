@@ -1231,6 +1231,9 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
           }),
         ).toBeVisible();
         const review = page.getByRole("region", { name: "Review changes" });
+        await expect(
+          review.getByText("2 command results are outdated."),
+        ).toBeVisible();
         await review.getByText(/Offline commands at revision/).press("Enter");
         await expect(
           review.getByText("npm test", { exact: true }),
@@ -1244,6 +1247,12 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
         await expect(results.nth(1)).toContainText(
           "Captured for possible import · src/code.ts, temp.ts",
         );
+        await review
+          .getByRole("button", { name: "View last outdated result" })
+          .click();
+        await expect(results.nth(1)).toBeFocused();
+        await expect(results.nth(1)).toBeInViewport();
+        await expect(review).toBeVisible();
         await expect(
           page.getByText("Saved workspace revision 1 · Imported src/code.ts", {
             exact: true,
@@ -1675,6 +1684,76 @@ test("a split edit needs both versions of the same file before review", async ({
   ]);
 });
 
+test("review shows an outdated pass only in history and a refused rerun at the actual revision", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 740 });
+  const usage = { input: 80, output: 20, microusd: 8 };
+  const call = {
+    type: "command_call",
+    command: "npm test",
+    revision: 0,
+    usage,
+    seq: 0,
+  } as const;
+  const refusal = {
+    type: "tool_result",
+    seq: 0,
+    omitted: "stale_revision",
+    sources: [],
+    truncated: false,
+  } satisfies AgentEvent;
+  const fixture = await previewSession(page, false, [
+    // The first request guessed a future revision. Its refusal must not
+    // move to the new review just because that revision now exists.
+    { ...call, command: "cargo check", revision: 1 },
+    { ...refusal },
+    { ...call },
+    {
+      type: "command_result",
+      seq: 0,
+      revision: 0,
+      exit: 0,
+      output: "Tests passed",
+      outputs: [],
+      timeout: false,
+      omitted: null,
+      truncated: false,
+    },
+    { type: "workspace", seq: 0, revision: 1, imported: [] },
+    { ...call },
+    { ...refusal },
+  ]);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  await history.getByText(/Tool activity/).click();
+  const draft = page.getByLabel("Follow-up", { exact: true });
+  await draft.fill("Please run the new tests.");
+  const reads = fixture.reads();
+  const traffic: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.includes("/agents/"))
+      traffic.push(request.method());
+  });
+  await page.getByRole("button", { name: "Review changes (1)" }).click();
+  const review = page.getByRole("region", { name: "Review changes" });
+  await review.getByText("Offline commands at revision 1 · Skipped").click();
+  await expect(review.getByText("npm test")).toBeVisible();
+  await expect(review.getByText("cargo check")).toHaveCount(0);
+  await expect(review.getByText(/Tests passed|Exit 0/)).toHaveCount(0);
+  await expect(review.getByText("1 command result is outdated.")).toBeVisible();
+  await review
+    .getByRole("button", { name: "View last outdated result" })
+    .press("Enter");
+  const result = history.getByRole("region", { name: "Command result" });
+  await expect(result).toBeFocused();
+  await expect(result).toBeInViewport();
+  await expect(result).toContainText("Tests passed");
+  await expect(result).toContainText("Outdated result");
+  await expect(draft).toHaveValue("Please run the new tests.");
+  expect(fixture.reads()).toBe(reads);
+  expect(traffic).toEqual([]);
+});
+
 test("mobile review separates command refusals, capacity, timeouts and unknown exits", async ({
   page,
 }) => {
@@ -1724,6 +1803,9 @@ test("mobile review separates command refusals, capacity, timeouts and unknown e
   await page.getByRole("button", { name: "Review changes (1)" }).click();
   const review = page.getByRole("region", { name: "Review changes" });
   const summary = review.getByText(/Offline commands at revision/);
+  await expect(
+    review.getByRole("button", { name: "View last outdated result" }),
+  ).toHaveCount(0);
   await expect(summary).toContainText(
     "Skipped, Unavailable, No confirmed exit, Timed out, Skipped",
   );

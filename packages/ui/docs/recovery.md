@@ -125,6 +125,12 @@ in two responses. The browser discards incomplete or mismatched versions
 and keeps preview and approval unavailable until the full review loads.
 Use **Exact contents** to check both versions, including line endings.
 
+Check **Offline commands** for results from the reviewed revision. An
+earlier pass becomes outdated after an edit or import. **View last
+outdated result** opens the original output in **Tool activity** without
+running the command again. On a phone, choose **Review changes** to
+return to the diff. Your unsent follow-up stays in the composer.
+
 Keep the original tab and reopen the Develop session. Before publishing,
 the browser saves the approval ID for this account, repository, session
 and revision. It stores no diff, prompt or PR text. Once the server shows

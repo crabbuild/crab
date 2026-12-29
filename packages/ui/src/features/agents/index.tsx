@@ -207,6 +207,7 @@ export default function Agents({
   );
   const wide = useMediaQuery("(min-width: 1024px)");
   const [showChanges, setShowChanges] = useState(false);
+  const focusResult = useRef<((seq: number) => void) | null>(null);
   const fromAnswer = !id && selection.has("from_answer");
   const answerSeq = Number(selection.get("answer_seq"));
   const [copyAnswer, setCopyAnswer] = useState(false);
@@ -706,6 +707,11 @@ export default function Agents({
       detail={detail}
       changes={saved}
       commandsAvailable={profile.tools.includes("run_command")}
+      showResult={(seq) => {
+        // On phones the hidden transcript needs layout before it can scroll.
+        setShowChanges(false);
+        requestAnimationFrame(() => focusResult.current?.(seq));
+      }}
       events={events}
       issueBlocked={issue.blocked && !saved.request_id}
       reload={() => {
@@ -1042,6 +1048,7 @@ export default function Agents({
         >
           {id && (
             <Transcript
+              ref={focusResult}
               events={events}
               active={!!active}
               phase={

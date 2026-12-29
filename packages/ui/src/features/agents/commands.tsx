@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import type { AgentEvent } from "@/lib/contracts";
 
 type Result = Extract<AgentEvent, { type: "command_result" }>;
@@ -50,7 +51,12 @@ export function CommandResult({
   revision: number;
 }) {
   return (
-    <section className="min-w-0 space-y-2 text-xs" aria-label="Command result">
+    <section
+      className="min-w-0 space-y-2 rounded-sm text-xs focus:ring-2 focus:ring-ring focus:ring-offset-2"
+      aria-label="Command result"
+      data-command-result={event.seq}
+      tabIndex={-1}
+    >
       <p className="flex flex-wrap items-center gap-2">
         <span
           className={commandFailed(event) ? "text-destructive" : "font-medium"}
@@ -95,10 +101,12 @@ export function CommandReview({
   events,
   revision,
   available,
+  showResult,
 }: {
   events: AgentEvent[];
   revision: number;
   available: boolean;
+  showResult: (seq: number) => void;
 }) {
   // Journal::append pairs each tool decision with its observation. Pause
   // records can separate them, including a worker interruption and resume.
@@ -107,62 +115,92 @@ export function CommandReview({
       e.type !== "interrupted" && e.type !== "resumed" && e.type !== "waiting",
   );
   const runs = [];
+  let workspace = 0;
+  const outdated: Result[] = [];
   for (const [index, event] of records.entries()) {
+    if (event.type === "workspace") workspace = event.revision;
     const call = records[index - 1];
-    const command =
-      call?.type === "command_call" && call.revision === revision
-        ? call.command
-        : undefined;
-    if (event.type === "command_result" && event.revision === revision)
+    if (event.type === "command_result") {
+      if (event.revision < revision) outdated.push(event);
+      if (event.revision !== revision) continue;
+      const command =
+        call?.type === "command_call" && call.revision === revision
+          ? call.command
+          : undefined;
       runs.push({ command, event, status: commandStatus(event) });
-    // A validation refusal happens before dispatch, so the journal contains
-    // a plain tool observation without an execution receipt.
+    }
+    if (call?.type !== "command_call" || event.type !== "tool_result") continue;
+    const reason = event.omitted;
     if (
-      command &&
-      event.type === "tool_result" &&
-      (event.omitted === "invalid_command" ||
-        event.omitted === "invalid_output_paths" ||
-        event.omitted === "stale_revision")
+      reason !== "stale_revision" &&
+      reason !== "invalid_command" &&
+      reason !== "invalid_output_paths"
     )
-      runs.push({
-        command,
-        event,
-        status: "Skipped",
-        reason: omissions[event.omitted],
-      });
+      continue;
+    // A stale request can name a past or future revision. Only the last
+    // accepted edit identifies the workspace where Crab refused it.
+    const attemptedAt = reason === "stale_revision" ? workspace : call.revision;
+    if (attemptedAt !== revision) continue;
+    runs.push({
+      command: call.command,
+      event,
+      status: "Skipped",
+      reason: omissions[reason],
+    });
   }
-  if (!runs.length)
-    return (
-      <p>
-        {!available
-          ? "Offline commands are unavailable for this profile."
-          : "No command results for this revision."}
-      </p>
-    );
+  const last = outdated.at(-1);
   return (
-    <details className="min-w-0 rounded-lg border text-sm">
-      <summary className="cursor-pointer px-3 py-2 font-medium">
-        Offline commands at revision {revision} ·{" "}
-        {runs.map((run) => run.status).join(", ")}
-      </summary>
-      {runs.map(({ command, event, reason }) => (
-        <div
-          key={event.seq}
-          className="grid min-w-0 gap-2 border-t p-3 text-xs"
-        >
-          <code
-            dir="ltr"
-            className="whitespace-pre-wrap [overflow-wrap:anywhere]"
+    <>
+      {last && (
+        <div className="flex flex-wrap items-center gap-x-2 rounded-lg border px-3 py-2 text-sm">
+          <p>
+            {outdated.length === 1
+              ? "1 command result is outdated."
+              : `${outdated.length} command results are outdated.`}
+          </p>
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="px-0"
+            onClick={() => showResult(last.seq)}
           >
-            {command ?? "Command unavailable"}
-          </code>
-          {event.type === "command_result" ? (
-            <CommandResult event={event} revision={revision} />
-          ) : (
-            <p>Skipped · {reason}</p>
-          )}
+            View last outdated result
+          </Button>
         </div>
-      ))}
-    </details>
+      )}
+      {!runs.length ? (
+        <p>
+          {!available
+            ? "Offline commands are unavailable for this profile."
+            : "No command results for this revision."}
+        </p>
+      ) : (
+        <details className="min-w-0 rounded-lg border text-sm">
+          <summary className="cursor-pointer px-3 py-2 font-medium">
+            Offline commands at revision {revision} ·{" "}
+            {runs.map((run) => run.status).join(", ")}
+          </summary>
+          {runs.map(({ command, event, reason }) => (
+            <div
+              key={event.seq}
+              className="grid min-w-0 gap-2 border-t p-3 text-xs"
+            >
+              <code
+                dir="ltr"
+                className="whitespace-pre-wrap [overflow-wrap:anywhere]"
+              >
+                {command ?? "Command unavailable"}
+              </code>
+              {event.type === "command_result" ? (
+                <CommandResult event={event} revision={revision} />
+              ) : (
+                <p>Skipped · {reason}</p>
+              )}
+            </div>
+          ))}
+        </details>
+      )}
+    </>
   );
 }

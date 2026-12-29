@@ -826,8 +826,11 @@ private datasets and unrelated code out of the trial repository.
    and repeat the test. Ask mode never exposes the command tool.
 3. In **Review changes**, expand **Offline commands** to compare each
    command with its exit, timeout, output and omissions for this workspace
-   revision. Older results stay in the conversation marked **Outdated**.
-   **Skipped** means validation or checkout refused the command.
+   revision. The review counts outdated results separately. Choose **View
+   last outdated result** to focus the latest one in the conversation.
+   **Skipped** means validation or checkout refused the command. If Pi
+   requested the wrong revision, the refusal appears on the revision
+   that was current when Crab rejected it.
    **Unavailable** indicates a capacity limit. A profile without command
    support shows a separate notice.
 4. If Crab reports `command_unknown`, inspect the saved command before
