@@ -569,7 +569,63 @@ async fn change(
     name: String,
     input: ChangeInput,
 ) -> Result<impl IntoResponse, Error> {
-    let repo = app::repository(&server, &principal, &(owner.clone(), name.clone()))?;
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    publish(server, principal, repo, input).await
+}
+
+pub(super) struct TableUpdate {
+    pub request_id: uuid::Uuid,
+    pub branch: String,
+    pub expected_head: String,
+    pub manifest: (String, ObjectId, String),
+    pub files: BTreeMap<String, String>,
+}
+
+pub(super) async fn publish_table(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<crate::repository::Repository>,
+    update: TableUpdate,
+) -> Response {
+    let (manifest, oid, content) = update.manifest;
+    let mut files = vec![UploadFileInput {
+        path_hex: super::representation::encode_hex(manifest.as_bytes()),
+        content: Some(content),
+        expected_blob: Some(oid.to_string()),
+        content_base64: None,
+        lfs: None,
+    }];
+    files.extend(
+        update
+            .files
+            .into_iter()
+            .map(|(path, encoded)| UploadFileInput {
+                path_hex: super::representation::encode_hex(path.as_bytes()),
+                content_base64: Some(encoded),
+                expected_blob: None,
+                content: None,
+                lfs: None,
+            }),
+    );
+    let input = ChangeInput::Upload(UploadInput {
+        request_id: update.request_id,
+        message: format!("Publish Lance transaction {}", update.request_id),
+        branch: update.branch,
+        expected_head: update.expected_head,
+        new_branch: None,
+        files,
+    });
+    publish(server, principal, repo, input)
+        .await
+        .into_response()
+}
+
+async fn publish(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<crate::repository::Repository>,
+    input: ChangeInput,
+) -> Result<impl IntoResponse, Error> {
     let current = app::membership(&server, &principal, &repo).await?;
     if !current.principal.can_write(repo.id) {
         return Err(Error::Permission);
@@ -783,7 +839,7 @@ async fn change(
     receive::publish_file_command(
         Arc::clone(&server),
         principal,
-        (owner, name),
+        (repo.config.owner.clone(), repo.config.name.clone()),
         crab_git::receive_plan::RefUpdate {
             name: frozen.reference.clone(),
             old,

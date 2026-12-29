@@ -4,7 +4,9 @@
 [the local Python import](../../../crates/crab-server/docs/browser.md#use-a-dataset-in-python),
 [implementation limits](#implementation-and-production-considerations)
 and [qualification results](#initial-qualification). The [delivery plan](#delivery-plan)
-records the release gates. Coordinated catalog writes remain disabled.
+records the release gates. The REST catalog remains read-only.
+The [coordinator](../../../crates/crab-server/docs/repository-apis.md#publish-one-lancedb-transaction)
+accepts one bounded LanceDB edit per Git commit.
 
 Git selects the published repository state. [Lance](https://lance.org/format/table/)
 describes a table at one version. [LanceDB](https://docs.lancedb.com/oss/v0-42-1/search/vector-search)
@@ -54,7 +56,7 @@ catalog routes. The following choices narrow the initial implementation.
 | Exact retrieval | [Preparation](../../../crates/crab-server/src/api/datasets/search/build.rs) seals a self-describing Lance 2.0 file per partition. [Retrieval](../../../crates/crab-server/src/api/datasets/search/mod.rs) scores verified vectors in float64 | Qualify larger partitions, approximate indexes, full-text and hybrid ranking separately |
 | Review and reuse | Compare schema, table versions, model, metric and indexed row counts. Reuse verified partitions within one ownership and placement scope | Require a declared, verified unique key for per-record comparison and a judged evaluation set for relevance metrics |
 | REST catalog | [Read routes](../../../crates/crab-server/src/api/datasets/lance/catalog.rs) expose one version per binding | Require catalog-managed version support and separately authorized S3. Reject write operations |
-| Coordinated writes | Disabled. Ordinary account S3 publishes individual objects | Prove isolated staging, conditional publication, idempotent recovery and cleanup with an unmodified writer |
+| Coordinated writes | [Inline coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) for append, update and delete | Qualify replica loss, transfer, storage faults and large-file staging before production |
 
 ### Bounded search cost
 
@@ -97,6 +99,7 @@ python -B crab/scripts/e2e/qualify_dataset_lance.py "$CRAB_DATASET_QUALIFICATION
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib lance_reads_crab_fragments_with_git_metadata -- --ignored
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_qualification -- --ignored --nocapture
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_catalog -- --ignored --nocapture
+RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib lancedb_transaction_publishes_one_commit -- --ignored --nocapture
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib lancedb_on_private_account_listener -- --ignored --nocapture
 ```
 
@@ -729,30 +732,43 @@ can preserve the binding. Test direct lookup and paginated listing separately.
 
 Ordinary [S3 writes](../../../crates/crab-server/docs/s3.md#write-objects)
 can publish a commit per object. A Lance transaction can write many objects.
-Keep those S3 semantics intact. A coordinated writer needs a separate
-unpublished staging location and a final catalog operation. Prove the chosen
-client supports this protocol before advertising writes.
+The separate [writer](../../scripts/lance_commit.py) runs stock LanceDB
+against a private temporary directory. Only the final operation contacts
+the publication endpoint. The REST catalog continues to serve reads.
 
-1. Authenticate a writer and capture repository scope, branch, expected Git
-   head, parent table identity, request UUID and proposed change digest.
-   Bind the staging session to that actor, table, expiry and byte quota.
-2. Stage immutable fragments, deletion files, indexes and manifest outside
-   the visible Git tree. Verify the resulting dependency set against staged
-   objects and authorized unchanged files at the parent. Flush all staged
-   content before publishing references. No ref lease during upload.
-3. Acquire the existing ref publication lease. Recheck the head, parent,
-   current grants, branch rules, archive state and file locks through the
-   [server publication path](../../../crates/crab-server/src/git/receive/publish.rs).
-   A moved head returns a conflict. The client must replan against the new
-   parent. Release the lease on every exit.
-4. Publish the complete table tree and updated `crab-datasets.json` together
-   in one Git commit. Record the request identity and accepted commit with
-   recoverable publication evidence. After a lost response, reconcile that
-   evidence before retrying. Never publish a second commit for the same intent.
-5. Finalize the receipt and retire staging. Test crashes before and after
-   the ref change. Readers must see the complete old or complete new table.
-   Keep reachable files alive across branches, tags, forks and active reads.
-   Prove reachability and grace handling before enabling deletion.
+1. Resolve the exact Git parent and split under current write access. Record
+   repository UUID, ownership epoch, placement generation and table version.
+   Copy ordinary Git blobs from the fetched parent. Expose only the selected
+   manifest to the local writer, even when other splits pin different versions.
+2. Save one new version's immutable files with the parent, branch and request
+   UUID in a private recovery file. Ignore mutable latest-version hints.
+   A failed edit leaves the remote branch untouched. The client owns removal
+   of its recovery file after confirmation.
+3. On POST, hold the delta in request memory. Reject both forms of a
+   pre-existing successor manifest. The isolated [validator](../../../crates/crab-server/lance-reader/src/transaction.rs)
+   replays the transaction against its predecessor and checks the proposed
+   manifest and fragments. Only the exact new dependency set can pass.
+   The range broker serves staged bytes and authorized parent reads.
+4. Submit create-only files and the declaration with its expected blob to
+   the [file publisher](../../../crates/crab-server/src/api/contents/mod.rs).
+   The server changes only the selected split's version. The existing command
+   binds the actor, repository, branch, parent and change digest to the UUID.
+   Normal branch rules, grants, ref serialization and expected-head checks
+   apply. The single ref update makes every file visible together.
+5. Replaying the saved request checks publication evidence before mutable
+   head predicates. A confirmed stale writer must replan. Leave uncertain
+   results for reconciliation. The coordinator has no durable staging area,
+   orphan sweeper or extra GC path. Keep prior versions reachable through Git.
+
+**Cost budget.** Each edit uses one metadata GET, one POST and one normal
+multi-file Git publication, plus local Git reads and any explicit fetches.
+A small append introduces a data file, transaction, manifest and declaration.
+The largest request has 64 additions plus the declaration, at most 4 MiB
+decoded. Each retry repeats validation. The server checks two possible
+successor names and caps decoder traffic at 128 messages and 16 MiB.
+These are application bounds. Measure origin GET, HEAD, LIST, PUT, DELETE,
+retries and retained bytes separately on each deployment before rollout.
+No extra idle polling or remote staging requests are needed.
 
 Start with one table per transaction. Concurrent changes to the same table
 require an explicit rebase or new table build. Git file merges cannot establish
@@ -870,9 +886,11 @@ snapshot after compaction and cleanup.
 - **6a.** After phases 2 and 3, pin the REST specification and publish a
   supported-operation matrix. Open a private split with an unmodified client
   and prove it sees the declared version even when later manifests exist.
-- **6b.** Require the staging, recovery and cleanup proofs above before
-  admitting writes. Exercise competing writers, lost acknowledgements,
-  repository transfer, policy changes and storage failures.
+- **6b.** Exercise the [bounded writer](../../scripts/e2e/qualify_lance_commit.py)
+  with competing writers, replay, protected branches and private reads.
+  Before production, interrupt a replica on both sides of the ref update,
+  inject storage failures, transfer a repository during publication and
+  verify retained versions after cleanup.
 
 **Exit evidence.** One accepted update yields one visible Git commit and
 one recoverable receipt. A racing stale writer cannot publish. A reader can

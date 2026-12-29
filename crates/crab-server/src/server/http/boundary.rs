@@ -193,7 +193,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             || crate::auth::device::machine_path(request.method(), request.uri().path());
     let catalog_read = repository_tail(request.uri().path())
         .is_some_and(|tail| crate::api::datasets::catalog_read(request.method(), tail));
+    // Only the explicit coordinator accepts a repository Git write token.
+    // It remains a mutation and takes the normal archive and publication checks.
+    let lance_commit = matches!(
+        (request.method(), repository_tail(request.uri().path())),
+        (
+            &axum::http::Method::GET | &axum::http::Method::POST,
+            Some("datasets/lance/commit")
+        )
+    );
     let dataset_request = catalog_read
+        || lance_commit
         || matches!(
             *request.method(),
             axum::http::Method::GET | axum::http::Method::HEAD

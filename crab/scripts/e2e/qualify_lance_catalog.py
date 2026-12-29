@@ -69,6 +69,16 @@ def run(config):
     token = response.json()["token"]
     basic = "Basic " + base64.b64encode(("crab:" + token).encode()).decode()
     url = f"{origin}/api/repos/team/private/datasets/lance/{config['repository']}/{commit}"
+    coordinator = origin + "/api/repos/team/private/datasets/lance/commit"
+    for method in ["GET", "POST"]:
+        denied = requests.request(
+            method,
+            coordinator,
+            params={"rev": commit, "config": "default", "split": "train"},
+            headers={"Authorization": basic},
+            timeout=30,
+        )
+        assert denied.status_code == 403, denied.status_code
     catalog = namespace.connect("rest", {"uri": url, "header.Authorization": basic})
     assert catalog.list_namespaces(ListNamespacesRequest(id=[])).namespaces == [
         "default"

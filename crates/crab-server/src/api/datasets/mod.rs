@@ -122,6 +122,8 @@ pub(crate) enum Problem {
     Builder(#[from] index::OptionError),
     #[error("Prepare a matching search index for this split and commit")]
     SearchPending,
+    #[error("The Lance table version changed. Reopen the current snapshot before updating.")]
+    LanceConflict,
     #[error("Prepare this split in Data Studio before loading its Parquet conversion")]
     ParquetPending,
     #[error("{0}")]
@@ -167,6 +169,7 @@ impl IntoResponse for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_capability_unavailable",
             ),
+            Self::LanceConflict => (StatusCode::CONFLICT, "lance_version_conflict"),
             Self::SearchPending => (StatusCode::CONFLICT, "dataset_search_pending"),
             Self::ParquetPending => (StatusCode::CONFLICT, "dataset_parquet_pending"),
             Self::Budget => (

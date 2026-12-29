@@ -743,6 +743,7 @@ dependencies = [
  "lance-table",
  "object_store",
  "parquet",
+ "prost",
  "rustix",
  "serde_json",
  "tokio",

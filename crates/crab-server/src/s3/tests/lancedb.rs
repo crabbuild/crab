@@ -16,6 +16,12 @@ async fn private_lance_catalog_pins_the_declared_version() {
     qualify("qualify_lance_catalog.py").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the Lance reader, Python with LanceDB, pylance, pyarrow and requests"]
+async fn lancedb_transaction_publishes_one_commit() {
+    qualify("qualify_lance_commit.py").await;
+}
+
 async fn qualify(script: &str) {
     let h = Harness::with_ci_key("s3-lance").await;
     let organization = organization_repository(&h).await;

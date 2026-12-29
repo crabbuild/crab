@@ -66,7 +66,7 @@ fn sandbox(_: &FsPath, _: &FsPath) -> Result<Command, Problem> {
     Err(Problem::Capability)
 }
 
-fn relative<'a>(key: &'a str, version: &str) -> Result<&'a str, Problem> {
+pub(super) fn relative<'a>(key: &'a str, version: &str) -> Result<&'a str, Problem> {
     let path = key.strip_prefix("table/").ok_or(Error::Invalid)?;
     let (dir, name) = path.split_once('/').ok_or(Error::Invalid)?;
     if !name
@@ -158,11 +158,19 @@ pub(in crate::api::datasets) async fn scan(
         .arg(table.map_or("1", |t| t.table_version.as_str()))
         .arg(offset.to_string())
         .arg(length.to_string());
+    let staged = match scan {
+        Scan::Validate(files) => Some(files),
+        _ => None,
+    };
     let (encoding, args): (_, &[&[u8]]) = match scan {
         Scan::Sql(sql) if sql.is_empty() || sql.len() > 16_384 => return Err(Problem::Budget),
         Scan::Sql(sql) => {
             command.arg("--sql");
             ("json", &[sql.as_bytes()])
+        }
+        Scan::Validate(_) => {
+            command.arg("--validate");
+            ("files", &[])
         }
         Scan::Profile(_) => {
             command.arg("--profile");
@@ -225,7 +233,33 @@ pub(in crate::api::datasets) async fn scan(
         match serde_json::from_slice(&line).map_err(Error::from)? {
             Message::Size(op, key) if op == "size" => {
                 let table = table.ok_or(Error::Invalid)?;
-                let path = relative(&key, &table.table_version)?;
+                // The validator can read the proposed delta and its exact parent.
+                // Never let a staged key fall through to a different commit.
+                if let Some(bytes) = staged.and_then(|s| s.get(&key)) {
+                    input
+                        .write_u64_le(bytes.len() as u64)
+                        .await
+                        .map_err(Error::from)?;
+                    continue;
+                }
+                if staged.is_some()
+                    && key.starts_with("table/_versions/")
+                    && relative(&key, &table.table_version).is_ok()
+                {
+                    input.write_u64_le(0).await.map_err(Error::from)?;
+                    continue;
+                }
+                let version = if staged.is_some() {
+                    (table
+                        .table_version
+                        .parse::<u64>()
+                        .map_err(|_| Error::Invalid)?
+                        - 1)
+                    .to_string()
+                } else {
+                    table.table_version.clone()
+                };
+                let path = relative(&key, &version)?;
                 if !files.contains_key(&key) {
                     let path = format!("{}/{path}", table.path);
                     match sharded::Source::open(reader.data, &path).await {
@@ -241,9 +275,19 @@ pub(in crate::api::datasets) async fn scan(
                 input.write_u64_le(size).await.map_err(Error::from)?;
             }
             Message::Read(op, key, start, end) if op == "read" => {
-                let file = files.get_mut(&key).ok_or(Error::Invalid)?;
                 let size = end.checked_sub(start).ok_or(Error::Invalid)?;
                 transferred = transferred.checked_sub(size).ok_or(Problem::Budget)?;
+                if let Some(bytes) = staged.and_then(|s| s.get(&key)) {
+                    if size == 0 || size > MAX_RANGE || end > bytes.len() as u64 {
+                        return Err(Error::Invalid.into());
+                    }
+                    input
+                        .write_all(&bytes[start as usize..end as usize])
+                        .await
+                        .map_err(Error::from)?;
+                    continue;
+                }
+                let file = files.get_mut(&key).ok_or(Error::Invalid)?;
                 let suffix = if key.ends_with(".manifest") {
                     128 << 10
                 } else {

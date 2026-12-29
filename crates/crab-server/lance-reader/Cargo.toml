@@ -23,6 +23,7 @@ lance-file = { version = "=11.0.0", default-features = false }
 lance-table = { version = "=11.0.0", default-features = false }
 lance-io = { version = "=11.0.0", default-features = false }
 object_store = "=0.13.2"
+prost = "0.14"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
 

@@ -9,9 +9,14 @@ use crate::api::dataset_timing::ReadTiming;
 use index::Error;
 
 mod catalog;
-pub(crate) use catalog::catalog_read;
-pub(super) use catalog::routes;
+mod commit;
 pub(super) mod worker;
+
+pub(crate) use catalog::catalog_read;
+
+pub(super) fn routes() -> Router<Arc<Server>> {
+    catalog::routes().merge(commit::routes())
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +49,7 @@ impl Declaration {
 }
 
 pub(super) enum Scan<'a> {
+    Validate(&'a commit::Files),
     Seal(&'a [u8]),
     Unseal(&'a [u8]),
     Parquet(&'a [u8], &'a [u8]),

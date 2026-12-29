@@ -25,6 +25,7 @@ mod policy;
 mod sql;
 #[path = "../../src/sql_worker/sum.rs"]
 mod sum;
+mod transaction;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -252,6 +253,13 @@ async fn main() -> Result<()> {
             .and_then(|n| n.checked_sub(deleted))
             .ok_or("unknown row count")?;
         rows = rows.checked_add(live).ok_or("row count overflow")?;
+    }
+    if args.peek().is_some_and(|mode| mode == "--validate") {
+        let result = transaction::validate(&dataset).await?;
+        let mut output = io::stdout().lock();
+        writeln!(output, "{}", json!(["files", result.len(), rows]))?;
+        output.write_all(&result)?;
+        return Ok(());
     }
     if let Some(query) = query {
         let result = sql::query(dataset, &query).await?;

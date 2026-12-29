@@ -1778,6 +1778,64 @@ print(dataset.version, dataset.count_rows())
 For the example declaration, the printed version must be 1 even if a
 newer manifest is present. Compare the row count with Data Studio.
 
+### Publish one LanceDB transaction
+
+Use the [Python coordinator](../../../crab/scripts/lance_commit.py) with
+Git, LanceDB 0.38.0, requests and a repository Git **write** token.
+The server needs the matching isolated Lance reader. Start with a
+viewer-enabled, unindexed version 3 split in regular Git blobs. Fetch its
+branch into a trusted local checkout. The helper reads the exact commit
+from Git and ignores working-tree changes.
+
+Run Python with `crab/scripts` on `PYTHONPATH`. Substitute the API address,
+checkout, existing branch, fetched commit and a private recovery path outside
+the checkout. This example assumes an integer `id` column.
+
+```python
+from getpass import getpass
+from pathlib import Path
+import subprocess
+from lance_commit import stage, publish
+
+api = "https://crab.example/api/repos/team/private"
+checkout = Path("private")
+branch = "survey"
+parent = subprocess.check_output(
+    ["git", "-C", checkout, "rev-parse", "origin/" + branch], text=True
+).strip()
+token = getpass("Repository Git write token: ")
+request = Path.home() / "survey-append.json"
+stage(api, token, branch, parent, "default", "train",
+      lambda table: table.add([{"id": 4}]), request, checkout=checkout)
+print(publish(api, token, request))
+```
+
+Fetch the branch again. Verify that the printed commit has exactly the
+expected parent and that Data Studio shows the new rows at that commit.
+Replace the callback with one `table.update` or `table.delete` for other
+edits. Use a new recovery path and the refreshed parent for each operation.
+
+**Recovery files contain private table data.** The helper creates the file
+exclusively with mode 0600 before POST. Keep it until the outcome is known,
+then remove it. For a lost response or uncertain publication, call
+`publish(api, token, request)` again with the same file and account.
+Do not rerun the edit or change the UUID. Reconciliation needs access to
+the original parent. On a confirmed head conflict, fetch and replan.
+
+| Operation under the repository API | Contract |
+| --- | --- |
+| `GET /datasets/lance/commit?rev=<full-sha>&config=default&split=train` | Returns `scope` with repository UUID, ownership epoch and placement generation, plus `table` with path and version |
+| `POST /datasets/lance/commit` | Send `scope`, `request_id` UUID, `branch` as a full heads ref, `parent` with the three GET parameters, parent `table_version` as a decimal string and `files` mapping table-relative paths to base64 bytes |
+| `201` | Receipt includes `request_id`, `repository_id`, `branch` and `commit`. A verified replay returns the original commit |
+| Conflict or rejection | A moved branch, changed scope, conflicting UUID, protected branch or invalid delta cannot publish a replacement |
+
+The client materializes up to 64 MiB of local table files. Submit exactly
+the new immutable files, including the transaction and successor manifest.
+The server supplies the updated declaration. Limits are 2–64 submitted
+files, 900 KiB each, 4 MiB decoded including the declaration, and 6 MiB
+of JSON. Native reader budgets also apply. Creating tables, editing indexes,
+changing schemas and staging through account S3 are outside this protocol.
+
 ### Load a split with an external client
 
 `GET /datasets/source` accepts `split`, an optional `config` (the first
