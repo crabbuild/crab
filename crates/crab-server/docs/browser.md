@@ -859,9 +859,16 @@ or an object with a `path` field. Media previews use the file viewer's
 
 Conversation messages and named trace events show up to
 100 entries alongside the original JSON. Writers viewing a branch can edit
-one top-level scalar in a single inline Git JSON Lines file. Enter a JSON
-literal and a new branch name. Crab checks the original commit and blob
-before opening the pull request form.
+top-level scalars in a single inline Git JSON Lines file. Enter a JSON
+literal of the same type or null. Choose **Stage change** to edit more
+fields or use **Next row** to continue on the current page. Review up to
+100 staged changes and remove unwanted ones before leaving the table.
+Staged values stay in memory and are discarded when the table closes.
+
+Enter a new branch name and choose **Commit and review**. Crab checks
+the original commit and blob before writing all changes in one commit
+and opening the pull request form. If the branch has moved, reopen the
+latest revision and review the affected rows again.
 
 After a completed split SQL query, open **Reproduce analysis**. Review the
 executed SQL and choose **Copy analysis link** or **Download analysis record**.

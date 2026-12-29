@@ -13391,6 +13391,127 @@ test("Data Studio decodes class names and sends numeric filters at the selected 
   await expect(positive).toBeVisible();
 });
 
+test("Data Studio reviews staged JSONL changes across rows in one pinned branch command", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const source =
+    '{"label":0,"id":9007199254740993}\r\n \r\n{ "label": 1, "id":9007199254740995 }\r\n';
+  const split = { config: "default", split: "train", commit: oid };
+  let previews = 0;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          definition: "layout",
+          splits: [{ ...split, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (url.pathname.endsWith("/profile") || url.pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          ...split,
+          state: "ready",
+          rows: 2,
+          class_names: { label: ["cat", "dog"] },
+          columns: [
+            {
+              name: "label",
+              types: { number: 2 },
+              absent: 0,
+              nulls: 0,
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    return route.fulfill({
+      json: {
+        ...split,
+        next_offset: null,
+        rows: [
+          { row_idx: 1, row: { label: 1 } },
+          { row_idx: 0, row: { label: 0 } },
+        ],
+      },
+    });
+  });
+  await page.route("**/api/repos/team/project/file-preview?*", (route) => {
+    previews++;
+    return route.fulfill({
+      json: {
+        oid: pathOid,
+        commit: oid,
+        mode: "100644",
+        size: source.length,
+        classification: "OrdinaryGit",
+        preview: { state: "inline", text: source },
+      },
+    });
+  });
+  let commits = 0;
+  await page.route("**/api/repos/team/project/contents*", (route) => {
+    commits++;
+    expect(route.request().method()).toBe("PATCH");
+    const body = route.request().postDataJSON();
+    expect(body).toMatchObject({
+      branch: "refs/heads/main",
+      expected_head: oid,
+      expected_blob: pathOid,
+      path_hex: pathHex("train.jsonl"),
+      new_branch: "data/fixes",
+      content:
+        '{"label":1,"id":9007199254740993}\r\n \r\n{ "label": 0, "id":9007199254740995 }\r\n',
+    });
+    return route.fulfill({
+      json: {
+        repository_id: route.request().headers()["x-crab-repository-id"],
+        request_id: body.request_id,
+        commit: addedPathOid,
+        branch: "refs/heads/data/fixes",
+        path_hex: body.path_hex,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  await page
+    .getByRole("button", { name: "Inspect row 2", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Edit a cell on a new branch" })
+    .click();
+  const value = page.getByLabel("JSON value");
+  const stage = page.getByRole("button", { name: "Stage change", exact: true });
+  const commit = page.getByRole("button", { name: "Commit and review" });
+  await value.fill("3");
+  await stage.click();
+  await expect(page.getByText(/Choose a declared class ID/)).toBeVisible();
+  await value.fill("0");
+  await stage.click();
+  const review = page.getByRole("region", { name: "Staged changes" });
+  await expect(review.locator("del")).toHaveText(["Before 1"]);
+  await expect(review.locator("ins")).toHaveText(["After 0"]);
+  await page.getByRole("button", { name: "Next row", exact: true }).click();
+  await expect(value).toHaveValue("0");
+  await page.getByLabel("New branch", { exact: true }).fill("data/fixes");
+  await value.fill("1");
+  await expect(commit).toBeDisabled();
+  await stage.click();
+  await review.getByRole("button", { name: "Remove row 1 label" }).click();
+  await expect(value).toHaveValue("0");
+  await value.fill("1");
+  await stage.click();
+  await expect(review.getByText("2 staged")).toBeVisible();
+  await expect(review.locator("ins")).toHaveText(["After 0", "After 1"]);
+  expect({ commits, previews }).toEqual({ commits: 0, previews: 1 });
+  await commit.click();
+  await expect(page).toHaveURL(/\/compare\/main\.\.\.data%2Ffixes/);
+  expect(commits).toBe(1);
+});
+
 test("Data Studio compares commits, previews pinned media and proposes a JSONL cell change", async ({
   page,
   context,
