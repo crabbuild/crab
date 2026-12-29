@@ -12722,6 +12722,7 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     name: "Use with Dataset Viewer API",
   });
   await expect(viewer).toContainText("Rows use logical field names");
+  await expect(viewer).toContainText("/is-valid");
   await expect(viewer).toContainText("revision=" + oid);
   await page.keyboard.press("Escape");
   await expect(

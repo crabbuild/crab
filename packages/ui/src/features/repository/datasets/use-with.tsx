@@ -317,7 +317,7 @@ export function UseDatasetWith({
                       large values. If preparation is pending, retry after the
                       split is ready.{" "}
                       {sharded &&
-                        "Rows use logical field names. Use /rows for paging. Search and filters are unavailable for this inventory. "}
+                        "Rows use logical field names. Use /rows for paging. Use /is-valid to check search and filter support. Queries must fit the interactive scan limits. "}
                     </>
                   ) : (
                     <>
