@@ -3516,6 +3516,65 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
         .await
         .unwrap();
     }
+    let history = h
+        .json(
+            &format!("{path}?rev={rev}&config=default&split=train"),
+            &cookie,
+        )
+        .await;
+    let grouped = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["query"].as_str().unwrap().contains("AS category"))
+        .unwrap();
+    let id = grouped["id"].as_str().unwrap();
+    for format in ["csv", "parquet", "jsonl"] {
+        let url = format!("{}{path}/{id}/export?format={format}", h.origin);
+        let response = h
+            .http
+            .get(url)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(
+            response.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .ends_with(format)
+        );
+        let bytes = response.bytes().await.unwrap();
+        match format {
+            "csv" => assert_eq!(&bytes[..], b"category,n,total\neven,74,5550\nodd,74,5624\n"),
+            "parquet" => {
+                let file = SerializedFileReader::new(bytes).unwrap();
+                assert_eq!(file.metadata().file_metadata().num_rows(), 2);
+                assert_eq!(
+                    file.get_row_iter(None)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .to_json_value(),
+                    json!({"category":"even","n":"74","total":"5550"})
+                );
+            }
+            _ => assert_eq!(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    json!({"category":"even","n":"74","total":"5550"}),
+                    json!({"category":"odd","n":"74","total":"5624"})
+                ]
+            ),
+        }
+    }
     h.close().await;
     worker.await.unwrap().unwrap();
 }

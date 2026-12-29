@@ -823,6 +823,7 @@ pub(in crate::cells) fn dispatch_read(
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
         lance::Inspect::ID => invoke_read::<lance::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
+        dataset_sql::History::ID => invoke_read::<dataset_sql::History>(context, input),
         iceberg_controls::Overview::ID => invoke_read::<iceberg_controls::Overview>(context, input),
         iceberg_controls::Inspect::ID => invoke_read::<iceberg_controls::Inspect>(context, input),
         iceberg_controls::Monitors::ID => invoke_read::<iceberg_controls::Monitors>(context, input),

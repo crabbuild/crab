@@ -19,6 +19,77 @@ const formats = {
   parquet: "application/vnd.apache.parquet",
 };
 type Format = keyof typeof formats;
+function save(blob: Blob, name: string) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+export function SavedResult({
+  repo,
+  id,
+  empty,
+}: {
+  repo: StudioView["repo"];
+  id: string;
+  empty: boolean;
+}) {
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const [status, setStatus] = useState<"idle" | "saving" | "failed">("idle");
+  async function download(format: Format) {
+    const lifetime = capture();
+    setStatus("saving");
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, `datasets/queries/${encodeURIComponent(id)}/export`, {
+          format,
+        }),
+        {
+          headers: { "X-Crab-Repository-Id": repo.id },
+          signal: AbortSignal.timeout(35000),
+        },
+      );
+      if (
+        !response.ok ||
+        !response.headers.get("content-type")?.startsWith(formats[format])
+      )
+        throw new Error();
+      const blob = await lifetime.read(() => response.blob());
+      lifetime.check();
+      save(blob, `query-${id}.${format}`);
+      setStatus("idle");
+    } catch {
+      if (lifetime.current()) setStatus("failed");
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1 p-2 text-xs">
+      <span>Download saved result · {id.slice(-8)}</span>
+      {(["jsonl", "csv", "parquet"] as const).map(
+        (format) =>
+          (!empty || format === "jsonl") && (
+            <Button
+              key={format}
+              size="xs"
+              variant="outline"
+              disabled={status === "saving"}
+              onClick={() => download(format)}
+            >
+              Saved {format.toUpperCase()}
+            </Button>
+          ),
+      )}
+      {status === "failed" && (
+        <span role="alert">
+          Download unavailable. Check recent results and repository access.
+        </span>
+      )}
+    </div>
+  );
+}
+
 type Job = {
   format: Format;
   selection: boolean;
@@ -212,12 +283,10 @@ export function Exports({
       const response = await load(part);
       const blob = await lifetime.read(() => response.blob());
       lifetime.check();
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download =
-        "dataset-" + id + (part ? "-part-" + part : "") + "." + format;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      save(
+        blob,
+        "dataset-" + id + (part ? "-part-" + part : "") + "." + format,
+      );
     } catch (reason) {
       if (
         lifetime.current() &&

@@ -3,16 +3,31 @@ use super::*;
 use crate::{
     auth::Identity,
     cells::repository::{
+        dataset_exports::Format,
         dataset_jobs::{Receipt, Status},
-        dataset_sql::{Action, Batch, Change, Command, Inspect, Outcome, Plan, Position, Task},
+        dataset_sql::{
+            Action, Batch, Change, Command, History, Inspect, Outcome, Plan, Position, Task,
+        },
     },
 };
-use axum::routing::post;
 use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Download {
+    format: Format,
+}
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
-        .route("/api/repos/{owner}/{name}/datasets/queries", post(submit))
+        .route(
+            "/api/repos/{owner}/{name}/datasets/queries",
+            get(history).post(submit),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/datasets/queries/{id}/export",
+            get(download),
+        )
         .route(
             "/api/repos/{owner}/{name}/datasets/queries/{id}",
             get(status).delete(cancel),
@@ -124,23 +139,123 @@ async fn submit(
     }
 }
 
+async fn history(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String)>,
+    Query(selector): Query<index::Selector>,
+) -> Result<Response, Problem> {
+    let repo = app::repository(&server, &principal, &address)?;
+    let who = actor(&server, &repo, &principal).await?;
+    let Ok(_permit) = read_admission::acquire_metadata(&server) else {
+        return Err(Problem::Busy);
+    };
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let key = tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
+        .await
+        .map_err(|_| Problem::Timeout)??;
+    let cell = app::repository_cell(&server, &repo)?;
+    let items = cell
+        .client
+        .query::<History>(cell.target, None, (key.target(), who))
+        .await
+        .map_err(app::Error::Cell)?
+        .output;
+    actor(&server, &repo, &principal).await?;
+    Ok(no_store(Json(items)))
+}
+
+async fn download(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name, id)): Path<(String, String, Uuid)>,
+    Query(download): Query<Download>,
+) -> Result<Response, Problem> {
+    let repo = app::repository(&server, &principal, &(owner, name))?;
+    let Ok(permit) = read_admission::acquire_bulk(&server) else {
+        return Err(Problem::Busy);
+    };
+    let view = inspect(&server, &repo, &principal, id).await?;
+    let rows = view.rows.ok_or(app::Error::NotFound)?;
+    let selector = index::Selector {
+        rev: view.commit,
+        config: view.config,
+        split: view.split,
+    };
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    // Recheck reachability without opening shards or re-executing SQL.
+    tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
+        .await
+        .map_err(|_| Problem::Timeout)??;
+    let (mime, extension, body) =
+        tokio::task::spawn_blocking(move || -> Result<_, index::Error> {
+            let mut body = Vec::new();
+            for row in rows {
+                serde_json::to_writer(&mut body, &row)?;
+                body.push(b'\n');
+            }
+            let text = std::str::from_utf8(&body).map_err(|_| index::Error::Invalid)?;
+            let limit = 2 << 20;
+            Ok(match download.format {
+                Format::Csv => (
+                    "text/csv; charset=utf-8",
+                    "csv",
+                    index::export_csv(text, limit, &cancel)?,
+                ),
+                Format::Parquet => (
+                    "application/vnd.apache.parquet",
+                    "parquet",
+                    index::export_parquet(text, limit, &cancel)?,
+                ),
+                Format::Jsonl => ("application/x-ndjson", "jsonl", body),
+            })
+        })
+        .await
+        .map_err(index::Error::from)??;
+    actor(&server, &repo, &principal).await?;
+    let disposition = format!("attachment; filename=query-{id}.{extension}");
+    Ok(read_admission::retain(
+        no_store((
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CONTENT_DISPOSITION, disposition.as_str()),
+            ],
+            body,
+        )),
+        permit,
+    ))
+}
+
 async fn status(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<Response, Problem> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let who = actor(&server, &repo, &principal).await?;
-    let cell = app::repository_cell(&server, &repo)?;
+    Ok(no_store(Json(
+        inspect(&server, &repo, &principal, id).await?,
+    )))
+}
+
+async fn inspect(
+    server: &Server,
+    repo: &Repository,
+    principal: &Principal,
+    id: Uuid,
+) -> Result<crate::cells::repository::dataset_sql::View, Problem> {
+    let who = actor(server, repo, principal).await?;
+    let cell = app::repository_cell(server, repo)?;
     let view = cell
         .client
-        .query::<Inspect>(cell.target, None, (index::scope(&repo), id, who))
+        .query::<Inspect>(cell.target, None, (index::scope(repo), id, who))
         .await
         .map_err(app::Error::Cell)?
         .output
         .ok_or(app::Error::NotFound)?;
-    actor(&server, &repo, &principal).await?;
-    Ok(no_store(Json(view)))
+    actor(server, repo, principal).await?;
+    Ok(view)
 }
 
 async fn cancel(

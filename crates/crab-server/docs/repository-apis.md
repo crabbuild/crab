@@ -2395,6 +2395,14 @@ eight replaced jobs, including SQL, actor, pinned root and aggregate
 state. Repeating a retained request ID with the same input is idempotent.
 The submitting administrator needs current access to read a result.
 Data Studio remembers the job ID for the split in tab session storage.
+Open **Recent results** to recover retained results for that exact split
+from another tab. **GET** `datasets/queries?rev=…&config=…&split=…` lists
+the caller's completed jobs newest first. **GET**
+`datasets/queries/{id}/export?format=jsonl` downloads the stored rows
+without rerunning SQL. CSV and Parquet use `format=csv` and `format=parquet`
+for nonempty results. Integers stay decimal strings, CSV protects formula-like
+text and column names sort alphabetically. Save a copy before the ninth
+subsequent query replaces the result.
 
 The existing dataset dispatcher checks for work on its regular pass.
 Up to three replicas process separate shard positions within each page.
