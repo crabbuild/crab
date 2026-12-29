@@ -1,4 +1,4 @@
-"""Compare two prepared Crab splits from a trusted CI checkout."""
+"""Compare prepared or native indexed Crab splits from a trusted CI checkout."""
 
 import argparse
 import hashlib
@@ -6,14 +6,15 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import lance_release
 import requests
 
 SIDES = ("base", "candidate")
-MAX_POLICY = 4 << 20
 
 
 class RetrievalError(Exception):
@@ -87,6 +88,21 @@ def validate(policy):
     return kind
 
 
+def post(session, url, request, side):
+    with session.post(
+        url, json=request, timeout=35, allow_redirects=False, stream=True
+    ) as response:
+        if response.status_code != 200:
+            raise RetrievalError(
+                f"{side} retrieval returned HTTP {response.status_code}"
+            )
+        raw = bytearray()
+        for chunk in response.iter_content(64 << 10):
+            raw.extend(chunk)
+            require(len(raw) <= 4 << 20)
+    return json.loads(raw, object_pairs_hook=unique_fields)
+
+
 def retrieve(session, url, policy, query, side, pin, kind):
     key = policy["key"]
     selector = {
@@ -102,18 +118,7 @@ def retrieve(session, url, policy, query, side, pin, kind):
         "columns": [key],
         "unique_key": key,
     }
-    with session.post(
-        url, json=request, timeout=35, allow_redirects=False, stream=True
-    ) as response:
-        if response.status_code != 200:
-            raise RetrievalError(
-                f"{side} retrieval returned HTTP {response.status_code}"
-            )
-        raw = bytearray()
-        for chunk in response.iter_content(64 << 10):
-            raw.extend(chunk)
-            require(len(raw) <= 4 << 20)
-    result = json.loads(raw, object_pairs_hook=unique_fields)
+    result = post(session, url, request, side)
     for name, value in {**selector, "commit": pin["commit"], "mode": "exact"}.items():
         require(result[name] == value)
     search = result["search"]
@@ -124,6 +129,11 @@ def retrieve(session, url, policy, query, side, pin, kind):
     require(validated["column"] == key and type(count) is int and count > 0)
     rows = result["rows"]
     require(isinstance(rows, list) and len(rows) == min(count, policy["k"]))
+    return score(rows, count, query, policy, kind, validated["repository"])
+
+
+def score(rows, count, query, policy, kind, repository):
+    key = policy["key"]
     keys = []
     ordinals = set()
     previous_distance = -math.inf
@@ -146,7 +156,93 @@ def retrieve(session, url, policy, query, side, pin, kind):
         ),
         None,
     )
-    return validated["repository"], ndcg(keys, relevant, policy["k"]), first
+    return repository, ndcg(keys, relevant, policy["k"]), first
+
+
+def native_policy(policy):
+    version = policy.pop("version")
+    require(type(version) is int and version == 1)
+    field, metric = policy.pop("field"), policy.pop("metric")
+    require(label(field) and metric in ("l2", "cosine", "dot"))
+    model = {name: policy.pop(name) for name in ("model", "revision")}
+    require(not any(side in policy for side in SIDES))
+    for side in SIDES:
+        policy[side] = model
+    for query in policy["queries"]:
+        require(set(query) == {"id", "slice", "relevant", "vector"})
+        vector = query.pop("vector")
+        query.update(base=vector, candidate=vector)
+    return field, metric
+
+
+def native(session, url, policy, query, pins, kind, index):
+    field, metric = index
+    selector = {name: policy[name] for name in ("config", "split")}
+    request = {
+        "target": {**selector, "rev": pins["candidate"]["commit"]},
+        "base": pins["base"]["commit"],
+        "key": policy["key"],
+        "field": field,
+        "k": policy["k"],
+        "vector": query["base"],
+    }
+    result = post(session, url, request, "native")
+    require(all(result[name] == value for name, value in selector.items()))
+    hits = []
+    for side, name in zip(SIDES, ("base", "head")):
+        snapshot = result[name]
+        pin = pins[side]
+        count = snapshot["rows"]
+        require(
+            snapshot["commit"] == pin["commit"]
+            and type(count) is int
+            and 0 < count <= 16384
+        )
+        ranking = snapshot["ranking"]
+        require(ranking["metric"] == metric)
+        require(1 <= ranking["probes"] <= min(32, ranking["partitions"]))
+        require(0 < ranking["indexed_fragments"] <= ranking["fragments"])
+        require(ranking["key_type"] == result["base"]["ranking"]["key_type"])
+        require(
+            re.fullmatch(
+                r"U?Int(8|16|32|64)" if kind is int else r"(Large)?Utf8(View)?",
+                ranking["key_type"],
+            )
+        )
+        version = snapshot["table_version"]
+        require(re.fullmatch("[1-9][0-9]*", version))
+        # The Git tree fixes the local index bytes and table declaration.
+        descriptor = {
+            **selector,
+            "commit": pin["commit"],
+            "table_version": version,
+            "field": field,
+            "metric": metric,
+            "key": policy["key"],
+            "mode": "ivf_flat",
+        }
+        spec = hashlib.sha256(
+            json.dumps(descriptor, sort_keys=True).encode()
+        ).hexdigest()
+        require(pin.setdefault("spec", spec) == spec)
+        pin["table_version"] = version
+        rows = []
+        for item in ranking["hits"]:
+            value = item["key"]
+            require(isinstance(value, str))
+            if kind is int:
+                require(str(int(value)) == value)
+                value = int(value)
+            rows.append(
+                {
+                    "row": {policy["key"]: value},
+                    "distance": item["distance"],
+                    "row_idx": item["row_idx"],
+                }
+            )
+        require(len(rows) == min(count, policy["k"]))
+        hits.append(score(rows, count, query, policy, kind, result["repository"]))
+    return hits
 
 
 def ndcg(keys, relevant, k):
@@ -189,17 +285,36 @@ def check(args):
     require(re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", args.repository, re.ASCII))
     pins = {}
     for side in SIDES:
-        commit, spec = getattr(args, side), getattr(args, side + "_spec")
-        require(
-            re.fullmatch("[a-f0-9]{40}", commit) and re.fullmatch("[a-f0-9]{64}", spec)
-        )
-        pins[side] = {"commit": commit, "spec": spec}
-    with args.policy.open("rb") as source:
-        raw = source.read(MAX_POLICY + 1)
-    require(len(raw) <= MAX_POLICY)
+        commit = lance_release.oid(getattr(args, side))
+        pins[side] = {"commit": commit}
+    metadata = {}
+    index = None
+    if args.native_git:
+        require(not args.policy and not args.base_spec and not args.candidate_spec)
+        raw = lance_release.suite(args.native_git, args.base, args.candidate)
+        if args.release:
+            metadata["release"] = lance_release.verify(
+                args.native_git, args.base, args.candidate
+            )
+    else:
+        require(args.policy and not args.release)
+        for side in SIDES:
+            spec = getattr(args, side + "_spec")
+            require(re.fullmatch("[a-f0-9]{64}", spec))
+            pins[side]["spec"] = spec
+        with args.policy.open("rb") as source:
+            raw = source.read(lance_release.MAX_POLICY + 1)
+    require(len(raw) <= lance_release.MAX_POLICY)
+    digest = hashlib.sha256(raw).hexdigest()
+    if args.confirm:
+        require(digest == os.environ["CRAB_RETRIEVAL_POLICY_SHA256"])
     policy = json.loads(raw, object_pairs_hook=unique_fields)
+    if args.native_git:
+        index = native_policy(policy)
+        metadata["index"] = {"field": index[0], "metric": index[1], "mode": "ivf_flat"}
     kind = validate(policy)
-    url = f"{args.server.rstrip('/')}/api/repos/{args.repository}/datasets/retrieve"
+    route = "lance/nearest" if index else "retrieve"
+    url = f"{args.server.rstrip('/')}/api/repos/{args.repository}/datasets/{route}"
     scores = []
     slices = {}
     regressed = []
@@ -210,10 +325,14 @@ def check(args):
         require(token)
         session.auth = ("crab", token)
         for query in policy["queries"]:
-            hits = [
-                retrieve(session, url, policy, query, side, pins[side], kind)
-                for side in SIDES
-            ]
+            hits = (
+                native(session, url, policy, query, pins, kind, index)
+                if index
+                else [
+                    retrieve(session, url, policy, query, side, pins[side], kind)
+                    for side in SIDES
+                ]
+            )
             repository = repository or hits[0][0]
             require(repository and all(hit[0] == repository for hit in hits))
             pair = [hit[1] for hit in hits]
@@ -238,9 +357,12 @@ def check(args):
         "split": policy["split"],
         "k": policy["k"],
         "queries": judgments,
-        "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        **metadata,
+        "runner_sha256": hashlib.sha256(
+            Path(__file__).read_bytes() + Path(lance_release.__file__).read_bytes()
+        ).hexdigest(),
         **{side: {**pins[side], **policy[side]} for side in SIDES},
-        "policy_sha256": hashlib.sha256(raw).hexdigest(),
+        "policy_sha256": digest,
         "metric": f"binary_ndcg@{policy['k']}",
         "min_score": policy["min_score"],
         "max_drop": policy["max_drop"],
@@ -271,8 +393,8 @@ def confirm(args, report):
         "repository": report["repository_id"],
         "base": args.base,
         "candidate": args.candidate,
-        "base_spec": args.base_spec,
-        "candidate_spec": args.candidate_spec,
+        "base_spec": report["base"]["spec"],
+        "candidate_spec": report["candidate"]["spec"],
         "report_sha256": hashlib.sha256(
             json.dumps(report, sort_keys=True).encode()
         ).hexdigest(),
@@ -289,11 +411,13 @@ def confirm(args, report):
             )
         },
     }
+    if args.release:
+        evidence["release"] = report["release"]
     document = {
         "sha": args.candidate,
         "results": [
             {
-                "provider": "retrieval",
+                "provider": "retrieval_release" if args.release else "retrieval",
                 "state": "success" if report["passed"] else "failure",
                 "retrieval": evidence,
             }
@@ -310,8 +434,6 @@ def main():
         "repository",
         "base",
         "candidate",
-        "base-spec",
-        "candidate-spec",
     ):
         parser.add_argument("--" + name, required=True)
     parser.add_argument(
@@ -319,7 +441,19 @@ def main():
         action="store_true",
         help="Attest to the current trusted Crab CI run",
     )
-    parser.add_argument("policy", type=Path)
+    parser.add_argument("--base-spec")
+    parser.add_argument("--candidate-spec")
+    parser.add_argument(
+        "--native-git",
+        type=Path,
+        help="Read .crab/retrieval.json from pinned Git objects and evaluate the native index",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help="Require a verified one-commit release proposal",
+    )
+    parser.add_argument("policy", type=Path, nargs="?")
     args = parser.parse_args()
     try:
         if args.confirm:
@@ -331,6 +465,8 @@ def main():
         print(error, file=sys.stderr)
         return 1
     except (
+        IndexError,
+        subprocess.SubprocessError,
         KeyError,
         TypeError,
         ValueError,

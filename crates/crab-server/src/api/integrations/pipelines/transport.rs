@@ -301,7 +301,11 @@ async fn confirm(
     if input.sha != run.target.oid {
         return Err(Error::Conflict);
     }
-    if let Some(evidence) = input.results.iter().find_map(|r| r.retrieval.as_ref()) {
+    if input
+        .results
+        .iter()
+        .any(|result| result.retrieval.is_some())
+    {
         server.catch_up(&repo).await?;
         let base = if run.target.base.is_some() {
             let live = live_head(&server, &repo, run.target.pull)
@@ -319,7 +323,12 @@ async fn confirm(
                 .await?
                 .to_string()
         };
-        if evidence.repository != repository || evidence.base != base {
+        if input
+            .results
+            .iter()
+            .filter_map(|r| r.retrieval.as_ref())
+            .any(|evidence| evidence.repository != repository || evidence.base != base)
+        {
             return Err(Error::Conflict);
         }
     }

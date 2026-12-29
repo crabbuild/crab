@@ -17,6 +17,12 @@ Dependencies are merge prerequisites. Parallel work may use fixtures before
 its prerequisites land. Owners are proposed teams. No release or customer
 commitment follows from an individual merge.
 
+The [native suite and release pilot](../../../crates/crab-server/docs/checks.md#promote-and-roll-back-a-protected-lance-release)
+uses one Git tree, one protected default branch and one evaluated split.
+[Adaptive search measurements](crab-datasets-lance.md#native-indexed-retrieval)
+cover synthetic workloads. Multi-shard readiness, managed index promotion
+and the production rollout gates below remain open.
+
 ## What to review first
 
 | Change in this stack | Evidence required before merge |
@@ -423,6 +429,8 @@ npm test --prefix packages/ui
 npm run test:browser --prefix packages/ui -- -g 'Lance|staged JSONL|retrieval judgments|live head checks'
 npm run build --prefix packages/ui
 python -B -m unittest discover -s crates/crab-server/examples/ci -p 'test_retrieval_checks.py'
+python -B -m unittest discover -s crates/crab-server/examples/ci -p 'test_lance_release.py'
+RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_release_requires_verified_promotion_and_rollback -- --ignored --nocapture
 python -B -m unittest discover -s crates/crab-server/examples -p 'test_lance_inventory.py'
 python -B -m unittest discover -s crab/scripts/e2e -p 'test_lance_ranges.py'
 cargo nextest run -p crab-server --locked dataset_read_token_can_query search::tests retrieval_ lance::tests lance::worker::tests

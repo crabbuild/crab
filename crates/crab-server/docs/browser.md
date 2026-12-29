@@ -1153,7 +1153,11 @@ Parquet source or a prepared conversion.
 Use an [eligible IVF_FLAT index](repository-apis.md#native-indexed-vector-retrieval)
 on each side and embeddings from the same model. A record can leave the
 results without being deleted. A missing required result is a review warning.
-It does not block merge or create a persistent check.
+Each side shows its adaptive probe count and indexed fragment coverage.
+For a merge requirement, configure a [version-controlled evaluation
+suite](checks.md#evaluate-a-version-controlled-native-suite). Inspect
+**Checks → Retrieval release** for the proposed source, tree, suite
+digest and per-query results before a promotion or rollback.
 
 ### Review a LanceDB update
 
