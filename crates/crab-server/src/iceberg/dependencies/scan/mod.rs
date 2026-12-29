@@ -85,6 +85,11 @@ pub(crate) struct Metrics {
     pub(in crate::iceberg) remote_reducers: usize,
     reused_tasks: usize,
     pub(in crate::iceberg) exchange_bytes: usize,
+    // Only map receipts carry bucket counts. Aggregated client metrics
+    // never copy the per-slot routing data into the public scan summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(skip))]
+    pub(in crate::iceberg) bucket_rows: Vec<u32>,
     checkpoint_bytes: usize,
     remote_bytes: usize,
     task_replays: usize,

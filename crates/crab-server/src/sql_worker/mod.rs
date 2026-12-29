@@ -28,7 +28,8 @@ use datafusion::{
 };
 use futures_util::TryStreamExt;
 use std::{
-    io::{Read, Write},
+    cell::Cell,
+    io::{self, Read, Write},
     process::ExitCode,
     sync::Arc,
 };
@@ -173,8 +174,18 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
     if matches!(operation, Operation::Stream) && kind == InputKind::Iceberg {
         return stream::send(query).await;
     }
-    if let Operation::MergeSorted { partitions } = operation {
-        let stream = ordered::merge(&query, partitions, std::path::Path::new("."))?;
+    if let Operation::MergeSorted {
+        partitions,
+        intermediate_bytes,
+    } = operation
+    {
+        let stream = ordered::merge(
+            &query,
+            partitions,
+            std::path::Path::new("."),
+            intermediate_bytes,
+        )
+        .await?;
         return stream::send_rows(stream, lineage::metadata(&query.plan)).await;
     }
     if matches!(operation, Operation::Execute) {
@@ -209,6 +220,28 @@ fn frame(input: &mut Bytes) -> Result<Bytes> {
         return Err("truncated frame".into());
     }
     Ok(input.split_to(len))
+}
+
+// Include schema, padding and terminators in the shared scratch limit.
+struct Budgeted<'a, W> {
+    file: W,
+    remaining: &'a Cell<usize>,
+}
+
+impl<W: Write> Write for Budgeted<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.remaining.get();
+        if data.len() > remaining {
+            return Err(io::Error::other(WorkerFailure::SpillLimit));
+        }
+        let written = self.file.write(data)?;
+        self.remaining.set(remaining - written);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 struct Query {
@@ -314,6 +347,16 @@ async fn prepare(
         && !scan.additive
     {
         scan.ordered = top_n::keys(&plan).is_some();
+        if scan.ordered {
+            // Align sort output with Arrow page boundaries. A short tail
+            // after every 8,192 rows wastes checkpoint space on wide runs.
+            ctx.state_ref()
+                .write()
+                .config_mut()
+                .options_mut()
+                .execution
+                .batch_size = scan_plan::PAGE_ROWS;
+        }
         scan.top_n = top_n::order(&plan).map(|(limit, _)| limit);
         partial::averages(&plan, scan)?
     } else {

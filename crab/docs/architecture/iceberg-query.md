@@ -956,8 +956,9 @@ that exceeds its budget can cause a fresh local execution at the same pin.
   original SQL predicates on its bucket. A mapper cannot use bounds from an incomplete
   build side to prune a probe. A grouped join requires the same named join
   key as its grouping column. For global counts and integer sums over
-  eligible joins, each reducer computes an aggregate on its complete key
-  groups and the final worker adds the partial results with overflow checks.
+  eligible joins, each reducer computes an aggregate on its assigned pairs
+  and the final worker adds the partial results with overflow checks.
+  An ungrouped join may [share a hot bucket](#sharing-a-hot-join-bucket).
   For other distributed results the final worker checks schemas, total rows
   and IPC bytes before concatenation. Result order is unspecified.
 - A projection over one table with an optional filter can use
@@ -973,6 +974,33 @@ that exceeds its budget can cause a fresh local execution at the same pin.
 - Unbounded foreground sorts, hidden sort keys, unordered limits, positive
   offsets, HAVING, self-joins and other unsupported distributed shapes stay local.
 
+#### Sharing a hot join bucket
+
+In an inner join, a key appearing L times on the left and R times on
+the right produces L × R pairs before further filtering. Hashing by key
+alone sends all those pairs to one reducer. For ungrouped projections
+and additive scalar joins, each mapper records the two row counts per
+bucket in its private Cell receipt. No key samples leave the worker.
+
+The [scheduler](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
+uses the product of the totals as an upper bound on candidate pairs.
+Different keys can share a bucket, so this estimate can overstate work.
+The largest bucket qualifies when its product reaches 65,536 and is at
+least twice the sum for the other buckets. The entire uncompressed map
+stage must also fit 32 MiB to bound the extra read.
+
+The least loaded reducer keeps its own bucket and reads the hot bucket
+too. Both workers traverse the committed maps in slot order. One keeps
+even row positions on the larger side and the other keeps odd positions.
+Both retain the smaller side in full. Equal keys in the helper's own
+bucket cannot match keys in the hot bucket. Every matching pair therefore
+appears once, including duplicates. Recovery repeats the decision from
+the same sealed counts. Grouped joins keep each key on one reducer.
+
+Sharing adds one Cell read and at most one range GET per external mapper.
+Inline maps need no object requests. No extra PUT, HEAD, LIST or DELETE
+is required. Only one bucket per query can use one helper.
+
 #### Distributed external sorting
 
 Submit a background query such as `SELECT id FROM t ORDER BY id DESC`.
@@ -982,27 +1010,30 @@ partition with the worker's 128 MiB execution pool and 512 MiB spill
 allowance. A sorted partition is called a run. All slots, including the
 coordinator's, checkpoint their runs under the current query lease.
 
-Each run fits inline or in at most eight 8 MiB private chunks. The
+Each run fits inline or in private 8 MiB chunks. The
 [coordinator](../../../crates/crab-server/src/iceberg/query/streaming.rs)
 reserves the total checkpoint bytes on local disk, validates each block,
 checks matching IPC schemas and writes one Arrow stream per run. The
 [final worker](../../../crates/crab-server/src/sql_worker/ordered.rs)
-merges the disk streams in the requested key order with the same null
-placement. It returns pages under the usual single-credit protocol.
+merges up to four streams at a time in the requested key order with
+the same null placement. With five to sixteen runs it first merges
+groups of up to four into anonymous local Arrow files, carrying any
+lone run forward. The final pass returns pages under the usual
+single-credit protocol. Intermediate files never enter object storage.
 The coordinator checks the total row count before publishing the result.
 Tied rows have no guaranteed relative order. Add a unique final sort key
 when consumers need a repeatable sequence.
 
 | Resource | Per attempt before retries |
 | --- | --- |
-| Scan output | Up to 64 MiB per run including frame overhead |
-| Final staging | Up to 1 GiB for 16 runs, released with the worker |
+| Scan output for N slots | Up to floor(128 / N) chunks per run, including framing. Two slots allow 512 MiB each and sixteen allow 64 MiB each |
+| Final staging | Reserve the total checkpoint size, up to 1 GiB. Above four slots reserve the same amount again for intermediate files. Release both with the worker |
 | External run storage | For K chunks, K PUTs, up to K verification GETs, K merge GETs and K DELETEs on release. No additional LIST or HEAD |
 | Private result | Normal page, byte, expiry and tenant limits still apply |
 
 A takeover can read completed runs again without reopening their data
-files. It reconstructs local streams and restarts the final merge under
-a new attempt. An over-budget run fails the distributed attempt. Narrow
+files. It reconstructs local streams and restarts the merge passes under
+a new attempt. An over-budget run or intermediate pass fails the distributed attempt. Narrow
 the projection or filter the input. A new attempt cannot publish a
 partial export from a previous owner.
 
@@ -1080,11 +1111,13 @@ BLAKE3 before forwarding it to the worker, then requires exact decompression.
 A reducer expands one mapper at a time, checks the schema and writes
 private IPC streams for DataFusion to read in batches. Each reducer reserves
 32 MiB per mapper for those files, up to 512 MiB in addition to the operator
-spill reservation. A hot key still belongs to a single reducer. CPU,
+spill reservation. Outside the [join split](#sharing-a-hot-join-bucket),
+each key still belongs to one reducer. CPU,
 scratch capacity, output skew or the mapper allowance can stop the job.
 
 For N partitions and M external mappers budget M PUTs, up to M readback
-GETs, M × N range GETs and M DELETEs on fenced release. There are no
+GETs, M × N range GETs and M DELETEs on fenced release. Add M range
+GETs if a helper shares a hot join bucket. There are no
 extra per-query HEADs or LISTs. Inline maps add none of these operations.
 At 16 slots the external payload is bounded by 512 MiB plus 1,024 bytes
 of headers per attempt before retries. A failed write acknowledgement,
@@ -1097,7 +1130,7 @@ At 1,000 keys per page, 10,001 entries require 11 LISTs and no HEADs or
 body GETs. A failed deletion leaves that key for a later pass. Deferred or sealed jobs retain their
 objects for takeover until release or expiry.
 
-For distributed background queries with disjoint result keys, the
+For distributed background queries with disjoint result rows, the
 [reducer](../../../crates/crab-server/src/sql_worker/exchange.rs) emits
 independent Arrow pages with one outstanding credit. Each page adds two
 32-bit fields for row count and length. A small reducer checkpoint fits

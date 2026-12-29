@@ -53,6 +53,16 @@ impl Job {
         self.paged && self.exchange.is_none()
     }
 
+    pub(crate) fn chunk_limit(&self) -> usize {
+        // Reuse the 16-slot receipt and storage envelope. Narrow sorts
+        // can use spare chunks without enlarging exchange reducer output.
+        if self.ordered() {
+            REDUCE_CHUNKS * MAX_SLOTS / self.partitions
+        } else {
+            REDUCE_CHUNKS
+        }
+    }
+
     pub(crate) fn part_limit(&self) -> usize {
         // Preserve the 1 MiB raw stage read budget at every width.
         MAX_PART.min((1 << 20) / self.partitions)
@@ -72,7 +82,7 @@ pub(crate) enum Spill {
     Reduced(Vec<(Uuid, Block)>),
 }
 
-pub(crate) const REDUCE_CHUNKS: usize = 8;
+const REDUCE_CHUNKS: usize = 8;
 pub(crate) const REDUCE_BYTES: usize = 8 << 20;
 
 #[derive(Serialize, Deserialize)]
@@ -424,7 +434,7 @@ impl Ledger {
                     !work.job.paged
                         || (slot < n && !work.job.ordered())
                         || !buckets.is_empty()
-                        || !(1..=REDUCE_CHUNKS).contains(&chunks.len())
+                        || !(1..=work.job.chunk_limit()).contains(&chunks.len())
                         || chunks
                             .iter()
                             .any(|(_, b)| !(9..=REDUCE_BYTES).contains(&b.len))
@@ -1262,6 +1272,22 @@ mod tests {
         assert!(saved.available(end));
         assert_eq!(saved.apply(end, first, Action::Resume), Outcome::Accepted);
         assert_eq!(saved.due(end), None);
+    }
+
+    #[test]
+    fn sort_width_shares_one_checkpoint_budget_without_expanding_reducers() {
+        let mut plan = job();
+        plan.paged = true;
+        plan.exchange = None;
+        for width in 2..=MAX_SLOTS {
+            plan.partitions = width;
+            assert!(plan.chunk_limit() * REDUCE_BYTES * width <= 1 << 30);
+            assert!(plan.chunk_limit() >= 8);
+        }
+        plan.partitions = 2;
+        assert_eq!(plan.chunk_limit(), 64);
+        plan.exchange = Some("a".repeat(64));
+        assert_eq!(plan.chunk_limit(), 8);
     }
 
     #[test]

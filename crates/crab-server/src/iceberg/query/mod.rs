@@ -961,7 +961,7 @@ impl Logical {
         let mut hash = blake3::Hasher::new();
         // Page-bound mappers and reducers also need the bucket protocol
         // version. They do not reconstruct the coordinator's physical plan.
-        hash.update(b"ordered-runs-groups-v5");
+        hash.update(b"split-join-merge-v6");
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
         for schema in &self.schemas {
@@ -1161,7 +1161,7 @@ impl Worker {
         local: Option<&[u8]>,
         parts: &[Part],
     ) -> Result<Vec<u8>, CatalogError> {
-        self.feed(operation, local, parts, None).await?;
+        self.feed(operation, local, parts.iter(), None).await?;
         self.control(DONE).await?;
         self.output().await
     }
@@ -1169,7 +1169,7 @@ impl Worker {
     pub(super) async fn reduce(
         &mut self,
         catalog: &Catalog,
-        request: Uuid,
+        attempt: Attempt,
         job: &Job,
         bucket: usize,
         maps: &[Part],
@@ -1183,26 +1183,34 @@ impl Worker {
             .create(bytes, &catalog.server.cancellation)
             .await
             .map_err(|_| busy())?;
+        let (split, extra) = scheduler::join_split(catalog, attempt, job, bucket, maps).await?;
         let op = Operation::Reduce {
+            split,
             partitions: job.partitions,
             bucket,
             stream: job.paged,
         };
-        self.feed(op, None, maps, Some((catalog, request))).await?;
+        self.feed(
+            op,
+            None,
+            maps.iter().chain(&extra),
+            Some((catalog, attempt.request)),
+        )
+        .await?;
         if job.paged {
             return self
-                .checkpoint_pages(catalog, request, job.part_limit(), &mut [])
+                .checkpoint_pages(catalog, attempt.request, job, &mut [])
                 .await;
         }
         self.control(DONE).await?;
         self.output().await.map(streaming::Partition::Inline)
     }
 
-    async fn feed(
+    async fn feed<'a>(
         &mut self,
         operation: Operation,
         local: Option<&[u8]>,
-        parts: &[Part],
+        parts: impl Iterator<Item = &'a Part>,
         source: Option<(&Catalog, Uuid)>,
     ) -> Result<(), CatalogError> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1249,7 +1257,7 @@ impl Worker {
         }
         let limit = match operation {
             Operation::Map { partitions, .. } => {
-                (super::scan_plan::MAP_BYTES + 8 * partitions) as u64
+                (super::scan_plan::MAP_BYTES + 16 * partitions) as u64
             }
             _ if comparison.is_some() => super::scan_plan::DIFF_BYTES as u64,
             _ => MAX_RESULT,
