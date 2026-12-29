@@ -223,6 +223,74 @@ test("prompt limits keep the draft editable and release only confirmed rejection
   expect(ids[2]).toBe(ids[1]);
 });
 
+test("a busy submission waits for explicit recovery and opens only its own receipt", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const { root, session } = await setup(page);
+  await rejectSubmission(page, root);
+  const writes: string[] = [];
+  const lookups: string[] = [];
+  await page.route(
+    (url) => url.pathname === root + "/sessions",
+    (route) => {
+      if (route.request().method() === "GET") return route.fallback();
+      writes.push(route.request().postDataJSON().request_id);
+      return route.fulfill({ status: 429, headers: { "retry-after": "3" } });
+    },
+  );
+  await page.route(
+    (url) => url.pathname.startsWith(root + "/submissions/"),
+    (route) => {
+      lookups.push(new URL(route.request().url()).pathname);
+      if (lookups.length === 1)
+        return route.fulfill({ status: 503, headers: { "retry-after": "2" } });
+      return route.fulfill({
+        json: {
+          request_id: lookups.length === 2 ? session : writes[0],
+          session_id: lookups.length === 3 ? "-".repeat(36) : session,
+        },
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === root + "/sessions/" + session,
+    (route) => route.fulfill({ status: 404 }),
+  );
+  await page.goto("/team/project/agents");
+  const question = page.getByLabel("Question", { exact: true });
+  await question.fill("Trace my request");
+  await page.clock.pauseAt(
+    await page.evaluate(() => new Date(Date.now() + 100).toISOString()),
+  );
+  await page.getByRole("button", { name: "Send question" }).click();
+  const check = page.getByRole("button", { name: "Check submission" });
+  const retry = page.getByRole("button", { name: "Retry original request" });
+  await expect(check).toBeDisabled();
+  await page.clock.fastForward(2999);
+  await expect(retry).toBeDisabled();
+  await page.clock.fastForward(1);
+  await expect(check).toBeEnabled();
+  expect(lookups).toHaveLength(0);
+  await check.click();
+  await expect(retry).toBeDisabled();
+  await page.clock.fastForward(2000);
+  await expect(retry).toBeEnabled();
+  expect(lookups).toHaveLength(1);
+  for (const reason of ["submission ID", "session ID"]) {
+    await check.click();
+    await expect(page.getByRole("alert")).toContainText(reason);
+    await expect(question).toHaveValue("Trace my request");
+    await expect(question).toBeDisabled();
+  }
+  await page.clock.resume();
+  await page.reload();
+  await check.click();
+  await expect(page).toHaveURL("/team/project/agents/" + session);
+  expect(writes).toHaveLength(1);
+  expect(lookups).toEqual(Array(4).fill(root + "/submissions/" + writes[0]));
+});
+
 test("Ask carries the highlighted source lines at the displayed commit", async ({
   page,
 }) => {

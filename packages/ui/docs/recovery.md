@@ -89,9 +89,12 @@ of quotes, backslashes or line breaks take extra space when sent. The
 composer checks both the text and its encoded size before sending.
 
 If a submission is unconfirmed, choose **Check submission** in the original
-tab. For a follow-up or answer, look for the saved message. Use **Retry
-original request** only to send the same input with the same ID. A new
-request can incur another charge.
+tab. If the server is busy, wait for the buttons to become available.
+Crab never resends a prompt when that wait ends. A new conversation
+opens only when the receipt matches your saved submission ID. For a
+follow-up or answer, look for the saved message. Use **Retry original
+request** only to send the same input with the same ID. A new request
+can incur another charge.
 
 **Limits** reports the cost of saved model responses. If a turn stops,
 check which step failed before starting another conversation.

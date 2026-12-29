@@ -692,7 +692,15 @@ try {
     }
   } else {
     await page.getByLabel("Question", { exact: true }).fill("Find the needle");
-    await send();
+    if (process.argv[3] === "file") {
+      await loseReply(
+        "sessions",
+        page.getByRole("button", { name: "Send question" }),
+      );
+      await page.getByRole("button", { name: "Check submission" }).click();
+    } else {
+      await send();
+    }
     await page.waitForURL(/\/agents\/[a-f0-9-]+$/);
     await expect(page.getByText("The needle is at asset line 2.")).toBeVisible({
       timeout: 30000,

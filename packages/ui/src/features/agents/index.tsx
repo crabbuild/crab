@@ -37,7 +37,7 @@ import type {
 } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
-import { useConversation } from "./conversation";
+import { retrySeconds, useConversation } from "./conversation";
 import { loadChanges, Review } from "./review";
 import { useSelectedIssue } from "./issue";
 import { useSelectedSource } from "./selection";
@@ -327,6 +327,13 @@ export default function Agents({
   const key = JSON.stringify(["crab.agent", account, repo.id, id]);
   const [pending, setPending] = useState(() => stored(key));
   const [original, setOriginal] = useState<{ body: string; resume: boolean }>();
+  const [delay, setDelay] = useState(0);
+  // Only unlock recovery controls. A timer must never repeat a paid write.
+  useEffect(() => {
+    if (!delay) return;
+    const timer = window.setTimeout(() => setDelay(0), delay * 1000);
+    return () => window.clearTimeout(timer);
+  }, [delay]);
   const last = events.at(-1);
   const head = id ? detail?.source.commit : ref?.oid;
   const issueNumber = id
@@ -376,6 +383,7 @@ export default function Agents({
     }
     setOriginal(undefined);
     setPending(null);
+    setDelay(0);
   }
 
   useEffect(() => {
@@ -399,6 +407,7 @@ export default function Agents({
   async function dispatch(action: Action, choice?: number) {
     if (
       busy ||
+      (delay && (action === "check" || action === "ask")) ||
       (action === "ask" && !pending && source.blocked) ||
       (issue.blocked && !pending && (action === "ask" || action === "resume"))
     )
@@ -523,15 +532,26 @@ export default function Agents({
             : "Submission rejected. Check the selected source and budget.",
         );
       }
-      if (!response.ok || (!check && response.status !== 202))
+      if (!response.ok || (!check && response.status !== 202)) {
+        setDelay(retrySeconds(response));
         throw new Error(
           "Submission unconfirmed. Check its status before starting another.",
         );
-      const saved = await lifetime.read<{ session_id: string }>(() =>
-        response.json(),
-      );
+      }
+      const saved = await lifetime.read<{
+        session_id: string;
+        request_id?: string;
+      }>(() => response.json());
+      // Only the admission lookup echoes the submission ID. Keep the
+      // original request recoverable if the receipt belongs to another tab.
+      if (check && saved.request_id !== requestId)
+        throw new Error("Could not verify the submission ID.");
       if (
-        !/^[0-9a-f-]{36}$/i.test(saved.session_id) ||
+        typeof saved.session_id !== "string" ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(
+          saved.session_id,
+        ) ||
+        saved.session_id === "00000000-0000-0000-0000-000000000000" ||
         (id && id !== saved.session_id)
       )
         throw new Error("Could not verify the session ID.");
@@ -1234,7 +1254,11 @@ export default function Agents({
           )}
           {pending && !busy && (
             <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span>Submission unconfirmed.</span>
+              <span role="status">
+                {delay
+                  ? `Server busy. Wait ${delay} ${delay === 1 ? "second" : "seconds"} before checking or retrying.`
+                  : "Submission unconfirmed."}
+              </span>
               {!original && (
                 <Button
                   variant="outline"
@@ -1250,11 +1274,19 @@ export default function Agents({
                   Forget recovery ID
                 </Button>
               )}
-              <Button variant="outline" onClick={() => dispatch("check")}>
+              <Button
+                variant="outline"
+                disabled={!!delay}
+                onClick={() => dispatch("check")}
+              >
                 Check submission
               </Button>
               {original && (
-                <Button variant="outline" onClick={() => dispatch("ask")}>
+                <Button
+                  variant="outline"
+                  disabled={!!delay}
+                  onClick={() => dispatch("ask")}
+                >
                   Retry original request
                 </Button>
               )}

@@ -20,13 +20,20 @@ class Busy extends Error {
   }
 }
 
+export function retrySeconds(response: Response) {
+  if (response.status !== 429 && response.status !== 503) return 0;
+  const value = response.headers.get("retry-after");
+  if (!value || !/^[0-9]+$/.test(value)) return 0;
+  const seconds = Number(value);
+  return seconds <= 60 ? seconds : 0;
+}
+
 function checkCapacity(response: Response) {
   if (response.status !== 429) return;
-  // Crab returns Retry-After in seconds. A missing or excessive delay
-  // requires explicit recovery instead of a loop against a saturated owner.
-  const seconds = Number(response.headers.get("retry-after"));
-  if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > 60)
-    throw new Error(unavailable);
+  // A missing or excessive delay requires explicit recovery instead
+  // of a loop against a saturated owner.
+  const seconds = retrySeconds(response);
+  if (!seconds) throw new Error(unavailable);
   throw new Busy(seconds * 1000);
 }
 
