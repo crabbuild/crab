@@ -712,12 +712,15 @@ trigger workflows.
 2. Review `GET /sessions/{id}/changes?revision=R` after completion. Set `R`
    to the `revision` from `GET /sessions/{id}`. The response includes
    the workspace revision, original and replacement contents, target branch,
-   commit message, PR text and current base tip. Load [every page](#load-the-complete-review)
-   before approval. A follow-up invalidates the previous proposal. A changed
-   base requires a new session.
+   commit message and PR text. `current_head` and `branch_exists` report
+   the base tip and whether the destination exists in the same Git view.
+   Load [every page](#load-the-complete-review) before approval. A follow-up
+   invalidates the previous proposal.
 3. Confirm the reviewed digest with `POST /sessions/{id}/publish`. Supply
    only `request_id`, `revision` and `digest`. A successful response contains
-   `commit` and `pull`. The branch name is `agents/<session-uuid>`.
+   `commit` and `pull`. The branch name is `agents/<session-uuid>`. Before
+   saving a new approval, Crab returns 409 if the base moved or disappeared
+   or the destination already exists. Start a new session for a fresh diff.
 4. After a lost reply, choose **Check publication**. For API clients, send
    the original approval body to `POST /sessions/{id}/publish/check`.
    This can record a confirmed result in private history. It cannot approve
@@ -726,11 +729,15 @@ trigger workflows.
 
 | Check result | Next action |
 | --- | --- |
-| Both fields null | No confirmed Git receipt yet. If the base is current, review again and choose **Retry approved publication**. |
+| Both fields null | No confirmed Git receipt yet. Only retry after review if the base is current and the destination is free. |
 | Commit, null pull | Open the published commit. If the comparison is current, choose **Retry draft PR** after review. |
 | Commit and pull number | Open the PR. The original submission is still recoverable after branch movement. |
 | `comparison_changed` | The PR owner rejected this comparison. Keep the published branch. Choose **Review current branch comparison** to inspect both tips before creating a PR manually. |
 | `open_pull_exists` | Inspect the existing pull request for these branches. |
+
+A branch name alone never proves publication. Even when the destination
+exists, use the original approval to check for a receipt. A check before
+approval returns two null fields even if the base moved.
 
 A null field means the effect is unconfirmed. Retry with the **same**
 approval body at `POST /sessions/{id}/publish` and a current login.
@@ -773,9 +780,10 @@ responses must name the same path, expected blob and mode. The other
 side is null in each response. **Neither response represents a deletion
 or addition.** Count one file only after receiving both strings.
 
-All pages share one approval digest. Discard the partial review if the
-digest, current head, publication receipts or count change, or if a path
-repeats. Start again from the session detail. A stale revision, an invalid
+All pages share one approval digest. Discard the partial review if a path
+repeats or if the digest, current head, `branch_exists`, publication
+receipts or file count change. Start again from the session detail.
+A stale revision, an invalid
 page boundary, `after=true` on an ordinary page or an unversioned request
 for a multi-page diff returns 409.
 The UI waits for the complete set before showing previews or approval.

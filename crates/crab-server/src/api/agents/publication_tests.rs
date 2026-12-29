@@ -4,6 +4,89 @@ const REPO: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_restarts_stale_reviews_without_reusing_approval_or_overwriting_a_branch() {
+    for occupied in [false, true] {
+        let (h, _file, task, cleanup, store) = develop_fixture(false).await;
+        let repo = h.server.repositories.values()[0].clone();
+        let alice = h.login().await;
+        let mut input = request(&h).await;
+        let source = "refs/heads/release/next";
+        let asset = b"first\nneedle and thread\nlast\n";
+        let head = publish_branch(&repo, source, git::history_with_blob(asset)).await;
+        input["mode"] = json!("develop");
+        input["branch"] = json!(source);
+        input["expected_head"] = json!(head);
+        let path = submit(&h, &alice, input).await;
+        assert!(
+            stream(&h, &alice, &path, 0)
+                .await
+                .contains("Ready for review.")
+        );
+        let changes = format!("{path}/changes");
+        let review = h.json(&changes, &alice).await;
+        assert_eq!(review["branch_exists"], false);
+        let target = format!("refs/heads/{}", review["branch"].as_str().unwrap());
+        let changed = if occupied { target.as_str() } else { source };
+        let history = git::history_with_entries(&[
+            ("asset", 0o100644, asset),
+            ("another", 0o100644, b"unrelated change\n"),
+        ]);
+        let current = publish_branch(&repo, changed, history).await;
+        let approval = json!({"request_id":Uuid::now_v7(),"revision":review["revision"],"digest":review["digest"]});
+        let endpoint = format!("{path}/publish");
+        assert_eq!(
+            h.write(Method::POST, &endpoint, &alice, approval.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let checked = h
+            .write(Method::POST, &format!("{endpoint}/check"), &alice, approval)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(checked, json!({"commit":null,"pull":null}));
+        let stale = h.json(&changes, &alice).await;
+        assert_eq!(stale["branch_exists"], occupied);
+        let expected = if occupied { &head } else { &current };
+        assert_eq!(stale["current_head"], expected.as_str());
+        assert!(stale["request_id"].is_null());
+        assert_eq!(stale["digest"], review["digest"]);
+        store.reset();
+        let passed = browser(&h, if occupied { "occupied" } else { "moved" }).await;
+        let requests = store.request_count();
+        let bytes = store.response_bytes();
+        eprintln!(
+            "Fresh Develop occupied={occupied} {requests} requests, {:?}, {bytes} bytes",
+            store.counts()
+        );
+        let sessions = h.json(SESSIONS, &alice).await;
+        assert!(h.json(&changes, &alice).await["request_id"].is_null());
+        assert_eq!(
+            repo.ref_oid(changed).await.unwrap().as_ref(),
+            Some(&current)
+        );
+        assert_eq!(repo.ref_oid(&target).await.unwrap().is_some(), occupied);
+        assert!(
+            h.json(&format!("{REPO}/pulls"), &alice).await["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        h.close().await;
+        cleanup.await.unwrap().unwrap();
+        task.abort();
+        assert!(passed);
+        assert_eq!(sessions.as_array().unwrap().len(), 2);
+        assert!(requests <= 4096 && bytes <= 16 << 20);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24 and pinned Pi dependencies"]
 async fn pi_recovers_each_publication_effect_without_rebinding_a_changed_base() {
     for (lost, inspect) in [

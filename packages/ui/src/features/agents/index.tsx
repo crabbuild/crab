@@ -322,9 +322,7 @@ export default function Agents({
           : parent
             ? { kind: "answer", session: parent.session_id, seq: answerSeq }
             : undefined;
-  const [selectedBranch, choose] = useState(
-    attachment ? (selection.get("from_branch") ?? "") : "",
-  );
+  const [selectedBranch, choose] = useState(selection.get("from_branch") ?? "");
   const branch = parent?.source.branch ?? selectedBranch;
   const branches =
     refs?.refs.filter((r) => r.name.startsWith("refs/heads/")) ?? [];
@@ -920,7 +918,7 @@ export default function Agents({
               label="Branch"
               className="max-w-full"
               disabled={!!pending || !!attachment}
-              value={ref?.name}
+              value={ref?.name ?? ""}
               onValueChange={choose}
               options={branches.map((b) => ({
                 value: b.name,
@@ -933,6 +931,12 @@ export default function Agents({
                 ? "A branch is required to ask a question."
                 : "Loading branches…"}
             </span>
+          )}
+          {!id && branch && refs && !ref && !attachment && (
+            <p role="alert">
+              The selected branch is unavailable. Choose a branch before
+              sending.
+            </p>
           )}
           {head && (
             <Link

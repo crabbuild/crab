@@ -41,7 +41,7 @@ export type AgentProposal = { revision: number, message: string, title: string, 
 export type AgentFile = { path: string, expected_blob: string | null, mode: number, before: string | null, after: string | null, };
 
 // prettier-ignore
-export type AgentChanges = { revision: number, workspace_revision: number, browser_preview: boolean, digest: string, branch: string, current_head: string | null, file_count: number, files: Array<AgentFile>, partial_file: AgentFile | null, proposal: AgentProposal | null, request_id: string | null, commit: string | null, pull: number | null, };
+export type AgentChanges = { revision: number, workspace_revision: number, browser_preview: boolean, digest: string, branch: string, branch_exists: boolean, current_head: string | null, file_count: number, files: Array<AgentFile>, partial_file: AgentFile | null, proposal: AgentProposal | null, request_id: string | null, commit: string | null, pull: number | null, };
 
 // prettier-ignore
 export type AgentPreviewFrame = { step: number, expires_ms: number, jpeg: string | null, };

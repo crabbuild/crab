@@ -76,6 +76,7 @@ export async function loadChanges(
       data.workspace_revision !== first.workspace_revision ||
       data.digest !== first.digest ||
       data.current_head !== first.current_head ||
+      data.branch_exists !== first.branch_exists ||
       data.request_id !== first.request_id ||
       data.commit !== first.commit ||
       data.pull !== first.pull
@@ -162,6 +163,7 @@ export function Review({
   );
   const { proposal, request_id, commit, pull, revision, digest } = changes;
   const stale = changes.current_head !== detail.source.commit;
+  const occupied = changes.branch_exists && !commit;
   // A reply can disappear before the approval is even visible in /changes.
   // Retain just the request ID. The server owns the frozen proposal and the
   // two external identities once it accepts an approval from any tab.
@@ -185,12 +187,9 @@ export function Review({
     commit: string | null;
   }>();
   const [rejected, setRejected] = useState(false);
-  const retry =
-    checked &&
-    checked.id === pending &&
-    checked.commit === commit &&
-    !stale &&
-    !rejected;
+  const verified =
+    checked && checked.id === pending && checked.commit === commit;
+  const canApprove = !stale && !occupied && !rejected && (!pending || verified);
   useEffect(() => {
     if (!request_id || !saved) return;
     try {
@@ -203,12 +202,7 @@ export function Review({
   async function publish(action: "check" | "publish") {
     const lifetime = capture();
     const checking = action === "check";
-    if (
-      checking
-        ? !pending
-        : issueBlocked || !approved || stale || (pending && !retry)
-    )
-      return;
+    if (checking ? !pending : issueBlocked || !approved || !canApprove) return;
     const id = pending ?? crypto.randomUUID();
     if (!pending) {
       try {
@@ -367,11 +361,6 @@ export function Review({
                     View pull request checks
                   </Link>
                 </div>
-              ) : stale && !pending ? (
-                <p role="alert">
-                  The base changed. Start a new conversation to review the
-                  current tip.
-                </p>
               ) : (
                 <>
                   {pending && (
@@ -409,7 +398,36 @@ export function Review({
                       )}
                     </>
                   )}
-                  {(!pending || retry) && (
+                  {!commit && (stale || occupied) && (!pending || verified) && (
+                    <div className="grid gap-2">
+                      <p role="alert">
+                        {stale
+                          ? changes.current_head
+                            ? "The base changed. Review the current tip before starting over."
+                            : "The base branch is unavailable. Choose another branch to start over."
+                          : "The proposed branch already exists. Crab cannot replace it."}
+                        {pending &&
+                          " The original request may still finish. Keep checking for its receipt."}
+                      </p>
+                      <p>
+                        The new request starts without the old prompt,
+                        attachments or edits.
+                      </p>
+                      {/* A full navigation refreshes the branch list, including
+                          refs that moved while this review was open. */}
+                      <a
+                        className="w-fit underline"
+                        href={repoHref(repo, {
+                          view: "agents",
+                          mode: "develop",
+                          from_branch: detail.source.branch,
+                        })}
+                      >
+                        Start a new Develop conversation
+                      </a>
+                    </div>
+                  )}
+                  {canApprove && (
                     <>
                       <label className="flex items-start gap-2">
                         <input

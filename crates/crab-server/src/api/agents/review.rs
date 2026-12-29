@@ -31,6 +31,7 @@ pub(crate) struct AgentChanges {
     browser_preview: bool,
     digest: String,
     branch: String,
+    branch_exists: bool,
     current_head: Option<String>,
     file_count: usize,
     files: Vec<AgentFile>,
@@ -194,7 +195,13 @@ impl Writer<'_> {
             }
         }
         drop(permit);
-        let current_head = self.repo.ref_oid(&source.branch).await?;
+        // Observe the pair in one Git view. The destination can be an
+        // unrelated user's branch or an unacknowledged publication.
+        let destination = format!("refs/heads/{branch}");
+        let names = [source.branch.clone(), destination.clone()].into();
+        let mut refs = self.repo.ref_oids(&names).await?;
+        let branch_exists = refs.contains_key(&destination);
+        let current_head = refs.remove(&source.branch);
         let completed = log.status() == "completed";
         let approved = log.approval;
         if approved.as_ref().is_some_and(|a| a.digest != digest) {
@@ -213,6 +220,7 @@ impl Writer<'_> {
             workspace_revision: workspace.revision,
             digest,
             branch,
+            branch_exists,
             current_head,
             file_count,
             files,
@@ -293,12 +301,18 @@ async fn publication(
         || request_id.is_nil()
         || review.request_id.is_some_and(|saved| saved != request_id)
         || review.files.is_empty()
-        || (review.request_id.is_none() && review.current_head.as_ref() != Some(&source.head))
     {
         return Err(Error::Conflict);
     }
-    if matches!(action, Action::Check) && review.request_id.is_none() {
-        return Ok(Json(json!({"commit":null, "pull":null})).into_response());
+    if review.request_id.is_none() {
+        if matches!(action, Action::Check) {
+            return Ok(Json(json!({"commit":null, "pull":null})).into_response());
+        }
+        // Refuse before freezing the proposal or acquiring a publication
+        // hold. Once approved, only the original owners can prove a receipt.
+        if review.branch_exists || review.current_head.as_ref() != Some(&source.head) {
+            return Err(Error::Conflict);
+        }
     }
     // Once approved, retries must be able to recover a committed branch or
     // draft even if the issue subsequently changed.

@@ -1004,6 +1004,7 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
               file_count: 1,
               digest: "reviewed",
               branch: "agents/" + session,
+              branch_exists: !!approval,
               current_head:
                 approval && scenario === "publish"
                   ? "c".repeat(40)
@@ -1465,6 +1466,7 @@ async function previewSession(
     updated_ms: now,
     expires_ms: now + 600_000,
   };
+  const refs = { current_head: lifecycle.head, branch_exists: false };
   const html = `<style>p {display:none} input:checked ~ p {display:block}
     body {background-image:url(https://image.invalid/background)}</style>
     <input id="archive-toggle" type="checkbox" onclick="document.title='executed'">
@@ -1501,7 +1503,7 @@ async function previewSession(
           file_count: 1,
           browser_preview: browserPreview,
           digest: "reviewed",
-          current_head: lifecycle.head,
+          ...refs,
           branch: "agents/" + session,
           request_id: null,
           commit: null,
@@ -1531,6 +1533,7 @@ async function previewSession(
   return {
     expires: detail.expires_ms,
     head: lifecycle.head,
+    refs,
     external,
     reads: () => reads,
     revoke: () => {
@@ -1538,6 +1541,71 @@ async function previewSession(
     },
   };
 }
+
+test("a lost approval reply requires a receipt check before starting over on an occupied branch", async ({
+  page,
+}) => {
+  const fixture = await previewSession(page);
+  const writes: unknown[] = [];
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/publish") ||
+      url.pathname.endsWith("/publish/check"),
+    (route) => {
+      writes.push(route.request().postDataJSON());
+      if (route.request().url().includes("/publish/check"))
+        return route.fulfill({ json: { commit: null, pull: null } });
+      fixture.refs.branch_exists = true;
+      return route.abort("failed");
+    },
+  );
+  await page.getByLabel(/I reviewed/).check();
+  await page
+    .getByRole("button", { name: "Publish branch and open draft PR" })
+    .click();
+  await expect(page.getByText(/Reply lost/)).toBeVisible();
+  await page.reload();
+  const check = page.getByRole("button", { name: "Check publication" });
+  const restart = page.getByRole("link", {
+    name: "Start a new Develop conversation",
+  });
+  await expect(check).toBeVisible();
+  await expect(restart).toHaveCount(0);
+  await check.click();
+  await expect(restart).toBeVisible();
+  await expect(
+    page.getByText(/original request may still finish/),
+  ).toBeVisible();
+  await expect(page.getByLabel(/I reviewed/)).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /Retry approved/ }),
+  ).toHaveCount(0);
+  await expect(check).toBeVisible();
+  expect(writes).toHaveLength(2);
+  expect(writes[0]).toEqual(writes[1]);
+});
+
+test("a missing Develop branch never silently selects the default branch", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 744 });
+  await previewSession(page);
+  await page.goto(
+    "/team/project/agents?mode=develop&from_branch=refs%2Fheads%2Fgone",
+  );
+  await expect(page.getByRole("alert")).toContainText(
+    "selected branch is unavailable",
+  );
+  const prompt = page.getByLabel("Development request", { exact: true });
+  const submit = page.getByRole("button", { name: "Send request" });
+  await prompt.fill("Use a different branch");
+  await expect(submit).toBeDisabled();
+  await expect(page.getByRole("link", { name: /^Commit / })).toHaveCount(0);
+  await page.getByRole("combobox", { name: "Branch" }).click();
+  await page.getByRole("option", { name: "feature/docs" }).click();
+  await expect(submit).toBeEnabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
 
 test("workspace file pages keep long names readable and inert on phones", async ({
   page,
@@ -1662,10 +1730,11 @@ test("a split edit needs both versions of the same file before review", async ({
   const approve = page.getByLabel(/I reviewed/);
   await expect(approve).toBeVisible();
   const mutations = [
-    { path: "another.ts" },
-    { mode: 33261 },
-    { expected_blob: "b".repeat(40) },
-    { after: null },
+    { branch_exists: true },
+    { file: { path: "another.ts" } },
+    { file: { mode: 33261 } },
+    { file: { expected_blob: "b".repeat(40) } },
+    { file: { after: null } },
   ];
   let attempt = 0;
   await page.route(
@@ -1673,6 +1742,7 @@ test("a split edit needs both versions of the same file before review", async ({
     async (route) => {
       const query = new URL(route.request().url()).searchParams;
       const after = query.get("after") === "true";
+      const mutation = after ? mutations[attempt++] : undefined;
       expect(query.get("revision")).toBe("5");
       expect(Number(query.get("offset"))).toBe(0);
       await route.fulfill({
@@ -1681,6 +1751,7 @@ test("a split edit needs both versions of the same file before review", async ({
           workspace_revision: 2,
           digest: "same",
           branch: "agents/fixture",
+          branch_exists: mutation?.branch_exists ?? false,
           current_head: head,
           proposal: {
             revision: 2,
@@ -1696,7 +1767,7 @@ test("a split edit needs both versions of the same file before review", async ({
             expected_blob: "a".repeat(40),
             before: after ? null : "original",
             after: after ? "corrected" : null,
-            ...(after ? mutations[attempt++] : {}),
+            ...mutation?.file,
           },
         },
       });

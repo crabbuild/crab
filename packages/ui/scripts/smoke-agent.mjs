@@ -46,6 +46,7 @@ try {
   const large = process.argv[3] === "large";
   const fromIssue = process.argv[3] === "issue" || large;
   const comparison = process.argv[3] === "comparison";
+  const restart = ["moved", "occupied"].includes(process.argv[3]);
   if (comparison) {
     await page.goto("/team/private/pull/1");
     await page.getByRole("link", { name: /Files changed/ }).click();
@@ -121,6 +122,58 @@ try {
     await expect(
       page.getByText("I received a partial comparison.", { exact: true }),
     ).toBeVisible({ timeout: 30000 });
+  } else if (restart) {
+    const writes = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().includes("/agents/"))
+        writes.push(request);
+    });
+    const reply = page.waitForResponse((r) =>
+      new URL(r.url()).pathname.endsWith("/changes"),
+    );
+    await page.getByRole("link", { name: /Find the needle/ }).click();
+    const review = await (await reply).json();
+    const previous = page.url();
+    const panel = page.getByRole("region", { name: "Review changes" });
+    await expect(panel.getByRole("alert")).toContainText(
+      process.argv[3] === "occupied"
+        ? "proposed branch already exists"
+        : "base changed",
+    );
+    await expect(panel.getByLabel(/I reviewed/)).toHaveCount(0);
+    await panel
+      .getByRole("link", { name: "Start a new Develop conversation" })
+      .click();
+    const prompt = page.getByLabel("Development request", { exact: true });
+    await expect(prompt).toHaveValue("");
+    await expect(
+      page.getByRole("link", { name: "Commit " + review.current_head }),
+    ).toBeVisible();
+    expect(writes).toHaveLength(0);
+    await prompt.fill("Review the new tip");
+    await page.getByRole("button", { name: "Send request" }).click();
+    await expect(
+      page.getByText("Ready for review.", { exact: true }),
+    ).toBeVisible();
+    const approval = page.getByLabel(/I reviewed/);
+    await expect(approval).toBeVisible();
+    await expect(approval).not.toBeChecked();
+    expect(page.url()).not.toBe(previous);
+    expect(writes).toHaveLength(1);
+    const create = writes[0];
+    expect(new URL(create.url()).pathname).toBe(
+      "/api/repos/team/private/agents/sessions",
+    );
+    expect(create.postDataJSON()).toEqual({
+      request_id: expect.any(String),
+      mode: "develop",
+      profile: "team",
+      branch: "refs/heads/release/next",
+      expected_head: review.current_head,
+      prompt: "Review the new tip",
+      issue: null,
+      issue_version: null,
+    });
   } else if (process.argv[3] === "pinned-preview") {
     await page.getByRole("link", { name: /Update the stylesheet/ }).click();
     await page.getByRole("button", { name: "Preview app" }).click();
@@ -830,8 +883,9 @@ try {
     await idle.goto(page.url());
     await expect(idle.getByLabel("Follow-up", { exact: true })).toBeVisible();
   }
-  // Stop and profile removal already revoked the conversation.
+  // Restart keeps both sessions for the fixture's independent HTTP checks.
   if (
+    !restart &&
     !["stop", "profiles", "preview", "pinned-preview"].includes(process.argv[3])
   ) {
     await deleteConversation();

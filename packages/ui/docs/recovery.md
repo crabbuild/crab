@@ -137,6 +137,12 @@ outdated result** opens the original output in **Tool activity** without
 running the command again. On a phone, choose **Review changes** to
 return to the diff. Your unsent follow-up stays in the composer.
 
+If the base moved before approval or the proposed branch already exists,
+choose **Start a new Develop conversation**. The empty composer refreshes
+the original branch. Check the commit before sending. If the branch was
+deleted, select another one. Attach any issue or source again and review
+the new diff. The original conversation and branches stay unchanged.
+
 Keep the original tab and reopen the Develop session. Before publishing,
 the browser saves the approval ID for this account, repository, session
 and revision. It stores no diff, prompt or PR text. Once the server shows
@@ -146,7 +152,9 @@ the approved request, the conversation owns recovery across tabs.
    never approves, publishes or retries.
 2. Open the published commit and draft if available. If either result is
    still unconfirmed, check again before retrying. A retry can start missing
-   work and trigger workflows or notifications.
+   work and trigger workflows or notifications. If the destination exists,
+   check for a receipt before starting over. The original request can
+   still finish even if the first check finds nothing.
 3. With the original base, review the proposal and explicitly retry the
    missing step. If the base moved, check for the original draft first.
    Use **Review current branch comparison** to inspect a new comparison
