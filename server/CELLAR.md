@@ -961,8 +961,10 @@ ID and allowed profile digests. Profile selection never lifts a drain.
 The [Repository queue](src/cells/repository/agents.rs) holds up to four
 submissions. Only a start can initialize an [AgentSession](src/cells/agents/mod.rs).
 The sender records a 30-second retry before delivery and drops the temporary
-input on a matching acknowledgement. The original ten-minute limit survives
-retries. Ownership reports discard older pending starts. Expiry removes the
+input on a matching acknowledgement within ten minutes. Only then
+does the slot last through the configured [conversation lifetime](docs/repository-apis.md#run-a-private-ask-conversation),
+measured from the original submission. A late acknowledgement cannot
+extend a slot. Ownership reports discard older pending starts. Expiry removes the
 turn content and the [private journal](src/cells/agents/journal.rs), leaving
 digests for replay and scope checks. Repository spend survives expiry and
 cancellation. The journal fences worker attempts and saves complete decisions
@@ -975,6 +977,10 @@ Cellar's minute-based discovery can find a cold session before expiry.
 Renewal moves the check forward. If the check fires while the lease
 remains valid, it rearms for the original expiry without dispatching work.
 Only an expired lease allows another worker to claim an abandoned turn.
+The replacement has ten minutes from lease expiry to claim work. The
+alarm and claim check the same limit. An overdue turn stops waking
+workers until explicit resume. A pending provider debit without a
+decision still blocks resume.
 See [worker recovery metrics](deploy/operations.md#monitor-crab-agent).
 
 The [page index](src/cells/agents/archive.rs) reserves an exact sequence
@@ -1176,8 +1182,8 @@ The optional [command limit](docs/repository-apis.md#run-an-offline-command)
 changes slot occupancy. At the default 30 seconds, budget roughly 90
 alarm passes and 45 receipt polls including checkout and observation.
 At 480 seconds, budget 540 passes and 270 polls. These estimates exclude
-retirement retries. Long commands share the same ten-minute session and
-short renewable source leases. A replay cannot extend the saved deadline.
+retirement retries. Long commands share the session deadline and short
+renewable source leases. The worker attempt still ends after ten minutes. A replay cannot extend the saved deadline.
 
 The guest checks free space before Git copies the pack, then again with
 Git's objects and index in place. It charges 4 KiB per entry plus each
@@ -1390,8 +1396,10 @@ python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario buil
 
 Expect one signed guest, a matching tree ID before the build, the same
 five validated receipts at revision zero, two loopback model calls and
-no branch change. The 750-second monitor includes native receive, startup,
-command execution and cleanup. It never extends the guest command limit.
+no branch change. This trial uses a 30-minute conversation so a completed
+build remains available for review. The guest still has 480 seconds.
+The 750-second monitor includes native receive, startup, command execution
+and cleanup. It never extends the guest command limit.
 To exercise the refusal path without Docker, run the following with the
 same UI and Pi dependencies. Expect an interrupted command without an
 exit code, an unchanged main branch and no Agent branch.
@@ -1807,8 +1815,9 @@ Cell. The decision applies across ingress hosts and survives restarts.
    with provider records before deleting a session. These values exclude
    other repositories sharing an organization budget.
 
-4. Allow ten minutes from the last admission for session expiry, plus
-   time for the Repository maintenance queue to retire private source refs
+4. Allow the longest configured session lifetime from the last admission
+   (ten minutes by default), plus cleanup time. Recheck `last_expiry_ms`
+   after pending starts settle. Allow the maintenance queue to retire private source refs
    and the session alarms to delete archived pages. Check that
    `occupied_slots`, `source_pins` and `private_histories` reach zero.
    The report counts sessions and outstanding work without revealing

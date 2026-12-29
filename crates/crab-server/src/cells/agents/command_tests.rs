@@ -32,7 +32,7 @@ fn only_provider_exit_and_screened_output_reach_the_receipt() {
     }
 }
 
-fn start(ctx: &mut Transaction<'_>) -> Result<(Key, IdentityKey)> {
+fn start(ctx: &mut Transaction<'_>, session_minutes: Option<u16>) -> Result<(Key, IdentityKey)> {
     let key = Key {
         repository: Uuid::now_v7(),
         session: Uuid::now_v7(),
@@ -46,6 +46,7 @@ fn start(ctx: &mut Transaction<'_>) -> Result<(Key, IdentityKey)> {
         repository: key.repository,
         owner_epoch: 1,
         request_id: Uuid::now_v7(),
+        session_minutes,
         login: [1; 32],
         issue: None,
         selection: None,
@@ -69,13 +70,98 @@ fn start(ctx: &mut Transaction<'_>) -> Result<(Key, IdentityKey)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_alarm_or_claim_requires_resume_without_extending_the_session() {
+    crate::cells::application::action_output_tests::with_storage(Arc::new(|storage| {
+        Box::pin(async move {
+            storage.transaction_sync(|s| {
+                let now = unix_now_ms()?;
+                let mut ctx = Transaction::alarm(s, now);
+                let (key, actor) = start(&mut ctx, Some(90))?;
+                let attempt = Uuid::now_v7();
+                let update = |ctx: &mut Transaction<'_>, revision, change| {
+                    Update::execute(
+                        ctx,
+                        Update {
+                            key,
+                            actor: actor.clone(),
+                            epoch: 1,
+                            revision,
+                            attempt,
+                            change,
+                        },
+                    )
+                };
+                ctx.wait(QUEUE_MS);
+                assert!(crate::cells::agents::alarm(&ctx)?.is_none());
+                let log = Journal::load(&ctx, key, &actor, 1)?;
+                assert!(matches!(
+                    log.records.last(),
+                    Some(Record::Interrupted(Failure::QueueTimeout))
+                ));
+                assert!(log.resumable());
+                assert_eq!(ctx.alarm_deadline()?, Some(now + 90 * 60_000));
+
+                let resume = || Change::Resume {
+                    request_id: Uuid::now_v7(),
+                    choice: None,
+                };
+                update(&mut ctx, 2, resume())?;
+                ctx.wait(QUEUE_MS);
+                assert!(matches!(
+                    update(&mut ctx, 3, Change::Claim)?,
+                    MutationResult::Success(Some(4))
+                ));
+                assert!(Journal::load(&ctx, key, &actor, 1)?.resumable());
+                update(&mut ctx, 4, resume())?;
+                update(&mut ctx, 5, Change::Claim)?;
+                let log = Journal::load(&ctx, key, &actor, 1)?;
+                assert_eq!(log.status(), "running");
+                assert_eq!(log.deadline, now + 90 * 60_000);
+                update(
+                    &mut ctx,
+                    5,
+                    Change::Append(Record::Reserved {
+                        digest: "f".repeat(64),
+                        maximum: Usage {
+                            input: 1,
+                            output: 1,
+                            microusd: 1,
+                        },
+                    }),
+                )?;
+                ctx.wait(QUEUE_MS);
+                // Queue time excludes the last live lease. Once the wait
+                // expires, an uncertain provider charge still bars resume.
+                assert!(crate::cells::agents::alarm(&ctx)?.is_some());
+                ctx.wait(60_000);
+                assert!(crate::cells::agents::alarm(&ctx)?.is_none());
+                let interrupted = Journal::load(&ctx, key, &actor, 1)?;
+                assert!(matches!(
+                    interrupted.records.last(),
+                    Some(Record::Interrupted(Failure::UnconfirmedCharge))
+                ));
+                assert!(!interrupted.resumable());
+                ctx.wait(59 * 60_000);
+                assert!(matches!(
+                    Journal::load(&ctx, key, &actor, 1),
+                    Err(Error::Expired)
+                ));
+                ctx.set_alarm(None)?;
+                Ok(())
+            })
+        })
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unconfirmed_command_pauses_atomically_after_exact_retirement() {
     crate::cells::application::action_output_tests::with_storage(Arc::new(|storage| {
         Box::pin(async move {
             storage.transaction_sync(|s| {
                 let now = unix_now_ms()?;
                 let mut ctx = Transaction::alarm(s, now);
-                let (key, actor) = start(&mut ctx)?;
+                let (key, actor) = start(&mut ctx, None)?;
                 let attempt = Uuid::now_v7();
                 let apply = |ctx: &mut Transaction<'_>, revision, change| {
                     Update::execute(
@@ -181,7 +267,7 @@ async fn preview_steps_are_idempotent_and_follow_up_immediately_revokes_access()
             storage.transaction_sync(|s| {
                 let now = unix_now_ms()?;
                 let mut ctx = Transaction::alarm(s, now);
-                let (key, actor) = start(&mut ctx)?;
+                let (key, actor) = start(&mut ctx, None)?;
                 let view = Uuid::now_v7();
                 let apply = |ctx: &mut Transaction<'_>, revision, change| {
                     Update::execute(

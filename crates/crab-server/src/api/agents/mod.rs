@@ -579,6 +579,7 @@ async fn create(
         profile_digest: profile.digest()?,
         develop,
         execute: profile.execution.is_some(),
+        session_minutes: profile.execution.as_ref().and_then(|e| e.session_minutes),
         prompt: input.prompt,
         issue: input
             .issue

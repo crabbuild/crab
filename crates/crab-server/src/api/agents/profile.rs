@@ -36,6 +36,8 @@ pub(crate) fn validate(profiles: &[AgentProfile]) -> Result<()> {
             || !(1..=64).contains(&p.max_tool_calls)
             || p.execution.as_ref().is_some_and(|e| {
                 !paid.insert(p.repository)
+                    || e.session_minutes
+                        .is_some_and(|m| !crate::cells::agents::SESSION_MINUTES.contains(&m))
                     || ((e.browser_preview || e.command_seconds.is_some())
                         && e.sandbox_catalog.is_none())
                     || e.command_seconds
@@ -88,6 +90,13 @@ pub(super) fn available<'a>(
 }
 
 impl AgentProfile {
+    pub(super) fn session_minutes(&self) -> u16 {
+        self.execution
+            .as_ref()
+            .and_then(|e| e.session_minutes)
+            .unwrap_or(crate::cells::agents::QUEUE_MINUTES)
+    }
+
     pub(super) async fn ready(&self) -> bool {
         if let Some(exec) = &self.execution
             && !super::worker::installed(exec).await
@@ -172,7 +181,8 @@ impl AgentProfile {
                 tool_calls: self.max_tool_calls,
                 prompt_bytes: crate::cells::agents::PROMPT_BYTES,
                 page_bytes: 32768,
-                queued_seconds: 600,
+                queued_seconds: u32::from(crate::cells::agents::QUEUE_MINUTES) * 60,
+                session_minutes: self.session_minutes(),
                 command_seconds,
             },
         }

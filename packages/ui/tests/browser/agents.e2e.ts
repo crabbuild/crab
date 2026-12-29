@@ -65,6 +65,7 @@ function profiles(develop: boolean) {
         organization_actor_spend_microusd: develop ? 5000000 : null,
         tool_calls: 10,
         queued_seconds: 600,
+        session_minutes: 10,
         command_seconds: develop ? 90 : null,
         prompt_bytes: 16384,
         page_bytes: 32768,
@@ -225,6 +226,75 @@ test("prompt limits keep the draft editable and release only confirmed rejection
   await expect.poll(() => ids.length).toBe(3);
   expect(ids[1]).not.toBe(ids[0]);
   expect(ids[2]).toBe(ids[1]);
+});
+
+test("a seven-day conversation keeps the worker queue bounded and waits for explicit resume", async ({
+  page,
+}) => {
+  const { root, session, lifecycle } = await setup(page);
+  const available = profiles(false);
+  available[0].limits.session_minutes = 7 * 1440;
+  const expiry = Date.now() + 7 * 86_400_000;
+  const events: AgentEvent[] = [
+    { type: "user", seq: 1, request_id: session, text: "Inspect the build" },
+    { type: "interrupted", seq: 2, reason: "queue_timeout" },
+  ];
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "interrupted",
+    model_execution: true,
+    tool_calls: 0,
+    remaining_turns: 19,
+    title: "Inspect the build",
+    source: {
+      develop: false,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    revision: 2,
+    last_seq: 2,
+    usage: { input: 0, output: 0, microusd: 0 },
+    resumable: true,
+    updated_ms: Date.now(),
+    expires_ms: expiry,
+  };
+  const writes: string[] = [];
+  await page.route(
+    (url) => url.pathname.startsWith(root),
+    async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.slice(root.length);
+      if (req.method() !== "GET") {
+        writes.push(path);
+        return route.fulfill({
+          status: 409,
+          headers: { "x-crab-write-outcome": "rejected" },
+        });
+      }
+      if (path === "/capabilities")
+        return route.fulfill({ json: { profiles: available } });
+      if (path === "/sessions") return route.fulfill({ json: [detail] });
+      if (path === "/sessions/" + session)
+        return route.fulfill({ json: detail });
+      if (path.endsWith("/events"))
+        return route.fulfill({ json: { events, next: 2, last_seq: 2 } });
+      return route.fulfill({ status: 404 });
+    },
+  );
+  await page.goto("/team/project/agents");
+  await page.locator("summary").filter({ hasText: "Limits" }).click();
+  await expect(page.getByText(/7 days from creation/)).toBeVisible();
+  await expect(page.getByText(/up to 10 minutes for a worker/)).toBeVisible();
+  await page.goto("/team/project/agents/" + session);
+  await expect(page.getByRole("alert")).toContainText("stopped in the queue");
+  const resume = page.getByRole("button", { name: "Resume from checkpoint" });
+  await expect(resume).toBeEnabled();
+  expect(writes).toEqual([]);
+  await resume.click();
+  await expect.poll(() => writes).toEqual(["/sessions/" + session + "/resume"]);
 });
 
 test("a busy submission waits for explicit recovery and opens only its own receipt", async ({
@@ -2505,6 +2575,7 @@ async function recoverLiveEvents(
   );
   await page.goto("/team/project/agents/" + session);
   if (failure === "service interruption") {
+    const documentStart = await page.evaluate(() => performance.timeOrigin);
     for (const next of ["history", "stream", "restored"]) {
       await expect(page.getByRole("alert")).toContainText(
         stage === "history"
@@ -2523,6 +2594,9 @@ async function recoverLiveEvents(
       await page.getByRole("button", { name: "Reconnect" }).click();
     }
     await expect(page.getByText("Saved answer.")).toBeVisible();
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(
+      documentStart,
+    );
     expect(writes).toBe(0);
     return;
   }

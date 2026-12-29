@@ -102,6 +102,11 @@ try {
     ).toBeVisible();
     await page.locator('.file-source-code [data-column-number="3"]').click();
     await page.getByRole("link", { name: "Ask about line 3" }).click();
+    const limits = page.locator("summary").filter({ hasText: "Limits" });
+    await limits.click();
+    await expect(page.getByText(/90 minutes from creation/)).toBeVisible();
+    await expect(page.getByText(/up to 10 minutes for a worker/)).toBeVisible();
+    await limits.click();
     await expect(page.getByLabel("From line")).toHaveValue("3");
     await expect(page.getByLabel("Through line")).toHaveValue("3");
     const question = page.getByLabel("Question", { exact: true });
@@ -987,6 +992,10 @@ try {
       page.reload(),
     ]);
     const { last_seq, expires_ms } = await snapshot.json();
+    if (process.argv[3] === "file") {
+      expect(expires_ms - Date.now()).toBeGreaterThan(89 * 60_000);
+      expect(expires_ms - Date.now()).toBeLessThanOrEqual(90 * 60_000);
+    }
     const followUp = page.getByLabel("Follow-up", { exact: true });
     await followUp.fill("What is beside it?");
     if (process.argv[3] === "file") {

@@ -1,20 +1,26 @@
 # Crab Agent technical design and implementation plan
 
-**Proposal.** Build a coding agent into Crab Server and its repository UI.
-Use Pi for the model and tool loop, native Cellar Cells for durable sessions,
-and an isolated Linux sandbox for each active development attempt.
+**Opt-in pilot.** Crab Server and its repository UI use Pi for the model
+and tool loop, native Cellar Cells for durable sessions and an isolated
+Linux sandbox for development commands.
 Crab authorizes every effect. A developer reviews the exact changes before
 Crab creates a branch and opens a draft pull request.
 
-The baseline is Crab commit `00c46475` and Cellar `0.4.0`.
-[Phase 0 passed](#phase-0--qualify-the-pi-and-cellar-boundary) for the
-standalone probe. The Ask, text-editing and offline command pilots are under development.
-The implementation sequence distinguishes current limits from release gates. The [Actions runner plan](crab-actions-runner.md) records separate
-evidence for the infrastructure this design builds on.
+The [standalone probe](#phase-0--qualify-the-pi-and-cellar-boundary)
+passed against the original baseline of Crab `00c46475` and Cellar
+`0.4.0`. One synthetic Ask conversation used a live provider. The
+[Rust and React issue trial](#full-development-scenario) used a scripted
+provider and exercised browser review, publication and required checks.
+The [qualification matrix](../../../crates/crab-server/CELLAR.md#crab-agent-qualification-matrix)
+tracks the environment and limits of each result.
 
-Start with the [implementation sequence](#9-implementation-sequence) for the
-first changes and the [acceptance tests](#10-verification-and-production-acceptance)
-for the evidence each release needs.
+The remaining release priorities are to run a complete Crab change in the
+signed Linux sandbox, qualify Develop with an approved live provider,
+then verify recovery under load on independent hosts and rehearse a
+signed upgrade. See the [implementation sequence](#9-implementation-sequence)
+for evidence by phase and the [acceptance tests](#10-verification-and-production-acceptance)
+for the release criteria. The [Actions runner plan](crab-actions-runner.md)
+records separate evidence for the execution infrastructure.
 
 ## 1. Outcome and delivery scope
 
@@ -944,7 +950,7 @@ blocks resume. The [operator guide](../../../crates/crab-server/CELLAR.md#drain-
 covers retiring sessions before rollback to a peer that cannot read the
 new interruption reasons.
 
-This increment limits Ask to ten minutes, a 63 KiB active journal,
+Ask defaults to ten minutes with a 63 KiB active journal,
 one tool per decision and cumulative session budgets. The AgentSession
 alarm records a 30-second retry before notifying a bounded local listener.
 Claiming work replaces that retry with a 60-second lease. A check at
@@ -971,8 +977,10 @@ Long streams use bulk read admission to preserve the metadata reserve.
 The [Agents UI](../../../packages/ui/src/features/agents/index.tsx) uses
 generated browser types, an author-only list, deletion, issue selection and
 saved submission IDs for recovery. Repository administrators can revoke
-a known session by ID without gaining read access. Longer retention and
-live qualification on representative repositories remain open.
+a known session by ID without gaining read access. Operators can extend
+the [session lifetime](#phase-2--isolated-coding-and-test-execution).
+Retention under load and live qualification on representative repositories
+remain open.
 
 The [browser reader](../../../packages/ui/src/features/agents/conversation.ts)
 retains a consecutive event prefix in memory for the active route and
@@ -986,6 +994,15 @@ A rollback, denied read or damaged history clears the transcript. The session
 deadline also retires idle views and titles without polling. Open tabs in
 the same browser signal cancellation and deletion over BroadcastChannel.
 Each receiving tab obtains its own authorization from the server.
+
+**2026-12-29, manual recovery.** Two [Chromium cases](../../../packages/ui/tests/browser/agents.e2e.ts)
+timed out twice on a busy macOS ARM64 host. **Reconnect** reloaded the
+entire application and the trace showed an empty document while scripts
+loaded. It now resets just the Agent panel, clears local draft state and
+reads capabilities and conversation state again. Both cases passed on the
+rebuilt UI. Simulated failures in detail, history and streaming reads
+hid private text until recovery. The same document displayed the saved
+answer with zero writes. These tests used HTTP fixtures.
 
 Before the first turn arrives, the browser checks that the `starting`
 response names the session in the URL. It shows **Stop** and waits for
@@ -1231,7 +1248,23 @@ uses a separate signed catalog, a single dedicated slot and a new guest for
 each command. The [guest test](../../../crates/crab-server/tests/qualify_agent_guest.py)
 reproduces failure and reconstruction on runsc.
 
-The pilot caps the entire session at ten minutes. The operator can set
+The [execution profile](../../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation)
+sets `session_minutes` for both modes. Ten minutes is the default and
+minimum. The maximum is seven days. The [Repository](../../../crates/crab-server/src/cells/repository/agents.rs)
+limits delivery to ten minutes even for a longer session. The matching
+acknowledgement reads the retained start once in the same transaction
+before granting the remaining lifetime. Follow-ups, restarts and human
+review cannot move the deadline. The [journal](../../../crates/crab-server/src/cells/agents/journal.rs)
+charges a late worker claim or alarm against the attempt limit. Both
+preserve an unresolved debit. Failed job logs must remain available
+through the requested session deadline.
+
+A longer limit can hold all four repository slots for longer. It does
+not raise the byte, turn or spend ceilings. A completed or waiting
+session arms its expiry once. Extending the idle interval introduces
+no periodic model calls, guest allocations or direct object-store
+requests. Ordinary Cellar maintenance and storage retention still apply.
+The worker attempt stays capped at ten minutes. The operator can set
 [`command_seconds`](../../../crates/crab-server/docs/repository-apis.md#run-an-offline-command)
 from 1 to 480 on an approved sandbox profile. The default is 30. The
 gateway advertises the limit for Develop. The session owner derives the

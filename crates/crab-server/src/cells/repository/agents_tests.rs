@@ -17,6 +17,7 @@ pub(in crate::cells::repository) fn exercise(
         },
         owner_epoch: 1,
         request_id: Uuid::now_v7(),
+        session_minutes: None,
         login: [7; 32],
         issue: None,
         selection: None,
@@ -126,8 +127,32 @@ pub(in crate::cells::repository) fn exercise(
     next.request_id = Uuid::now_v7();
     next.develop = true;
     next.execute = true;
+    next.session_minutes = Some(90);
+    Admit::execute(ctx, next.clone())?;
+    let (pending, late) = due(ctx)?.unwrap();
+    ctx.wait(crate::cells::agents::QUEUE_MS);
+    acknowledge(ctx, pending.key, late)?;
+    assert!(due(ctx)?.is_none());
+    let abandoned = retire(ctx)?.unwrap();
+    assert_eq!(abandoned.key, pending.key);
+    Retired::execute(ctx, abandoned)?;
+    assert_eq!(deadline(ctx)?, None);
+
+    next.request_id = Uuid::now_v7();
     Admit::execute(ctx, next.clone())?;
     assert!(retire(ctx)?.is_none());
+    let (live, receipt) = due(ctx)?.unwrap();
+    acknowledge(ctx, live.key, receipt)?;
+    assert_eq!(deadline(ctx)?, Some(ctx.now_ms() + 90 * 60_000));
+    ctx.wait(90 * 60_000);
+    let expired = retire(ctx)?.unwrap();
+    assert_eq!(expired.key, live.key);
+    due(ctx)?;
+    Retired::execute(ctx, expired)?;
+    assert_eq!(deadline(ctx)?, None);
+
+    next.request_id = Uuid::now_v7();
+    Admit::execute(ctx, next.clone())?;
     let (old, retry) = due(ctx)?.unwrap();
     Owned::execute(ctx, 2)?;
     Owned::execute(ctx, 1)?;

@@ -113,6 +113,7 @@ pub(crate) enum Failure {
     UnconfirmedCharge,
     SettlementUnconfirmed,
     Worker,
+    QueueTimeout,
     AccessChanged,
     CommandUnknown,
 }
@@ -137,6 +138,8 @@ pub(crate) struct Journal {
     pub updated_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) previews: Vec<Uuid>,
+    #[serde(skip)]
+    queue_elapsed: bool,
     attempts: u8,
     pub(super) lease: Option<(Uuid, i64)>,
 }
@@ -179,6 +182,7 @@ impl Journal {
                 self.records.last(),
                 Some(Record::Interrupted(
                     Failure::Worker
+                        | Failure::QueueTimeout
                         | Failure::SourceUnavailable
                         | Failure::SettlementUnconfirmed
                         | Failure::CommandUnknown
@@ -260,6 +264,7 @@ impl Journal {
             updated_ms: turn.created_ms,
             approval: None,
             previews: Vec::new(),
+            queue_elapsed: false,
             attempts: 0,
             lease: None,
             records: vec![Record::Prompt {
@@ -267,8 +272,40 @@ impl Journal {
                 prompt: turn.ask.prompt,
             }],
         });
+        // A replacement's queue wait starts at lease expiry, not at the
+        // last message before a potentially long offline command.
+        let since = log.lease.map_or(log.updated_ms, |(_, end)| end);
+        log.queue_elapsed = since.saturating_add(QUEUE_MS) <= ctx.now_ms();
         log.lease = log.lease.filter(|(_, end)| *end > ctx.now_ms());
         Ok(log)
+    }
+
+    // Both a cold alarm and an already dispatched wake can arrive past the
+    // queue deadline. Neither may grant a new attempt without explicit resume.
+    pub(super) fn interrupt_overdue(&mut self, ctx: &Transaction<'_>) -> Result<bool> {
+        if !self.queue_elapsed {
+            return Ok(false);
+        }
+        let reason = if matches!(self.records.last(), Some(Record::Reserved { .. })) {
+            Failure::UnconfirmedCharge
+        } else {
+            self.attempts = self.attempts.saturating_add(1);
+            Failure::QueueTimeout
+        };
+        self.append(Record::Interrupted(reason))?;
+        self.updated_ms = ctx.now_ms();
+        self.save(ctx)?;
+        Ok(true)
+    }
+
+    fn save(&self, ctx: &Transaction<'_>) -> Result<()> {
+        self.schedule(ctx)?;
+        ctx.put_document(LOG, self)?;
+        ctx.query(
+            "UPDATE agent_session_identity SET app_revision=app_revision+1 WHERE singleton=1",
+            &[],
+        )?;
+        Ok(())
     }
 
     fn append(&mut self, record: Record) -> Result<()> {
@@ -554,6 +591,9 @@ impl Mutation for Update {
             }
             Change::Claim if current && log.status() == "queued" && !input.attempt.is_nil() => {
                 // A lost reply has no safe retry on this provider. Keep the full debit.
+                if log.interrupt_overdue(ctx)? {
+                    return Ok(MutationResult::Success(Some(log.revision())));
+                }
                 if matches!(log.records.last(), Some(Record::Reserved { .. })) {
                     log.append(Record::Interrupted(Failure::UnconfirmedCharge))?;
                 } else if log.attempts >= 3 {
@@ -610,12 +650,7 @@ impl Mutation for Update {
         if log.revision() != input.revision && input.revision > 0 {
             log.updated_ms = ctx.now_ms();
         }
-        log.schedule(ctx)?;
-        ctx.put_document(LOG, &log)?;
-        ctx.query(
-            "UPDATE agent_session_identity SET app_revision=app_revision+1 WHERE singleton=1",
-            &[],
-        )?;
+        log.save(ctx)?;
         Ok(MutationResult::Success(Some(log.revision())))
     }
 }

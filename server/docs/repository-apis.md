@@ -427,6 +427,15 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
    repository_spend_microusd = 50000
    ```
 
+   A longer conversation retains private history, any Develop source pin
+   and one of four repository slots until deletion or expiry. To allow
+   more time for review, set `session_minutes = 90` in the execution table.
+   The default is 10 minutes. Accepted values are whole minutes from 10
+   through 10,080 (seven days). This applies to both Ask and Develop.
+   Source preview alone always expires after ten minutes.
+   [Drain active sessions](../CELLAR.md#drain-the-agent-pilot) before
+   changing this setting. It changes the approved profile digest.
+
    For organization repositories only, add the following table after
    `[agent_profiles.execution]`. Replace the example UUID with the catalog
    organization ID. Choose cumulative limits in microdollars. Repeat the
@@ -474,9 +483,15 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
    Retry the exact same body after a lost reply. Verify the next assistant
    event and the cumulative usage. Stale turns and conflicting retries return 409.
 
-The pilot keeps the original ten-minute expiry for the entire conversation
-and accepts up to 20 turns. Open **Limits** to check the exact local expiry
-time. After a completed turn or while waiting for your answer, the UI shows
+The server fixes `expires_ms` at admission. It includes time spent waiting
+for clarification, testing and reviewing changes. Check **Limits** for
+the session lifetime before sending and the exact local expiry afterward.
+The profile returns `limits.session_minutes` and `limits.queued_seconds`.
+The latter stays at 600 even when the session lasts longer. A start without
+a timely delivery acknowledgement expires after ten minutes. A delivered
+turn that outwaits the worker queue can stop earlier than the session.
+
+Each conversation accepts up to 20 turns. After a completed turn or while waiting for your answer, the UI shows
 the unused turn, input, output, tool and spend allowances for this conversation.
 A shared budget may still prevent a new request.
 
@@ -508,6 +523,7 @@ upper bound. A budget refusal can follow it without any model request.
 
 | Interruption | What Crab knows | Recovery |
 | --- | --- | --- |
+| `queue_timeout` | The worker queue deadline elapsed. This wait consumed an attempt without a new model call. | Choose **Resume from checkpoint** if available. Expiry stays fixed. |
 | `reservation_unconfirmed` | The budget hold could not be confirmed before dispatch. This step sent no model request. | No resume. Check the [debit](../CELLAR.md#drain-the-agent-pilot) and any shared hold. |
 | `unconfirmed_charge` | The provider may have processed the request. Crab has no saved decision. | No resume. Keep the maximum separate from recorded usage. Check provider records before starting another session. |
 | `settlement_unconfirmed` | The decision and its usage are saved. One or both budget updates could lack confirmation. | When `resumable` is true, resume to settle that decision again using its original identity. The provider does not receive the same request twice. |

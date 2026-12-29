@@ -5,10 +5,10 @@
 export type AgentUsage = { input: number, output: number, microusd: number, };
 
 // prettier-ignore
-export type AgentFailure = "budget" | "context_limit" | "source_unavailable" | "payload_unavailable" | "reservation_unconfirmed" | "unconfirmed_charge" | "settlement_unconfirmed" | "worker" | "access_changed" | "command_unknown";
+export type AgentFailure = "budget" | "context_limit" | "source_unavailable" | "payload_unavailable" | "reservation_unconfirmed" | "unconfirmed_charge" | "settlement_unconfirmed" | "worker" | "queue_timeout" | "access_changed" | "command_unknown";
 
 // prettier-ignore
-export type AgentLimits = { input_tokens: number, output_tokens: number, spend_microusd: number, organization_spend_microusd: number | null, organization_actor_spend_microusd: number | null, tool_calls: number, prompt_bytes: number, page_bytes: number, queued_seconds: number, command_seconds: number | null, };
+export type AgentLimits = { input_tokens: number, output_tokens: number, spend_microusd: number, organization_spend_microusd: number | null, organization_actor_spend_microusd: number | null, tool_calls: number, prompt_bytes: number, page_bytes: number, queued_seconds: number, session_minutes: number, command_seconds: number | null, };
 
 // prettier-ignore
 export type AgentProfileView = { id: string, model: string, destination: string, retention: string, tools: Array<string>, model_execution: boolean, limits: AgentLimits, };

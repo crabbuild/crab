@@ -21,6 +21,7 @@ fn ask(repository: Uuid) -> Ask {
         },
         owner_epoch: 1,
         request_id: Uuid::now_v7(),
+        session_minutes: None,
         login: [7; 32],
         issue: None,
         selection: None,
@@ -407,7 +408,8 @@ async fn clarification_survives_restart_without_renewing_expiry_or_consuming_fai
         created_ms: unix_now_ms().unwrap(),
     };
     turn.ask.execute = true;
-    let deadline = turn.deadline();
+    turn.ask.session_minutes = Some(7 * 24 * 60);
+    let deadline = turn.created_ms + 7 * 86_400_000;
     let actor = turn.ask.actor.clone();
     let node = runtime::test_node(local.path(), addr).await;
     node.client

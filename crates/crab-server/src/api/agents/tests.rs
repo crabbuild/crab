@@ -123,16 +123,40 @@ fn profiles_reject_unknown_providers_unbounded_cost_and_duplicates() {
     assert!(validate(&[changed]).is_err());
 }
 
-#[test]
-fn only_approved_sandboxes_have_a_bounded_command_timeout() {
-    let (_file, mut p) = profile();
-    p.execution = Some(serde_json::from_value(json!({
+fn execution_config() -> crate::AgentExecution {
+    serde_json::from_value(json!({
         "node":std::env::current_exe().unwrap(),
         "worker_directory":std::env::current_dir().unwrap(),
         "rate_version":"test", "input_microusd_per_million":100,"output_microusd_per_million":100,
         "actor_spend_microusd":1000,"repository_spend_microusd":5000,
         "review_edits":true
-    })).unwrap());
+    }))
+    .unwrap()
+}
+
+#[test]
+fn execution_profile_pins_session_lifetime_independently_of_queue_time() {
+    let (_file, mut p) = profile();
+    assert_eq!(p.capabilities().limits.session_minutes, 10);
+    p.execution = Some(execution_config());
+    let default = p.digest().unwrap();
+    for minutes in [0, 9, 10, 60, 10080, 10081] {
+        p.execution.as_mut().unwrap().session_minutes = Some(minutes);
+        assert_eq!(
+            validate(std::slice::from_ref(&p)).is_ok(),
+            (10..=10080).contains(&minutes)
+        );
+        assert_ne!(p.digest().unwrap(), default);
+        let limits = p.capabilities().limits;
+        assert_eq!(limits.session_minutes, minutes);
+        assert_eq!(limits.queued_seconds, 600);
+    }
+}
+
+#[test]
+fn only_approved_sandboxes_have_a_bounded_command_timeout() {
+    let (_file, mut p) = profile();
+    p.execution = Some(execution_config());
     assert_eq!(p.capabilities().limits.command_seconds, None);
     p.execution.as_mut().unwrap().command_seconds = Some(60);
     assert!(validate(std::slice::from_ref(&p)).is_err());
@@ -851,6 +875,7 @@ fn execution(port: u16) -> crate::AgentExecution {
         browser_preview: false,
         review_context: false,
         sandbox_catalog: None,
+        session_minutes: None,
         command_seconds: None,
         organization_budget: None,
         fixture_port: Some(port),
@@ -1796,6 +1821,7 @@ async fn pi_embedded_browser_continues_at_the_saved_commit() {
     p.execution = Some(execution(listener.local_addr().unwrap().port()));
     let (tx, mut rx) = tokio::sync::mpsc::channel(10);
     let task = tokio::spawn(async move { axum::serve(listener, provider(tx)).await.unwrap() });
+    p.execution.as_mut().unwrap().session_minutes = Some(90);
     let h = harness(p).await;
     let input = request(&h).await;
     let passed = browser(&h, "file").await;
@@ -2280,6 +2306,7 @@ async fn develop_fixture(
     exec.review_edits = true;
     exec.review_context = true;
     exec.sandbox_catalog = commands.then(|| "a".repeat(64));
+    exec.session_minutes = commands.then_some(30);
     exec.command_seconds = commands.then_some(90);
     exec.browser_preview = commands;
     p.execution = Some(exec);
@@ -2674,7 +2701,7 @@ async fn pi_continues_on_second_ingress_after_cellar_owner_handoff() {
             let detail = h.json(&path, &alice).await;
             let revision = detail["revision"].as_u64().unwrap() as usize;
 
-            let origin = replace_owner(&mut h, peers[0].origin.clone(), owner).await;
+            replace_owner(&mut h, peers[0].origin.clone(), owner).await;
             assert_eq!(h.json(&path, &alice).await, detail);
             assert!(stream(&h, &alice, &path, revision).await.is_empty());
             let repo = h.server.repositories.values()[0].id;
@@ -2683,7 +2710,7 @@ async fn pi_continues_on_second_ingress_after_cellar_owner_handoff() {
             let response = h
                 .http
                 .post(format!("{}{path}/turns", h.origin))
-                .header("origin", origin)
+                .header("origin", &h.origin)
                 .header("cookie", &alice)
                 .header("x-crab-repository-id", repo.to_string())
                 .header("x-csrf-token", csrf.as_str().unwrap())
@@ -2713,17 +2740,9 @@ async fn replace_owner(
     h: &mut Harness,
     ingress: String,
     owner: &mut Option<crate::server::peer_e2e_tests::Host>,
-) -> String {
-    // Both listeners use the same public origin behind the load balancer.
-    let origin = std::mem::replace(&mut h.origin, ingress);
-    let mut headers = reqwest::header::HeaderMap::new();
-    let public = url::Url::parse(&origin).unwrap();
-    headers.insert(reqwest::header::HOST, public.authority().parse().unwrap());
-    h.http = reqwest::Client::builder()
-        .no_proxy()
-        .default_headers(headers)
-        .build()
-        .unwrap();
+) {
+    // The peers share accounts but each listener validates its own public origin.
+    h.origin = ingress;
     // The bootstrap owner serves HTTP via the harness, outside peer dispatch.
     // Drain it before asking the new ingress to resolve the repository owner.
     h.server.cancellation.cancel();
@@ -2734,7 +2753,6 @@ async fn replace_owner(
         .unwrap()
         .stop(cellule::sdk::ShutdownMode::Handoff)
         .await;
-    origin
 }
 
 #[cfg(unix)]
@@ -3062,6 +3080,9 @@ async fn offline_command(build: bool) {
     let path = submit(&h, &alice, input.clone()).await;
     let events = stream(&h, &alice, &path, 0).await;
     assert!(events.contains("No confirmed result."), "{events}");
+    let session = h.json(&path, &alice).await;
+    let remaining = session["expires_ms"].as_i64().unwrap() - crate::cells::unix_now_ms().unwrap();
+    assert!((29 * 60_000..=30 * 60_000).contains(&remaining));
     let saved = h.json(&format!("{path}/events?after=0"), &alice).await;
     let events = saved["events"].as_array().unwrap();
     assert!(
@@ -3534,6 +3555,7 @@ async fn signed_session(trial: Trial) {
     let mut exec = execution(listener.local_addr().unwrap().port());
     exec.review_edits = true;
     exec.browser_preview = trial == Trial::Browser;
+    exec.session_minutes = (trial == Trial::Build).then_some(30);
     exec.command_seconds = match trial {
         Trial::Repair => Some(90),
         Trial::Build => Some(480),

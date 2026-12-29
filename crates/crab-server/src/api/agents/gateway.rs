@@ -314,6 +314,7 @@ mod tests {
             browser_preview: false,
             review_context: false,
             sandbox_catalog: None,
+            session_minutes: None,
             command_seconds: None,
             organization_budget: None,
             fixture_port: None,

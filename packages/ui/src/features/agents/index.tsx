@@ -63,6 +63,14 @@ function usd(microusd: number) {
   return "$" + (microusd / 1e6).toFixed(6);
 }
 
+function sessionDuration(minutes: number) {
+  if (minutes % 1440 === 0)
+    return minutes === 1440 ? "1 day" : `${minutes / 1440} days`;
+  if (minutes % 60 === 0)
+    return minutes === 60 ? "1 hour" : `${minutes / 60} hours`;
+  return `${minutes} minutes`;
+}
+
 function promptError(prompt: string, limit: number) {
   const encoder = new TextEncoder();
   if (prompt.length > limit || encoder.encode(prompt).length > limit)
@@ -130,7 +138,20 @@ function AnswerForm({
   );
 }
 
-export default function Agents({
+export default function Agents(props: Props) {
+  const [attempt, setAttempt] = useState(0);
+  // Retire every private read and local draft together on manual recovery.
+  // A fresh panel checks the profile and access again without reloading Crab.
+  return (
+    <AgentPanel
+      key={attempt}
+      {...props}
+      onReconnect={() => setAttempt((n) => n + 1)}
+    />
+  );
+}
+
+function AgentPanel({
   theme,
   codeThemes,
   repo,
@@ -139,7 +160,8 @@ export default function Agents({
   refs,
   id,
   selection,
-}: Props) {
+  onReconnect,
+}: Props & { onReconnect: () => void }) {
   const root = repoHref(repo, { view: "agents" });
   const path = "agents/sessions" + (id ? "/" + id : "");
   const capture = useRequestLifetime({ scope: repo.id, route: true });
@@ -598,7 +620,7 @@ export default function Agents({
     return (
       <div role="alert" className="notice">
         <p>{error || caps.error || list.error || denied}</p>
-        <Button variant="outline" onClick={() => window.location.reload()}>
+        <Button variant="outline" onClick={onReconnect}>
           Reconnect
         </Button>
         <Link href={root}>All conversations</Link>
@@ -1249,9 +1271,16 @@ export default function Agents({
                       Expires {expiry.toLocaleString()}
                     </time>
                   ) : (
-                    <>{limits.queued_seconds / 60} minutes from creation</>
+                    <>{sessionDuration(limits.session_minutes)} from creation</>
                   )}
                 </p>
+                {limits.session_minutes * 60 > limits.queued_seconds && (
+                  <p>
+                    A queued turn waits up to {limits.queued_seconds / 60}{" "}
+                    minutes for a worker. Waiting and review count toward
+                    expiry.
+                  </p>
+                )}
                 {develop && limits.command_seconds != null && (
                   <p>
                     Each offline command can run for up to{" "}

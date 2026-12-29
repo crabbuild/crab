@@ -29,7 +29,9 @@ pub(crate) use journal::*;
 pub(super) const CLASS: &str = "AgentSession";
 pub(super) const NAMESPACE: &str = "AGENT_SESSIONS";
 const STATE: &str = "agents/v1/session";
-pub(crate) const QUEUE_MS: i64 = 10 * 60 * 1000;
+pub(crate) const QUEUE_MINUTES: u16 = 10;
+pub(crate) const QUEUE_MS: i64 = QUEUE_MINUTES as i64 * 60_000;
+pub(crate) const SESSION_MINUTES: std::ops::RangeInclusive<u16> = QUEUE_MINUTES..=7 * 24 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +214,8 @@ pub(crate) struct Ask {
     pub profile_digest: String,
     pub execute: bool,
     pub develop: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_minutes: Option<u16>,
     pub prompt: String,
 }
 
@@ -227,6 +231,7 @@ impl Ask {
     pub(crate) fn validate(&self) -> Result<()> {
         self.actor.validate()?;
         if (self.develop && !self.execute) || self.repository.is_nil()
+            || self.session_minutes.is_some_and(|m| !self.execute || !SESSION_MINUTES.contains(&m))
             || self.request_id.is_nil()
             || self.selection.as_ref().is_some_and(|selection| {
                 !self.execute || !selection.valid()
@@ -255,8 +260,13 @@ pub(super) struct FirstTurn {
 }
 
 impl FirstTurn {
-    pub(super) fn deadline(&self) -> i64 {
+    pub(super) fn queue_deadline(&self) -> i64 {
         self.created_ms.saturating_add(QUEUE_MS)
+    }
+
+    pub(super) fn deadline(&self) -> i64 {
+        let minutes = self.ask.session_minutes.unwrap_or(QUEUE_MINUTES);
+        self.created_ms.saturating_add(i64::from(minutes) * 60_000)
     }
 }
 
@@ -345,7 +355,7 @@ impl Mutation for Start {
                 return Err(Error::RequestConflict);
             }
         } else {
-            if input.deadline() <= ctx.now_ms() {
+            if input.queue_deadline() <= ctx.now_ms() {
                 return Err(Error::Expired);
             }
             let wake = if input.ask.execute {
@@ -382,8 +392,11 @@ pub(super) fn alarm(ctx: &Transaction<'_>) -> Result<Option<Wake>> {
     };
     if turn.deadline() > ctx.now_ms() {
         if turn.ask.execute {
-            let log = Journal::load(ctx, turn.key, &turn.ask.actor, turn.ask.owner_epoch)?;
+            let mut log = Journal::load(ctx, turn.key, &turn.ask.actor, turn.ask.owner_epoch)?;
             if log.status() == "queued" {
+                if log.interrupt_overdue(ctx)? {
+                    return Ok(None);
+                }
                 // Reserve the next wake before handing off. Overload or an owner
                 // restart can lose a local notification but never the turn.
                 ctx.set_alarm(Some(

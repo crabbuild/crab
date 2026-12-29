@@ -69,8 +69,9 @@ it requests, up to a minute. **Reconnect** loads the saved history
 again. Neither action resends a prompt or an answer.
 
 If status or history is temporarily unavailable, choose **Reconnect**
-when service resumes. Crab hides the private content until it can verify
-the conversation again. If access stays unavailable after an upgrade,
+when service resumes. Crab resets the Agent panel, clears unsent drafts
+and checks access again before showing private history. The repository
+page stays open. If access stays unavailable after an upgrade,
 ask an operator whether the agent profile changed. Even with the same
 profile name, Crab cannot continue a turn with different tools.
 
@@ -126,8 +127,13 @@ submission first. Then reopen the issue to start a conversation with
 its current text. An edit after approval leaves **Check publication**
 available for the original proposal.
 
-The pilot ends ten minutes after creation, including time spent waiting
-for an answer. At expiry the tab hides the conversation, private changes
+Open **Limits** to see how long the conversation lasts. The default is
+ten minutes. After submission the tab shows the exact expiry in local
+time. Waiting for you, reviewing changes and resuming all use the same
+deadline. If a turn times out in the worker queue, choose **Resume from
+checkpoint** when available. This uses the remaining budget.
+
+At expiry the tab hides the conversation, private changes
 and title. Stopping or deleting a session prompts other open tabs in the
 same browser to recheck access. Other browsers learn about revocation on
 their next authorized read.

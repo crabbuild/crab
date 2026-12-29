@@ -79,6 +79,9 @@ pub struct AgentExecution {
     pub browser_preview: bool,
     /// SHA-256 of the approved offline catalog. Allows command output in model requests.
     pub sandbox_catalog: Option<String>,
+    /// Lifetime from admission, including human review. Defaults to ten minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_minutes: Option<u16>,
     /// Wall time per offline command. Requires an approved sandbox catalog.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_seconds: Option<u16>,

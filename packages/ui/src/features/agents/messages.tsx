@@ -129,6 +129,8 @@ const failures = {
   unconfirmed_charge:
     "Provider usage could not be confirmed. The full request may count toward your budget. No automatic retry was made.",
   worker: "The agent stopped unexpectedly.",
+  queue_timeout:
+    "The turn waited too long for a worker. It stopped in the queue.",
   payload_unavailable:
     "Crab could not save or verify the private history. Check storage before resuming.",
   command_unknown:

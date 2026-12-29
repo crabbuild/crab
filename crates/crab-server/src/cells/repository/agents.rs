@@ -567,7 +567,8 @@ impl Mutation for Admit {
             publication: None,
             decision: 0,
             held: 0,
-            deadline: turn.deadline(),
+            // A long review window must not keep an undelivered prompt retrying.
+            deadline: turn.queue_deadline(),
             delivery: Some(Delivery {
                 at: ctx.now_ms(),
                 generation: 0,
@@ -867,8 +868,11 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(FirstTurn, 
     let work = if entry.deadline <= ctx.now_ms() {
         // Never drop the submission digest. A delayed duplicate must not
         // reserve another slot after the temporary input has expired.
-        ctx.delete_document(&outbox(id))?;
-        queue.entries.remove(i);
+        if entry.delivery.is_some() {
+            queue.revoke(ctx, i)?;
+        } else {
+            queue.entries.remove(i);
+        }
         None
     } else {
         let turn = ctx
@@ -876,7 +880,7 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<(FirstTurn, 
             .ok_or(Error::Invalid("missing AgentSession start"))?;
         if turn.key.session != id
             || turn.ask.owner_epoch != queue.epoch
-            || turn.deadline() != entry.deadline
+            || turn.queue_deadline() != entry.deadline
         {
             return Err(Error::Invalid("AgentSession outbox mismatch"));
         }
@@ -909,8 +913,18 @@ pub(in crate::cells) fn acknowledge(
     else {
         return Ok(());
     };
-    // Delivery frees the temporary input. The queued turn still holds a
-    // slot through its original deadline, even when an acknowledgement was lost.
+    // Only a timely acknowledgement promotes the slot to the session deadline.
+    // A delayed reply cannot grant access again after the delivery window.
+    if entry.deadline <= ctx.now_ms() {
+        return Ok(());
+    }
+    let turn = ctx
+        .document::<FirstTurn>(&outbox(key.session))?
+        .ok_or(Error::Invalid("missing AgentSession start"))?;
+    if turn.key != key || turn.queue_deadline() != entry.deadline {
+        return Err(Error::Invalid("AgentSession outbox mismatch"));
+    }
+    entry.deadline = turn.deadline();
     entry.delivery = None;
     ctx.delete_document(&outbox(key.session))?;
     ctx.put_document(LEDGER, &queue)?;

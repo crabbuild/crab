@@ -81,7 +81,7 @@ pub(super) async fn preview(
                 .feedback(
                     &source,
                     selection,
-                    now.saturating_add(cells::agents::QUEUE_MS),
+                    now.saturating_add(i64::from(profile.session_minutes()) * 60_000),
                 )
                 .await?
         }
