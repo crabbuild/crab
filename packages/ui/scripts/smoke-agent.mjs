@@ -172,12 +172,27 @@ try {
       if (request.method() === "POST" && request.url().includes("/agents/"))
         writes.push(request);
     });
+    const session = page.waitForResponse((r) =>
+      /\/agents\/sessions\/[a-f0-9-]+$/.test(new URL(r.url()).pathname),
+    );
     const reply = page.waitForResponse((r) =>
       new URL(r.url()).pathname.endsWith("/changes"),
     );
     await page.getByRole("link", { name: /Find the needle/ }).click();
     const review = await (await reply).json();
     const previous = page.url();
+    const { source } = await (await session).json();
+    if (process.argv[3] === "moved")
+      expect(source.commit).not.toBe(review.current_head);
+    const saved = page.getByRole("region", { name: "Attached file" });
+    await saved.getByText("Saved attachment · Full file").press("Enter");
+    await expect(saved.locator("code")).toHaveText("Original guidance.");
+    await expect(
+      saved.getByRole("link", { name: "guide.md:1–1" }),
+    ).toHaveAttribute(
+      "href",
+      "/team/private/blob/" + source.commit + "/guide.md#L1-L1",
+    );
     const panel = page.getByRole("region", { name: "Review changes" });
     await expect(panel.getByRole("alert")).toContainText(
       process.argv[3] === "occupied"
@@ -190,6 +205,7 @@ try {
       .click();
     const prompt = page.getByLabel("Development request", { exact: true });
     await expect(prompt).toHaveValue("");
+    await expect(saved).toHaveCount(0);
     await expect(
       page.getByRole("link", { name: "Commit " + review.current_head }),
     ).toBeVisible();
@@ -638,6 +654,17 @@ try {
       page.on("response", captureReview);
     }
     await page.reload();
+    if (guidance) {
+      const saved = page.getByRole("region", { name: "Attached file" });
+      await expect(
+        saved.getByRole("link", { name: "AGENTS.md:2–2" }),
+      ).toHaveAttribute("href", /\/blob\/[a-f0-9]{40}\/AGENTS.md#L2-L2$/);
+      await saved.getByText("Saved attachment · Excerpt").press("Enter");
+      await expect(saved.locator("code")).toHaveText(
+        "Cover the change in test.md.",
+      );
+      await expect(saved).not.toContainText("Outside the selection");
+    }
     if (ask) {
       const develop = page.url();
       expect(develop).not.toBe(ask);
@@ -963,6 +990,9 @@ try {
     const followUp = page.getByLabel("Follow-up", { exact: true });
     await followUp.fill("What is beside it?");
     if (process.argv[3] === "file") {
+      const saved = page.getByRole("region", { name: "Attached file" });
+      await saved.getByText("Saved attachment · Excerpt").press("Enter");
+      await expect(saved.locator("code")).toHaveText("last");
       // Simulate a client that missed the encoded limit. The real server
       // rejection must unlock the same draft without consuming a turn.
       await page.route(
@@ -1036,6 +1066,9 @@ try {
       await copy.clock.fastForward(expires_ms - Date.now() + 2000);
       await expect(copy.getByRole("alert")).toContainText("expired");
       await expect(answer).toHaveCount(0);
+      await expect(
+        copy.getByRole("region", { name: "Attached file" }),
+      ).toHaveCount(0);
     } finally {
       await reader.close();
     }

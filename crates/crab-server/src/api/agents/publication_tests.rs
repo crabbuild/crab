@@ -80,16 +80,19 @@ async fn pi_restarts_stale_reviews_without_reusing_approval_or_overwriting_a_bra
         let mut input = request(&h).await;
         let source = "refs/heads/release/next";
         let asset = b"first\nneedle and thread\nlast\n";
-        let head = publish_branch(&repo, source, git::history_with_blob(asset)).await;
+        let history = git::history_with_entries(&[
+            ("asset", 0o100644, asset),
+            ("guide.md", 0o100644, b"Original guidance.\n"),
+        ]);
+        let head = publish_branch(&repo, source, history).await;
+        input["selection"] = json!({"kind":"file","path":"guide.md","start":1,"end":1});
         input["mode"] = json!("develop");
         input["branch"] = json!(source);
         input["expected_head"] = json!(head);
         let path = submit(&h, &alice, input).await;
-        assert!(
-            stream(&h, &alice, &path, 0)
-                .await
-                .contains("Ready for review.")
-        );
+        let events = stream(&h, &alice, &path, 0).await;
+        assert!(events.contains("Ready for review."));
+        assert!(events.contains("file_context") && events.contains("Original guidance."));
         let changes = format!("{path}/changes");
         let review = h.json(&changes, &alice).await;
         assert_eq!(review["branch_exists"], false);
@@ -97,7 +100,7 @@ async fn pi_restarts_stale_reviews_without_reusing_approval_or_overwriting_a_bra
         let changed = if occupied { target.as_str() } else { source };
         let history = git::history_with_entries(&[
             ("asset", 0o100644, asset),
-            ("another", 0o100644, b"unrelated change\n"),
+            ("guide.md", 0o100644, b"Replacement guidance.\n"),
         ]);
         let current = publish_branch(&repo, changed, history).await;
         let approval = json!({"request_id":Uuid::now_v7(),"revision":review["revision"],"digest":review["digest"]});

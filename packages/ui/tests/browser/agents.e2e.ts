@@ -1742,6 +1742,58 @@ test("workspace file pages keep long names readable and inert on phones", async 
   expect(external).toEqual([]);
 });
 
+test("selected file history uses saved text without fetching source and clears on revocation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 740 });
+  const label = "src/" + "x".repeat(210) + ":2–3";
+  const url = "/team/project/blob/" + "a".repeat(40) + "/asset#L2-L3";
+  const text =
+    "\uFEFF<img src='https://image.invalid/excerpt'>\n" + "z".repeat(3900);
+  const fixture = await previewSession(page, false, [
+    {
+      type: "file_context",
+      seq: 2,
+      source: { label, url },
+      text,
+      truncated: true,
+    },
+  ]);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const saved = history.getByRole("region", { name: "Attached file" });
+  await expect(saved.getByRole("link", { name: label })).toHaveAttribute(
+    "href",
+    url,
+  );
+  await expect(saved.locator("code")).toBeHidden();
+  const reads = fixture.reads();
+  const requests: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/api/repos/")) requests.push(r.url());
+  });
+  await saved.getByText("Saved attachment · Excerpt").press("Enter");
+  await expect(saved.locator("code")).toBeVisible();
+  expect(await saved.locator("code").textContent()).toBe(text);
+  await saved.getByText("Show escaped text").press("Enter");
+  expect(await saved.locator("pre").last().textContent()).toBe(
+    JSON.stringify(text),
+  );
+  await expect(saved.locator("img")).toHaveCount(0);
+  expect(await history.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  expect(fixture.external).toEqual([]);
+  expect(fixture.reads()).toBe(reads);
+  expect(requests).toEqual([]);
+  fixture.revoke();
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(page.getByRole("alert")).toContainText("access was revoked");
+  await expect(saved).toHaveCount(0);
+  await expect(page.getByText(/image\.invalid\/excerpt/)).toHaveCount(0);
+});
+
 test("saved workspace reads show the exact bytes, distinguish absent files and clear on revocation", async ({
   page,
 }) => {

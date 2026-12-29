@@ -375,6 +375,45 @@ async fn oversized_prompts_reject_before_admission_or_continuation() {
     h.close().await;
 }
 
+#[test]
+fn only_selected_file_text_replays_with_its_pinned_citation() {
+    use crate::cells::agents::Record;
+    let path = "\\".repeat(1024);
+    let url = format!(
+        "/team/private/blob/{}/{}#L1-L1",
+        "a".repeat(40),
+        "%5C".repeat(1024)
+    );
+    let source = json!({"url":url,"label":format!("{path}:1–1")});
+    for text in [String::new(), "\u{1}".repeat(4096)] {
+        let result = json!({"item":{"path":path,"start":1,"end":1,"url":url,"text":text},
+            "truncated":true,"private":"never expose the raw page"})
+        .to_string();
+        let attachment = Record::Attachment {
+            result: result.clone(),
+        };
+        let event = views::AgentEvent::project(2, &attachment).unwrap();
+        assert_eq!(
+            json!(event),
+            json!({"type":"file_context","seq":2,"source":source,"text":text,"truncated":true})
+        );
+        // Even control characters escaped to six bytes must fit a replay page.
+        assert!(serde_json::to_vec(&event).unwrap().len() < 32 * 1024 - 256);
+        let read = Record::Observation {
+            id: "read".into(),
+            result,
+            files: None,
+            listing_after: None,
+            workspace_snapshot: None,
+        };
+        let event = views::AgentEvent::project(5, &read).unwrap();
+        assert_eq!(
+            json!(event),
+            json!({"type":"tool_result","seq":5,"sources":[source],"omitted":null,"truncated":true})
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_tools_replay_and_refuse_changed_sources() {
     let (key, p) = profile();

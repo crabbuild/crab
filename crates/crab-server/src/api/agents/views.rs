@@ -151,6 +151,12 @@ pub(crate) enum AgentEvent {
         seq: usize,
         text: String,
     },
+    FileContext {
+        seq: usize,
+        source: AgentCitation,
+        text: String,
+        truncated: bool,
+    },
     ToolCall {
         seq: usize,
         tool: String,
@@ -336,24 +342,37 @@ impl AgentEvent {
                         imported,
                     });
                 }
-                let items = page["items"]
+                let citation = |item: &serde_json::Value| {
+                    let url = item["url"].as_str()?.to_owned();
+                    let label = if let Some(label) = item["label"].as_str() {
+                        label.to_owned()
+                    } else if let Some(path) = item["path"].as_str() {
+                        format!("{path}:{}–{}", item["start"], item["end"])
+                    } else {
+                        format!("Issue #{}", item["number"])
+                    };
+                    Some(AgentCitation { label, url })
+                };
+                // read_file and an explicit attachment share the same page shape.
+                // Only replay text the author selected, never ordinary tool reads.
+                if matches!(record, Record::Attachment { .. })
+                    && let Some(item) = page.get("item")
+                    && let Some(source) = citation(item)
+                {
+                    return Ok(Self::FileContext {
+                        seq,
+                        source,
+                        text: serde_json::from_value(item["text"].clone())?,
+                        truncated: page["truncated"] == true,
+                    });
+                }
+                let sources = page["items"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .chain(page.get("item"))
-                    .chain(std::iter::once(&page));
-                let sources = items
-                    .filter_map(|item| {
-                        let url = item["url"].as_str()?.to_owned();
-                        let label = if let Some(label) = item["label"].as_str() {
-                            label.to_owned()
-                        } else if let Some(path) = item["path"].as_str() {
-                            format!("{path}:{}–{}", item["start"], item["end"])
-                        } else {
-                            format!("Issue #{}", item["number"])
-                        };
-                        Some(AgentCitation { label, url })
-                    })
+                    .chain(std::iter::once(&page))
+                    .filter_map(citation)
                     .take(6)
                     .collect();
                 Self::ToolResult {

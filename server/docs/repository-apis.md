@@ -632,6 +632,13 @@ text into the request. Crab attaches up to 4 KiB and reports truncation.
 Crab supplies guidance as untrusted data. It cannot change tool permissions.
 The agent can still request other authorized reads at the same commit.
 
+In JSON and live events, `file_context` contains the saved `text`,
+`truncated` flag and a `source` citation with `label` and `url`.
+It uses the original event sequence. The excerpt reflects the line
+endings and byte limit of the model input. Replaying it reads the private
+journal even if the branch moves. A later `read_file` uses `tool_result`
+and shows only the citation. Both require current access to the session.
+
 **Additional disclosure.** Set `review_context = true` only for a disposable
 repository approved for sharing PR comparisons, reviews and job logs.
 The default is false. Paths, comments and output can contain sensitive data.

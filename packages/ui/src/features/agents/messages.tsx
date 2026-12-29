@@ -9,7 +9,7 @@ import {
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import type { RootContent } from "mdast";
-import type { AgentEvent } from "@/lib/contracts";
+import type { AgentCitation, AgentEvent } from "@/lib/contracts";
 import { Link } from "@/components/navigation/link";
 import { FileText, Search, CheckCircle2, LoaderCircle } from "lucide-react";
 import { CommandResult, commandFailed } from "./commands";
@@ -136,6 +136,42 @@ const failures = {
   access_changed: "Authorization changed during this turn.",
 };
 
+function Citation({ url, label }: AgentCitation) {
+  if (!url.startsWith("/") || url.startsWith("//") || url.includes("\\"))
+    return null;
+  return (
+    <Link
+      href={url}
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border px-2 py-1 text-xs hover:underline"
+    >
+      <FileText className="shrink-0" size={14} />
+      <bdi className="min-w-0 [overflow-wrap:anywhere]">{label}</bdi>
+    </Link>
+  );
+}
+
+function SavedText({ text }: { text: string }) {
+  return (
+    <>
+      {text.length > 0 && (
+        <pre
+          tabIndex={0}
+          dir="ltr"
+          className="max-h-64 overflow-auto rounded border bg-background p-2"
+        >
+          <code>{text}</code>
+        </pre>
+      )}
+      <details>
+        <summary className="cursor-pointer">Show escaped text</summary>
+        <pre tabIndex={0} dir="ltr" className="mt-1 overflow-x-auto">
+          {JSON.stringify(text)}
+        </pre>
+      </details>
+    </>
+  );
+}
+
 function Message({
   event,
   latest,
@@ -161,6 +197,22 @@ function Message({
           </span>
           {event.text}
         </div>
+      );
+    case "file_context":
+      return (
+        <section
+          aria-label="Attached file"
+          className="min-w-0 space-y-2 rounded-lg border p-3 text-xs"
+        >
+          <Citation {...event.source} />
+          <details className="space-y-2">
+            <summary className="cursor-pointer font-medium">
+              Saved attachment · {event.truncated ? "Excerpt" : "Full file"}
+              {event.text === "" && " · Blank line"}
+            </summary>
+            <SavedText text={event.text} />
+          </details>
+        </section>
       );
     case "answer_context":
       return (
@@ -250,20 +302,7 @@ function Message({
             <p className="text-muted-foreground [overflow-wrap:anywhere]">
               Workspace version <code>{event.version}</code>
             </p>
-            {size > 0 && (
-              <pre
-                dir="ltr"
-                className="max-h-64 overflow-auto rounded border bg-background p-2"
-              >
-                <code>{event.text}</code>
-              </pre>
-            )}
-            <details>
-              <summary className="cursor-pointer">Show escaped text</summary>
-              <pre dir="ltr" className="mt-1 overflow-x-auto">
-                {JSON.stringify(event.text)}
-              </pre>
-            </details>
+            <SavedText text={event.text} />
           </div>
         </details>
       );
@@ -321,21 +360,9 @@ function Message({
     case "tool_result":
       return (
         <div className="flex flex-wrap gap-2">
-          {event.sources.map(
-            ({ url, label }, i) =>
-              url.startsWith("/") &&
-              !url.startsWith("//") &&
-              !url.includes("\\") && (
-                <Link
-                  key={i}
-                  href={url}
-                  className="inline-flex min-w-0 items-center gap-1 rounded-md border px-2 py-1 text-xs [overflow-wrap:anywhere] hover:underline"
-                >
-                  <FileText className="shrink-0" size={14} />
-                  {label}
-                </Link>
-              ),
-          )}
+          {event.sources.map((source, i) => (
+            <Citation key={i} {...source} />
+          ))}
           {event.truncated && (
             <span className="text-xs text-muted-foreground">
               Partial results

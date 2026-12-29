@@ -79,6 +79,12 @@ it to the session. **Queued for a worker** means the session has saved
 the turn. You can choose **Stop** in either state. Stopping ends access
 to the conversation, including earlier turns.
 
+For a file you attached, expand **Saved attachment** to see the text
+Crab supplied at the start of the conversation. **Show escaped text**
+reveals whitespace and control characters. The citation links to the
+original commit. Opening the saved text makes no new file or model request.
+Starting a new conversation after the branch moves leaves this file behind.
+
 In Develop, expand a directory in **Tool activity** to see the paths Crab
 returned at that workspace revision. **More available** means the agent
 can request another page, even if this one has no eligible paths.
