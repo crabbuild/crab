@@ -106,7 +106,7 @@ async fn a_refusal_does_not_wait_for_what_runs_beside_its_check() {
         tokio::task::yield_now().await;
         Err::<(), _>("refused")
     };
-    let refused = beside(check, Result::is_err, std::future::pending());
+    let refused = beside(check, std::future::pending());
     let refused = tokio::time::timeout(Duration::from_secs(10), refused).await;
     assert_eq!(refused, Ok(Err("refused")));
 }
