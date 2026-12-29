@@ -342,6 +342,17 @@ def run(config, ci):
             managed, json=dict(attach, request_id=request_id), timeout=30
         )
         assert response.status_code == 200, response.status_code
+    policy_url = f"{managed}/tables/{attach['table']}/grants"
+    policy = browser.get(policy_url, timeout=15).json()
+    assert policy["revision"] == 0 and not policy["grants"]
+    policy["grants"] = [
+        {"identity": {"issuer": "fixture", "subject": "reader"}, "rights": ["select"]}
+    ]
+    saved = browser.put(policy_url, json=policy, timeout=15).json()
+    assert saved["revision"] == 1 and saved["grants"] == policy["grants"]
+    assert browser.put(policy_url, json=policy, timeout=15).status_code == 409
+    saved["grants"] = []
+    assert browser.put(policy_url, json=saved, timeout=15).json()["revision"] == 2
     page = browser.get(managed, timeout=15).json()
     assert page["requests"] == ids[:32]
     last = browser.get(managed, params={"after": page["next"]}, timeout=15).json()

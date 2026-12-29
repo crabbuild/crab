@@ -22,6 +22,13 @@ pub(super) fn table(id: Uuid) -> String {
     format!("{ROOT}/table/{id}")
 }
 
+pub(super) fn registered(cx: &Transaction<'_>, id: Uuid) -> Result<bool> {
+    Ok(cx.document::<(String, String)>(&table(id))?.is_some()
+        || cx
+            .document::<Vec<Entry>>(LEGACY)?
+            .is_some_and(|entries| entries.iter().any(|e| e.plan.table == id)))
+}
+
 fn request(id: Uuid) -> String {
     format!("{ROOT}/request/{id}")
 }

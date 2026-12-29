@@ -13,7 +13,8 @@ use crate::{
     cells::{
         directory::IdentityKey,
         repository::lance::{
-            Action, Ancestors, Change, Entry, Inspect, PART_BYTES, Plan, State as Stage,
+            Action, Ancestors, Change, Entry, Inspect, PART_BYTES, Permissions, Plan, Policy,
+            ReplaceGrants, Right, State as Stage,
         },
     },
 };
@@ -28,6 +29,12 @@ pub(crate) use recovery::recover_lance_publications;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/datasets/lance/managed/tables/{id}/grants",
+            get(grants)
+                .put(replace_grants)
+                .layer(DefaultBodyLimit::max(32 << 10)),
+        )
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed",
             get(history)
@@ -86,14 +93,33 @@ impl Access {
             issuer: identity.issuer,
             subject: identity.subject,
         };
-        let allowed = current.principal.can_admin(self.repo.id)
-            || (current.principal.can_read(self.repo.id)
-                && reading.is_some_and(|entry| entry.readers.contains(&key)));
+        let allowed = if current.principal.can_admin(self.repo.id) {
+            true
+        } else if let Some(entry) = reading.filter(|_| current.principal.can_read(self.repo.id)) {
+            entry.readers.contains(&key)
+                || self
+                    .policy(entry.plan.table)
+                    .await?
+                    .allows(&key, Right::Select)
+        } else {
+            false
+        };
         tracing::info!(repository = %self.repo.id, request = %self.id, actor = %key.subject, read = reading.is_some(), allowed, "managed Lance authorization");
         if !allowed {
             return Err(app::Error::Forbidden.into());
         }
         Ok(key)
+    }
+
+    async fn policy(&self, table: Uuid) -> Result<Policy, Problem> {
+        let cell = app::repository_cell(&self.server, &self.repo)?;
+        Ok(cell
+            .client
+            .query::<Permissions>(cell.target, None, (index::scope(&self.repo), table))
+            .await
+            .map_err(app::Error::Cell)?
+            .output
+            .ok_or(app::Error::NotFound)?)
     }
 
     async fn inspect(&self) -> Result<(Entry, bool), Problem> {
@@ -270,6 +296,42 @@ pub(super) async fn manifest_hash(
 struct Cursor {
     #[serde(default)]
     after: u64,
+}
+
+async fn grants(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String, Uuid)>,
+) -> Result<Response, Problem> {
+    let access = Access::new(server, principal, address)?;
+    access.actor(None).await?;
+    let policy = access.policy(access.id).await?;
+    access.actor(None).await?;
+    Ok(no_store(Json(policy)))
+}
+
+async fn replace_grants(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String, Uuid)>,
+    Json(policy): Json<Policy>,
+) -> Result<Response, Problem> {
+    let access = Access::new(server, principal, address)?;
+    let actor = access.actor(None).await?;
+    if policy.scope != index::scope(&access.repo) || policy.table != access.id {
+        return Err(Problem::LanceConflict);
+    }
+    let cell = app::repository_cell(&access.server, &access.repo)?;
+    let saved = cell
+        .client
+        .command::<ReplaceGrants>(cell.target, app::mutation_identity()?, (actor, policy))
+        .await
+        .map_err(app::Error::Cell)?
+        .output
+        .ok_or(Problem::LanceConflict)?;
+    tracing::info!(repository = %access.repo.id, table = %access.id, revision = saved.revision, "replaced managed Lance grants");
+    access.actor(None).await?;
+    Ok(no_store(Json(saved)))
 }
 
 async fn history(

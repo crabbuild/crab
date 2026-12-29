@@ -36,7 +36,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_controls::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
-        || matches!(id, lance::Change::ID | lance::Reconcile::ID)
+        || matches!(id, lance::ReplaceGrants::ID | lance::Change::ID | lance::Reconcile::ID)
         || id == lance_releases::Activate::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == iceberg_history::Cancel::ID
@@ -372,6 +372,7 @@ pub(in crate::cells) fn dispatch_mutation(
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
         lance_releases::Activate::ID => invoke_mutation::<lance_releases::Activate>(context, input),
+        lance::ReplaceGrants::ID => invoke_mutation::<lance::ReplaceGrants>(context, input),
         lance::Change::ID => invoke_mutation::<lance::Change>(context, input),
         lance::Reconcile::ID => invoke_mutation::<lance::Reconcile>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
@@ -843,6 +844,7 @@ pub(in crate::cells) fn dispatch_read(
         lance::Pending::ID => invoke_read::<lance::Pending>(context, input),
         lance::History::ID => invoke_read::<lance::History>(context, input),
         lance::Unsettled::ID => invoke_read::<lance::Unsettled>(context, input),
+        lance::Permissions::ID => invoke_read::<lance::Permissions>(context, input),
         lance::Inspect::ID => invoke_read::<lance::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         dataset_sql::History::ID => invoke_read::<dataset_sql::History>(context, input),

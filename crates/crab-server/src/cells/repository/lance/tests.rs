@@ -57,6 +57,46 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
     let reserve = Action::Reserve(Box::new(plan.clone()));
     let entry = action(reserve).await.unwrap().output.unwrap();
     assert!(entry.state == State::Uploading);
+    let permissions = |target| {
+        node.client
+            .query::<Permissions>(repository, None, (target, plan.table))
+    };
+    let mut policy = permissions(scope).await.unwrap().output.unwrap();
+    policy.grants = serde_json::from_value(serde_json::json!([
+        {"identity": actor(), "rights": ["select", "insert"]}
+    ]))
+    .unwrap();
+    let replace = |policy| {
+        node.client.command::<ReplaceGrants>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (actor(), policy),
+        )
+    };
+    let mut saved = replace(policy).await.unwrap().output.unwrap();
+    assert!(saved.allows(&actor(), Right::Select) && saved.allows(&actor(), Right::Insert));
+    assert!(!saved.allows(&actor(), Right::Update) && !saved.allows(&actor(), Right::Delete));
+    let moved_scope = Scope {
+        placement_generation: 2,
+        ..scope
+    };
+    assert!(
+        !permissions(moved_scope)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .allows(&actor(), Right::Select)
+    );
+    saved.grants.clear();
+    assert!(
+        !replace(saved)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .allows(&actor(), Right::Select)
+    );
     let mut changed = plan.clone();
     changed.parent = "c".repeat(40);
     assert!(

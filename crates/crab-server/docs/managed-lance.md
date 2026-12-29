@@ -92,10 +92,25 @@ for the authorization boundary.
 | `version`, `manifest_sha256` | Positive parent version as a number and lowercase SHA-256 of the manifest file |
 | `files` | Empty object for read-only attachment. For an append, map each new relative path to an ordered array of `{"bytes":n,"sha256":"<hex>"}` parts. Each part is 4 MiB except the last in each file. |
 
+## Table permissions
+
+Administrators read `GET /managed/tables/{table_uuid}/grants` and PUT the
+same document with a replacement `grants` array. Each element has an
+`identity` with `issuer` and `subject` and a nonempty array of `rights`
+drawn from `select`, `insert`, `update` and `delete`. Keep `scope`, `table`
+and `revision` unchanged. A concurrent replacement returns 409. Read the
+latest policy before retrying. Each accepted change records its actor
+and revision in the Repository Cell.
+
+A table grant covers all versions of that UUID. An empty list revokes
+table rights. Separate snapshot grants still apply. Membership and token
+ceilings always apply. Table grants do not authorize Git publication,
+storage access or administration. Reissue grants after a move or transfer.
+
 ## Recovery and permissions
 
 - Reader access requires repository read permission and an explicit
-  snapshot grant or current administrator access. The initiating admin
+  snapshot grant, table select grant or current administrator access. The initiating admin
   replaces grants with `{"action":"readers","readers":[{"issuer":"…","subject":"…"}]}`.
   An empty list revokes all explicit readers. The preview exposes up to
   eight grants and 100 rows per request. It offers no raw object, export,
