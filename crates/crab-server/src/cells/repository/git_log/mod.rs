@@ -89,6 +89,11 @@ impl Authority {
         self.lasts(Duration::ZERO)
     }
 
+    /// Whether the Cell has enough time left to start committing this push.
+    pub(crate) fn can_append(self) -> bool {
+        self.lasts(GROUP_TIME)
+    }
+
     /// Whether another push that relies on the same reads can still commit in time.
     pub(crate) fn is_shareable(self) -> bool {
         self.lasts(AUTHORITY_TTL / 2)
@@ -533,7 +538,7 @@ impl Mutation for Append {
         for (push, names) in group.pushes.into_iter().zip(names) {
             let authority = push.authority;
             // One authority that ends before the commit would refuse the whole group.
-            outcomes.push(if !authority.lasts(GROUP_TIME) {
+            outcomes.push(if !authority.can_append() {
                 Outcome::Expired
             } else if state.next - state.applied > MAX_PENDING {
                 Outcome::Busy
