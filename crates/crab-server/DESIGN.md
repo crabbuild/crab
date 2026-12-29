@@ -788,9 +788,17 @@ A recorded step can bring many commits, for example all that one push brought. I
 | --- | --- |
 | Only visible refs decide what the client shares | The answer must not confirm a hidden commit |
 | An undecided object is sent | One too many costs bytes. One too few breaks the clone |
+| A wanted object is sent, whatever the filter says | A client that left content out asks for it later by its ID |
 | The server is ready once every wanted commit reaches a shared one | An earlier answer would send history that the client has |
 
-A shallow client lacks part of the history that its commits reach, and a filter leaves objects out. Their requests use the complete visibility index, like a fresh clone.
+Other requests differ in what tells the server which objects to send:
+
+| Request | Source |
+| --- | --- |
+| Clone | The closures of the wanted refs. Those of other refs stay unread |
+| Filter by object type, such as `blob:none` or `tree:0` | The same closures, and the type of each object, which its pack records |
+| Clone with a depth or another filter | A walk from the wanted commits. Beyond 1,024 commits Git itself selects the objects from local copies of the packs |
+| Fetch of a shallow client, or with another filter | The complete visibility index of all refs. A shallow client lacks part of the history that its commits reach |
 
 A push can take a commit away after the client listed it. The owner then answers from its view before that push, in which every listed ref still has its value. A push that only adds commits needs no such view, because the listed ones stay reachable.
 

@@ -26,6 +26,11 @@ requested ref membership and physical pack-member selection; dictionary
 retention never authorizes visibility. Member selection preserves request order
 and misses, checks source bounds, and shares the authenticated page cache.
 
+Listing what some refs hold together reads the pages of their closures and of the
+dictionary, in ranges of up to 1 MiB. Its cost grows with the listed objects and
+not with the number of other refs. The listing proves the object count of each
+closure that it reads.
+
 Loaded source/member positions are checked against checkpoint-owned sources,
 before newer frontier sources are appended. Explicit bulk materialization
 verifies the complete section hash and canonical encoding against captured

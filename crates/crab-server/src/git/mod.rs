@@ -782,8 +782,9 @@ async fn select(
     cancel: &CancellationToken,
 ) -> Result<Reply, GitError> {
     let is_pending = request.wants.is_empty() || (request.wait_for_done && !request.done);
+    let semantic = UploadPackRequest::from(request);
     let (mut joined, mut selection) = (None, None);
-    if let Some(mut negotiation) = negotiate(view, refs, request, cancel).await? {
+    if let Some(mut negotiation) = negotiate(view, refs, &semantic, cancel).await? {
         if is_pending || (!request.done && !negotiation.is_ready().await?) {
             let common = negotiation.common_haves().await?;
             return Ok(Reply::Acknowledgments(common));
@@ -801,7 +802,7 @@ async fn select(
             }
             joined = Some(update);
         }
-        selection = negotiation.plan(repository, request.include_tags).await?;
+        selection = negotiation.plan(repository, &semantic).await?;
     }
     if request.wants.is_empty() {
         let visibility = view.git_visibility_index().await?;
@@ -810,7 +811,7 @@ async fn select(
     }
     let selection = match selection {
         Some(selection) => selection,
-        None => plan_completely(view, repository, refs, request, cancel).await?,
+        None => plan_completely(view, repository, refs, &semantic, cancel).await?,
     };
     let haves = selection.common_haves().to_vec();
     if is_pending || (!request.done && haves.is_empty()) {
@@ -825,17 +826,16 @@ async fn select(
 
 /// Compare a request with the closures that the view reads by page.
 ///
-/// A client that continues complete history needs only the difference, and these
-/// closures answer that without reading all of their objects. Returns `None` if the
-/// request or the view needs the complete closures.
+/// They answer a clone and a client that continues complete history without the
+/// closures of all other refs. Returns `None` if the request or the view needs those.
 async fn negotiate<'a>(
     view: &CapsuleRepositoryView,
     refs: &'a RepositoryRefs,
-    request: &wire::FetchRequest,
+    request: &UploadPackRequest,
     cancel: &'a CancellationToken,
 ) -> Result<Option<FetchNegotiation<'a>>, GitError> {
-    let is_continued = request.is_ordinary() && !request.haves.is_empty();
-    if !is_continued && !request.wants.is_empty() {
+    let is_clone = request.haves.is_empty() && request.shallow.is_empty();
+    if !is_clone && !request.is_ordinary() && !request.wants.is_empty() {
         return Ok(None);
     }
     let VisibilityReconciliation::Paged(closures) = view.git_visibility().await? else {
@@ -859,13 +859,14 @@ async fn plan(
     request: &wire::FetchRequest,
     cancel: &CancellationToken,
 ) -> Result<FetchSelection, GitError> {
-    if let Some(negotiation) = negotiate(view, refs, request, cancel).await? {
-        let selection = negotiation.plan(repository, request.include_tags).await?;
+    let request = UploadPackRequest::from(request);
+    if let Some(negotiation) = negotiate(view, refs, &request, cancel).await? {
+        let selection = negotiation.plan(repository, &request).await?;
         if let Some(selection) = selection {
             return Ok(selection);
         }
     }
-    plan_completely(view, repository, refs, request, cancel).await
+    plan_completely(view, repository, refs, &request, cancel).await
 }
 
 /// Select a pack from the complete closures of the visible refs.
@@ -873,27 +874,16 @@ async fn plan_completely(
     view: &CapsuleRepositoryView,
     repository: &RemoteGitRepository,
     refs: &RepositoryRefs,
-    request: &wire::FetchRequest,
+    request: &UploadPackRequest,
     cancel: &CancellationToken,
 ) -> Result<FetchSelection, GitError> {
     let visibility = view.git_visibility_index().await?;
     let names = names(refs);
-    let semantic = UploadPackRequest {
-        wants: request.wants.clone(),
-        haves: request.haves.clone(),
-        shallow: request.shallow.clone(),
-        deepen: request.deepen,
-        deepen_since: request.deepen_since,
-        deepen_not: request.deepen_not.clone(),
-        deepen_relative: request.deepen_relative,
-        include_tags: request.include_tags,
-        filter: request.filter.clone(),
-    };
-    let native = native_fetch(repository, &visibility, &names, &semantic, cancel).await?;
+    let native = native_fetch(repository, &visibility, &names, request, cancel).await?;
     if let Some(selection) = native {
         return Ok(FetchSelection::Native(selection));
     }
-    let plan = plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?;
+    let plan = plan_upload_pack(repository, &visibility, &names, request, cancel).await?;
     Ok(FetchSelection::Planned(Box::new(plan)))
 }
 

@@ -1,7 +1,7 @@
-//! Plan what a client lacks when an ordinary fetch continues history it has.
+//! Plan what a client lacks of what it asks for.
 //!
 //! The view's exact closures answer most questions, so the work follows the
-//! difference and not the repository. A response may repeat what the client has.
+//! difference and not the number of refs. A response may repeat what the client has.
 //! It never omits what the client lacks.
 
 use std::cmp::Reverse;
@@ -20,7 +20,10 @@ use gix_hash::ObjectId;
 use gix_object::{CommitRef, Kind, TagRef, TreeRefIter, tree::EntryRef};
 use tokio_util::sync::CancellationToken;
 
-use crate::upload_pack::{NATIVE_FETCH_COMMITS, PackPlan, UploadPackFilter};
+use crate::upload_pack::{
+    NATIVE_FETCH_COMMITS, PackPlan, UploadPackFilter, UploadPackRequest, keep_accepted,
+    native_filter, plan_fresh_clone,
+};
 use crate::{ReadError, Result as ReadResult};
 
 /// Objects per question about closures. Each one keeps its pages in memory.
@@ -56,8 +59,9 @@ type Oid = [u8; 20];
 
 /// What one fetch request asks for and has, within the refs that it may see.
 ///
-/// The client has the complete closure of every common have, so only a request
-/// without a shallow boundary can plan. [`Self::plan`] applies no filter.
+/// All of its wants are proven to be visible. Unless the client has a shallow
+/// boundary, it has the closure of every common have, apart from what a filter by
+/// object type left out.
 pub struct FetchNegotiation<'a> {
     /// A private copy. Its current refs are the visible ones.
     closures: CapturedVisibility,
@@ -295,19 +299,28 @@ impl<'a> FetchNegotiation<'a> {
 
     /// Select what the client lacks of the wants' closures.
     ///
-    /// Returns `None` if no have is known to be common, or if only Git can find the
-    /// difference and the packs don't fit on this disk. [`crate::plan_upload_pack`]
-    /// then selects it from the complete closures.
+    /// `request` is the one that this negotiation was opened for. Returns `None` if a
+    /// client with a shallow boundary sent it, if its filter is sparse, or needs more
+    /// than object types from a client with history, or if only Git can find the
+    /// difference and the packs don't fit on this disk. [`crate::plan_upload_pack`] then
+    /// selects it from the complete closures.
     pub async fn plan(
         mut self,
         repository: &RemoteGitRepository,
-        include_tags: bool,
+        request: &UploadPackRequest,
     ) -> ReadResult<Option<FetchSelection>> {
+        let is_filtered = request.filter != UploadPackFilter::None;
+        if !request.is_ordinary() || (is_filtered && !repository.tells_object_kinds()) {
+            let names = self.refs.entries.iter();
+            let names = names.map(|reference| reference.name.clone());
+            let names = names.collect::<Vec<_>>();
+            return plan_fresh_clone(repository, &names, request, self.cancel).await;
+        }
         let started = Instant::now();
         let operation = repository
             .operation(OperationKind::UploadPack, self.cancel)
             .await?;
-        let selected = self.select(&operation, include_tags).await;
+        let selected = self.select(&operation, request).await;
         let mut selected = operation.finish(selected).await.map_err(read_error)?;
         match &mut selected {
             Some((FetchSelection::Native(_), _))
@@ -315,7 +328,11 @@ impl<'a> FetchNegotiation<'a> {
             {
                 return Ok(None);
             }
-            Some((FetchSelection::Planned(plan), _)) => {
+            // The client lacks whatever a filter leaves out, and a clone has no more
+            // than its response.
+            Some((FetchSelection::Planned(plan), _))
+                if !is_filtered && !plan.common_haves.is_empty() =>
+            {
                 let wants = self.wants.iter();
                 let wanted = wants.filter_map(|want| self.known.get(want).copied());
                 let completed = CompletedClosures::new(self.closures, wanted.collect());
@@ -342,7 +359,7 @@ impl<'a> FetchNegotiation<'a> {
     async fn select(
         &mut self,
         operation: &OperationContext,
-        include_tags: bool,
+        request: &UploadPackRequest,
     ) -> Result<Option<(FetchSelection, &'static str)>> {
         // A plan for the default branch leaves less for the branches that merge it.
         let main = self.refs.head.as_ref().map(|head| raw(&head.target));
@@ -351,16 +368,23 @@ impl<'a> FetchNegotiation<'a> {
 
         let mut selected = Selected::default();
         let mut planned = Vec::new();
-        let wants = self.wants.clone();
+        let wants = self.take_blobs(operation, &mut selected).await?;
+        let mut strategy = if wants.is_empty() {
+            "wanted_blobs"
+        } else {
+            "recorded_changes"
+        };
         let mut open = self.recorded(wants, &mut planned, &mut selected).await?;
-        let mut strategy = "recorded_changes";
         if !open.is_empty() {
             self.decide_haves().await?;
-            if self.common().next().is_none() {
-                return Ok(None);
+            if self.common().next().is_some() {
+                self.recall(&open).await?;
+                open = self.recorded(open, &mut planned, &mut selected).await?;
+            } else {
+                strategy = "complete_closures";
+                self.complete(operation, &open, &[], &mut selected).await?;
+                open.retain(|want| !selected.contains(want));
             }
-            self.recall(&open).await?;
-            open = self.recorded(open, &mut planned, &mut selected).await?;
         }
         if self.shorten(operation, &mut selected).await? {
             strategy = "shortened_changes";
@@ -374,17 +398,28 @@ impl<'a> FetchNegotiation<'a> {
                 held: Held::Closures(&held),
                 commits: NATIVE_FETCH_COMMITS,
             };
+            let count = selected.objects.len();
             if !walk.run(&open, &others, &mut selected).await? {
                 if !others.is_empty() || !open.iter().all(|want| self.known.contains_key(want)) {
-                    let selection = FetchSelection::Native(self.native(include_tags));
+                    let selection = FetchSelection::Native(self.native(request));
                     return Ok(Some((selection, "native_git")));
                 }
+                // A walk that gives up has selected commits without their content.
+                selected.truncate(count);
                 strategy = "complete_closures";
-                self.complete(&open, &held, &mut selected).await?;
+                self.complete(operation, &open, &held, &mut selected)
+                    .await?;
             }
         }
-        if include_tags {
-            self.add_tags(operation, &mut selected).await?;
+        if request.filter != UploadPackFilter::None {
+            let Some(kept) = self.filtered(operation, request, selected).await? else {
+                return Ok(None);
+            };
+            selected = kept;
+        }
+        if request.include_tags {
+            let tags = self.tags_of(&selected)?;
+            self.add_tags(operation, tags, &mut selected).await?;
         }
         let objects = u64::try_from(selected.objects.len()).unwrap_or(u64::MAX);
         if objects > operation.max_logical_objects() {
@@ -394,17 +429,66 @@ impl<'a> FetchNegotiation<'a> {
                 maximum: operation.max_logical_objects(),
             });
         }
+        let object_ids = selected.objects.into_iter().map(ObjectId::from);
         let plan = PackPlan {
             wants: self.wants.iter().copied().map(ObjectId::from).collect(),
             common_haves: self.common().map(ObjectId::from).collect(),
-            filter: UploadPackFilter::None,
-            include_tags,
-            object_ids: selected.objects.into_iter().map(ObjectId::from).collect(),
+            filter: request.filter.clone(),
+            include_tags: request.include_tags,
+            object_ids: object_ids.collect(),
             completed: None,
             shallow: Vec::new(),
             unshallow: Vec::new(),
         };
         Ok(Some((FetchSelection::Planned(Box::new(plan)), strategy)))
+    }
+
+    /// Drop what the request's filter leaves out. Returns `None` if the packs don't tell
+    /// the type of an object.
+    ///
+    /// A client can lack an object of a closure that it otherwise has, because it left
+    /// that object out before. So a wanted object is sent in any case.
+    async fn filtered(
+        &self,
+        operation: &OperationContext,
+        request: &UploadPackRequest,
+        selected: Selected,
+    ) -> Result<Option<Selected>> {
+        let objects = selected.objects.into_iter().map(ObjectId::from);
+        let objects = objects.collect::<Vec<_>>();
+        let kinds = operation.pinned_object_kinds(&objects).await?;
+        let Some(kept) = keep_accepted(&self.refs.entries, request, objects, kinds) else {
+            return Ok(None);
+        };
+        let kept = kept.iter().map(|oid| raw(oid));
+        let mut selected = Selected::default();
+        selected.extend(kept.collect::<Result<_>>()?);
+        selected.extend(self.wants.clone());
+        Ok(Some(selected))
+    }
+
+    /// Select the wanted blobs, and return the other wants.
+    ///
+    /// A client that left out content asks for it file by file later, and a walk
+    /// would read each of these files.
+    async fn take_blobs(
+        &self,
+        operation: &OperationContext,
+        selected: &mut Selected,
+    ) -> Result<Vec<Oid>> {
+        let unknown = self.wants.iter();
+        let unknown = unknown.filter(|want| !self.known.contains_key(*want));
+        let unknown = unknown.copied().collect::<Vec<_>>();
+        let ids = unknown.iter().copied().map(ObjectId::from);
+        let ids = ids.collect::<Vec<_>>();
+        let kinds = operation.pinned_object_kinds(&ids).await?;
+        for (want, kind) in unknown.into_iter().zip(kinds) {
+            if kind == Some(Kind::Blob) {
+                selected.insert(want);
+            }
+        }
+        let wants = self.wants.iter().filter(|want| !selected.contains(want));
+        Ok(wants.copied().collect())
     }
 
     /// Select what recorded changes put between each want and what the client has
@@ -525,30 +609,59 @@ impl<'a> FetchNegotiation<'a> {
         Ok((closures, open))
     }
 
-    /// Select from complete closures what none of the `held` ones holds.
+    /// Select from the known closures of `wants` what none of the `held` ones holds.
+    ///
+    /// Listing a closure takes time for each of its objects. Most refs lie in the
+    /// history of others, so the first want and the branches spare the rest.
     async fn complete(
-        &mut self,
+        &self,
+        operation: &OperationContext,
         wants: &[Oid],
         held: &[Closure],
         selected: &mut Selected,
     ) -> Result<()> {
-        stoppable(self.cancel, self.closures.load_checkpoint()).await?;
-        for closure in wants.iter().filter_map(|want| self.known.get(want)) {
-            let objects = self.closures.objects_in(*closure);
-            let objects = stoppable(self.cancel, objects).await?;
-            selected.extend(self.without(held, objects).await?);
-        }
+        let held = stoppable(self.cancel, self.closures.objects_in(held)).await?;
+        let branches = self.refs.entries.iter();
+        let branches = branches.filter(|reference| reference.name.starts_with("refs/heads/"));
+        let branches = branches.map(|reference| raw(&reference.target));
+        let branches = branches.collect::<Result<HashSet<_>>>()?;
+        let (first, others) = wants.split_at(wants.len().min(1));
+        let others = others.iter().copied();
+        let (branches, others) = others.partition::<HashSet<_>, _>(|want| branches.contains(want));
+        self.list(first, &held, selected).await?;
+        self.list(&branches, &held, selected).await?;
+        // Each tag has a closure of its own, but adds only itself to that of its commit.
+        let mut tags = self.tags_of(selected)?;
+        tags.retain(|tag| others.contains(tag));
+        self.add_tags(operation, tags, selected).await?;
+        self.list(&others, &held, selected).await
+    }
+
+    /// Select what the known closures of `wants` hold and the ascending list `held`
+    /// lacks. A want that is selected already brings nothing more.
+    async fn list(
+        &self,
+        wants: impl IntoIterator<Item = &Oid>,
+        held: &[Oid],
+        selected: &mut Selected,
+    ) -> Result<()> {
+        let open = wants.into_iter().filter(|want| !selected.contains(want));
+        let closures = open.filter_map(|want| self.known.get(want).copied());
+        let closures = closures.collect::<Vec<_>>();
+        let objects = stoppable(self.cancel, self.closures.objects_in(&closures)).await?;
+        selected.extend(beyond(objects, held));
         Ok(())
     }
 
-    fn native(&self, include_tags: bool) -> NativeFetch {
-        let tags = self.annotated_tags().filter(|_| include_tags);
+    fn native(&self, request: &UploadPackRequest) -> NativeFetch {
+        let tags = self.annotated_tags().filter(|_| request.include_tags);
         let included_tags = tags
             .map(|(target, peeled)| IncludedTag { target, peeled })
             .collect();
         NativeFetch {
             wants: self.wants.iter().copied().map(ObjectId::from).collect(),
             common_haves: self.common().map(ObjectId::from).collect(),
+            filter: native_filter(&request.filter).flatten(),
             included_tags,
             ..NativeFetch::default()
         }
@@ -561,14 +674,24 @@ impl<'a> FetchNegotiation<'a> {
         tags.filter_map(|reference| Some((reference.target, reference.peeled?)))
     }
 
-    /// Add the visible annotated tags whose final object is sent.
-    async fn add_tags(&self, operation: &OperationContext, selected: &mut Selected) -> Result<()> {
-        let mut open = Vec::new();
+    /// List the visible annotated tags whose final object is selected.
+    fn tags_of(&self, selected: &Selected) -> Result<Vec<Oid>> {
+        let mut tags = Vec::new();
         for (target, peeled) in self.annotated_tags() {
             if selected.contains(&raw(&peeled)?) {
-                open.push(raw(&target)?);
+                tags.push(raw(&target)?);
             }
         }
+        Ok(tags)
+    }
+
+    /// Select annotated tags with the tags that they name.
+    async fn add_tags(
+        &self,
+        operation: &OperationContext,
+        mut open: Vec<Oid>,
+        selected: &mut Selected,
+    ) -> Result<()> {
         while !open.is_empty() {
             open.retain(|tag| selected.insert(*tag));
             let mut nested = Vec::new();
@@ -655,8 +778,16 @@ impl Selected {
     }
 
     fn extend(&mut self, oids: Vec<Oid>) {
+        self.seen.reserve(oids.len());
         for oid in oids {
             self.insert(oid);
+        }
+    }
+
+    /// Drop all but the first `count` objects.
+    fn truncate(&mut self, count: usize) {
+        for oid in self.objects.drain(count..) {
+            self.seen.remove(&oid);
         }
     }
 }
@@ -1069,6 +1200,16 @@ fn without(mut oids: Vec<Oid>, held: Vec<bool>) -> Vec<Oid> {
     oids
 }
 
+/// Drop the objects that `held` lists too. Both lists are in ascending order.
+fn beyond(mut oids: Vec<Oid>, held: &[Oid]) -> Vec<Oid> {
+    let mut held = held.iter().peekable();
+    oids.retain(|oid| {
+        while held.next_if(|other| *other < oid).is_some() {}
+        held.peek() != Some(&oid)
+    });
+    oids
+}
+
 fn raw(oid: &gix_hash::oid) -> Result<Oid> {
     let oid = oid.as_bytes().try_into();
     oid.map_err(|_| corrupt(CorruptionStage::Locator))
@@ -1144,6 +1285,24 @@ mod tests {
         let nested = candidate.compare(&trees, &mut blobs).unwrap();
         assert_eq!(blobs, BTreeSet::from([[2; 20], [3; 20]]));
         assert_eq!(nested, [Candidate::new([7; 20], [[5; 20]])]);
+    }
+
+    #[test]
+    fn objects_beyond_an_ascending_list_are_those_that_it_lacks() {
+        let list = |digits: &[u8]| digits.iter().map(|digit| [*digit; 20]).collect::<Vec<_>>();
+        let left = beyond(list(&[1, 3, 4, 6, 8]), &list(&[0, 1, 2, 4, 5, 9]));
+        assert_eq!(left, list(&[3, 6, 8]));
+        assert_eq!(beyond(list(&[1, 2]), &[]), list(&[1, 2]));
+    }
+
+    #[test]
+    fn a_dropped_object_can_be_selected_again() {
+        let mut selected = Selected::default();
+        selected.extend(vec![[1; 20], [2; 20], [1; 20], [3; 20]]);
+        selected.truncate(1);
+        assert_eq!(selected.objects, [[1; 20]]);
+        assert!(selected.insert([3; 20]));
+        assert!(!selected.insert([1; 20]));
     }
 
     #[test]

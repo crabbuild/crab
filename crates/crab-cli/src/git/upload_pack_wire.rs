@@ -1679,17 +1679,7 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
     let started = std::time::Instant::now();
     let lazy = is_likely_lazy_fetch(repository, request);
     let request_class = if lazy { "lazy" } else { "fetch" };
-    let semantic_request = UploadPackRequest {
-        wants: request.wants.clone(),
-        haves: request.haves.clone(),
-        shallow: request.shallow.clone(),
-        deepen: request.deepen,
-        deepen_since: request.deepen_since,
-        deepen_not: request.deepen_not.clone(),
-        deepen_relative: request.deepen_relative,
-        include_tags: request.include_tags,
-        filter: request.filter.clone(),
-    };
+    let semantic_request = UploadPackRequest::from(request);
     if request_pack_preplanning_cache_eligible(
         request,
         repository.shares_generated_responses(),

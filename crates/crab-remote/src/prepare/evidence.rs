@@ -778,26 +778,17 @@ impl Source<'_> {
     }
 
     /// List `added` and all that the priors reach, sorted.
-    pub(super) fn everything(
-        &mut self,
-        added: &[ObjectId],
-        maximum: usize,
-    ) -> Result<Vec<ObjectId>> {
-        let mut priors = self.priors.iter();
-        if priors.any(|prior| self.proof.origin(prior.closure).is_some()) {
-            // Listing such a closure reads the whole checkpoint, so later refs reuse it.
-            self.load_checkpoint()?;
+    pub(super) fn everything(&self, added: &[ObjectId], maximum: usize) -> Result<Vec<ObjectId>> {
+        let priors = self.priors.iter().map(|prior| prior.closure);
+        let priors = priors.collect::<Vec<_>>();
+        let held = self.reads.wait(self.proof.objects_in(&priors))?;
+        if held.len() > maximum {
+            return Err(Error::Request(
+                "Visibility base exceeds the graph object limit",
+            ));
         }
         let mut objects = added.to_vec();
-        for prior in &self.priors {
-            let closure = self.reads.wait(self.proof.objects_in(prior.closure))?;
-            if closure.len() > maximum {
-                return Err(Error::Request(
-                    "Visibility base exceeds the graph object limit",
-                ));
-            }
-            objects.extend(closure.into_iter().map(ObjectId::Sha1));
-        }
+        objects.extend(held.into_iter().map(ObjectId::Sha1));
         objects.sort_unstable();
         objects.dedup();
         Ok(objects)

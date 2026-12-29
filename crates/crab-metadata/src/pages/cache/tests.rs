@@ -1,4 +1,99 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// One tree in a stored object, and what its reads cost.
+pub(super) struct Fixture {
+    pub(super) store: Store,
+    pub(super) path: object_store::path::Path,
+    pub(super) source: std::ops::Range<u64>,
+    pub(super) body: bytes::Bytes,
+    pub(super) root: PageRef,
+    pub(super) children: Vec<PageRef>,
+    pub(super) keys: Vec<Vec<u8>>,
+    pub(super) reads: Arc<AtomicU64>,
+    pub(super) fetched: Arc<AtomicU64>,
+    pub(super) largest: Arc<AtomicU64>,
+}
+
+pub(super) async fn fixture(rows: u64, offset: usize) -> Fixture {
+    fixture_after(0, rows, offset).await
+}
+
+/// Write the tree after one that has only its first `earlier` rows and shares their pages.
+pub(super) async fn fixture_after(earlier: u64, rows: u64, offset: usize) -> Fixture {
+    let mut writer = Writer::with_targets(512, 4096);
+    let rows = (0..rows)
+        .map(|index| {
+            let mut key = vec![0; 20];
+            key[12..].copy_from_slice(&index.to_be_bytes());
+            (key, vec![])
+        })
+        .collect::<Rows>();
+    let keys = rows.iter().map(|row| row.0.clone()).collect();
+    if earlier > 0 {
+        let rows = rows[..earlier as usize].to_vec();
+        writer.tree(Kind::VisibilityChanges, rows).unwrap();
+    }
+    let root = writer.tree(Kind::VisibilityChanges, rows).unwrap();
+    let body = bytes::Bytes::from(writer.bytes);
+    let encoded_root = page_bytes(&body, &root, "fixture").unwrap();
+    let Page::Branch(children) = decode(
+        encoded_root,
+        &root,
+        Kind::VisibilityChanges,
+        body.len() as u64,
+        "fixture",
+    )
+    .unwrap() else {
+        panic!("fixture must have a directory")
+    };
+    let reads = Arc::new(AtomicU64::new(0));
+    let fetched = Arc::new(AtomicU64::new(0));
+    let largest = Arc::new(AtomicU64::new(0));
+    let read_counter = reads.clone();
+    let byte_counter = fetched.clone();
+    let largest_counter = largest.clone();
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_read_request_observer(Arc::new(move |_| {
+            read_counter.fetch_add(1, Ordering::SeqCst);
+        }))
+        .with_read_byte_observer(Arc::new(move |bytes| {
+            byte_counter.fetch_add(bytes, Ordering::SeqCst);
+            largest_counter.fetch_max(bytes, Ordering::SeqCst);
+        }));
+    let path = object_store::path::Path::from("batched-pages");
+    let mut stored = vec![7; offset];
+    stored.extend_from_slice(&body);
+    store.create_strict(&path, stored.into()).await.unwrap();
+    reads.store(0, Ordering::SeqCst);
+    let source = offset as u64..offset as u64 + body.len() as u64;
+    Fixture {
+        store,
+        path,
+        source,
+        body,
+        root,
+        children,
+        keys,
+        reads,
+        fetched,
+        largest,
+    }
+}
+
+pub(super) fn prime(f: &Fixture, cache: &PageCache, reference: &PageRef) {
+    let body = page_bytes(&f.body, reference, "fixture").unwrap();
+    cache
+        .prime(
+            &f.path,
+            0,
+            f.source.clone(),
+            reference,
+            Kind::VisibilityChanges,
+            body,
+        )
+        .unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_admission_shares_page_and_materialization_limits() {
@@ -28,8 +123,6 @@ async fn concurrent_admission_shares_page_and_materialization_limits() {
         assert_eq!((admitted, work.bytes().unwrap()), expected);
     }
 }
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[tokio::test]
 async fn primed_routing_keeps_cold_and_warm_byte_admission() {

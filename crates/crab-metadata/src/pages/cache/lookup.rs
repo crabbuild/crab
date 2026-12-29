@@ -2,9 +2,31 @@
 use super::*;
 use futures_util::{StreamExt, TryStreamExt};
 
-struct LookupGroup {
+/// Pages that follow one another and share a read, each with what its caller wants from it.
+pub(super) struct Group<T> {
     range: std::ops::Range<u64>,
-    pages: Vec<(PageRef, Vec<usize>)>,
+    pages: Vec<(PageRef, T)>,
+}
+
+impl<T> Group<T> {
+    pub(super) fn new(reference: PageRef, wanted: T) -> Self {
+        Self {
+            range: reference.offset..reference.offset + u64::from(reference.bytes),
+            pages: vec![(reference, wanted)],
+        }
+    }
+
+    /// Whether `reference` comes right after these pages and a read of `maximum` bytes
+    /// has room for it too.
+    pub(super) fn leads_to(&self, reference: &PageRef, maximum: u64) -> bool {
+        let end = reference.offset + u64::from(reference.bytes);
+        self.range.end == reference.offset && end - self.range.start <= maximum
+    }
+
+    pub(super) fn push(&mut self, reference: PageRef, wanted: T) {
+        self.range.end += u64::from(reference.bytes);
+        self.pages.push((reference, wanted));
+    }
 }
 
 impl PageCache {
@@ -54,26 +76,20 @@ impl PageCache {
                 }
             }
             cold.sort_unstable_by_key(|(reference, _)| reference.offset);
-            let mut groups: Vec<LookupGroup> = Vec::new();
+            let mut groups: Vec<Group<Vec<usize>>> = Vec::new();
             for (reference, positions) in cold {
-                let end = reference.offset + u64::from(reference.bytes);
-                let extend = groups.last().is_some_and(|group| {
-                    group.range.end == reference.offset
-                        && end - group.range.start <= READ_AHEAD_BYTES
-                });
-                if let Some(group) = groups.last_mut().filter(|_| extend) {
-                    group.range.end = end;
-                    group.pages.push((reference, positions));
-                } else {
-                    groups.push(LookupGroup {
-                        range: reference.offset..end,
-                        pages: vec![(reference, positions)],
-                    });
+                match groups.last_mut() {
+                    Some(group) if group.leads_to(&reference, READ_AHEAD_BYTES) => {
+                        group.push(reference, positions);
+                    }
+                    _ => groups.push(Group::new(reference, positions)),
                 }
             }
             if !groups.is_empty() {
                 let fetched = futures_util::stream::iter(groups)
-                    .map(|group| self.fetch_pages(store, path, layer, source.clone(), kind, group))
+                    .map(|group| {
+                        self.fetch_pages(store, path, layer, source.clone(), kind, group, true)
+                    })
                     .buffer_unordered(4)
                     .try_collect::<Vec<_>>()
                     .await?;
@@ -112,7 +128,7 @@ impl PageCache {
 
     // Pages an earlier capture verified through the same service store never
     // join a cold transfer.
-    async fn warm_page(
+    pub(super) async fn warm_page(
         &self,
         store: &Store,
         path: &object_store::path::Path,
@@ -134,15 +150,17 @@ impl PageCache {
         }
     }
 
-    async fn fetch_pages(
+    /// Read the pages of one group. Only a caller that wants them again soon keeps them.
+    pub(super) async fn fetch_pages<T>(
         &self,
         store: &Store,
         path: &object_store::path::Path,
         layer: usize,
         source: std::ops::Range<u64>,
         kind: Kind,
-        group: LookupGroup,
-    ) -> Result<Vec<(Arc<Page>, Vec<usize>)>> {
+        group: Group<T>,
+        is_kept: bool,
+    ) -> Result<Vec<(Arc<Page>, T)>> {
         // Only adjacent requested pages share a transfer. Every page retains
         // its own authenticated reference, admission and cache ownership.
         let start = source
@@ -159,7 +177,7 @@ impl PageCache {
         }
         let source_bytes = source.end - source.start;
         let mut pages = Vec::with_capacity(group.pages.len());
-        for (reference, positions) in group.pages {
+        for (reference, wanted) in group.pages {
             let offset = reference.offset - group.range.start;
             let start = usize::try_from(offset)
                 .map_err(|_| corruption("page group offset cannot be represented"))?;
@@ -176,11 +194,14 @@ impl PageCache {
             };
             let key = (layer, source.start + reference.offset);
             let range = key.1..key.1 + u64::from(reference.bytes);
-            let page = self
-                .verify_and_retain(store, path, range, body, &verify)
-                .await?;
-            let page = self.remember_page(key, reference, kind, page)?;
-            pages.push((page, positions));
+            let page = if is_kept {
+                let page = self.verify_and_retain(store, path, range, body, &verify);
+                self.remember_page(key, reference, kind, page.await?)?
+            } else {
+                let page = verify(body).await;
+                page.inspect_err(|_| store.drop_local_blocks(path, &range))?
+            };
+            pages.push((page, wanted));
         }
         Ok(pages)
     }

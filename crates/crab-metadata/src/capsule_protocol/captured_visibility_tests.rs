@@ -1129,7 +1129,7 @@ async fn assert_closures(proof: &VisibilityReconciliation, closures: &Closures, 
             assert!(recollected.is_none_or(|held| held == closure.contains(object)));
         }
         assert_eq!(
-            captured.objects_in(known).await.unwrap(),
+            captured.objects_in(&[known]).await.unwrap(),
             self::oids(closure.iter().copied()),
         );
     }
@@ -1338,6 +1338,40 @@ async fn assert_missing(
 }
 
 #[tokio::test]
+async fn closures_are_listed_together_as_well_as_one_by_one() {
+    for seed in 1..=8_u64 {
+        let history = RandomHistory::new(seed).await;
+        let VisibilityReconciliation::Paged(mut captured) = history.paged().await else {
+            unreachable!()
+        };
+        let captured = Arc::make_mut(&mut captured);
+        for (step, (control, _)) in history.changes.iter().enumerate() {
+            // Some changes stay on their pages.
+            captured.loaded = if step % 3 == 1 { LOADED_OBJECTS } else { 0 };
+            captured.apply(control).await.unwrap();
+        }
+        let known = tips(captured);
+        let mut random = Random(seed);
+        for _ in 0..2 {
+            for _ in 0..100 {
+                let picked = (0..1 + random.below(6)).map(|_| known[random.below(known.len())]);
+                let (tips, closures): (Vec<_>, Vec<_>) = picked.unzip();
+                let held = tips.iter().flat_map(|tip| {
+                    let tip = u32::from_be_bytes(tip[16..].try_into().unwrap());
+                    &history.tips[&tip]
+                });
+                assert_eq!(
+                    captured.objects_in(&closures).await.unwrap(),
+                    oids(held.copied().collect::<BTreeSet<_>>()),
+                );
+            }
+            // The complete checkpoint gives the same lists.
+            captured.load_checkpoint().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn recorded_changes_tell_what_one_closure_lacks() {
     let mut connected = 0;
     for seed in 1..=8_u64 {
@@ -1351,7 +1385,7 @@ async fn recorded_changes_tell_what_one_closure_lacks() {
         let known = tips(&captured);
         assert!(known.len() > history.initial.len());
         for want in &known {
-            let objects = captured.objects_in(want.1).await.unwrap();
+            let objects = captured.objects_in(&[want.1]).await.unwrap();
             let tip = u32::from_be_bytes(want.0[16..].try_into().unwrap());
             assert_eq!(objects, oids(history.tips[&tip].iter().copied()));
             assert_eq!(
@@ -1580,7 +1614,7 @@ async fn check_recalled_tips(refs: u32) {
         let closure = &closures[step as usize];
         let known = find(&captured, tip(step)).unwrap();
         assert_eq!(
-            captured.objects_in(known).await.unwrap(),
+            captured.objects_in(&[known]).await.unwrap(),
             oids(closure.iter().copied())
         );
         let gained = closures[STEPS as usize].difference(closure);
@@ -1613,7 +1647,7 @@ async fn check_recalled_tips(refs: u32) {
     assert!(loaded.recall(main).await.unwrap());
     let known = find(&loaded, tip(STEPS - 5)).unwrap();
     assert_eq!(
-        loaded.objects_in(known).await.unwrap(),
+        loaded.objects_in(&[known]).await.unwrap(),
         oids(closures[(STEPS - 5) as usize].iter().copied())
     );
 }
@@ -1884,6 +1918,6 @@ async fn ordinary_updates_answer_from_memory_after_they_apply() {
     };
     let main = captured.closure("refs/heads/main").unwrap();
     assert_eq!(captured.contains_in(main, &asked).await.unwrap(), answer);
-    assert_eq!(captured.objects_in(main).await.unwrap().len(), 40);
+    assert_eq!(captured.objects_in(&[main]).await.unwrap().len(), 40);
     assert_eq!(requests.load(Relaxed), 0);
 }

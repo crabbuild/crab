@@ -17,6 +17,7 @@ use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
 
 use crate::capsule_protocol::{CapsuleTipBoundTransitions, CapsuleVisibilityTransition};
+use crate::fetch_negotiation::FetchSelection;
 use crate::{ReadError, Result};
 
 const OBJECT_BATCH_SIZE: usize = 32;
@@ -54,10 +55,11 @@ impl UploadPackObjectType {
         }
     }
 
+    /// Git leaves out no tag, because only a wanted or included one leads to others.
     fn matches(self, kind: gix_object::Kind) -> bool {
         matches!(
             (self, kind),
-            (Self::Tag, gix_object::Kind::Tag)
+            (_, gix_object::Kind::Tag)
                 | (Self::Commit, gix_object::Kind::Commit)
                 | (Self::Tree, gix_object::Kind::Tree)
                 | (Self::Blob, gix_object::Kind::Blob)
@@ -315,7 +317,7 @@ impl UploadPackFilter {
     #[must_use]
     pub fn is_catalog_exact(&self) -> bool {
         match self {
-            Self::BlobNone | Self::ObjectType(_) => true,
+            Self::BlobNone | Self::ObjectType(_) | Self::TreeDepth(0) => true,
             Self::Combine(filters) => {
                 !filters.is_empty() && filters.iter().all(Self::is_catalog_exact)
             }
@@ -347,6 +349,16 @@ pub struct UploadPackRequest {
     pub filter: UploadPackFilter,
 }
 
+impl UploadPackRequest {
+    /// Whether the client keeps complete history, apart from objects of the types that
+    /// it leaves out.
+    #[must_use]
+    pub fn is_ordinary(&self) -> bool {
+        visibility_selection_request_supported(self)
+            && (self.filter == UploadPackFilter::None || self.filter.is_catalog_exact())
+    }
+}
+
 /// Resulting object set and shallow updates for one fetch response.
 #[derive(Debug, Clone)]
 pub struct PackPlan {
@@ -371,8 +383,9 @@ pub struct PackPlan {
 enum VisibilitySource<'a> {
     Materialized(&'a GitVisibilityIndex),
     Catalog(&'a GitCatalogVisibilityIndex),
-    /// Authorization rooted in exact advertised ref tips.
-    TipBound {
+    /// All wants are proven to be visible, and so is whatever they reach.
+    Proven {
+        /// The advertised tips that `transitions` lead to.
         refs: &'a HashMap<String, ObjectId>,
         transitions: Option<&'a CapsuleTipBoundTransitions>,
     },
@@ -403,7 +416,7 @@ impl<'a> VisibilitySource<'a> {
                 };
                 Ok(visibility.contains_ordinal_in_ref(name, ordinal))
             }
-            Self::TipBound { refs, .. } => Ok(refs.get(name).is_some_and(|target| target == oid)),
+            Self::Proven { refs, .. } => Ok(refs.get(name).is_some_and(|target| target == oid)),
         }
     }
 
@@ -439,10 +452,7 @@ impl<'a> VisibilitySource<'a> {
                     })
                     .collect())
             }
-            Self::TipBound { refs, .. } => {
-                let authorized = !refs.is_empty();
-                Ok(object_ids.iter().map(|_| authorized).collect())
-            }
+            Self::Proven { .. } => Ok(vec![true; object_ids.len()]),
         }
     }
 
@@ -461,8 +471,8 @@ impl<'a> VisibilitySource<'a> {
                 let ordinals = visibility.ordinals_for_refs(refs.iter().map(String::as_str));
                 self.resolve_ordinals(operation, &ordinals).await
             }
-            Self::TipBound { .. } => Err(RemoteGitError::InternalInvariant {
-                invariant: "tip-bound visibility attempted ref closure materialization",
+            Self::Proven { .. } => Err(RemoteGitError::InternalInvariant {
+                invariant: "a plan without closures attempted to list one",
             }),
         }
     }
@@ -486,8 +496,8 @@ impl<'a> VisibilitySource<'a> {
                 );
                 self.resolve_ordinals(operation, &ordinals).await
             }
-            Self::TipBound { .. } => Err(RemoteGitError::InternalInvariant {
-                invariant: "tip-bound visibility attempted ref difference materialization",
+            Self::Proven { .. } => Err(RemoteGitError::InternalInvariant {
+                invariant: "a plan without closures attempted to compare two",
             }),
         }
     }
@@ -529,7 +539,7 @@ impl<'a> VisibilitySource<'a> {
                 };
                 self.resolve_ordinals(operation, &objects).await.map(Some)
             }
-            Self::TipBound { .. } => Ok(None),
+            Self::Proven { .. } => Ok(None),
         }
     }
 
@@ -642,12 +652,13 @@ pub async fn plan_upload_pack_tip_bound_with_transitions(
         ));
     }
     let visible = tip_bound_visible_refs(&repository.refs().entries, visible_ref_names);
-    if visible.is_empty() || request.wants.is_empty() {
+    let tips = visible.values().collect::<HashSet<_>>();
+    if request.wants.is_empty() || !request.wants.iter().all(|want| tips.contains(want)) {
         return Err(ReadError::UnauthorizedObject);
     }
     plan_upload_pack_inner(
         repository,
-        VisibilitySource::TipBound {
+        VisibilitySource::Proven {
             refs: &visible,
             transitions,
         },
@@ -656,6 +667,42 @@ pub async fn plan_upload_pack_tip_bound_with_transitions(
         cancellation,
     )
     .await
+}
+
+/// Plan for a client without history whose wants are proven to be visible.
+///
+/// Whatever such a want reaches is visible too, so this needs no closures. Returns
+/// `None` for other clients, and for a sparse filter, because that names a file of
+/// its own.
+pub(crate) async fn plan_fresh_clone(
+    repository: &RemoteGitRepository,
+    visible_ref_names: &[String],
+    request: &UploadPackRequest,
+    cancellation: &CancellationToken,
+) -> Result<Option<FetchSelection>> {
+    let is_sparse = filter_any(&request.filter, |filter| {
+        matches!(filter, UploadPackFilter::Sparse { .. })
+    });
+    if !request.haves.is_empty() || !request.shallow.is_empty() || is_sparse {
+        return Ok(None);
+    }
+    let references = &repository.refs().entries;
+    let native = native_request(references, visible_ref_names, request);
+    if let Some(selection) = if_long(repository, native, cancellation).await? {
+        return Ok(Some(FetchSelection::Native(selection)));
+    }
+    let visibility = VisibilitySource::Proven {
+        refs: &HashMap::new(),
+        transitions: None,
+    };
+    let plan = plan_upload_pack_inner(
+        repository,
+        visibility,
+        visible_ref_names,
+        request,
+        cancellation,
+    );
+    Ok(Some(FetchSelection::Planned(Box::new(plan.await?))))
 }
 
 /// Return whether authenticated transitions cover every advertised want from client haves.
@@ -705,9 +752,10 @@ fn tip_bound_visible_refs(
     references: &[RepositoryRef],
     visible_ref_names: &[String],
 ) -> HashMap<String, ObjectId> {
+    let visible = visible_ref_names.iter().collect::<HashSet<_>>();
     references
         .iter()
-        .filter(|reference| visible_ref_names.contains(&reference.name))
+        .filter(|reference| visible.contains(&reference.name))
         .map(|reference| (reference.name.clone(), reference.target))
         .collect()
 }
@@ -766,22 +814,19 @@ async fn plan_upload_pack_inner(
 async fn authorize_wants_source(
     operation: &OperationContext,
     visibility: &VisibilitySource<'_>,
+    references: &[RepositoryRef],
     visible_ref_names: &[String],
     wants: &[ObjectId],
 ) -> crab_remote_git::Result<()> {
-    if let VisibilitySource::TipBound { refs, .. } = visibility {
-        for want in wants {
-            if !refs.values().any(|target| target == want) {
-                tracing::debug!(want = %want, "tip-bound want is not an advertised ref tip");
-                return Err(RemoteGitError::AuthorizationDenied);
-            }
-        }
-        return Ok(());
-    }
+    // A visible ref shows its own tip. A clone can want thousands of them, and each other
+    // want is looked up in the closures of all refs.
+    let tips = visible_tips(references, visible_ref_names);
+    let open = wants.iter().filter(|want| !tips.contains_key(*want));
+    let open = open.copied().collect::<Vec<_>>();
     let authorized = visibility
-        .contains_for_refs(operation, visible_ref_names, wants)
+        .contains_for_refs(operation, visible_ref_names, &open)
         .await?;
-    for (want, authorized) in wants.iter().zip(authorized) {
+    for (want, authorized) in open.iter().zip(authorized) {
         if !authorized {
             tracing::debug!(want = %want, "upload-pack want is outside the visible catalog closure");
             return Err(RemoteGitError::AuthorizationDenied);
@@ -967,11 +1012,13 @@ async fn plan_with_operation(
         haves = request.haves.len(),
         "upload-pack plan authorization started"
     );
-    authorize_wants_source(operation, visibility, visible_ref_names, &request.wants).await?;
+    let references = &repository.refs().entries;
+    let wants = &request.wants;
+    authorize_wants_source(operation, visibility, references, visible_ref_names, wants).await?;
     tracing::debug!("upload-pack plan authorization completed");
     let started = Instant::now();
     let maximum_objects = operation.max_logical_objects();
-    if let VisibilitySource::TipBound { refs, transitions } = visibility
+    if let VisibilitySource::Proven { refs, transitions } = visibility
         && let Some(plan) =
             plan_from_tip_bound_transitions(refs, *transitions, request, maximum_objects)?
     {
@@ -984,7 +1031,7 @@ async fn plan_with_operation(
         );
         return Ok(plan);
     }
-    if !matches!(visibility, VisibilitySource::TipBound { .. }) {
+    if !matches!(visibility, VisibilitySource::Proven { .. }) {
         // Exact catalog filters can be planned from the ordinal sidecar without
         // materializing the full closure. Try that path before the unfiltered
         // visibility shortcut, which intentionally handles only filter=none.
@@ -1088,7 +1135,7 @@ async fn plan_with_operation(
         }
     }
 
-    let mut common_haves = if matches!(visibility, VisibilitySource::TipBound { .. }) {
+    let mut common_haves = if matches!(visibility, VisibilitySource::Proven { .. }) {
         // Do not trust arbitrary client haves when the large visibility
         // dictionary is intentionally cold. The traversal below promotes only
         // commit haves encountered on the authenticated tip closure.
@@ -1282,7 +1329,7 @@ async fn plan_with_operation(
                 }
             }
             selected_commit |= object.kind == gix_object::Kind::Commit;
-            let encountered_client_have = matches!(visibility, VisibilitySource::TipBound { .. })
+            let encountered_client_have = matches!(visibility, VisibilitySource::Proven { .. })
                 && client_haves.contains(&item.oid)
                 && object.kind == gix_object::Kind::Commit;
             if encountered_client_have {
@@ -1321,9 +1368,10 @@ async fn plan_with_operation(
     }
 
     if request.include_tags {
+        let visible = visible_ref_names.iter().collect::<HashSet<_>>();
         for reference in &repository.refs().entries {
             if !reference.name.starts_with("refs/tags/")
-                || !visible_ref_names.iter().any(|name| name == &reference.name)
+                || !visible.contains(&reference.name)
                 || !reference.peeled.is_some_and(|oid| selected.contains(&oid))
             {
                 continue;
@@ -1417,6 +1465,35 @@ fn visibility_selection_request_supported(request: &UploadPackRequest) -> bool {
         && !request.deepen_relative
 }
 
+/// List what the visible refs point at, each with the first ref that does.
+fn visible_tips<'a>(
+    references: &'a [RepositoryRef],
+    visible_ref_names: &[String],
+) -> HashMap<ObjectId, &'a str> {
+    let visible = visible_ref_names.iter().collect::<HashSet<_>>();
+    let mut tips = HashMap::new();
+    for reference in references {
+        if visible.contains(&reference.name) {
+            tips.entry(reference.target).or_insert(&*reference.name);
+        }
+    }
+    tips
+}
+
+/// List what no filter leaves out: the wants and, as in Git, the objects that wanted
+/// tags finally name.
+fn explicit_objects(references: &[RepositoryRef], wants: &[ObjectId]) -> HashSet<ObjectId> {
+    let mut explicit = wants.iter().copied().collect::<HashSet<_>>();
+    let wanted = references
+        .iter()
+        .filter(|reference| explicit.contains(&reference.target));
+    let tagged = wanted
+        .filter_map(|reference| reference.peeled)
+        .collect::<Vec<_>>();
+    explicit.extend(tagged);
+    explicit
+}
+
 async fn visibility_object_selection(
     operation: &OperationContext,
     references: &[RepositoryRef],
@@ -1433,19 +1510,9 @@ async fn visibility_object_selection(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let Some(mut selected_refs) = request
-        .wants
-        .iter()
-        .map(|want| {
-            references
-                .iter()
-                .find(|reference| {
-                    visible.contains(reference.name.as_str()) && reference.target == *want
-                })
-                .map(|reference| reference.name.as_str())
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    let tips = visible_tips(references, visible_ref_names);
+    let selected_refs = request.wants.iter().map(|want| tips.get(want).copied());
+    let Some(mut selected_refs) = selected_refs.collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
 
@@ -1467,13 +1534,14 @@ async fn visibility_object_selection(
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect::<Vec<_>>();
+            let wanted = selected_refs.iter().copied().collect::<HashSet<_>>();
             let tag_references = references
                 .iter()
                 .filter_map(|reference| {
                     let peeled = reference.peeled?;
-                    (reference.name.starts_with("refs/tags/")
-                        && visible.contains(reference.name.as_str()))
-                    .then_some((reference.name.as_str(), peeled))
+                    let name = reference.name.as_str();
+                    let is_open = visible.contains(name) && !wanted.contains(name);
+                    (is_open && name.starts_with("refs/tags/")).then_some((name, peeled))
                 })
                 .collect::<Vec<_>>();
             let tag_targets = tag_references
@@ -1600,19 +1668,9 @@ fn plan_from_visibility(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let Some(mut selected_refs) = request
-        .wants
-        .iter()
-        .map(|want| {
-            references
-                .iter()
-                .find(|reference| {
-                    visible.contains(reference.name.as_str()) && reference.target == *want
-                })
-                .map(|reference| reference.name.as_str())
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    let tips = visible_tips(references, visible_ref_names);
+    let selected_refs = request.wants.iter().map(|want| tips.get(want).copied());
+    let Some(mut selected_refs) = selected_refs.collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
 
@@ -1727,11 +1785,37 @@ fn catalog_filter_accepts(filter: &UploadPackFilter, kind: gix_object::Kind) -> 
     match filter {
         UploadPackFilter::BlobNone => kind != gix_object::Kind::Blob,
         UploadPackFilter::ObjectType(expected) => expected.matches(kind),
+        UploadPackFilter::TreeDepth(0) => {
+            !matches!(kind, gix_object::Kind::Tree | gix_object::Kind::Blob)
+        }
         UploadPackFilter::Combine(filters) => filters
             .iter()
             .all(|filter| catalog_filter_accepts(filter, kind)),
         _ => false,
     }
+}
+
+/// Keep what a filter by kind accepts, and what no filter leaves out. Returns `None`
+/// if the kind of some object is not known.
+pub(crate) fn keep_accepted(
+    references: &[RepositoryRef],
+    request: &UploadPackRequest,
+    objects: Vec<ObjectId>,
+    kinds: Vec<Option<gix_object::Kind>>,
+) -> Option<Vec<ObjectId>> {
+    if kinds.len() != objects.len() || kinds.iter().any(Option::is_none) {
+        tracing::debug!(
+            requested_objects = objects.len(),
+            "published Git object-kind metadata is incomplete; using bounded upload-pack traversal"
+        );
+        return None;
+    }
+    let explicit = explicit_objects(references, &request.wants);
+    let kept = objects.into_iter().zip(kinds).filter_map(|(oid, kind)| {
+        let is_accepted = catalog_filter_accepts(&request.filter, kind?);
+        (is_accepted || explicit.contains(&oid)).then_some(oid)
+    });
+    Some(kept.collect())
 }
 
 fn gix_kind(kind: crab_metadata::git_object_locator::GitObjectKind) -> gix_object::Kind {
@@ -1795,12 +1879,9 @@ async fn plan_from_visibility_catalog(
         return Ok(None);
     };
     let kinds = match visibility {
-        VisibilitySource::Materialized(_) => operation
-            .pinned_object_metadata(&selection.objects)
-            .await?
-            .into_iter()
-            .map(|metadata| metadata.kind)
-            .collect(),
+        VisibilitySource::Materialized(_) => {
+            operation.pinned_object_kinds(&selection.objects).await?
+        }
         VisibilitySource::Catalog(_) => {
             let object_bytes = selection
                 .objects
@@ -1813,31 +1894,18 @@ async fn plan_from_visibility_catalog(
                         })
                 })
                 .collect::<std::result::Result<Vec<[u8; 20]>, RemoteGitError>>()?;
-            operation.catalog_object_kinds(&object_bytes).await?
+            let kinds = operation.catalog_object_kinds(&object_bytes).await?;
+            kinds.into_iter().map(|kind| kind.map(gix_kind)).collect()
         }
-        VisibilitySource::TipBound { .. } => {
+        VisibilitySource::Proven { .. } => {
             return Err(RemoteGitError::InternalInvariant {
-                invariant: "tip-bound visibility attempted catalog filter planning",
+                invariant: "a plan without closures attempted to filter one",
             });
         }
     };
-    if kinds.len() != selection.objects.len() || kinds.iter().any(Option::is_none) {
-        tracing::debug!(
-            requested_objects = selection.objects.len(),
-            "published Git object-kind metadata is incomplete; using bounded upload-pack traversal"
-        );
+    let Some(object_ids) = keep_accepted(references, request, selection.objects, kinds) else {
         return Ok(None);
-    }
-    let roots = request.wants.iter().copied().collect::<HashSet<_>>();
-    let object_ids = selection
-        .objects
-        .into_iter()
-        .zip(kinds)
-        .filter_map(|(oid, kind)| {
-            let kind = kind.map(gix_kind)?;
-            (roots.contains(&oid) || catalog_filter_accepts(&request.filter, kind)).then_some(oid)
-        })
-        .collect::<Vec<_>>();
+    };
     Ok(Some(PackPlan {
         wants: request.wants.clone(),
         common_haves: selection.common_haves,
@@ -1865,19 +1933,9 @@ async fn plan_from_visibility_catalog_ordinals(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let Some(mut selected_refs) = request
-        .wants
-        .iter()
-        .map(|want| {
-            references
-                .iter()
-                .find(|reference| {
-                    visible.contains(reference.name.as_str()) && reference.target == *want
-                })
-                .map(|reference| reference.name.as_str())
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    let tips = visible_tips(references, visible_ref_names);
+    let selected_refs = request.wants.iter().map(|want| tips.get(want).copied());
+    let Some(mut selected_refs) = selected_refs.collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
 
@@ -1944,7 +2002,9 @@ async fn plan_from_visibility_catalog_ordinals(
         );
         return Ok(None);
     }
-    let root_ordinals = operation.catalog_object_ordinals(&request.wants).await?;
+    let explicit = explicit_objects(references, &request.wants);
+    let explicit = explicit.into_iter().collect::<Vec<_>>();
+    let root_ordinals = operation.catalog_object_ordinals(&explicit).await?;
     let root_ordinals = root_ordinals
         .into_iter()
         .collect::<Option<HashSet<_>>>()
@@ -2047,11 +2107,11 @@ fn shallow_closure_tags_are_complete(
     object_ids: &[ObjectId],
 ) -> bool {
     let selected = object_ids.iter().copied().collect::<HashSet<_>>();
+    let visible = visible_ref_names.iter().collect::<HashSet<_>>();
     references
         .iter()
         .filter(|reference| {
-            reference.name.starts_with("refs/tags/")
-                && visible_ref_names.iter().any(|name| name == &reference.name)
+            reference.name.starts_with("refs/tags/") && visible.contains(&reference.name)
         })
         .all(|reference| {
             let Some(peeled) = reference.peeled else {
@@ -2076,7 +2136,8 @@ pub(crate) const NATIVE_FETCH_COMMITS: usize = 1_024;
 /// non-deepening fetch with a visible have and boundary, and to a fresh clone
 /// with a depth, a filter Git applies without reading other objects, or both.
 /// Returns `None`, keeping the object planner and its authorization errors,
-/// for other requests, when the walk ends within `NATIVE_FETCH_COMMITS`
+/// for other requests, when the kinds that all packs record are enough to filter
+/// complete closures, when the walk ends within `NATIVE_FETCH_COMMITS`
 /// commits and when the packs don't fit on the local disk that responses may
 /// use. Callers generate the response with
 /// `RemoteGitRepository::generate_native_fetch_pack`.
@@ -2093,6 +2154,28 @@ pub async fn native_fetch(
         visible_ref_names,
         request,
     ) else {
+        return Ok(None);
+    };
+    if visibility_selection_request_supported(request)
+        && request.filter.is_catalog_exact()
+        && repository.tells_object_kinds()
+    {
+        let tips = visible_tips(&repository.refs().entries, visible_ref_names);
+        if request.wants.iter().all(|want| tips.contains_key(want)) {
+            return Ok(None);
+        }
+    }
+    if_long(repository, Some(selection), cancellation).await
+}
+
+/// Keep Git's own selection if its commit walk is long and this disk has room for the
+/// packs.
+async fn if_long(
+    repository: &RemoteGitRepository,
+    selection: Option<NativeFetch>,
+    cancellation: &CancellationToken,
+) -> Result<Option<NativeFetch>> {
+    let Some(selection) = selection else {
         return Ok(None);
     };
     if !repository.can_fetch_natively()? {
@@ -2185,9 +2268,10 @@ async fn commit_walk_is_long(
     Ok(false)
 }
 
-fn native_fetch_selection(
+/// Describe a request to Git as if its client had nothing. Returns `None` if Git
+/// cannot select what the request asks for.
+fn native_request(
     references: &[RepositoryRef],
-    visibility: &GitVisibilityIndex,
     visible_ref_names: &[String],
     request: &UploadPackRequest,
 ) -> Option<NativeFetch> {
@@ -2200,46 +2284,6 @@ fn native_fetch_selection(
         return None;
     }
     let filter = native_filter(&request.filter)?;
-    let visible = |oid: &ObjectId| {
-        <[u8; 20]>::try_from(oid.as_bytes()).is_ok_and(|oid| {
-            visibility.contains_for_refs(visible_ref_names.iter().map(String::as_str), &oid)
-        })
-    };
-    if !request.wants.iter().all(visible) {
-        return None;
-    }
-    let (common_haves, shallow) = if request.haves.is_empty() && request.shallow.is_empty() {
-        // A clone without depth or filter takes the complete-closure paths.
-        if request.deepen.is_none() && filter.is_none() {
-            return None;
-        }
-        (Vec::new(), Vec::new())
-    } else {
-        // An existing shallow client's ordinary fetch, whose walk merges of
-        // older history take past its boundaries.
-        if request.deepen.is_some() || filter.is_some() {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        let common_haves = request
-            .haves
-            .iter()
-            .copied()
-            .filter(|oid| visible(oid) && seen.insert(*oid))
-            .collect::<Vec<_>>();
-        // Visible wants reach only visible commits, so a boundary outside every
-        // visible closure cannot cut Git's walk.
-        let shallow = request
-            .shallow
-            .iter()
-            .copied()
-            .filter(visible)
-            .collect::<Vec<_>>();
-        if common_haves.is_empty() || shallow.is_empty() {
-            return None;
-        }
-        (common_haves, shallow)
-    };
     let visible_refs = visible_ref_names
         .iter()
         .map(String::as_str)
@@ -2263,11 +2307,62 @@ fn native_fetch_selection(
     };
     Some(NativeFetch {
         wants: request.wants.clone(),
-        common_haves,
-        shallow,
         deepen: request.deepen,
         filter,
         included_tags,
+        ..NativeFetch::default()
+    })
+}
+
+fn native_fetch_selection(
+    references: &[RepositoryRef],
+    visibility: &GitVisibilityIndex,
+    visible_ref_names: &[String],
+    request: &UploadPackRequest,
+) -> Option<NativeFetch> {
+    let fetch = native_request(references, visible_ref_names, request)?;
+    let visible = |oid: &ObjectId| {
+        <[u8; 20]>::try_from(oid.as_bytes()).is_ok_and(|oid| {
+            visibility.contains_for_refs(visible_ref_names.iter().map(String::as_str), &oid)
+        })
+    };
+    let tips = visible_tips(references, visible_ref_names);
+    let mut wants = request.wants.iter();
+    if !wants.all(|want| tips.contains_key(want) || visible(want)) {
+        return None;
+    }
+    let is_plain = fetch.deepen.is_none() && fetch.filter.is_none();
+    if request.haves.is_empty() && request.shallow.is_empty() {
+        // A clone without depth or filter takes the complete-closure paths.
+        return (!is_plain).then_some(fetch);
+    }
+    // An existing shallow client's ordinary fetch, whose walk merges of older history
+    // take past its boundaries.
+    if !is_plain {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let common_haves = request
+        .haves
+        .iter()
+        .copied()
+        .filter(|oid| visible(oid) && seen.insert(*oid))
+        .collect::<Vec<_>>();
+    // Visible wants reach only visible commits, so a boundary outside every visible
+    // closure cannot cut Git's walk.
+    let shallow = request
+        .shallow
+        .iter()
+        .copied()
+        .filter(visible)
+        .collect::<Vec<_>>();
+    if common_haves.is_empty() || shallow.is_empty() {
+        return None;
+    }
+    Some(NativeFetch {
+        common_haves,
+        shallow,
+        ..fetch
     })
 }
 
@@ -2276,7 +2371,7 @@ fn native_fetch_selection(
 ///
 /// A sparse filter reads its specification from a blob, which Git would take
 /// from the pinned inventory without Crab's generation authorization.
-fn native_filter(filter: &UploadPackFilter) -> Option<Option<String>> {
+pub(crate) fn native_filter(filter: &UploadPackFilter) -> Option<Option<String>> {
     fn native(filter: &UploadPackFilter) -> bool {
         match filter {
             UploadPackFilter::Sparse { .. } => false,

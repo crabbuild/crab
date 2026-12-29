@@ -766,6 +766,7 @@ fn shallow_closure_include_tags_requires_complete_visible_tag_objects() {
 #[test]
 fn catalog_filter_supports_kind_only_combinations_and_rejects_contextual_filters() {
     assert!(UploadPackFilter::BlobNone.is_catalog_exact());
+    assert!(UploadPackFilter::TreeDepth(0).is_catalog_exact());
     assert!(UploadPackFilter::ObjectType(UploadPackObjectType::Tree,).is_catalog_exact());
     assert!(
         UploadPackFilter::Combine(vec![
@@ -804,6 +805,55 @@ fn catalog_filter_keeps_explicit_wants_and_matches_catalogued_kinds() {
         &UploadPackFilter::ObjectType(UploadPackObjectType::Blob),
         gix_object::Kind::Tree
     ));
+    let without_trees = [
+        gix_object::Kind::Commit,
+        gix_object::Kind::Tag,
+        gix_object::Kind::Tree,
+        gix_object::Kind::Blob,
+    ]
+    .map(|kind| catalog_filter_accepts(&UploadPackFilter::TreeDepth(0), kind));
+    assert_eq!(without_trees, [true, true, false, false]);
+    assert!(catalog_filter_accepts(
+        &UploadPackFilter::ObjectType(UploadPackObjectType::Commit),
+        gix_object::Kind::Tag
+    ));
+}
+
+#[test]
+fn a_tip_goes_by_the_first_visible_ref_that_has_it() {
+    let reference = |name: &str, target| RepositoryRef {
+        name: name.to_owned(),
+        target,
+        peeled: None,
+    };
+    let references = [
+        reference("refs/heads/hidden", oid('1')),
+        reference("refs/heads/main", oid('1')),
+        reference("refs/heads/other", oid('1')),
+        reference("refs/heads/secret", oid('2')),
+    ];
+    let visible = ["refs/heads/main", "refs/heads/other"].map(str::to_owned);
+    assert_eq!(
+        visible_tips(&references, &visible),
+        HashMap::from([(oid('1'), "refs/heads/main")])
+    );
+}
+
+#[test]
+fn a_filter_leaves_out_neither_wants_nor_what_wanted_tags_name() {
+    let tag = |name: &str, target, peeled| RepositoryRef {
+        name: name.to_owned(),
+        target,
+        peeled: Some(peeled),
+    };
+    let references = [
+        tag("refs/tags/wanted", oid('1'), oid('2')),
+        tag("refs/tags/other", oid('3'), oid('4')),
+    ];
+    assert_eq!(
+        explicit_objects(&references, &[oid('1'), oid('5')]),
+        HashSet::from([oid('1'), oid('2'), oid('5')])
+    );
 }
 
 #[test]

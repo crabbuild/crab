@@ -13,7 +13,8 @@ use crate::shared_collections::{SharedList, SharedRows};
 use crab_storage::Store;
 use futures_util::StreamExt;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
@@ -170,14 +171,6 @@ fn admit_query(oids: &[[u8; 20]]) -> Result<()> {
         .and_then(|n| n.checked_mul(64))
         .ok_or_else(|| corrupt_path("captured visibility", "query size overflows"))?;
     PageWork::new(MAX_CATALOG_BYTES, 0).admit_materialized(bytes)
-}
-
-fn complete_closure(index: &GitVisibilityIndex, name: &str) -> Option<Vec<[u8; 20]>> {
-    index.contains_ref(name).then(|| {
-        let mut objects = index.objects_for_refs([name]);
-        objects.sort_unstable();
-        objects
-    })
 }
 
 /// The exact closure of `tip`, as its difference from the closure of `parent`.
@@ -338,12 +331,30 @@ impl Initial {
         }
     }
 
-    async fn objects(&self, store: &Store, name: &str) -> Result<Vec<[u8; 20]>> {
-        match self {
-            Self::Complete(index) => Ok(complete_closure(index, name)),
-            Self::Paged(reader) => reader.objects_in_ref(store, name).await,
-        }?
-        .ok_or_else(|| corrupt_path("checkpoint visibility", "captured initial ref is absent"))
+    /// List what the closures of some refs hold together. Each name comes with objects
+    /// that do not count as its own.
+    async fn objects(
+        &self,
+        store: &Store,
+        refs: Vec<(&str, HashSet<[u8; 20]>)>,
+    ) -> Result<Vec<[u8; 20]>> {
+        let index = match self {
+            Self::Complete(index) => index,
+            Self::Paged(reader) => return reader.objects_in_refs(store, refs).await,
+        };
+        if refs.iter().any(|(name, _)| !index.contains_ref(name)) {
+            return Err(corrupt_path(
+                "checkpoint visibility",
+                "captured initial ref is absent",
+            ));
+        }
+        let whole = refs.iter().filter(|(_, without)| without.is_empty());
+        let mut objects = index.objects_for_refs(whole.map(|(name, _)| *name));
+        for (name, without) in refs.iter().filter(|(_, without)| !without.is_empty()) {
+            let listed = index.objects_for_refs([*name]).into_iter();
+            objects.extend(listed.filter(|oid| !without.contains(oid)));
+        }
+        Ok(objects)
     }
 
     async fn contains(&self, store: &Store, name: &str, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
@@ -1061,40 +1072,50 @@ impl CapturedVisibility {
         Ok(())
     }
 
-    /// List one known closure in ascending order. This reads whole sets.
-    pub async fn objects_in(&self, closure: Closure) -> Result<Vec<[u8; 20]>> {
-        let mut next = Some(closure.0);
-        // The newest change of an object decides, so read the layers newest first.
-        let mut decided = BTreeMap::new();
+    /// List what some known closures hold together, in ascending order. This reads
+    /// whole sets, but each only once.
+    pub async fn objects_in(&self, closures: &[Closure]) -> Result<Vec<[u8; 20]>> {
+        // Each layer to read, with the objects that do not count there because every way
+        // from a listed closure to it passes a newer layer that removed them.
+        let listed = closures.iter().map(|closure| (closure.0, HashSet::new()));
+        let mut open = listed.collect::<BTreeMap<_, _>>();
+        let mut initial = Vec::new();
         let mut objects = Vec::new();
-        while let Some(index) = next {
+        // A closure comes after the ones that it builds on, so the last layer has met all
+        // that lead to it.
+        while let Some((index, mut removed)) = open.pop_last() {
             let layer = self.layer(index)?;
             if let Evidence::Initial(name) = &layer.evidence {
-                objects = self.initial.objects(&self.store, name).await?;
-                break;
+                initial.push((name.as_str(), removed));
+                continue;
             }
             let changes = layer.evidence.changes(&self.store).await?;
             let changes = changes.ok_or_else(|| {
                 MetadataError::Internal("a closure layer has no changes".to_owned())
             })?;
-            if layer.evidence.replaces() {
-                objects.clone_from(&changes.added);
-                break;
-            }
-            for (oids, present) in [(&changes.added, true), (&changes.removed, false)] {
-                for oid in oids {
-                    decided.entry(*oid).or_insert(present);
+            let added = changes.added.iter();
+            objects.extend(added.filter(|oid| !removed.contains(*oid)));
+            let Some(base) = layer.base() else {
+                continue;
+            };
+            removed.extend(changes.removed.iter().copied());
+            match open.entry(base) {
+                Entry::Vacant(entry) => {
+                    entry.insert(removed);
+                }
+                Entry::Occupied(mut entry) => {
+                    let others = entry.get_mut();
+                    if removed.len() < others.len() {
+                        std::mem::swap(others, &mut removed);
+                    }
+                    others.retain(|oid| removed.contains(oid));
                 }
             }
-            next = layer.parent;
         }
-        objects.retain(|oid| !decided.contains_key(oid));
-        objects.extend(
-            decided
-                .into_iter()
-                .filter_map(|(oid, present)| present.then_some(oid)),
-        );
-        objects.sort_unstable();
+        objects.extend(self.initial.objects(&self.store, initial).await?);
+        // The checkpoint's objects mostly are in order already.
+        objects.sort();
+        objects.dedup();
         Ok(objects)
     }
 

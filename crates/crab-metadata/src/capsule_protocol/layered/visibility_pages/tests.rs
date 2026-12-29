@@ -1,6 +1,7 @@
 use super::*;
 use crab_storage::{Store, StoreLayout};
 use object_store::memory::InMemory;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -171,7 +172,7 @@ fn overlapping_snapshot(common: usize, count: usize, per_ref: usize) -> LayeredV
         GitVisibilityClosure::Sparse(vec![position(0)]),
     );
     LayeredVisibilitySnapshot {
-        catalog_digest: "1".repeat(64),
+        catalog_digest: source_catalog_digest(&[]).unwrap(),
         member_admission: Some(vec![LayeredObjectMember::new(0, 0); objects.len()]),
         objects,
         refs,
@@ -186,12 +187,22 @@ fn object(value: u32) -> [u8; 20] {
     oid
 }
 
-async fn reader_for_bytes(bytes: Bytes) -> (StoreLayout<Store>, LayeredVisibilityReader) {
+async fn reader_for_bytes(
+    bytes: Bytes,
+    maximum: u64,
+) -> (
+    StoreLayout<Store>,
+    LayeredVisibilityReader,
+    Arc<AtomicUsize>,
+) {
     let descriptor = Descriptor::decode(&bytes).unwrap();
-    let layout = StoreLayout::new(
-        Store::new(Arc::new(InMemory::new())),
-        "base-pages".to_owned(),
-    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+    let layout = StoreLayout::new(store, "base-pages".to_owned());
     let hash = blake3::hash(&bytes).to_hex().to_string();
     let range = PackRange::new(0, &bytes).unwrap();
     layout
@@ -200,9 +211,10 @@ async fn reader_for_bytes(bytes: Bytes) -> (StoreLayout<Store>, LayeredVisibilit
         .await
         .unwrap();
     let reader =
-        LayeredVisibilityReader::new(&layout, &hash, range, descriptor, Vec::new(), 128 * 1024)
+        LayeredVisibilityReader::new(&layout, &hash, range, descriptor, Vec::new(), maximum)
             .unwrap();
-    (layout, reader)
+    reads.store(0, Ordering::SeqCst);
+    (layout, reader, reads)
 }
 
 #[tokio::test]
@@ -230,7 +242,7 @@ async fn shared_membership_matches_each_ref_and_keeps_retention_separate() {
     };
     let bytes = snapshot.encode().unwrap();
     assert_eq!(LayeredVisibilitySnapshot::decode(&bytes).unwrap(), snapshot);
-    let (layout, reader) = reader_for_bytes(bytes).await;
+    let (layout, reader, _) = reader_for_bytes(bytes, 128 * 1024).await;
     let mut requested = (0..=201).map(object).collect::<Vec<_>>();
     requested.extend([object(100), object(200)]);
     for (name, closure) in &snapshot.refs {
@@ -472,6 +484,142 @@ async fn paged_member_selection_preserves_order_misses_and_cache_reuse() {
         expected
     );
     assert_eq!(reads.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn refs_list_exactly_what_their_closures_hold_together() {
+    let objects = (1..=5_000).map(object).collect::<Vec<_>>();
+    let refs = [
+        ("refs/heads/main", (0..4_900).collect()),
+        ("refs/heads/one", vec![4_950]),
+        ("refs/heads/none", Vec::new()),
+    ];
+    let refs = refs.map(|(name, positions)| {
+        let closure = GitVisibilityClosure::from_positions(positions, objects.len());
+        (name.to_owned(), closure.unwrap())
+    });
+    let plain = LayeredVisibilitySnapshot {
+        catalog_digest: source_catalog_digest(&[]).unwrap(),
+        objects,
+        member_admission: None,
+        refs: BTreeMap::from(refs),
+        transitions: BTreeMap::new(),
+        incremental_history: BTreeMap::new(),
+    };
+    let shared = overlapping_snapshot(4_000, 32, 30);
+    for (snapshot, is_shared) in [(plain, false), (shared, true)] {
+        let bytes = snapshot.encode().unwrap();
+        let descriptor = Descriptor::decode(&bytes).unwrap();
+        assert_eq!(descriptor.shared.is_some(), is_shared);
+        let (layout, reader, _) = reader_for_bytes(bytes, 16 << 20).await;
+        let closures = snapshot.refs.iter().map(|(name, closure)| {
+            let positions = closure.positions().into_iter();
+            let objects = positions.map(|position| snapshot.objects[position as usize]);
+            (name.as_str(), objects.collect::<HashSet<_>>())
+        });
+        let closures = closures.collect::<Vec<_>>();
+        // Some objects do not count for any ref, and others not for one in seven.
+        let without = |closure: usize| {
+            let objects = closures[closure].1.iter().copied();
+            let kinds = [0, 1 + closure as u8 % 7];
+            objects.filter(move |oid| kinds.contains(&(oid[19] % 8)))
+        };
+        let all = 0..closures.len();
+        let mut lists = all
+            .clone()
+            .map(|closure| vec![(closure, HashSet::new())])
+            .collect::<Vec<_>>();
+        lists.push(lists.concat());
+        lists.push(
+            all.map(|closure| (closure, without(closure).collect()))
+                .collect(),
+        );
+        // The same ref can come once more, with objects that do not count.
+        lists.push(lists[lists.len() - 2..].concat());
+        for list in lists {
+            let held = list.iter();
+            let held = held.flat_map(|(closure, without)| closures[*closure].1.difference(without));
+            let held = held.copied().collect::<BTreeSet<_>>();
+            let refs = list.iter();
+            let refs = refs.map(|(closure, without)| (closures[*closure].0, without.clone()));
+            let listed = reader.objects_in_refs(layout.store(), refs.collect());
+            assert!(listed.await.unwrap().into_iter().eq(held));
+        }
+        let missing = vec![("refs/heads/missing", HashSet::new())];
+        let missing = reader.objects_in_refs(layout.store(), missing).await;
+        assert!(missing.is_err());
+    }
+}
+
+#[tokio::test]
+async fn refs_list_no_object_that_the_checkpoint_did_not_retain() {
+    // The one object is looked up in a large dictionary and searched for in a small one.
+    for retained in [3, 2_048] {
+        let mut writer = Writer::default();
+        let rows = |oids: std::ops::Range<u32>| {
+            let rows = oids.map(|oid| (object(oid).to_vec(), Vec::new()));
+            rows.collect()
+        };
+        let objects = writer.tree(Kind::CheckpointObjects, rows(0..retained));
+        let escaped = writer.tree(Kind::CheckpointSets, rows(retained..retained + 1));
+        let name = "refs/heads/main".to_owned();
+        let key = blake3::hash(name.as_bytes()).as_bytes().to_vec();
+        let row = RefRow {
+            name,
+            objects: Some(escaped.unwrap()),
+            shared: None,
+            recent_present: false,
+            recent: None,
+            history_present: false,
+            history: None,
+        };
+        let refs = writer.tree(Kind::CheckpointRefs, vec![(key, json(&row).unwrap())]);
+        let mut section = writer.bytes;
+        let descriptor = Descriptor {
+            version: 1,
+            catalog_digest: source_catalog_digest(&[]).unwrap(),
+            body_bytes: section.len() as u64,
+            body_hash: *blake3::hash(&section).as_bytes(),
+            object_count: retained,
+            member_admission: false,
+            objects: Some(objects.unwrap()),
+            refs: Some(refs.unwrap()),
+            shared: None,
+        };
+        let descriptor = json(&descriptor).unwrap();
+        section.extend_from_slice(&descriptor);
+        crate::pages::put_u32(&mut section, descriptor.len()).unwrap();
+        section.extend_from_slice(MAGIC);
+        let (layout, reader, _) = reader_for_bytes(section.into(), 1 << 20).await;
+        let main = vec![("refs/heads/main", HashSet::new())];
+        let listed = reader.objects_in_refs(layout.store(), main);
+        let refused = listed.await.unwrap_err().to_string();
+        assert!(refused.contains("escapes its retained"), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn listed_refs_take_a_few_reads_of_neighbouring_pages() {
+    let (layout, _, reader, reads) = fixture(50_000, 128 * 1024 * 1024).await;
+    let main = vec![("refs/heads/main", HashSet::new())];
+    let listed = reader.objects_in_refs(layout.store(), main);
+    assert_eq!(listed.await.unwrap().len(), 50_000);
+    // The row of the ref, then a root and two runs of leaves for both the closure and
+    // the dictionary.
+    assert_eq!(reads.load(Ordering::SeqCst), 7);
+
+    let snapshot = overlapping_snapshot(32_000, 256, 8);
+    let bytes = snapshot.encode().unwrap();
+    let (layout, reader, reads) = reader_for_bytes(bytes, 16 << 20).await;
+    let refs = snapshot.refs.keys();
+    let refs = refs.map(|name| (name.as_str(), HashSet::new())).collect();
+    let listed = reader.objects_in_refs(layout.store(), refs).await.unwrap();
+    // All but the last object belong to some ref.
+    assert_eq!(listed.len(), snapshot.objects.len() - 1);
+    // A root and two runs of leaves for the rows of the refs, one read for the tag's set and
+    // one for the tables of all branches. Then a root and one run of leaves for the pool and
+    // for both directions of the dictionary.
+    assert_eq!(reads.load(Ordering::SeqCst), 11);
 }
 
 #[tokio::test]

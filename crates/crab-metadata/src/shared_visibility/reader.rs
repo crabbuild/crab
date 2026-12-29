@@ -3,6 +3,21 @@ use super::*;
 use crate::pages::{PageCache, PageWork};
 use crab_storage::Store;
 use object_store::path::Path;
+use std::collections::HashSet;
+
+/// Stored bytes of a row that binds an object to its position, either way.
+pub(crate) const OID_ROW: usize = 28;
+
+/// The same of a chunk in the pool.
+const CHUNK_ROW: usize = 8 + VISIBILITY_CHUNK_BYTES;
+
+/// Whether to read a whole tree of `total` rows for `count` of them.
+///
+/// Hashes scatter, so each row that is looked up alone costs about one page. One pass
+/// takes a few large reads, and no more time once there are as many pages as that.
+pub(crate) fn reads_whole_tree(count: usize, total: usize, row_bytes: usize) -> bool {
+    count.saturating_mul(56 * 1024) > total.saturating_mul(row_bytes)
+}
 
 pub(crate) struct Reader<'a> {
     store: &'a Store,
@@ -60,22 +75,16 @@ impl<'a> Reader<'a> {
         }
     }
 
-    async fn scan(
+    async fn visit(
         &self,
-        root: &PageRef,
+        roots: &[&PageRef],
         kind: Kind,
         work: &mut PageWork,
-    ) -> Result<crate::pages::Rows> {
-        self.cache
-            .scan(
-                self.store,
-                self.path,
-                0,
-                self.source.clone(),
-                root,
-                kind,
-                work,
-            )
+        visit: impl FnMut(usize, &[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (cache, source) = (self.cache, self.source.clone());
+        cache
+            .visit(self.store, self.path, 0, source, roots, kind, work, visit)
             .await
     }
 
@@ -172,6 +181,36 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(oids)
+    }
+
+    /// Take the OIDs at many ascending `positions` from one pass over each tree.
+    async fn many_oids(&self, positions: &[u32], work: &mut PageWork) -> Result<Vec<[u8; 20]>> {
+        let mut forward = Vec::with_capacity(positions.len());
+        let mut reverse = Vec::with_capacity(positions.len());
+        let mut shared_work = work.clone();
+        let dictionary = self.descriptor.dictionary.iter().collect::<Vec<_>>();
+        let ordinals = self.descriptor.ordinals.iter().collect::<Vec<_>>();
+        futures_util::future::try_join(
+            self.visit(
+                &dictionary,
+                Kind::VisibilityDictionary,
+                work,
+                |_, oid, position| take(positions, &mut forward, position, oid),
+            ),
+            self.visit(
+                &ordinals,
+                Kind::VisibilityOrdinals,
+                &mut shared_work,
+                |_, position, oid| take(positions, &mut reverse, position, oid),
+            ),
+        )
+        .await?;
+        if reverse.len() != positions.len() || forward != reverse {
+            return Err(corrupt(
+                "reverse visibility OID does not bind its exact ordinal",
+            ));
+        }
+        Ok(reverse)
     }
 
     async fn pool(
@@ -297,72 +336,162 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(crate) async fn objects(
+    /// List what any of some sets holds, in ascending order. Each one comes with objects
+    /// that do not count as its own.
+    pub(crate) async fn objects<'s>(
         &self,
-        root: Option<&SetRoot>,
+        sets: impl IntoIterator<Item = (&'s SetRoot, HashSet<[u8; 20]>)>,
         work: &mut PageWork,
     ) -> Result<Vec<[u8; 20]>> {
-        let Some(root) = root else {
-            return Ok(Vec::new());
-        };
-        root.validate(self.descriptor, self.source.end - self.source.start)?;
-        let positions = match root.encoding {
-            Encoding::Sparse => {
-                let rows = self
-                    .scan(&root.root, Kind::VisibilitySparseSet, work)
-                    .await?;
-                rows.into_iter()
-                    .map(|(key, value)| {
-                        let position = ordinal(&key)?;
-                        if !value.is_empty() || position as usize >= self.descriptor.object_count()
-                        {
-                            return Err(corrupt("sparse visibility row is invalid"));
-                        }
-                        Ok(position)
-                    })
-                    .collect::<Result<Vec<_>>>()?
+        let mut sets = sets.into_iter().collect::<Vec<_>>();
+        for (set, _) in &sets {
+            set.validate(self.descriptor, self.source.end - self.source.start)?;
+        }
+        // Trees that follow one another share reads. Of equal sets, one counts for all if
+        // nothing is taken from it.
+        sets.sort_by_key(|(set, without)| (set.root.offset, without.len()));
+        sets.dedup_by(|next, kept| next.0 == kept.0 && kept.1.is_empty());
+        let without = sets.iter().flat_map(|(_, without)| without.iter().copied());
+        let without = self.positions(&without.collect::<Vec<_>>(), work).await?;
+        let mut without = without.into_iter();
+        let sets = sets.into_iter().map(|(set, objects)| Listed {
+            set,
+            without: without.by_ref().take(objects.len()).flatten().collect(),
+        });
+        let (sparse, bitmaps) = sets.partition(|listed| listed.set.encoding == Encoding::Sparse);
+        let mut union = vec![[0; VISIBILITY_CHUNK_BYTES]; self.descriptor.slots()];
+        self.add_sparse(sparse, &mut union, work).await?;
+        self.add_bitmaps(bitmaps, &mut union, work).await?;
+        let mut positions = Vec::new();
+        for (index, byte) in union.as_flattened().iter().enumerate() {
+            let mut bits = *byte;
+            while bits != 0 {
+                positions.push((index * 8 + bits.trailing_zeros() as usize) as u32);
+                bits &= bits - 1;
             }
-            Encoding::Bitmap => {
-                let rows = self
-                    .scan(&root.root, Kind::VisibilitySetChunks, work)
-                    .await?;
-                let mut ids = Vec::new();
-                for (block, (key, value)) in rows.into_iter().enumerate() {
-                    if ordinal(&key)? as usize != block {
-                        return Err(corrupt("visibility table block order differs"));
-                    }
-                    ids.extend(table_ids(self.descriptor, block, &value)?);
-                }
-                if ids.len() != self.descriptor.slots() {
-                    return Err(corrupt("visibility chunk sequence is incomplete"));
-                }
-                let pool = self.pool(ids.iter().copied().collect(), work).await?;
-                let mut positions = Vec::new();
-                for (index, id) in ids.into_iter().enumerate() {
-                    let chunk = &pool[&id];
-                    validate_chunk(self.descriptor, index, chunk)?;
-                    for (byte, bits) in chunk.iter().enumerate() {
-                        let mut bits = *bits;
-                        while bits != 0 {
-                            positions.push(
-                                (index * CHUNK_BITS + byte * 8 + bits.trailing_zeros() as usize)
-                                    as u32,
-                            );
-                            if positions.len() > root.count as usize {
-                                return Err(corrupt("visibility bits exceed advertised count"));
-                            }
-                            bits &= bits - 1;
-                        }
-                    }
-                }
-                positions
-            }
-        };
-        if positions.len() != root.count as usize {
-            return Err(corrupt("visibility bits differ from advertised count"));
+        }
+        if reads_whole_tree(positions.len(), self.descriptor.object_count(), OID_ROW) {
+            return self.many_oids(&positions, work).await;
         }
         self.oids(&positions, work).await
     }
+
+    async fn add_sparse(
+        &self,
+        sets: Vec<Listed<'_>>,
+        union: &mut [[u8; VISIBILITY_CHUNK_BYTES]],
+        work: &mut PageWork,
+    ) -> Result<()> {
+        let roots = sets.iter().map(|listed| &listed.set.root);
+        let roots = roots.collect::<Vec<_>>();
+        self.visit(
+            &roots,
+            Kind::VisibilitySparseSet,
+            work,
+            |set, key, value| {
+                let position = ordinal(key)?;
+                if !value.is_empty() || position as usize >= self.descriptor.object_count() {
+                    return Err(corrupt("sparse visibility row is invalid"));
+                }
+                if !sets[set].without.contains(&position) {
+                    let (chunk, bit) = place(position);
+                    union[chunk][bit / 8] |= 1 << (bit % 8);
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    async fn add_bitmaps(
+        &self,
+        sets: Vec<Listed<'_>>,
+        union: &mut [[u8; VISIBILITY_CHUNK_BYTES]],
+        work: &mut PageWork,
+    ) -> Result<()> {
+        let roots = sets.iter().map(|listed| &listed.set.root);
+        let roots = roots.collect::<Vec<_>>();
+        // Which chunk of the pool stands at which place of each set.
+        let mut uses = Vec::new();
+        self.visit(
+            &roots,
+            Kind::VisibilitySetChunks,
+            work,
+            |set, key, value| {
+                let block = ordinal(key)?;
+                let ids = table_ids(self.descriptor, block as usize, value)?;
+                let slots = block * TABLE_SLOTS as u32..;
+                let ids = ids.into_iter().zip(slots);
+                uses.extend(ids.map(|(id, slot)| (id, slot, set as u32)));
+                Ok(())
+            },
+        )
+        .await?;
+        if uses.len() != sets.len() * union.len() {
+            return Err(corrupt("visibility chunk sequence is incomplete"));
+        }
+        uses.sort_unstable();
+        let mut counts = vec![0; sets.len()];
+        let mut open = uses.iter().peekable();
+        let mut add = |id: u32, chunk: &[u8; VISIBILITY_CHUNK_BYTES]| -> Result<()> {
+            let count = chunk.iter().map(|byte| byte.count_ones()).sum::<u32>();
+            while let Some(&(_, slot, set)) = open.next_if(|used| used.0 == id) {
+                let (slot, set) = (slot as usize, set as usize);
+                validate_chunk(self.descriptor, slot, chunk)?;
+                counts[set] += count;
+                let mut chunk = *chunk;
+                let positions = (slot * CHUNK_BITS) as u32..((slot + 1) * CHUNK_BITS) as u32;
+                for position in sets[set].without.range(positions) {
+                    let (_, bit) = place(*position);
+                    chunk[bit / 8] &= !(1 << (bit % 8));
+                }
+                for (byte, added) in union[slot].iter_mut().zip(chunk) {
+                    *byte |= added;
+                }
+            }
+            Ok(())
+        };
+        let ids = uses.iter().map(|used| used.0).collect::<BTreeSet<_>>();
+        if reads_whole_tree(ids.len(), self.descriptor.chunk_count(), CHUNK_ROW) {
+            let pool = self.descriptor.chunks.iter().collect::<Vec<_>>();
+            self.visit(&pool, Kind::VisibilityChunkPool, work, |_, id, chunk| {
+                let chunk = chunk.try_into();
+                let chunk = chunk.map_err(|_| corrupt("visibility chunk has wrong width"))?;
+                add(ordinal(id)?, chunk)
+            })
+            .await?;
+        } else {
+            for (id, chunk) in self.pool(ids, work).await? {
+                add(id, &chunk)?;
+            }
+        }
+        let mut sets = sets.iter().zip(counts);
+        if open.next().is_some() || sets.any(|(listed, count)| listed.set.count != count) {
+            return Err(corrupt("visibility bits differ from advertised count"));
+        }
+        Ok(())
+    }
+}
+
+/// A set to list, and the positions of objects that do not count as its own.
+struct Listed<'a> {
+    set: &'a SetRoot,
+    without: BTreeSet<u32>,
+}
+
+/// The chunk that holds the bit of the object at `position`, and the place in there.
+fn place(position: u32) -> (usize, usize) {
+    let position = position as usize;
+    (position / CHUNK_BITS, position % CHUNK_BITS)
+}
+
+/// Add `oid` to the ones that were found, if it stands at the next one of `positions`.
+fn take(positions: &[u32], found: &mut Vec<[u8; 20]>, position: &[u8], oid: &[u8]) -> Result<()> {
+    if positions.get(found.len()) == Some(&ordinal(position)?) {
+        let oid = oid.try_into();
+        found.push(oid.map_err(|_| corrupt("visibility OID has wrong length"))?);
+    }
+    Ok(())
 }
 
 fn validate_chunk(

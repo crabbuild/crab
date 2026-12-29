@@ -14,6 +14,12 @@ fn objects(dictionary: Arc<GitVisibilityDictionary>, positions: &[usize]) -> Git
         .unwrap()
 }
 
+/// List what one set holds.
+async fn listed(reader: &Reader<'_>, set: &SetRoot, bytes: u64) -> Result<Vec<[u8; 20]>> {
+    let sets = [(set, HashSet::new())];
+    reader.objects(sets, &mut PageWork::new(bytes, 0)).await
+}
+
 async fn store(body: &[u8], offset: usize) -> (Store, Path, PageCache) {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
     let path = Path::from("proof/shared");
@@ -33,9 +39,11 @@ async fn point_and_bulk_reads_match_exact_sets_with_gaps_duplicates_and_warm_wor
         &(0..4103).filter(|index| index % 2 == 0).collect::<Vec<_>>(),
     );
     let sparse = objects(dictionary.clone(), &[1, 3, 4097]);
+    // A few objects of so many are looked up one by one instead of in one pass.
+    let few = objects(dictionary.clone(), &[4102]);
     // Make the retained dictionary include the entire fixture and both set directions.
     let all = objects(dictionary, &(0..4103).collect::<Vec<_>>());
-    let sets = [dense, sparse, all];
+    let sets = [dense, sparse, few, all];
     let prepared = Prepared::new(sets.iter()).unwrap();
     let mut writer = Writer::default();
     let (descriptor, roots) = prepared.encode(&mut writer).unwrap();
@@ -68,8 +76,7 @@ async fn point_and_bulk_reads_match_exact_sets_with_gaps_duplicates_and_warm_wor
                 expected
             );
             assert_eq!(
-                reader
-                    .objects(root.as_ref(), &mut PageWork::new(2 * 1024 * 1024, 0))
+                listed(&reader, root.as_ref().unwrap(), 2 * 1024 * 1024)
                     .await
                     .unwrap(),
                 set.iter()
@@ -91,13 +98,9 @@ async fn point_and_bulk_reads_match_exact_sets_with_gaps_duplicates_and_warm_wor
             .unwrap(),
         vec![false; requested.len()]
     );
-    assert!(
-        reader
-            .objects(None, &mut PageWork::new(1, 0))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let mut work = PageWork::new(1, 0);
+    let nothing = reader.objects([], &mut work).await.unwrap();
+    assert!(nothing.is_empty());
     let repeated = vec![oid(2); 4000];
     assert_eq!(
         reader
@@ -217,8 +220,7 @@ async fn re_signed_forward_and_reverse_aliases_cannot_grant_a_different_oid() {
         );
         if alias == "reverse" {
             assert!(
-                reader
-                    .objects(Some(&root), &mut PageWork::new(128 * 1024, 0))
+                listed(&reader, &root, 128 * 1024)
                     .await
                     .unwrap_err()
                     .to_string()
@@ -251,8 +253,7 @@ async fn re_signed_padding_is_rejected_even_when_the_requested_bit_is_valid() {
             .contains("padding")
     );
     assert!(
-        reader
-            .objects(Some(&root), &mut PageWork::new(128 * 1024, 0))
+        listed(&reader, &root, 128 * 1024)
             .await
             .unwrap_err()
             .to_string()

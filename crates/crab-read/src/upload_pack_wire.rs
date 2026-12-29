@@ -1,5 +1,7 @@
 //! Shared protocol-v2 framing for the remote helper and HTTP transport.
-use crate::{UploadPackFilter, combine_upload_pack_filters, parse_upload_pack_filter};
+use crate::{
+    UploadPackFilter, UploadPackRequest, combine_upload_pack_filters, parse_upload_pack_filter,
+};
 use crab_metadata::git_visibility::GitVisibilityIndex;
 use gix_hash::ObjectId;
 use gix_packetline::{PacketLineRef, decode::PacketLineOrWantedSize};
@@ -79,18 +81,23 @@ pub struct FetchRequest {
     pub filter: UploadPackFilter,
 }
 
-impl FetchRequest {
-    /// Whether the client keeps complete history and wants all objects of it.
-    #[must_use]
-    pub fn is_ordinary(&self) -> bool {
-        self.shallow.is_empty()
-            && self.deepen.is_none()
-            && self.deepen_since.is_none()
-            && self.deepen_not.is_empty()
-            && !self.deepen_relative
-            && self.filter == UploadPackFilter::None
+impl From<&FetchRequest> for UploadPackRequest {
+    fn from(request: &FetchRequest) -> Self {
+        Self {
+            wants: request.wants.clone(),
+            haves: request.haves.clone(),
+            shallow: request.shallow.clone(),
+            deepen: request.deepen,
+            deepen_since: request.deepen_since,
+            deepen_not: request.deepen_not.clone(),
+            deepen_relative: request.deepen_relative,
+            include_tags: request.include_tags,
+            filter: request.filter.clone(),
+        }
     }
+}
 
+impl FetchRequest {
     /// Select common haves only from the caller's authorized snapshot.
     pub fn visible_haves(&self, visibility: &GitVisibilityIndex, refs: &[String]) -> Vec<ObjectId> {
         let mut seen = HashSet::new();
