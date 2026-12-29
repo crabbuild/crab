@@ -36,7 +36,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_controls::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
-        || id == lance::Change::ID
+        || matches!(id, lance::Change::ID | lance::Reconcile::ID)
+        || id == lance_releases::Activate::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == iceberg_history::Cancel::ID
         || id == actions::Prepare::ID
@@ -363,7 +364,9 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
+        lance_releases::Activate::ID => invoke_mutation::<lance_releases::Activate>(context, input),
         lance::Change::ID => invoke_mutation::<lance::Change>(context, input),
+        lance::Reconcile::ID => invoke_mutation::<lance::Reconcile>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
         iceberg_controls::Change::ID => invoke_mutation::<iceberg_controls::Change>(context, input),
         iceberg_compute::Set::ID => invoke_mutation::<iceberg_compute::Set>(context, input),
@@ -822,6 +825,10 @@ pub(in crate::cells) fn dispatch_read(
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
+        lance_releases::Current::ID => invoke_read::<lance_releases::Current>(context, input),
+        lance_releases::Serving::ID => invoke_read::<lance_releases::Serving>(context, input),
+        lance::Ancestors::ID => invoke_read::<lance::Ancestors>(context, input),
+        lance::Pending::ID => invoke_read::<lance::Pending>(context, input),
         lance::Inspect::ID => invoke_read::<lance::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         dataset_sql::History::ID => invoke_read::<dataset_sql::History>(context, input),

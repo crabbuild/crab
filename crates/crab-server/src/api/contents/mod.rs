@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::{
     app,
     auth::Principal,
-    cells::repository::file_commands as commands,
+    cells::repository::{file_commands as commands, lance},
     git::objects::commit_bytes_from_signature,
     git::receive::{self, ReceiveError},
     server::Server,
@@ -573,7 +573,7 @@ async fn change(
     input: ChangeInput,
 ) -> Result<impl IntoResponse, Error> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    publish(server, principal, repo, input).await
+    publish(server, principal, repo, input, None).await
 }
 
 #[derive(Deserialize)]
@@ -626,7 +626,7 @@ pub(super) async fn publish_table(
         new_branch: None,
         files,
     });
-    publish(server, principal, repo, input)
+    publish(server, principal, repo, input, None)
         .await
         .into_response()
 }
@@ -658,7 +658,7 @@ pub(super) async fn publish_snapshot(
             lfs: None,
         }],
     });
-    let (_, Json(result)) = publish(server, principal, repo, input).await?;
+    let (_, Json(result)) = publish(server, principal, repo, input, Some(entry)).await?;
     Ok(result.commit)
 }
 
@@ -667,6 +667,7 @@ async fn publish(
     principal: Principal,
     repo: Arc<crate::repository::Repository>,
     input: ChangeInput,
+    snapshot: Option<&lance::Entry>,
 ) -> Result<(StatusCode, Json<ChangeOutput>), Error> {
     let current = app::membership(&server, &principal, &repo).await?;
     if !current.principal.can_write(repo.id) {
@@ -714,37 +715,41 @@ async fn publish(
         return Err(Error::App(app::Error::RepositoryChanged));
     }
     // Byte-bearing input is hashed here, never sent through the Cell envelope.
-    let binding = commands::Binding {
-        id: input.request_id(),
-        repository: repo.id,
-        reference: publication_branch.clone(),
-        actor: crate::cells::directory::IdentityKey {
-            issuer: actor.issuer.clone(),
-            subject: actor.subject.clone(),
-        },
-        digest: *blake3::hash(
-            &serde_json::to_vec(&(
-                input.kind(),
-                input.branch(),
-                input.expected_head().to_ascii_lowercase(),
-                &publication_branch,
-                input.expected_blob().map(|s| s.to_ascii_lowercase()),
-                path.as_ref().map(|_| input.path_hex().to_ascii_lowercase()),
-                input.message().trim(),
-                input
-                    .content()
-                    .map(|s| *blake3::hash(s.as_bytes()).as_bytes()),
-                upload.as_ref().map(|u| &u.identities),
-            ))
-            .map_err(crate::Error::from)?,
-        )
-        .as_bytes(),
-        kind: input.kind(),
-        target: commands::Target {
-            ownership_epoch: repo.ownership_epoch,
-            placement_generation: repo.identity.placement_generation(),
-            prefix: placement.prefix.clone(),
-        },
+    let binding = if let Some(entry) = snapshot {
+        entry.binding(placement.prefix.clone())
+    } else {
+        commands::Binding {
+            id: input.request_id(),
+            repository: repo.id,
+            reference: publication_branch.clone(),
+            actor: crate::cells::directory::IdentityKey {
+                issuer: actor.issuer.clone(),
+                subject: actor.subject.clone(),
+            },
+            digest: *blake3::hash(
+                &serde_json::to_vec(&(
+                    input.kind(),
+                    input.branch(),
+                    input.expected_head().to_ascii_lowercase(),
+                    &publication_branch,
+                    input.expected_blob().map(|s| s.to_ascii_lowercase()),
+                    path.as_ref().map(|_| input.path_hex().to_ascii_lowercase()),
+                    input.message().trim(),
+                    input
+                        .content()
+                        .map(|s| *blake3::hash(s.as_bytes()).as_bytes()),
+                    upload.as_ref().map(|u| &u.identities),
+                ))
+                .map_err(crate::Error::from)?,
+            )
+            .as_bytes(),
+            kind: input.kind(),
+            target: commands::Target {
+                ownership_epoch: repo.ownership_epoch,
+                placement_generation: repo.identity.placement_generation(),
+                prefix: placement.prefix.clone(),
+            },
+        }
     };
     let (author_name, email) = crate::git::objects::commit_identity(&actor);
     let cell = app::repository_cell(&server, &repo)?;
@@ -878,6 +883,29 @@ async fn publish(
         })
         .collect::<Result<BTreeMap<_, _>, _>>()
         .map_err(|e| Error::Build(Box::new(e.into())))?;
+    if let Some(entry) = snapshot {
+        // Freeze first. No Git publication can occur before the ledger pins
+        // these private objects, and every Publishing intent is recoverable.
+        let fresh = app::membership(&server, &principal, &repo).await?;
+        if !fresh.principal.can_admin(repo.id) {
+            return Err(Error::Permission);
+        }
+        app::command_output(
+            cell.client
+                .command::<lance::Change>(
+                    &cell.target,
+                    app::mutation_identity()?,
+                    (
+                        entry.plan.scope,
+                        entry.plan.request_id,
+                        entry.actor.clone(),
+                        lance::Action::Publish,
+                    ),
+                )
+                .await,
+        )?
+        .ok_or(Error::Conflict)?;
+    }
     receive::publish_file_command(
         Arc::clone(&server),
         principal,

@@ -282,8 +282,12 @@ async fn list(
             item
         })
         .collect();
+    let policies: Vec<_> = stored::policies::CATALOG
+        .iter()
+        .filter(|policy| !stored::policies::requires_comparison(policy.id))
+        .collect();
     Ok(Json(
-        json!({"accounts":accounts,"items":items,"available":shared_key(&server).is_some(),"reviewers":Reviewer::ALL,"policies":stored::policies::CATALOG}),
+        json!({"accounts":accounts,"items":items,"available":shared_key(&server).is_some(),"reviewers":Reviewer::ALL,"policies":policies}),
     ))
 }
 
@@ -346,6 +350,7 @@ async fn save(
                 read(&server, id, actor, b"setup-choice-v2", &setup_grant)?;
             configuration.policies = policies;
             Setup {
+                retrieval: None,
                 id: binding,
                 name,
                 reviewer,
@@ -353,6 +358,17 @@ async fn save(
             }
         }
     };
+    if input.retrieval.is_some()
+        || input
+            .configuration
+            .policies
+            .iter()
+            .any(|p| stored::policies::requires_comparison(p))
+    {
+        return Err(Error::Invalid(
+            "Configure retrieval on the repository connection",
+        ));
+    }
     let (secret, authorization) = vault::bind(&server, id, actor, &input).await?;
     let policies = input.configuration.policies.clone();
     let (adapter, revision, sealed) = seal(
@@ -516,6 +532,7 @@ async fn attach(
         name: job.name,
         managed_label: None,
         policies: job.policies,
+        retrieval: None,
         organization: Some(job.organization),
         pipeline: cell::Pipeline {
             provider: job.provider,

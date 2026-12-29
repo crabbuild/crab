@@ -253,16 +253,39 @@ def ndcg(keys, relevant, k):
     return actual / sum(weights[: len(relevant)])
 
 
+def pin(policy, raw):
+    roster = [
+        policy["config"],
+        policy["split"],
+        policy["k"],
+        [[q["id"], q["slice"]] for q in policy["queries"]],
+    ]
+    encoded = json.dumps(roster, ensure_ascii=False, separators=(",", ":")).encode()
+    result = {
+        "policy_sha256": hashlib.sha256(raw).hexdigest(),
+        "runner_sha256": hashlib.sha256(
+            Path(__file__).read_bytes() + Path(lance_release.__file__).read_bytes()
+        ).hexdigest(),
+        "roster_sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+    for name in ("min_score", "max_drop"):
+        threshold = round(policy[name] * 1_000_000)
+        require(threshold / 1_000_000 == policy[name])
+        result[name + "_ppm"] = threshold
+    return result
+
+
 def summarize(scores, policy):
-    base, candidate = (math.fsum(side) / len(scores) for side in zip(*scores))
-    passed = (
-        candidate >= policy["min_score"]
-        and base - candidate <= policy["max_drop"] + 1e-12
+    base, candidate = (
+        sum(round(value * 1_000_000) for value in side) for side in zip(*scores)
     )
+    passed = candidate >= round(policy["min_score"] * 1_000_000) * len(
+        scores
+    ) and base - candidate <= round(policy["max_drop"] * 1_000_000) * len(scores)
     return {
         "queries": len(scores),
-        "base": base,
-        "candidate": candidate,
+        "base": base / (len(scores) * 1_000_000),
+        "candidate": candidate / (len(scores) * 1_000_000),
         "passed": passed,
     }
 
@@ -313,6 +336,7 @@ def check(args):
         index = native_policy(policy)
         metadata["index"] = {"field": index[0], "metric": index[1], "mode": "ivf_flat"}
     kind = validate(policy)
+    binding = pin(policy, raw)
     route = "lance/nearest" if index else "retrieve"
     url = f"{args.server.rstrip('/')}/api/repos/{args.repository}/datasets/{route}"
     scores = []
@@ -358,11 +382,9 @@ def check(args):
         "k": policy["k"],
         "queries": judgments,
         **metadata,
-        "runner_sha256": hashlib.sha256(
-            Path(__file__).read_bytes() + Path(lance_release.__file__).read_bytes()
-        ).hexdigest(),
+        "runner_sha256": binding["runner_sha256"],
         **{side: {**pins[side], **policy[side]} for side in SIDES},
-        "policy_sha256": digest,
+        "policy_sha256": binding["policy_sha256"],
         "metric": f"binary_ndcg@{policy['k']}",
         "min_score": policy["min_score"],
         "max_drop": policy["max_drop"],
@@ -429,13 +451,14 @@ def confirm(args, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--print-pin", action="store_true")
     for name in (
         "server",
         "repository",
         "base",
         "candidate",
     ):
-        parser.add_argument("--" + name, required=True)
+        parser.add_argument("--" + name, required="--print-pin" not in sys.argv)
     parser.add_argument(
         "--confirm",
         action="store_true",
@@ -456,6 +479,17 @@ def main():
     parser.add_argument("policy", type=Path, nargs="?")
     args = parser.parse_args()
     try:
+        if args.print_pin:
+            require(not args.confirm)
+            with args.policy.open("rb") as source:
+                raw = source.read(lance_release.MAX_POLICY + 1)
+            require(len(raw) <= lance_release.MAX_POLICY)
+            policy = json.loads(raw, object_pairs_hook=unique_fields)
+            if "version" in policy:
+                native_policy(policy)
+            validate(policy)
+            print(json.dumps(pin(policy, raw), sort_keys=True))
+            return 0
         if args.confirm:
             require(args.server.rstrip("/") == os.environ["CRAB_ORIGIN"].rstrip("/"))
         report = check(args)

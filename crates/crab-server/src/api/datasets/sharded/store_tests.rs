@@ -24,3 +24,36 @@ async fn cancelled_fetch_releases_waiters_and_only_verified_success_is_shared() 
     assert_eq!(first.unwrap(), expected);
     assert_eq!(second.unwrap(), expected);
 }
+
+#[tokio::test]
+async fn a_bad_range_cannot_populate_the_verified_posting_cache() {
+    let server = crate::tests::server::fixture_without_cells().await;
+    let repo = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    let cache = &server.dataset_indexes.sharded;
+    let file = publish(cache, &repo, Bytes::from_static(b"wrongright"), 10)
+        .await
+        .unwrap();
+    let part = Artifact {
+        digest: *blake3::hash(b"right").as_bytes(),
+        bytes: 5,
+    };
+    assert!(matches!(
+        cache.read_part(&repo, &file, 0, &part).await,
+        Err(Error::Invalid)
+    ));
+    assert_eq!(
+        cache
+            .read_part(&repo, &file, 5, &part)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"right"
+    );
+    assert!(matches!(
+        cache.read_part(&repo, &file, u64::MAX, &part).await,
+        Err(Error::Invalid)
+    ));
+}

@@ -39,39 +39,53 @@ and the production rollout gates below remain open.
 These entries describe the local implementation and remaining gates.
 Keep enforcement and managed uploads out of production until the required
 drills pass. The preview requires a separate writer for preparation. It
-supports admin-controlled snapshots and named readers, one append over a
-Git-backed parent, and manual pre-publication cleanup. It does not yet
-provide automatic failover reconciliation or a general table grant service.
+supports admin-controlled snapshots, named readers, chained appends and
+manual pre-publication cleanup. The publication worker reconciles copied appends
+on placement changes. Storage replication and general table grants remain
+separate work.
+
+### Follow-up stack in dependency order
+
+| Change | Depends on | Required proof |
+| --- | --- | --- |
+| [Managed recovery](../../../crates/crab-server/docs/managed-lance.md) | 09–13 | Race two writers, abort the loser, restore both appends at a new prefix, withhold one part, then restore it. Verify the chain and grant reset. |
+| [Retrieval enforcement](../../../crates/crab-server/docs/checks.md#require-retrieval-evidence) | 05–08 | Reject altered runner or policy, omitted judgments and wrong verdicts. Block a regression and merge a freshly tested repair. |
+| [Remote QueryTable](../../../crates/crab-server/docs/repository-apis.md#read-only-lance-rest-catalog) | Pinned retrieval | Read via the Python namespace client using a repository read token alone. Validate Arrow keys and revocation. |
+| [IVF-flat search](../../../crates/crab-server/docs/repository-apis.md#indexed-retrieval) | QueryTable | Count cold range reads for one probe and compare full probes to exact after a shard change. Measure recall and cost before selecting a default. |
+| [Release manifests](../../../crates/crab-server/docs/repository-apis.md#protected-lance-releases) | All four | Promote two compatible releases. Reject stale generation and failed checks. Restore the original manifest and reject a stale reader. |
 
 ## Qualification record for the local stack
 
-Both phase gates remain open. These results predate reconciliation with
-the merged #1135. The server tests used the compiled
-`crab-server` library test harness, its embedded UI and disposable private
-repositories. The image and a multi-node deployment still need separate
-qualification.
+The following checks used the compiled `crab-server` library test harness,
+its embedded UI, disposable private repositories and the isolated reader.
+The [prepared release fixture](../../scripts/e2e/qualify_lance_releases.py)
+and [native Git fixture](../../scripts/e2e/qualify_lance_release.py) used
+the trusted runner with a local CI transport.
 
-| Scope | Observed result | Remaining evidence |
-| --- | --- | --- |
-| 01–04 | 570 UI tests and six Chromium cases passed. The private browser copied the Python import, reopened 33 rows in order after branch motion and published LFS pointers. | The private run stopped at the first sandboxed read. The standalone reader build waited for compiler memory. The image build exhausted local resources and the default container denied a Bubblewrap namespace probe. |
-| 05–08 | The server rejected stale repository identity, missing CSRF and revoked tokens. The approved pipeline accepted a bound verdict, rejected changed evidence and enforced replay. Native browser tests covered pipeline refresh and queue publication. | The pipeline test supplied a controlled verdict. Run the regression, repair and merge queue with scores from two real prepared revisions. |
-| 09–13 | A real S3 write moved the branch and created a readable marker. Both managed endpoints returned 404. The Cellar tests covered duplicate parts, conflicting intents, owner change, receipt replay and grace. | Verify a positive multipart seal, concurrent publication and Git readback. Inject owner failure before enabling reclamation or customer writes. |
-| 14 | The [private catalog test](../../scripts/e2e/qualify_lance_catalog.py) compared local inventory with the native client after a branch move. It checked schema, hashes, row counts and adjacent 64-bit IDs. Reopening three pinned commits returned nearest keys 4, 5 and 4. Without a decoder a valid pin returned 422 and left no record. | Repeat with the decoder and a second principal. Check grant revocation during a read and compare the attached result to the inventory. |
+| Server test | Observed result |
+| --- | --- |
+| `private_lance_qualification` | Two writers raced. Git recorded one marker per successful append. A missing private part blocked recovery at the new prefix. Restoring the part let the worker recover both appends in order, clear reader grants and serve the last row at the original commit. |
+| `private_lance_qualification` with cold caches | One probe used one root GET and one range GET across three sources. Full probing used four GETs and returned the same nearest row. A documentation change reused the partitions without fetching source data. |
+| `private_lance_retrieval_release_cycle` | A regression blocked merge and promotion. A tested repair passed. The fixture promoted twice, rejected stale generations, rolled back and queried the restored release through Lance Namespace. |
+| `private_lance_release_requires_verified_promotion_and_rollback` | A green CI response could not override a failed judgment. Promotion and retry succeeded. A new commit restored the prior tree. |
+| `lancedb_transaction_publishes_one_commit` | Chromium followed a changed ranking to the correct row, split and commit. |
+| `private_lance_catalog_pins_the_declared_version` | The native client reopened three pinned commits after branch motion, preserved adjacent 64-bit keys and returned nearest keys 4, 5 and 4. Revoked access failed. |
 
-In total, 65 selected server tests and 41 Python tests passed. The server
-run preceded the last sandbox change. The macOS sandbox profiles passed
-a separate directory creation, removal and file denial probe. Rerun the
-server suite with the final worker before closing the gates.
+The separate 100,000-row run covered 120 cold and warm request waves
+with 1, 8 and 32 clients. Cold Parquet requests shared four derived GETs
+per wave. A pinned Lance page read 67,738 payload bytes in two ranges.
+The ten-shard import used 20 payload ranges and no whole-object payload GETs.
 
-The merged reader applies seccomp itself. The earlier Bubblewrap
-experiment does not qualify this path. Repeat the [image probe](../../scripts/e2e/check_lance_image.sh)
-and the private server tests with the same packaged reader before release.
+The Linux ARM64 reader ran separately as an unprivileged user on Debian 12.
+Its seccomp probe passed, a missing handshake failed and two pinned versions
+matched the reference rows. Indexed search covered a deletion and an unindexed
+append with a key above the JavaScript safe integer range.
 
-The failed private qualification is separate. Local Lance and Parquet pages matched
-at four offsets each for 100,000 and 10 million rows. The large append
-fixture reopened locally with 9,000,002 rows. These comparisons establish
-the expected data for the server runs. They give no server latency,
-publication or durability guarantee.
+Both production phase gates remain open. Run the [image probe](../../scripts/e2e/check_lance_image.sh)
+in the deployment image, repeat the private suite with the packaged reader,
+and qualify multiple nodes, owner loss during publication, grant revocation
+during reads and the full scale matrix. Local results do not establish
+service latency or durability guarantees.
 
 ## Dependency map
 
@@ -240,8 +254,8 @@ The preview puts the authoritative binding in the repository Cell. A
 file-command receipt is the only way to activate an append. Git contains
 a review marker. Receive, ordinary uploads, PR merges, resets, imports
 and S3 can copy the marker but cannot mint a binding. Reads require the
-original repository, placement, request ID, committed SHA and a current
-grant. Existing Git-backed splits continue to use repository permissions.
+original repository, a verified placement, request ID, committed SHA and
+a current grant. Existing Git-backed splits continue to use repository permissions.
 
 - **Accept** Git receive, browser file commands, PR merge, ref reset, import
   and account S3 cannot introduce or modify a managed binding without a

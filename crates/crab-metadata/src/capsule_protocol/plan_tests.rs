@@ -195,3 +195,63 @@ async fn receipt_resolution_writes_only_missing_commit_evidence() {
         }
     }
 }
+
+#[tokio::test]
+async fn copied_evidence_requires_the_original_identity_and_a_local_commit_record() {
+    let (store, source, intent) = fixture().await;
+    let moved = StoreLayout::new(store.clone(), "moved".to_owned());
+    let plan = intent.plan_id();
+    let record = CapsuleTransactionRecord::preparing(
+        intent.activation_id().to_owned(),
+        intent.transaction().id().unwrap(),
+    )
+    .unwrap()
+    .commit()
+    .unwrap();
+    let marker = source.capsule_committed_transaction_path(record.activation_id());
+    store
+        .put_overwrite(&marker, record.encode().unwrap())
+        .await
+        .unwrap();
+    let counter = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        store.inner().clone(),
+    ));
+    let metered = Store::new(counter.clone());
+    let proof = || read_copied_capsule_plan_receipt(&metered, &moved, plan, source.repo_prefix());
+    store
+        .copy(
+            &source.capsule_plan_intent_path(plan),
+            &moved.capsule_plan_intent_path(plan),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof().await.unwrap(), None);
+    store
+        .copy(
+            &marker,
+            &moved.capsule_committed_transaction_path(record.activation_id()),
+        )
+        .await
+        .unwrap();
+    for terminal in [false, true] {
+        if terminal {
+            write_exact(&store, &moved.capsule_plan_receipt_path(plan), &intent)
+                .await
+                .unwrap();
+        }
+        assert!(
+            read_capsule_plan_receipt(&store, &moved, plan)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_copied_capsule_plan_receipt(&store, &moved, plan, "other")
+                .await
+                .is_err()
+        );
+        counter.reset();
+        assert_eq!(proof().await.unwrap().as_ref(), Some(&intent));
+        assert_eq!(counter.request_count(), if terminal { 2 } else { 3 });
+        assert_eq!(counter.put_requests(), 0);
+    }
+}

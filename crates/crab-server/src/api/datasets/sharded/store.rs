@@ -72,6 +72,31 @@ impl Cache {
         .await
     }
 
+    // The published root authenticates the subrange digest independently
+    // of the packed object. Cache only verified bytes, scoped like full reads.
+    pub(in crate::api::datasets) async fn read_part(
+        &self,
+        repo: &Repository,
+        file: &Artifact,
+        offset: u64,
+        part: &Artifact,
+    ) -> Result<Bytes, Error> {
+        let end = offset.checked_add(part.bytes).ok_or(Error::Invalid)?;
+        if part.bytes == 0 || end > file.bytes {
+            return Err(Error::Invalid);
+        }
+        let key = CacheKey::Derived(part.digest, part.bytes);
+        self.load(repo, key, async {
+            let path = object_path(repo, file);
+            let body = self.store(repo).range_get(&path, offset..end).await?;
+            if body.len() as u64 != part.bytes || blake3::hash(&body).as_bytes() != &part.digest {
+                return Err(Error::Invalid);
+            }
+            Ok(body)
+        })
+        .await
+    }
+
     pub(super) async fn load<E: From<Error>>(
         &self,
         repo: &Repository,
