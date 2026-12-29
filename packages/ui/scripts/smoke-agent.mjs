@@ -518,6 +518,7 @@ try {
         expect((await response.body()).length).toBeLessThanOrEqual(32768);
         const part = await response.json();
         expect(part.file_count).toBe(3);
+        expect(part.workspace_revision).toBe(1);
         digest ??= part.digest;
         expect(part.digest).toBe(digest);
         if (part.partial_file) {
@@ -550,6 +551,9 @@ try {
         page.getByText(
           "Edit skipped. The selected text appears more than once.",
         ),
+      ).toBeVisible();
+      await expect(
+        page.getByText(/Batch skipped.*separate passages/),
       ).toBeVisible();
       await expect(
         page.getByRole("heading", { name: /discarded\.md/ }),

@@ -2032,12 +2032,31 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
                     "commit":issue["commit"],"commit_url":issue["commit_url"]})
             );
             if count == 8 {
+                let file: Value =
+                    serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+                let attempt = call(
+                    "overlap",
+                    "edit_files",
+                    json!({"revision":0,"edits":[
+                        {"path":"asset","expected":file["version"],"find":"needle and","text":"x","delete":false},
+                        {"path":"asset","expected":file["version"],"find":"and thread","text":"y","delete":false}
+                    ]}),
+                );
+                return Json(
+                    json!({"choices":[{"message":attempt,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+                );
+            }
+            let conflict: Value =
+                serde_json::from_str(messages[9]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(conflict["revision"], 0);
+            assert_eq!(conflict["omitted"], "conflicting_edits");
+            if count == 10 {
                 let read = call("notes", "read_workspace", json!({"path":"notes.md"}));
                 return Json(
                     json!({"choices":[{"message":read,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
                 );
             }
-            count - 6
+            count - 8
         } else {
             count - 2
         }
@@ -2068,10 +2087,11 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
             let file: Value = serde_json::from_str(read["content"].as_str().unwrap()).unwrap();
             let edits = if from_issue {
                 let notes: Value =
-                    serde_json::from_str(messages[9]["content"].as_str().unwrap()).unwrap();
+                    serde_json::from_str(messages[11]["content"].as_str().unwrap()).unwrap();
                 json!([
-                    {"path":"asset","expected":file["version"],"find":"needle and thread","text":"repaired","delete":false},
+                    {"path":"asset","expected":file["version"],"find":" and thread","text":"","delete":false},
                     {"path":"notes.md","expected":notes["version"],"find":"pending","text":"fixed","delete":false},
+                    {"path":"asset","expected":file["version"],"find":"needle","text":"repaired","delete":false},
                     {"path":"test.md","expected":"absent","text":"test\n","delete":false}
                 ])
             } else if prompt.starts_with("Investigate failure") {

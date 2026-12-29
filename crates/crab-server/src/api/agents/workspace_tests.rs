@@ -187,15 +187,15 @@ fn replacement_requires_one_exact_match_and_preserves_surrounding_bytes() {
         ("β", "β", EditRefusal::InvalidReplacement),
     ] {
         assert_eq!(
-            replace(original, find, text).replacement(&reads),
+            replace(original, find, text).replacement(&reads, &[]),
             Err(refusal)
         );
     }
     let mut edit = replace(original, "aaa", "");
-    assert_eq!(edit.replacement(&reads).unwrap(), "αβ\r\nα");
+    assert_eq!(edit.replacement(&reads, &[]).unwrap(), "αβ\r\nα");
     edit.delete = true;
     assert_eq!(
-        edit.replacement(&reads),
+        edit.replacement(&reads, &[]),
         Err(EditRefusal::InvalidReplacement)
     );
     for find in [Value::Null, json!(123)] {
@@ -217,6 +217,62 @@ fn base() -> BTreeMap<String, Base> {
             encoded_bytes: 4,
         },
     )])
+}
+
+#[test]
+fn disjoint_passages_use_original_offsets_and_one_manifest_revision() {
+    let original = "αredblue\r\nend";
+    let mut saved = Workspace::default();
+    saved.reads.insert("a".into(), original.into());
+    // "blue" appears in a replacement too. It is unique in the source.
+    let mut edits = [
+        replace(original, "red", "blueberry"),
+        replace(original, "end", "🍓"),
+        replace(original, "blue", ""),
+    ];
+    let changed = saved.clone().apply(&edits, &base()).unwrap();
+    assert_eq!(changed.files["a"].text.as_deref(), Some("αblueberry\r\n🍓"));
+    assert_eq!(changed.revision, 1);
+    edits.reverse();
+    let reversed = saved.apply(&edits, &base()).unwrap();
+    assert_eq!(reversed.digest().unwrap(), changed.digest().unwrap());
+}
+
+#[test]
+fn conflicting_passages_cannot_change_the_read_or_mix_file_versions() {
+    let source = "abc";
+    let mut saved = Workspace::default();
+    saved.reads.insert("a".into(), source.into());
+    let first = || replace(source, "ab", "x");
+    let mut whole = first();
+    whole.find = None;
+    let mut delete = first();
+    delete.find = None;
+    delete.delete = true;
+    delete.text.clear();
+    for (edits, refusal) in [
+        (
+            [first(), replace(source, "bc", "y")],
+            EditRefusal::ConflictingEdits,
+        ),
+        ([first(), first()], EditRefusal::ConflictingEdits),
+        ([whole, first()], EditRefusal::ConflictingEdits),
+        ([first(), delete], EditRefusal::ConflictingEdits),
+        (
+            [first(), replace("other", "c", "z")],
+            EditRefusal::StaleFile,
+        ),
+        (
+            [first(), replace(source, "x", "y")],
+            EditRefusal::TextNotFound,
+        ),
+        (
+            [replace(source, "a", "ab"), replace(source, "b", "")],
+            EditRefusal::InvalidReplacement,
+        ),
+    ] {
+        assert_eq!(saved.clone().apply(&edits, &base()).err(), Some(refusal));
+    }
 }
 
 #[test]
@@ -313,12 +369,12 @@ fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
         Workspace::default().digest().unwrap()
     );
     assert_eq!(
-        replace("wrong", "old", "new").replacement(&saved.reads),
+        replace("wrong", "old", "new").replacement(&saved.reads, &[]),
         Err(EditRefusal::StaleFile)
     );
     edit.path = "b".into();
     assert_eq!(
-        edit.replacement(&saved.reads),
+        edit.replacement(&saved.reads, &[]),
         Err(EditRefusal::WorkspaceReadRequired)
     );
     edit.path = "a".into();

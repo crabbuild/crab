@@ -79,6 +79,10 @@ const editRefusals = new Map([
     "Edit skipped. The changes exceed the workspace or review size limit.",
   ],
   ["ambiguous_text", "Edit skipped. The selected text appears more than once."],
+  [
+    "conflicting_edits",
+    "Batch skipped. Edits in one file must target separate passages. A whole-file change must be the only edit to that file.",
+  ],
   ["text_not_found", "Edit skipped. The selected text was not found."],
   [
     "workspace_read_required",

@@ -775,11 +775,19 @@ file version. It sets `find` to the exact passage, `text` to its replacement
 and `delete` to false. An empty replacement removes only the passage.
 Omitting `find` keeps whole-file edits, creation and deletion available.
 
-Crab refuses the entire batch if the passage is empty, unchanged, missing
-or matches more than once, including overlapping matches. **Tool activity**
-shows the reason. After a successful edit, Pi must read the new revision
-before another partial replacement. Expand **Exact contents** to verify
-line endings and surrounding text before approval.
+Pi can change several passages in one file with a single read. Each
+operation uses the same file version. Crab finds all passages in the
+original text, so a replacement cannot create a match for another edit.
+Passages can touch but cannot overlap. A whole-file operation must be the
+only operation on that path.
+
+Crab refuses the entire batch if a passage is empty, unchanged, missing
+or matches more than once, including overlapping matches. Conflicting
+edits, stale versions and passage edits that leave a file unchanged also
+stop the batch. **Tool activity** shows the reason. A successful batch
+advances the workspace by one revision. Pi must read that revision before
+another partial replacement. Expand **Exact contents** to verify line
+endings and surrounding text before approval.
 
 The pilot limits ordinary UTF-8 files to 20 KiB each, eight operations per
 edit and 24 changed files. The encoded workspace manifest has a 24 KiB

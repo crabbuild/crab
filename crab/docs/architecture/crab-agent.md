@@ -1307,6 +1307,38 @@ budgets including HEAD are 128 for a checkpoint, 1,600 for approval and
 | Resume and approve | 1,200 | 850 | 18 | 17 | 44 | 127 | 2 | 14 | 457,963 | 1,762,945 |
 | Recover draft | 1,200 | 517 | 12 | 2 | 26 | 25 | 0 | 3 | 62,958 | 651,946 |
 
+**2026-12-28, multiple passages per file.** The [workspace](../../../crates/crab-server/src/api/agents/workspace.rs)
+resolves up to eight operations against the same revision. Each distinct
+path needs at most one Git base lookup. Disjoint passages share a verified
+read and a single base receipt. Applying the replacements from the end
+keeps offsets valid even when the replacement lengths change. A conflict
+discards the entire batch. Replay reconstructs one revision from the
+original reads and the accepted decision.
+
+On macOS ARM64 with Cellar 0.4.1, Node 24.15.0 and a loopback model,
+the [issue walkthrough](../../../packages/ui/scripts/smoke-agent.mjs)
+showed two failed batches at revision zero. Pi reused the original read
+for two adjacent replacements, interleaved with an edit to a second file
+and a file addition. Chromium reloaded the review at revision one and
+compared each approved file with its published Git blob. Both runs left
+the original branch unchanged and created one draft.
+
+The [browser test](../../../crates/crab-server/src/api/agents/tests.rs)
+allows 4,096 storage requests and 16 MiB received per run. Range GETs are
+separate. The counter groups LIST and DELETE stream calls. Neither run
+used COPY or multipart uploads.
+
+| Review pages | Requests | Full GET | Range | HEAD | PUT | LIST + DELETE | Bytes received |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 2,123 | 1,375 | 187 | 311 | 150 | 100 | 1,437,923 |
+| 3 | 2,167 | 1,415 | 187 | 316 | 149 | 100 | 1,611,296 |
+
+The [profile digest](../../../crates/crab-server/src/api/agents/profile.rs)
+includes the tool schema and workspace code for every execution profile,
+including Ask. [Drain existing sessions](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
+before replacing peers. Reapprove the new profile selections. Sessions
+pinned to the previous digest cannot continue on the new build.
+
 The [signed session trial](../../../crates/crab-server/src/api/agents/tests.rs)
 ran on a disposable Ubuntu 24.04 arm64 VM with Docker 29.1.3, runsc
 20261225.0, Node 24.15.0, local Cellar 0.4.0 and a loopback model.
@@ -1441,7 +1473,7 @@ graph in 53 min 45 s. It removed all 28 local packages before exporting
 1.4 GiB of artifacts. A separate check with empty local targets reused
 all 868 dependency artifacts and rebuilt 22 local artifacts in 31.78 s.
 That check measured cache reuse only. The newer Cellar revision `2f1bf7fbc` resolved
-offline on the rebased tree. Its server build remains unverified.
+offline on the rebased tree. Its Linux guest build remains unverified.
 Keep the full build gate open. Repeat on a dedicated executor before
 approving an image for Crab development.
 

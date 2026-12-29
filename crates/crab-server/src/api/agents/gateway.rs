@@ -71,7 +71,7 @@ pub(super) fn schemas(source: &Source, command_seconds: Option<u16>) -> Vec<Valu
                 json!({"directory":string,"cursor":{"type":"integer","minimum":1}}),json!(["directory"])),
             schema("read_workspace","Read an editable text file (up to 20 KiB) and its version. Missing files have version absent.",json!({"path":string}),json!(["path"])),
             schema("edit_files",
-                "Atomic edits, one per path. Use expected from read_workspace. To change part of a file, read it at this revision, set find to an exact unique substring, text to its replacement and delete=false. Omit find to replace the whole file. To delete a file omit find, set delete=true and text empty.",
+                "Atomic edits. Use expected from read_workspace. To change passages, read the file at this revision. Set find to an exact unique substring, text to its replacement and delete=false. Repeat a path only for disjoint passages in that same original text with the same expected version. Omit find to replace a whole file or, with delete=true and empty text, delete it.",
                 json!({"revision":version,"edits":{"type":"array","minItems":1,"maxItems":8,
                     "items":{"type":"object","additionalProperties":false,
                         "properties":{"path":string,"expected":string,"text":string,"delete":{"type":"boolean"},

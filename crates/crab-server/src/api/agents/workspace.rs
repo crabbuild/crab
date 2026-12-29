@@ -41,6 +41,7 @@ enum EditRefusal {
     StaleFile,
     TextNotFound,
     AmbiguousText,
+    ConflictingEdits,
     ReviewLimit,
     InvalidOrOverlappingEdits,
 }
@@ -49,12 +50,13 @@ impl Edit {
     fn replacement(
         &self,
         reads: &BTreeMap<String, String>,
+        rest: &[&Self],
     ) -> std::result::Result<String, EditRefusal> {
-        let Some(find) = &self.find else {
+        if self.find.is_none() {
+            if !rest.is_empty() {
+                return Err(EditRefusal::ConflictingEdits);
+            }
             return Ok(self.text.clone());
-        };
-        if self.delete || find.is_empty() || find == &self.text {
-            return Err(EditRefusal::InvalidReplacement);
         }
         let original = reads
             .get(&self.path)
@@ -62,13 +64,38 @@ impl Edit {
         if blake3::hash(original.as_bytes()).to_string() != self.expected {
             return Err(EditRefusal::StaleFile);
         }
-        let start = original.find(find).ok_or(EditRefusal::TextNotFound)?;
-        // Non-overlapping match iterators miss the second "aa" in "aaa".
-        if original.rfind(find) != Some(start) {
-            return Err(EditRefusal::AmbiguousText);
+        // Resolve every range against the verified read. A replacement
+        // must never create or disambiguate another operation's match.
+        let mut ranges = Vec::new();
+        for edit in std::iter::once(self).chain(rest.iter().copied()) {
+            let find = edit.find.as_deref().ok_or(EditRefusal::ConflictingEdits)?;
+            if edit.expected != self.expected {
+                return Err(EditRefusal::StaleFile);
+            }
+            if edit.delete || find.is_empty() || find == edit.text {
+                return Err(EditRefusal::InvalidReplacement);
+            }
+            let start = original.find(find).ok_or(EditRefusal::TextNotFound)?;
+            // Non-overlapping match iterators miss the second "aa" in "aaa".
+            if original.rfind(find) != Some(start) {
+                return Err(EditRefusal::AmbiguousText);
+            }
+            ranges.push((start, start + find.len(), &edit.text));
         }
+        // Work backwards so byte offsets stay valid across length changes.
+        ranges.sort_unstable_by_key(|range| range.0);
         let mut text = original.clone();
-        text.replace_range(start..start + find.len(), &self.text);
+        let mut boundary = text.len();
+        for (start, end, replacement) in ranges.into_iter().rev() {
+            if end > boundary {
+                return Err(EditRefusal::ConflictingEdits);
+            }
+            text.replace_range(start..end, replacement);
+            boundary = start;
+        }
+        if text == *original {
+            return Err(EditRefusal::InvalidReplacement);
+        }
         Ok(text)
     }
 }
@@ -473,14 +500,16 @@ impl Workspace {
         edits: &[Edit],
         bases: &BTreeMap<String, Base>,
     ) -> std::result::Result<Self, EditRefusal> {
-        if edits.is_empty() || edits.len() > 8 || edits.len() != bases.len() {
+        if edits.is_empty() || edits.len() > 8 || edits.iter().any(|e| !bases.contains_key(&e.path))
+        {
             return Err(EditRefusal::InvalidOrOverlappingEdits);
         }
-        for edit in edits {
-            let base = bases
-                .get(&edit.path)
-                .ok_or(EditRefusal::InvalidOrOverlappingEdits)?;
-            let text = edit.replacement(&self.reads)?;
+        for (path, base) in bases {
+            let group: Vec<_> = edits.iter().filter(|e| &e.path == path).collect();
+            let [edit, rest @ ..] = group.as_slice() else {
+                return Err(EditRefusal::InvalidOrOverlappingEdits);
+            };
+            let text = edit.replacement(&self.reads, rest)?;
             if !supported(&edit.path)
                 || edit.imported_mode.is_some_and(|mode| mode != base.mode)
                 || base.encoded_bytes > 64 * 1024
@@ -665,7 +694,15 @@ impl Workspace {
                 if revision != *expected {
                     return Ok(refused("stale_revision"));
                 }
+                if edits.is_empty() || edits.len() > 8 {
+                    return Ok(refused("invalid_or_overlapping_edits"));
+                }
                 for edit in edits {
+                    // Multiple passages share one Git lookup and one base
+                    // receipt. apply checks each expected version on replay too.
+                    if bases.contains_key(&edit.path) {
+                        continue;
+                    }
                     let file = match self.files.get(&edit.path) {
                         Some(file) => file.clone(),
                         None => match base_file(snapshot, op, &edit.path).await? {
