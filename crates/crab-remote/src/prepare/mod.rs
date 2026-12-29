@@ -1017,8 +1017,8 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 /// Objects per visibility question. Each one keeps its pages in memory.
 const QUESTION: usize = 64 * 1024;
 
-/// Checkpoint closures that one question reads by page. A repository can have
-/// thousands of refs, so a longer question reads the whole checkpoint instead.
+/// Checkpoint closures that a push asks one by one. A repository can have thousands of
+/// refs, so a longer search reads the whole checkpoint instead.
 const PAGED_CLOSURES: usize = 64;
 
 /// Runs storage reads from the blocking worker that prepares a push.
@@ -1120,15 +1120,9 @@ impl Source<'_> {
         let tips = oids.iter().filter_map(|oid| self.tips.get(oid));
         let likely = self.likely.iter().chain(tips.take(PAGED_CLOSURES));
         let likely = likely.copied().collect::<Vec<_>>();
-        let mut closures = PAGED_CLOSURES;
-        loop {
-            let found = self.reads.wait(self.proof.find(&raw, &likely, closures))?;
-            if let Some(found) = found.into_iter().collect() {
-                return Ok(found);
-            }
-            self.load_checkpoint()?;
-            closures = usize::MAX;
-        }
+        let found = self.proof.find(&raw, &likely, usize::MAX);
+        let found = self.reads.wait(found)?.into_iter();
+        Ok(found.map(|found| found == Some(true)).collect())
     }
 
     /// Tell which objects the ref `name` reaches.
@@ -1150,7 +1144,16 @@ impl Source<'_> {
     }
 
     /// Read what a received delta builds on, and tell how the repository stores it.
-    fn stored_base(&mut self, oid: &ObjectId) -> SourceResult<Option<StoredBase>> {
+    fn stored_base(
+        &mut self,
+        oid: &ObjectId,
+        outside: &[ObjectId],
+    ) -> SourceResult<Option<StoredBase>> {
+        if !self.visible.contains_key(oid) {
+            // A ref that ends at a commit which the push continues most likely holds
+            // the bases too. A question about a base alone would not lead to that ref.
+            self.visible(outside)?;
+        }
         // A locator hit alone cannot authorize a thin base.
         if self.visible(&[*oid])?.contains(&false) {
             return Ok(None);
@@ -1361,7 +1364,7 @@ pub async fn prepare_capsule_with_commit_observer(
                             &space,
                             options.pack,
                             || cancel.is_cancelled(),
-                            |oid| source.stored_base(oid),
+                            |oid, outside| source.stored_base(oid, outside),
                         )?
                     }
                 }

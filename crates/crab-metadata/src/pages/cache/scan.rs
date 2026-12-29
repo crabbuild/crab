@@ -6,6 +6,10 @@ use futures_util::{StreamExt, TryStreamExt};
 /// Most bytes that one read of neighbouring pages brings.
 const READ_BYTES: u64 = 1024 * 1024;
 
+/// Most bytes between two pages that still share a read. To fetch and drop them takes
+/// less time than another request.
+const GAP_BYTES: u64 = 64 * 1024;
+
 /// Pages of the trees with these numbers.
 enum Part {
     Warm(Arc<Page>, usize),
@@ -16,7 +20,7 @@ impl PageCache {
     /// Show each row of some trees to `visit`, with the number of its tree.
     ///
     /// The rows of one tree come in the order of their keys, and they count only if the
-    /// whole visit succeeds. Trees that follow one another share reads. A level of many
+    /// whole visit succeeds. Trees that lie side by side share reads. A level of many
     /// pages stays in no cache, because it would drive out the pages that point lookups
     /// share.
     #[expect(
@@ -66,7 +70,9 @@ impl PageCache {
                     }
                 }
                 match parts.last_mut() {
-                    Some(Part::Cold(group)) if group.leads_to(&reference, READ_BYTES) => {
+                    Some(Part::Cold(group))
+                        if group.leads_to(&reference, GAP_BYTES, READ_BYTES) =>
+                    {
                         group.push(reference, tree);
                     }
                     _ => parts.push(Part::Cold(Group::new(reference, tree))),

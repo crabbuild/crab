@@ -41,7 +41,7 @@ async fn compressible_native_pack_cannot_exceed_shared_staging_capacity() {
                 max_delta_depth: 8,
             },
             || false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         )
         .err()
         .unwrap();

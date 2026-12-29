@@ -31,9 +31,8 @@ const QUESTION: usize = 64 * 1024;
 /// Refs that are asked first, and haves that are looked up in them from memory.
 const LIKELY_REFS: usize = 16;
 const RECOLLECTED_HAVES: usize = 256;
-/// Checkpoint closures that one question reads by page. Beyond that, reading the
-/// whole checkpoint once is cheaper.
-const PAGED_CLOSURES: usize = 64;
+/// Checkpoint closures that a question about haves asks at most.
+const HAVE_CLOSURES: usize = 64;
 /// Recorded changes that the plan for one want keeps in memory.
 const RECORDED_OBJECTS: u64 = 256 * 1024;
 /// Closures of the client that each candidate object is looked up in.
@@ -206,14 +205,14 @@ impl<'a> FetchNegotiation<'a> {
     /// Look the open haves up in the refs that most likely reach them.
     ///
     /// A have that stays open does not count. Clients name commits of refs that are
-    /// gone, and it would take the whole checkpoint to rule one out. Without it the
+    /// gone, and it would take the closures of all refs to rule one out. Without it the
     /// client names older commits, or gets some objects twice.
     async fn decide_haves(&mut self) -> Result<()> {
         let open = self.haves.iter().filter(|have| have.is_common.is_none());
         let open = open.map(|have| have.oid).collect::<Vec<_>>();
         let mut found = Vec::with_capacity(open.len());
         for oids in open.chunks(QUESTION) {
-            let part = self.closures.find(oids, &self.likely, PAGED_CLOSURES);
+            let part = self.closures.find(oids, &self.likely, HAVE_CLOSURES);
             found.extend(stoppable(self.cancel, part).await?);
         }
         let mut found = found.into_iter();
@@ -226,20 +225,12 @@ impl<'a> FetchNegotiation<'a> {
     }
 
     /// Tell which objects a visible ref reaches.
-    async fn visible(&mut self, oids: &[Oid]) -> Result<Vec<bool>> {
+    async fn visible(&self, oids: &[Oid]) -> Result<Vec<bool>> {
         let mut visible = Vec::with_capacity(oids.len());
-        let mut closures = PAGED_CLOSURES;
         for oids in oids.chunks(QUESTION) {
-            loop {
-                let found = self.closures.find(oids, &self.likely, closures);
-                let found = stoppable(self.cancel, found).await?;
-                if let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() {
-                    visible.extend(found);
-                    break;
-                }
-                stoppable(self.cancel, self.closures.load_checkpoint()).await?;
-                closures = usize::MAX;
-            }
+            let found = self.closures.find(oids, &self.likely, usize::MAX);
+            let found = stoppable(self.cancel, found).await?.into_iter();
+            visible.extend(found.map(|found| found == Some(true)));
         }
         Ok(visible)
     }

@@ -2014,7 +2014,7 @@ async fn incoming_thin_pack_resolves_bases_through_bounded_remote_reads() {
             &ScratchSpace::new(root.path(), limits),
             limits,
             || cancel.is_cancelled(),
-            |oid| {
+            |oid, _| {
                 requested.push(*oid);
                 let object = handle.block_on(operation.read_object(*oid))?;
                 let base = BaseObject {

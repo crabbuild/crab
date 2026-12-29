@@ -1,6 +1,6 @@
 //! Decodes the entries of a received pack, each delta soon after its base.
 
-use std::{num::NonZeroU32, thread};
+use std::{collections::BTreeSet, num::NonZeroU32, thread};
 
 use super::{
     changes::Changes,
@@ -249,6 +249,22 @@ impl<C: Fn() -> bool> Quarantine<C> {
             }
         }
         self.record(checks.finish())
+    }
+
+    /// Lists the commits outside the pack that received history continues.
+    pub(super) fn continued_commits(&self) -> Vec<ObjectId> {
+        let history = self
+            .objects
+            .values()
+            .filter_map(|object| match &object.parsed {
+                Parsed::Retained(node) if node.kind != Kind::Tree => Some(node.links()),
+                _ => None,
+            });
+        let commits = history
+            .flatten()
+            .filter_map(|(oid, kind)| (kind == Kind::Commit).then_some(oid))
+            .filter(|oid| !self.objects.contains_key(oid));
+        commits.collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     /// Decodes what builds on an object that the repository has.

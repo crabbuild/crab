@@ -2,7 +2,7 @@
 use super::*;
 use futures_util::{StreamExt, TryStreamExt};
 
-/// Pages that follow one another and share a read, each with what its caller wants from it.
+/// Neighbouring pages that share a read, each with what its caller wants from it.
 pub(super) struct Group<T> {
     range: std::ops::Range<u64>,
     pages: Vec<(PageRef, T)>,
@@ -16,15 +16,16 @@ impl<T> Group<T> {
         }
     }
 
-    /// Whether `reference` comes right after these pages and a read of `maximum` bytes
-    /// has room for it too.
-    pub(super) fn leads_to(&self, reference: &PageRef, maximum: u64) -> bool {
+    /// Whether `reference` comes at most `gap` bytes behind these pages and a read of
+    /// `maximum` bytes has room for it too.
+    pub(super) fn leads_to(&self, reference: &PageRef, gap: u64, maximum: u64) -> bool {
+        let starts = self.range.end..=self.range.end + gap;
         let end = reference.offset + u64::from(reference.bytes);
-        self.range.end == reference.offset && end - self.range.start <= maximum
+        starts.contains(&reference.offset) && end - self.range.start <= maximum
     }
 
     pub(super) fn push(&mut self, reference: PageRef, wanted: T) {
-        self.range.end += u64::from(reference.bytes);
+        self.range.end = reference.offset + u64::from(reference.bytes);
         self.pages.push((reference, wanted));
     }
 }
@@ -79,7 +80,7 @@ impl PageCache {
             let mut groups: Vec<Group<Vec<usize>>> = Vec::new();
             for (reference, positions) in cold {
                 match groups.last_mut() {
-                    Some(group) if group.leads_to(&reference, READ_AHEAD_BYTES) => {
+                    Some(group) if group.leads_to(&reference, 0, READ_AHEAD_BYTES) => {
                         group.push(reference, positions);
                     }
                     _ => groups.push(Group::new(reference, positions)),
@@ -161,8 +162,8 @@ impl PageCache {
         group: Group<T>,
         is_kept: bool,
     ) -> Result<Vec<(Arc<Page>, T)>> {
-        // Only adjacent requested pages share a transfer. Every page retains
-        // its own authenticated reference, admission and cache ownership.
+        // Every page retains its own authenticated reference, admission and cache
+        // ownership. Nobody looks at the bytes between two pages.
         let start = source
             .start
             .checked_add(group.range.start)

@@ -1978,8 +1978,8 @@ async fn a_branch_can_start_inside_the_history_of_the_last_of_many_branches() {
 /// Publish `base` as the default branch and each of `tips` as a branch, delete the
 /// first of these again, and fold everything into a checkpoint.
 ///
-/// One question asks fewer closures than there are branches, so what only the deleted
-/// one had stays undecided.
+/// The checkpoint still stores what only the deleted one had. That no ref reaches it, only
+/// the closures of all others tell together.
 async fn delete_one_of_many_branches(
     directory: &Path,
     base: ObjectId,
@@ -2002,6 +2002,16 @@ async fn delete_one_of_many_branches(
     (session, reads)
 }
 
+/// Create a branch whose only commit makes `change` on top of `parent`.
+fn branch_off(directory: &Path, name: &str, parent: ObjectId, change: &str) -> RefUpdate {
+    let name = format!("refs/heads/{name}");
+    let stream =
+        format!("commit {name}\ncommitter {PERSON}\ndata 4\nnext\nfrom {parent}\n{change}");
+    git(directory, &["fast-import", "--quiet"], stream.as_bytes());
+    let tip = git(directory, &["rev-parse", &name], b"");
+    created(&name, ObjectId::from_hex(tip.trim_ascii_end()).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_a_deleted_branch_had_costs_a_push_no_more_than_a_new_one() {
     const BRANCHES: usize = 100;
@@ -2021,16 +2031,7 @@ async fn a_file_that_a_deleted_branch_had_costs_a_push_no_more_than_a_new_one() 
     .into_iter()
     .enumerate()
     {
-        let name = format!("refs/heads/next{push}");
-        let stream =
-            format!("commit {name}\ncommitter {PERSON}\ndata 4\nnext\nfrom {base}\n{change}");
-        git(directory, &["fast-import", "--quiet"], stream.as_bytes());
-        let tip = git(directory, &["rev-parse", &name], b"");
-        let create = RefUpdate {
-            name,
-            old: None,
-            new: Some(ObjectId::from_hex(tip.trim_ascii_end()).unwrap()),
-        };
+        let create = branch_off(directory, &format!("next{push}"), base, change);
         reads.0.lock().unwrap().clear();
         session.push(directory, vec![create]).await;
         requests.push(reads.0.lock().unwrap().len());
@@ -2075,6 +2076,46 @@ async fn a_clone_of_one_branch_reads_no_closure_of_the_others() {
     let complete = complete.iter().map(|(_, bytes)| bytes).sum::<u64>();
     println!("{objects} objects: {requests} requests, {bytes} of {complete} bytes");
     assert!(requests <= 8 && 2 * bytes < complete);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_branch_on_top_of_another_one_reads_no_closure_of_the_rest() {
+    const BRANCHES: usize = 400;
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (base, mut commits) = history(directory, 1_000, BRANCHES, 5 * BRANCHES);
+    let tips = commits.split_off(4 * BRANCHES);
+    let (mut session, reads) = delete_one_of_many_branches(directory, base, &tips).await;
+    let view = session.open().await;
+    reads.0.lock().unwrap().clear();
+    view.git_visibility_index().await.unwrap();
+    drop(view);
+    let cost = || {
+        let read = std::mem::take(&mut *reads.0.lock().unwrap());
+        (read.len(), read.iter().map(|(_, bytes)| bytes).sum::<u64>())
+    };
+    let (_, complete) = cost();
+
+    // Git sends the changed directories as deltas. Only the other branch has their bases.
+    let mut costs = Vec::new();
+    for (name, parent, file) in [
+        ("near", base, "d000/f000000"),
+        ("far", tips[BRANCHES / 2], "perf/200/000000"),
+    ] {
+        // No page of an earlier view is in memory.
+        session.view = None;
+        let change = format!("M 100644 inline {file}\ndata 4\n{name}\n");
+        let create = branch_off(directory, name, parent, &change);
+        cost();
+        session.push(directory, vec![create]).await;
+        costs.push(cost());
+    }
+    println!("{costs:?} requests and bytes, {complete} bytes in all closures");
+    let [near, far] = costs[..] else {
+        panic!("two pushes");
+    };
+    assert!(far.0 <= near.0 + 8 && far.1 <= near.1 + complete / 4);
     session.runtime.shutdown().await;
 }
 

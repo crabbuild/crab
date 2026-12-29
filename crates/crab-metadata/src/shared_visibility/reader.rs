@@ -343,11 +343,58 @@ impl<'a> Reader<'a> {
         sets: impl IntoIterator<Item = (&'s SetRoot, HashSet<[u8; 20]>)>,
         work: &mut PageWork,
     ) -> Result<Vec<[u8; 20]>> {
+        let slots = vec![true; self.descriptor.slots()];
+        let union = self.union(sets, &slots, work).await?;
+        let mut positions = Vec::new();
+        for (index, byte) in union.as_flattened().iter().enumerate() {
+            let mut bits = *byte;
+            while bits != 0 {
+                positions.push((index * 8 + bits.trailing_zeros() as usize) as u32);
+                bits &= bits - 1;
+            }
+        }
+        if reads_whole_tree(positions.len(), self.descriptor.object_count(), OID_ROW) {
+            return self.many_oids(&positions, work).await;
+        }
+        self.oids(&positions, work).await
+    }
+
+    /// Tell which of the objects at `positions` any of some sets holds, in the same order.
+    /// Each set comes with objects that do not count as its own.
+    pub(crate) async fn contains_in_any<'s>(
+        &self,
+        sets: impl IntoIterator<Item = (&'s SetRoot, HashSet<[u8; 20]>)>,
+        positions: &[u32],
+        work: &mut PageWork,
+    ) -> Result<Vec<bool>> {
+        let mut slots = vec![false; self.descriptor.slots()];
+        for position in positions {
+            let slot = slots.get_mut(place(*position).0);
+            *slot.ok_or_else(|| corrupt("visibility ordinal exceeds dictionary"))? = true;
+        }
+        let union = self.union(sets, &slots, work).await?;
+        let is_held = |position: &u32| {
+            let (chunk, bit) = place(*position);
+            union[chunk][bit / 8] & (1 << (bit % 8)) != 0
+        };
+        Ok(positions.iter().map(is_held).collect())
+    }
+
+    /// Read what some sets hold together, as one chunk for each slot of the dictionary.
+    /// Each set comes with objects that do not count as its own.
+    ///
+    /// Only the chunks at the true `slots` are sure to be complete.
+    async fn union<'s>(
+        &self,
+        sets: impl IntoIterator<Item = (&'s SetRoot, HashSet<[u8; 20]>)>,
+        slots: &[bool],
+        work: &mut PageWork,
+    ) -> Result<Vec<[u8; VISIBILITY_CHUNK_BYTES]>> {
         let mut sets = sets.into_iter().collect::<Vec<_>>();
         for (set, _) in &sets {
             set.validate(self.descriptor, self.source.end - self.source.start)?;
         }
-        // Trees that follow one another share reads. Of equal sets, one counts for all if
+        // Trees that lie side by side share reads. Of equal sets, one counts for all if
         // nothing is taken from it.
         sets.sort_by_key(|(set, without)| (set.root.offset, without.len()));
         sets.dedup_by(|next, kept| next.0 == kept.0 && kept.1.is_empty());
@@ -361,19 +408,8 @@ impl<'a> Reader<'a> {
         let (sparse, bitmaps) = sets.partition(|listed| listed.set.encoding == Encoding::Sparse);
         let mut union = vec![[0; VISIBILITY_CHUNK_BYTES]; self.descriptor.slots()];
         self.add_sparse(sparse, &mut union, work).await?;
-        self.add_bitmaps(bitmaps, &mut union, work).await?;
-        let mut positions = Vec::new();
-        for (index, byte) in union.as_flattened().iter().enumerate() {
-            let mut bits = *byte;
-            while bits != 0 {
-                positions.push((index * 8 + bits.trailing_zeros() as usize) as u32);
-                bits &= bits - 1;
-            }
-        }
-        if reads_whole_tree(positions.len(), self.descriptor.object_count(), OID_ROW) {
-            return self.many_oids(&positions, work).await;
-        }
-        self.oids(&positions, work).await
+        self.add_bitmaps(bitmaps, slots, &mut union, work).await?;
+        Ok(union)
     }
 
     async fn add_sparse(
@@ -406,13 +442,15 @@ impl<'a> Reader<'a> {
     async fn add_bitmaps(
         &self,
         sets: Vec<Listed<'_>>,
+        slots: &[bool],
         union: &mut [[u8; VISIBILITY_CHUNK_BYTES]],
         work: &mut PageWork,
     ) -> Result<()> {
         let roots = sets.iter().map(|listed| &listed.set.root);
         let roots = roots.collect::<Vec<_>>();
-        // Which chunk of the pool stands at which place of each set.
+        // Which chunk of the pool stands at which asked place of each set.
         let mut uses = Vec::new();
+        let mut places = 0;
         self.visit(
             &roots,
             Kind::VisibilitySetChunks,
@@ -420,14 +458,15 @@ impl<'a> Reader<'a> {
             |set, key, value| {
                 let block = ordinal(key)?;
                 let ids = table_ids(self.descriptor, block as usize, value)?;
-                let slots = block * TABLE_SLOTS as u32..;
-                let ids = ids.into_iter().zip(slots);
-                uses.extend(ids.map(|(id, slot)| (id, slot, set as u32)));
+                places += ids.len();
+                let ids = ids.into_iter().zip(block * TABLE_SLOTS as u32..);
+                let asked = ids.filter(|(_, slot)| slots[*slot as usize]);
+                uses.extend(asked.map(|(id, slot)| (id, slot, set as u32)));
                 Ok(())
             },
         )
         .await?;
-        if uses.len() != sets.len() * union.len() {
+        if places != sets.len() * union.len() {
             return Err(corrupt("visibility chunk sequence is incomplete"));
         }
         uses.sort_unstable();
@@ -465,8 +504,10 @@ impl<'a> Reader<'a> {
                 add(id, &chunk)?;
             }
         }
+        let is_whole = slots.iter().all(|is_asked| *is_asked);
         let mut sets = sets.iter().zip(counts);
-        if open.next().is_some() || sets.any(|(listed, count)| listed.set.count != count) {
+        let differs = |(listed, count): (&Listed<'_>, u32)| listed.set.count != count;
+        if open.next().is_some() || (is_whole && sets.any(differs)) {
             return Err(corrupt("visibility bits differ from advertised count"));
         }
         Ok(())

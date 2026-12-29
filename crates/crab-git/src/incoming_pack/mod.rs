@@ -518,6 +518,8 @@ impl IncomingPack {
 /// The scratch space must exist on the caller's temporary volume. `lookup` is
 /// called only for unresolved ref-delta bases after in-pack objects are exhausted;
 /// it must enforce repository visibility and its own I/O and allocation bounds.
+/// Next to the base it gets all open bases, and the commits that received ones
+/// continue, so that it can check them together. It returns the base alone.
 /// Validation treats every returned base as proven, so return one only under the
 /// same proof as [`crate::receive_plan::GraphSource::trusted_kinds`].
 /// The returned bytes are independently checked against the requested Git OID.
@@ -537,6 +539,7 @@ where
     C: Fn() -> bool,
     F: FnMut(
         &ObjectId,
+        &[ObjectId],
     )
         -> std::result::Result<Option<StoredBase>, Box<dyn std::error::Error + Send + Sync>>,
 {
@@ -641,6 +644,7 @@ where
         // to request external bases without mistaking a later entry for one.
         let mut unresolved = state.waiting.keys().copied().collect::<Vec<_>>();
         unresolved.sort_unstable();
+        let outside = [state.continued_commits(), unresolved.clone()].concat();
         let mut found = false;
         for oid in &unresolved {
             state.check()?;
@@ -648,7 +652,7 @@ where
             if !state.waiting.contains_key(oid) {
                 continue;
             }
-            let base = lookup(oid)
+            let base = lookup(oid, &outside)
                 .map_err(|source| IncomingPackError::BaseLookup { oid: *oid, source })?;
             let Some(base) = base else { continue };
             state.decode_from(*oid, base)?;

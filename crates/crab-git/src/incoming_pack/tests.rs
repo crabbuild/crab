@@ -71,6 +71,7 @@ pub(super) fn append(base: &[u8], byte: u8) -> Vec<u8> {
 
 pub(super) fn no_base(
     _: &ObjectId,
+    _: &[ObjectId],
 ) -> std::result::Result<Option<StoredBase>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(None)
 }
@@ -385,7 +386,7 @@ fn resolves_forward_ref_deltas_and_cleans_private_spools() {
         &ScratchSpace::new(temp.path(), limits()).on_disk(),
         limits(),
         || false,
-        |_| panic!("in-pack base should not be fetched"),
+        |_, _| panic!("in-pack base should not be fetched"),
     )
     .unwrap();
     let objects: [&[u8]; 5] = [b"abc", b"abcd", b"abce", b"abcdf", b"abcg"];
@@ -413,7 +414,7 @@ fn resolves_thin_delta_and_verifies_external_base_identity() {
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
-        |requested| {
+        |requested, _| {
             assert_eq!(*requested, oid);
             Ok(Some(blob(b"abc")))
         },
@@ -433,7 +434,7 @@ fn resolves_thin_delta_and_verifies_external_base_identity() {
             &ScratchSpace::new(temp.path(), limits()),
             limits(),
             || false,
-            |_| Ok(Some(blob(b"bad")))
+            |_, _| Ok(Some(blob(b"bad")))
         ),
         Err(IncomingPackError::Invalid(
             "external base identity mismatch"
@@ -540,7 +541,7 @@ fn rejects_missing_bases_invalid_offsets_depth_and_cancelled_intake() {
                 ..limits()
             },
             || false,
-            |_| Ok(Some(blob(b"abc")))
+            |_, _| Ok(Some(blob(b"abc")))
         ),
         Err(IncomingPackError::Limit("delta depth"))
     ));
@@ -599,7 +600,7 @@ fn rejects_overlong_headers_and_cancellation_after_base_lookup() {
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || cancel.get(),
-        |_| {
+        |_, _| {
             cancel.set(true);
             Ok(Some(blob(b"abc")))
         },
@@ -622,7 +623,7 @@ fn preserves_base_lookup_source_errors() {
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
-        |_| {
+        |_, _| {
             Err(Box::new(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "lookup denied",
@@ -704,7 +705,7 @@ fn native_git_full_and_thin_packs_reconstruct_byte_identical_objects() {
             &space,
             limits(),
             || false,
-            |oid| {
+            |oid, _| {
                 lookups += 1;
                 let kind = git(&source, &["cat-file", "-t", &oid.to_string()], b"");
                 let kind = Kind::from_bytes(kind.strip_suffix(b"\n").unwrap()).unwrap();
@@ -907,7 +908,7 @@ fn a_thin_push_gains_only_the_objects_that_it_builds_on() {
             &space,
             limits(),
             || false,
-            |oid| {
+            |oid, _| {
                 bases.push(*oid);
                 let data = git(&source, &["cat-file", "blob", &oid.to_string()], b"");
                 Ok(Some(blob(&data)))
@@ -948,7 +949,7 @@ fn is_kept(wire: &[u8], known: &[&[u8]]) -> bool {
         &ScratchSpace::new(temp.path(), limits),
         limits,
         || false,
-        |oid| {
+        |oid, _| {
             let data = known
                 .iter()
                 .find(|data| object_id(Kind::Blob, data) == *oid);
@@ -1409,7 +1410,7 @@ fn prepare_for(known: &[&[u8]], entries: &[(Header, Vec<u8>)]) -> Option<Prepare
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
-        |oid| {
+        |oid, _| {
             let place = oids.iter().position(|known| known == oid);
             Ok(place.map(|place| StoredBase {
                 chain: Some(oids[place + 1..].to_vec()),

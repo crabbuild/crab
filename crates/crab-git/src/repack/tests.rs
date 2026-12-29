@@ -835,7 +835,7 @@ fn thin_push(repository: &Path, revs: &str, directory: &Path, has_bases: bool) -
         &ScratchSpace::new(directory, limits),
         limits,
         || false,
-        |oid| {
+        |oid, _| {
             let oid = oid.to_string();
             let kind = String::from_utf8(git(&["cat-file", "-t", &oid], b"")).unwrap();
             let data = git(&["cat-file", kind.trim(), &oid], b"");

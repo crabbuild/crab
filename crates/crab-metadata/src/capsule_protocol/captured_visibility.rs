@@ -13,6 +13,7 @@ use crate::shared_collections::{SharedList, SharedRows};
 use crab_storage::Store;
 use futures_util::StreamExt;
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -40,6 +41,14 @@ const RECALLED_STEPS: u32 = 256;
 
 /// Recorded steps of one ref that a capture can recall.
 const MAX_RECALLED_STEPS: u32 = 8 * 1024;
+
+/// Checkpoint closures that a question about all refs asks at first. A repository can
+/// have thousands, and the ones that changed last mostly tell. Each further group is
+/// eight times as large.
+const ASKED_CLOSURES: usize = 64;
+
+/// Objects that do not count as part of a closure.
+type Removed = HashSet<GitVisibilityOid>;
 
 /// Reconcile captured controls against complete or paged visibility evidence.
 #[expect(clippy::large_enum_variant, reason = "one value per open view")]
@@ -70,8 +79,8 @@ impl VisibilityReconciliation {
                     .collect())
             }
             Self::Paged(index) => {
-                let found = index.find(oids, &[], usize::MAX).await?;
-                Ok(found.into_iter().map(|found| found == Some(true)).collect())
+                let found = index.find(oids, &[], usize::MAX).await?.into_iter();
+                Ok(found.map(|found| found == Some(true)).collect())
             }
         }
     }
@@ -273,6 +282,25 @@ impl Evidence {
             }
         })
     }
+
+    /// Tell whether these changes added each object, or `None` if they do not name it.
+    async fn lookup(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<Option<bool>>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let changes = if let Self::Paged { reader, header } = self {
+            let changes = reader.lookup(store, header.name(), oids).await?;
+            changes
+                .ok_or_else(|| corrupt_path("capsule Git visibility", "required edit is absent"))?
+        } else {
+            let changes = self.changes(store).await?;
+            let change = |oid| changes.as_ref().and_then(|changes| changes.get(oid));
+            oids.iter().map(change).collect()
+        };
+        let is_added = |change| change == VisibilityChange::Added;
+        let changes = changes.into_iter();
+        Ok(changes.map(|change| change.map(is_added)).collect())
+    }
 }
 
 /// Both complete change sets of one edit, in ascending order and disjoint.
@@ -323,21 +351,20 @@ enum Initial {
 }
 
 impl Initial {
-    /// Rule out objects that no checkpoint closure can hold.
-    async fn may_contain(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+    /// Find objects in the checkpoint's dictionary. No closure holds one that it lacks.
+    async fn ordinals(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<Option<u32>>> {
         match self {
-            Self::Complete(index) => Ok(oids.iter().map(|oid| index.retains(oid)).collect()),
-            Self::Paged(reader) => reader.dictionary_contains(store, oids).await,
+            Self::Complete(index) => {
+                let ordinal = |oid| index.retains(oid).then_some(0);
+                Ok(oids.iter().map(ordinal).collect())
+            }
+            Self::Paged(reader) => reader.ordinals(store, oids).await,
         }
     }
 
     /// List what the closures of some refs hold together. Each name comes with objects
     /// that do not count as its own.
-    async fn objects(
-        &self,
-        store: &Store,
-        refs: Vec<(&str, HashSet<[u8; 20]>)>,
-    ) -> Result<Vec<[u8; 20]>> {
+    async fn objects(&self, store: &Store, refs: Vec<(&str, Removed)>) -> Result<Vec<[u8; 20]>> {
         let index = match self {
             Self::Complete(index) => index,
             Self::Paged(reader) => return reader.objects_in_refs(store, refs).await,
@@ -357,21 +384,23 @@ impl Initial {
         Ok(objects)
     }
 
-    async fn contains(&self, store: &Store, name: &str, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        match self {
-            Self::Complete(index) => Ok(oids
-                .iter()
-                .map(|oid| index.contains_in_ref(name, oid))
-                .collect()),
-            Self::Paged(reader) => {
-                reader
-                    .contains_in_ref(store, name, oids)
-                    .await?
-                    .ok_or_else(|| {
-                        corrupt_path("checkpoint visibility", "captured initial ref is absent")
-                    })
-            }
-        }
+    /// Tell which objects any of some refs' closures holds. Each name comes with objects
+    /// that do not count as its own, and each object with its ordinal.
+    async fn contains_in_any(
+        &self,
+        store: &Store,
+        refs: Vec<(&str, Removed)>,
+        objects: &[([u8; 20], u32)],
+    ) -> Result<Vec<bool>> {
+        let index = match self {
+            Self::Complete(index) => index,
+            Self::Paged(reader) => return reader.contains_in_refs(store, refs, objects).await,
+        };
+        let is_held = |(oid, _): &([u8; 20], u32)| {
+            let mut refs = refs.iter().filter(|(_, without)| !without.contains(oid));
+            refs.any(|(name, _)| index.contains_in_ref(name, oid))
+        };
+        Ok(objects.iter().map(is_held).collect())
     }
 }
 
@@ -726,32 +755,31 @@ impl CapturedVisibility {
     ///
     /// This asks none of the closures, so `true` proves nothing.
     pub async fn may_hold(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        let search = self.start_search(oids, 0).await?;
+        admit_query(oids)?;
+        let mut search = self.start(oids);
+        self.rule_out(&mut search).await?;
         let mut may_hold = vec![false; oids.len()];
-        for position in search.pending {
-            may_hold[position] = true;
+        for object in search.pending {
+            may_hold[object.position] = true;
         }
         Ok(may_hold)
     }
 
     /// Check batched object membership in one known closure, in requested order.
     pub async fn contains_in(&self, closure: Closure, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        admit_query(oids)?;
-        self.contains(Some(closure.0), oids).await
+        self.contains_in_any(&[closure], oids).await
     }
 
     /// Tell which objects any of some known closures holds, in requested order.
+    ///
+    /// Their reads take place together, so many closures cost little more time than one.
     pub async fn contains_in_any(
         &self,
         closures: &[Closure],
         oids: &[[u8; 20]],
     ) -> Result<Vec<bool>> {
-        let mut search = self.start_search(oids, usize::MAX).await?;
-        let layers = closures.iter().map(|closure| closure.0);
-        self.search(oids, &layers.collect::<Vec<_>>(), &mut search)
-            .await?;
-        let found = search.result.into_iter();
-        Ok(found.map(|found| found == Some(true)).collect())
+        admit_query(oids)?;
+        self.contains(Open::closures(closures), oids).await
     }
 
     /// Find the one of `others` that the fewest recorded changes separate from
@@ -844,7 +872,7 @@ impl CapturedVisibility {
             // The recorded changes alone make up the whole wanted closure.
             let objects = wanted.changes.iter().filter(|(_, change)| change.last);
             let objects = objects.map(|(oid, _)| *oid).collect::<Vec<_>>();
-            let present = self.contains(Some(have.0), &objects).await?;
+            let present = self.contains(Open::new([have.0]), &objects).await?;
             let missing = objects.into_iter().zip(present);
             return Ok(Some(
                 missing
@@ -876,7 +904,7 @@ impl CapturedVisibility {
                 missing.push(*oid);
             }
         }
-        let present = self.contains(Some(common), &unsure).await?;
+        let present = self.contains(Open::new([common]), &unsure).await?;
         let present = unsure.into_iter().zip(present);
         missing.extend(present.filter_map(|(oid, present)| present.then_some(oid)));
         missing.sort_unstable();
@@ -890,75 +918,119 @@ impl CapturedVisibility {
             .ok_or_else(|| corrupt_path("capsule Git visibility", "closure parent is invalid"))
     }
 
-    async fn contains(&self, layer: Option<usize>, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
-        self.resolve(layer, oids, None).await
+    /// Tell which objects any of some closures holds.
+    async fn contains(&self, closures: Open, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        let mut search = self.start(oids);
+        let initial = self.walk(closures, &mut search).await?;
+        self.ask(initial, &mut search).await?;
+        Ok(search.found)
     }
 
-    /// Walk one closure's layers from its newest change to the checkpoint.
-    ///
-    /// `initial` can rule objects out of every checkpoint closure beforehand.
-    async fn resolve(
-        &self,
-        layer: Option<usize>,
-        oids: &[[u8; 20]],
-        initial: Option<&[bool]>,
-    ) -> Result<Vec<bool>> {
-        let mut result = vec![false; oids.len()];
-        let mut pending = (0..oids.len()).collect::<Vec<_>>();
-        let mut next = layer;
-        while let Some(index) = next
-            && !pending.is_empty()
+    fn start(&self, oids: &[[u8; 20]]) -> Search {
+        let pending = oids.iter().enumerate();
+        let pending = pending.map(|(position, oid)| Pending {
+            position,
+            oid: *oid,
+            is_changed: self.changes.of(oid).next().is_some(),
+            ordinal: None,
+        });
+        let mut pending = pending.collect::<Vec<_>>();
+        pending.sort_by_key(|object| !object.is_changed);
+        Search {
+            found: vec![false; oids.len()],
+            pending,
+            is_looked_up: false,
+        }
+    }
+
+    /// Follow the changes that make up some closures down to the checkpoint. Return the
+    /// refs whose checkpoint closures they start from, each with what does not count there.
+    async fn walk(&self, mut open: Open, search: &mut Search) -> Result<Vec<(&str, Removed)>> {
+        let mut initial = Vec::new();
+        while !search.pending.is_empty()
+            && let Some((index, mut removed)) = open.pop()
         {
             let layer = self.layer(index)?;
-            next = layer.next(index);
-            if layer.unindexed != Some(index) {
-                pending.retain(|position| {
-                    let change = self.changed(index, layer.unindexed, &oids[*position]);
-                    result[*position] = change == Some(true);
-                    change.is_none()
-                });
+            if let Evidence::Initial(name) = &layer.evidence {
+                initial.push((name.as_str(), removed));
                 continue;
             }
-            match &layer.evidence {
-                Evidence::Initial(name) => {
-                    pending.retain(|position| initial.is_none_or(|initial| initial[*position]));
-                    if pending.is_empty() {
-                        break;
+            let is_indexed = layer.unindexed != Some(index);
+            let asked = search.pending.iter();
+            // `changes` tells about most layers, and only about the objects at the front.
+            let asked = asked.take_while(|object| object.is_changed || !is_indexed);
+            let asked = asked.filter(|object| !removed.contains(&object.oid));
+            let asked = asked.map(|object| (object.position, object.oid));
+            let (positions, oids): (Vec<_>, Vec<_>) = asked.unzip();
+            let answers = if is_indexed {
+                let changed = |oid| self.changed(index, layer.unindexed, oid);
+                oids.iter().map(changed).collect()
+            } else {
+                layer.evidence.lookup(&self.store, &oids).await?
+            };
+            let is_any_found = answers.contains(&Some(true));
+            for ((position, oid), is_added) in positions.into_iter().zip(oids).zip(answers) {
+                match is_added {
+                    Some(true) => search.found[position] = true,
+                    Some(false) => {
+                        removed.insert(oid);
                     }
-                    let present = self
-                        .initial
-                        .contains(&self.store, name, &select(oids, &pending))
-                        .await?;
-                    for (position, present) in pending.drain(..).zip(present) {
-                        result[position] = present;
-                    }
-                }
-                Evidence::Loaded { .. } | Evidence::Recalled { .. } => {
-                    let changes = layer.evidence.changes(&self.store).await?;
-                    pending.retain(|position| {
-                        let changes = changes.as_ref();
-                        let change = changes.and_then(|changes| changes.get(&oids[*position]));
-                        result[*position] = change == Some(VisibilityChange::Added);
-                        change.is_none()
-                    });
-                }
-                Evidence::Paged { reader, header } => {
-                    let mut changes = reader
-                        .lookup(&self.store, header.name(), &select(oids, &pending))
-                        .await?
-                        .ok_or_else(|| {
-                            corrupt_path("capsule Git visibility", "required edit is absent")
-                        })?
-                        .into_iter();
-                    pending.retain(|position| {
-                        let change = changes.next().flatten();
-                        result[*position] = change == Some(VisibilityChange::Added);
-                        change.is_none()
-                    });
+                    None => {}
                 }
             }
+            if is_any_found {
+                search.drop_found();
+            }
+            if let Some(next) = layer.next(index) {
+                open.add(next, removed);
+            }
         }
-        Ok(result)
+        Ok(initial)
+    }
+
+    /// Ask the checkpoint closures of some refs about the objects that no change told about.
+    async fn ask(&self, mut refs: Vec<(&str, Removed)>, search: &mut Search) -> Result<()> {
+        if refs.is_empty() || search.pending.is_empty() {
+            return Ok(());
+        }
+        self.rule_out(search).await?;
+        let asked = search.pending.iter();
+        let asked = asked.filter_map(|object| {
+            let ordinal = object.ordinal?;
+            Some((object.position, (object.oid, ordinal)))
+        });
+        let (positions, objects): (Vec<_>, Vec<_>) = asked.unzip();
+        refs.retain(|(_, without)| objects.iter().any(|(oid, _)| !without.contains(oid)));
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let held = self.initial.contains_in_any(&self.store, refs, &objects);
+        for (position, is_held) in positions.into_iter().zip(held.await?) {
+            search.found[position] = is_held;
+        }
+        search.drop_found();
+        Ok(())
+    }
+
+    /// Give up on the objects that no known closure can hold.
+    ///
+    /// Most asked objects are new. One read of the dictionary shows that no checkpoint
+    /// closure holds them, and the recorded changes show that no later one does.
+    async fn rule_out(&self, search: &mut Search) -> Result<()> {
+        if search.is_looked_up {
+            return Ok(());
+        }
+        let oids = search.pending.iter().map(|object| object.oid);
+        let oids = oids.collect::<Vec<_>>();
+        let ordinals = self.initial.ordinals(&self.store, &oids).await?;
+        for (object, ordinal) in search.pending.iter_mut().zip(ordinals) {
+            object.ordinal = ordinal;
+        }
+        search.is_looked_up = true;
+        search
+            .pending
+            .retain(|object| object.ordinal.is_some() || object.is_changed || self.paged > 0);
+        Ok(())
     }
 
     /// Tell whether the newest of the closure's changes to `oid` added it.
@@ -994,96 +1066,57 @@ impl CapturedVisibility {
     /// Tell which objects any current ref holds, asking the `likely` refs first and
     /// then the ones that changed last.
     ///
-    /// Each checkpoint closure can cost page reads. Stop after `closures` of them
-    /// and leave the other objects undecided as `None`. Before asking for those,
-    /// read the whole checkpoint once with [`Self::load_checkpoint`].
+    /// An object that no ref holds can take the pages of every checkpoint closure. Give up
+    /// after `closures` of them, and leave such an object undecided as `None`.
     pub async fn find(
         &self,
         oids: &[[u8; 20]],
         likely: &[&str],
         closures: usize,
     ) -> Result<Vec<Option<bool>>> {
-        let mut search = self.start_search(oids, closures).await?;
-        let mut first = Vec::with_capacity(likely.len());
-        for layer in likely.iter().filter_map(|name| self.refs.get(*name)) {
-            if !first.contains(layer) {
-                first.push(*layer);
-            }
-        }
-        self.search(oids, &first, &mut search).await?;
-        if !search.pending.is_empty() {
-            // Every change adds a layer behind the checkpoint's own.
-            let mut others = self.refs.values().copied().collect::<Vec<_>>();
-            others.sort_unstable_by_key(|layer| std::cmp::Reverse(*layer));
-            others.retain(|layer| !first.contains(layer));
-            self.search(oids, &others, &mut search).await?;
-        }
-        Ok(search.result)
-    }
-
-    async fn start_search(&self, oids: &[[u8; 20]], closures: usize) -> Result<Search> {
         admit_query(oids)?;
-        // Most asked objects are new. One dictionary read shows that no checkpoint
-        // closure holds them, and the recorded changes show that no later one does.
-        let retained = self.initial.may_contain(&self.store, oids).await?;
-        let may_hold = |position: &usize| {
-            retained[*position]
-                || self.paged > 0
-                || self.changes.of(&oids[*position]).next().is_some()
-        };
-        Ok(Search {
-            result: vec![Some(false); oids.len()],
-            pending: (0..oids.len()).filter(may_hold).collect(),
-            retained,
-            closures,
-        })
-    }
+        let mut search = self.start(oids);
+        let likely = likely.iter().filter_map(|name| self.refs.get(*name));
+        let likely = likely.copied().collect::<BTreeSet<_>>();
+        let first = Open::new(likely.iter().copied());
+        let refs = self.walk(first, &mut search).await?;
+        let closures = closures.saturating_sub(refs.len());
+        self.ask(refs, &mut search).await?;
 
-    /// Ask one closure after another about the objects that none held so far.
-    async fn search(&self, oids: &[[u8; 20]], layers: &[usize], search: &mut Search) -> Result<()> {
-        for layer in layers {
-            if search.pending.is_empty() {
-                break;
-            }
-            let known = search.known();
-            // A checkpoint closure holds nothing that its dictionary lacks.
-            if known.contains(&true) {
-                let Some(closures) = search.closures.checked_sub(1) else {
-                    for position in search.pending.drain(..) {
-                        search.result[position] = None;
-                    }
-                    break;
-                };
-                search.closures = closures;
-            } else if matches!(self.layer(*layer)?.evidence, Evidence::Initial(_)) {
-                continue;
-            }
-            let mut found = self
-                .resolve(Some(*layer), &select(oids, &search.pending), Some(&known))
-                .await?
-                .into_iter();
-            let result = &mut search.result;
-            search.pending.retain(|position| {
-                let found = found.next().unwrap_or_default();
-                result[*position] = Some(found);
-                !found
-            });
+        let others = self.refs.values().copied();
+        let others = Open::new(others.filter(|layer| !likely.contains(layer)));
+        let mut refs = self.walk(others, &mut search).await?;
+        // Every change adds a layer behind the checkpoint's own.
+        refs.sort_by_key(|(name, _)| Reverse(self.refs.get(*name)));
+        let is_cut = refs.len() > closures;
+        refs.truncate(closures);
+        let mut count = ASKED_CLOSURES;
+        while !refs.is_empty() && !search.pending.is_empty() {
+            let rest = refs.split_off(count.min(refs.len()));
+            self.ask(refs, &mut search).await?;
+            refs = rest;
+            count *= 8;
         }
-        Ok(())
+        let answers = search.found.iter().copied();
+        let mut answers = answers.map(Some).collect::<Vec<_>>();
+        if is_cut {
+            self.rule_out(&mut search).await?;
+            for object in search.pending {
+                if object.ordinal.is_some() {
+                    answers[object.position] = None;
+                }
+            }
+        }
+        Ok(answers)
     }
 
     /// List what some known closures hold together, in ascending order. This reads
     /// whole sets, but each only once.
     pub async fn objects_in(&self, closures: &[Closure]) -> Result<Vec<[u8; 20]>> {
-        // Each layer to read, with the objects that do not count there because every way
-        // from a listed closure to it passes a newer layer that removed them.
-        let listed = closures.iter().map(|closure| (closure.0, HashSet::new()));
-        let mut open = listed.collect::<BTreeMap<_, _>>();
+        let mut open = Open::closures(closures);
         let mut initial = Vec::new();
         let mut objects = Vec::new();
-        // A closure comes after the ones that it builds on, so the last layer has met all
-        // that lead to it.
-        while let Some((index, mut removed)) = open.pop_last() {
+        while let Some((index, mut removed)) = open.pop() {
             let layer = self.layer(index)?;
             if let Evidence::Initial(name) = &layer.evidence {
                 initial.push((name.as_str(), removed));
@@ -1095,21 +1128,9 @@ impl CapturedVisibility {
             })?;
             let added = changes.added.iter();
             objects.extend(added.filter(|oid| !removed.contains(*oid)));
-            let Some(base) = layer.base() else {
-                continue;
-            };
-            removed.extend(changes.removed.iter().copied());
-            match open.entry(base) {
-                Entry::Vacant(entry) => {
-                    entry.insert(removed);
-                }
-                Entry::Occupied(mut entry) => {
-                    let others = entry.get_mut();
-                    if removed.len() < others.len() {
-                        std::mem::swap(others, &mut removed);
-                    }
-                    others.retain(|oid| removed.contains(oid));
-                }
+            if let Some(base) = layer.base() {
+                removed.extend(changes.removed.iter().copied());
+                open.add(base, removed);
             }
         }
         objects.extend(self.initial.objects(&self.store, initial).await?);
@@ -1247,7 +1268,9 @@ impl CapturedVisibility {
                 None => self.refs.get(edit.ref_name()).copied(),
             };
             if let Some(old) = header.old_oid()
-                && !self.contains(parent, &[decode_oid(old)?]).await?[0]
+                && !self
+                    .contains(Open::new(parent), &[decode_oid(old)?])
+                    .await?[0]
             {
                 return Err(corrupt_path(
                     "capsule Git visibility",
@@ -1260,7 +1283,7 @@ impl CapturedVisibility {
             let visible = match change {
                 Some(VisibilityChange::Added) => true,
                 Some(VisibilityChange::Removed) => false,
-                None if !header.replaces() => self.contains(parent, &[new]).await?[0],
+                None if !header.replaces() => self.contains(Open::new(parent), &[new]).await?[0],
                 None => false,
             };
             if !visible {
@@ -1288,7 +1311,8 @@ impl CapturedVisibility {
                     &paged
                 }
             };
-            if self.contains(parent, removed).await?.contains(&false) {
+            let held = self.contains(Open::new(parent), removed).await?;
+            if held.contains(&false) {
                 return Err(corrupt_path(
                     "capsule Git visibility",
                     "visibility edit removes an object outside the prior closure",
@@ -1361,27 +1385,69 @@ impl Side {
     }
 }
 
-/// Progress of one question over several closures.
-struct Search {
-    result: Vec<Option<bool>>,
-    /// Positions of the objects that no asked closure holds.
-    pending: Vec<usize>,
-    /// Whether the checkpoint's dictionary has each object.
-    retained: Vec<bool>,
-    /// Checkpoint closures that may still be asked.
-    closures: usize,
-}
+/// Closure layers that a walk still has to visit.
+///
+/// Each comes with the objects that do not count there, because every way to it passes a
+/// newer layer that removed them.
+struct Open(BTreeMap<usize, Removed>);
 
-impl Search {
-    /// Whether the checkpoint's dictionary has each pending object.
-    fn known(&self) -> Vec<bool> {
-        let known = self.pending.iter().map(|position| self.retained[*position]);
-        known.collect()
+impl Open {
+    fn new(layers: impl IntoIterator<Item = usize>) -> Self {
+        let layers = layers.into_iter();
+        Self(layers.map(|layer| (layer, Removed::new())).collect())
+    }
+
+    fn closures(closures: &[Closure]) -> Self {
+        Self::new(closures.iter().map(|closure| closure.0))
+    }
+
+    /// Take the last layer. A closure comes after the ones that it builds on, so this one
+    /// has met all that lead to it.
+    fn pop(&mut self) -> Option<(usize, Removed)> {
+        self.0.pop_last()
+    }
+
+    fn add(&mut self, layer: usize, mut removed: Removed) {
+        match self.0.entry(layer) {
+            Entry::Vacant(entry) => {
+                entry.insert(removed);
+            }
+            Entry::Occupied(mut entry) => {
+                let others = entry.get_mut();
+                if removed.len() < others.len() {
+                    std::mem::swap(others, &mut removed);
+                }
+                others.retain(|oid| removed.contains(oid));
+            }
+        }
     }
 }
 
-fn select(oids: &[[u8; 20]], positions: &[usize]) -> Vec<[u8; 20]> {
-    positions.iter().map(|position| oids[*position]).collect()
+/// Progress of one question over several closures.
+struct Search {
+    /// Whether an asked closure holds each object.
+    found: Vec<bool>,
+    /// The objects that none holds so far. Those that [`CapturedVisibility::changes`]
+    /// names come first.
+    pending: Vec<Pending>,
+    /// Whether the checkpoint's dictionary was asked about `pending`.
+    is_looked_up: bool,
+}
+
+struct Pending {
+    /// Its place in the question.
+    position: usize,
+    oid: GitVisibilityOid,
+    is_changed: bool,
+    /// What the checkpoint's dictionary told, if it has the object.
+    ordinal: Option<u32>,
+}
+
+impl Search {
+    fn drop_found(&mut self) {
+        let found = &self.found;
+        self.pending.retain(|object| !found[object.position]);
+    }
 }
 
 /// What one edit of a transaction supplies to the others and needs from them.

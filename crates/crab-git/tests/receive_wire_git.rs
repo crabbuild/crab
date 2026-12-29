@@ -164,7 +164,7 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
                     max_delta_depth: 10,
                 },
                 || false,
-                |_| Ok(None),
+                |_, _| Ok(None),
             )
             .unwrap();
             assert_eq!(pack.received_objects(), expected);
