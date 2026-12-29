@@ -1,6 +1,10 @@
-//! Bounded Git delta decoding shared by remote reads and incoming packs.
+//! Git delta encoding, and bounded decoding shared by remote reads and incoming packs.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
+
+/// Length of the blocks that [`encode`] looks up in its base. A copy instruction for
+/// fewer bytes saves little.
+const BLOCK: usize = 16;
 
 /// Structural failures in Git delta instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -102,6 +106,140 @@ pub fn apply(
         append,
     )?;
     Ok(output)
+}
+
+/// Describes `target` as changes to `base`, or returns `None` if that saves next to nothing.
+///
+/// Files and directories mostly change in a few places. So this compares from both ends
+/// first, and looks for blocks of the base only between the outermost changes.
+#[must_use]
+pub fn encode(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    // Copy instructions name a position in the base with 32 bits.
+    u32::try_from(base.len()).ok()?;
+    let start = common_start(base, target);
+    let end = common_end(&base[start..], &target[start..]);
+    let old = &base[start..base.len() - end];
+    let new = &target[start..target.len() - end];
+
+    let mut delta = Vec::new();
+    push_size(base.len(), &mut delta);
+    push_size(target.len(), &mut delta);
+    push_copy(0, start, &mut delta);
+    let blocks = Blocks::new(old);
+    // What follows `copied` in the target has no instruction yet. The last copy ended
+    // at `next` in the base.
+    let (mut copied, mut next, mut at) = (0, 0, 0);
+    while let Some(block) = new[at..].first_chunk::<BLOCK>() {
+        // A change that keeps the length leaves what follows it in place. Asking there
+        // first finds the longer of several matches.
+        let beside = next + at - copied;
+        let is_beside = old[beside.min(old.len())..].starts_with(block);
+        let found = if is_beside {
+            Some(beside)
+        } else {
+            blocks.find(block)
+        };
+        let Some(from) = found else {
+            at += 1;
+            continue;
+        };
+        let before = old[..from].iter().rev().zip(new[copied..at].iter().rev());
+        let before = before.take_while(|(old, new)| old == new).count();
+        let after = common_start(&old[from..], &new[at..]);
+        push_insert(&new[copied..at - before], &mut delta);
+        push_copy(start + from - before, before + after, &mut delta);
+        at += after;
+        copied = at;
+        next = from + after;
+    }
+    push_insert(&new[copied..], &mut delta);
+    push_copy(base.len() - end, end, &mut delta);
+    (delta.len() + BLOCK < target.len()).then_some(delta)
+}
+
+/// Where the blocks of a base begin. Of several with the same hash only the first counts,
+/// so that no content makes a lookup slow.
+struct Blocks<'a> {
+    base: &'a [u8],
+    starts: Vec<Option<u32>>,
+}
+
+impl<'a> Blocks<'a> {
+    fn new(base: &'a [u8]) -> Self {
+        let (blocks, _) = base.as_chunks::<BLOCK>();
+        let mut starts = vec![None; 2 * blocks.len().next_power_of_two()];
+        for (index, block) in (0..).zip(blocks) {
+            let slot = Self::slot(block, starts.len());
+            starts[slot].get_or_insert(index);
+        }
+        Self { base, starts }
+    }
+
+    fn find(&self, block: &[u8; BLOCK]) -> Option<usize> {
+        let index = self.starts[Self::slot(block, self.starts.len())]?;
+        let start = index as usize * BLOCK;
+        self.base[start..].starts_with(block).then_some(start)
+    }
+
+    /// Hash a block to one of `slots`, whose number is a power of two above one.
+    fn slot(block: &[u8; BLOCK], slots: usize) -> usize {
+        // The upper bits of a product with the golden ratio depend on all input bits.
+        const GOLDEN: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+        let hash = u128::from_le_bytes(*block).wrapping_mul(GOLDEN);
+        (hash >> (u128::BITS - slots.trailing_zeros())) as usize
+    }
+}
+
+fn common_start(left: &[u8], right: &[u8]) -> usize {
+    // Most bytes of successive versions are equal. Slices of equal length compare
+    // many of them at once.
+    let ((left_blocks, _), (right_blocks, _)) = (left.as_chunks::<64>(), right.as_chunks::<64>());
+    let blocks = left_blocks.iter().zip(right_blocks);
+    let start = 64 * blocks.take_while(|(left, right)| left == right).count();
+    let rest = left[start..].iter().zip(&right[start..]);
+    start + rest.take_while(|(left, right)| left == right).count()
+}
+
+fn common_end(left: &[u8], right: &[u8]) -> usize {
+    let blocks = left.rchunks_exact(64).zip(right.rchunks_exact(64));
+    let end = 64 * blocks.take_while(|(left, right)| left == right).count();
+    let (left, right) = (&left[..left.len() - end], &right[..right.len() - end]);
+    let rest = left.iter().rev().zip(right.iter().rev());
+    end + rest.take_while(|(left, right)| left == right).count()
+}
+
+pub(crate) fn push_size(mut value: usize, delta: &mut Vec<u8>) {
+    while value > 0x7f {
+        delta.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    delta.push(value as u8);
+}
+
+pub(crate) fn push_insert(bytes: &[u8], delta: &mut Vec<u8>) {
+    for bytes in bytes.chunks(0x7f) {
+        delta.push(bytes.len() as u8);
+        delta.extend_from_slice(bytes);
+    }
+}
+
+/// Copies a range of the base, whose end must fit 32 bits.
+pub(crate) fn push_copy(mut offset: usize, mut size: usize, delta: &mut Vec<u8>) {
+    while size > 0 {
+        let count = size.min(0x00ff_ffff);
+        let command = delta.len();
+        delta.push(0x80);
+        let offsets = (offset as u32).to_le_bytes();
+        let sizes = (count as u32).to_le_bytes();
+        for (bit, byte) in offsets.iter().chain(&sizes[..3]).enumerate() {
+            if *byte != 0 {
+                delta[command] |= 1 << bit;
+                delta.push(*byte);
+            }
+        }
+        size -= count;
+        offset += count;
+    }
 }
 
 /// Validates every instruction without allocating the reconstructed object.

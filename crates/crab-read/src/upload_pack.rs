@@ -11,7 +11,7 @@ use crab_remote_git::{
     BudgetDimension, CompletedClosures, CorruptionStage, Error as RemoteGitError,
     GitCatalogVisibilityIndex, ObjectLimits, OperationContext, OperationKind, OperationLimits,
     RemoteGitObject, RemoteGitRepository, RepositoryOptions, RepositoryRef, RepositoryStateError,
-    Revision,
+    Revision, VersionPair,
 };
 use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
@@ -372,6 +372,9 @@ pub struct PackPlan {
     pub include_tags: bool,
     /// Deduplicated object IDs in deterministic selection order.
     pub object_ids: Vec<ObjectId>,
+    /// Versions of the same files and directories, newest first, as far as they are known.
+    /// They can name objects that the response leaves out.
+    pub versions: Vec<VersionPair>,
     /// Closures that the client has in full once it has the response, if they are known.
     pub completed: Option<CompletedClosures>,
     /// Commits that become shallow boundaries in this response.
@@ -928,6 +931,7 @@ fn plan_from_tip_bound_transitions(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids,
+        versions: Vec::new(),
         completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
@@ -1435,6 +1439,7 @@ async fn plan_with_operation(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids,
+        versions: Vec::new(),
         completed: None,
         shallow,
         unshallow,
@@ -1775,6 +1780,7 @@ fn plan_from_visibility(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids: objects,
+        versions: Vec::new(),
         completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
@@ -1912,6 +1918,7 @@ async fn plan_from_visibility_catalog(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids,
+        versions: Vec::new(),
         completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
@@ -2035,6 +2042,7 @@ async fn plan_from_visibility_catalog_ordinals(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids: object_ids.into_iter().flatten().collect(),
+        versions: Vec::new(),
         completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
@@ -2084,6 +2092,7 @@ async fn plan_from_shallow_closure(
         filter: UploadPackFilter::None,
         include_tags: false,
         object_ids: selection.object_ids,
+        versions: Vec::new(),
         completed: None,
         shallow: selection.shallow,
         unshallow: Vec::new(),
@@ -2418,6 +2427,7 @@ async fn plan_from_visibility_source(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids: selection.objects,
+        versions: Vec::new(),
         completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),

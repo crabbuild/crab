@@ -228,7 +228,8 @@ must use the supplied token, not a separately captured caller token.
 A selection that equals one stored pack is served as that pack. Every other
 response copies the stored entries of its objects, in the order of their packs, so
 that neighbors share a range read. No object is compressed again unless it must
-become whole. A response is therefore as compact as the packs that it comes from.
+become whole, or [a large fetch](#new-deltas-in-a-large-fetch) relates it to another
+one. A clone is therefore as compact as the packs that it comes from.
 
 An entry stays a delta if the response holds its base or, in a thin pack, the
 client does. The copied link names the base by its object ID, so the base may
@@ -244,6 +245,24 @@ part of the response at a time: at most 50,000 objects, and packed source bytes 
 at most one eighth of the resident envelope. A small delta can expand to a large
 object, so each part is written in slices. The whole objects of a slice and their
 immediate delta bases, sized from the delta headers, fit the same share.
+
+#### New deltas in a large fetch
+
+A Git client that gets 100 objects or more keeps their pack. For each delta base that
+the pack lacks, it appends a compressed copy, so a smaller thin pack can take the client
+longer. Small pushes also store some versions of a file or directory whole.
+
+A fetch plan names the versions that it meets at one path. Up to 50,000 objects, the
+response sends such a version as a delta of a newer one that it holds too. The first
+fetch after a push encodes these deltas. They stay in the pack byte cache.
+
+| Rule | Reason |
+| --- | --- |
+| A version builds on newer ones only | Clients at different distances share most of these deltas |
+| The chain of a base has at most 50 objects | A client reads all of them for one version |
+| A stored delta stays if the response holds its base | A new one would save little |
+| One response expands at most 64 MiB for new deltas | The rest goes out as it is stored, and the next such fetch finds these done |
+| The work ends when memory runs short | Without it, the response is larger but right |
 
 Repository GC treats persisted response packs as a soft acceleration cache: recent
 descriptors retain their referenced artifacts through the configured grace period,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use crab_git::pack::VerifiedPackIdentity;
 use crab_metadata::capsule_protocol::{CapturedVisibility, Closure};
 use crab_metadata::git_object_locator::{GitObjectLocator, GitPackInventoryEntry};
@@ -23,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::pack_space::ResponseSpace;
 use crate::runtime::INLINE_BYTES;
+use crate::versions::{VersionPair, relate};
 use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRepository, Result};
 
 // A generation part's packed entries and range buffers stay resident until the
@@ -31,7 +33,7 @@ use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRep
 // eighth proceed at once. Object counts cannot bound bytes.
 const GENERATION_PART_SHARE: usize = 8;
 // The descriptions of small entries take more memory than the entries themselves.
-const GENERATION_PART_OBJECTS: usize = 50_000;
+pub(crate) const GENERATION_PART_OBJECTS: usize = 50_000;
 const SIDEBAND_PAYLOAD: usize = 65_515;
 // Packets read and written at once. A slow client holds both buffers until it has
 // the pack. Whole packets fill them, so no read or write ends inside one.
@@ -758,7 +760,7 @@ impl RemoteGitRepository {
         object_ids: &[ObjectId],
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
-        self.generate_pack_with_bases(object_ids, &[], None, cancellation)
+        self.generate_pack_with_bases(object_ids, &[], None, &[], cancellation)
             .await
     }
 
@@ -824,7 +826,7 @@ impl RemoteGitRepository {
                 drop(sources);
                 let nothing = HashSet::new();
                 let bases = ThinBases::default();
-                copy_packed_entries(&operation, &[], &nothing, bases, cancellation).await?
+                copy_packed_entries(&operation, &[], &nothing, bases, &[], cancellation).await?
             } else {
                 adopt_repacked_pack(&operation, sources, repacked, cancellation).await?
             };
@@ -854,12 +856,14 @@ impl RemoteGitRepository {
     ///
     /// The client must have `thin_bases` under the pinned negotiation result, and the
     /// `completed` closures once it has `object_ids`. A delta with any other base
-    /// outside the pack is sent as a whole object.
+    /// outside the pack is sent as a whole object. `versions` tells which objects can
+    /// become deltas of others in the pack, starting with the newest ones.
     pub async fn generate_pack_with_bases(
         &self,
         object_ids: &[ObjectId],
         thin_bases: &[ObjectId],
         completed: Option<&CompletedClosures>,
+        versions: &[VersionPair],
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
         let mut thin_bases = ThinBases {
@@ -887,13 +891,11 @@ impl RemoteGitRepository {
         let result = async {
             let bases = &mut thin_bases;
             let reused = try_reuse_exact_pack(self, &operation, &unique, bases, cancellation);
-            match reused.await? {
-                Some(pack) => Ok(pack),
-                None => {
-                    copy_packed_entries(&operation, &unique, &selected, thin_bases, cancellation)
-                        .await
-                }
+            if let Some(pack) = reused.await? {
+                return Ok(pack);
             }
+            let (operation, bases) = (&operation, thin_bases);
+            copy_packed_entries(operation, &unique, &selected, bases, versions, cancellation).await
         }
         .await;
         operation.finish(result).await
@@ -2419,12 +2421,13 @@ fn inspect_reused_pack(
 ///
 /// Stored entries go into the pack as they are, in the order of their packs. A delta
 /// names its base by ID, so it can come before it. Only a delta whose base the client
-/// neither gets nor has becomes a whole object.
+/// neither gets nor has becomes a whole object, unless [`relate`] finds it another base.
 async fn copy_packed_entries(
     operation: &crate::OperationContext,
     object_ids: &[ObjectId],
     selected: &HashSet<ObjectId>,
     mut thin_bases: ThinBases<'_>,
+    versions: &[VersionPair],
     cancellation: &CancellationToken,
 ) -> Result<GeneratedPack> {
     let started = Instant::now();
@@ -2440,7 +2443,10 @@ async fn copy_packed_entries(
     let mut chains = DeltaChains::default();
     let part_bytes = (runtime.resident.maximum() / GENERATION_PART_SHARE) as u64;
     let plan = plan_packed_entries(operation, object_ids, cancellation).await?;
-    for part in generation_parts(&plan, part_bytes) {
+    let parts = generation_parts(&plan, part_bytes).collect::<Vec<_>>();
+    // What builds on the objects of a part is known only if there is no other one.
+    let versions = if parts.len() == 1 { versions } else { &[] };
+    for part in parts {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2451,11 +2457,24 @@ async fn copy_packed_entries(
         thin_bases
             .learn(bases.filter(|base| !selected.contains(base)), cancellation)
             .await?;
-        let materialize = entries
+        let mut materialize = entries
             .iter()
             .map(|entry| should_materialize_entry(entry, selected, &thin_bases.held, &mut chains))
             .collect::<Vec<_>>();
         let entries = Arc::new(entries);
+        let unfit = &materialize;
+        let related = relate(
+            operation,
+            &entries,
+            unfit,
+            versions,
+            part_bytes,
+            cancellation,
+        );
+        let related = related.await?;
+        for at in related.keys() {
+            materialize[*at] = false;
+        }
         // A small delta can expand to a large object, so packed part bytes
         // cannot bound materialization. Write each slice before expanding the
         // next; every call sees the whole part for in-part delta bases.
@@ -2463,19 +2482,22 @@ async fn copy_packed_entries(
         for slice in materialization_slices(&entries, &materialize, part_bytes)? {
             let room = &runtime.expanded_room;
             let _expanded_room = room.take(slice.bytes, cancellation).await?;
-            let mut materialized = HashMap::new();
+            let range = start..slice.end;
+            start = slice.end;
+            let mut replaced = HashMap::new();
+            for (at, delta) in related.range(range.clone()) {
+                replaced.insert(entries[*at].oid, Replacement::Delta(delta.clone()));
+            }
             if !slice.oids.is_empty() {
                 let objects = operation.materialize_packed_entries(entries.to_vec(), &slice.oids);
                 let objects = objects.await?.into_iter();
-                materialized.extend(objects.map(|object| (object.oid, object)));
+                replaced.extend(objects.map(|object| (object.oid, Replacement::Object(object))));
             }
-            let range = start..slice.end;
-            start = slice.end;
             let bytes = writer
-                .reserve(&entries[range.clone()], &materialized, cancellation)
+                .reserve(&entries[range.clone()], &replaced, cancellation)
                 .await?;
             let (entries, cancelled) = (Arc::clone(&entries), cancellation.clone());
-            let write = move || writer.write_entries(&entries[range], materialized, &cancelled);
+            let write = move || writer.write_entries(&entries[range], replaced, &cancelled);
             let written = runtime.run_sized(bytes, cancellation, write).await?;
             writer = written.0;
             stats.add(written.1);
@@ -2496,6 +2518,7 @@ async fn copy_packed_entries(
         object_count,
         copied_entries = stats.copied_entries,
         converted_deltas = stats.converted_deltas,
+        related_entries = stats.related_entries,
         materialized_entries = stats.materialized_entries,
         thin_bases = thin_bases.held.len(),
         source_bytes = stats.source_bytes,
@@ -2663,10 +2686,18 @@ impl DeltaChains {
     }
 }
 
+/// What a pack gets in place of a stored entry.
+enum Replacement {
+    Object(RemoteGitObject),
+    /// An entry that names another base.
+    Delta(Bytes),
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PackAssemblyStats {
     copied_entries: u64,
     converted_deltas: u64,
+    related_entries: u64,
     materialized_entries: u64,
     source_bytes: u64,
 }
@@ -2675,6 +2706,7 @@ impl PackAssemblyStats {
     fn add(&mut self, other: Self) {
         self.copied_entries = self.copied_entries.saturating_add(other.copied_entries);
         self.converted_deltas = self.converted_deltas.saturating_add(other.converted_deltas);
+        self.related_entries = self.related_entries.saturating_add(other.related_entries);
         self.materialized_entries = self
             .materialized_entries
             .saturating_add(other.materialized_entries);
@@ -2733,15 +2765,17 @@ impl PackWriter {
     async fn reserve(
         &self,
         entries: &[crate::reader::RemoteGitPackedEntry],
-        materialized: &HashMap<ObjectId, RemoteGitObject>,
+        replaced: &HashMap<ObjectId, Replacement>,
         cancellation: &CancellationToken,
     ) -> Result<u64> {
         // Beside its data, an entry has a header, perhaps a 20-byte base, and what
         // zlib adds to data that it can't compress.
         let written = |entry: &crate::reader::RemoteGitPackedEntry| {
-            let data = materialized
-                .get(&entry.oid)
-                .map_or(entry.bytes.len(), |object| object.data.len());
+            let data = match replaced.get(&entry.oid) {
+                Some(Replacement::Object(object)) => object.data.len(),
+                Some(Replacement::Delta(delta)) => delta.len(),
+                None => entry.bytes.len(),
+            };
             (data + data / 1024 + 64) as u64
         };
         let added = entries.iter().map(written).sum::<u64>();
@@ -2754,7 +2788,7 @@ impl PackWriter {
     fn write_entries(
         mut self,
         entries: &[crate::reader::RemoteGitPackedEntry],
-        mut materialized: HashMap<ObjectId, RemoteGitObject>,
+        mut replaced: HashMap<ObjectId, Replacement>,
         cancellation: &CancellationToken,
     ) -> Result<(Self, PackAssemblyStats)> {
         // Batch small entries below the hash and response-size checks.
@@ -2772,11 +2806,16 @@ impl PackWriter {
                 return Err(Error::Cancelled);
             }
             stats.source_bytes = stats.source_bytes.saturating_add(entry.bytes.len() as u64);
-            let result = if let Some(object) = materialized.remove(&entry.oid) {
-                stats.materialized_entries = stats.materialized_entries.saturating_add(1);
-                write_object(&mut sink, &object)
-            } else {
-                match (entry.header, entry.base_oid) {
+            let result = match replaced.remove(&entry.oid) {
+                Some(Replacement::Object(object)) => {
+                    stats.materialized_entries = stats.materialized_entries.saturating_add(1);
+                    write_object(&mut sink, &object)
+                }
+                Some(Replacement::Delta(delta)) => {
+                    stats.related_entries = stats.related_entries.saturating_add(1);
+                    sink.write_all(&delta)
+                }
+                None => match (entry.header, entry.base_oid) {
                     (_, None) | (Header::RefDelta { .. }, Some(_)) => {
                         stats.copied_entries = stats.copied_entries.saturating_add(1);
                         sink.write_all(&entry.bytes)
@@ -2794,13 +2833,13 @@ impl PackWriter {
                             "base pack entry unexpectedly names a delta base",
                         ))
                     }
-                }
+                },
             };
             result.map_err(|error| map_pack_write_error(error, self.max_bytes))?;
         }
-        if !materialized.is_empty() {
+        if !replaced.is_empty() {
             return Err(Error::InternalInvariant {
-                invariant: "pack assembler did not consume every materialized object",
+                invariant: "pack assembler did not consume every replacement",
             });
         }
         self.size = sink.written;
@@ -2854,17 +2893,22 @@ impl PackWriter {
     }
 }
 
-fn write_object(sink: &mut HashingWriter<'_>, object: &RemoteGitObject) -> io::Result<()> {
-    let type_code = match object.kind {
-        gix_object::Kind::Commit => 1,
-        gix_object::Kind::Tree => 2,
-        gix_object::Kind::Blob => 3,
-        gix_object::Kind::Tag => 4,
+fn write_object(out: &mut impl Write, object: &RemoteGitObject) -> io::Result<()> {
+    let header = match object.kind {
+        gix_object::Kind::Commit => Header::Commit,
+        gix_object::Kind::Tree => Header::Tree,
+        gix_object::Kind::Blob => Header::Blob,
+        gix_object::Kind::Tag => Header::Tag,
     };
-    write_pack_header(sink, type_code, object.data.len() as u64)?;
-    let mut encoder = ZlibEncoder::new(sink, Compression::default());
-    encoder.write_all(&object.data)?;
-    let _ = encoder.finish()?;
+    write_entry(out, header, &object.data)
+}
+
+/// Write a pack entry of `data`, which is an object or a delta.
+pub(crate) fn write_entry(out: &mut impl Write, header: Header, data: &[u8]) -> io::Result<()> {
+    header.write_to(data.len() as u64, out)?;
+    let mut encoder = ZlibEncoder::new(out, Compression::default());
+    encoder.write_all(data)?;
+    encoder.finish()?;
     Ok(())
 }
 
@@ -2878,25 +2922,6 @@ fn map_pack_write_error(error: io::Error, maximum: u64) -> Error {
     } else {
         io_error(error)
     }
-}
-
-fn write_pack_header(writer: &mut impl Write, type_code: u8, size: u64) -> io::Result<()> {
-    let mut value = size;
-    let mut byte = (value & 0x0f) as u8 | (type_code << 4);
-    value >>= 4;
-    if value != 0 {
-        byte |= 0x80;
-    }
-    writer.write_all(&[byte])?;
-    while value != 0 {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        writer.write_all(&[byte])?;
-    }
-    Ok(())
 }
 
 struct HashingWriter<'a> {
@@ -2964,7 +2989,7 @@ async fn write_all_cancellable<W: AsyncWrite + Unpin>(
     }
 }
 
-fn io_error(error: io::Error) -> Error {
+pub(crate) fn io_error(error: io::Error) -> Error {
     Error::Metadata(crab_metadata::error::MetadataError::Io { source: error })
 }
 

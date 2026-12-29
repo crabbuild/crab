@@ -3144,7 +3144,7 @@ async fn fetch_capsule_incremental_packs(
             (&[][..], None)
         };
         let pack = repository
-            .generate_pack_with_bases(&plan.object_ids, bases, completed, cancel)
+            .generate_pack_with_bases(&plan.object_ids, bases, completed, &plan.versions, cancel)
             .await
             .map_err(CrabError::from)?;
         pack_generation_ms = pack_generation_started.elapsed().as_millis() as u64;

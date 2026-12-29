@@ -43,8 +43,9 @@ this crate opens no stored manifest or ref journal.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
 - Preserve operation work budgets and cancellation through object lookup/decode, including cache hits; individual request limits do not bound aggregate work.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
-- Views of one placement share cached pack indexes and raw pack windows and
-  entries, because the pack ID alone determines them. Check an entry from the cache
+- Views of one placement share cached pack indexes, raw pack windows and entries,
+  because the pack ID alone determines them. They also share deltas between two
+  objects, which the IDs of both determine. Check an entry from the cache
   like one from the origin. Key decoded objects, misses and generated
   packs by the view's snapshot digest. A shared object would hide that a view's
   own inventory lacks it.
@@ -52,9 +53,11 @@ this crate opens no stored manifest or ref journal.
 - A delta in a response may name a base outside it only if the client provably has that base. It said so (`thin_bases`), or one of the `CompletedClosures` holds the object and the response leaves it out. Send any other delta as a whole object, because a client cannot install a pack whose base it lacks.
   Source: `crates/crab-remote-git/src/pack.rs`.
 - `copy_packed_entries` writes every response that needs no walk by Git itself. It
-  copies stored entries and compresses only an object that must be whole. Never
-  recompress in a request: the first clone after every push would wait for it.
-  Source: `crates/crab-remote-git/src/pack.rs`.
+  copies stored entries and compresses only an object that must be whole, so the first
+  clone after a push waits for no new pack. New deltas are the one exception. They
+  join versions of one path in a fetch of `RELATED_OBJECTS`. Keep that work bounded and
+  optional: without it, every stored entry must still be right.
+  Sources: `crates/crab-remote-git/src/pack.rs` and `versions.rs`.
 - A response pack holds `ResponseSpace` for its files until they are deleted, also
   while a cancelled caller's blocking work still runs. Create those files through
   it, so that they land on the disk whose space was counted. Take the space of source

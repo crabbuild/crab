@@ -22,6 +22,7 @@ mod snapshot;
 mod state;
 mod traversal;
 mod tree_listing;
+mod versions;
 mod visibility;
 
 pub use budget::BudgetDimension;
@@ -68,3 +69,4 @@ pub use traversal::{
     PageRequest, PathHistoryEntry, Submodule, Symlink, TreeChange,
 };
 pub use tree_listing::{TreeListingItem, TreeListingPage, TreeListingRequest};
+pub use versions::{RELATED_OBJECTS, VersionPair};

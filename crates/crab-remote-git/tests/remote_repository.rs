@@ -1928,7 +1928,13 @@ async fn thin_subset_pack_uses_only_client_proven_delta_bases() {
 
     let generated = fixture
         .repository
-        .generate_pack_with_bases(&[fixture.target], &[base], None, &CancellationToken::new())
+        .generate_pack_with_bases(
+            &[fixture.target],
+            &[base],
+            None,
+            &[],
+            &CancellationToken::new(),
+        )
         .await
         .expect("generate thin subset pack");
 
@@ -1960,6 +1966,7 @@ async fn a_delta_keeps_only_a_base_that_a_completed_closure_holds() {
                 &[fixture.target],
                 &[fixture.root_commit],
                 Some(&completed),
+                &[],
                 &CancellationToken::new(),
             )
             .await
@@ -1983,7 +1990,7 @@ async fn incoming_thin_pack_resolves_bases_through_bounded_remote_reads() {
     let cancel = CancellationToken::new();
     let generated = fixture
         .repository
-        .generate_pack_with_bases(&[fixture.target], &[base], None, &cancel)
+        .generate_pack_with_bases(&[fixture.target], &[base], None, &[], &cancel)
         .await
         .expect("generate actual thin pack");
     let operation = fixture

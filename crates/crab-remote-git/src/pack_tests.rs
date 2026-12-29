@@ -565,7 +565,8 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
         let operation = operation.await.unwrap();
         let selected = selection.iter().copied().collect::<HashSet<_>>();
         let bases = ThinBases::default();
-        let pack = copy_packed_entries(&operation, &selection, &selected, bases, &cancellation);
+        let pack =
+            copy_packed_entries(&operation, &selection, &selected, bases, &[], &cancellation);
         let pack = pack.await;
         operation.finish(pack).await
     };
@@ -574,6 +575,70 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
     for pack in packs {
         assert_strict_pack(&pack.unwrap());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_response_sends_versions_as_deltas_of_newer_ones() {
+    const VERSIONS: usize = 100;
+    let mut content = vec![0; 4096];
+    blake3::Hasher::new().finalize_xof().fill(&mut content);
+    // The newest version comes first. The response leaves out the last one.
+    let versions = (0..=VERSIONS).map(|version| {
+        content[32 * version] ^= 1;
+        content.clone()
+    });
+    let versions = versions.collect::<Vec<_>>();
+    let oids = versions.iter().map(|data| blob_oid(data));
+    let mut oids = oids.collect::<Vec<_>>();
+    let entries = oids.iter().zip(&versions);
+    let entries = entries.map(|(oid, data)| valid_packed_entry(*oid, Header::Blob, data, None));
+    let mut entries = entries.collect::<Vec<_>>();
+    let base_id = oids.pop().unwrap();
+    let (at, base) = (VERSIONS / 2, &versions[VERSIONS]);
+    let delta = crab_git::delta::encode(base, &versions[at]).unwrap();
+    let header = Header::RefDelta { base_id };
+    entries[at] = valid_packed_entry(oids[at], header, &delta, Some(base_id));
+    let pack = SourcePack::new(entries);
+    let pairs = oids.windows(2).map(|pair| VersionPair {
+        newer: pair[0],
+        older: pair[1],
+    });
+    let pairs = pairs.collect::<Vec<_>>();
+
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
+    let path = layout.pack_path(&pack.inventory.pack_id);
+    store.put(&path, pack.bytes.clone().into()).await.unwrap();
+    let runtime = Arc::new(crate::RemoteGitRuntime::default());
+    let limits = crate::OperationLimits::default();
+    let repository = pack.repository(store, HashMap::new(), runtime.clone(), limits);
+    let generate = async |oids: &[ObjectId], versions: &[VersionPair]| {
+        let cancellation = CancellationToken::new();
+        let operation = repository.operation(OperationKind::UploadPack, &cancellation);
+        let operation = operation.await.unwrap();
+        let selected = oids.iter().copied().collect::<HashSet<_>>();
+        let bases = ThinBases::default();
+        let pack = copy_packed_entries(&operation, oids, &selected, bases, versions, &cancellation);
+        let pack = pack.await;
+        let usage = operation.budget_usage().await;
+        let pack = operation.finish(pack).await.unwrap();
+        (pack, usage.amount(BudgetDimension::InflatedBytes))
+    };
+
+    let (stored, _) = generate(&oids, &[]).await;
+    let (related, expanded) = generate(&oids, &pairs).await;
+    assert_strict_pack(&related);
+    assert!(10 * related.size() < stored.size());
+    assert!(expanded > 0);
+    // The next client finds the deltas done.
+    let (again, expanded) = generate(&oids, &pairs).await;
+    assert_eq!((again.checksum(), expanded), (related.checksum(), 0));
+    // Git unpacks fewer objects without an index, so they go out as they are stored.
+    let fewer = &oids[1..];
+    let (stored, _) = generate(fewer, &[]).await;
+    let (unrelated, _) = generate(fewer, &pairs).await;
+    assert_eq!(unrelated.checksum(), stored.checksum());
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -668,7 +733,7 @@ async fn a_large_selection_copies_its_entries_and_reads_each_of_them_once() {
             .unwrap();
         let bases = ThinBases::default();
         let result =
-            copy_packed_entries(&operation, &selected, &selection, bases, &cancellation).await;
+            copy_packed_entries(&operation, &selected, &selection, bases, &[], &cancellation).await;
         let usage = operation.budget_usage().await;
         let result = operation.finish(result).await;
         runtime.shutdown().await;
@@ -1306,7 +1371,8 @@ async fn copies_that_build_on_each_other_keep_all_deltas_but_one() {
             .unwrap();
         let selected = oids.into_iter().collect::<HashSet<_>>();
         let bases = ThinBases::default();
-        let result = copy_packed_entries(&operation, &oids, &selected, bases, &cancellation).await;
+        let result =
+            copy_packed_entries(&operation, &oids, &selected, bases, &[], &cancellation).await;
         let result = operation.finish(result).await;
         repository.state.runtime.shutdown().await;
         let pack = result.unwrap();
@@ -1362,13 +1428,6 @@ fn pack_object_contains_raw_git_payload_without_loose_header() {
         .read_to_end(&mut payload)
         .expect("decode pack object");
     assert_eq!(payload, b"hello");
-}
-
-#[test]
-fn pack_header_uses_seven_bit_continuation_groups() {
-    let mut header = Vec::new();
-    write_pack_header(&mut header, 3, 4096).expect("write large pack header");
-    assert_eq!(header, [0xb0, 0x80, 0x02]);
 }
 
 #[test]

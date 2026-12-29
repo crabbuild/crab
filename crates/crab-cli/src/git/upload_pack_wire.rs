@@ -1812,9 +1812,15 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
             .generate_pack_cached(&plan.object_ids, cache_key, cancellation)
             .await
     } else {
-        let completed = plan.completed.as_ref();
+        let (completed, versions) = (plan.completed.as_ref(), &plan.versions);
         repository
-            .generate_pack_with_bases(&plan.object_ids, thin_bases, completed, cancellation)
+            .generate_pack_with_bases(
+                &plan.object_ids,
+                thin_bases,
+                completed,
+                versions,
+                cancellation,
+            )
             .await
     };
     let pack = match generated {

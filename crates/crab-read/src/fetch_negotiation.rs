@@ -13,8 +13,8 @@ use std::time::Instant;
 use crab_git::repack::{IncludedTag, NativeFetch};
 use crab_metadata::capsule_protocol::{CapturedVisibility, Closure};
 use crab_remote_git::{
-    CompletedClosures, CorruptionStage, Error, OperationContext, OperationKind, RemoteGitObject,
-    RemoteGitRepository, RepositoryRefs, Result,
+    CompletedClosures, CorruptionStage, Error, OperationContext, OperationKind, RELATED_OBJECTS,
+    RemoteGitObject, RemoteGitRepository, RepositoryRefs, Result, VersionPair,
 };
 use gix_hash::ObjectId;
 use gix_object::{CommitRef, Kind, TagRef, TreeRefIter, tree::EntryRef};
@@ -386,7 +386,7 @@ impl<'a> FetchNegotiation<'a> {
                 open.retain(|want| !selected.contains(want));
             }
         }
-        if self.shorten(operation, &mut selected).await? {
+        if self.refine(operation, &mut selected).await? {
             strategy = "shortened_changes";
         }
         if !open.is_empty() {
@@ -436,6 +436,7 @@ impl<'a> FetchNegotiation<'a> {
             filter: request.filter.clone(),
             include_tags: request.include_tags,
             object_ids: object_ids.collect(),
+            versions: selected.versions,
             completed: None,
             shallow: Vec::new(),
             unshallow: Vec::new(),
@@ -461,7 +462,10 @@ impl<'a> FetchNegotiation<'a> {
             return Ok(None);
         };
         let kept = kept.iter().map(|oid| raw(oid));
-        let mut selected = Selected::default();
+        let mut selected = Selected {
+            versions: selected.versions,
+            ..Selected::default()
+        };
         selected.extend(kept.collect::<Result<_>>()?);
         selected.extend(self.wants.clone());
         Ok(Some(selected))
@@ -537,28 +541,42 @@ impl<'a> FetchNegotiation<'a> {
         Ok(open)
     }
 
-    /// Drop what the client has of the recorded changes, if few commits tell it.
+    /// Walk the recorded changes, if few commits tell more about them.
     ///
-    /// These changes start from an older tip that the client named. Its newer commits
-    /// lie inside of them unless someone pushed exactly those.
-    async fn shorten(&self, operation: &OperationContext, selected: &mut Selected) -> Result<bool> {
-        let haves = self.common().filter(|have| selected.contains(have));
+    /// These changes start from an older tip that the client named. Its newer commits lie
+    /// inside of them unless someone pushed exactly those. Returns true if the walk drops
+    /// what the client has of the changes. In a large response, it also learns which
+    /// objects are versions of each other.
+    async fn refine(&self, operation: &OperationContext, selected: &mut Selected) -> Result<bool> {
+        let mut common = self.common().peekable();
+        let has_versions = common.peek().is_some();
+        let has_versions = has_versions && RELATED_OBJECTS.contains(&selected.objects.len());
+        let haves = common.filter(|have| selected.contains(have));
         let haves = haves.collect::<Vec<_>>();
-        if haves.is_empty() {
+        let commits = if has_versions {
+            NATIVE_FETCH_COMMITS
+        } else {
+            NATIVE_FETCH_COMMITS.min(SHORTENING_COMMITS * haves.len())
+        };
+        if commits == 0 {
             return Ok(false);
         }
         let walk = Walk {
             negotiation: self,
             operation,
             held: Held::AllBut(&*selected),
-            commits: NATIVE_FETCH_COMMITS.min(SHORTENING_COMMITS * haves.len()),
+            commits,
         };
         let mut lacked = Selected::default();
-        let is_short = walk.run(&self.wants, &haves, &mut lacked).await?;
-        if is_short {
-            *selected = lacked;
+        if !walk.run(&self.wants, &haves, &mut lacked).await? {
+            return Ok(false);
         }
-        Ok(is_short)
+        if haves.is_empty() {
+            selected.versions = lacked.versions;
+            return Ok(false);
+        }
+        *selected = lacked;
+        Ok(true)
     }
 
     /// List the closures of those common haves that are known tips.
@@ -762,6 +780,8 @@ impl<'a> FetchNegotiation<'a> {
 struct Selected {
     objects: Vec<Oid>,
     seen: HashSet<Oid>,
+    /// Versions that walks met, newest first.
+    versions: Vec<VersionPair>,
 }
 
 impl Selected {
@@ -792,6 +812,14 @@ impl Selected {
     }
 }
 
+/// What a walk finds below the commits that the client lacks.
+#[derive(Default)]
+struct Content {
+    /// Blobs that the client may lack.
+    blobs: BTreeSet<Oid>,
+    versions: Vec<VersionPair>,
+}
+
 /// What the client has with all that it reaches.
 enum Held<'a> {
     /// The objects of these closures.
@@ -815,7 +843,7 @@ impl Walk<'_> {
     /// Select what `wants` reach beyond the held objects and beyond `haves`,
     /// whose own closures are not known. Returns false if that is too much to walk.
     async fn run(&self, wants: &[Oid], haves: &[Oid], selected: &mut Selected) -> Result<bool> {
-        let (mut starts, mut trees, mut blobs) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let (mut starts, mut trees, mut content) = (Vec::new(), Vec::new(), Content::default());
         let mut open = wants.to_vec();
         while !open.is_empty() {
             open.retain(|oid| !selected.contains(oid));
@@ -829,7 +857,7 @@ impl Walk<'_> {
                         parents: Vec::new(),
                     }),
                     Kind::Blob => {
-                        blobs.insert(oid);
+                        content.blobs.insert(oid);
                     }
                     Kind::Tag => {
                         nested.push(raw(&tag(object)?.target())?);
@@ -845,12 +873,13 @@ impl Walk<'_> {
             return Ok(false);
         };
         trees.extend(commits);
-        if !self.new_content(trees, &mut blobs, selected).await? {
+        if !self.new_content(trees, &mut content, selected).await? {
             return Ok(false);
         }
-        blobs.retain(|oid| !selected.contains(oid));
-        let blobs = blobs.into_iter().collect();
+        let blobs = content.blobs.into_iter();
+        let blobs = blobs.filter(|oid| !selected.contains(oid)).collect();
         selected.extend(self.lacked(blobs).await?);
+        selected.versions.extend(content.versions);
         Ok(true)
     }
 
@@ -990,7 +1019,7 @@ impl Walk<'_> {
         Ok(Some(candidates.collect()))
     }
 
-    /// Select the trees that the client lacks, and add the blobs that it may lack.
+    /// Select the trees that the client lacks, and find the blobs that it may lack.
     ///
     /// An entry that a parent has at the same path lies in the closure of that
     /// parent. The client has that closure or gets it with this response. This
@@ -1003,7 +1032,7 @@ impl Walk<'_> {
     async fn new_content(
         &self,
         mut level: Vec<Candidate>,
-        blobs: &mut BTreeSet<Oid>,
+        content: &mut Content,
         selected: &mut Selected,
     ) -> Result<bool> {
         let mut compared = HashSet::new();
@@ -1045,7 +1074,7 @@ impl Walk<'_> {
                 let trees = trees.iter().zip(&read).collect::<HashMap<_, _>>();
                 for candidate in now {
                     tokio::task::consume_budget().await;
-                    let nested = candidate.compare(&trees, blobs)?;
+                    let nested = candidate.compare(&trees, content)?;
                     next.extend(
                         nested
                             .into_iter()
@@ -1115,12 +1144,20 @@ impl Candidate {
     }
 
     /// Add the blobs that the tree has and none of its parents in `trees` has, and
-    /// return such directories.
+    /// return such directories. Also add what the tree and these blobs replace.
     fn compare(
         &self,
         trees: &HashMap<&Oid, &RemoteGitObject>,
-        blobs: &mut BTreeSet<Oid>,
+        content: &mut Content,
     ) -> Result<Vec<Self>> {
+        let pair = |newer: Oid, older: Oid| VersionPair {
+            newer: newer.into(),
+            older: older.into(),
+        };
+        let older = self.parents.iter().copied();
+        content
+            .versions
+            .extend(older.map(|older| pair(self.tree, older)));
         let mut parents = Vec::with_capacity(self.parents.len());
         for parent in self.parents.iter().filter_map(|parent| trees.get(parent)) {
             parents.push(entries(parent)?.peekable());
@@ -1140,7 +1177,9 @@ impl Candidate {
                 continue;
             }
             if !entry.mode.is_tree() {
-                blobs.insert(oid);
+                content.blobs.insert(oid);
+                let older = found.iter().copied();
+                content.versions.extend(older.map(|older| pair(oid, older)));
                 continue;
             }
             nested.push(Self::new(oid, found.iter().copied()));
@@ -1281,10 +1320,33 @@ mod tests {
         let candidate = Candidate::new([10; 20], [[12; 20], [11; 20], [12; 20]]);
         let trees = [&new, &parent, &other];
         let trees = candidate.trees().zip(trees).collect::<HashMap<_, _>>();
-        let mut blobs = BTreeSet::new();
-        let nested = candidate.compare(&trees, &mut blobs).unwrap();
-        assert_eq!(blobs, BTreeSet::from([[2; 20], [3; 20]]));
+        let mut content = Content::default();
+        let nested = candidate.compare(&trees, &mut content).unwrap();
+        assert_eq!(content.blobs, BTreeSet::from([[2; 20], [3; 20]]));
         assert_eq!(nested, [Candidate::new([7; 20], [[5; 20]])]);
+    }
+
+    #[test]
+    fn a_tree_names_what_it_and_its_new_files_replace() {
+        let parent = tree(&[("40000", "both", 1), ("100644", "file", 2)]);
+        let other = tree(&[("100644", "file", 3), ("40000", "kind", 4)]);
+        let new = tree(&[
+            ("40000", "both", 5),
+            ("100755", "file", 6),
+            // A file does not replace a directory.
+            ("100644", "kind", 7),
+        ]);
+        let candidate = Candidate::new([10; 20], [[11; 20], [12; 20]]);
+        let trees = [&new, &parent, &other];
+        let trees = candidate.trees().zip(trees).collect::<HashMap<_, _>>();
+        let mut content = Content::default();
+        candidate.compare(&trees, &mut content).unwrap();
+        let versions = content.versions.iter();
+        let versions = versions.map(|pair| [pair.newer, pair.older].map(|oid| oid.as_bytes()[0]));
+        assert_eq!(
+            versions.collect::<Vec<_>>(),
+            [[10, 11], [10, 12], [6, 2], [6, 3]]
+        );
     }
 
     #[test]

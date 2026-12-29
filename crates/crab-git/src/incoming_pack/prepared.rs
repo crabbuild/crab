@@ -19,7 +19,7 @@ use super::{
     scratch::{ScratchDirectory, ScratchReader},
 };
 use crate::{
-    PackLocatorError, encode_pack_kind_metadata_with_external_deltas,
+    PackLocatorError, delta, encode_pack_kind_metadata_with_external_deltas,
     pack_locator::{PackIndexEntry, encode_pack_index_v2, encode_pack_reverse_index},
 };
 
@@ -872,7 +872,7 @@ fn prepare_delta(
     let encoded = if object.prefix_delta_base == Some(*base_oid) {
         append_prefix_delta(base_bytes.len(), &object_bytes)?
     } else {
-        prefix_suffix_delta(&base_bytes, &object_bytes)?
+        delta::encode(&base_bytes, &object_bytes)
     };
     let Some(bytes) = encoded else {
         return Ok(None);
@@ -956,67 +956,8 @@ impl<R: Read> Read for ObjectHashReader<R> {
     }
 }
 
-fn prefix_suffix_delta(base: &[u8], target: &[u8]) -> Result<Option<Vec<u8>>> {
-    // Most bytes in successive trees are unchanged. Compare whole blocks so
-    // long common edges use slice equality instead of one branch per byte.
-    let prefix_blocks = base
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .zip(target.as_chunks::<64>().0)
-        .take_while(|(left, right)| left == right)
-        .count()
-        * 64;
-    let prefix = prefix_blocks
-        + base[prefix_blocks..]
-            .iter()
-            .zip(&target[prefix_blocks..])
-            .take_while(|(left, right)| left == right)
-            .count();
-    let base_tail = &base[prefix..];
-    let target_tail = &target[prefix..];
-    let suffix_blocks = base_tail
-        .rchunks_exact(64)
-        .zip(target_tail.rchunks_exact(64))
-        .take_while(|(left, right)| left == right)
-        .count()
-        * 64;
-    let suffix = suffix_blocks
-        + base_tail[..base_tail.len() - suffix_blocks]
-            .iter()
-            .rev()
-            .zip(
-                target_tail[..target_tail.len() - suffix_blocks]
-                    .iter()
-                    .rev(),
-            )
-            .take_while(|(left, right)| left == right)
-            .count();
-    let literal = &target[prefix..target.len() - suffix];
-    let capacity = literal
-        .len()
-        .saturating_add(literal.len().div_ceil(127))
-        .saturating_add(64);
-    let mut delta = Vec::new();
-    delta
-        .try_reserve_exact(capacity)
-        .map_err(|source| PreparePackError::Allocation {
-            requested: capacity,
-            source,
-        })?;
-    encode_delta_size(base.len(), &mut delta);
-    encode_delta_size(target.len(), &mut delta);
-    append_delta_copy(0, prefix, &mut delta)?;
-    append_delta_insert(literal, &mut delta);
-    append_delta_copy(base.len().saturating_sub(suffix), suffix, &mut delta)?;
-    if delta.len().saturating_add(16) >= target.len() {
-        return Ok(None);
-    }
-    Ok(Some(delta))
-}
-
 fn append_prefix_delta(base_bytes: usize, target: &[u8]) -> Result<Option<Vec<u8>>> {
-    if base_bytes > target.len() {
+    if base_bytes > target.len() || u32::try_from(base_bytes).is_err() {
         return Ok(None);
     }
     let suffix = &target[base_bytes..];
@@ -1031,70 +972,14 @@ fn append_prefix_delta(base_bytes: usize, target: &[u8]) -> Result<Option<Vec<u8
             requested: capacity,
             source,
         })?;
-    encode_delta_size(base_bytes, &mut delta);
-    encode_delta_size(target.len(), &mut delta);
-    append_delta_copy(0, base_bytes, &mut delta)?;
-    append_delta_insert(suffix, &mut delta);
+    delta::push_size(base_bytes, &mut delta);
+    delta::push_size(target.len(), &mut delta);
+    delta::push_copy(0, base_bytes, &mut delta);
+    delta::push_insert(suffix, &mut delta);
     if delta.len().saturating_add(16) >= target.len() {
         return Ok(None);
     }
     Ok(Some(delta))
-}
-
-#[cfg(test)]
-#[path = "prepared_tests.rs"]
-mod tests;
-
-fn encode_delta_size(mut value: usize, output: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        output.push(byte);
-        if value == 0 {
-            return;
-        }
-    }
-}
-
-fn append_delta_insert(mut bytes: &[u8], output: &mut Vec<u8>) {
-    while !bytes.is_empty() {
-        let count = bytes.len().min(0x7f);
-        output.push(count as u8);
-        output.extend_from_slice(&bytes[..count]);
-        bytes = &bytes[count..];
-    }
-}
-
-fn append_delta_copy(mut offset: usize, mut size: usize, output: &mut Vec<u8>) -> Result<()> {
-    while size > 0 {
-        let count = size.min(0x00ff_ffff);
-        let encoded_offset = u32::try_from(offset).map_err(|_| PreparePackError::Limit)?;
-        let encoded_count = u32::try_from(count).map_err(|_| PreparePackError::Limit)?;
-        let mut command = 0x80;
-        let mut arguments = Vec::with_capacity(7);
-        for (mask, shift) in [(0x01, 0), (0x02, 8), (0x04, 16), (0x08, 24)] {
-            let byte = (encoded_offset >> shift) as u8;
-            if byte != 0 {
-                command |= mask;
-                arguments.push(byte);
-            }
-        }
-        for (mask, shift) in [(0x10, 0), (0x20, 8), (0x40, 16)] {
-            let byte = (encoded_count >> shift) as u8;
-            if byte != 0 {
-                command |= mask;
-                arguments.push(byte);
-            }
-        }
-        output.push(command);
-        output.extend_from_slice(&arguments);
-        size -= count;
-        offset = offset.checked_add(count).ok_or(PreparePackError::Limit)?;
-    }
-    Ok(())
 }
 
 /// Tree object IDs compress poorly. Favor bounded encoding latency for growing

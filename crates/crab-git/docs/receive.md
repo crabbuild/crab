@@ -114,8 +114,9 @@ delta is not smaller, and records pack offsets and entry CRCs during the one
 bounded write.
 
 Objects constructed with `GeneratedObject::append` retain their verified prefix
-relationship for direct delta encoding. Other deltas discover common prefixes
-and suffixes in blocks and size their buffers from changed bytes. Reconstruction
+relationship for direct delta encoding. `delta::encode` writes the other deltas, as it
+does for responses to a fetch. It compares both ends of the two versions first, and
+looks for moved blocks only between the outermost changes. Reconstruction
 retains exact Git delta semantics; object identities, base identities and pack
 checksums remain verified.
 

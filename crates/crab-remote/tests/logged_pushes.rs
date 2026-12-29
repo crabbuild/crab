@@ -28,7 +28,7 @@ use crab_metadata::{
     split_commit_graph::{SplitCommitGraph, load_split_commit_graph},
 };
 use crab_read::{
-    FetchNegotiation, FetchSelection, ReadError, UploadPackFilter, UploadPackRequest,
+    FetchNegotiation, FetchSelection, PackPlan, ReadError, UploadPackFilter, UploadPackRequest,
     capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
     parse_upload_pack_filter, plan_upload_pack,
 };
@@ -906,14 +906,42 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
     assert!(lacked.is_empty(), "{step}: it lacks {lacked:?}");
     let hidden = &sent - &wanted;
     assert!(hidden.is_empty(), "{step}: it also gets {hidden:?}");
-    let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
-    let pack = repository.generate_pack_with_bases(&plan.object_ids, haves, completed, &cancel);
-    let pack = pack.await.unwrap();
+    let pack = generate(&repository, &plan).await;
     Fetched {
         planned: sent.len(),
         stock: missing(directory, &wants, &common, filter).len(),
         bases: receive(directory, filter, &common, &pack, &wanted, &step),
     }
+}
+
+/// Plan a request that needs no native Git.
+async fn planned(
+    repository: &RemoteGitRepository,
+    view: &CapsuleRepositoryView,
+    request: &UploadPackRequest,
+) -> PackPlan {
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
+        panic!("a Git view reads its closures by page");
+    };
+    let cancel = CancellationToken::new();
+    let (wants, haves) = (&request.wants, &request.haves);
+    let refs = repository.refs();
+    let negotiation = FetchNegotiation::open(&closures, refs, wants, haves, &cancel);
+    let selection = negotiation.await.unwrap().plan(repository, request).await;
+    let Some(FetchSelection::Planned(plan)) = selection.unwrap() else {
+        panic!("a short history needs no native Git");
+    };
+    *plan
+}
+
+/// Generate the planned pack for a client that accepts thin ones.
+async fn generate(repository: &RemoteGitRepository, plan: &PackPlan) -> GeneratedPack {
+    let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
+    let cancel = CancellationToken::new();
+    let objects = &plan.object_ids;
+    let pack =
+        repository.generate_pack_with_bases(objects, haves, completed, &plan.versions, &cancel);
+    pack.await.unwrap()
 }
 
 /// Add a pack to a client that has only what Git sends for `haves`. It must then have
@@ -1423,20 +1451,11 @@ async fn assert_clones(session: &Session, server: &Path, older: ObjectId, tip: O
     let repository = session.repository(&view).await;
     assert!(repository.tells_object_kinds());
     let visibility = view.git_visibility_index().await.unwrap();
-    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
-        panic!("a Git view reads its closures by page");
-    };
     let names = [MAIN.to_owned()];
     let plans = async |request: &UploadPackRequest| {
-        let (wants, haves) = (&request.wants, &request.haves);
-        let refs = repository.refs();
-        let negotiation = FetchNegotiation::open(&closures, refs, wants, haves, &cancel);
-        let selection = negotiation.await.unwrap().plan(&repository, request).await;
-        let Some(FetchSelection::Planned(paged)) = selection.unwrap() else {
-            panic!("a short history needs no native Git");
-        };
+        let paged = planned(&repository, &view, request).await;
         let complete = plan_upload_pack(&repository, &visibility, &names, request, &cancel);
-        [*paged, complete.await.unwrap()]
+        [paged, complete.await.unwrap()]
     };
     let received = |pack: &GeneratedPack| {
         let client = tempfile::tempdir().unwrap();
@@ -1493,11 +1512,33 @@ async fn assert_clones(session: &Session, server: &Path, older: ObjectId, tip: O
     let filter = Some("blob:none");
     let wanted = missing(server, [&tip], &[], filter);
     for plan in plans(&request).await {
-        let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
-        let pack = repository.generate_pack_with_bases(&plan.object_ids, haves, completed, &cancel);
-        let pack = pack.await.unwrap();
+        let pack = generate(&repository, &plan).await;
         receive(server, filter, &[older], &pack, &wanted, "without blobs");
     }
+}
+
+/// Commit edits of one line in a large file, beside `files` small ones.
+fn edit_history(
+    directory: &Path,
+    files: usize,
+    edits: impl IntoIterator<Item = usize>,
+) -> Vec<ObjectId> {
+    let line = |number: usize| blake3::hash(&number.to_le_bytes()).to_hex().to_string();
+    let mut lines = (0..1_000).map(line).collect::<Vec<_>>();
+    let mut stream = String::new();
+    for (number, edit) in edits.into_iter().enumerate() {
+        let (mark, written) = (number + 1, person(number));
+        stream.push_str(&format!("commit {MAIN}\nmark :{mark}\n"));
+        stream.push_str(&format!("committer {written}\ndata 4\nedit\n"));
+        lines[500] = line(1_000 + edit);
+        let content = lines.join("\n");
+        let size = content.len();
+        stream.push_str(&format!("M 100644 inline large\ndata {size}\n{content}\n"));
+        for file in (0..files).filter(|_| number == 0) {
+            stream.push_str(&format!("M 100644 inline file-{file:03}\ndata 4\nsame\n"));
+        }
+    }
+    import(directory, stream.as_bytes())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1506,23 +1547,8 @@ async fn clones_right_after_small_pushes_get_what_git_sends() {
     // shallow clone gets.
     for files in [0, 300] {
         let directory = tempfile::tempdir().unwrap();
-        let line = |number: usize| blake3::hash(&number.to_le_bytes()).to_hex().to_string();
-        let mut lines = (0..1_000).map(line).collect::<Vec<_>>();
-        let mut stream = String::new();
         // The fourth commit takes back the third one.
-        for (number, edit) in [0, 1, 2, 1, 3, 4, 5].into_iter().enumerate() {
-            let (mark, written) = (number + 1, person(number));
-            stream.push_str(&format!("commit {MAIN}\nmark :{mark}\n"));
-            stream.push_str(&format!("committer {written}\ndata 4\nedit\n"));
-            lines[500] = line(1_000 + edit);
-            let content = lines.join("\n");
-            let size = content.len();
-            stream.push_str(&format!("M 100644 inline large\ndata {size}\n{content}\n"));
-            for file in (0..files).filter(|_| number == 0) {
-                stream.push_str(&format!("M 100644 inline file-{file:03}\ndata 4\nsame\n"));
-            }
-        }
-        let commits = import(directory.path(), stream.as_bytes());
+        let commits = edit_history(directory.path(), files, [0, 1, 2, 1, 3, 4, 5]);
         let allow = ["config", "uploadpack.allowFilter", "true"];
         git(directory.path(), &allow, b"");
         let mut session =
@@ -1553,6 +1579,52 @@ async fn clones_right_after_small_pushes_get_what_git_sends() {
         assert_clones(&session, directory.path(), older, tip).await;
         session.runtime.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_of_many_pushes_build_on_each_other_in_a_fetch() {
+    const PUSHES: usize = 40;
+    let directory = tempfile::tempdir().unwrap();
+    let commits = edit_history(directory.path(), 300, 0..=PUSHES);
+    let mut session =
+        Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let mut old = None;
+    for new in commits.iter().copied().map(Some) {
+        let name = MAIN.to_owned();
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        old = new;
+    }
+    let (client, tip) = (commits[0], commits[PUSHES]);
+    let wanted = missing(directory.path(), [&tip], &[], None);
+    let request = UploadPackRequest {
+        wants: vec![tip],
+        haves: vec![client],
+        ..UploadPackRequest::default()
+    };
+    for is_merged in [false, true] {
+        if is_merged {
+            session.checkpoint().await;
+        }
+        let view = session.open().await;
+        let repository = session.repository(&view).await;
+        let plan = planned(&repository, &view, &request).await;
+        // Each commit has its own directory and file.
+        assert_eq!(plan.object_ids.len(), 3 * PUSHES);
+        let related = generate(&repository, &plan).await;
+        let versions = Vec::new();
+        let stored = generate(&repository, &PackPlan { versions, ..plan }).await;
+        let [related, stored] = [related, stored].map(|pack| {
+            let step = "a client that lacks many pushes";
+            let bases = receive(directory.path(), None, &[client], &pack, &wanted, step);
+            (pack.size(), bases)
+        });
+        println!("(bytes, bases): {related:?} related, {stored:?} as stored");
+        // As stored, one version of the directory and one of the file need the client's.
+        assert_eq!((related.1, stored.1), (0, 2));
+        assert!(2 * related.0 < stored.0);
+    }
+    session.runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

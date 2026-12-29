@@ -791,6 +791,8 @@ A recorded step can bring many commits, for example all that one push brought. I
 | A wanted object is sent, whatever the filter says | A client that left content out asks for it later by its ID |
 | The server is ready once every wanted commit reaches a shared one | An earlier answer would send history that the client has |
 
+While it compares trees, the walk learns which files and directories are versions of each other. A fetch of 100 objects or more sends them as deltas of each other, because its client would otherwise copy the versions that it has into the new pack. See [how a large fetch gets new deltas](../crab-remote-git/REFERENCE.md#new-deltas-in-a-large-fetch).
+
 Other requests differ in what tells the server which objects to send:
 
 | Request | Source |

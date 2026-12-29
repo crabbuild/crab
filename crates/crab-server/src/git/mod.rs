@@ -901,8 +901,9 @@ async fn generate(
             } else {
                 (&[][..], None)
             };
-            let objects = &plan.object_ids;
-            let pack = repository.generate_pack_with_bases(objects, bases, completed, cancel);
+            let (objects, versions) = (&plan.object_ids, &plan.versions);
+            let pack =
+                repository.generate_pack_with_bases(objects, bases, completed, versions, cancel);
             pack.await?.with_shallow_boundary(plan.shallow.clone())
         }
         FetchSelection::Native(selection) => {
