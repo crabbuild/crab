@@ -730,6 +730,7 @@ name = "crab-lance-reader"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-cast",
  "arrow-ipc",
  "arrow-json",
  "arrow-schema",
@@ -742,6 +743,7 @@ dependencies = [
  "lance-core",
  "lance-encoding",
  "lance-file",
+ "lance-index",
  "lance-io",
  "lance-table",
  "libc",

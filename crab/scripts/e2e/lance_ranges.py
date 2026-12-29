@@ -12,7 +12,9 @@ from threading import Timer
 import pyarrow as pa
 
 
-def scan(files, fetch, version, page=False, *, changes=None, validate=False):
+def scan(
+    files, fetch, version, page=False, *, changes=None, validate=False, nearest=None
+):
     binary = Path(shutil.which("crab-lance-reader")).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         parent = Path(tmp).resolve()
@@ -42,9 +44,13 @@ def scan(files, fetch, version, page=False, *, changes=None, validate=False):
                 str(binary),
             ]
         result = "draft" if changes is not None else "files" if validate else "ipc"
+        if nearest is not None:
+            result = "nearest"
         args.extend([str(version), "0", "25" if result == "ipc" else "0"])
         if changes is not None:
             args.append("--edit")
+        elif nearest is not None:
+            args.append("--nearest")
         elif validate:
             args.append("--validate")
         if page:
@@ -64,8 +70,10 @@ def scan(files, fetch, version, page=False, *, changes=None, validate=False):
             deadline = Timer(30, child.kill)
             deadline.start()
             try:
-                if changes is not None:
-                    payload = json.dumps(changes).encode()
+                if changes is not None or nearest is not None:
+                    payload = json.dumps(
+                        changes if nearest is None else nearest
+                    ).encode()
                     child.stdin.write(struct.pack("<I", len(payload)) + payload)
                     child.stdin.flush()
                 return serve(child, files, fetch, result)

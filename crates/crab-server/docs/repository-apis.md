@@ -1724,6 +1724,48 @@ index admits 16,384 rows and 16 MiB of sealed data. Retrieval exhaustively
 scores the verified partitions. A changed model or revision requires a new
 build. Cross-commit reuse requires the same repository scope and source bytes.
 
+### Native indexed vector retrieval
+
+Use `POST /datasets/lance/nearest` under the repository API with a browser
+session, CSRF token and repository UUID. The request body is limited to
+128 KiB. Replace the example IDs with full Git commit IDs in this repository.
+Omit `base` for a single ranked lookup.
+
+```json
+{
+  "target": {
+    "rev": "1234567890abcdef1234567890abcdef12345678",
+    "config": "default", "split": "train"
+  },
+  "base": "abcdef0123456789abcdef0123456789abcdef01",
+  "field": "vector", "key": "id", "vector": [0.25, 1.0], "k": 10
+}
+```
+
+The [handler](../src/api/datasets/lance/nearest.rs) resolves each snapshot
+independently. The [worker](../lance-reader/src/nearest.rs) searches one
+existing local IVF_FLAT segment on a fixed-size float32 vector column.
+Use 1–4,096 finite components, 1–100 results and a string or integer key.
+Use distinct top-level column names without dots, backticks or leading
+underscores. Unsupported indexes fail without preparing a new one.
+
+The response contains `head` and a nullable `base`. Each includes `commit`,
+`table_version` and a `ranking` with the Lance metric, key type, covered
+and total fragment counts, and ordered `hits`. A hit contains a string
+`key` (including exact decimal integers), `distance` and nullable `row_idx`.
+Treat distances as Lance values for the returned metric. The worker probes
+up to four IVF partitions, applies deletions and searches uncovered fragments.
+Full fragment coverage still yields approximate results.
+
+Comparison scans the live key column in order at both revisions. Each side
+must have at most 16,384 rows, matching key types and metrics, and unique
+non-null keys. Keys must be nonempty, at most 512 bytes and free of control
+characters. Only comparison supplies zero-based live row indices. Single
+lookups skip the full key scan and make no uniqueness guarantee.
+Native request limits apply per side within one 25-second deadline. A
+failure returns no partial comparison. The caller must ensure the same
+embedding model and record identity convention across versions.
+
 ### Read-only Lance REST catalog
 
 Use the [Lance REST catalog](https://lance.org/format/catalog/rest/) client

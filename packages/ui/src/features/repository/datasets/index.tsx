@@ -665,6 +665,7 @@ function DatasetSplits({
         >
           {panel !== "python" && split.viewer && (
             <Lineage
+              csrf={csrf}
               key={"lineage:" + key}
               repo={repo}
               refs={refs}

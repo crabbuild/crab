@@ -16,6 +16,7 @@ import lancedb
 import pyarrow as pa
 import requests
 from lancedb.index import BTree, IvfFlat
+from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lance_commit import publish, stage
@@ -374,6 +375,75 @@ def run(config):
     indexed = indexed_commit(proposal)
     assert indexed.count_rows() == 512
     assert open_table(selected["rev"], "indexed").to_table(filter="id=0").num_rows == 1
+
+    nearest = api + "/datasets/lance/nearest"
+    target = {**selected, "rev": expected[0]}
+    query = {
+        "target": target,
+        "field": "vector",
+        "key": "id",
+        "vector": [-9, 1],
+        "k": 2,
+    }
+    ranked = browser.post(nearest, headers=headers, json=query, timeout=35)
+    ranked.raise_for_status()
+    assert "no-store" in ranked.headers["Cache-Control"]
+    result = ranked.json()
+    assert result["base"] is None
+    assert result["head"]["commit"] == target["rev"]
+    ranking = result["head"]["ranking"]
+    assert ranking["metric"] == "l2"
+    assert ranking["indexed_fragments"] < ranking["fragments"]
+    assert ranking["hits"][0] == {"key": "1000", "distance": 0, "row_idx": None}
+    for invalid in [
+        {"vector": [1]},
+        {"base": "survey"},
+        {"base": selected["rev"], "key": "description"},
+    ]:
+        response = browser.post(nearest, headers=headers, json={**query, **invalid})
+        assert response.status_code == 400, response.status_code
+
+    git("push", "-q", remote, selected["rev"] + ":refs/heads/baseline")
+    pull = browser.post(
+        api + "/pulls",
+        headers=headers,
+        json={
+            "request_id": str(uuid.uuid4()),
+            "title": "Review indexed retrieval",
+            "body": "",
+            "base_ref": "refs/heads/baseline",
+            "head_ref": "refs/heads/survey",
+        },
+    )
+    pull.raise_for_status()
+    with sync_playwright() as playwright:
+        client = playwright.chromium.launch()
+        context = client.new_context()
+        name, value = config["cookie"].split("=", 1)
+        context.add_cookies([{"name": name, "value": value, "url": origin}])
+        page = context.new_page()
+        page.goto(origin + "/team/private/pull/" + str(pull.json()["number"]))
+        page.get_by_text("Dataset changes", exact=True).click()
+        page.get_by_role("combobox", name="Compare dataset split").click()
+        page.get_by_role("option", name="default / indexed").click()
+        page.get_by_text("Compare retrieval", exact=True).click()
+        page.get_by_label("Base row number").fill("1")
+        page.get_by_label("Top results").fill("2")
+        page.get_by_label("Required result").fill("0")
+        with page.expect_response(lambda r: r.url.rstrip("?") == nearest) as response:
+            page.get_by_role("button", name="Compare rankings").click()
+        assert response.value.status == 200, response.value.status
+        report = response.value.json()
+        assert report["base"]["commit"] == selected["rev"]
+        assert report["head"]["commit"] == target["rev"]
+        assert [h["key"] for h in report["base"]["ranking"]["hits"]] == ["0", "1"]
+        assert [h["key"] for h in report["head"]["ranking"]["hits"]] == ["2", "3"]
+        page.get_by_text("Required result dropped out · 0").wait_for()
+        page.get_by_role("link", name="Open 2 at rank 1").click()
+        page.get_by_label("Row 1", exact=True).wait_for()
+        assert target["rev"] in page.url
+        client.close()
+    check_history()
 
     def append_indexed(value, description):
         request = Path(str(uuid.uuid4()) + ".json")

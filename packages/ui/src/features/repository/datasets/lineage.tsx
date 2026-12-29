@@ -1,3 +1,4 @@
+import { Retrieval } from "./retrieval";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useContext, useState } from "react";
@@ -18,7 +19,9 @@ export function Lineage({
   manifest,
   split,
   branch,
+  csrf,
 }: {
+  csrf: string;
   repo: Repository;
   refs: Refs;
   manifest: DatasetManifest;
@@ -168,6 +171,16 @@ export function Lineage({
               {reference}
             </pre>
           </Disclosure>
+          {split.lance && (
+            <Retrieval
+              key={comparison?.peeled ?? comparison?.oid ?? rev}
+              repo={repo}
+              rev={rev}
+              base={comparison?.peeled ?? comparison?.oid}
+              split={split}
+              csrf={csrf}
+            />
+          )}
           <ProfileComparison
             before={
               comparison

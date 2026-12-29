@@ -10,12 +10,15 @@ use index::Error;
 
 mod catalog;
 mod commit;
+mod nearest;
 pub(super) mod worker;
 
 pub(crate) use catalog::catalog_read;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
-    catalog::routes().merge(commit::routes())
+    catalog::routes()
+        .merge(commit::routes())
+        .merge(nearest::routes())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -49,6 +52,7 @@ impl Declaration {
 }
 
 pub(super) enum Scan<'a> {
+    Nearest(&'a [u8]),
     Edit(&'a [u8]),
     Validate(&'a commit::Files),
     Seal(&'a [u8]),

@@ -117,6 +117,76 @@ class ReaderProtocol(unittest.TestCase):
     shutil.which("crab-lance-reader"), "build the isolated reader first"
 )
 class SandboxedReader(unittest.TestCase):
+    def nearest(self, root, version, vector, review):
+        files = {
+            "table/" + str(p.relative_to(root)): p.read_bytes()
+            for p in root.rglob("*")
+            if p.is_file()
+        }
+        result, trace = scan(
+            {k: len(v) for k, v in files.items()},
+            lambda key, start, end: files[key][start:end],
+            version,
+            nearest={
+                "field": "vector",
+                "key": "id",
+                "vector": vector,
+                "k": 2,
+                "review": review,
+            },
+        )
+        self.assertTrue(any("/_indices/" in key for key, _, _ in trace))
+        return result, trace
+
+    def test_native_nearest_exceeds_the_prepared_search_row_limit(self):
+        import lancedb
+        import numpy as np
+        import pyarrow as pa
+        from lancedb.index import IvfFlat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vectors = np.random.default_rng(19).random((32768, 128), dtype=np.float32)
+            data = pa.table(
+                {
+                    "id": np.arange(len(vectors)),
+                    "vector": pa.FixedSizeListArray.from_arrays(vectors.flatten(), 128),
+                }
+            )
+            table = lancedb.connect(tmp).create_table("test", data=data)
+            table.create_index("vector", config=IvfFlat(num_partitions=32))
+            result, trace = self.nearest(
+                Path(tmp) / "test.lance", table.version, vectors[-1].tolist(), False
+            )
+            self.assertEqual(
+                result["hits"][0], {"key": "32767", "distance": 0, "row_idx": None}
+            )
+            self.assertLessEqual(len(trace), 64)
+            self.assertLess(sum(end - start for _, start, end in trace), 4 << 20)
+
+    def test_nearest_reads_index_and_includes_unindexed_live_rows(self):
+        import lancedb
+        from lancedb.index import IvfFlat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = lancedb.connect(tmp)
+            table = db.create_table(
+                "test",
+                data=[{"id": i, "vector": [float(i), 1.0]} for i in range(512)],
+            )
+            table.create_index("vector", config=IvfFlat(num_partitions=2))
+            table.delete("id = 0")
+            table.add([{"id": 9007199254740993, "vector": [0.0, 1.0]}])
+            root = Path(tmp) / "test.lance"
+            result, trace = self.nearest(root, table.version, [0, 1], True)
+            self.assertEqual(
+                [h["key"] for h in result["hits"]], ["9007199254740993", "1"]
+            )
+            self.assertEqual([h["row_idx"] for h in result["hits"]], [511, 0])
+            self.assertEqual(result["indexed_fragments"], 1)
+            self.assertEqual(result["fragments"], 2)
+            self.assertLessEqual(len(trace), 32)
+            self.assertLess(sum(end - start for _, start, end in trace), 256 << 10)
+
     def test_indexed_edit_validates_large_data_using_bounded_ranges(self):
         import lancedb
         from lancedb.index import BTree

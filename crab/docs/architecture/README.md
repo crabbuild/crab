@@ -41,6 +41,7 @@ to see what stays fixed during a read. Then compare
 | [Native Iceberg production plan](iceberg-production.md) | Implementation order and release gates for compatibility, scale, access, maintenance, retention, recovery and managed billing |
 | [Server-side SQL production plan](iceberg-sql-production.md) | Durable jobs, Arrow results, resource isolation, compute workers, distributed execution, SQL correctness and release gates |
 | [Lance and LanceDB in Crab Datasets](crab-datasets-lance.md) | Local LanceDB imports, native row edits, atomic Git publication, vector search and measured costs |
+| [Enterprise Lance workloads](crab-datasets-lance-enterprise.md) | LanceDB Enterprise 1.17 comparison, retrieval review, serving architecture, cost budgets and qualification plan |
 | [Storage Layer](storage-layer.md) | Object store abstraction, S3 layout, xorb format, retry/multipart |
 | [Engine: Chunking & Dedup](engine-chunking-dedup.md) | CDC algorithm, dedup tiers, xorb packing, staging area |
 | [Metadata Subsystem](metadata-subsystem.md) | Shards, file-index, chunk-index, bloom filters, pack metadata |

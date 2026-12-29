@@ -166,7 +166,7 @@ pub(crate) struct Monitors;
 
 impl Read for Monitors {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 536;
+    const ID: u32 = 537;
     type Input = Scope;
     type Output = Vec<(Uuid, IcebergControls)>;
 

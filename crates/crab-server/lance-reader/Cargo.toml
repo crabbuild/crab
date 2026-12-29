@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 arrow-array = "=58.4.2"
+arrow-cast = "=58.4.2"
 arrow-ipc = "=58.4.2"
 arrow-json = "=58.4.2"
 arrow-schema = "=58.4.2"
@@ -23,6 +24,7 @@ lance = { version = "=11.0.0", default-features = false }
 lance-core = { version = "=11.0.0", default-features = false }
 lance-encoding = { version = "=11.0.0", default-features = false }
 lance-file = { version = "=11.0.0", default-features = false }
+lance-index = { version = "=11.0.0", default-features = false }
 lance-table = { version = "=11.0.0", default-features = false }
 lance-io = { version = "=11.0.0", default-features = false }
 object_store = "=0.13.2"
