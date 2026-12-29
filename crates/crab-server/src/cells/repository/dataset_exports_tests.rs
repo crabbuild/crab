@@ -27,6 +27,7 @@ async fn export_ledger_is_private_and_fences_revoked_leases_after_restart() {
         ..actor.clone()
     };
     let plan = Plan {
+        schema: None,
         actor: actor.clone(),
         local: false,
         count: 1,
@@ -130,6 +131,7 @@ async fn independent_partition_leases_publish_only_after_all_parts_finish() {
         name: "Owner".into(),
     };
     let plan = Plan {
+        schema: None,
         actor: actor.clone(),
         local: false,
         offset: 0,

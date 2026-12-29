@@ -679,7 +679,35 @@ fn declared_csv_integers_use_numeric_index_keys_and_profile() {
 fn selection_writers_reject_empty_and_over_budget_outputs() {
     let cancel = CancellationToken::new();
     for write in [super::export_csv, super::export_parquet] {
-        assert!(write("", 1024, &cancel).is_err());
-        assert!(write(r#"{"id":9007199254740993}"#, 4, &cancel).is_err());
+        assert!(write("", 1024, &cancel, None).is_err());
+        assert!(write(r#"{"id":9007199254740993}"#, 4, &cancel, None).is_err());
+    }
+}
+
+#[test]
+fn pinned_parquet_types_survive_null_only_parts_and_exact_browser_integers() {
+    let schema = ExportSchema::from([("id".into(), Column::Int), ("label".into(), Column::Text)]);
+    for row in [
+        r#"{"id":"9007199254740993"}"#,
+        r#"{"id":null,"label":"next"}"#,
+    ] {
+        let data = export_parquet(row, 1 << 20, &CancellationToken::new(), Some(&schema)).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data)).unwrap();
+        assert_eq!(reader.schema().field(0).data_type(), &DataType::Int64);
+        assert_eq!(reader.schema().field(1).data_type(), &DataType::Utf8);
+        let batch = reader.build().unwrap().next().unwrap().unwrap();
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            ids.iter().next().unwrap(),
+            if row.contains("null") {
+                None
+            } else {
+                Some(9_007_199_254_740_993)
+            }
+        );
     }
 }

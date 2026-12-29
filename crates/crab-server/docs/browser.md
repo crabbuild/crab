@@ -953,8 +953,13 @@ and checks byte and row counts before closing the file. Canceling or losing
 access discards the write. A newly created empty file may remain.
 For individual downloads, save nonempty parts in numerical order.
 Each has its own row count,
-BLAKE3 and authorization check. CSV headers and inferred Parquet types may
-vary by part. Choose JSONL when fields are sparse. Revoke the job to stop
+BLAKE3 and authorization check. CSV headers and Parquet types are fixed
+when you queue the job. Absent values become empty CSV cells or Parquet nulls.
+Sharded Parquet exports use the declared types. Mixed or nested fields and
+numbers with ambiguous types use JSON logical values. For older or incomplete
+profiles without an export schema, prepare a new split or use JSONL.
+Choose JSONL if the selection and schema exceed
+the 4 KiB job plan limit. Revoke the job to stop
 access to all its parts.
 
 Administrators can queue **Export source rows** for a contiguous range of

@@ -1,3 +1,4 @@
+use crate::cells::repository::dataset_exports::{Field as Column, Schema as ExportSchema};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
@@ -448,19 +449,8 @@ impl<R: BufRead> Read for Decode<R> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Column {
-    Null,
-    Bool,
-    Int,
-    UInt,
-    Double,
-    Text,
-    Json,
-}
-
 impl Column {
-    fn of(value: &Value) -> Self {
+    pub(super) fn of(value: &Value) -> Self {
         match value {
             Value::Null => Self::Null,
             Value::Bool(_) => Self::Bool,
@@ -472,7 +462,7 @@ impl Column {
         }
     }
 
-    fn merge(self, other: Self) -> Self {
+    pub(super) fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Null, value) | (value, Self::Null) => value,
             (left, right) if left == right => left,
@@ -824,16 +814,22 @@ pub(in crate::api::datasets) fn export_csv(
     text: &str,
     limit: u64,
     cancel: &CancellationToken,
+    schema: Option<&ExportSchema>,
 ) -> Result<Vec<u8>, Error> {
     let mut fields = BTreeSet::new();
+    if let Some(schema) = schema {
+        fields.extend(schema.keys().cloned());
+    }
     let rows = || text.lines().map(serde_json::from_str::<Map<String, Value>>);
-    for row in rows() {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        fields.extend(row?.into_iter().map(|(key, _)| key));
-        if fields.len() > 1024 {
-            return Err(Error::Input("Too many CSV columns"));
+    if schema.is_none() {
+        for row in rows() {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            fields.extend(row?.into_iter().map(|(key, _)| key));
+            if fields.len() > 1024 {
+                return Err(Error::Input("Too many CSV columns"));
+            }
         }
     }
     if fields.is_empty() || fields.len().saturating_mul(text.lines().count()) > 8_000_000 {
@@ -856,6 +852,9 @@ pub(in crate::api::datasets) fn export_csv(
             return Err(Error::Cancelled);
         }
         let row = row?;
+        if row.keys().any(|name| !fields.contains(name)) {
+            return Err(Error::Invalid);
+        }
         for field in &fields {
             let value = match row.get(field) {
                 None | Some(Value::Null) => String::new(),
@@ -877,8 +876,12 @@ pub(in crate::api::datasets) fn export_parquet(
     text: &str,
     limit: u64,
     cancel: &CancellationToken,
+    schema: Option<&ExportSchema>,
 ) -> Result<Vec<u8>, Error> {
-    let columns = columns(text.lines().map(Ok), cancel)?;
+    let columns = match schema {
+        None => columns(text.lines().map(Ok), cancel)?,
+        Some(schema) => schema.clone(),
+    };
     if columns.len().saturating_mul(text.lines().count()) > 8_000_000 {
         return Err(Error::Input("Too many projected cells"));
     }

@@ -366,6 +366,29 @@ impl Stats {
         Ok(())
     }
 
+    pub(super) fn export_schema(&self) -> crate::cells::repository::dataset_exports::Schema {
+        use crate::cells::repository::dataset_exports::Field as Kind;
+        self.fields
+            .iter()
+            .map(|(name, field)| {
+                let count =
+                    field.numbers + field.texts + field.booleans + field.objects + field.arrays;
+                let kind = if count == 0 {
+                    Kind::Null
+                } else if field.texts == count {
+                    Kind::Text
+                } else if field.booleans == count {
+                    Kind::Bool
+                } else if field.numbers == count && field.exact.is_some() {
+                    Kind::Int
+                } else {
+                    Kind::Json
+                };
+                (name.clone(), kind)
+            })
+            .collect()
+    }
+
     pub(in crate::api::datasets) fn profile(&self) -> Vec<Value> {
         self.fields.iter().map(|(name,field)|json!({
             "name":name,"absent":field.absent(self.rows),"nulls":field.nulls,

@@ -251,6 +251,31 @@ async fn verified_root(
     Ok(root)
 }
 
+pub(in crate::api::datasets) async fn export_schema(
+    cache: &Cache,
+    repo: &Repository,
+    artifact: &Artifact,
+    columns: Option<&str>,
+) -> Result<crate::cells::repository::dataset_exports::Schema, Problem> {
+    use crate::cells::repository::dataset_exports::Field;
+    let root = verified_root(cache, repo, artifact).await?;
+    let projection = Projection::query(&root, columns, rows::Selection::Rows)?;
+    Ok(projection
+        .selected
+        .into_iter()
+        .map(|i| {
+            let field = &root.schema.fields[i];
+            let kind = match field.kind {
+                inventory::Logical::Int64 => Field::Int,
+                inventory::Logical::Utf8 => Field::Text,
+                inventory::Logical::Boolean => Field::Bool,
+                inventory::Logical::Float64 => Field::Double,
+            };
+            (field.name.clone(), kind)
+        })
+        .collect())
+}
+
 pub(in crate::api::datasets) async fn conversion(
     cache: &Cache,
     repo: &Repository,

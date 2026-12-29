@@ -132,13 +132,14 @@ async fn submit(
     let key = tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
         .await
         .map_err(|_| Problem::Timeout)??;
-    let Some(Status::Complete(
-        Receipt::Ready { rows, .. }
-        | Receipt::Sharded { rows, .. }
-        | Receipt::Columnar { rows, .. },
-    )) = index::observe(&server, &repo, &key).await?
-    else {
-        return Err(input("Prepare the split before exporting rows"));
+    let state = index::observe(&server, &repo, &key).await?;
+    let (receipt, rows) = match state {
+        Some(Status::Complete(
+            receipt @ (Receipt::Ready { rows, .. }
+            | Receipt::Sharded { rows, .. }
+            | Receipt::Columnar { rows, .. }),
+        )) => (receipt, rows),
+        _ => return Err(input("Prepare the split before exporting rows")),
     };
     let (offset, count) = match (&req.view, req.offset, req.count) {
         (Some(view), None, None) => {
@@ -169,7 +170,31 @@ async fn submit(
         }
         _ => return Err(input("Select 1 to 10,000 source rows or a complete view")),
     };
+    let schema = if let Some(view) = req
+        .view
+        .as_ref()
+        .filter(|v| v.partitioned && v.format != Format::Jsonl)
+    {
+        let fields = tokio::time::timeout(
+            DEADLINE,
+            index::export_schema(&server, &repo, &key, &receipt, view.columns.as_deref()),
+        )
+        .await
+        .map_err(|_| Problem::Timeout)??;
+        if fields.is_empty()
+            || fields.len() > 1024
+            || fields
+                .keys()
+                .any(|s| s.is_empty() || s.contains('\0') || s.len() > 256)
+        {
+            return Err(input("Choose JSONL or select fewer, named fields"));
+        }
+        Some(fields)
+    } else {
+        None
+    };
     let plan = Plan {
+        schema,
         target: key.target(),
         actor: queries::actor(&server, &repo, &principal).await?,
         local: principal.is_local(),
@@ -178,7 +203,9 @@ async fn submit(
         view: req.view,
     };
     if serde_json::to_vec(&plan).map_err(index::Error::from)?.len() > 4096 {
-        return Err(input("Reduce the size of the export selection"));
+        return Err(input(
+            "Reduce the size of the export selection or choose JSONL",
+        ));
     }
     match change(
         &server,
@@ -451,11 +478,15 @@ async fn produce(
         body
     } else {
         let stop = cancel.clone();
+        let schema = job.plan.schema.clone();
+        if part.is_some() && schema.is_none() {
+            return Err(index::Error::Invalid.into());
+        }
         tokio::task::spawn_blocking(move || {
             let text = std::str::from_utf8(&body).map_err(|_| index::Error::Invalid)?;
             match output {
-                Format::Csv => index::export_csv(text, VIEW_BYTES, &stop),
-                Format::Parquet => index::export_parquet(text, VIEW_BYTES, &stop),
+                Format::Csv => index::export_csv(text, VIEW_BYTES, &stop, schema.as_ref()),
+                Format::Parquet => index::export_parquet(text, VIEW_BYTES, &stop, schema.as_ref()),
                 Format::Jsonl => Err(index::Error::Invalid),
             }
         })

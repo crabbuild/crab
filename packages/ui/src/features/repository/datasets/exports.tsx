@@ -322,7 +322,7 @@ export function Exports({
     >
       <p className="my-2 text-xs text-muted-foreground">
         {partitioned
-          ? "Up to 64 parts. Ranges start at 50,000 source rows and split if JSONL exceeds 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV and Parquet schemas may differ between parts."
+          ? "Up to 64 parts. Ranges start at 50,000 source rows and split if JSONL exceeds 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV headers and Parquet types stay consistent across parts. Choose JSONL to distinguish missing fields from nulls."
           : matches
             ? "Keeps the applied filters, sorting and projected fields from the beginning. Up to 100,000 matches, 256 pages and 64 MiB. Narrow the selection if it exceeds a limit."
             : "In source order, ignoring filters and sorting. Up to 10,000 rows and 16 MiB."}{" "}

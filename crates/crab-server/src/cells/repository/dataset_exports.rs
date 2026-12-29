@@ -46,6 +46,19 @@ pub(crate) struct View {
     pub columns: Option<String>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum Field {
+    Null,
+    Bool,
+    Int,
+    UInt,
+    Double,
+    Text,
+    Json,
+}
+
+pub(crate) type Schema = std::collections::BTreeMap<String, Field>;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Plan {
     pub target: Target,
@@ -55,6 +68,8 @@ pub(crate) struct Plan {
     pub count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Schema>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -315,7 +330,12 @@ impl Mutation for Change {
         let outcome = if let Action::Submit(plan, object) = action {
             let plan = *plan;
             plan.target.key()?;
-            if plan.target.scope != scope
+            let needs_schema = plan
+                .view
+                .as_ref()
+                .is_some_and(|v| v.partitioned && v.format != Format::Jsonl);
+            if needs_schema != plan.schema.is_some()
+                || plan.target.scope != scope
                 || if plan.view.as_ref().is_some_and(|v| v.partitioned) {
                     plan.offset != 0
                         || !(1..=PARTITIONED_ROWS).contains(&plan.count)

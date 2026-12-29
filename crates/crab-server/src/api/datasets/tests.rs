@@ -3266,6 +3266,141 @@ async fn background_exports_keep_all_sorted_matches_and_exact_ids() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn partitioned_exports_share_one_schema_across_disjoint_source_fields() {
+    use reqwest::{Method, StatusCode};
+    let h = Harness::new_with_store(
+        false,
+        false,
+        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
+    )
+    .await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let mut body = "{\"early\":\"=hello\",\"value\":9007199254740993}\n".repeat(50_000);
+    body.push_str("{\"/literal/id\":\"real\",\"late\":true,\"value\":{\"nested\":1}}\n");
+    let rev = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&[("train.jsonl", 0o100644, body.as_bytes())]),
+        PointerCatalog::new(),
+    )
+    .await;
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    ready(
+        &h,
+        root,
+        &format!("rev={rev}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let path = format!("{root}/exports");
+    for format in ["csv", "parquet"] {
+        let id = uuid::Uuid::now_v7();
+        let request = json!({"request_id":id,"rev":rev,"config":"default","split":"train","view":{"partitioned":true,"format":format}});
+        assert_eq!(
+            h.write(Method::POST, &path, &cookie, request)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let history = h.json(&path, &cookie).await;
+                let job = &history["items"][0];
+                match job["state"].as_str() {
+                    Some("ready") => {
+                        assert_eq!(job["parts"].as_array().unwrap().len(), 2);
+                        break;
+                    }
+                    Some("queued" | "running") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await
+                    }
+                    _ => panic!("unexpected export {job}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut first_schema = None;
+        for part in 1..=2 {
+            let response = h
+                .write(
+                    Method::POST,
+                    &format!("{path}/{id}?part={part}"),
+                    &cookie,
+                    json!({}),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.bytes().await.unwrap();
+            if format == "csv" {
+                let mut csv = csv::Reader::from_reader(bytes.as_ref());
+                assert_eq!(
+                    csv.headers().unwrap().iter().collect::<Vec<_>>(),
+                    ["/literal/id", "early", "late", "value"]
+                );
+                let first = csv.records().next().unwrap().unwrap();
+                let expected = if part == 1 {
+                    ["", "'=hello", "", "9007199254740993"]
+                } else {
+                    ["real", "", "true", r#"{"nested":1}"#]
+                };
+                assert_eq!(first.iter().collect::<Vec<_>>(), expected);
+            } else {
+                let file = SerializedFileReader::new(bytes).unwrap();
+                let schema = file.metadata().file_metadata().schema();
+                assert_eq!(first_schema.get_or_insert_with(|| schema.clone()), schema);
+                let row = file
+                    .get_row_iter(None)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .to_json_value();
+                assert_eq!(
+                    row["early"],
+                    if part == 1 {
+                        json!("=hello")
+                    } else {
+                        Value::Null
+                    }
+                );
+                assert_eq!(
+                    row["late"],
+                    if part == 2 { json!(true) } else { Value::Null }
+                );
+                assert!(row.get("/value/nested").is_none());
+                assert_eq!(
+                    row["/literal/id"],
+                    if part == 1 {
+                        Value::Null
+                    } else {
+                        json!("real")
+                    }
+                );
+                let value: Value = serde_json::from_str(row["value"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    value,
+                    if part == 1 {
+                        json!(9_007_199_254_740_993i64)
+                    } else {
+                        json!({"nested":1})
+                    }
+                );
+            }
+        }
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order() {
     use crab_storage::test_support::CountingObjectStore;
     use reqwest::{Method, StatusCode};

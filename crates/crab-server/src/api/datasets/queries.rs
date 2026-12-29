@@ -202,12 +202,12 @@ async fn download(
                 Format::Csv => (
                     "text/csv; charset=utf-8",
                     "csv",
-                    index::export_csv(text, limit, &cancel)?,
+                    index::export_csv(text, limit, &cancel, None)?,
                 ),
                 Format::Parquet => (
                     "application/vnd.apache.parquet",
                     "parquet",
-                    index::export_parquet(text, limit, &cancel)?,
+                    index::export_parquet(text, limit, &cancel, None)?,
                 ),
                 Format::Jsonl => ("application/x-ndjson", "jsonl", body),
             })
