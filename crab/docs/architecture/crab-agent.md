@@ -1406,6 +1406,32 @@ files and 24 links and passed the session qualification unit tests.
 Both trials left zero containers. These separate local trials leave
 signed fleet execution and a live Develop run open.
 
+**2026-12-29, saved workspace reads.** At `9068584e6`, the same local
+issue fixture exposed [exact reads](../../../crates/crab-server/docs/repository-apis.md#check-what-pi-read)
+to the author in **Tool activity**. [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
+checked both excerpts before reload. After reload it matched the first
+to the original Git bytes and the last to the edited version. Every
+event page fit 32 KiB. Neither the private snapshot nor the unread
+control line appeared in those pages. Only the three accepted paths
+appeared in the saved batch. The undo trial kept the earlier read and
+showed zero changes after the files were restored.
+
+At 390 CSS pixels, the [browser test](../../../packages/ui/tests/browser/agents.e2e.ts)
+opened the escaped text by keyboard without a request. It preserved the
+byte order mark and CRLF, distinguished an empty file from an absent
+one and cleared the text on revocation. The new read receipt changes
+the execution profile digest. Drain and reapprove as for larger files.
+
+The issue trial used 2,194 requests and 1,573,665 response bytes in
+the suite, compared with 2,187 and 1,572,023 before the change. The
+4,096-request and 16 MiB limits still apply. Neither trial used COPY
+or multipart uploads. LIST and DELETE are counted together.
+
+| Suite fixture | Requests | Full GET | Range | HEAD | PUT | LIST + DELETE | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Issue | 2,194 | 1,437 | 198 | 306 | 149 | 104 | 1,573,665 |
+| Undo | 988 | 723 | 52 | 178 | 6 | 29 | 407,363 |
+
 **2026-12-29, undoing edits.** At `8349cc927`, [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
 checked the approval box on a two-file proposal, then sent a follow-up
 to undo both edits. A whole-file write with identical bytes returned
