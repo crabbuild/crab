@@ -72,9 +72,10 @@ qualify the agent separately, even on a host that passed Actions tests.
 
 ### Pinned Cellar and Pi contracts
 
-The [workspace](../../../Cargo.toml) and [server manifest](../../../crates/crab-server/Cargo.toml)
-pin `cellar-main` and `cellar-container` to `0.4.0`. Use these upstream examples
-from that tag as executable references.
+The [workspace](../../../Cargo.toml) pins `cellar-main` and `cellar-container`
+to the same Git revision. Check the [lockfile](../../../Cargo.lock) when
+preparing an offline image. The original qualification used these executable
+references from Cellar `0.4.0`.
 
 | Reference | Adopt | Change for Crab |
 | --- | --- | --- |
@@ -1406,6 +1407,43 @@ containers. The verifier checked the tree ID, blob bytes, link targets
 and modes. This trial bypassed signed enrollment and model calls. The
 full Rust and React build, runner host loss, concurrent CI and large
 private payloads remain release gates.
+
+**Offline builds, 2026-12-28.** The [build trial](../../../crates/crab-server/CELLAR.md#build-the-committed-ui-and-check-crab-server-offline)
+used disposable Linux ARM64 guests with Docker 29.1.3, runsc
+`release-20261228.0`, two CPUs, 4 GiB RAM, no swap, a 16 GiB overlay
+and no network. Node was 24.15.0 and Rust was 1.97.1. A local
+Cellar 0.4.0 test peer exported two trees. The table counts pack
+construction after push maintenance. Each used seven range GETs and
+zero other object requests.
+
+| Source | Files + symlinks | Pack bytes | Bytes read | Seconds |
+| --- | ---: | ---: | ---: | ---: |
+| `901494561` | 7,277 + 24 | 43,048,152 | 43,061,646 | 1.23 |
+| `d3d2130fe` | 7,283 + 24 | 43,088,781 | 43,102,246 | 1.47 |
+
+All four first UI builds verified 653 assets totaling 112,610,605 bytes.
+The guest ran the install, build and repeat or server checks in one
+480-second command. Image IDs below are local SHA-256 prefixes. CPU
+seconds are last samples from the build container's cgroup.
+
+| Image and source | Install | UI build | Next step | CPU seconds |
+| --- | ---: | ---: | --- | ---: |
+| UI only `75ed0f64fe06`, `901494561` | 16.6 s | 70.5 s | Repeat passed in 175.9 s | 389 |
+| Cold Rust `07d90fa53aab`, `901494561` | 19.9 s | 145.5 s | First server check timed out | 616 |
+| Full toolchain `bd2874aadfab`, `d3d2130fe` | 90.1 s | 216.7 s | Repeat timed out | 691 |
+| Prepared Rust `ded25d10c6ed`, `901494561` | 92.6 s | 211.1 s | First server check timed out | 622 |
+
+Peak memory approached 4 GiB. The prepared trial reached 54 processes
+and 2,040,086,528 bytes written. No trial containers remained. The host
+was under memory pressure. These timings do not isolate cache effects.
+The disposable builder needed swap to prepare the earlier dependency
+graph in 53 min 45 s. It removed all 28 local packages before exporting
+1.4 GiB of artifacts. A separate check with empty local targets reused
+all 868 dependency artifacts and rebuilt 22 local artifacts in 31.78 s.
+That check measured cache reuse only. The newer Cellar revision `2f1bf7fbc` resolved
+offline on the rebased tree. Its server build remains unverified.
+Keep the full build gate open. Repeat on a dedicated executor before
+approving an image for Crab development.
 
 1. Extend the hidden ref filter and its consumers. Add capture, confirmation,
    expiry and restore using the normal publication owner. Qualify ref hiding

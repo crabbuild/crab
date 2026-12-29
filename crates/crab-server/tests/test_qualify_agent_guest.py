@@ -86,6 +86,13 @@ echo "cargo:rustc-env=CRAB_UI_MANIFEST_SHA256=$MANIFEST" >"$output/output"
                     build_report("ui", status, output | change)
                 self.assertNotIn("private text", str(error.exception))
 
+    def test_failed_compiler_exit_survives_redaction(self):
+        output = dict(log="install 2.0 0\ncold 1.1 0\nassets 1 1\ncheck 1.2 101\nprivate text",
+                      timeout=False, truncated=False)
+        with self.assertRaisesRegex(SystemExit, "check 1.2 101") as error:
+            build_report("server", 1, output)
+        self.assertNotIn("private text", str(error.exception))
+
 
 class RegistryLayer(unittest.TestCase):
     def test_all_local_packages_are_stubbed_including_the_path_patch(self):

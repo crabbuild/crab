@@ -98,9 +98,12 @@ def build_report(target, status, output):
     stages = ("install", "cold", "assets", *repeat)
     verified = []
     for stage, line in zip(stages, lines):
-        fields = r"[1-9][0-9]* [1-9][0-9]*" if stage == "assets" else r"[0-9]+\.[0-9]+ 0"
+        fields = (r"[1-9][0-9]{0,9} [1-9][0-9]{0,10}" if stage == "assets"
+                  else r"[0-9]{1,3}\.[0-9]{1,3} -?[0-9]{1,3}")
         if not re.fullmatch(f"{stage} {fields}", line):
             break
+        if stage != "assets" and not line.endswith(" 0"):
+            raise SystemExit(f"build failed at {line}, completed steps {verified}")
         verified.append(line)
     if (status or output["timeout"] or output["truncated"]
             or len(verified) != len(stages) or len(lines) != len(stages)):
