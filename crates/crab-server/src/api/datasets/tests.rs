@@ -3600,9 +3600,9 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
     .await;
     let path = format!("{root}/queries");
     for sql in [
-        "SELECT key FROM data ORDER BY key LIMIT 257",
+        "SELECT key FROM data ORDER BY key LIMIT 100001",
         "SELECT key FROM data ORDER BY key LIMIT 3 OFFSET 1",
-        "SELECT key FROM data ORDER BY key",
+        "SELECT label FROM data ORDER BY key",
         "SELECT COUNT(*) FROM data GROUP BY label",
         "SELECT label, COUNT(*) FROM data GROUP BY label LIMIT 1",
     ] {
@@ -3869,4 +3869,21 @@ async fn spilled_result(sql: &str, count: usize) -> Vec<Value> {
     h.close().await;
     worker.await.unwrap().unwrap();
     rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-server binary first"]
+async fn spilled_query_orders_all_rows_and_limits_across_shards() {
+    for (suffix, n) in [("", 24_000), (" LIMIT 12345", 12_345)] {
+        let sql = format!(
+            "SELECT key, description FROM data ORDER BY description NULLS FIRST, key DESC{suffix}"
+        );
+        let rows = spilled_result(&sql, n).await;
+        for (i, row) in rows.into_iter().enumerate() {
+            assert_eq!(
+                row,
+                json!({"key":(11_999-i/2).to_string(),"description":null})
+            );
+        }
+    }
 }

@@ -2502,9 +2502,11 @@ Exceeding a budget fails the job without publishing partial results.
 Status fetches a preview of at most 256 rows or 64 KiB. Use Saved downloads
 for the full result when the preview has fewer rows than `result_rows`.
 For ordered rows, project only text and integer columns, include every
-ORDER BY key and set LIMIT from 1 to 256. Multiple keys and explicit null
+ORDER BY key and optionally set LIMIT from 1 to 100,000. Multiple keys and explicit null
 placement are supported. Include a unique final key for repeatable ties.
-Each partition and the merged result must fit 64 KiB.
+Ordered queries use the same spill and output budgets as grouped queries.
+Without LIMIT, exceeding 100,000 rows fails the job. With LIMIT, the merge
+stops after the requested rows, preserving duplicates.
 Joins, DISTINCT, AVG, OFFSET and sorting grouped results require the
 synchronous endpoint. The planner rejects expressions that cannot be
 merged exactly before a job is queued.

@@ -1,8 +1,6 @@
 //! A worker can pull only the next projected group of the pinned split.
 use super::*;
-use crate::cells::repository::dataset_sql::{
-    Batch, LANES, MAX_ROWS, Position, RESULT_BYTES, Row, Task, result_bytes,
-};
+use crate::cells::repository::dataset_sql::{Batch, LANES, Position, Row, Task};
 use crate::iceberg::scan_plan::{Operation, Reduction};
 use crate::iceberg::{
     CatalogError,
@@ -262,7 +260,7 @@ pub(in crate::api::datasets) async fn reductions(
     let plan = bind(&mut worker, sql, &root.schema, InputKind::Dataset).await?;
     if plan.reductions.is_empty() || plan.join {
         return Err(input(
-            "Background queries require COUNT or integer SUM, MIN or MAX, optionally grouped by one projected text or integer key, or projected text and integer columns with ORDER BY and LIMIT 1–256",
+            "Background queries require COUNT or integer SUM, MIN or MAX, optionally grouped by one projected text or integer key, or projected text and integer columns with ORDER BY and optional LIMIT 1–100000",
         ));
     }
     Ok(plan.reductions)
@@ -288,13 +286,9 @@ pub(in crate::api::datasets) async fn execute(
 pub(in crate::api::datasets) async fn partition(
     reader: &Reader<'_>,
     task: &Task,
-) -> Result<(Option<Position>, Option<Batch>), Problem> {
+) -> Result<(Option<Position>, Batch), Problem> {
     let (rows, next) = scan(reader, &task.plan.root, &task.plan.sql, true, Some(task)).await?;
     let ops = &task.plan.reductions;
-    let grouped = ops.iter().any(|(_, op)| *op == Reduction::Group);
-    if !grouped && rows.len() > MAX_ROWS {
-        return Ok((next, None));
-    }
     let decode = |row: &Value| -> Result<Row, Error> {
         ops.iter()
             .map(|(name, _)| match row.get(name) {
@@ -309,9 +303,6 @@ pub(in crate::api::datasets) async fn partition(
         .any(|(_, op)| matches!(op, Reduction::Group | Reduction::Order { .. }))
     {
         let rows = rows.iter().map(decode).collect::<Result<Vec<_>, _>>()?;
-        if !grouped && result_bytes(ops, &rows).map_err(app::Error::Cell)? > RESULT_BYTES {
-            return Ok((next, None));
-        }
         Batch::Multiple { rows }
     } else {
         let [row] = rows.as_slice() else {
@@ -319,7 +310,7 @@ pub(in crate::api::datasets) async fn partition(
         };
         Batch::Scalar(decode(row)?)
     };
-    Ok((next, Some(batch)))
+    Ok((next, batch))
 }
 
 async fn scan(
@@ -379,10 +370,16 @@ async fn scan(
     // Large-cardinality projections can produce a row per input. Cut
     // checkpoints between whole groups without changing scalar scan costs.
     let buffered = task.is_some_and(|t| {
-        t.plan
-            .reductions
-            .iter()
-            .any(|(_, op)| *op == Reduction::Group)
+        t.plan.reductions.iter().any(|(_, op)| {
+            matches!(
+                op,
+                Reduction::Group
+                    | Reduction::Order {
+                        limit: None | Some(257..),
+                        ..
+                    }
+            )
+        })
     });
     let slice = tokio::time::Instant::now();
     let mut renew = tokio::time::Instant::now() + Duration::from_secs(10);

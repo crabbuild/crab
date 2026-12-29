@@ -81,10 +81,12 @@ pub(super) fn grouped_key(plan: &LogicalPlan) -> Option<usize> {
 // whose final values merge exactly, with no dependence on partition order.
 pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_plan::Reduction)>> {
     use super::scan_plan::Reduction;
-    if let Some((limit, keys)) = super::top_n::order(plan) {
+    let ordered = super::top_n::bounded(plan, 100_000)
+        .map(|(limit, keys)| (Some(limit), keys))
+        .or_else(|| super::top_n::keys(plan).map(|keys| (None, keys)));
+    if let Some((limit, keys)) = ordered {
         let schema = plan.schema();
-        if limit > 256
-            || schema.fields().len() > 32
+        if schema.fields().len() > 32
             || schema
                 .fields()
                 .iter()

@@ -11,12 +11,19 @@ use datafusion::{
 use std::io::Cursor;
 
 pub(super) fn order(plan: &LogicalPlan) -> Option<(usize, Vec<SortExpr>)> {
+    bounded(plan, 1000)
+}
+
+pub(super) fn bounded(plan: &LogicalPlan, max: usize) -> Option<(usize, Vec<SortExpr>)> {
     let LogicalPlan::Limit(limit) = plan else {
         return None;
     };
-    let FetchType::Literal(Some(n @ 1..=1000)) = limit.get_fetch_type().ok()? else {
+    let FetchType::Literal(Some(n)) = limit.get_fetch_type().ok()? else {
         return None;
     };
+    if !(1..=max).contains(&n) {
+        return None;
+    }
     let SkipType::Literal(0) = limit.get_skip_type().ok()? else {
         return None;
     };

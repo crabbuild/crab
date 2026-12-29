@@ -193,7 +193,23 @@ pub(crate) fn result_bytes(ops: &[(String, Reduction)], rows: &[Row]) -> Result<
     Ok(serde_json::to_vec(rows)?.len() + rows.len() * serde_json::to_vec(&names)?.len())
 }
 
-fn compare(ops: &[(String, Reduction)], left: &Row, right: &Row) -> std::cmp::Ordering {
+pub(crate) fn validate(ops: &[(String, Reduction)], incoming: &[Row]) -> Result<()> {
+    if incoming.iter().any(|row| row.len() != ops.len()) {
+        return Err(Error::Invalid("Invalid SQL row"));
+    }
+    for (i, (_, op)) in ops.iter().enumerate() {
+        if matches!(op, Reduction::Order { integer: true, .. })
+            && incoming
+                .iter()
+                .any(|row| row[i].as_ref().is_some_and(|n| n.parse::<i64>().is_err()))
+        {
+            return Err(Error::Invalid("Invalid integer order key"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn compare(ops: &[(String, Reduction)], left: &Row, right: &Row) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     for ((_, op), (a, b)) in ops.iter().zip(left.iter().zip(right)) {
         let Reduction::Order {
@@ -227,24 +243,15 @@ fn compare(ops: &[(String, Reduction)], left: &Row, right: &Row) -> std::cmp::Or
 }
 
 fn merge(ops: &[(String, Reduction)], rows: &mut Vec<Row>, incoming: Vec<Row>) -> Result<()> {
-    if incoming.iter().any(|row| row.len() != ops.len()) {
-        return Err(Error::Invalid("Invalid SQL row"));
-    }
+    validate(ops, &incoming)?;
     if let Some((_, Reduction::Order { limit, .. })) = ops.first() {
         // Every omitted row already has at least N predecessors in its
         // slice. Only the N best candidates survive each checkpoint.
-        for (i, (_, op)) in ops.iter().enumerate() {
-            if matches!(op, Reduction::Order { integer: true, .. })
-                && incoming
-                    .iter()
-                    .any(|row| row[i].as_ref().is_some_and(|n| n.parse::<i64>().is_err()))
-            {
-                return Err(Error::Invalid("Invalid integer order key"));
-            }
-        }
         rows.extend(incoming);
         rows.sort_by(|left, right| compare(ops, left, right));
-        rows.truncate(*limit);
+        if let Some(n) = limit {
+            rows.truncate(*n);
+        }
         return Ok(());
     }
     let key = ops
@@ -438,10 +445,6 @@ impl Job {
             (Batch::Multiple { rows }, Batch::Multiple { rows: incoming }) => {
                 merge(ops, rows, incoming)?;
                 if rows.len() > MAX_ROWS || result_bytes(ops, rows)? > RESULT_BYTES {
-                    if !ops.iter().any(|(_, op)| *op == Reduction::Group) {
-                        self.error = Some(LIMIT_MESSAGE.into());
-                        return Ok(Outcome::Accepted);
-                    }
                     // Reject the transaction, retaining both the original
                     // accumulator and lease until the run is durable.
                     return Ok(Outcome::Spill);
