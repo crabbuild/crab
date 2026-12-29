@@ -1605,6 +1605,24 @@ offline on the rebased tree. Its Linux guest build remains unverified.
 Keep the full build gate open. Repeat on a dedicated executor before
 approving an image for Crab development.
 
+**Signed build trial, 2026-12-29.** The [signed scenario](../../../crates/crab-server/CELLAR.md#exercise-the-signed-command-path)
+uses a loopback model and the same reviewed tree as the [direct build](../../../crates/crab-server/CELLAR.md#verify-the-linked-server).
+It requires one guest to verify the Git tree, build the UI, link Crab Server
+offline and check the checkout commit and embedded UI digest through
+`cells runtime`. Only a complete command receipt with an exit of zero
+passes. Run on a disposable Linux executor. The signed build is unverified.
+
+On macOS ARM64 at `00ea838e8`, the [missing executor trial](../../../crates/crab-server/src/api/agents/tests.rs)
+pushed a parentless Crab commit through native Git receive. Pi requested
+the tree-bound build and received `command_interrupted` without an exit
+code. Main stayed at the submitted commit and no Agent branch appeared.
+The trial took 12.22 seconds with Node 24.15.0 and a local test peer.
+A separate export matched the same tree and built a 43,161,481-byte pack
+in 1.03 seconds after push maintenance. It read 43,174,968 bytes across
+seven range GETs with zero HEAD, LIST, PUT or DELETE requests. The pack
+was removed after verification. These counts exclude receive, session
+traffic, signed delivery and guest execution.
+
 1. Extend the hidden ref filter and its consumers. Add capture, confirmation,
    expiry and restore using the normal publication owner. Qualify ref hiding
    and retention before permitting a guest checkout. Exercise reported branch
