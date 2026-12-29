@@ -148,6 +148,67 @@ fn branches_at_old_commits_share_one_question() {
     assert_eq!(source.asked.len(), 1, "{:?}", source.asked);
 }
 
+/// A source whose caller looks for a directory that no commit has.
+struct Inspecting(Source, SubtreeObserver);
+
+impl GraphSource for Inspecting {
+    fn trusted_kinds(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<Kind>>, SourceError> {
+        self.0.trusted_kinds(oids)
+    }
+
+    fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
+        self.0.read(oid)
+    }
+
+    fn read_proven_together(
+        &mut self,
+        oids: &[ObjectId],
+    ) -> std::result::Result<Vec<Option<BaseObject>>, SourceError> {
+        self.0.read_proven_together(oids)
+    }
+
+    fn subtree(&mut self) -> Option<&mut SubtreeObserver> {
+        Some(&mut self.1)
+    }
+}
+
+#[test]
+fn the_commits_and_trees_of_branches_at_old_commits_are_read_together() {
+    let mut objects = Objects::default();
+    let mut updates = Vec::new();
+    for number in 0..20 {
+        let name = number.to_string();
+        let blob = objects.blob(&name);
+        let files = objects.tree(&[(FILE, "file", blob)]);
+        let commit = objects.commit(files, &[], &name);
+        updates.push(update(&format!("refs/heads/{name}"), None, Some(commit)));
+    }
+    let observer = SubtreeObserver {
+        root: b"reserved",
+        max_file_bytes: 1,
+        visit_directory: |_| Ok(()),
+        visit: Box::new(|_, _, _| Ok(())),
+    };
+    let mut source = Inspecting(objects.committed(), observer);
+    let refs = BTreeMap::new();
+    let (nothing, limits) = (incoming(&[]), graph_limits());
+    validate(
+        &nothing,
+        &refs,
+        &updates,
+        policy,
+        &mut source,
+        limits,
+        || false,
+    )
+    .unwrap();
+    // First all commits, then all of their trees.
+    assert_eq!(source.0.together, [16, 4, 16, 4]);
+}
+
 #[test]
 fn missing_objects_are_found_whatever_another_commit_compares_them_with() {
     let missing = ObjectId::from([7; 20]);

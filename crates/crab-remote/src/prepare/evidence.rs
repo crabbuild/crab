@@ -12,7 +12,9 @@ use crab_git::receive_plan::{
 use crab_metadata::{capsule_protocol::Closure, git_visibility::GitVisibilityEdit};
 use gix_hash::ObjectId;
 
-use super::{Error, QUESTION, Result, Source, SourceResult, raw, raw_oid};
+use super::{
+    BranchHistory, Error, QUESTION, Result, Source, SourceResult, history::Line, raw, raw_oid,
+};
 
 /// Commits that a search for recorded tips beneath a push may pass. What it misses
 /// is walked, and that walk needs the same commits first.
@@ -30,7 +32,7 @@ const ASKED_REFS: usize = 16;
 /// Closures that one walk ends at. Each adds a question to every level of it.
 const MAX_PRIORS: usize = 16;
 
-/// Changes to a ref's own closure that spare it a closure borrowed from another ref.
+/// Changes to a known closure that make a search for a nearer one no use.
 const FEW_CHANGES: usize = 4 * 1024;
 
 /// Work to compare two closures. Beyond that, evidence lists everything instead.
@@ -139,14 +141,40 @@ impl Source<'_> {
         Ok(found)
     }
 
+    /// Know all that the newest commit of `history` reaches, which this push brings.
+    pub(super) fn fill(&mut self, history: Arc<BranchHistory>, closure: &[ObjectId]) -> Result<()> {
+        let proof = Arc::make_mut(&mut self.proof);
+        proof.plan(
+            history.commit(history.end()),
+            None,
+            raw(closure)?,
+            Vec::new(),
+        )?;
+        self.line = Some(Line::new(history, true));
+        Ok(())
+    }
+
+    /// Where `commit` lies on the known line.
+    fn place(&self, commit: &ObjectId) -> Option<usize> {
+        self.line.as_ref()?.history.place(commit)
+    }
+
+    /// Whether `commit` lies on a line that this push itself brings.
+    fn is_brought(&self, commit: &ObjectId) -> bool {
+        let is_new = self.line.as_ref().is_some_and(|line| line.is_new);
+        is_new && self.place(commit).is_some()
+    }
+
     /// List the new tips so that each one can build on those before it.
     ///
-    /// A ref changes little of what it had, so refs that had a tip come first. The
-    /// others follow from the oldest commit to the newest. Any order is correct.
+    /// A ref changes little of what it had, so refs that had a tip come first. Then
+    /// follow those on the known line, and the others from the oldest commit to the
+    /// newest. Any order is correct.
     pub(super) fn in_order<'u, R: Received>(
         &mut self,
         received: &mut ReceivedGraph<'_, R>,
         updates: &'u [RefUpdate],
+        borrow_closures: bool,
         limits: GraphLimits,
     ) -> Result<Vec<Tip<'u>>> {
         let tips = updates.iter().filter_map(|update| {
@@ -157,25 +185,42 @@ impl Source<'_> {
                 peeled: None,
             })
         });
-        let mut tips = tips.collect::<Vec<_>>();
+        let tips = tips.collect::<Vec<_>>();
+        if tips.len() < 2 {
+            return Ok(tips);
+        }
         if tips.len() >= MANY_LINES {
             self.read_history(received, &tips, limits)?;
         }
-        if tips.len() > 1 {
-            let cancel = self.reads.cancel;
-            for tip in &mut tips {
-                if self.recorded(&tip.new).is_none() {
-                    let peeled = received.peel(tip.new, self, limits, || cancel.is_cancelled())?;
-                    tip.peeled = Some(peeled);
-                }
+        // The newest one on the line is described by a ref that lies near it, and each
+        // older one by the one before. Without such a ref, the first one has to list
+        // its whole history. So begin with the shortest, and list the rest only once.
+        let has_lender = borrow_closures && self.line.as_ref().is_some_and(|line| !line.is_new);
+        let cancel = self.reads.cancel;
+        let cancelled = || cancel.is_cancelled();
+        let mut ordered = Vec::with_capacity(tips.len());
+        for mut tip in tips {
+            let mut commit = Some(tip.new);
+            if self.recorded(&tip.new).is_none() {
+                let peeled = received.peel(tip.new, self, limits, cancelled)?;
+                commit = peeled.commit;
+                tip.peeled = Some(peeled);
             }
-            tips.sort_by_key(|tip| {
-                let is_new = tip.update.old.and(self.known(&tip.update.name)).is_none();
-                let commit = tip.peeled.as_ref().and_then(|peeled| peeled.commit);
-                (is_new, commit.map(|(_, written)| written))
+            let place = commit.and_then(|commit| self.place(&commit));
+            let along = place.map(|place| match has_lender {
+                true => usize::MAX - place,
+                false => place,
             });
+            let unknown = commit.filter(|_| place.is_none() && tip.peeled.is_some());
+            let written = match unknown {
+                Some(commit) => Some(received.written(commit, self, limits, cancelled)?),
+                None => None,
+            };
+            let is_new = tip.update.old.and(self.known(&tip.update.name)).is_none();
+            ordered.push(((is_new, place.is_none(), along, written), tip));
         }
-        Ok(tips)
+        ordered.sort_by_key(|(key, _)| *key);
+        Ok(ordered.into_iter().map(|(_, tip)| tip).collect())
     }
 
     /// Read the commits between many new tips at once.
@@ -188,15 +233,16 @@ impl Source<'_> {
         tips: &[Tip<'_>],
         limits: GraphLimits,
     ) -> Result<()> {
-        self.operation.read_packs_ahead();
         let cancel = self.reads.cancel;
         let cancelled = || cancel.is_cancelled();
         let new = tips.iter().map(|tip| tip.new);
-        let mut open = received.frontier(new, |_| false, limits.max_graph_steps, cancelled)?;
+        let is_brought = |oid: &ObjectId| self.is_brought(oid);
+        let mut open = received.frontier(new, is_brought, limits.max_graph_steps, cancelled)?;
         let mut passed = BTreeSet::<ObjectId>::new();
         // The default branch once pointed at many commits that branches start from.
         let mut may_recall = true;
         loop {
+            self.learn_on_line(received, &open, limits)?;
             self.learn_tagged(received, &open, limits)?;
             open.retain(|oid| !passed.contains(oid) && self.recorded(oid).is_none());
             if open.len() < MANY_LINES || passed.len() > PASSED_COMMITS {
@@ -205,6 +251,9 @@ impl Source<'_> {
             if std::mem::take(&mut may_recall) && self.recall(&tips[0].update.name, &open)? {
                 continue;
             }
+            if passed.is_empty() {
+                self.operation.read_packs_ahead();
+            }
             passed.extend(&open);
             open = received.earlier_history(open, self, limits, cancelled)?;
         }
@@ -212,19 +261,25 @@ impl Source<'_> {
 
     /// Let the tips that follow build on this one.
     pub(super) fn remember(&mut self, tip: &Tip<'_>, described: &Description) -> Result<()> {
-        let base = described.base.map(|known| known.closure);
-        let gained = raw(&described.changes.gained)?;
-        let lost = raw(&described.changes.lost)?;
-        let proof = Arc::make_mut(&mut self.proof);
-        let known = Known {
-            tip: tip.new,
-            closure: proof.plan(raw_oid(&tip.new)?, base, gained, lost)?,
+        let known = match self.recorded(&tip.new) {
+            Some(known) => known,
+            None => {
+                let base = described.base.map(|known| known.closure);
+                let gained = raw(&described.changes.gained)?;
+                let lost = raw(&described.changes.lost)?;
+                let proof = Arc::make_mut(&mut self.proof);
+                let closure = proof.plan(raw_oid(&tip.new)?, base, gained, lost)?;
+                Known {
+                    tip: tip.new,
+                    closure,
+                }
+            }
         };
         self.pushed.insert(tip.new, known);
         // The next tag descends from the commit of this one, not from this tag. Yet
         // evidence can name only the tag, because no ref points at the commit.
         if let Some(peeled) = &tip.peeled
-            && let Some((commit, _)) = peeled.commit
+            && let Some(commit) = peeled.commit
             && !self.pushed.contains_key(&commit)
         {
             self.plan_beneath(known, peeled)?;
@@ -235,7 +290,9 @@ impl Source<'_> {
 
     /// Know the closure of the commit beneath a tag: what the tag reaches, less all tags.
     fn plan_beneath(&mut self, tag: Known, peeled: &Peeled) -> Result<()> {
-        if let Some((commit, _)) = peeled.commit {
+        if let Some(commit) = peeled.commit
+            && self.recorded(&commit).is_none()
+        {
             let mut tags = raw(&peeled.tags)?;
             tags.sort_unstable();
             let proof = Arc::make_mut(&mut self.proof);
@@ -259,8 +316,8 @@ impl Source<'_> {
     ) -> Result<Vec<Known>> {
         let cancel = self.reads.cancel;
         let cancelled = || cancel.is_cancelled();
-        let is_pushed = |oid: &ObjectId| self.pushed.contains_key(oid);
-        let mut open = received.frontier([new], is_pushed, limits.max_graph_steps, cancelled)?;
+        let is_known = |oid: &ObjectId| self.pushed.contains_key(oid) || self.is_brought(oid);
+        let mut open = received.frontier([new], is_known, limits.max_graph_steps, cancelled)?;
         let mut found = Vec::from_iter(kept);
         self.drop_reached(&found, &mut open)?;
         if open.is_empty() {
@@ -269,6 +326,7 @@ impl Source<'_> {
         let mut passed = BTreeSet::new();
         let mut may_recall = true;
         loop {
+            self.learn_on_line(received, &open, limits)?;
             self.learn_tagged(received, &open, limits)?;
             found.extend(self.known_among(&open));
             self.drop_reached(&found, &mut open)?;
@@ -289,6 +347,92 @@ impl Source<'_> {
         self.farthest(found)
     }
 
+    /// Learn what the commits among `oids` reach that lie on the known line.
+    ///
+    /// Each closure is the nearest known one with what the commits between them added.
+    /// So this learns nothing if no closure on the line is known.
+    fn learn_on_line<R: Received>(
+        &mut self,
+        received: &mut ReceivedGraph<'_, R>,
+        oids: &BTreeSet<ObjectId>,
+        limits: GraphLimits,
+    ) -> Result<()> {
+        if oids.iter().all(|oid| self.recorded(oid).is_some()) {
+            return Ok(());
+        }
+        let Some(line) = &mut self.line else {
+            return Ok(());
+        };
+        let history = Arc::clone(&line.history);
+        let places = oids.iter().filter_map(|oid| history.place(oid));
+        let mut places = places.collect::<BTreeSet<_>>();
+        let Some(latest) = places.last().copied() else {
+            return Ok(());
+        };
+        let end = history.end();
+        if line.tagged.is_none() {
+            let refs = self.base.iter();
+            let refs = refs
+                .filter_map(|(name, tip)| Some((history.place(tip)?, self.proof.closure(name)?)));
+            line.known.extend(refs);
+            let newest = self.proof.closure_of(&history.commit(end));
+            line.known.extend(newest.map(|closure| (end, closure)));
+            let tags = self.refs.entries.iter();
+            let tags = tags.filter_map(|tag| history.place(&tag.peeled?));
+            line.tagged = Some(tags.collect());
+        }
+        if places.len() < MANY_LINES {
+            let tagged = places.iter().filter_map(|place| line.nearer_tag(*place));
+            let tagged = tagged.collect::<BTreeSet<_>>();
+            let commits = tagged.iter().map(|place| history.commit(*place));
+            let commits = commits.map(ObjectId::Sha1).collect();
+            self.learn_tagged(received, &commits, limits)?;
+            places.extend(tagged);
+        }
+        let Some(line) = &mut self.line else {
+            return Ok(());
+        };
+        let recorded = places.iter().filter_map(|place| {
+            let closure = self.proof.closure_of(&history.commit(*place))?;
+            Some((*place, closure))
+        });
+        line.known.extend(recorded);
+        let is_far = |other: usize| history.distance(latest, other) > FEW_CHANGES;
+        if line.known.range(latest..).next().is_none()
+            && line.nearest(latest).is_none_or(|(other, _)| is_far(other))
+        {
+            // The branch has moved on from its newest commit here. Tips that a
+            // checkpoint recorded can lead back to it.
+            loop {
+                let proof = Arc::make_mut(&mut self.proof);
+                if !self.reads.wait(proof.recall(history.branch()))? {
+                    break;
+                }
+                if let Some(closure) = proof.closure_of(&history.commit(end)) {
+                    line.known.insert(end, closure);
+                    break;
+                }
+            }
+        }
+        // The newest first, so that each one can build on the one before it.
+        for place in places.into_iter().rev() {
+            let Some((other, closure)) = line.nearest(place) else {
+                return Ok(());
+            };
+            if other == place {
+                continue;
+            }
+            let (mut added, mut removed) = (history.between(place, other), Vec::new());
+            if place < other {
+                std::mem::swap(&mut added, &mut removed);
+            }
+            let proof = Arc::make_mut(&mut self.proof);
+            let closure = proof.plan(history.commit(place), Some(closure), added, removed)?;
+            line.known.insert(place, closure);
+        }
+        Ok(())
+    }
+
     /// Learn what the commits among `oids` reach that annotated tags name. Branches
     /// often start at a release, and no ref points at the commit of an annotated tag.
     fn learn_tagged<R: Received>(
@@ -301,13 +445,13 @@ impl Source<'_> {
             if self.recorded(oid).is_some() {
                 continue;
             }
-            let Some(tag) = self.tag_of(oid) else {
+            let Some(tag) = self.tag_of(oid).and_then(|name| self.known(name)) else {
                 continue;
             };
             let cancel = self.reads.cancel;
             let peeled = received.peel(tag.tip, self, limits, || cancel.is_cancelled())?;
             // Only the tag itself proves which commit it names.
-            if peeled.commit.is_some_and(|(commit, _)| commit == *oid) {
+            if peeled.commit == Some(*oid) {
                 self.plan_beneath(tag, &peeled)?;
             }
         }
@@ -315,13 +459,13 @@ impl Source<'_> {
     }
 
     /// An annotated tag that names `oid`, as the refs tell it.
-    fn tag_of(&self, oid: &ObjectId) -> Option<Known> {
+    fn tag_of(&self, oid: &ObjectId) -> Option<&str> {
         let tagged = self.tagged.get_or_init(|| {
             let refs = self.refs.entries.iter();
             let tags = refs.filter_map(|tag| Some((tag.peeled?, tag.name.as_str())));
             tags.collect()
         });
-        self.known(tagged.get(oid)?)
+        tagged.get(oid).copied()
     }
 
     /// Any tip with a known closure, also of a ref that moved on.
@@ -336,14 +480,6 @@ impl Source<'_> {
 
     /// Learn older tips of a ref that reaches some of `oids`, if there are more.
     fn recall(&mut self, name: &str, oids: &BTreeSet<ObjectId>) -> Result<bool> {
-        // Those of the first push need no read until a checkpoint has them.
-        if let Some(history) = &self.history
-            && let Some(start) = history.start(&self.proof)
-        {
-            history.learn(Arc::make_mut(&mut self.proof), start)?;
-            self.history = None;
-            return Ok(true);
-        }
         if self.missed_recalls == MISSED_RECALLS {
             return Ok(false);
         }
@@ -423,6 +559,10 @@ impl Source<'_> {
             limits,
         )?;
         if !is_small(&bases) {
+            let neighbour = self.neighbour(name, borrow_closures);
+            self.compare(received, &mut bases, neighbour, &added, limits)?;
+        }
+        if !is_small(&bases) {
             let sibling = self.sibling().map(|sibling| (sibling, None));
             self.compare(received, &mut bases, sibling, &added, limits)?;
         }
@@ -434,41 +574,39 @@ impl Source<'_> {
         let best = bases
             .into_iter()
             .min_by_key(|(_, changes, _)| changes.len());
-        let Some((base, changes, lender)) = best else {
+        let (edit, lender, mut closure) = match best {
             // Another ref can disappear before this evidence is read, so nothing
             // here may depend on it.
-            let objects = self.everything(&added, limits.max_graph_steps)?;
-            let edit = tip.replacement(&objects);
-            // Later tips of this push still find out how near this one is to them.
-            let closure = match self.priors[..] {
-                [prior] => Description {
-                    base: Some(prior),
-                    ..Description::all(added)
-                },
-                _ => Description::all(objects),
+            None => {
+                let objects = self.everything(&added, limits.max_graph_steps)?;
+                (tip.replacement(&objects), None, Description::all(objects))
+            }
+            Some((base, changes, lender)) => {
+                let edit = GitVisibilityEdit {
+                    borrows: tip.update.old != Some(base.tip),
+                    ..GitVisibilityEdit::from_delta_objects(
+                        Some(base.tip.to_string()),
+                        tip.new.to_string(),
+                        hex(&changes.gained),
+                        hex(&changes.lost),
+                    )
+                };
+                let base = Some(base);
+                (edit, lender, Description { base, changes })
+            }
+        };
+        // Whatever the evidence builds on, later tips of this push see how near this one
+        // is to them if it stays next to its prior.
+        if let [prior] = self.priors[..] {
+            closure = Description {
+                base: Some(prior),
+                ..Description::all(added)
             };
-            return Ok(Described {
-                edit,
-                lender: None,
-                closure,
-            });
-        };
-        let edit = GitVisibilityEdit {
-            borrows: tip.update.old != Some(base.tip),
-            ..GitVisibilityEdit::from_delta_objects(
-                Some(base.tip.to_string()),
-                tip.new.to_string(),
-                hex(&changes.gained),
-                hex(&changes.lost),
-            )
-        };
+        }
         Ok(Described {
             edit,
             lender,
-            closure: Description {
-                base: Some(base),
-                changes,
-            },
+            closure,
         })
     }
 
@@ -488,6 +626,26 @@ impl Source<'_> {
             bases.push((known, changes, lender));
         }
         Ok(())
+    }
+
+    /// The nearest tip on the known line that evidence for `borrower` can name.
+    fn neighbour(&self, borrower: &str, borrow_closures: bool) -> Option<(Known, Option<String>)> {
+        let [prior] = self.priors[..] else {
+            return None;
+        };
+        let line = self.line.as_ref()?;
+        let around = line.around(line.history.place(&prior.tip)?);
+        around.into_iter().find_map(|(place, _)| {
+            let commit = ObjectId::Sha1(line.history.commit(place));
+            if let Some(known) = self.pushed.get(&commit) {
+                return Some((*known, None));
+            }
+            let name = self.tips.get(&commit).copied();
+            let name = name.or_else(|| self.tag_of(&commit))?;
+            let may_lend = borrow_closures && name != borrower;
+            let known = self.known(name).filter(|_| may_lend)?;
+            Some((known, Some(name.to_owned())))
+        })
     }
 
     /// The new tip of another ref in this push that is near to what the priors reach.
@@ -534,6 +692,8 @@ impl Source<'_> {
         let is_kept = priors.iter().any(|prior| prior.tip == base.tip);
         let mut gained = added.to_vec();
         if !is_kept || priors.len() > 1 {
+            let mut held = self.in_closure(base, added)?.into_iter();
+            gained.retain(|_| held.next() == Some(false));
             for prior in priors.iter().filter(|prior| prior.tip != base.tip) {
                 let Some(objects) = self.beyond(received, *prior, &[base], limits)? else {
                     return Ok(None);
@@ -542,8 +702,6 @@ impl Source<'_> {
             }
             gained.sort_unstable();
             gained.dedup();
-            let mut held = self.in_closure(base, &gained)?.into_iter();
-            gained.retain(|_| held.next() == Some(false));
         }
         let mut lost = Vec::new();
         if !is_kept {
@@ -564,6 +722,19 @@ impl Source<'_> {
         others: &[Known],
         limits: GraphLimits,
     ) -> Result<Option<Vec<ObjectId>>> {
+        if let [other] = others
+            && let Some(line) = &self.line
+            && let Some(place) = line.history.place(&known.tip)
+            && let Some(from) = line.history.place(&other.tip)
+        {
+            if place <= from {
+                return Ok(Some(Vec::new()));
+            }
+            // The line lists exactly what each commit added, so no closure has to be asked.
+            let is_near = line.history.distance(from, place) as u64 <= COMPARED_OBJECTS;
+            let objects = is_near.then(|| line.history.between(from, place));
+            return Ok(objects.map(|objects| objects.into_iter().map(ObjectId::Sha1).collect()));
+        }
         let mut recorded = None;
         for other in others {
             let proof = &self.proof;
@@ -572,6 +743,16 @@ impl Source<'_> {
             if recorded.is_some() {
                 break;
             }
+        }
+        if let [other] = others
+            && recorded.is_none()
+            && self
+                .proof
+                .nearest(known.closure, &[other.closure])
+                .is_some()
+        {
+            // The recorded changes between them are more than a comparison may take.
+            return Ok(None);
         }
         if let Some(objects) = recorded {
             let mut objects = objects.into_iter().map(ObjectId::Sha1).collect::<Vec<_>>();
@@ -602,8 +783,11 @@ impl Source<'_> {
         added: &[ObjectId],
         maximum: usize,
     ) -> Result<Vec<ObjectId>> {
-        // Listing a closure reads the whole checkpoint, so later refs reuse it.
-        self.load_checkpoint()?;
+        let mut priors = self.priors.iter();
+        if priors.any(|prior| self.proof.origin(prior.closure).is_some()) {
+            // Listing such a closure reads the whole checkpoint, so later refs reuse it.
+            self.load_checkpoint()?;
+        }
         let mut objects = added.to_vec();
         for prior in &self.priors {
             let closure = self.reads.wait(self.proof.objects_in(prior.closure))?;
@@ -623,11 +807,6 @@ impl Source<'_> {
 impl VisibilitySource for Source<'_> {
     fn prior_tips(&self) -> Vec<ObjectId> {
         self.priors.iter().map(|prior| prior.tip).collect()
-    }
-
-    fn priors_hold_received(&self) -> bool {
-        let mut priors = self.priors.iter();
-        priors.any(|prior| self.pushed.contains_key(&prior.tip))
     }
 
     fn in_prior_closures(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<bool>> {

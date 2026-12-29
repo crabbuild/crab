@@ -37,11 +37,6 @@ impl VisibilitySource for Visibility {
         self.priors.clone()
     }
 
-    fn priors_hold_received(&self) -> bool {
-        let is_committed = |prior| self.source.objects.contains_key(prior);
-        !self.priors.iter().all(is_committed)
-    }
-
     fn in_prior_closures(
         &mut self,
         oids: &[ObjectId],
@@ -449,7 +444,29 @@ fn received_frontier_stops_at_committed_and_known_commits() {
 }
 
 #[test]
-fn a_tip_is_peeled_without_reading_the_files_that_a_tag_can_name() {
+fn a_line_counts_if_all_its_commits_were_received() {
+    let (_, old, root) = base();
+    let mut objects = Vec::new();
+    let mut receive = |parents: &[ObjectId], message| {
+        let body = commit(root, parents, message);
+        let oid = object_id(Kind::Commit, &body);
+        objects.push((Kind::Commit, body));
+        oid
+    };
+    let first = receive(&[], "first");
+    let second = receive(&[first], "second");
+    let merge = receive(&[second, old], "merge");
+    let side = receive(&[old], "side");
+    let incoming = incoming(&objects);
+    let graph = ReceivedGraph::new(&incoming);
+    let lines = graph.lines([second, merge, side, old, first], || false);
+    assert_eq!(lines.unwrap(), [2, 3, 0, 0, 1]);
+    let cancelled = graph.lines([merge], || true);
+    assert!(matches!(cancelled, Err(ReceivePlanError::Cancelled)));
+}
+
+#[test]
+fn a_tip_is_peeled_without_reading_what_its_tags_name() {
     let (mut source, old, root) = base();
     source.trusted = true;
     let inner = tag(old, Kind::Commit, "inner");
@@ -465,11 +482,12 @@ fn a_tip_is_peeled_without_reading_the_files_that_a_tag_can_name() {
         let peeled = peeled.unwrap();
         (peeled.tags, peeled.commit)
     };
-    let commit = Some((old, 1_700_000_000));
-    assert_eq!(peel(outer_oid), (vec![outer_oid, inner_oid], commit));
-    assert_eq!(peel(old), (Vec::new(), commit));
+    assert_eq!(peel(outer_oid), (vec![outer_oid, inner_oid], Some(old)));
+    assert_eq!(peel(old), (Vec::new(), Some(old)));
     assert_eq!(peel(files_oid), (vec![files_oid], None));
-    assert_eq!(source.reads, [old]);
+    assert!(source.reads.is_empty(), "{:?}", source.reads);
+    let written = graph.written(old, &mut source, graph_limits(), || false);
+    assert_eq!(written.unwrap(), 1_700_000_000);
 }
 
 #[test]
@@ -1009,74 +1027,34 @@ fn steps_of(incoming: &IncomingPack, tip: ObjectId, max_objects: usize) -> Vec<H
 }
 
 #[test]
-fn history_steps_tell_the_exact_closures_of_older_commits() {
+fn the_history_steps_up_to_a_commit_make_up_its_closure() {
     let (objects, branch) = long_branch(400);
     let incoming = incoming(&objects);
-    let closure = |oid| {
+    let mut listed = Vec::new();
+    let mut commits = Vec::new();
+    for HistoryStep { commit, added } in steps_of(&incoming, branch[399], usize::MAX) {
+        listed.extend(added);
         let mut source = Visibility::default();
-        match plan_visibility(&incoming, oid, &mut source, many_steps(), || false) {
-            Ok(RefVisibility::Replacement { objects }) => objects,
-            plan => panic!("{plan:?}"),
-        }
-    };
-    let steps = steps_of(&incoming, branch[399], usize::MAX);
-    assert_eq!(steps.len(), 12);
-    for HistoryStep { from, to, added } in steps {
-        let older = closure(from);
-        let count = older.len() + added.len();
-        let newer = sorted(older.into_iter().chain(added));
-        assert_eq!((count, newer), (closure(to).len(), closure(to)));
+        let closure = plan_visibility(&incoming, commit, &mut source, many_steps(), || false);
+        let objects = sorted(listed.iter().copied());
+        assert_eq!(closure.unwrap(), RefVisibility::Replacement { objects });
+        commits.push(commit);
     }
+    assert_eq!(commits, branch);
 }
 
 #[test]
-fn history_steps_connect_and_grow_with_the_distance_from_the_tip() {
-    let root = object_id(Kind::Tree, b"");
-    let mut objects = vec![(Kind::Tree, Vec::new())];
-    let mut branch = Vec::new();
-    for number in 0..3_000 {
-        let parents = branch.last().copied().into_iter().collect::<Vec<_>>();
-        let body = commit(root, &parents, &number.to_string());
-        branch.push(object_id(Kind::Commit, &body));
-        objects.push((Kind::Commit, body));
-    }
-    let steps = steps_of(&incoming(&objects), branch[2_999], usize::MAX);
-    let position = |oid| branch.iter().position(|commit| *commit == oid).unwrap();
-    let mut end = position(steps[0].from);
-    let mut lengths = Vec::new();
-    for step in &steps {
-        assert_eq!(position(step.from), end);
-        end = position(step.to);
-        lengths.push(step.added.len());
-    }
-    let ends = (lengths.first(), lengths.last(), lengths.iter().sum());
-    assert_eq!((end, ends), (2_999, (Some(&45), Some(&32), 2_959)));
-}
-
-#[test]
-fn history_steps_leave_out_the_oldest_beyond_a_number_of_objects() {
+fn the_first_history_step_takes_in_all_beyond_a_number_of_objects() {
     let (objects, branch) = long_branch(200);
     let incoming = incoming(&objects);
-    let all = steps_of(&incoming, branch[199], usize::MAX);
-    let listed = all.iter().map(|step| step.added.len()).sum::<usize>();
-    let fewer = steps_of(&incoming, branch[199], listed - 1);
-    assert_eq!(fewer, all[1..]);
-}
-
-#[test]
-fn the_last_history_step_ends_at_the_tag_that_names_the_tip() {
-    let (mut objects, branch) = long_branch(40);
-    let body = tag(branch[39], Kind::Commit, "v1");
-    let tagged = object_id(Kind::Tag, &body);
-    objects.push((Kind::Tag, body));
-    let steps = steps_of(&incoming(&objects), tagged, usize::MAX);
-    let ends = steps.iter().map(|step| (step.from, step.to));
-    assert_eq!(ends.collect::<Vec<_>>(), [(branch[7], tagged)]);
-    assert!(steps[0].added.contains(&tagged));
-}
-
-#[test]
-fn a_short_history_has_no_steps() {
-    let (objects, branch) = long_branch(32);
-    assert_eq!(steps_of(&incoming(&objects), branch[31], usize::MAX), []);
+    let mut all = steps_of(&incoming, branch[199], usize::MAX);
+    let later = all.split_off(150);
+    let listed = later.iter().map(|step| step.added.len()).sum::<usize>();
+    let first = HistoryStep {
+        commit: branch[149],
+        added: sorted(all.into_iter().flat_map(|step| step.added)),
+    };
+    let mut steps = steps_of(&incoming, branch[199], listed).into_iter();
+    assert_eq!(steps.next(), Some(first));
+    assert_eq!(steps.collect::<Vec<_>>(), later);
 }

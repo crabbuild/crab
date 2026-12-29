@@ -110,10 +110,10 @@ fn try_git(directory: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-/// Import marked commits into a new repository, and list them by mark.
+/// Import marked commits, and list them by mark. Its branches replace earlier ones.
 fn import(directory: &Path, stream: &[u8]) -> Vec<ObjectId> {
     git(directory, &["init", "--bare", "--quiet", "."], b"");
-    let args = ["fast-import", "--quiet", "--export-marks=marks"];
+    let args = ["fast-import", "--force", "--quiet", "--export-marks=marks"];
     git(directory, &args, stream);
     let marks = std::fs::read_to_string(directory.join("marks")).unwrap();
     let mut commits = marks
@@ -213,8 +213,10 @@ struct Session {
     /// Accepted pushes that the origin lacks.
     waiting: Vec<LoggedPublication>,
     installed: InstalledHeads,
-    /// Older tips from the first push, until a checkpoint has them.
+    /// What the commits of a long branch added. A new owner does not know it.
     history: Option<Arc<BranchHistory>>,
+    /// Whether a checkpoint recorded some of these commits.
+    is_recorded: bool,
     /// Whether evidence may build on another ref's current tip.
     borrows: bool,
     /// Refs whose evidence did.
@@ -238,6 +240,7 @@ impl Session {
             waiting: Vec::new(),
             installed: InstalledHeads::default(),
             history: None,
+            is_recorded: false,
             borrows: true,
             borrowed: 0,
             plans: 0,
@@ -313,8 +316,9 @@ impl Session {
 
     /// Fold what the origin has into a checkpoint, while later pushes still wait.
     async fn checkpoint_origin(&mut self) {
-        let history = self.history.take();
-        maintain(&self.layout, history.as_deref()).await;
+        let history = self.history.as_deref().filter(|_| !self.is_recorded);
+        maintain(&self.layout, history).await;
+        self.is_recorded = true;
         self.rebase().await;
     }
 
@@ -411,8 +415,9 @@ impl Session {
             committed,
             crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
         ));
-        if let Some(history) = history {
-            self.history = Some(Arc::new(history));
+        if history.is_some() {
+            self.history = history;
+            self.is_recorded = false;
         }
         let accepted = accepted.unwrap();
         let refs = accepted.accepted.refs.iter();
@@ -1098,6 +1103,7 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
                     assert_readable(&session, &developer, &crashed).await;
                 }
                 session.installed = InstalledHeads::default();
+                session.history = None;
                 session.install().await;
                 session.rebase().await;
                 assert_origin(&session, &step).await;
@@ -1226,8 +1232,8 @@ async fn a_push_reads_only_the_one_before_it() {
     session.runtime.shutdown().await;
 }
 
-/// Plan a fetch of the default branch's client. Returns the number of objects that
-/// it brings, with the storage reads and bytes that the plan took.
+/// Plan a clone, or a fetch of the default branch's client. Returns the number of
+/// objects that it brings, with the storage reads and bytes that the plan took.
 async fn plan_fetch(
     session: &Session,
     reads: &Reads,
@@ -1834,13 +1840,19 @@ async fn a_branch_from_an_old_release_lists_only_what_follows_it() {
         }
     });
     let everything = std::iter::once(main).chain(releases).collect::<Vec<_>>();
-    for (release, distance, borrows) in [(1, 0, true), (2, 5, true), (2, 0, false)] {
+    let releases = [(1, 0, true), (2, 5, true), (2, 0, false)];
+    // A new owner does not know what the commits of `main` added.
+    let owners = [true, false].into_iter();
+    for (has_history, (release, distance, borrows)) in
+        owners.flat_map(|has_history| releases.map(|release| (has_history, release)))
+    {
         let reads = Arc::new(Reads::default());
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
             .with_storage_observer(reads.clone());
         let mut session = Session::new(store).await;
         session.push(&directory, everything.clone()).await;
         session.checkpoint().await;
+        session.history = session.history.filter(|_| has_history);
         session.borrows = borrows;
         let fix = developer.commit(vec![commits[release * COMMITS + distance]]);
         let create = RefUpdate {
@@ -1888,7 +1900,7 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     };
     let main = create(MAIN, *commits.last().unwrap());
     session.push(&directory, vec![main]).await;
-    // An owner that ends before the next checkpoint loses the older tips.
+    // An owner that ends before the next checkpoint loses its history.
     session.history = None;
     session.checkpoint().await;
     // No release and no earlier push is near.
@@ -1909,72 +1921,115 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     session.runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn many_branches_at_old_commits_read_their_history_together() {
-    const COMMITS: usize = 1_200;
-    const BRANCHES: usize = 100;
-    let mut developer = Developer::new(7);
+/// Import a long branch into a repository that is not empty.
+async fn import_branch(
+    session: &mut Session,
+    developer: &mut Developer,
+    commits: usize,
+) -> Vec<ObjectId> {
     let directory = developer.directory.path().to_owned();
-    let (_, commits) = history(&directory, 1_000, 1, COMMITS);
-    let reads = Arc::new(Reads::default());
-    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
-        .with_storage_observer(reads.clone());
-    let mut session = Session::new(store).await;
-    let create = |name: String, new| RefUpdate {
-        name,
+    let start = developer.commit(Vec::new());
+    let (_, commits) = history(&directory, 1_000, 1, commits);
+    for (name, new) in [
+        ("refs/heads/start", start),
+        (MAIN, commits[commits.len() - 1]),
+    ] {
+        session.push(&directory, vec![created(name, new)]).await;
+    }
+    commits
+}
+
+fn created(name: &str, new: ObjectId) -> RefUpdate {
+    RefUpdate {
+        name: name.to_owned(),
         old: None,
         new: Some(new),
-    };
-    let main = create(MAIN.to_owned(), *commits.last().unwrap());
-    session.push(&directory, vec![main]).await;
-    // An owner that ends before the next checkpoint loses the older tips.
-    session.history = None;
-    session.checkpoint().await;
-    let updates = commits
-        .iter()
-        .step_by(COMMITS / BRANCHES)
-        .enumerate()
-        .map(|(number, commit)| create(format!("refs/heads/old-{number}"), *commit));
-    reads.0.lock().unwrap().clear();
-    let started = Instant::now();
-    session.push(&directory, updates.collect()).await;
-    let elapsed = started.elapsed();
-    let read = std::mem::take(&mut *reads.0.lock().unwrap());
-    let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
-    let requests = read.len();
-    println!("{requests} requests, {bytes} bytes, {elapsed:?}");
-    assert!(requests <= 25, "{requests} requests");
-    session.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push() {
+async fn many_refs_at_old_commits_read_their_history_together() {
     const COMMITS: usize = 1_200;
-    for is_recorded in [false, true] {
+    const REFS: usize = 100;
+    // The owner that took the import knows what each commit added. A new one does not.
+    // Either one opens the new checkpoint, which takes about ten requests.
+    for (has_history, most) in [(true, 14), (false, 25)] {
         let mut developer = Developer::new(7);
         let directory = developer.directory.path().to_owned();
-        let (_, commits) = history(&directory, 1_000, 1, COMMITS);
         let reads = Arc::new(Reads::default());
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
             .with_storage_observer(reads.clone());
         let mut session = Session::new(store).await;
-        let create = |name: String, new| RefUpdate {
-            name,
-            old: None,
-            new: Some(new),
-        };
-        let tip = *commits.last().unwrap();
-        let main = create(MAIN.to_owned(), tip);
-        session.push(&directory, vec![main]).await;
+        let commits = import_branch(&mut session, &mut developer, COMMITS).await;
+        if !has_history {
+            session.history = None;
+        }
+        session.checkpoint().await;
+        let commits = commits.iter().step_by(COMMITS / REFS).enumerate();
+        let updates = commits.map(|(number, commit)| match number % 3 {
+            0 => annotate(&directory, &format!("v{number}"), "commit", *commit),
+            1 => created(&format!("refs/tags/light-{number}"), *commit),
+            _ => created(&format!("refs/heads/old-{number}"), *commit),
+        });
+        let updates = updates.collect::<Vec<_>>();
+        reads.0.lock().unwrap().clear();
+        let started = Instant::now();
+        session.push(&directory, updates).await;
+        let elapsed = started.elapsed();
+        let read = std::mem::take(&mut *reads.0.lock().unwrap());
+        let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        let requests = read.len();
+        let listed = listed_objects(session.waiting.last().unwrap());
+        println!("{listed} objects, {requests} requests, {bytes} bytes, {elapsed:?}");
+        assert!(requests <= most, "{requests} requests");
+        assert_view(&session, &developer, "old commits").await;
+        session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refs_at_old_commits_list_only_how_they_differ_from_their_branch() {
+    const COMMITS: usize = 1_200;
+    /// Whether a checkpoint records the branch, whether its owner still knows what each
+    /// commit added, and whether the branch moves on before.
+    const CASES: [(bool, bool, bool); 4] = [
+        (false, true, false),
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+    ];
+    for (is_recorded, has_history, moves_on) in CASES {
+        let mut developer = Developer::new(7);
+        let directory = developer.directory.path().to_owned();
+        let reads = Arc::new(Reads::default());
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(reads.clone());
+        let mut session = Session::new(store).await;
+        let commits = import_branch(&mut session, &mut developer, COMMITS).await;
+        let mut tip = commits[COMMITS - 1];
+        for _ in 0..if moves_on { 3 } else { 0 } {
+            let next = RefUpdate {
+                old: Some(tip),
+                ..created(MAIN, developer.commit(vec![tip]))
+            };
+            tip = next.new.unwrap();
+            session.push(&directory, vec![next]).await;
+        }
         if is_recorded {
             session.checkpoint().await;
         }
-        assert_eq!(session.history.is_none(), is_recorded);
+        assert!(session.history.is_some());
+        if !has_history {
+            session.history = None;
+        }
         let everything = developer.closure([&tip]);
+        // The first push after a checkpoint opens it, and follows the chain of deltas
+        // that hold the root tree which it changes.
+        let mut most = if is_recorded { 30 } else { 0 };
         for behind in [1, 40, 300, 1_100] {
             let start = commits[COMMITS - 1 - behind];
             let fix = developer.commit(vec![start]);
-            let branch = create(format!("refs/heads/fix-{behind}"), fix);
+            let branch = created(&format!("refs/heads/fix-{behind}"), fix);
             let tag = annotate(&directory, &format!("v{behind}"), "commit", start);
             for update in [branch, tag] {
                 let new = update.new.unwrap();
@@ -1985,13 +2040,44 @@ async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push
                 println!("{behind} commits behind: {listed} objects, {requests} requests");
                 let changed = &everything ^ &developer.closure([&new]);
                 assert!(listed <= changed.len(), "{listed} of {}", changed.len());
-                assert!(requests <= 30, "{requests} requests");
+                assert!(requests <= most, "{requests} requests");
+                most = if is_recorded { 8 } else { 0 };
             }
         }
         assert_view(&session, &developer, "old commits").await;
         session.checkpoint().await;
         assert_view(&session, &developer, "checkpoint").await;
         session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_keeps_the_history_of_the_default_branch_or_else_of_the_longest() {
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let mut session =
+        Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let long = |commits: usize| history(&directory, commits, 1, commits).1;
+    let (short, longer, main, longest) = (long(60), long(90), long(50), long(120));
+    let pushes = [
+        vec![("refs/heads/short", &short), ("refs/heads/longer", &longer)],
+        vec![(MAIN, &main)],
+        vec![("refs/heads/longest", &longest)],
+    ];
+    for (pushed, known) in pushes.into_iter().zip([&longer, &main, &main]) {
+        let updates = pushed
+            .iter()
+            .map(|(name, commits)| created(name, commits[commits.len() - 1]));
+        session.push(&directory, updates.collect()).await;
+        // Nothing else tells an owner about the commits between two pushes.
+        let start = known[known.len() / 2];
+        let fix = developer.commit(vec![start]);
+        let name = format!("refs/heads/fix-{fix}");
+        session.push(&directory, vec![created(&name, fix)]).await;
+        let listed = listed_objects(session.waiting.last().unwrap());
+        let tip = known[known.len() - 1];
+        let changed = &developer.closure([&tip]) ^ &developer.closure([&fix]);
+        assert!(listed <= changed.len(), "{listed} of {}", changed.len());
     }
 }
 

@@ -417,7 +417,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     let mut linear_history = BTreeMap::new();
     let mut rewritten_refs = BTreeSet::new();
     let mut keeps_watched_directory = false;
-    let mut inspected_trees = HashSet::new();
+    let mut commits = BTreeSet::new();
     for update in updates {
         let Some(new) = update.new else { continue };
         let rule = policy(&update.name);
@@ -453,9 +453,8 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         if current != new {
             peeled.insert(update.name.clone(), current);
         }
-        if validator.source.subtree().is_some() && kind == Kind::Commit {
-            let tree = validator.commit_tree(current)?;
-            validator.inspect_subtree(None, tree, &mut inspected_trees)?;
+        if kind == Kind::Commit {
+            commits.insert(current);
         }
         if let Some(old) = update.old
             && let Some(watched) = validator.source.watched_directory()
@@ -471,6 +470,12 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
                 update.name.clone(),
                 validator.is_linear(update.old, current)?,
             );
+        }
+    }
+    let mut inspected_trees = HashSet::new();
+    if validator.source.subtree().is_some() {
+        for tree in validator.root_trees(commits)? {
+            validator.inspect_subtree(None, tree, &mut inspected_trees)?;
         }
     }
     let mut creation_bases = BTreeMap::new();

@@ -744,9 +744,9 @@ Which known closure is close to what the walk found?
 
 The difference is exact in both directions. An object too many would let a fetch skip what its client lacks, and one too few would break a clone. Membership in the union of unrelated refs is no proof, because the new tip may not reach all of them.
 
-Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first, then new ones from the oldest commit to the newest.
+Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first. New ones follow in the order of their history, so that each lies near the one before it.
 
-The first push of a repository leaves one recorded tip for each ref. A branch that starts at an older commit would have to list everything beneath it. The planner therefore also lists what lies between some older commits of the default branch. They are 32 commits apart near the tip and further apart behind it. This node keeps them in memory ([`repository/history.rs`](src/repository/history.rs)) until a checkpoint records them. Without them such a push takes longer, and its evidence is still exact.
+The push that brings a long history leaves one recorded tip for each ref. A branch or tag at an older commit would have to list everything beneath it. So the planner also notes what each commit on the first-parent line of one branch added: the default branch, or else the longest one. Any other commit of that line then differs from a known one by the steps between them, and nobody has to read the history again.
 
 | Who plans the push | What it knows about older commits |
 | --- | --- |

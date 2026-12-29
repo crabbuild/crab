@@ -42,6 +42,7 @@ mod history;
 mod native;
 
 use evidence::{Described, Known, Tip};
+use history::Line;
 
 pub use crab_write::capsule_protocol::PublicationDecision;
 pub use history::BranchHistory;
@@ -118,8 +119,8 @@ pub struct Options<P> {
     /// names those refs. Refs of one push build on each other in any case, because
     /// they move together.
     pub borrow_closures: bool,
-    /// What [`Prepared::take_history`] returned for the first push of this repository,
-    /// if no checkpoint has recorded it yet.
+    /// What [`Prepared::take_history`] returned last for this repository. It only
+    /// makes the plan cheaper.
     pub history: Option<Arc<BranchHistory>>,
 }
 
@@ -130,7 +131,7 @@ pub struct Prepared {
     plan: ValidatedRefUpdates,
     visibility: BTreeMap<String, GitVisibilityEdit>,
     lenders: BTreeMap<String, String>,
-    history: Option<BranchHistory>,
+    history: Option<Arc<BranchHistory>>,
     pack: Option<PreparedPack>,
     content: Option<PreparedContent>,
     updates: Vec<RefUpdate>,
@@ -666,8 +667,9 @@ impl Prepared {
         &self.plan
     }
 
-    /// Take the older tips of a repository's first push. They hold once it commits.
-    pub fn take_history(&mut self) -> Option<BranchHistory> {
+    /// Take the history of a long branch that this push brought. It holds once the
+    /// push commits.
+    pub fn take_history(&mut self) -> Option<Arc<BranchHistory>> {
         self.history.take()
     }
 
@@ -1067,7 +1069,7 @@ struct Source<'a> {
     visible: HashMap<ObjectId, bool>,
     /// Where the current walk ends. None of them reaches another one.
     priors: Vec<Known>,
-    history: Option<Arc<BranchHistory>>,
+    line: Option<Line>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
     watched_directory: Option<receive_plan::WatchedDirectory>,
@@ -1092,6 +1094,19 @@ impl Source<'_> {
             .collect::<Vec<_>>();
         unknown.sort_unstable();
         unknown.dedup();
+        if let Some(line) = self.line.as_ref().filter(|line| !line.is_new) {
+            // Whatever reaches the newest commit of a line reaches all of them.
+            let history = Arc::clone(&line.history);
+            let newest = history.newest();
+            let is_older = |oid: &ObjectId| *oid != newest && history.place(oid).is_some();
+            if unknown.iter().any(is_older) && self.visible(&[newest])? == [true] {
+                let (older, others) = unknown.into_iter().partition::<Vec<_>, _>(is_older);
+                self.visible
+                    .extend(older.into_iter().map(|oid| (oid, true)));
+                unknown = others;
+                unknown.retain(|oid| *oid != newest);
+            }
+        }
         for unknown in unknown.chunks(QUESTION) {
             let found = self.find(unknown)?;
             self.visible.extend(unknown.iter().copied().zip(found));
@@ -1180,9 +1195,15 @@ impl GraphSource for Source<'_> {
 
     fn trusted_kinds(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<Kind>>> {
         let visible = self.visible(oids)?;
+        // Only commits lie on a line.
+        let line = self.line.as_ref().map(|line| Arc::clone(&line.history));
+        let is_on_line = |oid: &ObjectId| {
+            let place = line.as_ref().and_then(|line| line.place(oid));
+            place.is_some()
+        };
         let proven = oids.iter().zip(&visible);
-        let proven = proven.filter_map(|(oid, visible)| visible.then_some(*oid));
-        let proven = proven.collect::<Vec<_>>();
+        let proven = proven.filter(|(oid, visible)| **visible && !is_on_line(oid));
+        let proven = proven.map(|(oid, _)| *oid).collect::<Vec<_>>();
         let handle = &self.reads.handle;
         let found = handle.block_on(self.operation.pinned_object_kinds(&proven))?;
         let mut kinds = Vec::with_capacity(proven.len());
@@ -1195,10 +1216,13 @@ impl GraphSource for Source<'_> {
             });
         }
         let mut kinds = kinds.into_iter();
-        let answers = visible.into_iter();
-        Ok(answers
-            .map(|visible| if visible { kinds.next() } else { None })
-            .collect())
+        let answers = visible.into_iter().zip(oids);
+        let answers = answers.map(|(visible, oid)| match visible {
+            false => None,
+            true if is_on_line(oid) => Some(Kind::Commit),
+            true => kinds.next(),
+        });
+        Ok(answers.collect())
     }
 
     fn may_hold(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<bool>> {
@@ -1323,7 +1347,7 @@ pub async fn prepare_capsule_with_commit_observer(
         move |source, base, flag, cancel| {
             source.subtree = options.subtree;
             source.watched_directory = options.watched_directory;
-            source.history = options.history;
+            source.line = options.history.map(|history| Line::new(history, false));
             let incoming = match input {
                 None => IncomingPack::empty(&space),
                 Some(mut input) => {
@@ -1453,7 +1477,7 @@ pub async fn plan_verified(
 ) -> Result<(
     ValidatedRefUpdates,
     BTreeMap<String, GitVisibilityEdit>,
-    Option<BranchHistory>,
+    Option<Arc<BranchHistory>>,
 )> {
     let store = options.layout.store().clone();
     with_source(
@@ -1466,7 +1490,7 @@ pub async fn plan_verified(
         move |source, base, _, cancel| {
             source.subtree = options.subtree;
             source.watched_directory = options.watched_directory;
-            source.history = options.history;
+            source.line = options.history.map(|history| Line::new(history, false));
             let (plan, visibility, _, history) = plan_refs(
                 &received,
                 base,
@@ -1580,7 +1604,7 @@ async fn with_source<T: Send + 'static>(
             likely: likely.iter().map(String::as_str).collect(),
             visible: HashMap::new(),
             priors: Vec::new(),
-            history: None,
+            line: None,
             inspect_visible_tip,
             subtree: None,
             watched_directory: None,
@@ -1613,12 +1637,12 @@ async fn with_source<T: Send + 'static>(
 }
 
 /// The validated updates, the evidence for every new tip, the ref that each borrowed
-/// closure comes from, and the older tips of a first push.
+/// closure comes from, and the history of a branch that these updates brought.
 type RefPlan = (
     ValidatedRefUpdates,
     BTreeMap<String, GitVisibilityEdit>,
     BTreeMap<String, String>,
-    Option<BranchHistory>,
+    Option<Arc<BranchHistory>>,
 );
 
 /// Validate one ref batch and plan exact visibility evidence for every new tip.
@@ -1668,10 +1692,25 @@ fn plan_refs<R: receive_plan::Received>(
         "Git receive phase completed"
     );
     let started = Instant::now();
+    // Every object is at hand now. A later walk would have to read them from storage.
+    let history = BranchHistory::plan(&mut received, updates, source, limits)?;
+    let history = match history {
+        None => None,
+        Some((history, closure)) => {
+            source.fill(Arc::clone(&history), &closure)?;
+            tracing::info!(
+                phase = "history",
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "Git receive phase completed"
+            );
+            Some(history)
+        }
+    };
+    let started = Instant::now();
     let mut visibility = BTreeMap::new();
     let mut lenders = BTreeMap::new();
     let mut count = 0usize;
-    let tips = source.in_order(&mut received, updates, limits)?;
+    let tips = source.in_order(&mut received, updates, borrow_closures, limits)?;
     for (position, tip) in tips.iter().enumerate() {
         let Tip { update, new, .. } = *tip;
         let observer = commit_observer
@@ -1746,18 +1785,5 @@ fn plan_refs<R: receive_plan::Received>(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git receive phase completed"
     );
-    // Every object is at hand now. A later walk would have to read them from storage.
-    let history = if base.is_empty() {
-        let started = Instant::now();
-        let history = BranchHistory::plan(&mut received, &tips, source, limits)?;
-        tracing::info!(
-            phase = "history",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Git receive phase completed"
-        );
-        history
-    } else {
-        None
-    };
     Ok((plan, visibility, lenders, history))
 }

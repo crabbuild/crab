@@ -535,7 +535,6 @@ impl Repository {
                 )
                 .await;
                 push_log.rebase().await;
-                histories.drop_recorded(&identity);
                 // However the build ended, readers re-probe what it left, and
                 // first-page reads waiting on it stop waiting.
                 probes.invalidate();
@@ -565,8 +564,6 @@ impl Repository {
             None,
         )
         .await;
-        // The log is closed, so the caller opens a view of the new checkpoint next.
-        server.histories.drop_recorded(&self.identity);
         result.map(drop).map_err(Into::into)
     }
 

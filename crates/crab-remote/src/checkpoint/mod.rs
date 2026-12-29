@@ -52,8 +52,9 @@ const BASES_READ_TOGETHER: usize = 256;
 pub struct Publisher<'a> {
     /// Learns of each root replacement at its exact CAS.
     pub observer: Option<&'a dyn RootTransitionObserver>,
-    /// Older tips from the first push. They make maintenance publish a checkpoint,
-    /// which then holds them, unless their branch was rewritten since.
+    /// The history of a branch that one push brought. It makes maintenance publish a
+    /// checkpoint, which then records some of its commits as older tips of the branch,
+    /// unless that was rewritten since.
     pub history: Option<&'a BranchHistory>,
     /// Whether this publisher answers all reads of the repository. The checkpoint
     /// then leaves out hints that only clients of its own bytes use.
